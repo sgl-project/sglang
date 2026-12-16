@@ -17,15 +17,24 @@ import mmap
 import os
 import re
 import time
+from enum import IntEnum
 from typing import Optional, Protocol, Tuple
 
 import msgspec
 import numpy as np
 import torch
+import triton
+import triton.language as tl
 from torch import nn
 
+from sglang.kernels.ops.communication.cp_prefill_symm import engram_owner_scatter
 from sglang.kernels.ops.communication.engram_gather_peer import engram_gather_peer
-from sglang.kernels.ops.embeddings.engram_gate import fused_engram_gate
+from sglang.kernels.ops.embeddings.engram_gate import (
+    engram_gate_pack_width,
+    fused_engram_gate,
+    fused_engram_gate_apply,
+    fused_engram_gate_pack,
+)
 from sglang.kernels.ops.embeddings.engram_gather import (
     engram_gather,
     engram_rows_to_token_major,
@@ -56,6 +65,10 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import (
 from sglang.srt.distributed.parallel_state import inplace_all_reduce
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers.tokenizer import get_tokenizer
+from sglang.srt.layers.communication.cp_prefill_symm import (
+    cp_group_is_tp_group,
+    get_cp_owner_scatter,
+)
 from sglang.srt.layers.dp_attention import (
     attn_cp_all_gather_into_tensor,
     dp_gather_replicate,
@@ -67,10 +80,15 @@ from sglang.srt.layers.dp_attention import (
     note_dp_exchange_in_prefill_graph,
     world_dp_gather_enabled,
 )
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, dsv41_sm90_role
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
+from sglang.srt.mem_cache.storage.mmap.mmap_allocator import (
+    HUGEPAGE_BYTES_2MB,
+    prefault_mmap_pages,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakable_cuda_graph import (
     eager_on_graph,
@@ -110,6 +128,164 @@ def _needs_fp8_byte_view() -> bool:
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
     return is_npu_arch35()
+
+
+# e8m0 has no zero: the exponent byte 0 encodes 2**-127.
+_ENGRAM_E8M0_ZERO = 2.0**-127
+_ENGRAM_PERSISTENT_DEFAULT_CTAS_PER_SM = 8
+
+
+_engram_persistent_scatter_cache: Optional[bool] = None
+_engram_persistent_ctas_per_sm_cache: Optional[int] = None
+
+
+def _reset_engram_persistent_scatter_env_cache() -> None:
+    """Clear cached Engram persistent scatter env flags (for unit tests)."""
+    global _engram_persistent_scatter_cache, _engram_persistent_ctas_per_sm_cache
+    _engram_persistent_scatter_cache = None
+    _engram_persistent_ctas_per_sm_cache = None
+
+
+def _engram_persistent_scatter_enabled() -> bool:
+    global _engram_persistent_scatter_cache
+    cached = _engram_persistent_scatter_cache
+    if cached is not None:
+        return cached
+    raw = os.environ.get("SGLANG_OPT_DSV41_ENGRAM_PERSISTENT_SCATTER", "0")
+    cached = raw.strip().lower() in ("1", "true", "yes", "on")
+    _engram_persistent_scatter_cache = cached
+    return cached
+
+
+def _engram_persistent_scatter_ctas_per_sm() -> int:
+    global _engram_persistent_ctas_per_sm_cache
+    cached = _engram_persistent_ctas_per_sm_cache
+    if cached is not None:
+        return cached
+    val = _ENGRAM_PERSISTENT_DEFAULT_CTAS_PER_SM
+    raw = os.environ.get("SGLANG_OPT_DSV41_ENGRAM_PERSISTENT_CTAS_PER_SM")
+    if raw is not None and raw.strip() != "":
+        try:
+            val = max(1, int(raw.strip()))
+        except ValueError:
+            pass
+    _engram_persistent_ctas_per_sm_cache = val
+    return val
+
+
+@functools.cache
+def _engram_device_sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
+@triton.jit
+def _engram_owner_scatter_persistent_kernel(
+    w_ptr,
+    s_ptr,
+    sorted_ids_ptr,
+    src_pos_ptr,
+    dst_table_ptr,
+    owned_pos_ptr,
+    row_lo,
+    ROWS,
+    COLS: tl.constexpr,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+):
+    # Persistent SM-capped CTAs process disjoint contiguous slices of [lo, hi)
+    # in sorted_ids order (maximal PCIe page locality) and cache the last-loaded
+    # BF16 embedding row in registers so consecutive duplicate n-gram IDs reuse
+    # it without re-reading pinned host memory over PCIe.
+    w = w_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
+    s = s_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+    offs = tl.arange(0, DIM)
+    lo = tl.load(owned_pos_ptr).to(tl.int64)
+    hi = tl.load(owned_pos_ptr + 1).to(tl.int64)
+    count = tl.maximum(hi - lo, tl.full((), 0, dtype=tl.int64))
+    pid = tl.program_id(0).to(tl.int64)
+    n_progs = tl.num_programs(0).to(tl.int64)
+    base_chunk = count // n_progs
+    rem = count % n_progs
+    start = lo + pid * base_chunk + tl.minimum(pid, rem)
+    end = start + base_chunk + (pid < rem).to(tl.int64)
+
+    last_local = tl.full((), -1, dtype=tl.int64)
+    cached_bf16 = tl.zeros([DIM], dtype=tl.bfloat16)
+    for pos in range(start, end):
+        local = (tl.load(sorted_ids_ptr + pos).to(tl.int64) - row_lo).to(tl.int64)
+        src = tl.load(src_pos_ptr + pos).to(tl.int64)
+        if local != last_local:
+            vals = tl.load(w + local * DIM + offs).to(tl.float32)
+            exps = tl.load(s + local * (DIM // BLK) + offs // BLK).to(tl.int32)
+            # 2**(e - 127) from the exponent bits, as engram_gather computes it.
+            scale = (exps << 23).to(tl.float32, bitcast=True)
+            scale = tl.where(exps == 0, E8M0_ZERO, scale)
+            out = vals * scale + 0.0
+            cached_bf16 = out.to(tl.bfloat16)
+            last_local = local
+        g = src // COLS
+        base = tl.load(dst_table_ptr + g // ROWS).to(tl.pointer_type(tl.bfloat16))
+        dst = base + ((g % ROWS) * COLS + src % COLS) * DIM + offs
+        tl.store(dst, cached_bf16)
+
+
+def engram_owner_scatter_persistent(
+    weight_ptr: int,
+    scale_ptr: int,
+    ids: torch.Tensor,
+    dst_table: torch.Tensor,
+    dim: int,
+    block_size: int,
+    row_lo: int,
+    row_hi: int,
+    *,
+    rows: int,
+    ids_fit_int32: bool,
+    num_programs: Optional[int] = None,
+) -> None:
+    """Bitwise-exact persistent SM-capped variant of ``engram_owner_scatter``
+    with per-CTA register caching for consecutive duplicate sorted IDs."""
+    assert dim > 0 and dim & (dim - 1) == 0 and dim % block_size == 0
+    assert ids.dim() == 2 and ids.shape[0] == dst_table.shape[0] * rows
+    n = ids.numel()
+    if n == 0:
+        return
+    keys = ids.reshape(-1)
+    sorted_ids, src_pos = torch.sort(keys.int() if ids_fit_int32 else keys.long())
+    # Filled on the device: an H2D copy here would sync the host.
+    bounds = torch.full((2,), row_lo, dtype=sorted_ids.dtype, device=ids.device)
+    bounds[1:].fill_(row_hi)
+    owned_pos = torch.searchsorted(sorted_ids, bounds)
+    if num_programs is None:
+        dev_idx = (
+            ids.device.index
+            if ids.device.index is not None
+            else torch.cuda.current_device()
+        )
+        target = (
+            _engram_device_sm_count(dev_idx)
+            * _engram_persistent_scatter_ctas_per_sm()
+        )
+        num_programs = max(1, min(n, target))
+    else:
+        num_programs = max(1, min(n, num_programs))
+    num_warps = 2 if dim <= 256 else 4
+    _engram_owner_scatter_persistent_kernel[(num_programs,)](
+        weight_ptr,
+        scale_ptr,
+        sorted_ids,
+        src_pos,
+        dst_table,
+        owned_pos,
+        row_lo,
+        rows,
+        COLS=ids.shape[1],
+        DIM=dim,
+        BLK=block_size,
+        E8M0_ZERO=_ENGRAM_E8M0_ZERO,
+        num_warps=num_warps,
+    )
 
 
 def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
@@ -791,6 +967,13 @@ def _hip_runtime() -> ctypes.CDLL:
 # decode-step and prefill-chunk lookup sizes.
 _MIN_SORTED_HOST_READS = 4096
 
+# DeepSeek-V4.1 SM90 decode: below this many ids a host-table lookup reads its rows
+# unsorted. Measured on H20-3e with a per-rank shard of the V4.1 table (48M rows,
+# 11.4 GiB pinned): the torch.sort costs 25-80 us up to 37K ids (decode and verify:
+# 24 ids per token) and the address-order reads pay it back only from about 147K
+# (147K ids 714 -> 692 us; a 16K-token prefill chunk, 393K ids: 1898 -> 1471 us).
+_SORTED_READ_MIN_IDS = 1 << 17
+
 
 @functools.cache
 def _sorted_host_reads(device: int) -> bool:
@@ -827,13 +1010,27 @@ class _HostTable:
 
     Lives for the whole process: the mapping, the memfd and the cudaHostRegister
     pin are never released because the table is read by every forward.
+
+    keep_checkpoint_cache (DeepSeek-V4.1 SM90 fast startup) leaves the checkpoint
+    page cache and the THP backing alone: dropping it makes every later reader of
+    the checkpoint (the speculative draft, the next restart) read it from disk,
+    while on H20 hosts (x86, 2 MiB THP) the shards fault in 100% huge without it.
     """
 
-    def __init__(self, replication: str, nbytes: int, name: str, group):
+    def __init__(
+        self,
+        replication: str,
+        nbytes: int,
+        name: str,
+        group,
+        *,
+        keep_checkpoint_cache: bool = False,
+    ):
         self.replication = replication
         self.nbytes = nbytes
         self.group = group
         self.dirty = False
+        self.keep_checkpoint_cache = keep_checkpoint_cache
         per_node = replication == EngramReplication.PER_NODE
         if per_node:
             self.fd = self._open_shared_fd(nbytes, name)
@@ -857,8 +1054,16 @@ class _HostTable:
         if not per_node:
             # Cached checkpoint pages, left by a previous server or by the loader,
             # make the 512 MiB huge-page faults fall back, so empty them first.
-            _drop_page_cache_once("before pre-faulting the per-rank shard")
-            np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
+            if not keep_checkpoint_cache:
+                _drop_page_cache_once("before pre-faulting the per-rank shard")
+            if keep_checkpoint_cache and nbytes >= (64 << 20):
+                prefault_mmap_pages(
+                    self.mm,
+                    min(4, os.cpu_count() or 1),
+                    align_bytes=HUGEPAGE_BYTES_2MB,
+                )
+            else:
+                np.frombuffer(self.mm, dtype=np.uint8)[:: mmap.PAGESIZE] = 0
         if per_node:
             # Every rank holds the fd before rank 0 continues; the /proc path only
             # resolves while rank 0 keeps its descriptor.
@@ -915,7 +1120,11 @@ class _HostTable:
         if per_node:
             self.group.barrier()
         mapped_kb, huge_kb = _huge_pages_backing(self.bytes.data_ptr())
-        if not per_node and huge_kb < mapped_kb * 0.98:
+        if (
+            not per_node
+            and not self.keep_checkpoint_cache
+            and huge_kb < mapped_kb * 0.98
+        ):
             # The loader's own reads refilled the page cache; empty it again so the
             # collapse can find contiguous memory.
             drop_checkpoint_page_cache()
@@ -1458,6 +1667,15 @@ class EngramEmbedding(nn.Module):
         )
         self.rows = row_end - self.row_start
         self._sort_host_reads = False
+        # Fewer ids read faster unsorted than the sort costs (_SORTED_READ_MIN_IDS).
+        self._sorted_read_min_ids = (
+            _SORTED_READ_MIN_IDS
+            if dsv41_sm90_on("decode")
+            else _MIN_SORTED_HOST_READS
+        )
+        # The prefill CP lookup written by each row's owner (_cp_scatter_owned_rows).
+        self._cp_owner_scatter = is_cuda() and dsv41_sm90_on("cp")
+        self._ids_fit_int32 = num_embeddings < 2**31
         self.peer: Optional[_PeerShards] = None
         self.lookup = config.lookup
         self._cols_per_rank = cols_per_rank(len(column_bounds) - 1, self.tp_size)
@@ -1509,6 +1727,14 @@ class EngramEmbedding(nn.Module):
         self.weight.weight_loader = self._load_rows
         self.scale.weight_loader = self._load_rows
 
+    def _apply(self, fn, recurse=True):
+        # Host-table parameters alias the registered mapping that the gather
+        # kernels read through _host_table_ptrs: a parent .to()/.half() must
+        # neither copy them to the device nor convert their FP8 formats.
+        if self.host_table is not None and dsv41_sm90_on("startup"):
+            return self
+        return super()._apply(fn, recurse=recurse)
+
     def _init_offload_backend(
         self,
         config: EngramConfig,
@@ -1534,6 +1760,7 @@ class EngramEmbedding(nn.Module):
         self, num_embeddings: int, dim: int, layer_id: int, replication: str
     ):
         per_node = replication == EngramReplication.PER_NODE
+        fast_startup = dsv41_sm90_on("startup")
         n = num_embeddings if per_node else self.rows
         w_bytes = n * self.row_bytes
         s_bytes = n * (dim // FP8_BLOCK_SIZE)
@@ -1542,6 +1769,7 @@ class EngramEmbedding(nn.Module):
             max(1, w_bytes + s_bytes),  # mmap requires storage even for an empty shard.
             f"sglang_engram_{layer_id}",
             get_parallel().tp_group,
+            keep_checkpoint_cache=fast_startup,
         )
         weight, scale = _table_views(self.host_table.bytes, n, dim, self.mxfp4)
         self.weight = nn.Parameter(weight, requires_grad=False)
@@ -1656,11 +1884,63 @@ class EngramEmbedding(nn.Module):
                 (parallel.attn_cp_size * local_rows, *indices.shape[1:])
             )
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
+            if self._cp_owner_scatter:
+                scattered = self._cp_scatter_owned_rows(all_indices, rows=local_rows)
+                if scattered is not None:
+                    return scattered
             start = parallel.attn_cp_rank * local_rows
             return self._lookup(all_indices)[start : start + local_rows]
         if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
             return self._dp_sharded_lookup(indices, forward_batch)
         return self._lookup(indices)
+
+    def _cp_scatter_owned_rows(
+        self, all_indices: torch.Tensor, *, rows: int
+    ) -> Optional[torch.Tensor]:
+        """The CP lookup with each owned row written to its CP rank's symmetric
+        buffer, in place of the zero-filled lookup of every row and its
+        all-reduce: the same rows. None: take that path."""
+        parallel = get_parallel()
+        if (
+            self.mxfp4
+            or all_indices.dim() != 2
+            or not cp_group_is_tp_group()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        cols = all_indices.shape[1]
+        comm = get_cp_owner_scatter(
+            parallel.attn_cp_group, user="engram", width=cols * self.dim
+        )
+        if comm is None or rows > comm.max_rows:
+            return None
+        if _engram_persistent_scatter_enabled():
+            engram_owner_scatter_persistent(
+                *self._table_ptrs(),
+                all_indices,
+                comm.dst_table,
+                self.dim,
+                FP8_BLOCK_SIZE,
+                self.row_start,
+                self.row_start + self.rows,
+                rows=rows,
+                ids_fit_int32=self._ids_fit_int32,
+            )
+        else:
+            engram_owner_scatter(
+                *self._table_ptrs(),
+                all_indices,
+                comm.dst_table,
+                self.dim,
+                FP8_BLOCK_SIZE,
+                self.row_start,
+                self.row_start + self.rows,
+                rows=rows,
+                ids_fit_int32=self._ids_fit_int32,
+                # Two programs per expected owned id.
+                num_programs=2 * -(-all_indices.numel() // self.tp_size),
+            )
+        return comm.finish(rows).view(rows, cols, self.dim)
 
     def dequant_staged(
         self,
@@ -1701,6 +1981,21 @@ class EngramEmbedding(nn.Module):
         if self.tp_size > 1:
             values = self._reduce_owned_rows(values)
         return values
+
+    def lookup_row_slice(
+        self, indices: torch.Tensor, *, chunk: int, start: int, world: int
+    ) -> torch.Tensor:
+        """Rows [start, start + chunk) of the lookup of ``indices`` [rows, cols], which
+        every one of the ``world`` TP ranks holds whole; rows past ``rows`` come back
+        unspecified. A collective over the TP group unless every row is mapped here."""
+        indices = _pad_rows(indices, chunk * world)
+        if self.peer is not None or self._shared:
+            return self(indices[start : start + chunk])
+        out = self.new_rows(indices[:chunk])
+        # Every id has exactly one owning rank and the others add zeros, so the
+        # reduce-scatter is exact like the all-reduce of _lookup.
+        get_parallel().tp_group.reduce_scatter_tensor(out, self._owned_rows(indices))
+        return out
 
     def _reduce_owned_rows(self, values: torch.Tensor) -> torch.Tensor:
         if _is_hip and values.is_cuda:
@@ -1760,7 +2055,7 @@ class EngramEmbedding(nn.Module):
         return out
 
     def _sorts_host_reads(self, indices: torch.Tensor) -> bool:
-        return self._sort_host_reads and indices.numel() >= _MIN_SORTED_HOST_READS
+        return self._sort_host_reads and indices.numel() >= self._sorted_read_min_ids
 
     def _dp_sharded_lookup(
         self, indices: torch.Tensor, forward_batch: Optional[ForwardBatch]
@@ -1954,6 +2249,101 @@ def engram_gate(
     return out
 
 
+class _EngramSplit(IntEnum):
+    ROW = 0
+    COL_GATHER = 1
+    COL_A2A = 2
+
+
+# Measured on H20-3e TP4 with CUDA graphs, one Engram call: the replicated wkv
+# (N 25600, K 6144) costs ~105 us at any M <= 64, so the row split pays from 65 rows.
+_ROW_SPLIT_MIN_ROWS = 65
+# Same setup: the column modes beat the row split at 6-384 rows, and the all-to-all
+# variant beats the all-gather one from 66 rows (not at 48).
+_COL_SPLIT_A2A_MIN_ROWS = 64
+# Largest row count measured: 384.
+_COL_SPLIT_MAX_ROWS = 512
+
+
+def _pad_rows(t: torch.Tensor, rows: int) -> torch.Tensor:
+    if t.shape[0] == rows:
+        return t
+    return torch.cat([t, t.new_zeros(rows - t.shape[0], *t.shape[1:])])
+
+
+@functools.cache
+def _warn_split_off(reason: str) -> None:
+    logger.warning("Engram TP split off: %s", reason)
+
+
+def _tp_split_on(*, tp_size: int, attn_dp_size: int) -> bool:
+    """DeepSeek-V4.1 SM90 mix decode: TP ranks that hold the same decode/verify rows
+    split the Engram lookup, wkv and gate over rows or wkv columns."""
+    if not (dsv41_sm90_on("mix_decode") and dsv41_sm90_role() == "mix"):
+        return False
+    if tp_size == 1 or attn_dp_size > 1:
+        return False
+    from sglang.srt.layers.deep_gemm_wrapper.compile_utils import (
+        all_m_precompile_enabled,
+    )
+
+    if all_m_precompile_enabled():
+        # The all-M precompile holds a cross-rank compile lock while a split rank
+        # can already wait in a collective that the compiling rank never reaches.
+        if get_parallel().tp_rank == 0:
+            _warn_split_off("the all-M DeepGEMM precompile is on")
+        return False
+    return True
+
+
+def _wkv_splits_bitwise(wkv: ReplicatedLinear, world: int) -> bool:
+    """Whether every wkv output element depends only on its row and its column at
+    every row count, for the full weight and for each N / world row slice of the
+    weight and its scales: SM90 block32 DeepGEMM, or a route with its bits."""
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.fp8_block32_sm90 import keeps_deepgemm_bits
+    from sglang.srt.layers.quantization.fp8_utils import (
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+
+    method = wkv.quant_method
+    if not (
+        isinstance(method, Fp8LinearMethod)
+        and method.block_quant
+        and method.weight_block_size == [32, 32]
+        and not (method.use_marlin or method.use_mxfp8 or method.block_fp8_as_mxfp8)
+        and wkv.bias is None
+    ):
+        return False
+    linear = method.w8a8_block_fp8_linear
+    if not (
+        isinstance(linear, functools.partial)
+        and linear.func is deepgemm_w8a8_block_fp8_linear_with_fallback
+    ):
+        return False
+    weight, scale = wkv.weight, wkv.weight_scale_inv
+    n, k = weight.shape
+    if not (
+        n % (32 * world) == 0
+        and k % 32 == 0
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.is_contiguous()
+        # 32x32 blocks: row-major [N / 32, K / 32] fp32 scales.
+        and scale.dtype == torch.float32
+        and tuple(scale.shape) == (n // 32, k // 32)
+        and scale.is_contiguous()
+    ):
+        return False
+    routes = linear.keywords.get("block32_routes")
+    if routes is None:
+        # UE8M0 DeepGEMM moves non-power-of-two block32 scales to Triton.
+        return not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+    return all(
+        keeps_deepgemm_bits(routes=routes, n=cols, k=k) for cols in {n, n // world}
+    )
+
+
 class Engram(nn.Module):
     def __init__(
         self,
@@ -2000,6 +2390,12 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
+        self.tp_split = _tp_split_on(
+            tp_size=get_parallel().tp_size, attn_dp_size=get_parallel().attn_dp_size
+        )
+        # Resolved on first use, once wkv is loaded and processed.
+        self._row_split_ok: Optional[bool] = None
+        self._col_split_ok: Optional[bool] = None
 
     def forward(
         self,
@@ -2013,6 +2409,10 @@ class Engram(nn.Module):
     ) -> torch.Tensor:
         """x [T, hc_mult, dim]; hash_ids [T, n_hash_cols] and input_ids [T] for this
         layer."""
+        if self.tp_split and not cp_all_tokens:
+            mode = self._split_mode(x, forward_batch)
+            if mode is not None:
+                return self._forward_split(x, hash_ids, input_ids=input_ids, mode=mode)
         # The lookup runs first even for an idle DP-attention batch: under DP
         # attention it is a collective every rank has to join.
         if (
@@ -2035,6 +2435,26 @@ class Engram(nn.Module):
             self.project(emb),
             input_ids=input_ids,
             gate_basis=gate_basis,
+        )
+
+    @functools.cached_property
+    def can_hoist_decode_projection(self) -> bool:
+        from sglang.srt.layers.deep_gemm_wrapper.compile_utils import (
+            all_m_precompile_enabled,
+        )
+
+        # Only local lookups: DP ranks can have different forward modes or
+        # empty batches. Keep every sharded lookup at its usual collective.
+        return (
+            not self.tp_split
+            and not all_m_precompile_enabled()
+            and self.embed._offload_backend is None
+            and (
+                self.embed.tp_size == 1
+                or self.embed.peer is not None
+                or self.embed._shared
+            )
+            and _wkv_splits_bitwise(self.wkv, 1)
         )
 
     def project(self, emb: torch.Tensor) -> torch.Tensor:
@@ -2071,14 +2491,196 @@ class Engram(nn.Module):
     ) -> torch.Tensor:
         """The rows the scheduler staged for this batch, else the table lookup."""
         staged = None if forward_batch is None else forward_batch.engram_staged_rows
-        if staged is not None:
-            rows = self.embed.dequant_staged(
-                *staged[self.layer_hash_index], hash_ids.shape
-            )
+        staged_entry = None if staged is None else staged.get(self.layer_hash_index)
+        if staged_entry is not None:
+            rows = self.embed.dequant_staged(*staged_entry, hash_ids.shape)
             if envs.SGLANG_DEBUG_ENGRAM_STAGING.get():
                 self._check_staged(rows, hash_ids, forward_batch, cp_all_tokens)
             return rows
         return self.embed(hash_ids, forward_batch, cp_all_tokens=cp_all_tokens)
+
+    def forward_row_slice(
+        self,
+        x: torch.Tensor,
+        hash_ids: torch.Tensor,
+        *,
+        start: int,
+        chunk: int,
+        world: int,
+        input_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """x [chunk, hc_mult, dim] is rows [start, start + chunk) of a TP decode/verify
+        batch whose hash_ids [rows, cols] and input_ids [rows] every TP rank holds (no
+        DP attention); rows past the batch are padding, returned unchanged. Bitwise
+        forward() on those rows; a collective over the TP group."""
+        rows = hash_ids.shape[0]
+        local_rows = max(0, min(chunk, rows - start))
+        if self._wkv_split_ok(columns=False):
+            emb = self.embed.lookup_row_slice(
+                hash_ids, chunk=chunk, start=start, world=world
+            )
+            kv = self.wkv(emb[:local_rows].flatten(-2))[0] if local_rows else None
+        else:
+            # wkv may round a row differently at another M: project every row.
+            kv, _ = self.wkv(self.embed(hash_ids).flatten(-2))
+            kv = kv[start : start + local_rows]
+        if local_rows == 0:
+            return x
+        image_ids = None
+        if self.image_token_id is not None:
+            image_ids = input_ids[start : start + local_rows]
+        gated = engram_gate(
+            x[:local_rows],
+            kv,
+            self.q_weight,
+            self.k_weight,
+            self.eps,
+            self.clamp_value,
+            image_ids,
+            self.image_token_id,
+        )
+        if local_rows == chunk:
+            return gated
+        return torch.cat([gated, x[local_rows:]])
+
+    def _wkv_split_ok(self, *, columns: bool) -> bool:
+        if self._row_split_ok is None:
+            # Also the fused gate kernels' conditions, so both paths run them.
+            gate_ok = all(
+                w.dtype in (torch.bfloat16, torch.float32) and w.is_contiguous()
+                for w in (self.q_weight, self.k_weight)
+            )
+            tp_size = self.embed.tp_size
+            self._row_split_ok = gate_ok and _wkv_splits_bitwise(self.wkv, 1)
+            self._col_split_ok = gate_ok and _wkv_splits_bitwise(self.wkv, tp_size)
+            if not self._col_split_ok and get_parallel().tp_rank == 0:
+                _warn_split_off(
+                    f"wkv is not a column-splittable SM90 block32 linear over {tp_size} "
+                    f"ranks (row split: {self._row_split_ok})"
+                )
+        return self._col_split_ok if columns else self._row_split_ok
+
+    def _split_mode(
+        self, x: torch.Tensor, forward_batch: Optional[ForwardBatch]
+    ) -> Optional[_EngramSplit]:
+        """Decode/verify rows (every TP rank holds them all) the fused gate kernels
+        take; None keeps the replicated path."""
+        rows = x.shape[0]
+        if not (
+            forward_batch is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and rows > 0
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+        ):
+            return None
+        if rows <= _COL_SPLIT_MAX_ROWS and self._wkv_split_ok(columns=True):
+            if rows < _COL_SPLIT_A2A_MIN_ROWS:
+                return _EngramSplit.COL_GATHER
+            return _EngramSplit.COL_A2A
+        if rows >= _ROW_SPLIT_MIN_ROWS and self._wkv_split_ok(columns=False):
+            return _EngramSplit.ROW
+        return None
+
+    def _forward_split(
+        self,
+        x: torch.Tensor,
+        hash_ids: torch.Tensor,
+        *,
+        input_ids: torch.Tensor,
+        mode: _EngramSplit,
+    ) -> torch.Tensor:
+        """Bitwise forward() with the lookup, wkv and gate split over the TP group.
+
+        ROW: rank r looks up and projects rows [r * chunk, +chunk) with all wkv
+        columns. COL_*: every rank looks up all rows and projects them with its
+        N / tp wkv columns; COL_GATHER all-gathers those columns, COL_A2A trades
+        them for this rank's rows. ROW and COL_A2A gate their rows and one
+        all-gather of [value | fp32 gates] rows lets every rank gate all rows.
+        """
+        tp = get_parallel().tp_group
+        rows = x.shape[0]
+        world, rank = tp.world_size, tp.rank_in_group
+        image_ids = input_ids if self.image_token_id is not None else None
+        if mode == _EngramSplit.COL_GATHER:
+            cols = self._wkv_columns(
+                self.embed(hash_ids).flatten(-2), rank=rank, world=world
+            )
+            kv = cols.new_empty(world, rows, cols.shape[1])
+            tp.all_gather_into_tensor(kv.view(world * rows, -1), cols)
+            packed = self._pack(x, kv, start=0, rows=rows, chunk=rows)
+        else:
+            chunk = -(-rows // world)
+            start = rank * chunk
+            local_rows = max(0, min(chunk, rows - start))
+            if mode == _EngramSplit.ROW:
+                emb = self.embed.lookup_row_slice(
+                    hash_ids, chunk=chunk, start=start, world=world
+                )
+                kv = self.wkv(emb[:local_rows].flatten(-2))[0] if local_rows else None
+            else:
+                emb = self.embed(_pad_rows(hash_ids, chunk * world))
+                cols = self._wkv_columns(emb.flatten(-2), rank=rank, world=world)
+                kv = cols.new_empty(world, chunk, cols.shape[1])
+                tp.all_to_all_single(kv.view(-1), cols.view(-1))
+            local = self._pack(x, kv, start=start, rows=local_rows, chunk=chunk)
+            packed = x.new_empty(chunk * world, local.shape[1])
+            tp.all_gather_into_tensor(packed, local)
+            packed = packed[:rows]
+        return fused_engram_gate_apply(
+            x=x, packed=packed, input_ids=image_ids, image_token_id=self.image_token_id
+        )
+
+    def _pack(
+        self,
+        x: torch.Tensor,
+        kv: Optional[torch.Tensor],
+        *,
+        start: int,
+        rows: int,
+        chunk: int,
+    ) -> torch.Tensor:
+        """Packed [value | fp32 gates] rows for x rows [start, start + rows) from kv's
+        first ``rows`` rows, padded to ``chunk`` rows."""
+        hc, dim = x.shape[1:]
+        # The lookup and wkv are bf16 like x, so the fp32 gates ride in x's dtype.
+        packed = x.new_empty(
+            chunk, engram_gate_pack_width(hc=hc, dim=dim, dtype=x.dtype)
+        )
+        if rows:
+            fused_engram_gate_pack(
+                x=x[start : start + rows],
+                kv=kv,
+                q_weight=self.q_weight,
+                k_weight=self.k_weight,
+                eps=self.eps,
+                clamp_value=self.clamp_value,
+                out=packed[:rows],
+            )
+        return packed
+
+    def _wkv_columns(
+        self, emb_flat: torch.Tensor, *, rank: int, world: int
+    ) -> torch.Tensor:
+        """wkv output columns [rank * N / world, +N / world) for every row: the same
+        block32 linear on the matching rows of the weight and its scales."""
+        method = self.wkv.quant_method
+        cols = self.wkv.weight.shape[0] // world
+        block_n = method.weight_block_size[0]
+        return method.w8a8_block_fp8_linear(
+            input=emb_flat,
+            weight=self.wkv.weight.narrow(0, rank * cols, cols),
+            block_size=method.weight_block_size,
+            weight_scale=self.wkv.weight_scale_inv.narrow(
+                0, rank * cols // block_n, cols // block_n
+            ),
+            input_scale=None,
+            bias=None,
+        )
 
     def _check_staged(self, rows, hash_ids, forward_batch, cp_all_tokens) -> None:
         """Debug: the staged rows against the table lookup of the forward's hash ids."""

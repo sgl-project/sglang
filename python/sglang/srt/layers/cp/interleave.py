@@ -29,7 +29,7 @@ After all-gather, tokens are restored to the original order:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 import torch
 
@@ -83,6 +83,131 @@ class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     # Only sequence-dependent graph segments use this capacity. Eager cache
     # operations and gathers must continue using total_seq_lens (live tokens).
     graph_num_tokens: Optional[int] = None
+    # (layout key, indices) of interleave_global_order's unequal-shard gather,
+    # built once per forward instead of once per gather; see _global_order_index.
+    global_order_index: Optional[Tuple[Tuple[int, int, int, Any], torch.Tensor]] = None
+    # Eager KV all-gather staging bytes agreed by all ranks of a DSV4.1 tail.
+    tail_pull_max_bytes: int = 0
+
+
+def interleave_gather_layout(
+    metadata: InterleaveContextParallelMetadata,
+    *,
+    cp_rank: int,
+    cp_size: int,
+    local_rows: int,
+) -> Tuple[int, int]:
+    """(rows this rank sends, rows per rank slot) of an interleave CP all-gather of
+    ``local_rows``-row shards; a slot is zero-padded past the rows sent."""
+    total_tokens = int(metadata.total_seq_lens)
+    if total_tokens < 0:
+        raise RuntimeError(
+            f"Invalid interleave CP total_seq_lens={total_tokens}; expected >= 0."
+        )
+
+    logical_rank_lens = (
+        metadata.per_rank_logical_token or metadata.per_rank_actual_token
+    )
+    local_logical_len = logical_rank_lens[cp_rank]
+    if local_rows < local_logical_len:
+        raise RuntimeError(
+            "Interleave CP gather received an unexpected local token count: "
+            f"rank={cp_rank}, got={local_rows}, "
+            f"expected_at_least={local_logical_len}, "
+            f"total={total_tokens}, cp_size={cp_size}."
+        )
+    return local_logical_len, max(metadata.per_rank_actual_token)
+
+
+def interleave_global_order(
+    gathered: torch.Tensor,
+    metadata: InterleaveContextParallelMetadata,
+    *,
+    cp_size: int,
+    physical_rank_len: int,
+) -> torch.Tensor:
+    """The rank-major gather of interleave_gather_layout's slots in global token order."""
+    if metadata.gather_index is not None:
+        return gathered.index_select(0, metadata.gather_index)
+
+    total_tokens = int(metadata.total_seq_lens)
+    # Equal per-rank lengths: one interleave copy restores the original
+    # token order; cheaper than the index_select fallback below.
+    actual = metadata.per_rank_actual_token
+    if total_tokens == cp_size * physical_rank_len and all(
+        int(n) == physical_rank_len for n in actual
+    ):
+        if _use_interleave_rows(gathered):
+            from sglang.kernels.ops.memory.interleave_rows import interleave_rows
+
+            return interleave_rows(gathered, cp_size, total_tokens)
+        return (
+            gathered.view(cp_size, physical_rank_len, *gathered.shape[1:])
+            .transpose(0, 1)
+            .reshape(total_tokens, *gathered.shape[1:])
+        )
+
+    return gathered.index_select(
+        0,
+        _global_order_index(
+            metadata,
+            total_tokens=total_tokens,
+            cp_size=cp_size,
+            physical_rank_len=physical_rank_len,
+            device=gathered.device,
+        ),
+    )
+
+
+_ORDER_INDEX_CACHE: Optional[bool] = None
+
+
+def _order_index_cache_on() -> bool:
+    global _ORDER_INDEX_CACHE
+    if _ORDER_INDEX_CACHE is None:
+        import os
+
+        _ORDER_INDEX_CACHE = os.environ.get(
+            "SGLANG_DSV4_CP_ORDER_INDEX_CACHE", "0"
+        ).strip().lower() in ("1", "true", "yes", "on")
+    return _ORDER_INDEX_CACHE
+
+
+def _global_order_index(
+    metadata: InterleaveContextParallelMetadata,
+    *,
+    total_tokens: int,
+    cp_size: int,
+    physical_rank_len: int,
+    device: Any,
+) -> torch.Tensor:
+    """Rank-major slot of every global token row.
+
+    The indices read only the row counts, so they are the same for every gather
+    of a forward; unequal shards (``SGLANG_DSV4_PG_BUCKET`` pads the physical
+    rows past the logical ones, so every bucketed prefill lands here) otherwise
+    rebuild them with an arange and two elementwise kernels in each layer's KV
+    and compressor gather. ``SGLANG_DSV4_CP_ORDER_INDEX_CACHE=1`` keeps them on
+    the per-forward metadata; the layout key rejects a stale entry, and the
+    cached indices equal the rebuilt ones, so the index_select is bitwise what
+    the rebuild computes.
+    """
+    key = (total_tokens, cp_size, physical_rank_len, device)
+    # is_current_stream_capturing() needs a live CUDA context: capture implies one,
+    # so gate on it rather than raising on a CPU-only process.
+    capturing = torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing()
+    cache_on = _order_index_cache_on() and not capturing
+    if cache_on:
+        cached = metadata.global_order_index
+        if cached is not None and cached[0] == key:
+            return cached[1]
+    flat_indices = torch.arange(total_tokens, device=device)
+    gather_indices = (
+        flat_indices % cp_size
+    ) * physical_rank_len + flat_indices // cp_size
+    if cache_on:
+        metadata.global_order_index = (key, gather_indices)
+    return gather_indices
 
 
 def is_interleave_extend(forward_batch):
@@ -286,32 +411,18 @@ class InterleaveCPStrategy(ContextParallelStrategy):
     def gather_kv_cache(
         self, x: Any, forward_batch, stream: Optional[Any] = None
     ) -> Any:
-        return self._gather_interleaved_tensor(x, forward_batch)
+        return self._gather_interleaved_tensor(x, forward_batch, gather_kv=True)
 
-    def _gather_interleaved_tensor(self, x: Any, forward_batch) -> Any:
+    def _gather_interleaved_tensor(
+        self, x: Any, forward_batch, *, gather_kv: bool = False
+    ) -> Any:
         metadata = getattr(forward_batch, "attn_cp_metadata", None)
         if metadata is None:
             raise RuntimeError("Interleave CP gather requires attn_cp_metadata.")
 
-        total_tokens = int(metadata.total_seq_lens)
-        if total_tokens < 0:
-            raise RuntimeError(
-                f"Invalid interleave CP total_seq_lens={total_tokens}; expected >= 0."
-            )
-
-        logical_rank_lens = (
-            metadata.per_rank_logical_token or metadata.per_rank_actual_token
+        local_logical_len, physical_rank_len = interleave_gather_layout(
+            metadata, cp_rank=self.cp_rank, cp_size=self.cp_size, local_rows=x.shape[0]
         )
-        local_logical_len = logical_rank_lens[self.cp_rank]
-        if x.shape[0] < local_logical_len:
-            raise RuntimeError(
-                "Interleave CP gather received an unexpected local token count: "
-                f"rank={self.cp_rank}, got={x.shape[0]}, "
-                f"expected_at_least={local_logical_len}, "
-                f"total={total_tokens}, cp_size={self.cp_size}."
-            )
-
-        physical_rank_len = max(metadata.per_rank_actual_token)
         if physical_rank_len == 0:
             return x.new_empty((0, *x.shape[1:]))
 
@@ -327,32 +438,19 @@ class InterleaveCPStrategy(ContextParallelStrategy):
             get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()
         ):
             gathered = x.new_empty((self.cp_size * physical_rank_len, *x.shape[1:]))
-        attn_cp_all_gather_into_tensor(gathered, padded_x.contiguous())
-
-        if metadata.gather_index is not None:
-            return gathered.index_select(0, metadata.gather_index)
-
-        # Equal per-rank lengths: one interleave copy restores the original
-        # token order; cheaper than the index_select fallback below.
-        actual = metadata.per_rank_actual_token
-        if total_tokens == self.cp_size * physical_rank_len and all(
-            int(n) == physical_rank_len for n in actual
-        ):
-            if _use_interleave_rows(gathered):
-                from sglang.kernels.ops.memory.interleave_rows import interleave_rows
-
-                return interleave_rows(gathered, self.cp_size, total_tokens)
-            return (
-                gathered.view(self.cp_size, physical_rank_len, *x.shape[1:])
-                .transpose(0, 1)
-                .reshape(total_tokens, *x.shape[1:])
+        shard = padded_x.contiguous()
+        if gather_kv and metadata.tail_pull_max_bytes:
+            attn_cp_all_gather_into_tensor(
+                gathered, shard, tail_pull_max_bytes=metadata.tail_pull_max_bytes
             )
-
-        flat_indices = torch.arange(total_tokens, device=x.device)
-        gather_indices = (
-            flat_indices % self.cp_size
-        ) * physical_rank_len + flat_indices // self.cp_size
-        return gathered.index_select(0, gather_indices)
+        else:
+            attn_cp_all_gather_into_tensor(gathered, shard)
+        return interleave_global_order(
+            gathered,
+            metadata,
+            cp_size=self.cp_size,
+            physical_rank_len=physical_rank_len,
+        )
 
     def get_supported_attention_backend(self):
         return [CPAttentionBackendKind.DSA]

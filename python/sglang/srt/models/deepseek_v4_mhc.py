@@ -70,6 +70,9 @@ from sglang.srt.models.deepseek_v2 import MoEOutput
 from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_xpu
 
+if TYPE_CHECKING:
+    from sglang.srt.layers.communication.dp_moe_scatter_mhc import MoeScatteredSlots
+
 _is_gfx95_supported = is_gfx95_supported()
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -1198,6 +1201,122 @@ def _sm90_decode_post_folds(
     )
 
 
+def _post_scattered_slots(
+    hc: HcSubLayer,
+    out: MoeScatteredSlots,
+    residual: torch.Tensor,
+    coefficients: HcTriplet,
+    next: Optional[HcNextBoundary],
+) -> Optional[HcState]:
+    """The post of a scattered MoE output in the launch that sums its slots, where
+    `_post_fusion` on the sum would run the kernel that launch repeats; else None."""
+    from sglang.kernels.ops.communication.moe_scatter_mhc_decode import (
+        mhc_post_combine_norm_decode_slots,
+        mhc_post_slots8,
+    )
+    from sglang.kernels.ops.layernorm.mhc_post_combine import (
+        can_use_mhc_post_combine,
+    )
+    from sglang.srt.layers.communication.cp_prefill_symm import CpMoeScatteredSlots
+
+    out.check_current()
+    cfg = hc.cfg
+    pre, post_mix, comb = coefficients
+    if isinstance(out, CpMoeScatteredSlots):
+        from sglang.kernels.ops.layernorm.mhc_post_combine import mhc_post_cp8_slots
+        from sglang.kernels.ops.layernorm.mhc_post_combine_norm import (
+            can_use_mhc_post_combine_norm,
+            mhc_post_combine_norm_cp8_slots,
+        )
+
+        y = out.slots[0, : out.live_rows]
+        if (
+            cfg.sm90 is None
+            or not cfg.pre_from_prev
+            or cfg.mult != 4
+            or cfg.hidden != 5120
+            or not can_use_mhc_post_combine(y, residual, post_mix, comb, pre)
+        ):
+            return None
+        norm = next.norm if next is not None else None
+        if (
+            norm is not None
+            and _sm90_norm_folds(norm, y.shape[0], cfg.sm90.post_combine_norm_min)
+            and can_use_mhc_post_combine_norm(
+                y, residual, post_mix, comb, pre, norm.weight
+            )
+        ):
+            updated, normed = mhc_post_combine_norm_cp8_slots(
+                out.slots,
+                residual,
+                post_mix,
+                comb,
+                pre,
+                norm.weight,
+                norm.variance_epsilon,
+            )
+            return HcState(updated, pre, HcNormed(normed))
+        updated, combined = mhc_post_cp8_slots(
+            out.slots, residual, post_mix, comb, pre, combine=next is not None
+        )
+        return HcState(
+            updated, pre, HcCombined(combined) if combined is not None else None
+        )
+    # Slot 0 has the shape, dtype and alignment of the summed rows the gates read.
+    y = out.slots[0]
+    if (
+        cfg.sm90 is None
+        or envs.SGLANG_OPT_USE_FLASHINFER_MHC.get()
+        or not envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()
+        or not can_use_mhc_post_combine(y, residual, post_mix, comb, pre)
+        # The slot kernels assert these instead of declining.
+        or y.data_ptr() % 16 != 0
+        or residual.data_ptr() % 16 != 0
+        or not out.local_shared_fuses()
+    ):
+        return None
+    if next is None:
+        # `post` runs mhc_post_split_h on exactly these rows.
+        if not (
+            cfg.pre_from_prev
+            and get_platform().is_sm90
+            and cfg.mult == 4
+            and cfg.hidden == 5120
+            and (
+                1 <= y.shape[0] <= 64
+                or _fits_sm90_split_h(cfg, y, residual, post_mix, comb)
+            )
+        ):
+            return None
+        # The gates take a contiguous [M, 4, 1] post; the kernel reads [M, 4].
+        updated = mhc_post_slots8(
+            out.slots,
+            residual,
+            post_mix.view(y.shape[0], 4),
+            comb,
+            local_shared=out.local_shared,
+        )
+        return HcState(updated, pre)
+    # Declines a [M, 4, 1] post: the unfused post would not run this kernel on it.
+    if not _sm90_decode_post_folds(cfg, y, residual, coefficients, next.norm):
+        return None
+    block32_quant = next.accepts_block32_ue8m0 and not next.extend
+    updated, normalized, q, scale = mhc_post_combine_norm_decode_slots(
+        out.slots,
+        residual,
+        post_mix,
+        comb,
+        pre,
+        next.norm.weight,
+        next.norm.variance_epsilon,
+        block32_quant=block32_quant,
+        local_shared=out.local_shared,
+    )
+    if block32_quant:
+        return HcState(updated, pre, HcQuantized(normalized, (q, scale)))
+    return HcState(updated, pre, HcNormed(normalized))
+
+
 def _post_fusion_sm90(
     cfg: HcConfig,
     y: torch.Tensor,
@@ -1288,7 +1407,7 @@ def run_attn_post(
 
 def run_moe_post(
     hc: HcSubLayer,
-    out: Union[torch.Tensor, MoEOutput],
+    out: Union[torch.Tensor, MoEOutput, MoeScatteredSlots],
     residual: torch.Tensor,
     *,
     stats_stream: Optional[torch.cuda.Stream],
@@ -1298,12 +1417,20 @@ def run_moe_post(
 ) -> HcState:
     """The MoE post. A deferred finalize the push plane can carry rides the
     collective kernel (finalize + shared add + all-reduce, quantizing ``next``'s
-    input when a boundary is given); anything else is finalized here and takes
-    the plain post."""
+    input when a boundary is given); scattered slots are summed by the post
+    kernel that reads them; anything else is finalized here and takes the plain
+    post."""
+    from sglang.srt.layers.communication.dp_moe_scatter_mhc import MoeScatteredSlots
     from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
         can_fuse_all_reduce,
     )
 
+    if isinstance(out, MoeScatteredSlots):
+        coefficients = _compute_triplet(hc, residual, stats_stream, precomputed)
+        state = _post_scattered_slots(hc, out, residual, coefficients, next)
+        if state is not None:
+            return state
+        return _post_fusion(hc, out.complete(), residual, coefficients, next)
     if (
         isinstance(out, MoEOutput)
         and is_deferred_finalize(out.routed)

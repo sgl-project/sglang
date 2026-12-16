@@ -3,8 +3,10 @@ from __future__ import annotations
 import functools
 import logging
 import os
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import IntEnum, auto
-from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 import triton
@@ -34,11 +36,13 @@ from sglang.srt.runtime_context import (
     derive_attention_ranks,
     derive_attn_tp_size,
     get_device,
+    get_disagg,
     get_exec,
     get_flags,
     get_forward,
     get_parallel,
     get_resources,
+    get_schedule,
     get_spec,
     get_stream,
 )
@@ -306,7 +310,20 @@ class _DpGatheredBufferWrapper:
 
     @classmethod
     def get_global_dp_buffer(cls, group: GroupCoordinator) -> torch.Tensor:
+        """MAX_LEN multicast scratch is borrowed until the next gather."""
         dp = get_flags().dp
+        if cls._dp_max_padding and not torch.compiler.is_compiling():
+            buf0 = _dp_multimem_buffer(group.ca_comm, "ag")
+            if (
+                buf0 is not None
+                and 0 < cls._global_dp_buffer_len <= buf0.tensor.shape[0]
+                and dp.buffer_hidden_size == buf0.tensor.shape[1]
+                and dp.buffer_dtype == buf0.tensor.dtype
+                and _nvlink_dp_comm() is group.ca_comm
+            ):
+                buf = _next_dp_ag_multimem_buffer(group.ca_comm)
+                assert buf is not None
+                return buf.tensor[: cls._global_dp_buffer_len]
         with use_symmetric_memory(group, disabled=not cls._dp_max_padding):
             buffer = torch.empty(
                 (cls._global_dp_buffer_len, dp.buffer_hidden_size),
@@ -554,6 +571,7 @@ def init_dp_gathered_buffer(model_config: ModelConfig):
         dtype=model_config.dtype,
         device=torch.device(get_device().device),
     )
+    _init_dp_multimem(model_config)
 
 
 def is_dp_attention_enabled() -> bool:
@@ -779,11 +797,1032 @@ def _dp_gather_via_all_reduce(
         global_tokens[:] = tensor_model_parallel_all_reduce(global_tokens)
 
 
+class _MultimemBuffer(NamedTuple):
+    tensor: torch.Tensor
+    base_ptr: int
+    mc_ptr: int
+    num_unroll: int
+    num_blocks_hint: int
+    handle: object = None  # Own the rendezvous mapping for every captured graph.
+    use_1bar: bool = True
+    live_prefix: bool = False
+
+    def overlaps(self, t: torch.Tensor) -> bool:
+        ptr = t.data_ptr()
+        return (
+            ptr < self.base_ptr + self.tensor.nbytes and self.base_ptr < ptr + t.nbytes
+        )
+
+
+def _dp_multimem_ag_enabled() -> bool:
+    return os.environ.get("SGLANG_OPT_DSV41_NVLINK_MULTIMEM_AG", "1") != "0"
+
+
+def _alloc_dp_multimem(
+    group: GroupCoordinator,
+    shape: tuple[int, int],
+    dtype: torch.dtype,
+    unroll: int,
+    blocks: int,
+    use_1bar: bool = True,
+    live_prefix: bool = False,
+) -> _MultimemBuffer | None:
+    from sglang.srt.distributed.device_communicators.symm_workspace import _on_all_ranks
+
+    # Allocation is local. Vote before entering rendezvous so a local OOM or
+    # missing allocator cannot strand the other ranks in that collective.
+    tensor = None
+    try:
+        from torch._C._distributed_c10d import _SymmetricMemory
+
+        with torch.inference_mode(False):
+            tensor = _SymmetricMemory.empty_strided_p2p(
+                shape, [shape[1], 1], dtype, group.device, group.cpu_group.group_name
+            )
+            if live_prefix:
+                # Dense gate/quant kernels can read inactive rows. Initialize
+                # the persistent slot before any peer can publish into it.
+                tensor.zero_()
+                torch.cuda.current_stream(tensor.device).synchronize()
+    except (ImportError, RuntimeError, AttributeError, TypeError) as exc:
+        tensor = None
+        logger.warning("DP multicast allocation unavailable: %s", exc)
+    if not _on_all_ranks(group.cpu_group, tensor is not None):
+        return None
+    mc_ptr = 0
+    try:
+        handle = _SymmetricMemory.rendezvous(tensor)
+        mc_ptr = int(handle.multicast_ptr or 0)
+    except (RuntimeError, AttributeError, TypeError) as exc:
+        logger.warning("DP multicast mapping unavailable: %s", exc)
+    if not _on_all_ranks(
+        group.cpu_group,
+        mc_ptr != 0 and mc_ptr % 16 == 0 and tensor.data_ptr() % 16 == 0,
+    ):
+        return None
+    return _MultimemBuffer(
+        tensor, tensor.data_ptr(), mc_ptr, unroll, blocks, handle, use_1bar, live_prefix
+    )
+
+
+def _init_dp_multimem(model_config: ModelConfig) -> None:
+    parallel = get_parallel()
+    if not (1 < parallel.tp_size == parallel.attn_dp_size):
+        return
+    # init_layer_runtime publishes the SM90 flags just *after* this hook.
+    from sglang.srt.layers.dsv41_sm90 import resolve_dsv41_sm90_from_env
+
+    disagg = get_disagg()
+    selection = resolve_dsv41_sm90_from_env(
+        model_config=model_config,
+        disaggregation_mode=disagg.disaggregation_mode,
+        encoder_only=disagg.encoder_only,
+        attn_dp_size=parallel.attn_dp_size,
+    )
+    if selection.role not in ("decode", "mix") or "decode" not in selection.subsystems:
+        return
+    group = parallel.tp_group
+    ca_comm = group.ca_comm
+    from sglang.srt.distributed.device_communicators.symm_workspace import _on_all_ranks
+
+    if not _on_all_ranks(
+        group.cpu_group,
+        isinstance(ca_comm, CustomAllReduceV2) and ca_comm.has_pull_multicast,
+    ):
+        return
+    from sglang.kernels.ops.communication import nvlink_comm
+
+    graph = get_exec().graph.cuda_graph_config
+    # max_running_requests is global, decode graph buckets are per DP rank.
+    max_local_bs = max(
+        1, (get_schedule().max_running_requests or 0) // group.world_size
+    )
+    if graph is not None:
+        max_local_bs = max(
+            max_local_bs, graph.decode.max_bs or 0, max(graph.decode.bs or [0])
+        )
+    rows = (
+        max_local_bs * group.world_size * (get_spec().speculative_num_draft_tokens or 1)
+    )
+    shape = (rows, model_config.hidden_size)
+    dtype = model_config.dtype
+    ag_1bar_raw = os.environ.get("SGLANG_OPT_DSV41_NVLINK_AG_1BAR", "1")
+    plans = (
+        [
+            (
+                "ag",
+                os.environ.get("SGLANG_NVLINK_AG_UNROLL", "2"),
+                os.environ.get("SGLANG_NVLINK_AG_BLOCKS", "8"),
+            )
+        ]
+        if _dp_multimem_ag_enabled()
+        else []
+    )
+    # A different grid width or barrier count would leave McBarrier mismatched.
+    # Check all flags and raw overrides before branching or parsing on any rank.
+    topk_2plane_ag_flag = bool(envs.SGLANG_OPT_DSV41_DP_TOPK_2PLANE_AG.get())
+    topk_3plane_ag_flag = (
+        os.environ.get("SGLANG_OPT_DSV41_DP_TOPK_3PLANE_AG", "").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    topk_3plane_live_prefix_flag = (
+        os.environ.get("SGLANG_OPT_DSV41_DP_TOPK_3PLANE_LIVE_PREFIX_AG", "")
+        .strip()
+        .lower()
+        in ("1", "true", "yes", "on")
+    )
+    hf_cfg = getattr(model_config, "hf_config", None)
+    hf_text = getattr(model_config, "hf_text_config", None)
+    num_experts_per_tok = int(
+        getattr(hf_text, "num_experts_per_tok", 0)
+        or getattr(model_config, "num_experts_per_tok", 0)
+        or 8
+    )
+    dspark_experts_per_tok = int(
+        getattr(hf_cfg, "dspark_num_experts_per_tok", 0)
+        or getattr(hf_text, "dspark_num_experts_per_tok", 0)
+        or 0
+    )
+    n_shared = int(
+        getattr(hf_text, "n_shared_experts", 0)
+        or getattr(model_config, "n_shared_experts", 0)
+        or 0
+    )
+    topk_plane_cols = max(num_experts_per_tok + n_shared, dspark_experts_per_tok, 8)
+    # Two 16B-aligned contiguous planes per slot (ids + weights); size for up to
+    # 8B ids + 4B weights so int32/int64 ids and fp32/bf16 weights always fit.
+    topk_slot_bytes = ceil_align(rows * topk_plane_cols * 8, 16) + ceil_align(
+        rows * topk_plane_cols * 4, 16
+    )
+    fused_scatter = bool(envs.SGLANG_OPT_DSV41_DECODE_FUSED_MOE_SCATTER_MHC.get())
+    shared_tp1_flag = bool(envs.SGLANG_SHARED_EXPERT_TP1.get())
+    shared_local_flag = get_bool_env_var("SGLANG_DP_SHARED_EXPERT_LOCAL")
+    # The scatter's per-forward gate reads these through the MoE output's type
+    # (HummingDeferredMulSum or a tensor) and the local shared expert; a rank
+    # disagreeing would skip the scatter its peers wait on.
+    scatter_moe_modes = (
+        envs.SGLANG_HUMMING_MOE_GEMM_TYPE.get().lower() == "grouped",
+        shared_tp1_flag,
+        shared_local_flag,
+        "dp_local_router" in selection.lossy,
+        "moe" in selection.subsystems,
+    )
+    pad_rows_enabled = bool(dp_moe_pad_rows_enabled())
+    live_prefix_ag = (
+        envs.SGLANG_OPT_DSV41_NVLINK_LIVE_PREFIX_AG.get()
+        and dtype == torch.bfloat16
+        and pad_rows_enabled
+        and (not topk_3plane_ag_flag or topk_3plane_live_prefix_flag)
+    )
+    exec_cfg = get_exec()
+    if (
+        getattr(exec_cfg, "moe", None) is not None
+        and getattr(exec_cfg, "features", None) is not None
+    ):
+        from sglang.srt.layers.moe.topk import dp_route_observes_pad_rows
+
+        route_observes_pad_rows = bool(dp_route_observes_pad_rows())
+    else:
+        route_observes_pad_rows = False
+    fuse_pad_sentinels_flag = bool(envs.SGLANG_OPT_DSV41_FUSE_PAD_SENTINELS.get())
+    fused_hash_topk_flag = bool(envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.get())
+    fuse_pad_sentinels_modes = (
+        fuse_pad_sentinels_flag,
+        pad_rows_enabled,
+        fused_hash_topk_flag,
+        route_observes_pad_rows,
+    )
+    # A rank routing the draft MoE locally gathers different planes from its
+    # peers; disagreeing here would deadlock in the first mismatched collective.
+    # It sits before the trailing plane flags, which callers index from the end.
+    draft_dp_local_router_flag = bool(envs.SGLANG_OPT_DSV41_DRAFT_DP_LOCAL_ROUTER.get())
+    config = (
+        shape,
+        dtype,
+        plans,
+        ca_comm.config.num_pull_blocks,
+        ag_1bar_raw,
+        fused_scatter,
+        scatter_moe_modes,
+        draft_dp_local_router_flag,
+        live_prefix_ag,
+        topk_3plane_live_prefix_flag,
+        topk_3plane_ag_flag,
+        topk_2plane_ag_flag,
+        topk_slot_bytes,
+        fuse_pad_sentinels_modes,
+    )
+    configs = [None] * group.world_size
+    torch.distributed.all_gather_object(configs, config, group=group.cpu_group)
+    if any(peer != config for peer in configs):
+        raise ValueError(
+            "DP multicast shape, dtype and launch settings must match across TP ranks"
+        )
+    get_resources().buffers[("dp_fuse_pad_sentinels_agreed", ca_comm)] = (
+        fuse_pad_sentinels_flag and pad_rows_enabled and not route_observes_pad_rows
+    )
+    if (
+        dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or shape[1] * dtype.itemsize % 16
+    ):
+        return
+    ag_use_1bar = ag_1bar_raw != "0"
+    for op, unroll, blocks in plans:
+        unroll, blocks = int(unroll), int(blocks)
+        if unroll not in (1, 2, 4) or not 0 <= blocks <= 0xFFFFFFFF:
+            raise ValueError(
+                f"Invalid DP multicast {op} unroll={unroll}, blocks={blocks}"
+            )
+        use_1bar = ag_use_1bar if op == "ag" else False
+        live_prefix = op == "ag" and live_prefix_ag
+        buf = _alloc_dp_multimem(group, shape, dtype, unroll, blocks, use_1bar, live_prefix)
+        if buf is not None:
+            # Compile JIT outside capture; workspace finalization happens at
+            # base_runner._finalize_symm_workspaces() after all leases register.
+            nvlink_comm.prepare_pull(dtype, unroll)
+            if live_prefix:
+                nvlink_comm.prepare_live_prefix_pull(unroll)
+            get_resources().buffers[(f"dp_multimem_{op}", ca_comm)] = buf
+            if op == "ag":
+                alt = _alloc_dp_multimem(
+                    group, shape, dtype, unroll, blocks, use_1bar, live_prefix
+                )
+                if alt is not None:
+                    get_resources().buffers[("dp_multimem_ag_alt", ca_comm)] = alt
+                topk_2plane_ready = False
+                topk_3plane_ready = False
+                if (
+                    (topk_2plane_ag_flag or topk_3plane_ag_flag)
+                    and use_1bar
+                    and alt is not None
+                    and topk_slot_bytes > 0
+                ):
+                    topk_shape = (topk_slot_bytes // 16, 16)
+                    topk_buf = _alloc_dp_multimem(
+                        group, topk_shape, torch.uint8, unroll, blocks, use_1bar=True
+                    )
+                    if topk_buf is not None:
+                        topk_alt = _alloc_dp_multimem(
+                            group,
+                            topk_shape,
+                            torch.uint8,
+                            unroll,
+                            blocks,
+                            use_1bar=True,
+                        )
+                        if topk_alt is not None:
+                            nvlink_comm.prepare_planes_pull(unroll)
+                            get_resources().buffers[("dp_multimem_topk", ca_comm)] = (
+                                topk_buf
+                            )
+                            get_resources().buffers[
+                                ("dp_multimem_topk_alt", ca_comm)
+                            ] = topk_alt
+                            topk_2plane_ready = topk_2plane_ag_flag
+                            topk_3plane_ready = topk_3plane_ag_flag
+                get_resources().buffers[("dp_topk_2plane_ag_agreed", ca_comm)] = (
+                    topk_2plane_ready
+                )
+                get_resources().buffers[("dp_topk_3plane_ag_agreed", ca_comm)] = (
+                    topk_3plane_ready
+                )
+                get_resources().buffers[
+                    ("dp_topk_3plane_live_prefix_ag_agreed", ca_comm)
+                ] = bool(
+                    topk_3plane_ready
+                    and live_prefix_ag
+                    and topk_3plane_live_prefix_flag
+                )
+    if fused_scatter:
+        from sglang.srt.layers.communication.dp_moe_scatter_mhc import (
+            init_dp_moe_scatter,
+        )
+
+        init_dp_moe_scatter(
+            group,
+            ca_comm,
+            max_rows=rows // group.world_size,
+            hidden=shape[1],
+            dtype=dtype,
+        )
+
+
+def _dp_multimem_buffer(ca_comm, op: str) -> _MultimemBuffer | None:
+    if ca_comm is None:
+        return None
+    buf = get_resources().buffers.get((f"dp_multimem_{op}", ca_comm))
+    # Protocol enablement was agreed across all ranks during _init_dp_multimem;
+    # do not re-read os.environ on the hot path so ranks cannot diverge later.
+    if buf is not None and buf.mc_ptr and ca_comm.has_pull_multicast:
+        return buf
+    return None
+
+
+def _next_dp_ag_multimem_buffer(ca_comm) -> _MultimemBuffer | None:
+    buf0 = _dp_multimem_buffer(ca_comm, "ag")
+    if buf0 is None:
+        return None
+    buf1 = _dp_multimem_buffer(ca_comm, "ag_alt")
+    if buf1 is None:
+        return buf0
+    buffers = get_resources().buffers
+    parity_key = ("dp_multimem_ag_parity", ca_comm)
+    parity = int(buffers.get(parity_key, 0))
+    buffers[parity_key] = parity ^ 1
+    return buf1 if parity else buf0
+
+
+def _match_dp_ag_multimem_buffer(
+    ca_comm, global_tokens: torch.Tensor
+) -> tuple[_MultimemBuffer | None, bool]:
+    ptr = global_tokens.data_ptr()
+    buf0 = _dp_multimem_buffer(ca_comm, "ag")
+    buf1 = _dp_multimem_buffer(ca_comm, "ag_alt")
+    has_pingpong = buf0 is not None and buf1 is not None
+    if buf0 is not None and ptr == buf0.base_ptr:
+        return buf0, has_pingpong
+    if buf1 is not None and ptr == buf1.base_ptr:
+        return buf1, has_pingpong
+    return None, False
+
+
+def _fits_dp_multimem(
+    buf: _MultimemBuffer, full: torch.Tensor, shard: torch.Tensor, world_size: int
+) -> bool:
+    #Strictly rank-uniform predicates only (never local shard pointer alignment).
+    return (
+        full.ndim == shard.ndim == 2
+        and full.is_contiguous()
+        and shard.is_contiguous()
+        and full.device == shard.device == buf.tensor.device
+        and full.dtype == shard.dtype == buf.tensor.dtype
+        and full.shape[1] == shard.shape[1] == buf.tensor.shape[1]
+        and full.shape[1] * full.element_size() % 16 == 0
+        and 0 < shard.shape[0] * world_size == full.shape[0] <= buf.tensor.shape[0]
+    )
+
+
+def _nvlink_dp_comm():
+    """The TP group's custom all-reduce v2 when the DeepSeek-V4.1 decode role
+    carries the DP MoE gather / combine over its NVLink pull plane (one NVLink
+    clique, tp_size == attn_dp_size), else None. Rank-uniform."""
+    from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, dsv41_sm90_role
+    from sglang.srt.layers.moe.utils import is_tbo_enabled
+
+    if not (dsv41_sm90_on("decode") and dsv41_sm90_role() in ("decode", "mix")):
+        return None
+    # TBO issues these collectives on its own comm stream, concurrently with the
+    # compute stream's all-reduces on the same pull-plane semaphores.
+    if torch.compiler.is_compiling() or world_dp_gather_enabled() or is_tbo_enabled():
+        return None
+    parallel = get_parallel()
+    if not (1 < parallel.tp_size == parallel.attn_dp_size):
+        return None
+    ca_comm = parallel.tp_group.ca_comm
+    if not isinstance(ca_comm, CustomAllReduceV2) or ca_comm.disabled:
+        return None
+    return ca_comm
+
+
+def use_nvlink_dp_reduce_scatter() -> bool:
+    """Whether ``dp_reduce_scatter_tensor`` reduce-scatters a combine input shaped
+    like this forward's global DP buffer over NVLink. Rank-uniform (shape, dtype
+    and capture state only), so callers may skip the MoE all-reduce on it."""
+    ca_comm = _nvlink_dp_comm()
+    if ca_comm is None:
+        return False
+    return ca_comm.can_reduce_scatter_input(
+        numel=get_global_dp_buffer_len() * get_dp_hidden_size(), dtype=get_dp_dtype()
+    )
+
+
+def _try_nvlink_dp_all_gather(
+    global_tokens: torch.Tensor,
+    local_tokens: torch.Tensor,
+    *,
+    release_guarded: bool = False,
+    moe_live_rows: torch.Tensor | None = None,
+) -> bool:
+    ca_comm = _nvlink_dp_comm()
+    if ca_comm is None:
+        return False
+    buf, has_pingpong = _match_dp_ag_multimem_buffer(ca_comm, global_tokens)
+    if buf is not None and _fits_dp_multimem(
+        buf, global_tokens, local_tokens, ca_comm.world_size
+    ):
+        from sglang.kernels.ops.communication import nvlink_comm
+
+        # Peers never dereference local_tokens. Only the persistent destination
+        # needs a multicast alias, including during capture and replay.
+        buf0 = _dp_multimem_buffer(ca_comm, "ag")
+        buf1 = _dp_multimem_buffer(ca_comm, "ag_alt")
+        if (
+            local_tokens.data_ptr() % 16 != 0
+            or (buf0 is not None and buf0.overlaps(local_tokens))
+            or (buf1 is not None and buf1.overlaps(local_tokens))
+        ):
+            # Clone to 16B-aligned storage or preserve slice before peers overwrite.
+            local_tokens = local_tokens.clone()
+        use_1bar = release_guarded and has_pingpong and buf.use_1bar
+        if (
+            buf.live_prefix
+            and moe_live_rows is not None
+            and moe_live_rows.shape == (ca_comm.world_size,)
+            and moe_live_rows.is_contiguous()
+            and moe_live_rows.dtype == torch.int32
+            and moe_live_rows.device == local_tokens.device
+        ):
+            nvlink_comm.all_gather_live_prefix(
+                ca_comm.obj,
+                local_tokens,
+                global_tokens,
+                moe_live_rows,
+                out_mc_ptr=buf.mc_ptr,
+                num_unroll=buf.num_unroll,
+                num_blocks_hint=buf.num_blocks_hint,
+                skip_entry_barrier=use_1bar,
+            )
+            return True
+        fn = (
+            nvlink_comm.all_gather_pull_1bar
+            if use_1bar
+            else nvlink_comm.all_gather_pull
+        )
+        fn(
+            ca_comm.obj,
+            local_tokens,
+            global_tokens,
+            out_mc_ptr=buf.mc_ptr,
+            num_unroll=buf.num_unroll,
+            num_blocks_hint=buf.num_blocks_hint,
+        )
+        return True
+    if not ca_comm.can_all_gather(local_tokens, global_tokens):
+        return False
+    ca_comm.all_gather(local_tokens, global_tokens)
+    return True
+
+
+_RAW_BYTE_PULL_DTYPES = (
+    torch.int64,
+    torch.int32,
+    torch.int16,
+    torch.uint8,
+    torch.int8,
+)
+_NVLINK_RAW_PAD_BUFS: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _nvlink_raw_pad_buffer(
+    ca_comm: CustomAllReduceV2, device: torch.device, pad_shard_bytes: int
+) -> torch.Tensor:
+    """Persistent 16B-aligned staging buffer for odd-M raw-byte NVLink pull.
+    Keeps a stable data_ptr across CUDA Graph capture/replay instead of
+    registering ephemeral graph-pool allocations in ``ca_comm._peer_ptr_table``."""
+    key = (id(ca_comm), pad_shard_bytes)
+    buf = _NVLINK_RAW_PAD_BUFS.get(key)
+    if buf is None or buf.device != device or buf.numel() < pad_shard_bytes:
+        buf = torch.empty((pad_shard_bytes,), dtype=torch.uint8, device=device)
+        _NVLINK_RAW_PAD_BUFS[key] = buf
+    return buf
+
+
+def _try_nvlink_dp_all_gather_raw_bytes(
+    global_tokens: torch.Tensor,
+    local_tokens: torch.Tensor,
+) -> bool:
+    """Route contiguous integer/byte DP all-gather (e.g. int64 ``input_ids_global``)
+    over the NVLink pull plane as raw 16-byte bf16 vectors instead of falling back
+    to NCCL Ring. Pads non-16B-multiple shards (e.g. odd ``M_local``) rank-uniformly
+    to a 16B boundary before gathering and copies each rank's exact prefix back.
+    Bitwise exact for arbitrary bit patterns; rank-uniform decision; graph-safe.
+    """
+    ca_comm = _nvlink_dp_comm()
+    if ca_comm is None:
+        return False
+    if (
+        local_tokens.dtype not in _RAW_BYTE_PULL_DTYPES
+        or local_tokens.dtype != global_tokens.dtype
+        or not _cp_pull_devices_match(ca_comm, global_tokens, local_tokens)
+        or not (local_tokens.is_contiguous() and global_tokens.is_contiguous())
+    ):
+        return False
+    world = ca_comm.world_size
+    shard_elems = local_tokens.numel()
+    if shard_elems <= 0 or shard_elems * world != global_tokens.numel():
+        return False
+    elem_bytes = local_tokens.element_size()
+    shard_bytes = shard_elems * elem_bytes
+
+    if shard_bytes % 16 == 0:
+        # Decide on meta shapes so rank-local pointer alignment never diverges ranks.
+        if not ca_comm.can_all_gather(
+            _bf16_meta(local_tokens), _bf16_meta(global_tokens)
+        ):
+            return False
+        with _cp_pull_order(ca_comm, local_tokens.is_cuda):
+            stage_in = local_tokens.data_ptr() % 16 != 0 or _overlaps(
+                local_tokens, global_tokens
+            )
+            if stage_in:
+                src = _nvlink_raw_pad_buffer(
+                    ca_comm, local_tokens.device, shard_bytes
+                ).view(local_tokens.dtype)[:shard_elems]
+                src.copy_(local_tokens.reshape(-1))
+            else:
+                src = local_tokens
+            stage_out = global_tokens.data_ptr() % 16 != 0
+            dst = torch.empty_like(global_tokens) if stage_out else global_tokens
+            ca_comm.all_gather(
+                src.reshape(-1).view(torch.bfloat16),
+                dst.reshape(-1).view(torch.bfloat16),
+            )
+            if stage_out:
+                global_tokens.copy_(dst)
+        return True
+
+    pad_shard_bytes = ceil_align(shard_bytes, 16)
+    pad_bf16_elems = pad_shard_bytes // 2
+    if not ca_comm.can_all_gather(
+        torch.empty(pad_bf16_elems, dtype=torch.bfloat16, device="meta"),
+        torch.empty(pad_bf16_elems * world, dtype=torch.bfloat16, device="meta"),
+    ):
+        return False
+    pad_elems = pad_shard_bytes // elem_bytes
+    with _cp_pull_order(ca_comm, local_tokens.is_cuda):
+        local_pad = _nvlink_raw_pad_buffer(
+            ca_comm, local_tokens.device, pad_shard_bytes
+        ).view(local_tokens.dtype)[:pad_elems]
+        local_pad[:shard_elems].copy_(local_tokens.reshape(-1))
+        global_pad = torch.empty(
+            (world, pad_elems), dtype=global_tokens.dtype, device=global_tokens.device
+        )
+        ca_comm.all_gather(
+            local_pad.view(torch.bfloat16),
+            global_pad.reshape(-1).view(torch.bfloat16),
+        )
+        global_tokens.reshape(world, shard_elems).copy_(global_pad[:, :shard_elems])
+    return True
+
+
+def dp_all_gather_rows(
+    global_rows: torch.Tensor,
+    local_rows: torch.Tensor,
+    *,
+    release_guarded: bool = False,
+) -> None:
+    """All-gather ``local_rows`` over the TP group, rank-major."""
+    # The NVLink pull path inspects storage addresses. Dynamo traces the group
+    # collective directly, before either input or output alignment is inspected.
+    if torch.compiler.is_compiling():
+        get_parallel().tp_group.all_gather_into_tensor(global_rows, local_rows)
+        return
+
+    # PullCollectiveKernel::all_gather copies raw 16B vectors without arithmetic;
+    # viewing int32 packed top-k rows as bf16 uses NVLink pull instead of NCCL.
+    # Predicate is strictly rank-uniform; unaligned views are staged rank-locally.
+    if (
+        local_rows.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        and local_rows.dtype == global_rows.dtype
+        and local_rows.element_size() % 2 == 0
+        and local_rows.is_contiguous()
+        and global_rows.is_contiguous()
+    ):
+        local_bf16 = (
+            local_rows.clone() if local_rows.data_ptr() % 16 != 0 else local_rows
+        ).reshape(-1).view(torch.bfloat16)
+        unaligned_out = global_rows.data_ptr() % 16 != 0
+        global_buf = torch.empty_like(global_rows) if unaligned_out else global_rows
+        if _try_nvlink_dp_all_gather(
+            global_buf.reshape(-1).view(torch.bfloat16),
+            local_bf16,
+            release_guarded=release_guarded,
+        ):
+            if unaligned_out:
+                global_rows.copy_(global_buf)
+            return
+    if not _try_nvlink_dp_all_gather(
+        global_rows, local_rows, release_guarded=release_guarded
+    ) and not (
+        envs.SGLANG_OPT_DSV41_FAST_INPUT_IDS_AG.get()
+        and _try_nvlink_dp_all_gather_raw_bytes(global_rows, local_rows)
+    ):
+        get_parallel().tp_group.all_gather_into_tensor(global_rows, local_rows)
+
+
+class Topk2PlaneLayout(NamedTuple):
+    """Byte layout of the two contiguous top-k planes inside a multicast slot."""
+
+    ids_offset: int
+    ids_nbytes: int
+    weights_offset: int
+    weights_nbytes: int
+    nbytes: int
+
+
+def topk_2plane_layout(
+    *,
+    gathered_rows: int,
+    cols: int,
+    ids_elem_bytes: int,
+    weights_elem_bytes: int,
+) -> Topk2PlaneLayout:
+    """Plane offsets for ``gathered_rows`` rows of ``cols`` ids and weights, each
+    plane contiguous and 16B aligned inside the symmetric multicast slot."""
+    ids_nbytes = gathered_rows * cols * ids_elem_bytes
+    weights_offset = ceil_align(ids_nbytes, 16)
+    weights_nbytes = gathered_rows * cols * weights_elem_bytes
+    return Topk2PlaneLayout(
+        ids_offset=0,
+        ids_nbytes=ids_nbytes,
+        weights_offset=weights_offset,
+        weights_nbytes=weights_nbytes,
+        nbytes=weights_offset + weights_nbytes,
+    )
+
+
+def dp_fuse_pad_sentinels_agreed() -> bool:
+    """Whether TP ranks agreed at ``_init_dp_multimem`` that local fused pad
+    sentinels are active on all ranks.
+
+    Fails closed when ``dp_multimem_ag`` was initialized without consensus or
+    consensus recorded False. Returns True when ``_init_dp_multimem`` was not
+    active for this rank/comm (e.g. non-multimem path or isolated unit tests).
+    """
+    ca_comm = _nvlink_dp_comm()
+    if ca_comm is None:
+        return True
+    agreed = get_resources().buffers.get(("dp_fuse_pad_sentinels_agreed", ca_comm))
+    if agreed is None:
+        return _dp_multimem_buffer(ca_comm, "ag") is None
+    return bool(agreed)
+
+
+def _match_dp_topk_multimem_buffer(
+    ca_comm, ag_global_tokens: torch.Tensor | None
+) -> tuple[_MultimemBuffer, _MultimemBuffer, _MultimemBuffer] | None:
+    """Deterministically couple the top-k multicast slot to this layer's hidden
+    AG slot (``ag`` -> ``topk``, ``ag_alt`` -> ``topk_alt``), eliminating any
+    mutable parity counter that could desync on capture retries.
+
+    Returns ``(selected_buf, topk0, topk1)`` or ``None``.
+    """
+    if ag_global_tokens is None:
+        return None
+    ag_buf, has_pingpong = _match_dp_ag_multimem_buffer(ca_comm, ag_global_tokens)
+    if ag_buf is None or not has_pingpong:
+        return None
+    ag0 = _dp_multimem_buffer(ca_comm, "ag")
+    ag1 = _dp_multimem_buffer(ca_comm, "ag_alt")
+    topk0 = _dp_multimem_buffer(ca_comm, "topk")
+    topk1 = _dp_multimem_buffer(ca_comm, "topk_alt")
+    if ag0 is None or ag1 is None or topk0 is None or topk1 is None:
+        return None
+    if ag_buf is ag0:
+        return topk0, topk0, topk1
+    if ag_buf is ag1:
+        return topk1, topk0, topk1
+    return None
+
+
+def _stage_plane_input(
+    t: torch.Tensor, *bufs: _MultimemBuffer
+) -> torch.Tensor:
+    """Return a contiguous 16B-aligned input disjoint from all destination slots."""
+    if (
+        t.is_contiguous()
+        and t.data_ptr() % 16 == 0
+        and not any(buf.overlaps(t) for buf in bufs)
+    ):
+        return t
+    return t.clone(memory_format=torch.contiguous_format)
+
+
+def _stage_topk_plane_input(
+    t: torch.Tensor, buf0: _MultimemBuffer, buf1: _MultimemBuffer
+) -> torch.Tensor:
+    """Return a contiguous 16B-aligned input disjoint from both ping-pong slots."""
+    return _stage_plane_input(t, buf0, buf1)
+
+
+_DP_3PLANE_LIVE_ROWS: ContextVar[Optional[torch.Tensor]] = ContextVar(
+    "dp_3plane_live_rows", default=None
+)
+_DP_3PLANE_LIVE_ROWS_UNSET = object()
+
+
+@contextmanager
+def scoped_dp_3plane_live_rows(live_rows: Optional[torch.Tensor]):
+    """Bind per-rank live row counts for a nested 3-plane NVLink gather call."""
+    token = _DP_3PLANE_LIVE_ROWS.set(live_rows)
+    try:
+        yield
+    finally:
+        _DP_3PLANE_LIVE_ROWS.reset(token)
+
+
+def dp_topk_3plane_ag_agreed() -> bool:
+    """Whether TP ranks agreed at ``_init_dp_multimem`` to fuse hidden states
+    and (topk_ids, topk_weights) into a single 3-plane 1-barrier NVLink pull."""
+    ca_comm = _nvlink_dp_comm()
+    if ca_comm is None:
+        return False
+    return get_resources().buffers.get(("dp_topk_3plane_ag_agreed", ca_comm)) is True
+
+
+def dp_topk_3plane_live_prefix_ag_agreed() -> bool:
+    """Whether TP ranks agreed at ``_init_dp_multimem`` to truncate plane 0
+    (hidden states) by ``moe_live_rows`` inside the 3-plane 1-barrier pull."""
+    ca_comm = _nvlink_dp_comm()
+    if ca_comm is None:
+        return False
+    return (
+        get_resources().buffers.get(
+            ("dp_topk_3plane_live_prefix_ag_agreed", ca_comm)
+        )
+        is True
+    )
+
+
+def try_dp_all_gather_hidden_topk_3plane(
+    global_hidden: torch.Tensor,
+    local_hidden: torch.Tensor,
+    local_ids: torch.Tensor,
+    local_weights: torch.Tensor,
+    forward_batch: ForwardBatch,
+    *,
+    release_guarded: bool = False,
+    before_launch: Callable[[], None] | None = None,
+    moe_live_rows: torch.Tensor | None | object = _DP_3PLANE_LIVE_ROWS_UNSET,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """All-gather hidden states + (topk_ids, topk_weights) as 3 contiguous
+    planes in a single 1-barrier NVLink multicast pull launch, or return None
+    to fall back to the two-step gather path.
+
+    Gated strictly on the init-time TP consensus flag (no hot-path env reads)
+    and coupled deterministically to ``global_hidden``'s ping-pong AG slot
+    (``ag`` -> ``topk``, ``ag_alt`` -> ``topk_alt``). Every condition that
+    returns ``None`` is rank-uniform; rank-local input alignment, contiguity,
+    or slot overlap is resolved locally via cloning.
+    """
+    if not release_guarded or torch.compiler.is_compiling():
+        return None
+    if (
+        forward_batch.dp_padding_mode is None
+        or not forward_batch.dp_padding_mode.is_max_len()
+    ):
+        return None
+    parallel = get_parallel()
+    if parallel.attn_cp_size != 1 or parallel.attn_tp_size != 1:
+        return None
+    ca_comm = _nvlink_dp_comm()
+    if ca_comm is None:
+        return None
+    if get_resources().buffers.get(("dp_topk_3plane_ag_agreed", ca_comm)) is not True:
+        return None
+    ag0 = _dp_multimem_buffer(ca_comm, "ag")
+    ag1 = _dp_multimem_buffer(ca_comm, "ag_alt")
+    topk0 = _dp_multimem_buffer(ca_comm, "topk")
+    topk1 = _dp_multimem_buffer(ca_comm, "topk_alt")
+    if ag0 is None or ag1 is None or topk0 is None or topk1 is None:
+        return None
+    if not (ag0.use_1bar and ag1.use_1bar and topk0.use_1bar and topk1.use_1bar):
+        return None
+    if (
+        global_hidden.ndim != 2
+        or local_hidden.ndim != 2
+        or not global_hidden.is_contiguous()
+        or global_hidden.device != local_hidden.device
+        or global_hidden.device != ag0.tensor.device
+        or global_hidden.device != ag1.tensor.device
+        or global_hidden.dtype != local_hidden.dtype
+        or global_hidden.dtype != ag0.tensor.dtype
+        or global_hidden.dtype != ag1.tensor.dtype
+        or global_hidden.shape[1] != local_hidden.shape[1]
+        or global_hidden.shape[1] != ag0.tensor.shape[1]
+        or global_hidden.shape[1] != ag1.tensor.shape[1]
+    ):
+        return None
+    local_rows, hidden = local_hidden.shape
+    gathered_rows = global_hidden.shape[0]
+    world = ca_comm.world_size
+    if (
+        local_rows <= 0
+        or hidden <= 0
+        or local_rows * world != gathered_rows
+        or hidden * global_hidden.element_size() % 16 != 0
+    ):
+        return None
+    ptr = global_hidden.data_ptr()
+    hidden_nbytes = global_hidden.nbytes
+    if (
+        ag0.base_ptr <= ptr
+        and ptr + hidden_nbytes <= ag0.base_ptr + ag0.tensor.nbytes
+    ):
+        ag_buf, topk_buf = ag0, topk0
+    elif (
+        ag1.base_ptr <= ptr
+        and ptr + hidden_nbytes <= ag1.base_ptr + ag1.tensor.nbytes
+    ):
+        ag_buf, topk_buf = ag1, topk1
+    else:
+        return None
+    ag_offset = ptr - ag_buf.base_ptr
+    if (
+        ag_offset % 16 != 0
+        or ag_offset + hidden_nbytes > ag0.tensor.nbytes
+        or ag_offset + hidden_nbytes > ag1.tensor.nbytes
+    ):
+        return None
+    if (
+        local_ids.ndim != 2
+        or local_weights.ndim != 2
+        or local_ids.shape != local_weights.shape
+        or local_ids.shape[0] != local_rows
+        or local_ids.device != local_weights.device
+        or local_ids.device != global_hidden.device
+        or local_ids.device != topk0.tensor.device
+        or local_ids.device != topk1.tensor.device
+    ):
+        return None
+    topk = local_ids.shape[1]
+    if topk <= 0:
+        return None
+    if local_ids.dtype not in (
+        torch.int32,
+        torch.int64,
+    ) or local_weights.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        return None
+    ids_slice_bytes = local_rows * topk * local_ids.element_size()
+    weights_slice_bytes = local_rows * topk * local_weights.element_size()
+    if ids_slice_bytes % 4 != 0 or weights_slice_bytes % 4 != 0:
+        return None
+    layout = topk_2plane_layout(
+        gathered_rows=gathered_rows,
+        cols=topk,
+        ids_elem_bytes=local_ids.element_size(),
+        weights_elem_bytes=local_weights.element_size(),
+    )
+    if layout.nbytes > topk0.tensor.nbytes or layout.nbytes > topk1.tensor.nbytes:
+        return None
+
+    from sglang.kernels.ops.communication import nvlink_comm
+
+    # Synchronize producer stream (e.g. alt_stream local router) before staging
+    # or launching the pull so any clone or kernel read observes completed routes.
+    if before_launch is not None:
+        before_launch()
+    _note_dp_gather_in_prefill_graph()
+    hidden_in = _stage_plane_input(local_hidden, ag0, ag1, topk0, topk1)
+    ids_in = _stage_plane_input(local_ids, ag0, ag1, topk0, topk1)
+    weights_in = _stage_plane_input(local_weights, ag0, ag1, topk0, topk1)
+    storage = topk_buf.tensor.view(-1).view(torch.uint8)
+    out_ids = (
+        storage[layout.ids_offset : layout.ids_offset + layout.ids_nbytes]
+        .view(local_ids.dtype)
+        .view(gathered_rows, topk)
+    )
+    out_weights = (
+        storage[layout.weights_offset : layout.weights_offset + layout.weights_nbytes]
+        .view(local_weights.dtype)
+        .view(gathered_rows, topk)
+    )
+    live_rows = (
+        _DP_3PLANE_LIVE_ROWS.get()
+        if moe_live_rows is _DP_3PLANE_LIVE_ROWS_UNSET
+        else moe_live_rows
+    )
+    use_plane0_live_prefix = (
+        get_resources().buffers.get(
+            ("dp_topk_3plane_live_prefix_ag_agreed", ca_comm)
+        )
+        is True
+        and ag_buf.live_prefix
+        and live_rows is not None
+        and live_rows.shape == (world,)
+        and live_rows.is_contiguous()
+        and live_rows.dtype == torch.int32
+        and live_rows.device == global_hidden.device
+        and (global_hidden.shape[1] * global_hidden.element_size()) % 16 == 0
+    )
+    pull_kwargs: dict[str, object] = {
+        "num_unroll": ag_buf.num_unroll,
+        "num_blocks_hint": ag_buf.num_blocks_hint,
+    }
+    if use_plane0_live_prefix:
+        pull_kwargs["plane0_live_rows"] = live_rows
+    nvlink_comm.all_gather_planes_pull_1bar(
+        ca_comm.obj,
+        [hidden_in, ids_in, weights_in],
+        [global_hidden, out_ids, out_weights],
+        [
+            ag_buf.mc_ptr + ag_offset,
+            topk_buf.mc_ptr + layout.ids_offset,
+            topk_buf.mc_ptr + layout.weights_offset,
+        ],
+        **pull_kwargs,
+    )
+    return out_ids, out_weights
+
+
+def try_dp_all_gather_topk_2plane(
+    local_ids: torch.Tensor,
+    local_weights: torch.Tensor,
+    *,
+    gathered_rows: int,
+    release_guarded: bool = False,
+    ag_global_tokens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """All-gather (topk_ids, topk_weights) as two contiguous planes in one
+    1-barrier NVLink multicast pull launch, or None to use the packed fallback.
+
+    Gated strictly on the init-time TP consensus flag (no hot-path env reads)
+    and coupled deterministically to ``ag_global_tokens``'s ping-pong AG slot.
+    Rank-local input alignment, contiguity, or slot overlap is resolved locally
+    via cloning.
+    """
+    if not release_guarded or torch.compiler.is_compiling():
+        return None
+    parallel = get_parallel()
+    if parallel.attn_cp_size != 1 or parallel.attn_tp_size != 1:
+        return None
+    ca_comm = _nvlink_dp_comm()
+    if ca_comm is None:
+        return None
+    if get_resources().buffers.get(("dp_topk_2plane_ag_agreed", ca_comm)) is not True:
+        return None
+    matched = _match_dp_topk_multimem_buffer(ca_comm, ag_global_tokens)
+    if matched is None:
+        return None
+    buf, buf0, buf1 = matched
+    if not (buf0.use_1bar and buf1.use_1bar):
+        return None
+    if (
+        local_ids.ndim != 2
+        or local_weights.ndim != 2
+        or local_ids.shape != local_weights.shape
+        or local_ids.device != local_weights.device
+        or local_ids.device != buf0.tensor.device
+        or local_ids.device != buf1.tensor.device
+    ):
+        return None
+    local_rows, topk = local_ids.shape
+    world = ca_comm.world_size
+    if local_rows <= 0 or topk <= 0 or local_rows * world != gathered_rows:
+        return None
+    if local_ids.dtype not in (
+        torch.int32,
+        torch.int64,
+    ) or local_weights.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+        return None
+    ids_slice_bytes = local_rows * topk * local_ids.element_size()
+    weights_slice_bytes = local_rows * topk * local_weights.element_size()
+    if ids_slice_bytes % 4 != 0 or weights_slice_bytes % 4 != 0:
+        return None
+    layout = topk_2plane_layout(
+        gathered_rows=gathered_rows,
+        cols=topk,
+        ids_elem_bytes=local_ids.element_size(),
+        weights_elem_bytes=local_weights.element_size(),
+    )
+    if layout.nbytes > buf0.tensor.nbytes or layout.nbytes > buf1.tensor.nbytes:
+        return None
+
+    from sglang.kernels.ops.communication import nvlink_comm
+
+    _note_dp_gather_in_prefill_graph()
+    ids_in = _stage_topk_plane_input(local_ids, buf0, buf1)
+    weights_in = _stage_topk_plane_input(local_weights, buf0, buf1)
+    storage = buf.tensor.view(-1).view(torch.uint8)
+    out_ids = (
+        storage[layout.ids_offset : layout.ids_offset + layout.ids_nbytes]
+        .view(local_ids.dtype)
+        .view(gathered_rows, topk)
+    )
+    out_weights = (
+        storage[layout.weights_offset : layout.weights_offset + layout.weights_nbytes]
+        .view(local_weights.dtype)
+        .view(gathered_rows, topk)
+    )
+    nvlink_comm.all_gather_planes_pull_1bar(
+        ca_comm.obj,
+        [ids_in, weights_in],
+        [out_ids, out_weights],
+        [buf.mc_ptr + layout.ids_offset, buf.mc_ptr + layout.weights_offset],
+        num_unroll=buf.num_unroll,
+        num_blocks_hint=buf.num_blocks_hint,
+    )
+    return out_ids, out_weights
+
+
 def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     is_partial: bool,
+    *,
+    release_guarded: bool = False,
+    moe_live_rows: torch.Tensor | None = None,
 ):
     use_world = world_dp_gather_enabled()
 
@@ -794,7 +1833,15 @@ def _dp_gather_via_all_gather(
                 local_tokens,
                 group=torch.distributed.group.WORLD,
             )
-        else:
+        elif not _try_nvlink_dp_all_gather(
+            global_tokens,
+            local_tokens,
+            release_guarded=release_guarded,
+            moe_live_rows=moe_live_rows,
+        ) and not (
+            envs.SGLANG_OPT_DSV41_FAST_INPUT_IDS_AG.get()
+            and _try_nvlink_dp_all_gather_raw_bytes(global_tokens, local_tokens)
+        ):
             get_parallel().tp_group.all_gather_into_tensor(global_tokens, local_tokens)
         return
 
@@ -940,12 +1987,12 @@ def mask_zero_hidden_moe_topk_ids(
 
 def dp_moe_pad_rows_enabled() -> bool:
     # This switch also controls replay refresh of dp_moe_live_rows.
+    from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+
     return (
-        envs.SGLANG_OPT_DSV41_SM90.get()
+        dsv41_sm90_on("moe")
         and os.environ.get("SGLANG_OPT_DSV41_DP_MOE_MASK_PAD_ROWS", "1") != "0"
     )
-
-
 def mask_dp_pad_moe_topk_ids(topk_ids: torch.Tensor) -> None:
     """Set MAX_LEN pad rows' (post-translation, local) topk_ids to -1 in place.
 
@@ -1135,6 +2182,9 @@ def _dp_gather(
     forward_batch: ForwardBatch,
     is_partial: bool,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    release_guarded: bool = False,
+    moe_live_rows: torch.Tensor | None = None,
 ):
     """Gather each DP group's rows into its slot of the global buffer.
 
@@ -1176,7 +2226,12 @@ def _dp_gather(
         and forward_batch.dp_padding_mode.is_max_len()
     ):
         _dp_gather_via_all_gather(
-            global_tokens, local_tokens, forward_batch, is_partial
+            global_tokens,
+            local_tokens,
+            forward_batch,
+            is_partial,
+            release_guarded=release_guarded,
+            moe_live_rows=moe_live_rows,
         )
     else:
         _dp_gather_via_all_reduce(
@@ -1263,6 +2318,9 @@ def dp_gather_replicate(
     local_tokens: torch.Tensor,
     forward_batch: ForwardBatch,
     cp_shard_counts: Optional[Sequence[int]] = None,
+    *,
+    release_guarded: bool = False,
+    moe_live_rows: torch.Tensor | None = None,
 ):
     _dp_gather(
         global_tokens,
@@ -1270,6 +2328,8 @@ def dp_gather_replicate(
         forward_batch,
         is_partial=False,
         cp_shard_counts=cp_shard_counts,
+        release_guarded=release_guarded,
+        moe_live_rows=moe_live_rows,
     )
 
 
@@ -1333,7 +2393,12 @@ def dp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
             get_parallel().tp_group.reduce_scatterv(input, output=output, sizes=sizes)
             return
     if get_parallel().tp_size == get_parallel().attn_dp_size:
-        get_parallel().tp_group.reduce_scatter_tensor(output, input)
+        ca_comm = _nvlink_dp_comm()
+        # Default NVLink combine uses the rank-ordered fp32 pull sum.
+        if ca_comm is not None and ca_comm.can_reduce_scatter(input, output):
+            ca_comm.reduce_scatter(input, output)
+        else:
+            get_parallel().tp_group.reduce_scatter_tensor(output, input)
     else:
         scattered_local_tokens = input.tensor_split(get_parallel().tp_size)[
             get_parallel().tp_rank
@@ -1517,6 +2582,199 @@ def dp_reduce_scatterv_async(
     return ev
 
 
+_CP_PULL_NATIVE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def _cp_pull_comm_enabled() -> bool:
+    return os.environ.get("SGLANG_OPT_DSV41_CP_PULL_COMM", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _cp_pull_comm(group: GroupCoordinator, *, enabled: bool):
+    """The group's usable NVLink pull communicator, if requested."""
+    from sglang.srt.layers.moe.utils import is_tbo_enabled
+
+    if (
+        not enabled
+        or _is_hip
+        or envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.get()
+        or torch.compiler.is_compiling()
+        # TBO overlaps two micro-batches' collectives on separate streams.
+        or is_tbo_enabled()
+    ):
+        return None
+    ca_comm = group.ca_comm
+    if (
+        not isinstance(ca_comm, CustomAllReduceV2)
+        or ca_comm.disabled
+        or not ca_comm.pull_enabled
+        or ca_comm.world_size <= 1
+        or ca_comm.world_size != group.world_size
+    ):
+        return None
+    return ca_comm
+
+
+def resolve_cp_tail_pull_max_bytes(group: GroupCoordinator) -> int:
+    """Agree once on the tail KV gather's eager staging capacity across CP ranks.
+
+    An absent communicator, disabled option or unsupported runtime on any peer
+    gives a zero limit on every peer. The metadata carries this limit into the
+    forward, so each layer can choose by its equal physical shard size.
+    """
+    comm = _cp_pull_comm(group, enabled=envs.SGLANG_OPT_DSV41_CP_TAIL_PULL_COMM.get())
+    capacity = torch.tensor(
+        comm.max_pull_size if comm is not None else 0, dtype=torch.int64, device="cpu"
+    )
+    torch.distributed.all_reduce(
+        capacity, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
+    )
+    limit = int(capacity.item())
+    if limit and comm._pull_order_last is None:
+        # Enable the communicator's cross-stream fence before the first model
+        # collective can use the same staging buffer on another stream.
+        stream = torch.cuda.current_stream(comm.device)
+        comm._pull_order_last = (stream, stream.record_event())
+    return limit
+
+
+def _cp_pull_devices_match(
+    ca_comm, output: torch.Tensor, input: torch.Tensor
+) -> bool:
+    return input.device == output.device and input.device.type == ca_comm.device.type
+
+
+def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    a_start, b_start = a.data_ptr(), b.data_ptr()
+    a_end = a_start + a.numel() * a.element_size()
+    b_end = b_start + b.numel() * b.element_size()
+    return a_start < b_end and b_start < a_end
+
+
+def _stream_is_capturing(stream: torch.cuda.Stream) -> bool:
+    with torch.cuda.stream(stream):
+        return torch.cuda.is_current_stream_capturing()
+
+
+@contextmanager
+def _cp_pull_order(ca_comm, is_cuda: bool):
+    """Order every pull-plane staging read, kernel launch, and copy-back across
+    streams on ``ca_comm`` in host-issue order, matching NCCL per-communicator
+    semantics and serializing against pull-selected ``ca_comm.custom_all_reduce``."""
+    if not is_cuda:
+        yield
+        return
+    stream = torch.cuda.current_stream()
+    capturing = torch.cuda.is_current_stream_capturing()
+    last = getattr(ca_comm, "_pull_order_last", None)
+    if last is not None and last[0] != stream:
+        last_stream, last_event = last
+        if capturing:
+            # Only a stream of this capture can be waited on; a finished
+            # capture's streams joined its origin before it ended.
+            if _stream_is_capturing(last_stream):
+                stream.wait_stream(last_stream)
+        elif last_event is not None:
+            stream.wait_event(last_event)
+    try:
+        yield
+    finally:
+        ca_comm._pull_order_last = (stream, None if capturing else stream.record_event())
+
+
+def try_nvlink_reduce_scatter_tensor(
+    group: GroupCoordinator, output: torch.Tensor, input: torch.Tensor
+) -> bool:
+    """``output`` = this rank's flat shard of the sum of ``input`` over ``group``,
+    on its NVLink pull plane (opt-in: SGLANG_OPT_DSV41_CP_PULL_COMM); False, with
+    nothing issued, leaves it to the caller. One fp32 rounding, not NCCL's ring."""
+    ca_comm = _cp_pull_comm(group, enabled=_cp_pull_comm_enabled())
+    if ca_comm is None or not _cp_pull_devices_match(ca_comm, output, input):
+        return False
+    # Shapes, dtype and capture state only, so every rank takes the same branch.
+    if not ca_comm.can_reduce_scatter(input, output):
+        return False
+    # The kernel needs 16B-aligned pointers. Under capture peers read ``input``
+    # in place, so ``output`` must not alias it. Rank-local copies only.
+    with _cp_pull_order(ca_comm, input.is_cuda):
+        src = input.clone() if input.data_ptr() % 16 else input
+        stage_out = output.data_ptr() % 16 != 0 or _overlaps(src, output)
+        dst = torch.empty_like(output) if stage_out else output
+        ca_comm.reduce_scatter(src, dst)
+        if stage_out:
+            output.copy_(dst)
+    return True
+
+
+def _bf16_meta(t: torch.Tensor) -> torch.Tensor:
+    return torch.empty(
+        t.numel() * t.element_size() // 2, dtype=torch.bfloat16, device="meta"
+    )
+
+
+def try_nvlink_all_gather_into_tensor(
+    group: GroupCoordinator,
+    output: torch.Tensor,
+    input: torch.Tensor,
+    *,
+    tail_pull_max_bytes: int = 0,
+) -> bool:
+    """``output`` = every rank's ``input`` over ``group``, rank-major, on its NVLink
+    pull plane (opt-in: SGLANG_OPT_DSV41_CP_PULL_COMM); False, with nothing
+    issued, leaves it to the caller. Bitwise the NCCL all-gather."""
+    # A graph-captured collective registers per-input peer pointers, which
+    # outlive evicted prefill graphs. Tail-only pulls use the fixed eager
+    # workspace, also in eager attention breaks during graph replay.
+    tail_pull = (
+        tail_pull_max_bytes > 0
+        and input.numel() * input.element_size() <= tail_pull_max_bytes
+        and (not input.is_cuda or not torch.cuda.is_current_stream_capturing())
+    )
+    ca_comm = _cp_pull_comm(group, enabled=tail_pull or _cp_pull_comm_enabled())
+    if (
+        ca_comm is None
+        or not _cp_pull_devices_match(ca_comm, output, input)
+        or input.dtype != output.dtype
+        or not (input.is_contiguous() and output.is_contiguous())
+        or output.numel() != input.numel() * ca_comm.world_size
+    ):
+        return False
+    # The pull all-gather copies 16B vectors without arithmetic, so other dtypes
+    # ride it as bf16 bytes. Decide on shapes (meta views): a rank-local odd
+    # storage offset must not change which ranks take the pull path.
+    raw = input.dtype not in _CP_PULL_NATIVE_DTYPES
+    if raw:
+        if (input.numel() * input.element_size()) % 2:
+            return False
+        fits = ca_comm.can_all_gather(_bf16_meta(input), _bf16_meta(output))
+    else:
+        fits = ca_comm.can_all_gather(input, output)
+    if not fits:
+        return False
+    # The kernel needs 16B-aligned pointers. Under capture peers read ``input``
+    # in place, so it must not alias ``output``. Rank-local copies only.
+    with _cp_pull_order(ca_comm, input.is_cuda):
+        stage_in = input.data_ptr() % 16 != 0 or _overlaps(input, output)
+        src = input.clone() if stage_in else input
+        stage_out = output.data_ptr() % 16 != 0
+        dst = torch.empty_like(output) if stage_out else output
+        if raw:
+            # 16B-aligned now, so the byte views are legal for 1-byte dtypes too.
+            ca_comm.all_gather(
+                src.reshape(-1).view(torch.bfloat16),
+                dst.reshape(-1).view(torch.bfloat16),
+            )
+        else:
+            ca_comm.all_gather(src, dst)
+        if stage_out:
+            output.copy_(dst)
+    return True
+
+
 def attn_tp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
     if push_reduce_scatter_tensor(output, input):
         return output
@@ -1524,7 +2782,10 @@ def attn_tp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
 
 
 def attn_cp_reduce_scatter_tensor(output: torch.Tensor, input: torch.Tensor):
-    return get_parallel().attn_cp_group.reduce_scatter_tensor(output, input)
+    group = get_parallel().attn_cp_group
+    if try_nvlink_reduce_scatter_tensor(group, output, input):
+        return None
+    return group.reduce_scatter_tensor(output, input)
 
 
 def attn_tp_all_reduce(input: torch.Tensor):
@@ -1537,8 +2798,15 @@ def attn_tp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
     return get_parallel().attn_tp_group.all_gather_into_tensor(output, input)
 
 
-def attn_cp_all_gather_into_tensor(output: torch.Tensor, input: torch.Tensor):
-    return get_parallel().attn_cp_group.all_gather_into_tensor(output, input)
+def attn_cp_all_gather_into_tensor(
+    output: torch.Tensor, input: torch.Tensor, *, tail_pull_max_bytes: int = 0
+):
+    group = get_parallel().attn_cp_group
+    if try_nvlink_all_gather_into_tensor(
+        group, output, input, tail_pull_max_bytes=tail_pull_max_bytes
+    ):
+        return None
+    return group.all_gather_into_tensor(output, input)
 
 
 def get_moe_cp_rank() -> int:

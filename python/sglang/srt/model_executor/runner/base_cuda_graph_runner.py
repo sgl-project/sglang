@@ -102,9 +102,15 @@ def get_batch_sizes_to_capture(
             is_deepseek_dsa(hf_config)
             and getattr(hf_config, "q_lora_rank", None) is not None
         )
+    from sglang.srt.layers.cp.padding import decode_graphs_cp_aligned
+
+    cp_aligned = decode_graphs_cp_aligned()
+    if not cp_aligned:
+        # Attention TP is 1 and every CP rank holds every row: nothing to align.
+        gathered_buffer_required = False
     mul_base = get_cuda_graph_batch_size_alignment(
         gathered_buffer_required=gathered_buffer_required,
-        include_cp_alignment=not decode_uses_tp_rows,
+        include_cp_alignment=not decode_uses_tp_rows and cp_aligned,
     )
     # TBO splits each request's rows across two micro-batches, so the
     # alignment constraint applies per request rather than per token row.

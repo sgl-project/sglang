@@ -61,6 +61,7 @@ from sglang.srt.layers.dp_attention import (
     set_is_extend_in_batch,
     world_dp_gather_enabled,
 )
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.model_executor.forward_batch_deepseek_mha_mixin import (
     ForwardBatchDeepSeekMHAMixin,
 )
@@ -86,9 +87,9 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import (
     async_h2d_stack,
-    is_cuda,
     is_pin_memory_available,
 )
+from sglang.srt.utils.pinned_staging import staged_h2d_1d
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
@@ -160,6 +161,15 @@ def _build_forward_token_modalities(
 
     if modalities is None:
         return None
+    if envs.SGLANG_OPT_DSV41_REUSE_PINNED_EXTEND_META.get():
+        return staged_h2d_1d(
+            "fb_token_modalities",
+            modalities,
+            dtype=torch.int8,
+            device=device,
+            pin=is_pin_memory_available(device),
+            min_capacity=4096,
+        )
     return torch.tensor(
         modalities,
         dtype=torch.int8,
@@ -666,6 +676,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     extend_prefix_lens_cpu: Optional[List[int]] = None
     extend_seq_lens_cpu: Optional[List[int]] = None
     extend_logprob_start_lens_cpu: Optional[List[int]] = None
+    # Fill tokens each request still has to prefill after this extend;
+    # gated CP EXTEND from host lists only.
+    extend_remaining_lens_cpu: Optional[List[int]] = None
     extend_input_logprob_token_ids_gpu: Optional[torch.Tensor] = None
 
     # For MLU mixed batches: number of leading prefill requests, derived from
@@ -675,6 +688,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
     # For DP attention (MLP sync sizes)
     original_global_num_tokens_cpu: Optional[List[int]] = None
+    global_spec_verify_live_rows_cpu: Optional[List[int]] = None
     _original_batch_size: Optional[int] = None
     _original_forward_mode: Optional[ForwardMode] = None
     # Not a field: dataclasses.replace() drops it, so also set it on the final batch.
@@ -682,6 +696,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     _original_num_tokens: Optional[int] = None
     global_num_tokens_cpu: Optional[List[int]] = None
     global_num_tokens_gpu: Optional[torch.Tensor] = None
+    # True per-DP activity, independent of the padded collective sizes above.
+    dp_moe_request_counts: Optional[torch.Tensor] = None
+    dp_moe_live_rows: Optional[torch.Tensor] = None
     # Has to be None when cuda graph is captured.
     global_num_tokens_for_logprob_cpu: Optional[List[int]] = None
     global_num_tokens_for_logprob_gpu: Optional[torch.Tensor] = None
@@ -949,6 +966,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             global_num_tokens_for_logprob = global_num_tokens_for_logprob_source
 
         self.original_global_num_tokens_cpu = global_num_tokens_source
+        self.global_spec_verify_live_rows_cpu = getattr(
+            batch, "global_spec_verify_live_rows", None
+        )
         self.global_num_tokens_cpu = global_num_tokens
         self.global_num_tokens_for_logprob_cpu = global_num_tokens_for_logprob
         if _kernel_writes_metadata(device):
@@ -967,14 +987,30 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             )
         else:
             pin_memory = is_pin_memory_available(device)
-            self.global_num_tokens_gpu = torch.tensor(
-                global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
-            ).to(device, non_blocking=True)
-            self.global_num_tokens_for_logprob_gpu = torch.tensor(
-                global_num_tokens_for_logprob,
-                dtype=torch.int64,
-                pin_memory=pin_memory,
-            ).to(device, non_blocking=True)
+            if envs.SGLANG_OPT_DSV41_REUSE_PINNED_EXTEND_META.get():
+                self.global_num_tokens_gpu = staged_h2d_1d(
+                    "fb_global_num_tokens",
+                    global_num_tokens,
+                    dtype=torch.int64,
+                    device=device,
+                    pin=pin_memory,
+                )
+                self.global_num_tokens_for_logprob_gpu = staged_h2d_1d(
+                    "fb_global_num_tokens_for_logprob",
+                    global_num_tokens_for_logprob,
+                    dtype=torch.int64,
+                    device=device,
+                    pin=pin_memory,
+                )
+            else:
+                self.global_num_tokens_gpu = torch.tensor(
+                    global_num_tokens, dtype=torch.int64, pin_memory=pin_memory
+                ).to(device, non_blocking=True)
+                self.global_num_tokens_for_logprob_gpu = torch.tensor(
+                    global_num_tokens_for_logprob,
+                    dtype=torch.int64,
+                    pin_memory=pin_memory,
+                ).to(device, non_blocking=True)
         self.can_run_decode_cuda_graph = batch.can_run_decode_cuda_graph
         self.can_run_dp_draft_cuda_graph = batch.can_run_dp_draft_cuda_graph
 
@@ -1281,14 +1317,43 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     )
                 else:
                     pin_memory = is_pin_memory_available(device)
-                    ret.extend_seq_lens = torch.tensor(
-                        extend_seq_lens, dtype=torch.int32, pin_memory=pin_memory
-                    ).to(device, non_blocking=True)
-                    ret.extend_prefix_lens = torch.tensor(
-                        extend_prefix_lens, dtype=torch.int32, pin_memory=pin_memory
-                    ).to(device, non_blocking=True)
+                    if envs.SGLANG_OPT_DSV41_REUSE_PINNED_EXTEND_META.get():
+                        ret.extend_seq_lens = staged_h2d_1d(
+                            "fb_extend_seq_lens",
+                            extend_seq_lens,
+                            dtype=torch.int32,
+                            device=device,
+                            pin=pin_memory,
+                        )
+                        ret.extend_prefix_lens = staged_h2d_1d(
+                            "fb_extend_prefix_lens",
+                            extend_prefix_lens,
+                            dtype=torch.int32,
+                            device=device,
+                            pin=pin_memory,
+                        )
+                    else:
+                        ret.extend_seq_lens = torch.tensor(
+                            extend_seq_lens, dtype=torch.int32, pin_memory=pin_memory
+                        ).to(device, non_blocking=True)
+                        ret.extend_prefix_lens = torch.tensor(
+                            extend_prefix_lens, dtype=torch.int32, pin_memory=pin_memory
+                        ).to(device, non_blocking=True)
                 ret.extend_prefix_lens_cpu = list(extend_prefix_lens)
                 ret.extend_seq_lens_cpu = list(extend_seq_lens)
+                if dsv41_sm90_on("cp") and ret.forward_mode == ForwardMode.EXTEND:
+                    from sglang.srt.layers.cp.utils import is_cp_active
+
+                    if is_cp_active(ret):
+                        ret.extend_remaining_lens_cpu = [
+                            len(req.full_untruncated_fill_ids) - prefix_len - extend_len
+                            for req, prefix_len, extend_len in zip(
+                                batch.reqs,
+                                extend_prefix_lens,
+                                extend_seq_lens,
+                                strict=True,
+                            )
+                        ]
             else:
                 # gpu_only: device tensors handed in directly; leave *_cpu unset.
                 assert isinstance(extend_seq_lens, torch.Tensor)
@@ -1435,11 +1500,22 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     [num_tokens], torch.int32, device
                 ).squeeze(0)
             else:
-                self.global_num_token_non_padded = torch.tensor(
-                    num_tokens,
-                    dtype=torch.int32,
-                    pin_memory=is_pin_memory_available(device),
-                ).to(device, non_blocking=True)
+                pin_memory = is_pin_memory_available(device)
+                if envs.SGLANG_OPT_DSV41_REUSE_PINNED_EXTEND_META.get():
+                    self.global_num_token_non_padded = staged_h2d_1d(
+                        "fb_num_token_non_padded",
+                        [num_tokens],
+                        dtype=torch.int32,
+                        device=device,
+                        pin=pin_memory,
+                        min_capacity=8,
+                    ).squeeze(0)
+                else:
+                    self.global_num_token_non_padded = torch.tensor(
+                        num_tokens,
+                        dtype=torch.int32,
+                        pin_memory=pin_memory,
+                    ).to(device, non_blocking=True)
         self.global_num_token_non_padded_cpu = num_tokens
 
     def set_local_num_token_non_padded(self, *, sharded: bool) -> None:
@@ -1833,6 +1909,30 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         assert self.global_num_tokens_for_logprob_cpu is not None
 
         self._original_batch_size = self.batch_size
+        if (
+            dsv41_sm90_on("moe")
+            and self.spec_algorithm is not None
+            and self.spec_algorithm.is_dspark()
+            and (self.forward_mode.is_target_verify() or self.forward_mode.is_idle())
+        ):
+            counts = self.original_global_num_tokens_cpu
+            assert counts is not None
+            self.dp_moe_request_counts = torch.tensor(
+                counts, dtype=torch.int32, device=self.global_num_tokens_gpu.device
+            )
+            if (
+                self.dp_moe_live_rows is None
+                and not self.dp_spec_prefill_coordination_applied
+                and __import__("os").environ.get(
+                    "SGLANG_OPT_DSV41_DP_MOE_MASK_PAD_ROWS", "1"
+                )
+                != "0"
+            ):
+                self.dp_moe_live_rows = torch.tensor(
+                    self.global_num_tokens_cpu,
+                    dtype=torch.int32,
+                    device=self.global_num_tokens_gpu.device,
+                )
         global_num_tokens = list(self.global_num_tokens_cpu)
         dp_real_rows = list(self.global_num_tokens_cpu)
         # MegaMoEv2 dispatch is rank-synchronous, so an idle rank still carries the
@@ -2381,9 +2481,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 if self._original_num_tokens is not None
                 else self.seq_lens_sum
             )
-            logits_output.next_token_logits = logits_output.next_token_logits[
-                :num_tokens
-            ]
+            if logits_output.next_token_logits is not None:
+                logits_output.next_token_logits = logits_output.next_token_logits[
+                    :num_tokens
+                ]
             if logits_output.hidden_states is not None:
                 logits_output.hidden_states = logits_output.hidden_states[:num_tokens]
             if logits_output.mm_input_embeds is not None:

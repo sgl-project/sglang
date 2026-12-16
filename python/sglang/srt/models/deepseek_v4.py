@@ -3,6 +3,8 @@ from __future__ import annotations
 import concurrent.futures
 import functools
 import logging
+import os
+import socket
 import time
 from array import array
 from contextlib import contextmanager, nullcontext
@@ -66,8 +68,12 @@ from sglang.srt.hardware_backend.npu.utils import (
     use_npu_arch35_mxfp8_wo_a,
 )
 from sglang.srt.hf_transformers import get_rope_config
-from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
+from sglang.srt.layers.attention.deepseek_v4_backend import (
+    DeepseekV4AttnBackend,
+    DSV4Metadata,
+)
 from sglang.srt.layers.attention.dsa.utils import (
+    dsa_use_prefill_cp,
     is_dsa_enable_prefill_cp,
 )
 from sglang.srt.layers.attention.dsv4.compressor import Compressor
@@ -81,14 +87,25 @@ from sglang.srt.layers.attention.graph_utils import (
     pad_with_zero_rows,
     real_rows_scope,
 )
-from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+from sglang.srt.layers.aux_hidden_states import (
+    AuxHiddenStatePacker,
+    pack_aux_hidden_states,
+)
+from sglang.srt.layers.cp import utils as _cp_utils
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+from sglang.srt.layers.cp.interleave import (
+    attn_cp_interleave_gather,
+    interleave_rows_per_request,
+)
 from sglang.srt.layers.cp.utils import (
     cp_gather_after_forward,
     cp_gather_full_sequence_states,
     cp_materialize_global_token_order,
+    cp_shard_hidden_states,
     is_cp_active,
 )
+
+_DEFAULT_CP_GATHER_AFTER_FORWARD = cp_gather_after_forward
 from sglang.srt.layers.deep_gemm_wrapper.configurer import DEEPGEMM_SCALE_UE8M0
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_reduce,
@@ -100,7 +117,11 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
-from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+from sglang.srt.layers.dsv41_sm90 import (
+    dsv41_sm90_lossy,
+    dsv41_sm90_on,
+    dsv41_sm90_role,
+)
 from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
 from sglang.srt.layers.layer_boundary import append_stages, get_attn_tp_context
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
@@ -110,7 +131,11 @@ from sglang.srt.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.layers.logits_processor import (
+    LogitsMetadata,
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
 from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.moe.utils import (
@@ -123,6 +148,10 @@ from sglang.srt.layers.quantization.batch_invariant_quant import (
     use_flashinfer_bi_quantizers,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+from sglang.srt.layers.quantization.fp8_lm_head import (
+    attach_fp8_lm_head,
+    resolve_fp8_lm_head_use,
+)
 from sglang.srt.layers.quantization.fp8_utils import (
     Mxfp8DenseGemmBackend,
     view_aiter_fused_rms_transposed_fp8_scale,
@@ -157,7 +186,7 @@ from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_interfaces import (
     CPBoundedTailLogits,
     CPLogitsInputs,
@@ -185,8 +214,12 @@ from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
 )
+from sglang.srt.models import deepseek_v4_attn_proj as dsv41_attn_proj
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
+from sglang.srt.models import deepseek_v4_head_a2a as head_a2a
 from sglang.srt.models import deepseek_v4_mhc as mhc
+from sglang.srt.models import deepseek_v4_prefill_graph as prefill_graph
+from sglang.srt.models import deepseek_v4_tp_sp as tp_sp
 from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
     is_cross_layer_mhc_fusion_enabled,
 )
@@ -206,6 +239,16 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_xpu,
     is_wint4afp8_or_wint4a16_config,
 )
+from sglang.srt.models.deepseek_v4_cp_prefill import (
+    CpMoeSymmTransport,
+    bind_cp_moe_symm_transport,
+    cp_local_router_supported,
+    cp_moe_symm_supported,
+    cp_shard_input_embeds,
+    resolve_cp_c2_local_min_rows,
+    start_cp_compressor_gather,
+    start_cp_kv_gather,
+)
 from sglang.srt.models.deepseek_v4_mhc import MHC_POST_MULT_VALUE
 from sglang.srt.models.deepseek_v4_platform_stage import (
     NonCudaDecoderMixin,
@@ -223,10 +266,19 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     image_token_types,
     materialize_image_gpu,
 )
+from sglang.srt.multimodal.deepseek_v41_vision_parallel import (
+    encode_images_parallel,
+    local_vision_group,
+    select_cached_image_encoder,
+)
+from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
     get_forward,
+    get_mm,
+    get_model,
     get_parallel,
     get_platform,
 )
@@ -572,7 +624,18 @@ def _apply_wo_a_bf16_matmul(
         and _is_cuda
         and is_target_verify
         and o.shape[0] > 0
-        and get_platform().is_blackwell
+        and (
+            get_platform().is_blackwell
+            or (
+                get_platform().is_sm90
+                and os.environ.get(
+                    "SGLANG_OPT_DSV41_DRAFT_WO_A_BMM",
+                    "1" if dsv41_sm90_on("attn_proj") else "0",
+                )
+                == "1"
+                and os.environ.get("SGLANG_OPT_DSV41_DRAFT_SM90_FAST", "1") != "0"
+            )
+        )
         and o.dtype == wo_a.dtype == torch.bfloat16
         and o.stride(2) == 1
         and wo_a.is_contiguous()
@@ -773,10 +836,7 @@ if TYPE_CHECKING:
         Fp8GridActivation,
         Mxfp8Activation,
     )
-    from sglang.srt.layers.attention.deepseek_v4_backend import (
-        DeepseekV4AttnBackend,
-        LateLayerTail,
-    )
+    from sglang.srt.layers.attention.deepseek_v4_backend import LateLayerTail
     from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
         DeepseekV4HipRadixBackend,
     )
@@ -827,9 +887,9 @@ def deepseek_v4_attention_with_output(
     finally:
         forward_batch.out_cache_loc = original_out_cache_loc
 
-    assert output[:real_num_tokens].numel() == ret.numel(), (
-        f"Output tensor element mismatch: {output[:real_num_tokens].numel()} != {ret.numel()}"
-    )
+    assert (
+        output[:real_num_tokens].numel() == ret.numel()
+    ), f"Output tensor element mismatch: {output[:real_num_tokens].numel()} != {ret.numel()}"
 
     output[:real_num_tokens].view(ret.shape).copy_(ret)
     output[real_num_tokens:].zero_()
@@ -1008,6 +1068,59 @@ bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
 )
 
 
+def _cp_prefill_merged_wqb_indexer_enabled() -> bool:
+    return os.environ.get("SGLANG_OPT_DSV41_CP_PREFILL_MERGED_WQB_INDEXER", "0") == "1"
+
+
+def _linear_accepts_block32_ue8m0(
+    linear_mod: nn.Module,
+    *,
+    expected_k: Optional[int] = None,
+    check_small_m: bool = True,
+) -> bool:
+    """Whether ``linear_mod`` runs a block-32 UE8M0 MN-major ``(q, scale)`` pair
+    through the same GEMM kernel its BF16 input would take."""
+    method = getattr(linear_mod, "quant_method", None)
+    linear = (
+        method.w8a8_block_fp8_linear
+        if isinstance(method, Fp8LinearMethod)
+        else None
+    )
+    routes = (
+        linear.keywords.get("block32_routes")
+        if isinstance(linear, functools.partial)
+        else None
+    )
+    if routes is None:
+        return False
+    weight = getattr(linear_mod, "weight", None)
+    if (
+        weight is None
+        or weight.ndim != 2
+        or weight.dtype != torch.float8_e4m3fn
+        or not method.block_quant
+        or linear.keywords.get("act_scale_ue8m0") is not True
+        or method.use_marlin
+        or method.use_mxfp8
+        or method.block_fp8_as_mxfp8
+    ):
+        return False
+    n, k = weight.shape
+    if n % 8 != 0 or k % 32 != 0:
+        return False
+    if expected_k is not None and k != expected_k:
+        return False
+    if check_small_m:
+        from sglang.srt.layers.quantization.fp8_block32_sm90 import _prefers_triton
+
+        if any(
+            _prefers_triton(routes=routes, m=m, n=n, k=k)
+            for m in range(1, routes.triton_max_m + 1)
+        ):
+            return False
+    return True
+
+
 class MqaAttentionBase(nn.Module):
     # Class-level defaults for subclasses that read them without running __init__.
     wo_a_fp8: bool = False
@@ -1016,6 +1129,8 @@ class MqaAttentionBase(nn.Module):
     # ROCm q_norm state, read by _normalize_q_lora through _hip.q_norm_for_wq_b.
     # __init__ resolves it from the quant config on HIP.
     fused_rmsnorm_fake_quant: bool = False
+    wo_a_fp8_block32: bool = False
+    attn_proj: Optional[dsv41_attn_proj.AttnProjPlan] = None
 
     def __init__(
         self,
@@ -1064,9 +1179,7 @@ class MqaAttentionBase(nn.Module):
             2,
             4,
             128,
-        ), (
-            f"compress_ratio: expected one of (0, 1, 2, 4, 128), got {self.compress_ratio}"
-        )
+        ), f"compress_ratio: expected one of (0, 1, 2, 4, 128), got {self.compress_ratio}"
 
         assert self.head_dim == config.head_dim
         assert config.num_key_value_heads == 1
@@ -1087,6 +1200,12 @@ class MqaAttentionBase(nn.Module):
         fp8: bool = (
             wo_a_fp8_gemm_enabled(quant_config) if wo_a_fp8 is None else wo_a_fp8
         )
+        # None keeps the upstream wo_a and RoPE kernels; an explicit wo_a_fp8
+        # (DSpark passes False) pins wo_a to bf16 there too.
+        self.attn_proj = dsv41_attn_proj.resolve_attn_proj(
+            quant_config=quant_config, fp8_wo_a_allowed=wo_a_fp8 is None
+        )
+        fp8_block32 = self.attn_proj is not None and self.attn_proj.wo_a_fp8_block32
         reduce_results: bool = (
             (self.attn_tp_size == get_parallel().tp_size and self.attn_tp_size > 1)
             if wo_b_reduce_results is None
@@ -1097,7 +1216,7 @@ class MqaAttentionBase(nn.Module):
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(
             quant_config, wo_a_keeps_quant_config
         )
-        quantize_wo_a = fp8 or self.use_npu_arch35_mxfp8_wo_a
+        quantize_wo_a = fp8 or fp8_block32 or self.use_npu_arch35_mxfp8_wo_a
         if wo_a_keeps_quant_config is None:
             keep_source_quant = (
                 quant_config is not None and quant_config.get_name() == "expert_pack"
@@ -1112,6 +1231,7 @@ class MqaAttentionBase(nn.Module):
 
         self.fuse_wqa_wkv = fuse
         self.wo_a_fp8 = fp8
+        self.wo_a_fp8_block32 = fp8_block32
 
         self.attn_sink = nn.Parameter(torch.empty(self.n_heads, dtype=torch.float32))
         self._attn_sink_local: Optional[torch.Tensor] = None
@@ -1158,9 +1278,9 @@ class MqaAttentionBase(nn.Module):
             **({} if quantize_wo_a else {"params_dtype": torch.bfloat16}),
         )
         if quantize_wo_a:
-            assert hasattr(self.wo_a, "weight_scale_inv"), (
-                "FP8 quant_config must create weight_scale_inv"
-            )
+            assert hasattr(
+                self.wo_a, "weight_scale_inv"
+            ), "FP8 quant_config must create weight_scale_inv"
         if self.use_npu_arch35_mxfp8_wo_a:
             # Read by the NPU Ascend 950 MXFP8 weight processor to batch the
             # weight/scale per attention group for npu_transpose_quant_batchmatmul.
@@ -1178,6 +1298,9 @@ class MqaAttentionBase(nn.Module):
             # that is aiter's B-preshuffle, which silently permutes the weight
             # in place (same shape, dtype and strides) and makes this GEMM
             # return noise.
+            self.wo_a.keep_plain_weight_layout = True
+        elif fp8_block32:
+            # The grouped FP8 GEMM reads .weight / .weight_scale_inv directly.
             self.wo_a.keep_plain_weight_layout = True
         self.wo_b = RowParallelLinear(
             self.n_groups * self.o_lora_rank,
@@ -1299,9 +1422,9 @@ class MqaAttentionBase(nn.Module):
             or buf.shape[1:] != (kernel_num_heads, self.head_dim)
             or buf.dtype != x.dtype
         ):
-            assert not getattr(meta, "q_pad_captured", False), (
-                "the padded query buffer grew after a CUDA graph captured it"
-            )
+            assert not getattr(
+                meta, "q_pad_captured", False
+            ), "the padded query buffer grew after a CUDA graph captured it"
             buf = x.new_zeros(x.shape[0], kernel_num_heads, self.head_dim)
             if meta is not None:
                 try:
@@ -1464,6 +1587,9 @@ class MqaAttentionBase(nn.Module):
 
 class MQALayer(MqaAttentionBase):
     is_dsv41: bool = False
+    cp_prefill_symm: bool = False
+    head_a2a: bool = False
+    early_low_ratio_sources: bool = False
 
     def __init__(
         self,
@@ -1589,6 +1715,7 @@ class MQALayer(MqaAttentionBase):
                     quant_config=quant_config,
                     prefix=add_prefix("indexer", prefix),
                 )
+        self.early_low_ratio_sources = self._starts_low_ratio_sources_early()
 
         self.attn_mqa = RadixAttention(
             self.n_local_heads,
@@ -1598,6 +1725,13 @@ class MQALayer(MqaAttentionBase):
             layer_id=layer_id,
             quant_config=quant_config,
             prefix=add_prefix("attn_mqa", prefix),
+        )
+        # The SWA KV and compressor gathers of CP prefill over symmetric memory.
+        self.cp_prefill_symm = (
+            self.is_dsv41
+            and _is_cuda
+            and is_dsa_enable_prefill_cp()
+            and dsv41_sm90_on("cp")
         )
 
         self.use_mega_attention = (
@@ -1641,6 +1775,15 @@ class MQALayer(MqaAttentionBase):
             and not _is_hip
             and self.qk_rope_head_dim == 64
             and self.head_dim == 512
+        )
+        # Decode attention TP exchanges q / o head <-> row (deepseek_v4_head_a2a).
+        self.head_a2a = (
+            _is_cuda
+            and get_platform().is_sm90
+            and self.is_dsv41
+            and dsv41_sm90_on("mix_decode")
+            and dsv41_sm90_role() == "mix"
+            and not get_exec().deterministic.enable_deterministic_inference
         )
         # KV cache write is always fused into the K kernel
         # (`_compute_kv_to_cache`), so the legacy "overlap store cache" flag
@@ -1848,6 +1991,452 @@ class MQALayer(MqaAttentionBase):
         self._accepts_mxfp8_swizzled_input = ok
         return ok
 
+    def accepts_block32_ue8m0_input(self) -> bool:
+        """Whether wqkv_a runs the pair ``block32_act_quant_ue8m0_mn_major`` makes of
+        its bf16 input through the GEMM that input would take. Resolved on first
+        use, after the weights are processed."""
+        cached = self.__dict__.get("_accepts_block32_ue8m0_input")
+        if cached is not None:
+            return cached
+        ok = False
+        # The head<->row exchange projects q from bf16 row slices (wqkv_a_row_q), and
+        # decode attention TP all-gathers the rows after the read that carries the pair.
+        if (
+            self.fuse_wqa_wkv
+            and not self.head_a2a
+            and get_parallel().attn_tp_size == 1
+            and not get_cp_decode_attn_tp_ctx().is_enabled
+        ):
+            method = self.wqkv_a.quant_method
+            linear = (
+                method.w8a8_block_fp8_linear
+                if isinstance(method, Fp8LinearMethod)
+                else None
+            )
+            routes = (
+                linear.keywords.get("block32_routes")
+                if isinstance(linear, functools.partial)
+                else None
+            )
+            if routes is not None:
+                from sglang.kernels.ops.gemm.fp8_block32_swapab import lookup_swapab
+
+                weight = self.wqkv_a.weight
+                n, k = weight.shape
+                ok = (
+                    method.block_quant
+                    and linear.keywords.get("act_scale_ue8m0") is True
+                    and not method.use_marlin
+                    and not method.use_mxfp8
+                    and not method.block_fp8_as_mxfp8
+                    and weight.dtype == torch.float8_e4m3fn
+                    and k == 5120
+                    and n % 8 == 0
+                    # block32_routed_linear sends a bf16 input to its Triton GEMM where
+                    # the swap-AB table has no row; a pair never takes that one.
+                    and all(
+                        lookup_swapab(routes.swapab, n, k, m) is not None
+                        for m in range(1, routes.triton_max_m + 1)
+                    )
+                )
+        self.__dict__["_accepts_block32_ue8m0_input"] = ok
+        return ok
+
+    def _wo_b_accepts_block32_ue8m0(self) -> bool:
+        cached = self.__dict__.get("_wo_b_accepts_block32_ue8m0_cached")
+        if cached is not None:
+            return cached
+        ok = bool(
+            getattr(self.wo_b, "input_is_parallel", False)
+            and _linear_accepts_block32_ue8m0(self.wo_b, check_small_m=False)
+        )
+        self.__dict__["_wo_b_accepts_block32_ue8m0_cached"] = ok
+        return ok
+
+    def _can_emit_wo_a_block32_ue8m0(self) -> bool:
+        if not (
+            _is_cuda
+            and self.wo_a_fp8_block32
+            and dsv41_sm90_on("attn_proj")
+            and dsv41_sm90_on("fp8_gemm")
+            and os.environ.get(
+                "SGLANG_OPT_DSV41_WO_A_FUSED_QUANT",
+                "1" if dsv41_sm90_on("attn_proj") else "0",
+            )
+            == "1"
+            and not get_forward().sp_active
+            and not torch._dynamo.is_compiling()
+            and self._wo_b_accepts_block32_ue8m0()
+        ):
+            return False
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.srt.runtime_context import get_exec
+
+        return not (
+            is_batch_invariant_mode_enabled()
+            or get_exec().deterministic.enable_deterministic_inference
+        )
+
+    def _maybe_build_merged_wqb_indexer(
+        self, forward_batch: ForwardBatch | None = None
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Post-load zero-VRAM merge of ``[wq_b; indexer.wq_b]`` into one
+        ``[36864, 1280]`` FP8 block-[32, 32] weight + scale pair when ``attn_tp == 1``.
+        Re-aliases ``wq_b`` and ``indexer.wq_b`` onto slices of the merged buffers so
+        the separate allocations are freed and fallback callers remain valid."""
+        if not dsv41_attn_proj.merged_wqb_indexer_enabled():
+            return None
+        checked = self.__dict__.get("_merged_wqb_checked", False)
+        ctx = get_cp_decode_attn_tp_ctx()
+        cp_enabled = ctx.is_enabled or get_parallel().attn_cp_size > 1
+        if cp_enabled:
+            # A decode shard temporarily replaces the full weight and scale.
+            # Only post-load may create the CP pair, before the first shard/capture.
+            if (
+                ctx.is_enabled and ctx.use_decode_attn_tp
+            ) or not _cp_prefill_merged_wqb_indexer_enabled():
+                return None
+            if forward_batch is not None and (
+                (ctx.is_enabled and not checked)
+                or forward_batch.forward_mode != ForwardMode.EXTEND
+                or not dsa_use_prefill_cp(forward_batch)
+            ):
+                return None
+        if checked:
+            pair = self.__dict__.get("_merged_wqb_pair")
+            if pair is not None:
+                wq_b_cur = getattr(self, "wq_b", None)
+                indexer_cur = getattr(self, "indexer", None)
+                idx_wq_b_cur = (
+                    getattr(indexer_cur, "wq_b", None)
+                    if indexer_cur is not None
+                    else None
+                )
+                q_main_dim = self.n_local_heads * self.head_dim
+                s_main = getattr(wq_b_cur, "weight_scale_inv", None)
+                s_idx = getattr(idx_wq_b_cur, "weight_scale_inv", None)
+                split = self._merged_wqb_scale_split
+                if (
+                    wq_b_cur is None
+                    or idx_wq_b_cur is None
+                    or wq_b_cur.weight.dtype != pair[0].dtype
+                    or idx_wq_b_cur.weight.dtype != pair[0].dtype
+                    or not wq_b_cur.weight.is_set_to(pair[0][:q_main_dim])
+                    or not idx_wq_b_cur.weight.is_set_to(pair[0][q_main_dim:])
+                    or s_main is None
+                    or s_idx is None
+                    or s_main.dtype != pair[1].dtype
+                    or s_idx.dtype != pair[1].dtype
+                    or not s_main.is_set_to(pair[1][:split])
+                    or not s_idx.is_set_to(pair[1][split:])
+                ):
+                    self.__dict__["_merged_wqb_pair"] = None
+                    return None
+            return pair
+        if _is_cuda and torch.cuda.is_current_stream_capturing():
+            self.__dict__["_merged_wqb_pair"] = None
+            self.__dict__["_merged_wqb_checked"] = True
+            return None
+
+        from sglang.srt.runtime_context import get_context, get_lora
+
+        server_args = getattr(get_context(), "server_args", None)
+        indexer = getattr(self, "indexer", None)
+        wq_b = getattr(self, "wq_b", None)
+        idx_wq_b = getattr(indexer, "wq_b", None) if indexer is not None else None
+        qm = getattr(wq_b, "quant_method", None)
+        iqm = getattr(idx_wq_b, "quant_method", None)
+        pair: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        if (
+            self.is_dsv41
+            and self.compress_ratio in (1, 2)
+            and isinstance(indexer, DeepseekV41Indexer)
+            and self.attn_tp_size == 1
+            and not self.use_mega_attention
+            and not bool(getattr(get_lora(), "enable_lora", False))
+            and not bool(getattr(server_args, "enable_memory_saver", False))
+            and not _is_hip
+            and not _is_npu
+            and not _is_xpu
+            and (not _is_cuda or get_platform().is_sm90)
+            and isinstance(qm, Fp8LinearMethod)
+            and isinstance(iqm, Fp8LinearMethod)
+            and qm.block_quant
+            and iqm.block_quant
+            and qm.weight_block_size == [32, 32]
+            and iqm.weight_block_size == [32, 32]
+            and not qm.use_marlin
+            and not iqm.use_marlin
+            and not qm.use_mxfp8
+            and not iqm.use_mxfp8
+            and not qm.block_fp8_as_mxfp8
+            and not iqm.block_fp8_as_mxfp8
+            and qm.w8a8_block_fp8_linear is not None
+            and getattr(wq_b, "bias", None) is None
+            and getattr(idx_wq_b, "bias", None) is None
+            and getattr(wq_b, "_block_fp8_bf16_weight", None) is None
+            and getattr(idx_wq_b, "_block_fp8_bf16_weight", None) is None
+            and getattr(wq_b, "weight_scale_inv", None) is not None
+            and getattr(idx_wq_b, "weight_scale_inv", None) is not None
+        ):
+            q_main_dim = self.n_local_heads * self.head_dim
+            q_idx_dim = indexer.n_local_heads * indexer.index_head_dim
+            w_main = wq_b.weight.data
+            w_idx = idx_wq_b.weight.data
+            s_main = wq_b.weight_scale_inv.data
+            s_idx = idx_wq_b.weight_scale_inv.data
+            if (
+                (
+                    not _is_cuda
+                    or (
+                        w_main.is_cuda
+                        and w_idx.is_cuda
+                        and s_main.is_cuda
+                        and s_idx.is_cuda
+                        and w_main.device
+                        == w_idx.device
+                        == s_main.device
+                        == s_idx.device
+                    )
+                )
+                and w_main.dtype == w_idx.dtype == torch.float8_e4m3fn
+                and w_main.shape == (q_main_dim, self.q_lora_rank)
+                and w_idx.shape == (q_idx_dim, self.q_lora_rank)
+                # Both indexer consumers distinguish a projected tensor by width.
+                # At equal widths they must receive the latent and project it once.
+                and q_idx_dim != self.q_lora_rank
+                and q_main_dim % 128 == 0
+                and q_idx_dim % 128 == 0
+                and self.q_lora_rank % 32 == 0
+                and _linear_accepts_block32_ue8m0(wq_b, check_small_m=False)
+                and _linear_accepts_block32_ue8m0(idx_wq_b, check_small_m=False)
+                and s_main.dtype == s_idx.dtype
+                and s_main.ndim == s_idx.ndim == 2
+                and s_main.shape[1] == s_idx.shape[1]
+                and s_main.shape[0] * q_idx_dim == s_idx.shape[0] * q_main_dim
+            ):
+                # A split-1 swap-AB GEMM and DeepGEMM give identical bits. A
+                # Triton/split-K row can differ, including when only the separate
+                # index projection is shortened by DP padding or a late-layer tail.
+                from sglang.srt.layers.quantization.fp8_block32_sm90 import (
+                    non_deepgemm_rows,
+                )
+
+                main_routes = qm.w8a8_block_fp8_linear.keywords["block32_routes"]
+                idx_routes = iqm.w8a8_block_fp8_linear.keywords["block32_routes"]
+                proj_unsafe = (
+                    non_deepgemm_rows(
+                        routes=main_routes, n=q_main_dim, k=self.q_lora_rank
+                    )
+                    | non_deepgemm_rows(
+                        routes=main_routes,
+                        n=q_main_dim + q_idx_dim,
+                        k=self.q_lora_rank,
+                    )
+                    | {0}
+                )
+                idx_unsafe = (
+                    non_deepgemm_rows(
+                        routes=idx_routes, n=q_idx_dim, k=self.q_lora_rank
+                    )
+                    | {0}
+                )
+                if cp_enabled:
+                    # CP prefill also excludes empty/tiny local queries, even on
+                    # devices whose route table has no entry for the split-4 GEMM.
+                    proj_unsafe.update(range(7))
+                    idx_unsafe.update(range(7))
+                self._merged_wqb_unsafe_rows = (proj_unsafe, idx_unsafe)
+                merged_w = torch.cat([w_main, w_idx], dim=0)
+                s_split = s_main.shape[0]
+                self._merged_wqb_scale_split = s_split
+                merged_s = torch.cat([s_main, s_idx], dim=0)
+                wq_b.weight.data = merged_w[:q_main_dim]
+                idx_wq_b.weight.data = merged_w[q_main_dim:]
+                wq_b.weight_scale_inv.data = merged_s[:s_split]
+                idx_wq_b.weight_scale_inv.data = merged_s[s_split:]
+                pair = (merged_w, merged_s)
+        self.__dict__["_merged_wqb_pair"] = pair
+        self.__dict__["_merged_wqb_checked"] = True
+        return pair
+
+    def _can_merge_wqb_indexer_rows(
+        self, rows, hoisted_pos, metadata, forward_batch, row_plan
+    ) -> bool:
+        unsafe = getattr(self, "_merged_wqb_unsafe_rows", None)
+        if unsafe is None or rows in unsafe[0]:
+            return False
+        idx_unsafe = unsafe[1]
+        if not idx_unsafe:
+            return True
+
+        # Decode/verify score the (possibly hoisted and head-A2A sliced) rows.
+        # Ordinary prefill consumers can further trim padding to the real queries.
+        idx_rows = min(rows, hoisted_pos.shape[0]) if hoisted_pos is not None else rows
+        mode = forward_batch.forward_mode
+        # A prefill graph's eager break projects the live rows at replay time.
+        # Its capture lengths cannot prove the reduction for future replays.
+        if mode.is_extend() and (
+            is_in_breakable_cuda_graph()
+            or prefill_graph.is_capturing()
+            or get_tc_piecewise_forward_context() is not None
+        ):
+            return False
+        if mode.is_decode() or mode.is_target_verify():
+            if row_plan is not None:
+                start, end, _ = row_plan.row_slice
+                idx_rows = min(end, idx_rows) - min(start, idx_rows)
+            return idx_rows not in idx_unsafe
+
+        tail = getattr(metadata, "late_layer_tail", None)
+        lengths = (
+            tail.extend_seq_lens_cpu
+            if tail is not None
+            else forward_batch.extend_seq_lens_cpu
+        )
+        if isinstance(lengths, torch.Tensor):
+            if lengths.device.type != "cpu":
+                return False
+            lengths = lengths.tolist()
+        if lengths is None:
+            return False
+        if dsa_use_prefill_cp(forward_batch):
+            if tail is not None:
+                lengths = tail.local_lens_cpu
+            else:
+                parallel = get_parallel()
+                lengths = interleave_rows_per_request(
+                    lengths, parallel.attn_cp_rank, parallel.attn_cp_size
+                )
+            # CP explicitly slices every indexer input to this rank's real rows.
+            return lengths is not None and min(rows, sum(lengths)) not in idx_unsafe
+        return (
+            idx_rows not in idx_unsafe and min(idx_rows, sum(lengths)) not in idx_unsafe
+        )
+
+    def _normalize_q_lora(
+        self,
+        q: torch.Tensor,
+        *,
+        allow_tuple_wqb: bool = True,
+        allow_tuple_indexer: bool = False,
+        skip_bf16_q_lora: bool = False,
+    ) -> Tuple[
+        torch.Tensor | Tuple[torch.Tensor, torch.Tensor],
+        torch.Tensor | Mxfp8SwizzledInput | Tuple[torch.Tensor, torch.Tensor],
+    ]:
+        # The indexer needs the BF16 normalized row unless its decode/verify wq_b
+        # directly consumes the same (fp8, scale) pair, or the merged wq_b GEMM
+        # already produces indexer queries directly; wq_b takes the quantized one.
+        if _is_hip:
+            return _hip.q_norm_for_wq_b(self, q)
+        method = self.wq_b.quant_method
+        if (
+            allow_tuple_wqb
+            and _is_cuda
+            and self.is_dsv41
+            and get_platform().is_blackwell
+            and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
+            and q.ndim == 2
+            and q.shape[0] > 0
+            and q.shape[1] == 1280
+            and q.stride(1) == 1
+            and getattr(method, "mxfp8_dense_backend", None)
+            == Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
+            and (
+                getattr(method, "use_mxfp8", False)
+                or getattr(self.wq_b, "block_fp8_mxfp8_ready", False)
+            )
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.runtime_context import get_exec
+            if not (
+                is_batch_invariant_mode_enabled()
+                or get_exec().deterministic.enable_deterministic_inference
+            ):
+                from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
+
+                y, quant, scale = rmsnorm_mxfp8(
+                    q, self.q_norm.weight, self.q_norm.variance_epsilon
+                )
+                return y, Mxfp8SwizzledInput(quant, scale)
+
+        def _method_has_block32_routes(qm) -> bool:
+            linear = getattr(qm, "w8a8_block_fp8_linear", None)
+            return getattr(qm, "block32_routes", None) is not None or (
+                isinstance(linear, functools.partial)
+                and linear.keywords.get("block32_routes") is not None
+            )
+
+        indexer = getattr(self, "indexer", None)
+        indexer_qm = (
+            getattr(getattr(indexer, "wq_b", None), "quant_method", None)
+            if indexer is not None
+            else None
+        )
+        indexer_ok = (
+            skip_bf16_q_lora
+            or (
+                isinstance(indexer, DeepseekV41Indexer)
+                and _method_has_block32_routes(indexer_qm)
+                and not getattr(indexer_qm, "use_mxfp8", False)
+                and not getattr(indexer_qm, "block_fp8_as_mxfp8", False)
+            )
+            or (
+                indexer is None
+                and os.environ.get(
+                    "SGLANG_OPT_DSV41_QUANT_CLEANUP",
+                    "1" if dsv41_sm90_on("fp8_gemm") else "0",
+                )
+                == "1"
+                and os.environ.get("SGLANG_OPT_DSV41_QUANT_AND_INDEXER_CLEANUP", "1")
+                != "0"
+            )
+        )
+        rows_ok = q.shape[0] > 0 if skip_bf16_q_lora else (0 < q.shape[0] <= 512)
+        if (
+            allow_tuple_wqb
+            and (allow_tuple_indexer or skip_bf16_q_lora)
+            and _is_cuda
+            and self.is_dsv41
+            and dsv41_sm90_on("fp8_gemm")
+            and os.environ.get("SGLANG_OPT_DSV41_FUSED_QNORM_QUANT", "1") != "0"
+            and not torch._dynamo.is_compiling()
+            and q.is_cuda
+            and q.dtype == self.q_norm.weight.dtype == torch.bfloat16
+            and q.ndim == 2
+            and rows_ok
+            and q.shape[1] == 1280
+            and q.stride(1) == 1
+            and self.q_norm.weight.is_contiguous()
+            and not self.q_norm.cast_x_before_out_mul
+            and self.q_norm.variance_size_override is None
+            and _method_has_block32_routes(method)
+            and not getattr(method, "use_mxfp8", False)
+            and not getattr(method, "block_fp8_as_mxfp8", False)
+            and indexer_ok
+        ):
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+            from sglang.srt.runtime_context import get_exec
+
+            if not (
+                is_batch_invariant_mode_enabled()
+                or get_exec().deterministic.enable_deterministic_inference
+            ):
+                from sglang.kernels.ops.quantization.fp8_block32_act_quant import (
+                    rmsnorm_block32_act_quant_ue8m0_mn_major,
+                )
+
+                pair = rmsnorm_block32_act_quant_ue8m0_mn_major(
+                    q,
+                    self.q_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    emit_normed=False,
+                )
+                return pair, pair
+        q = self.q_norm(q)
+        return q, q
+
     def _compute_q_a(
         self,
         x: torch.Tensor,
@@ -1857,22 +2446,75 @@ class MQALayer(MqaAttentionBase):
             q = qkv_a[..., : self.q_lora_rank]
         else:
             q, _ = self.wq_a(x)
-        return self._normalize_q_lora(q)
+        return self._normalize_q_lora(
+            q, allow_tuple_indexer=getattr(self, "indexer", None) is None
+        )
 
-    def _compute_q_b(
+    def _compute_q_b_with_idx(
         self,
-        q: torch.Tensor,
+        q: torch.Tensor | Tuple[torch.Tensor, torch.Tensor] | Mxfp8SwizzledInput,
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        q, _ = self.wq_b(q)
-        q = q.view(-1, self.n_local_heads, self.head_dim)
+        defer_rope: bool = False,
+        *,
+        row_plan: Optional[head_a2a.HeadA2APlan] = None,
+        merged_pair: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        born_fp8: bool = False,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """Project ``q_lora`` through ``wq_b`` (or merged ``[wq_b; indexer.wq_b]``),
+        returning ``(q_main [T, H, D], q_idx [T, H_idx * D_idx] | None)``."""
+        q_idx: Optional[torch.Tensor] = None
+        if row_plan is not None and row_plan.row_q:
+            q, positions = head_a2a.project_row_q(
+                layer=self, q_lora=q, positions=positions, plan=row_plan
+            )
+        elif merged_pair is not None:
+            merged_w, merged_s = merged_pair
+            method = self.wq_b.quant_method
+            if isinstance(q, tuple):
+                q_merged = method.w8a8_block_fp8_linear(
+                    input=q[0],
+                    weight=merged_w,
+                    block_size=method.weight_block_size,
+                    weight_scale=merged_s,
+                    input_scale=q[1],
+                    bias=None,
+                )
+            else:
+                q_merged = method.w8a8_block_fp8_linear(
+                    input=q,
+                    weight=merged_w,
+                    block_size=method.weight_block_size,
+                    weight_scale=merged_s,
+                    input_scale=None,
+                    bias=None,
+                )
+            q_main_dim = self.n_local_heads * self.head_dim
+            q_idx = q_merged[:, q_main_dim:]
+            q = q_merged[:, :q_main_dim]
+            q = q.view(q.shape[0], self.n_local_heads, self.head_dim)
+        else:
+            q, _ = self.wq_b(q)
+            q = q.view(q.shape[0], self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
-            return q
+            return q, q_idx
         if not self.q_head_norm:
             if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
-                fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
-                return q_out
+                if born_fp8 and dsv41_attn_proj.q_rope_rows_fp8(
+                    q=q,
+                    freqs_cis=self.freqs_cis,
+                    positions=positions,
+                    out=q_out,
+                ):
+                    return q_out, q_idx
+                if q_out.shape[1] > q.shape[1]:
+                    q_out[:, q.shape[1] :, :].zero_()
+                    fused_q_norm_rope(
+                        q, q_out[:, : q.shape[1], :], None, self.freqs_cis, positions
+                    )
+                else:
+                    fused_q_norm_rope(q, q_out, None, self.freqs_cis, positions)
+                return q_out, q_idx
             # TODO: enable zero-copy path to skip the extra no-rope copy overhead
             if (_is_cuda or _is_gfx95_supported) and q_out is not None:
                 fused_q_norm_rope(
@@ -1882,22 +2524,50 @@ class MQALayer(MqaAttentionBase):
                     self.freqs_cis,
                     positions,
                 )
-                return q_out
-            fused_rope_inplace(
-                q[..., -self.qk_rope_head_dim :],
-                None,
-                self.freqs_cis,
-                positions=positions,
-            )
+                return q_out, q_idx
+            if defer_rope:
+                # The K norm/RoPE store launch rotates q (attn_proj kv_store_q_rope).
+                return q, q_idx
+            if not (
+                self.attn_proj is not None
+                and dsv41_attn_proj.q_rope_rows(
+                    self.attn_proj, q=q, freqs_cis=self.freqs_cis, positions=positions
+                )
+            ):
+                fused_rope_inplace(
+                    q[..., -self.qk_rope_head_dim :],
+                    None,
+                    self.freqs_cis,
+                    positions=positions,
+                )
             if q_out is None:
-                return q
+                return q, q_idx
             q_out.copy_(q)
-            return q_out
+            return q_out, q_idx
         if q_out is None:
-            q_out = torch.empty_like(q)
+            q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
         # Fused warp-per-(token, head) rmsnorm-self + RoPE + write to q_out.
         fused_q_norm_rope(q, q_out, self.eps, self.freqs_cis, positions)
-        return q_out
+        return q_out, q_idx
+
+    def _compute_q_b(
+        self,
+        q: torch.Tensor,
+        positions: torch.Tensor,
+        q_out: Optional[torch.Tensor] = None,
+        defer_rope: bool = False,
+        *,
+        row_plan: Optional[head_a2a.HeadA2APlan] = None,
+    ) -> torch.Tensor:
+        """With ``row_plan.row_q`` the result is this rank's row slice with all heads."""
+        q_res, _ = self._compute_q_b_with_idx(
+            q,
+            positions,
+            q_out,
+            defer_rope=defer_rope,
+            row_plan=row_plan,
+        )
+        return q_res
 
     def _compute_kv_to_cache(
         self,
@@ -1939,9 +2609,36 @@ class MQALayer(MqaAttentionBase):
             eps=self.eps,
             freqs_cis=self.freqs_cis,
             positions=positions,
-            # the query RoPE fused into this store is HIP only
+            # the query RoPE fused into this store: HIP, or SM90 attn_proj
             **({} if q_rope is None else {"q": q_rope}),
         )
+
+    def _cp_local_kv(
+        self, x_linear: torch.Tensor, qkv_a: Optional[torch.Tensor]
+    ) -> torch.Tensor:
+        if qkv_a is not None:
+            return qkv_a[..., self.q_lora_rank :]
+        kv, _ = self.wkv(x_linear)
+        return kv
+
+    def _start_cp_prefill_gathers(
+        self, *, x, x_linear, qkv_a, forward_batch, attn_backend
+    ) -> Tuple[Optional[Callable], Optional[Callable]]:
+        """Start the CP gathers of this rank's SWA KV and low-ratio compressor
+        projections; each returned call finishes one, None keeps its NCCL path."""
+        finish_kv = start_cp_kv_gather(
+            kv=self._cp_local_kv(x_linear, qkv_a), forward_batch=forward_batch
+        )
+        finish_projected = None
+        if (
+            self.compress_ratio in (1, 2)
+            and attn_backend.cp_low_ratio_compressor_runs(self, forward_batch)
+            and not _low_ratio_sources_break(attn_backend, forward_batch)
+        ):
+            finish_projected = start_cp_compressor_gather(
+                compressor=self.compressor, x=x, forward_batch=forward_batch
+            )
+        return finish_kv, finish_projected
 
     def _compute_kv_bf16(
         self,
@@ -2343,6 +3040,60 @@ class MQALayer(MqaAttentionBase):
 
         return q
 
+    def _starts_low_ratio_sources_early(self) -> bool:
+        return (
+            dsv41_sm90_on("decode")
+            and self.compress_ratio in (1, 2)
+            and self.alt_streams is not None
+            and (self.compressor is not None or self.indexer is not None)
+        )
+
+    def _low_ratio_sources_stream(
+        self, attn_backend, forward_batch: ForwardBatch
+    ) -> Optional[torch.cuda.Stream]:
+        """The side stream this forward's ratio 1/2 sources start on, ahead of Q/KV;
+        None leaves them after Q/KV on the caller's stream."""
+        mode = forward_batch.forward_mode
+        if (
+            self.early_low_ratio_sources
+            and (mode.is_decode() or mode.is_target_verify())
+            and not _low_ratio_sources_break(attn_backend, forward_batch)
+        ):
+            return self.alt_streams[-1]
+        return None
+
+    def _start_low_ratio_sources(
+        self,
+        stream: torch.cuda.Stream,
+        *,
+        attn_backend,
+        x: torch.Tensor,
+        q_lora: Optional[torch.Tensor],
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        row_plan: Optional[head_a2a.HeadA2APlan],
+    ) -> None:
+        """Fork ``stream`` here and launch the compressor on it, or the indexer when
+        given ``q_lora``. The caller joins it before returning and x and q_lora outlive
+        that join, so neither is record_stream'ed, which would pin them in the graph pool.
+        """
+        run_compressor = q_lora is None
+        if (self.compressor if run_compressor else self.indexer) is None:
+            return
+        producer = torch.cuda.current_stream()
+        stream.wait_stream(producer)
+        with torch.cuda.stream(stream):
+            attn_backend.forward_low_ratio_sources(
+                layer=self,
+                x=x,
+                q_lora=q_lora,
+                positions=positions,
+                forward_batch=forward_batch,
+                run_compressor=run_compressor,
+                run_indexer=not run_compressor,
+                row_slice=None if row_plan is None else row_plan.row_slice,
+            )
+
     def _forward_prepare(
         self,
         x: torch.Tensor,
@@ -2354,17 +3105,42 @@ class MQALayer(MqaAttentionBase):
         q_rope_out: Optional[torch.Tensor] = None,
         k_nope_out: Optional[torch.Tensor] = None,
         k_rope_out: Optional[torch.Tensor] = None,
+        defer_cp_attention: bool = False,
+        row_plan: Optional[head_a2a.HeadA2APlan] = None,
+        born_fp8: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """``row_plan``: attention runs head<->row exchanged (deepseek_v4_head_a2a);
+        q_out then holds what ``head_a2a.new_q_buffer`` allocated."""
         x_linear = x_quant if x_quant is not None else x
+        sources_stream = self._low_ratio_sources_stream(attn_backend, forward_batch)
+        start_sources = (
+            None
+            if sources_stream is None
+            else functools.partial(
+                self._start_low_ratio_sources,
+                sources_stream,
+                attn_backend=attn_backend,
+                x=x,
+                positions=positions,
+                forward_batch=forward_batch,
+                row_plan=row_plan,
+            )
+        )
+        if start_sources is not None:
+            # Depends on x alone, and writes the keys the indexer reads after it.
+            start_sources(q_lora=None)
         if self.fuse_wqa_wkv:
-            qkv_a, _ = self.wqkv_a(x_linear)
+            qkv_a = (
+                head_a2a.wqkv_a_row_q(layer=self, x=x, plan=row_plan)
+                if row_plan is not None and x_quant is None
+                else None
+            )
+            if qkv_a is None:
+                qkv_a, _ = self.wqkv_a(x_linear)
             q_lora = qkv_a[..., : self.q_lora_rank]
         else:
             q_lora, _ = self.wq_a(x_linear)
             qkv_a = None
-
-        use_cp = is_cp_active(forward_batch)
-        kv: Optional[torch.Tensor]
 
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_fp8,
@@ -2373,6 +3149,57 @@ class MQALayer(MqaAttentionBase):
 
         unified = is_unified_kv_triton()
         fp8_2buff = is_unified_kv_fp8()
+
+        allow_tuple_wqb = not (
+            row_plan is not None and bool(getattr(row_plan, "row_q", False))
+        )
+        merged_wqb_pair = (
+            self._maybe_build_merged_wqb_indexer(forward_batch)
+            if allow_tuple_wqb
+            and not unified
+            and q_lora.dtype == torch.bfloat16
+            and not torch._dynamo.is_compiling()
+            and not self.use_fused_qk_norm_rope
+            and not _is_npu
+            and not _is_hip
+            else None
+        )
+        metadata = getattr(attn_backend, "forward_metadata", None)
+        hoisted_pos = getattr(metadata, "low_ratio_pos_i64", None)
+        if merged_wqb_pair is not None and not self._can_merge_wqb_indexer_rows(
+            q_lora.shape[0], hoisted_pos, metadata, forward_batch, row_plan
+        ):
+            merged_wqb_pair = None
+        allow_tuple_indexer = (
+            self.compress_ratio in (1, 2)
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            and row_plan is None
+            and not _low_ratio_sources_break(attn_backend, forward_batch)
+            and (hoisted_pos is None or hoisted_pos.shape[0] >= positions.shape[0])
+        )
+        q_for_wqb = None
+        if start_sources is not None and merged_wqb_pair is None:
+            if (
+                allow_tuple_wqb
+                and allow_tuple_indexer
+                and isinstance(getattr(self, "indexer", None), DeepseekV41Indexer)
+            ):
+                q_lora, q_for_wqb = self._normalize_q_lora(
+                    q_lora,
+                    allow_tuple_wqb=True,
+                    allow_tuple_indexer=True,
+                )
+            else:
+                q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+            start_sources(q_lora=q_lora)
+
+        use_cp = is_cp_active(forward_batch)
+        kv: Optional[torch.Tensor]
+        finish_cp_kv = finish_cp_projected = None
+
         is_decode = forward_batch.forward_mode.is_decode_or_idle()
         # The kernel is token-indexed (q, kv and positions are all length M), so
         # a verify batch carrying several draft tokens per request is a shape it
@@ -2431,7 +3258,25 @@ class MQALayer(MqaAttentionBase):
                 q, _ = self.wq_b(q_for_wqb)
                 q_lora_quant = q_for_wqb
             else:
-                q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+                if q_for_wqb is None:
+                    _indexer = getattr(self, "indexer", None)
+                    if allow_tuple_wqb and (
+                        _indexer is None
+                        or (
+                            allow_tuple_indexer
+                            and isinstance(_indexer, DeepseekV41Indexer)
+                        )
+                    ):
+                        q_lora, q_for_wqb = self._normalize_q_lora(
+                            q_lora,
+                            allow_tuple_wqb=True,
+                            allow_tuple_indexer=True,
+                        )
+                    else:
+                        q_lora, q_for_wqb = self._normalize_q_lora(
+                            q_lora,
+                            allow_tuple_wqb=allow_tuple_wqb,
+                        )
                 q, _ = self.wq_b(q_for_wqb)
 
             kv = (
@@ -2592,7 +3437,45 @@ class MQALayer(MqaAttentionBase):
             if q_out is not None:
                 q_out.copy_(q)
         else:
-            q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
+            if use_cp and self.cp_prefill_symm and not defer_cp_attention:
+                # Started before q_b, which hides the transfers; finished below.
+                finish_cp_kv, finish_cp_projected = self._start_cp_prefill_gathers(
+                    x=x,
+                    x_linear=x_linear,
+                    qkv_a=qkv_a,
+                    forward_batch=forward_batch,
+                    attn_backend=attn_backend,
+                )
+            if q_for_wqb is None:
+                _indexer = getattr(self, "indexer", None)
+                if merged_wqb_pair is not None:
+                    _, q_for_wqb = self._normalize_q_lora(
+                        q_lora,
+                        allow_tuple_wqb=True,
+                        allow_tuple_indexer=True,
+                        skip_bf16_q_lora=True,
+                    )
+                elif (
+                    allow_tuple_wqb
+                    and not defer_cp_attention
+                    and (
+                        _indexer is None
+                        or (
+                            allow_tuple_indexer
+                            and isinstance(_indexer, DeepseekV41Indexer)
+                        )
+                    )
+                ):
+                    q_lora, q_for_wqb = self._normalize_q_lora(
+                        q_lora,
+                        allow_tuple_wqb=True,
+                        allow_tuple_indexer=True,
+                    )
+                else:
+                    q_lora, q_for_wqb = self._normalize_q_lora(
+                        q_lora,
+                        allow_tuple_wqb=allow_tuple_wqb,
+                    )
             if _is_hip:
                 q, q_lora, fuse_q_rope, self._hip_q_rope_freqs = _hip.compute_q_b(
                     self,
@@ -2605,8 +3488,29 @@ class MQALayer(MqaAttentionBase):
                     forward_batch,
                 )
             else:
-                q = self._compute_q_b(q_for_wqb, positions, q_out)
-                fuse_q_rope = False
+                fuse_q_rope = (
+                    self.attn_proj is not None
+                    and self.attn_proj.kv_store_q_rope
+                    and q_out is None
+                    and not self.q_head_norm
+                    and not self.use_mega_attention
+                    and not unified
+                    and not use_cp
+                    and not in_replay_tail_graph()
+                )
+                q, q_idx = self._compute_q_b_with_idx(
+                    q_for_wqb,
+                    positions,
+                    q_out,
+                    defer_rope=fuse_q_rope,
+                    row_plan=row_plan,
+                    merged_pair=merged_wqb_pair,
+                    born_fp8=born_fp8,
+                )
+                if q_idx is not None:
+                    q_lora = q_idx
+                    if start_sources is not None:
+                        start_sources(q_lora=q_lora)
             if unified:
                 # unified_kv prefill: keep bf16 kv; the backend writes
                 # the ring AFTER attention (2-source path).
@@ -2631,15 +3535,24 @@ class MQALayer(MqaAttentionBase):
                     forward_batch=forward_batch,
                 )
             elif use_cp:
+                if defer_cp_attention:
+                    # Prefill graph capture: from the gather on, the span through
+                    # the attention core is one eager break (cp_attention).
+                    return q, prefill_graph.CpAttentionInputs(
+                        x,
+                        q_lora,
+                        self._cp_local_kv(x_linear, qkv_a).contiguous(),
+                        positions,
+                    )
                 # every rank writes the whole chunk's window KV with the fused fp32 store
-                if qkv_a is not None:
-                    kv = qkv_a[..., self.q_lora_rank :]
-                else:
-                    kv, _ = self.wkv(x_linear)
-                kv = cp_materialize_global_token_order(
-                    kv.contiguous(),
-                    forward_batch,
-                    torch.cuda.current_stream(),
+                kv = (
+                    finish_cp_kv()
+                    if finish_cp_kv is not None
+                    else cp_materialize_global_token_order(
+                        self._cp_local_kv(x_linear, qkv_a).contiguous(),
+                        forward_batch,
+                        torch.cuda.current_stream(),
+                    )
                 )
                 tail = attn_backend.forward_metadata.late_layer_tail
                 global_positions = (
@@ -2674,6 +3587,11 @@ class MQALayer(MqaAttentionBase):
                 )
                 kv = None
 
+        if sources_stream is not None:
+            # Attention is the first reader of anything the sources wrote.
+            torch.cuda.current_stream().wait_stream(sources_stream)
+            return q, kv
+
         del qkv_a
 
         if self.compress_ratio in (1, 2) and (
@@ -2688,6 +3606,12 @@ class MQALayer(MqaAttentionBase):
                     q_lora=q_lora,
                     positions=positions,
                     forward_batch=forward_batch,
+                    cp_projected=(
+                        finish_cp_projected()
+                        if finish_cp_projected is not None
+                        else None
+                    ),
+                    row_slice=None if row_plan is None else row_plan.row_slice,
                 )
         else:
             use_npu_cp_full_metadata = use_cp and _is_npu
@@ -2756,6 +3680,78 @@ class MQALayer(MqaAttentionBase):
             return mhc.AttnOutput(pad_with_zero_rows(out.partial, x.shape[0]))
         return pad_with_zero_rows(out, x.shape[0])
 
+    def _maybe_q8kv8_born_fp8_q_buffer(
+        self,
+        *,
+        x: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        attn_backend,
+        unified: bool,
+        enable_multi_stream: bool,
+        low_ratio_multi_stream: bool,
+        cp_capture: bool,
+    ) -> Optional[Tuple[int, torch.Tensor, slice]]:
+        """When ``SGLANG_OPT_DSV41_Q8KV8_BORN_FP8_Q`` is enabled and this forward
+        will consume FP8 Q exclusively via SM90 Q8KV8 sparse prefill, return
+        ``(padded_heads, q_fp8_buf, tp_slice)`` backed by ``_q8kv8_qpad_buf``.
+
+        Returns ``None`` on every path that may read BF16 Q (SWA tail replay,
+        short/non-Q8KV8 chunks, decode/verify, CUDA graph capture, etc.).
+        """
+        if not (
+            envs.SGLANG_OPT_DSV41_Q8KV8_BORN_FP8_Q.get()
+            and _is_cuda
+            and self.is_dsv41
+            and not self.q_head_norm
+            and not self.use_mega_attention
+            and not self.use_fused_qk_norm_rope
+            and not unified
+            and not enable_multi_stream
+            and not low_ratio_multi_stream
+            and not cp_capture
+            and not is_in_breakable_cuda_graph()
+            and not in_replay_tail_graph()
+            and self.head_dim == 512
+            and self.qk_rope_head_dim == 64
+            and self.n_local_heads % 8 == 0
+            and 0 < self.n_local_heads <= 128
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.shape[0] > 0
+            and self.freqs_cis.dtype == torch.complex64
+            and self.freqs_cis.is_contiguous()
+            and self.freqs_cis.shape[1] == 32
+            and positions.shape == (x.shape[0],)
+            and positions.dtype in (torch.int32, torch.int64)
+            and positions.is_contiguous()
+            and not torch.cuda.is_current_stream_capturing()
+            and isinstance(attn_backend, DeepseekV4AttnBackend)
+            and attn_backend.will_use_q8kv8_sparse_prefill(
+                forward_batch, num_qo_tokens=x.shape[0]
+            )
+        ):
+            return None
+        from sglang.kernels.ops.attention.sparse_mla_q8kv8_prefill_sm90 import (
+            q8kv8_padded_num_heads,
+        )
+
+        padded_heads = q8kv8_padded_num_heads(self.n_local_heads)
+        kernel_num_heads = self._kernel_num_heads(x.shape[0])
+        if kernel_num_heads != padded_heads or (
+            self.n_local_heads != padded_heads and self.attn_tp_size == 1
+        ):
+            return None
+        q_fp8 = attn_backend._get_q8kv8_qpad_buf(
+            x.shape[0], padded_heads, self.head_dim, x.device
+        )
+        tp_slice = (
+            slice(None)
+            if self.n_local_heads == padded_heads
+            else slice(0, self.n_local_heads)
+        )
+        return padded_heads, q_fp8, tp_slice
+
     def forward(
         self,
         x: torch.Tensor,
@@ -2766,6 +3762,8 @@ class MQALayer(MqaAttentionBase):
     ) -> Union[torch.Tensor, mhc.AttnOutput]:
         if not get_attn_tp_context().input_scattered and x.shape[0] == 0:
             return x
+        if forward_batch.forward_mode.is_idle():
+            return torch.zeros_like(x)
 
         attn_backend = get_attn_backend()
         if TYPE_CHECKING:
@@ -2786,6 +3784,7 @@ class MQALayer(MqaAttentionBase):
                 real_num_tokens=metadata.real_num_tokens,
                 defer_all_reduce=defer_all_reduce,
             )
+        cp_capture = prefill_graph.is_capturing()
 
         enable_multi_stream = (
             envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
@@ -2869,8 +3868,17 @@ class MQALayer(MqaAttentionBase):
                 "SGLANG_DSV4_UNIFIED_KV_FP8=0."
             )
 
+        if cp_capture and (
+            unified
+            or enable_multi_stream
+            or low_ratio_multi_stream
+            or self.use_mega_attention
+        ):
+            raise RuntimeError("prefill graph: unsupported CP attention path")
         tp_slice, q_padded, q_out, q_rope = slice(None), None, None, None
         k_nope, k_rope = None, None
+        row_plan = None
+        born_fp8 = False
         if self.use_mega_attention:
             kernel_num_heads = 64 if self.n_local_heads <= 64 else 128
         elif (
@@ -2901,6 +3909,38 @@ class MQALayer(MqaAttentionBase):
                 k_nope = nope_pool.new_empty((x.shape[0], nope_pool.shape[-1]))
                 k_rope = rope_pool.new_empty((x.shape[0], rope_pool.shape[-1]))
             kernel_num_heads = self.n_local_heads
+        elif (
+            self.head_a2a
+            and not unified
+            and not enable_multi_stream
+            and not is_in_breakable_cuda_graph()
+            and (
+                row_plan := head_a2a.plan_head_a2a(
+                    layer=self, num_rows=x.shape[0], forward_batch=forward_batch
+                )
+            )
+            is not None
+        ):
+            # Attention takes every head of a row slice (attend_rows), not this
+            # rank's heads padded to the kernel's.
+            kernel_num_heads = self.n_local_heads
+            q_a2a = head_a2a.new_q_buffer(layer=self, x=x, plan=row_plan)
+            q_out = q_a2a if row_plan.row_q else q_a2a[: x.shape[0]]
+        elif (
+            born_fp8_q := self._maybe_q8kv8_born_fp8_q_buffer(
+                x=x,
+                positions=positions,
+                forward_batch=forward_batch,
+                attn_backend=attn_backend,
+                unified=unified,
+                enable_multi_stream=enable_multi_stream,
+                low_ratio_multi_stream=low_ratio_multi_stream,
+                cp_capture=cp_capture,
+            )
+        ) is not None:
+            kernel_num_heads, q_padded, tp_slice = born_fp8_q
+            q_out = q_padded
+            born_fp8 = True
         else:
             kernel_num_heads = (
                 self.n_local_heads
@@ -2978,6 +4018,9 @@ class MQALayer(MqaAttentionBase):
                 q_rope_out=q_rope,
                 k_nope_out=k_nope,
                 k_rope_out=k_rope,
+                defer_cp_attention=cp_capture,
+                row_plan=row_plan,
+                **({"born_fp8": True} if born_fp8 else {}),
             )
             # set by _forward_prepare when q comes back unroped for the attention to rope
             q_rope_freqs, self._hip_q_rope_freqs = self._hip_q_rope_freqs, None
@@ -3045,7 +4088,16 @@ class MQALayer(MqaAttentionBase):
         else:
             attn_q = q_padded if q_padded is not None else q
             save_kv_cache = False
-            if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+            if cp_capture:
+                if not isinstance(kv, prefill_graph.CpAttentionInputs):
+                    raise RuntimeError("prefill graph: unsupported CP attention path")
+                o = attn_q.new_empty(
+                    (*attn_q.shape[:-1], self.attn_mqa.v_head_dim), dtype=x.dtype
+                )
+                prefill_graph.cp_attention(self, *kv, attn_q, attn_sink, o)
+            elif (
+                forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph()
+            ):
                 assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
@@ -3069,6 +4121,14 @@ class MQALayer(MqaAttentionBase):
                     self.compress_ratio,
                     attn_sink,
                     save_kv_cache,
+                )
+            elif row_plan is not None:
+                o = head_a2a.attend_rows(
+                    layer=self,
+                    q=q_a2a,
+                    plan=row_plan,
+                    attn_backend=attn_backend,
+                    forward_batch=forward_batch,
                 )
             else:
                 o = attn_backend.forward(
@@ -3123,6 +4183,22 @@ class MQALayer(MqaAttentionBase):
                 self.wo_a.weight.view(G, self.o_lora_rank, -1),
                 self.wo_a.weight_scale_inv.data,
             )
+        elif self.wo_a_fp8_block32:
+            from sglang.srt.layers.attention.dsv4.wo_a_fp8_block32 import (
+                wo_a_emit_block32_ue8m0,
+            )
+
+            with wo_a_emit_block32_ue8m0(self._can_emit_wo_a_block32_ue8m0()):
+                o = dsv41_attn_proj.wo_a_fp8_block32(
+                    self.attn_proj,
+                    o=o,
+                    freqs_cis=self.freqs_cis,
+                    positions=positions,
+                    forward_mode=forward_batch.forward_mode,
+                    weight=self.wo_a.weight,
+                    weight_scale=self.wo_a.weight_scale_inv,
+                    num_groups=self.n_local_groups,
+                )
         else:
             fuse_mxfp8_quant = (
                 self.use_flashinfer_mxfp8_wo_b and not get_forward().sp_active
@@ -3149,6 +4225,15 @@ class MQALayer(MqaAttentionBase):
                     cos4,
                     sin4,
                     qk_nope_dim=self.qk_nope_head_dim,
+                )
+            elif self.attn_proj is not None:
+                # V4.1 reference rounding of the bf16 wo_a input.
+                o = dsv41_attn_proj.wo_a_bf16_input(
+                    o=o,
+                    freqs_cis=self.freqs_cis,
+                    positions=positions,
+                    forward_mode=forward_batch.forward_mode,
+                    num_groups=self.n_local_groups,
                 )
             elif inv_rope is None and not fuse_rope_wo_a and not fuse_rope_quant:
                 # The fused path folds this in; it must not run twice.
@@ -3340,6 +4425,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         self.boundary_reduction = current_moe_backends().boundary_reduction
         self.hidden_size = config.hidden_size
         self.layer_id = layer_id
+        self.is_nextn = bool(is_nextn)
         self.boundary_pre_from_prev = (
             config.hc_pre_from_prev_sublayer and not is_nextn
             if boundary_pre_from_prev is None
@@ -3413,7 +4499,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
             _hip.init_decoder_layer(self, quant_config)
         self.hc_cfg = mhc.HcConfig(
             mult=hc_mult,
-            sinkhorn_iters=config.hc_sinkhorn_iters,
+            sinkhorn_iters=self.hc_sinkhorn_iters,
             eps=config.hc_eps,
             rms_eps=config.rms_norm_eps,
             hidden=config.hidden_size,
@@ -3812,6 +4898,36 @@ def _finalize_dspark_aux(
     return _scatter_tail_rows(tail=tail, rows=packed, num_tokens=num_tokens, zero=True)
 
 
+def _tail_logprob_start_lens(
+    forward_batch: ForwardBatch, tail: LateLayerTail
+) -> List[int]:
+    """extend_logprob_start_lens_cpu on the tail layout. A prompt-logprob reader's
+    tail is its whole extend, so its start stands; every other start is the tail's end.
+    """
+    if not getattr(forward_batch, "return_logprob", False):
+        return list(tail.extend_seq_lens_cpu)
+    return [
+        min(start, t)
+        for start, t in zip(
+            forward_batch.extend_logprob_start_lens_cpu,
+            tail.extend_seq_lens_cpu,
+            strict=True,
+        )
+    ]
+
+
+def _late_layer_tail_logits_metadata(
+    forward_batch: ForwardBatch, tail: LateLayerTail
+) -> LogitsMetadata:
+    logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
+    logits_metadata.extend_seq_lens = tail.extend_seq_lens
+    logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
+    logits_metadata.extend_logprob_start_lens_cpu = _tail_logprob_start_lens(
+        forward_batch, tail
+    )
+    return logits_metadata
+
+
 class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
     """CUDA execution with declared residual reads and writes."""
 
@@ -3819,6 +4935,47 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         super().__init__(*args, **kwargs)
         self.self_attn.wo_b.reduce_results = False
         self.mlp.reduce_results = False
+        # Symmetric-memory prefill MoE (CpMoeSymmTransport) for CP or single-node DP,
+        # and whether each rank routes its own rows locally.
+        parallel = get_parallel()
+        self.cp_moe_symm = (
+            self.dsa_enable_prefill_cp
+            and dsv41_sm90_on("cp")
+            and cp_moe_symm_supported(self.mlp)
+        )
+        self.dp_prefill_moe_symm = (
+            not self.dsa_enable_prefill_cp
+            and not self.is_nextn
+            and dsv41_sm90_role() in ("prefill", "mix")
+            and parallel.attn_dp_size > 1
+            and parallel.attn_dp_size == parallel.tp_size
+            and parallel.attn_tp_size == 1
+            and self.moe_a2a_backend.is_none()
+            and dsv41_sm90_on("cp")
+            and cp_moe_symm_supported(self.mlp)
+        )
+        self.prefill_moe_symm = self.cp_moe_symm or self.dp_prefill_moe_symm
+        self.cp_local_router = (
+            self.prefill_moe_symm
+            and cp_local_router_supported(self.mlp)
+            and not check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+        )
+        # Each DP rank routes its own rows while the hidden all-gather runs.
+        self.dp_local_router = (
+            dsv41_sm90_lossy("dp_local_router")
+            and dsv41_sm90_role() in ("decode", "mix")
+            and not self.dsa_enable_prefill_cp
+            and parallel.attn_dp_size > 1
+            and parallel.attn_tp_size == 1
+            and self.moe_a2a_backend.is_none()
+            and cp_local_router_supported(
+                self.mlp,
+                allow_draft=(
+                    self.is_nextn
+                    and envs.SGLANG_OPT_DSV41_DRAFT_DP_LOCAL_ROUTER.get()
+                ),
+            )
+        )
         declarations = hc_boundary.stages(self.config, self.layer_id, layer=self)
         self.attn_boundary, self.ffn_boundary = append_stages(
             (declarations[0], self.input_layernorm),
@@ -3850,6 +5007,12 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
             return OverlappedMoeTransport(
                 self.mlp, hidden_states, batch, call.tbo_subbatch_index, overlapped_rows
             )
+        if self.prefill_moe_symm:
+            transport = bind_cp_moe_symm_transport(
+                self, hidden_states, batch, call, rows
+            )
+            if transport is not None:
+                return transport
         return hc_boundary.MoeTransport(self, hidden_states, batch, call, rows)
 
     def forward(
@@ -3879,15 +5042,32 @@ class DeepseekV4CudaDecoderLayer(DeepseekV4DecoderLayerBase):
         )
         transport = self.ffn_boundary.transport_context(forward_batch)
         with self.ffn_boundary.exit(forward_batch) as output:
-            hidden_states = self.mlp(
-                hidden_states,
-                forward_batch,
-                input_ids=transport.input_ids,
-                input_ids_global=transport.input_ids_global,
-                skip_shared_experts=transport.do_shared_local,
-                return_moe_output=transport.return_moe_output,
-                leave_output_sum=True,
-            )
+            if isinstance(transport, CpMoeSymmTransport):
+                hidden_states = transport.run_experts(self.mlp)
+            else:
+                mask_dp_slots = (
+                    isinstance(transport, hc_boundary.MoeTransport)
+                    and transport._use_tp_moe_gather
+                    and hc_boundary.uses_dp_moe_slot_mask(forward_batch)
+                )
+                with get_forward().scoped(
+                    dp_moe_request_counts=forward_batch.dp_moe_request_counts
+                    if mask_dp_slots
+                    else None,
+                    dp_moe_live_rows=forward_batch.dp_moe_live_rows
+                    if mask_dp_slots
+                    else None,
+                ):
+                    hidden_states = self.mlp(
+                        hidden_states,
+                        forward_batch,
+                        input_ids=transport.input_ids,
+                        input_ids_global=transport.input_ids_global,
+                        skip_shared_experts=transport.do_shared_local,
+                        return_moe_output=transport.return_moe_output,
+                        leave_output_sum=True,
+                        topk_output=transport.topk_output,
+                    )
             return output.finish(hidden_states)
 
     @functools.cached_property
@@ -4012,7 +5192,10 @@ class DeepseekV4Model(nn.Module):
     fall_back_to_pt_during_load = False
     # Class-level defaults for instances built without running __init__.
     decoder_replay_tail: Optional[DecoderReplayTail] = None
+    decode_tp_sp = False
     engram_kv_stream = None
+    # Set when prompts carry image tokens (DeepseekV4ForCausalLM.takes_image_inputs).
+    cp_image_token_id: Optional[int] = None
 
     def __init__(
         self,
@@ -4093,10 +5276,21 @@ class DeepseekV4Model(nn.Module):
             ),
             prefix=add_prefix("layers", prefix),
             final_read=hc_boundary.FinalRead() if _is_cuda else None,
-            stage_facts=functools.partial(hc_boundary.stages, config)
-            if _is_cuda
-            else None,
+            stage_facts=(
+                functools.partial(hc_boundary.stages, config) if _is_cuda else None
+            ),
         )
+        if (
+            _is_cuda
+            and config.model_type == "deepseek_v41"
+            and 2 in config.compress_ratios
+            and is_dsa_enable_prefill_cp()
+        ):
+            min_rows = resolve_cp_c2_local_min_rows(get_parallel().attn_cp_group)
+            for i in range(self.start_layer, self.end_layer):
+                attn = self.layers[i].self_attn
+                if attn.compress_ratio == 2 and attn.compressor is not None:
+                    attn.compressor.cp_c2_local_min_rows = min_rows
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         else:
@@ -4136,6 +5330,19 @@ class DeepseekV4Model(nn.Module):
             )
 
         self.dspark_layers_to_capture: Optional[List[int]] = None
+        # Decode / verify mHC rows split over TP (deepseek_v4_tp_sp).
+        self.decode_tp_sp = (
+            _is_cuda
+            and dsv41_sm90_on("mix_decode")
+            and dsv41_sm90_role() == "mix"
+            and self.hc_pre_from_prev_sublayer
+            and self.pp_group.world_size == 1
+            and not get_exec().deterministic.enable_deterministic_inference
+            and all(
+                tp_sp.decode_tp_sp_supported(self.layers[i])
+                for i in range(self.start_layer, self.end_layer)
+            )
+        )
 
         # Decoder SWA bounded replay: layers from late_layer_start on run over each
         # request's last SWA_WINDOW extend tokens only.
@@ -4144,26 +5351,24 @@ class DeepseekV4Model(nn.Module):
         # written for every row (DeepseekV4AttnBackend.write_tail_source_kv).
         self.tail_writes_source_kv = False
         if get_exec().features.enable_decoder_swa_bounded_replay:
-            assert config.kv_source_layer_ids, (
-                "decoder SWA bounded replay needs kv_source_layer_ids"
-            )
+            assert (
+                config.kv_source_layer_ids
+            ), "decoder SWA bounded replay needs kv_source_layer_ids"
             last_source = max(config.kv_source_layer_ids)
             self.tail_writes_source_kv = True
             self.late_layer_start = (
                 last_source if self.tail_writes_source_kv else last_source + 1
             )
             if self.tail_writes_source_kv:
-                assert self.layers[last_source].engram is None, (
-                    "the last kv_source layer must not carry an Engram"
-                )
+                assert (
+                    self.layers[last_source].engram is None
+                ), "the last kv_source layer must not carry an Engram"
                 # The tail layers read the top-k and candidates the source layer
                 # publishes inside the tail; no earlier layer carries them over.
                 assert (
                     last_source in config.index_source_layer_ids
                     and config.candidate_source_layer_id in (-1, last_source)
-                ), (
-                    "the last kv_source layer must also be the index and candidate source"
-                )
+                ), "the last kv_source layer must also be the index and candidate source"
             late_ratios = set(
                 config.compress_ratios[last_source + 1 : config.num_hidden_layers]
             )
@@ -4171,9 +5376,9 @@ class DeepseekV4Model(nn.Module):
                 0,
                 1,
             }, f"late layers must not compress on their own, got ratios {late_ratios}"
-            assert getattr(config, "num_hash_layers", 0) <= self.late_layer_start, (
-                "decoder SWA bounded replay needs hash routing before the late layers"
-            )
+            assert (
+                getattr(config, "num_hash_layers", 0) <= self.late_layer_start
+            ), "decoder SWA bounded replay needs hash routing before the late layers"
         # Only vision routing reads token IDs in the late layers.
         self.late_layer_vl_routing = (
             config.model_type == "deepseek_v41"
@@ -4181,6 +5386,7 @@ class DeepseekV4Model(nn.Module):
             and not getattr(config, "language_model_only", False)
         )
         self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        self.prefill_graph = prefill_graph.PrefillGraphRunner.maybe_create(self)
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4295,6 +5501,26 @@ class DeepseekV4Model(nn.Module):
                 hoisted[i] = (emb, kv, side_stream.record_event())
         return hoisted
 
+    def _late_layer_ids_global(
+        self, *, tail, tail_input_ids, input_ids_global, cp_extend: bool
+    ):
+        """Token ids of the late layers' MoE rows, for the routers that read them."""
+        if cp_extend and self.late_layer_vl_routing and self.moe_a2a_backend.is_none():
+            # The TP MoE gathers each CP rank's tail rows in rank order.
+            return attn_cp_interleave_gather(tail_input_ids)
+        if get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none():
+            return input_ids_global
+        return tail.rows(input_ids_global)
+
+    def cp_vocab_ids(
+        self, ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> torch.Tensor:
+        """Prefill CP hands the body the scheduler's ids, whose image tokens are
+        pad hashes (prepare_language_model_inputs remaps them on the other
+        paths); Engram and the visual MoE routing read image_token_id."""
+        if self.cp_image_token_id is None or not is_cp_active(forward_batch):
+            return ids
+        return ids.masked_fill(ids >= MM_PAD_SHIFT_VALUE, self.cp_image_token_id)
     def _forward_layers_hc_pre_from_prev(
         self,
         positions: torch.Tensor,
@@ -4315,7 +5541,9 @@ class DeepseekV4Model(nn.Module):
                 # N-gram hashing needs each token's predecessors, so hash the
                 # whole prompt before selecting this CP rank's interleaved rows.
                 total = int(forward_batch.attn_cp_metadata.total_seq_lens)
-                global_input_ids = forward_batch.input_ids[:total]
+                global_input_ids = self.cp_vocab_ids(
+                    forward_batch.input_ids[:total], forward_batch
+                )
                 if is_in_breakable_cuda_graph():
                     hash_ids = self.engram_hasher.new_hash_ids(global_input_ids)
                     bcg_deepseek_v4_engram_hash_ids(
@@ -4388,7 +5616,34 @@ class DeepseekV4Model(nn.Module):
         if _is_cuda:
             residual_batch.start(forward_batch)
             hidden_states = residual_batch.set_written(state, forward_batch)
-        for i in range(self.start_layer, self.end_layer):
+        use_prefill_graph = (
+            cp_extend
+            and self.prefill_graph is not None
+            and self.prefill_graph.eligible(forward_batch)
+        )
+        first_layer = self.start_layer
+        if use_prefill_graph:
+            head_end = self.end_layer if tail is None else self.late_layer_start
+            head = self.prefill_graph.run_layers(
+                self,
+                region=prefill_graph.FULL if tail is None else prefill_graph.HEAD,
+                start=self.start_layer,
+                end=head_end,
+                state=state,
+                positions=positions,
+                input_ids=input_ids,
+                input_ids_global=input_ids_global,
+                hash_ids=hash_ids,
+                forward_batch=forward_batch,
+                tail=tail,
+                capture_dspark=capture_dspark,
+                packer=dspark_aux_hidden_states,
+            )
+            if head is not None:
+                state, first_layer = head, head_end
+            # A capture that failed cleared the stream with its body.
+            hidden_states = residual_batch.set_written(state, forward_batch)
+        for i in range(first_layer, self.end_layer):
             if _is_cuda:
                 layer = self.layers[i]
                 if (
@@ -4430,6 +5685,14 @@ class DeepseekV4Model(nn.Module):
                             positions=positions,
                             forward_batch=forward_batch,
                         )
+                if tail.skip_layers:
+                    return self._skip_late_layers(
+                        state,
+                        tail,
+                        forward_batch=forward_batch,
+                        capture_dspark=capture_dspark,
+                        dspark_aux_hidden_states=dspark_aux_hidden_states,
+                    )
                 # Decode reaches back at most SWA_WINDOW positions.
                 if tail_in_graph:
                     # Eager break: re-run at replay so the backend swaps onto the
@@ -4464,15 +5727,24 @@ class DeepseekV4Model(nn.Module):
                         bcg_deepseek_v4_exit_late_layer_tail()
                         return residual, pre, tail
                 else:
+                    if (
+                        _is_cuda
+                        and cp_extend
+                        and envs.SGLANG_OPT_DSV41_SM90_INDEX_PLAN_REUSE.get()
+                        and not torch.cuda.is_current_stream_capturing()
+                    ):
+                        attn_backend.compact_tail_index_ranges(positions, forward_batch)
                     saved_full = attn_backend.enter_late_layer_tail(forward_batch)
                 state = state.take_rows(tail.rows)
                 if _is_cuda:
                     hidden_states = residual_batch.set_written(state, forward_batch)
                 input_ids = tail.rows(input_ids)
-                if not (
-                    get_parallel().attn_dp_size > 1 and self.moe_a2a_backend.is_none()
-                ):
-                    input_ids_global = tail.rows(input_ids_global)
+                input_ids_global = self._late_layer_ids_global(
+                    tail=tail,
+                    tail_input_ids=input_ids,
+                    input_ids_global=input_ids_global,
+                    cp_extend=cp_extend,
+                )
                 positions = tail.positions
                 if hash_ids is not None:
                     hash_ids = tail.rows(hash_ids)
@@ -4491,6 +5763,27 @@ class DeepseekV4Model(nn.Module):
                     residual_batch.clear(forward_batch)
                     attn_backend.exit_late_layer_tail(saved_full, forward_batch)
                     return residual, pre, tail
+                if use_prefill_graph:
+                    late = self.prefill_graph.run_layers(
+                        self,
+                        region=prefill_graph.TAIL,
+                        start=i,
+                        end=self.end_layer,
+                        state=state,
+                        positions=positions,
+                        input_ids=input_ids,
+                        input_ids_global=input_ids_global,
+                        hash_ids=hash_ids,
+                        forward_batch=forward_batch,
+                        tail=tail,
+                        capture_dspark=capture_dspark,
+                        packer=dspark_aux_hidden_states,
+                    )
+                    if late is not None:
+                        residual_batch.clear(forward_batch)
+                        attn_backend.exit_late_layer_tail(saved_full, forward_batch)
+                        return late.residual, late.pre, tail
+                    hidden_states = residual_batch.set_written(state, forward_batch)
             if use_tail_graph and tail is None and i == self.late_layer_start:
                 residual, pre, aux = self.decoder_replay_tail.run_idle(
                     state=state,
@@ -4523,10 +5816,12 @@ class DeepseekV4Model(nn.Module):
                 )
                 if hoisted_engram_kv is not None:
                     _, kv, kv_ready = hoisted_engram_kv.pop(i)
-                    torch.cuda.current_stream().wait_event(kv_ready)
+                    main = torch.cuda.current_stream()
+                    main.wait_event(kv_ready)
                     hidden_states = engram.gate(
                         state.residual, kv, input_ids=input_ids, gate_basis=gate_basis
                     )
+                    kv.record_stream(main)
                     del kv
                 else:
                     hidden_states = engram(
@@ -4598,6 +5893,29 @@ class DeepseekV4Model(nn.Module):
                 attn_backend.exit_late_layer_tail(saved_full, forward_batch)
             return state.residual, state.pre, tail
         return state.residual, state.pre, None
+
+    def _skip_late_layers(
+        self,
+        state: mhc.HcState,
+        tail: LateLayerTail,
+        *,
+        forward_batch: ForwardBatch,
+        capture_dspark: bool,
+        dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+    ) -> Tuple[torch.Tensor, torch.Tensor, LateLayerTail]:
+        """End a forward whose late layers no request reads (tail.skip_layers) at
+        the switch. The logits and DSpark consumers still get the tail row layout,
+        filled from the last early layer and zeros; nothing reads those values."""
+        get_attn_backend().skip_late_layer_tail()
+        state = state.take_rows(tail.rows)
+        if capture_dspark:
+            like = state.residual[:, 0]
+            for i in range(self.late_layer_start, self.end_layer):
+                if i in self.dspark_layers_to_capture:
+                    dspark_aux_hidden_states.slot(like).zero_()
+        if _is_cuda:
+            residual_batch.clear(forward_batch)
+        return state.residual, state.pre, tail
 
     def _can_run_tbo(self, forward_batch: ForwardBatch) -> bool:
         """DSV4 prefill-only two-batch-overlap gate.
@@ -4801,13 +6119,30 @@ class DeepseekV4Model(nn.Module):
             )
             # Token ids are replicated within an attention-TP group. Use replicate
             # gather here to avoid summing duplicated ids when attention_tp_size > 1.
-            # Clone because the MAX_LEN gather may zero its local input in place.
-            dp_gather_replicate(
-                input_ids_global, input_ids[:, None].clone(), forward_batch
+            # Clone because the MAX_LEN gather may zero its local input in place
+            # when attn_tp_size > 1. Under SGLANG_OPT_DSV41_FAST_INPUT_IDS_AG with
+            # attn_tp_size == 1, attn_cp_size == 1 and MAX_LEN padding, the gather
+            # never mutates local_tokens, so pass a contiguous view directly (saving
+            # a clone launch and exposing input_ids's persistent graph buffer).
+            parallel = get_parallel()
+            no_clone = (
+                envs.SGLANG_OPT_DSV41_FAST_INPUT_IDS_AG.get()
+                and parallel.attn_tp_size == 1
+                and parallel.attn_cp_size == 1
+                and forward_batch.dp_padding_mode is not None
+                and forward_batch.dp_padding_mode.is_max_len()
             )
+            local_ids = (
+                input_ids[:, None].contiguous()
+                if no_clone
+                else input_ids[:, None].clone()
+            )
+            dp_gather_replicate(input_ids_global, local_ids, forward_batch)
             input_ids_global = input_ids_global.squeeze(-1)
         else:
             input_ids_global = getattr(forward_batch, "input_ids_global", input_ids)
+        input_ids = self.cp_vocab_ids(input_ids, forward_batch)
+        input_ids_global = self.cp_vocab_ids(input_ids_global, forward_batch)
 
         capture_dspark = self.dspark_layers_to_capture is not None
         dspark_aux_hidden_states = (
@@ -4848,7 +6183,25 @@ class DeepseekV4Model(nn.Module):
             )
         last_pre = None
         tail = None
-        if self.hc_pre_from_prev_sublayer:
+        row_plan = (
+            tp_sp.plan_decode_tp_sp(
+                forward_batch=forward_batch, rows=hidden_states.shape[0]
+            )
+            if self.decode_tp_sp
+            else None
+        )
+        if row_plan is not None:
+            hidden_states, last_pre = tp_sp.forward_layers(
+                self,
+                row_plan,
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                input_ids=input_ids,
+                input_ids_global=input_ids_global,
+                dspark_aux_hidden_states=dspark_aux_hidden_states,
+            )
+        elif self.hc_pre_from_prev_sublayer:
             assert not run_tbo, "two-batch overlap is not wired for this hc scheme"
             # Hand the layer input over without keeping a reference here, so the
             # layer loop can free it once the first residual replaces it.
@@ -4953,6 +6306,17 @@ class DeepseekV4Model(nn.Module):
                 hidden_states, self.hc_head_fn, self.hc_head_scale, self.hc_head_base
             )
         hidden_states = self.norm(hidden_states)
+        if row_plan is not None:
+            hidden_states, pre_hc_head, aux = tp_sp.gather_outputs(
+                row_plan,
+                hidden_states=hidden_states,
+                pre_hc_head=pre_hc_head,
+                dspark_aux_hidden_states=dspark_aux_hidden_states,
+                forward_batch=forward_batch,
+            )
+            if capture_dspark:
+                return (hidden_states, pre_hc_head), aux
+            return hidden_states, pre_hc_head
 
         # DSpark's model-boundary hook gathers compact tail rows. Other CP
         # outputs are gathered with this rank's full shard layout.
@@ -5005,6 +6369,10 @@ class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
+    # EPD roles and image input, also read by subclasses that build no tower.
+    encoder_only = False
+    language_only = False
+    takes_image_inputs = False
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
@@ -5044,34 +6412,53 @@ class DeepseekV4ForCausalLM(
         self.config = config
         self.tp_size = get_parallel().tp_size
         self.quant_config = quant_config
+        self.vision_parallel_group = None
+        # ModelConfig sets the EPD roles; a bare checkpoint config has neither.
+        self.encoder_only = getattr(config, "encoder_only", False)
+        self.language_only = getattr(config, "language_only", False)
+        if (self.encoder_only or self.language_only) and not dsv41_sm90_on("epd"):
+            raise ValueError(
+                "DeepSeek-V4.1 encoder disaggregation needs SGLANG_OPT_DSV41_SM90 "
+                "on an SM90 GPU"
+            )
+        if self.encoder_only:
+            self._init_encoder_only(config)
+            return
         self.wo_a_fp8 = wo_a_fp8_gemm_enabled(quant_config)
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
+        self.wo_a_fp8_block32 = dsv41_attn_proj.wo_a_fp8_block32_enabled(quant_config)
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
-        self.vision = None
-        if (
+        # Image tokens reach the language model from its own tower, or as the
+        # encoder's spans on a language-only (EPD) server, which builds no tower.
+        self.takes_image_inputs = (
             config.model_type == "deepseek_v41"
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
-        ):
+        )
+        self.vision = None
+        if self.takes_image_inputs and not self.language_only:
+            self.vision_parallel_group = local_vision_group(
+                get_parallel(),
+                get_moe_a2a_backend(),
+                is_cuda=_is_cuda,
+                distribute_images=get_mm().mm_enable_dp_encoder,
+            )
             if (
-                get_parallel().pp_group.world_size != 1
-                or not _v41_vision_a2a_supported()
+                self.vision_parallel_group is not None
+                and self.vision_parallel_group.world_size > 1
             ):
-                raise ValueError(
-                    "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
-                    "MoE A2A requires CUDA MegaMoE"
+                self.select_image_cache_miss_encoder = functools.partial(
+                    select_cached_image_encoder,
+                    self.get_image_feature,
+                    self.vision_parallel_group,
                 )
-
-            args = SimpleNamespace(**vars(config), dim=config.hidden_size)
-            self.vision = ViT(args)
-            self.aligner = Aligner(args)
-            self.image_start = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_end = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+            self._init_vision(config)
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
+        if self.takes_image_inputs:
+            self.model.cp_image_token_id = config.image_token_id
         self.pp_group = get_parallel().pp_group
         if self.pp_group.is_last_rank:
             if self.pp_group.world_size == 1 and config.tie_word_embeddings:
@@ -5086,7 +6473,15 @@ class DeepseekV4ForCausalLM(
                 )
         else:
             self.lm_head = PPMissingLayer()
-        self.logits_processor = LogitsProcessor(config)
+        self.fp8_lm_head_use = resolve_fp8_lm_head_use()
+        self.logits_processor = LogitsProcessor(
+            config,
+            use_fp8_lm_head=self.fp8_lm_head_use.target and self.pp_group.is_last_rank,
+        )
+        # Owner-scattered CP input embedding (cp_shard_input_embeds).
+        self.cp_embed_scatter = (
+            _is_cuda and is_dsa_enable_prefill_cp() and dsv41_sm90_on("cp")
+        )
         self.capture_aux_hidden_states = False
         get_attn_tp_context().init_context(config.q_lora_rank, is_dsa=True)
 
@@ -5108,6 +6503,20 @@ class DeepseekV4ForCausalLM(
         # mid-serving (RL refit sends many partial batches); the prewarm and
         # its barrier must only run on the first (startup) load.
         self._mhc_prewarmed_at_load = False
+        self._share_mhc_prewarm = dsv41_sm90_on("startup")
+
+    def _init_vision(self, config) -> None:
+        args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+        self.vision = ViT(args)
+        self.aligner = Aligner(args)
+        self.image_start = nn.Parameter(torch.empty(config.hidden_size))
+        self.image_end = nn.Parameter(torch.empty(config.hidden_size))
+        self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+
+    def _init_encoder_only(self, config) -> None:
+        raise NotImplementedError(
+            "DeepSeek-V4.1 encoder-only EPD support is added in the EPD commit"
+        )
 
     @torch.inference_mode()
     def wants_prefill_autotune(self) -> bool:
@@ -5178,33 +6587,44 @@ class DeepseekV4ForCausalLM(
     def pad_input_ids(self, input_ids: array, mm_inputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
-    def get_image_feature(self, items):
+    def get_image_feature(self, items, *, local_only=False):
         """Return complete spans for the shared MM cache and chunk scheduler."""
 
-        spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
-        for item in items:
-            item.reconstruct(device.index)
-            h, w = int(item.n_vit_h), int(item.n_vit_w)
-            pixels = torch.as_tensor(item.feature, device=device)
-            plan = item.model_specific_data.get(GPU_PLAN_KEY)
-            patches = (
-                materialize_image_gpu(pixels, plan).to(dtype)
-                if plan is not None
-                else pixels.to(dtype)
-            )
-            features = self.aligner(self.vision(patches, h, w), h, w)
-            r = self.config.vision_downsample_ratio
-            types = image_token_types((h + r - 1) // r, (w + r - 1) // r).to(device)
-            span = torch.empty(
-                (len(types), self.config.hidden_size), device=device, dtype=dtype
-            )
-            span[types == 0] = self.image_start
-            span[types == 1] = features.to(dtype)
-            span[types == 2] = self.image_newline
-            span[types == 3] = self.image_end
-            spans.append(span)
-        return spans
+        spans = encode_images_parallel(
+            items,
+            self._encode_image_span,
+            group=None if local_only else self.vision_parallel_group,
+            downsample_ratio=self.config.vision_downsample_ratio,
+            hidden_size=self.config.hidden_size,
+            device=device,
+            dtype=dtype,
+        )
+        # The encode server slices one [rows, hidden] tensor by its token counts.
+        return torch.cat(spans) if self.encoder_only else spans
+
+    def _encode_image_span(self, item):
+        device, dtype = self.image_start.device, self.image_start.dtype
+        h, w = int(item.n_vit_h), int(item.n_vit_w)
+        pixels = torch.as_tensor(item.feature, device=device)
+        plan = item.model_specific_data.get(GPU_PLAN_KEY)
+        patches = (
+            materialize_image_gpu(pixels, plan).to(dtype)
+            if plan is not None
+            else pixels.to(dtype)
+        )
+        features = self.aligner(self.vision(patches, h, w), h, w)
+        r = self.config.vision_downsample_ratio
+        n_llm_h, n_llm_w = (h + r - 1) // r, (w + r - 1) // r
+        types = image_token_types(n_llm_h, n_llm_w).to(device)
+        span = torch.empty(
+            (len(types), self.config.hidden_size), device=device, dtype=dtype
+        )
+        span[types == 0] = self.image_start
+        span[types == 1] = features.to(dtype)
+        span[types == 2] = self.image_newline
+        span[types == 3] = self.image_end
+        return span
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
         # Keep scheduler hash IDs intact: the shared embedder clamps its input in place.
@@ -5282,11 +6702,37 @@ class DeepseekV4ForCausalLM(
         tail = get_attn_backend().tail_forward_metadata.late_layer_tail
         if tail is None:
             raise RuntimeError("CP bounded-tail logits require prepared tail metadata")
-        logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
-        logits_metadata.extend_seq_lens = tail.extend_seq_lens
-        logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
-        logits_metadata.extend_logprob_start_lens_cpu = tail.extend_seq_lens_cpu
+        logits_metadata = _late_layer_tail_logits_metadata(forward_batch, tail)
         return CPLogitsInputs(tail.rows(input_ids), logits_metadata, tail.token_indices)
+
+    def cp_shard_input_embeds(
+        self, input_ids: torch.Tensor, forward_batch: ForwardBatch
+    ) -> Optional[torch.Tensor]:
+        """This CP rank's shard of the chunk's input embedding, built without
+        embedding the whole chunk; None: embed the chunk and shard it."""
+        if self._embeds_prompt_images(forward_batch):
+            # Place local ViT or disaggregated encoder spans into the full
+            # chunk before its token rows are split across CP ranks.
+            input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
+            return cp_shard_hidden_states(input_embeds, forward_batch)
+        if not self.cp_embed_scatter:
+            return None
+        return cp_shard_input_embeds(self.model.embed_tokens, input_ids, forward_batch)
+
+    @staticmethod
+    def _model_takes_image_inputs(model) -> bool:
+        if hasattr(model, "takes_image_inputs"):
+            return bool(model.takes_image_inputs)
+        return getattr(model, "vision", None) is not None
+
+    def _embeds_prompt_images(self, forward_batch: ForwardBatch) -> bool:
+        return (
+            DeepseekV4ForCausalLM._model_takes_image_inputs(self)
+            and not forward_batch.forward_mode.is_decode()
+            and not forward_batch.forward_mode.is_target_verify()
+            and forward_batch.mm_inputs is not None
+            and any(x is not None for x in forward_batch.mm_inputs)
+        )
 
     def prepare_language_model_inputs(
         self,
@@ -5299,17 +6745,11 @@ class DeepseekV4ForCausalLM(
         Scheduler hash IDs stay intact for multimodal cache keys; the language
         model uses image_token_id for Engram masking and visual MoE routing.
         """
-        if (
-            getattr(self, "vision", None) is not None
-            and not forward_batch.forward_mode.is_decode()
-            and not forward_batch.forward_mode.is_target_verify()
-            and forward_batch.mm_inputs is not None
-            and any(x is not None for x in forward_batch.mm_inputs)
-        ):
+        if DeepseekV4ForCausalLM._embeds_prompt_images(self, forward_batch):
             if input_embeds is not None:
                 raise ValueError("Cannot combine input_embeds and image inputs")
             input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
-        if getattr(self, "vision", None) is not None and not (
+        if DeepseekV4ForCausalLM._model_takes_image_inputs(self) and not (
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
         ):
@@ -5350,6 +6790,17 @@ class DeepseekV4ForCausalLM(
             return get_attn_backend().tail_forward_metadata.late_layer_tail
         return None
 
+    @staticmethod
+    def _gather_cp_output_item(item, forward_batch, stream):
+        gather_fn = (
+            _cp_utils.cp_gather_after_forward
+            if cp_gather_after_forward is _DEFAULT_CP_GATHER_AFTER_FORWARD
+            else cp_gather_after_forward
+        )
+        if isinstance(item, list):
+            return [gather_fn(x, forward_batch, stream) for x in item]
+        return gather_fn(item, forward_batch, stream)
+
     def postprocess_cp_output(self, hidden_states, forward_batch):
         """Gather the model's output layout before logits and DSpark KV injection."""
         tail = self._get_dspark_prefill_tail(forward_batch)
@@ -5360,20 +6811,36 @@ class DeepseekV4ForCausalLM(
                     "CP bounded replay output is missing its tail layout"
                 )
             forward_batch.attn_cp_metadata = tail.cp_metadata
+        aux_hidden_states = None
+        if self.capture_aux_hidden_states:
+            hidden_states, aux_hidden_states = hidden_states
+        capture_mode = getattr(forward_batch, "capture_hidden_mode", None)
+        hidden_only = (
+            getattr(forward_batch, "encoder_swa_replay", False)
+            and capture_mode is not None
+            and capture_mode.is_full()
+            and aux_hidden_states is not None
+        )
         try:
-            aux_hidden_states = None
-            if self.capture_aux_hidden_states:
-                hidden_states, aux_hidden_states = hidden_states
             stream = torch.cuda.current_stream()
-            hidden_states = cp_gather_after_forward(
-                hidden_states, forward_batch, stream
-            )
+            if not hidden_only:
+                hidden_states = self._gather_cp_output_item(
+                    hidden_states, forward_batch, stream
+                )
             if aux_hidden_states is not None:
-                aux_hidden_states = cp_gather_after_forward(
+                aux_hidden_states = self._gather_cp_output_item(
                     aux_hidden_states, forward_batch, stream
                 )
         finally:
             forward_batch.attn_cp_metadata = full_cp_metadata
+        if hidden_only:
+            return LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=pack_aux_hidden_states(aux_hidden_states),
+                hidden_states_token_indices=(
+                    tail.global_token_indices if tail is not None else None
+                ),
+            )
         if self.capture_aux_hidden_states:
             hidden_states = hidden_states, aux_hidden_states
         return self._postprocess_output(
@@ -5409,22 +6876,7 @@ class DeepseekV4ForCausalLM(
                 token_indices = token_indices[:n]
                 if aux_hidden_states is not None:
                     aux_hidden_states = aux_hidden_states[:n]
-            logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
-            logits_metadata.extend_seq_lens = tail.extend_seq_lens
-            logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
-            logits_metadata.extend_logprob_start_lens_cpu = (
-                # A prompt-logprob reader's tail is its whole extend, so its start
-                # stands; every other start is the extend's end.
-                [
-                    min(start, t)
-                    for start, t in zip(
-                        forward_batch.extend_logprob_start_lens_cpu,
-                        tail.extend_seq_lens_cpu,
-                    )
-                ]
-                if forward_batch.return_logprob
-                else tail.extend_seq_lens_cpu
-            )
+            logits_metadata = _late_layer_tail_logits_metadata(forward_batch, tail)
 
         output = self.logits_processor(
             input_ids,
@@ -5438,6 +6890,84 @@ class DeepseekV4ForCausalLM(
         )
         if tail is not None:
             output.hidden_states_token_indices = token_indices
+        return output
+
+    def _dspark_late_layer_tail(
+        self, forward_batch: ForwardBatch
+    ) -> Optional[LateLayerTail]:
+        """The late-layer tail when the body returns its rows instead of the extend's:
+        DSpark under decoder SWA bounded replay (see DeepseekV4Model._forward_impl)."""
+        return self._get_dspark_prefill_tail(forward_batch)
+
+    def logits_from_cp_hidden_states(
+        self,
+        hidden_states: Tuple[torch.Tensor, torch.Tensor],
+        aux_hidden_states: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+    ) -> LogitsProcessorOutput:
+        """Prefill CP: gather the body's rank-local outputs, then run the logits step."""
+        tail = self._dspark_late_layer_tail(forward_batch)
+        extend_cp_metadata = forward_batch.attn_cp_metadata
+        token_indices = None
+        if tail is not None:
+            # Each rank holds its share of the tail rows, padded per tail.cp_metadata.
+            forward_batch.attn_cp_metadata = tail.cp_metadata
+        capture_mode = getattr(forward_batch, "capture_hidden_mode", None)
+        hidden_only = (
+            getattr(forward_batch, "encoder_swa_replay", False)
+            and capture_mode is not None
+            and capture_mode.is_full()
+            and aux_hidden_states is not None
+        )
+        try:
+            stream = torch.cuda.current_stream()
+            if not hidden_only:
+                hidden_states, pre_hc_head = self._gather_cp_output_item(
+                    hidden_states, forward_batch, stream
+                )
+            if aux_hidden_states is not None:
+                aux_hidden_states = self._gather_cp_output_item(
+                    aux_hidden_states, forward_batch, stream
+                )
+            if tail is not None:
+                # tail.token_indices index this rank's interleaved shard; DSpark
+                # needs the extend row of every gathered tail row.
+                parallel = get_parallel()
+                token_indices = self._gather_cp_output_item(
+                    tail.token_indices * parallel.attn_cp_size + parallel.attn_cp_rank,
+                    forward_batch,
+                    stream,
+                )
+        finally:
+            forward_batch.attn_cp_metadata = extend_cp_metadata
+
+        if hidden_only:
+            # DSpark restoration consumes auxiliary states only. Gathering the
+            # final normalized hidden and mHC streams would never be read.
+            return LogitsProcessorOutput(
+                next_token_logits=None,
+                hidden_states=pack_aux_hidden_states(aux_hidden_states),
+                hidden_states_token_indices=token_indices,
+            )
+        if tail is None:
+            return self.logits_processor(
+                forward_batch.input_ids,
+                hidden_states,
+                self.lm_head,
+                forward_batch,
+                aux_hidden_states,
+                hidden_states_before_norm=(
+                    None if aux_hidden_states is not None else pre_hc_head
+                ),
+            )
+        output = self.logits_processor(
+            forward_batch.input_ids[token_indices],
+            hidden_states,
+            self.lm_head,
+            _late_layer_tail_logits_metadata(forward_batch, tail),
+            aux_hidden_states,
+        )
+        output.hidden_states_token_indices = token_indices
         return output
 
     def _setup_fp8_wo_a_scales(self, is_nextn: bool) -> None:
@@ -5573,6 +7103,14 @@ class DeepseekV4ForCausalLM(
     def post_load_weights(self, is_nextn=False, weight_names=None):
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
+        # The DSpark draft shares this head; building its FP8 copy here, before the
+        # KV pool is sized, keeps the copy out of the draft's capture headroom.
+        if (
+            not is_nextn
+            and (self.logits_processor.use_fp8_lm_head or self.fp8_lm_head_use.draft)
+            and self.pp_group.is_last_rank
+        ):
+            attach_fp8_lm_head(self.lm_head, use=self.fp8_lm_head_use)
 
         for module in self.modules():
             if isinstance(module, MQALayer):
@@ -5624,6 +7162,16 @@ class DeepseekV4ForCausalLM(
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
 
+        merged_wqb_count = 0
+        for module in self.modules():
+            if (
+                isinstance(module, MQALayer)
+                and module._maybe_build_merged_wqb_indexer() is not None
+            ):
+                merged_wqb_count += 1
+        if merged_wqb_count > 0 and _is_cuda:
+            torch.cuda.empty_cache()
+
         if _is_gfx95_supported:
             # only MQALayer routes wo_b through _hip.fused_wo_b
             _hip.prepare_fused_wo_b(
@@ -5636,6 +7184,10 @@ class DeepseekV4ForCausalLM(
         Runs before any forward so the compile burst stays off the serving
         path; the barrier keeps ranks from proceeding while a peer is still
         compiling. The early returns below must stay rank-uniform.
+
+        With _share_mhc_prewarm the ranks of a node, which share the on-disk
+        JIT caches, each compile their share of the kernels first and, after a
+        barrier, load the rest.
         """
         if self._mhc_prewarmed_at_load:
             return
@@ -5649,7 +7201,19 @@ class DeepseekV4ForCausalLM(
         if layer is None:
             return
 
-        from sglang.kernels.ops.layernorm.mhc import mhc_post, prewarm_mhc_pre
+        from sglang.kernels.ops.layernorm.mhc import (
+            mhc_post,
+            prewarm_mhc_pre,
+            prewarm_mhc_pre_sharded,
+        )
+
+        tp_group = get_parallel().tp_group
+        share = (0, 1)
+        if self._share_mhc_prewarm:
+            hosts = tp_group.all_gather_object(socket.gethostname())
+            me = tp_group.rank_in_group
+            node_ranks = [r for r, host in enumerate(hosts) if host == hosts[me]]
+            share = (node_ranks.index(me), len(node_ranks))
 
         tic = time.perf_counter()
         residual = torch.zeros(
@@ -5657,7 +7221,7 @@ class DeepseekV4ForCausalLM(
             dtype=torch.bfloat16,
             device=layer.hc_attn_fn.device,
         )
-        prewarm_mhc_pre(
+        pre_kwargs = dict(
             # Template carrying dtype/device; buckets allocate their own sizes.
             residual=residual,
             fn=layer.hc_attn_fn,
@@ -5673,32 +7237,63 @@ class DeepseekV4ForCausalLM(
             norm_weight=layer.input_layernorm.weight.data,
             norm_eps=layer.input_layernorm.variance_epsilon,
         )
-        mhc_post(
-            x=residual.new_zeros((1, layer.hidden_size)),
-            residual=residual,
-            post_layer_mix=torch.zeros(
-                (1, layer.hc_mult, 1),
-                dtype=torch.float32,
-                device=residual.device,
-            ),
-            comb_res_mix=torch.zeros(
-                (1, layer.hc_mult, layer.hc_mult),
-                dtype=torch.float32,
-                device=residual.device,
-            ),
-        )
+
+        def run_mhc_post() -> None:
+            mhc_post(
+                x=residual.new_zeros((1, layer.hidden_size)),
+                residual=residual,
+                post_layer_mix=torch.zeros(
+                    (1, layer.hc_mult, 1),
+                    dtype=torch.float32,
+                    device=residual.device,
+                ),
+                comb_res_mix=torch.zeros(
+                    (1, layer.hc_mult, layer.hc_mult),
+                    dtype=torch.float32,
+                    device=residual.device,
+                ),
+            )
+
+        if self._share_mhc_prewarm:
+            num_buckets = prewarm_mhc_pre_sharded(**pre_kwargs, bucket_share=share)
+            # mhc_post is one more kernel, taken by the next rank in the bucket rotation.
+            if num_buckets % share[1] == share[0]:
+                run_mhc_post()
+        else:
+            prewarm_mhc_pre(**pre_kwargs)
+            run_mhc_post()
         torch.cuda.synchronize()
         compile_secs = time.perf_counter() - tic
+        if self._share_mhc_prewarm:
+            tp_group.barrier()
+            sync_secs = time.perf_counter() - tic - compile_secs
+            prewarm_mhc_pre_sharded(**pre_kwargs)
+            run_mhc_post()
+            torch.cuda.synchronize()
         # Runs before init_memory_pool(); don't let transients skew pool sizing.
         torch.cuda.empty_cache()
-        get_parallel().tp_group.barrier()
-        logger.info(
-            "DeepSeek V4 MHC prewarm at load: compile %.1fs, rank sync +%.1fs",
-            compile_secs,
-            time.perf_counter() - tic - compile_secs,
-        )
+        tp_group.barrier()
+        if self._share_mhc_prewarm:
+            logger.info(
+                "DeepSeek V4 MHC prewarm at load: compile share %d/%d %.1fs, "
+                "rank sync +%.1fs, load all +%.1fs",
+                share[0],
+                share[1],
+                compile_secs,
+                sync_secs,
+                time.perf_counter() - tic - compile_secs - sync_secs,
+            )
+        else:
+            logger.info(
+                "DeepSeek V4 MHC prewarm at load: compile %.1fs, rank sync +%.1fs",
+                compile_secs,
+                time.perf_counter() - tic - compile_secs,
+            )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
+        if self.encoder_only:
+            self._load_encoder_only_weights(weights)
+            return
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
 
@@ -5717,7 +7312,9 @@ class DeepseekV4ForCausalLM(
         # Must mirror MQALayer.__init__'s `quantize_wo_a`: dequantizing wo_a here
         # while the layer allocated an FP8 parameter (or vice versa) fails the
         # weight loader's dtype check.
-        if not (self.wo_a_fp8 or self.use_npu_arch35_mxfp8_wo_a):
+        if not (
+            self.wo_a_fp8 or self.wo_a_fp8_block32 or self.use_npu_arch35_mxfp8_wo_a
+        ):
             weights = _prepare_deepseek_v4_weights(weights, self.quant_config)
 
         stacked_params_mapping = DEEPSEEK_V4_STACKED_PARAMS_MAPPING
@@ -5779,6 +7376,16 @@ class DeepseekV4ForCausalLM(
                         "torch.float8_e4m3fn. This checkpoint does not provide "
                         "a supported fp8-quantized wo_a."
                     )
+                if (
+                    self.wo_a_fp8_block32
+                    and name.endswith(".wo_a.weight")
+                    and loaded_weight.dtype != torch.float8_e4m3fn
+                ):
+                    raise ValueError(
+                        f"The SM90 attn_proj FP8 wo_a needs {name} in "
+                        f"torch.float8_e4m3fn, got {loaded_weight.dtype}; rerun "
+                        "with SGLANG_OPT_DSV41_SM90_DISABLE=attn_proj."
+                    )
                 try:
                     use_async_loading = should_async_load(loaded_weight)
 
@@ -5795,10 +7402,10 @@ class DeepseekV4ForCausalLM(
                     if not is_dsv41:
                         pass
                     elif self.vision is None and name.startswith(
-                        ("vision.", "aligner.", "image_")
+                        ("vision.", "aligner.", "image_start", "image_end", "image_newline")
                     ):
                         skip_group = "vision"
-                    elif self.vision is None and name.endswith(
+                    elif not self.takes_image_inputs and name.endswith(
                         ".gate.e_score_correction_bias_vl"
                     ):
                         skip_group = "gate.bias_vl"
@@ -5994,9 +7601,9 @@ class DeepseekV4ForCausalLM(
                                 )
                                 bucket = cache_wqkv_a_weight.setdefault(param_name, {})
                                 shard_key = "q" if is_q else "kv"
-                                assert shard_key not in bucket, (
-                                    f"duplicate shard {shard_key} for {param_name}"
-                                )
+                                assert (
+                                    shard_key not in bucket
+                                ), f"duplicate shard {shard_key} for {param_name}"
                                 bucket[shard_key] = _clone_if_runai_streamed_tensor(
                                     loaded_weight
                                 )
@@ -6092,6 +7699,11 @@ class DeepseekV4ForCausalLM(
                     layer.engram.embed.finish_load(label=f"layer {i}")
             self._prewarm_mhc_kernels()
 
+    def _load_encoder_only_weights(self, weights) -> None:
+        raise NotImplementedError(
+            "DeepSeek-V4.1 encoder-only EPD support is added in the EPD commit"
+        )
+
     def get_embed_and_head(self):
         return self.model.embed_tokens.weight, self.lm_head.weight
 
@@ -6100,6 +7712,11 @@ class DeepseekV4ForCausalLM(
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
+        if (
+            isinstance(self.lm_head, ParallelLMHead)
+            and self.lm_head.fp8_head is not None
+        ):
+            self.lm_head.fp8_head.requantize_(head)
         # Hot weight reload (RL workflows). Use the device-agnostic module
         # accessor so this works on both CUDA/HIP and NPU.
         torch.get_device_module().empty_cache()
@@ -6120,9 +7737,9 @@ EntryClass = [DeepseekV4ForCausalLM]
 def _dequant_fp8(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     from einops import rearrange
 
-    assert weight.dtype == torch.float8_e4m3fn, (
-        f"expected fp8_e4m3fn, got {weight.dtype}"
-    )
+    assert (
+        weight.dtype == torch.float8_e4m3fn
+    ), f"expected fp8_e4m3fn, got {weight.dtype}"
     assert scale.dtype in (
         torch.float8_e8m0fnu,
         torch.float32,

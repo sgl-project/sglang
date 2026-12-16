@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -595,6 +596,24 @@ def generate_prefill_cuda_graph_batch_sizes(max_bs: int):
     return capture_sizes
 
 
+def _dsv41_sm90_dense_decode_bs(server_args: Any) -> bool:
+    """dsv41_sm90 "decode" on a decode server: attention-DP ranks all pad to the
+    busiest rank's graph, so one rank at 9 runs every rank at 10."""
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.dsv41_sm90 import resolve_dsv41_sm90_from_env
+
+    if not envs.SGLANG_OPT_DSV41_SM90.get():
+        return False
+    cfg = resolving_view(server_args)
+    selection = resolve_dsv41_sm90_from_env(
+        model_config=model_config_of(server_args),
+        disaggregation_mode=cfg.disaggregation_mode,
+        encoder_only=cfg.encoder_only,
+        attn_dp_size=cfg.attn_dp_size,
+    )
+    return "decode" in selection.subsystems and selection.role in ("decode", "mix")
+
+
 def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
     """
     Generate the list of batch sizes for CUDA graph capture based on max_bs.
@@ -614,12 +633,19 @@ def generate_decode_cuda_graph_batch_sizes(server_args: Any, max_bs: int):
         )
     else:
         # Spec decoding case: less padding for smaller batch sizes
-        capture_bs = (
-            list(range(1, 9, 1))
-            + list(range(10, 33, 2))
-            + list(range(40, 65, 4))
-            + list(range(72, 257, 8))
-            + list(range(272, max_bs + 1, 16))
+        dense_max_bs = 8
+        if _dsv41_sm90_dense_decode_bs(server_args):
+            dense_max_bs = int(
+                os.environ.get("SGLANG_OPT_DSV41_DECODE_DENSE_MAX_BS", "32")
+            )
+        dense_max_bs = min(max_bs, max(1, dense_max_bs))
+        capture_bs = sorted(
+            set(range(1, dense_max_bs + 1)).union(
+                range(2, 33, 2),
+                range(40, 65, 4),
+                range(72, 257, 8),
+                range(272, max_bs + 1, 16),
+            )
         )
 
     capture_bs = [bs for bs in capture_bs if bs <= max_bs]

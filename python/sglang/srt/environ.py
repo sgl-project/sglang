@@ -2386,6 +2386,17 @@ class Envs:
     SGLANG_OPT_DSV41_CP_DUAL_FP8_QUANT = EnvBool(False)
     SGLANG_OPT_DSV41_CP_PREFILL_INTRA_OVERLAP = EnvBool(False)
     SGLANG_OPT_DSV41_SHM_PREFILL_GRAPH_VOTES = EnvBool(False)
+    SGLANG_OPT_DSV41_REUSE_PINNED_EXTEND_META = EnvBool(False)
+    SGLANG_OPT_DSV41_NVLINK_LIVE_PREFIX_AG = EnvBool(False)
+    SGLANG_OPT_DSV41_CP_TAIL_PULL_COMM = EnvBool(False)
+    SGLANG_OPT_DSV41_PER_REQ_TAIL_SKIP = EnvBool(False)
+    SGLANG_OPT_DSV41_DP_TOPK_2PLANE_AG = EnvBool(False)
+    SGLANG_OPT_DSV41_DECODE_FUSED_MOE_SCATTER_MHC = EnvBool(False)
+    SGLANG_OPT_DSV41_Q8KV8_BORN_FP8_Q = EnvBool(False)
+    SGLANG_OPT_DSV41_MARKOV_GREEDY_FAST = EnvBool(False)
+    SGLANG_OPT_DSV41_DRAFT_DP_LOCAL_ROUTER = EnvBool(False)
+    SGLANG_OPT_DSV41_H20_FLASHMLA_SWA_NOSPLIT = EnvBool(False)
+    SGLANG_OPT_DSV41_H20_FLASHMLA_COST_TUNED = EnvBool(False)
 
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
@@ -3005,6 +3016,7 @@ class Envs:
     # Output BF16 decode FP4 indexer scores (halves score HBM/scratch, doubles chunk rows).
     SGLANG_OPT_DSV41_DECODE_INDEXER_BF16_SCORES = EnvBool(False)
     # SM90 FlashMLA ghost-row skipping and decode hot-path micro-hygiene
+    SGLANG_OPT_DSV41_FLASHMLA_SKIP_GHOST_ROWS = EnvBool(False)
     SGLANG_OPT_DSV41_DECODE_MICRO_HYGIENE = EnvBool(False)
     # Humming SM90 SASS-scheduled MoE kernel overlay (bitwise exact on H20 / H20-3e)
     SGLANG_OPT_DSV41_H20_HUMMING_SURGEON_V25 = EnvBool(False)
@@ -3015,6 +3027,15 @@ class Envs:
     # Consumer FP4 indexer: 2-stage double-buffered k_smem in _candidate_wgmma_kernel
     # (overlaps next-tile decode + smem store + prefetch with current async wgmma).
     SGLANG_OPT_DSV41_INDEXER_CAND_DBUF = EnvBool(False)
+    # Route DP int64 input_ids_global MAX_LEN AllGather over NVLink pull (bf16 byte
+    # view, 16B-padded for odd M_local) instead of falling back to NCCL Ring.
+    SGLANG_OPT_DSV41_FAST_INPUT_IDS_AG = EnvBool(False)
+    # DecodeCudaGraphRunner replay prep: reusable pinned-host rings for dp_moe
+    # int32 metadata H2D copies and padded DP-static early verify metadata staging.
+    SGLANG_OPT_DSV41_DECODE_FAST_REPLAY_PREP = EnvBool(False)
+    # SM90 Q8KV8 FP8 paged sparse decode MLA (KVLayout.V4, persistent split-KV)
+    # for Dual sparse target layers (L2-L39) on H20 / H20-3e.
+    SGLANG_OPT_DSV41_DECODE_SPARSE_MLA_Q8KV8 = EnvBool(False)
     # SM90 keys-major FP8 prefill indexer: elide _fill_invisible_tiles on topk-only callers.
     SGLANG_OPT_DSV41_PREFILL_INDEXER_SKIP_INVIS = EnvBool(False)
 

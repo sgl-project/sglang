@@ -1,11 +1,18 @@
 """DeepSeek hyper-connection reads, updates and operand row transport."""
 
+from contextlib import contextmanager
 from functools import partial
 
 import msgspec
 import torch
-
+from sglang.srt.environ import envs
+from sglang.srt.layers.communication.dp_moe_scatter_mhc import (
+    MoeScatteredSlots,
+    dp_moe_scatter_for,
+    mul_sum_scatters,
+)
 from sglang.srt.layers.cp.cp_decode_attn_tp import get_cp_decode_attn_tp_ctx
+from sglang.srt.layers.dp_attention import dp_moe_pad_rows_enabled
 from sglang.srt.layers.layer_boundary.contracts import BatchVariant, ReadoutFusion
 from sglang.srt.layers.layer_boundary.factories import declare_attn, declare_ffn
 from sglang.srt.layers.layer_boundary.facts import ReadFacts, UpdateFacts
@@ -15,6 +22,7 @@ from sglang.srt.layers.layer_boundary.layout import (
     TokenAxis,
     _sum_group,
 )
+from sglang.srt.layers.layer_boundary.ops import dp_reduce_scatter
 from sglang.srt.layers.layer_boundary.output import UnreducedOutput
 from sglang.srt.layers.layer_boundary.residual import PendingUpdateRead
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
@@ -27,6 +35,8 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     post_experts_output_is_complete,
 )
+from sglang.srt.layers.moe.topk import dp_route_observes_pad_rows
+from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
     can_fuse_all_reduce,
 )
@@ -36,6 +46,7 @@ from sglang.srt.models.deepseek_common.moe_transport import (
     MoeRowTransport,
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
+from sglang.srt.models.deepseek_v4_cp_prefill import start_dp_local_route
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx95_supported, is_gfx1250_supported
 
@@ -148,7 +159,7 @@ class HcRead:
             if not update.attention:
                 return None
             output = mhc.AttnOutput(output.partial)
-        else:
+        elif not isinstance(output, MoeScatteredSlots):
             return None
         call = read_context if read_context is not None else state.call
         read = self.bind(batch, call)
@@ -198,6 +209,16 @@ class HcReadCall(HcRead):
                 else mhc.mega_moe_input_of(self.layer, self.batch)
             ),
             extend=mhc.is_local_extend(self.batch),
+            accepts_block32_ue8m0=self._accepts_block32_ue8m0(),
+        )
+
+    def _accepts_block32_ue8m0(self):
+        fn = getattr(self.layer.self_attn, "accepts_block32_ue8m0_input", None)
+        return (
+            self.attention
+            and fn is not None
+            and mhc.fused_block32_quant_on(self.layer.hc_cfg)
+            and fn()
         )
 
     def _after_post(self, residual, norm):
@@ -230,9 +251,15 @@ class HcReadCall(HcRead):
                 mhc.defer_attn_stats_fork(stream)
             else:
                 mhc.fork_stats_stream(stream)
+            # A list makes `combine` hand over the previous post's pair; block-32
+            # needs the SM90 mHC path, whose own combine never appends an MXFP8 one.
             quantized = (
                 []
-                if self.attention and layer.self_attn.accepts_mxfp8_swizzled_input()
+                if self.attention
+                and (
+                    layer.self_attn.accepts_mxfp8_swizzled_input()
+                    or self._accepts_block32_ue8m0()
+                )
                 else None
             )
             hc = layer.attn_hc if self.attention else layer.ffn_hc
@@ -326,6 +353,9 @@ class FinalRead(PendingUpdateRead):
 
     @staticmethod
     def _complete(output, residual, batch, norm, *, update):
+        # Only a boundary_pre_from_prev layer's transport scatters its output.
+        if isinstance(output, MoeScatteredSlots):
+            return update.post(output, residual)
         if (
             not isinstance(output, MoeFinalize)
             or output.pieces is None
@@ -361,6 +391,31 @@ class FinalRead(PendingUpdateRead):
         return update.update(value, residual)
 
 
+class DraftHeadRead(FinalRead):
+    """The V4.1 draft's final read: the last post also collapses the head."""
+
+    @staticmethod
+    def _complete_draft(output, residual, batch, norm, *, update):
+        # The head collapse rides update_and_read's post: leave the slots to it.
+        if isinstance(output, MoeScatteredSlots):
+            return None
+        return FinalRead._complete(output, residual, batch, norm, update=update)
+
+    completing_fusions = (
+        ReadoutFusion(
+            SumGroup.MOE_OUTPUT,
+            _complete_draft.__func__,
+            reads=True,
+            carried=True,
+            accepts_update=lambda update: isinstance(update, HcUpdate),
+        ),
+    )
+
+    @staticmethod
+    def update_and_read(update, value, residual, norm):
+        return update.post(value, residual, next=mhc.HEAD_COLLAPSE)
+
+
 def materialize(hidden_states, batch, *, consume=True, next=None):
     """Read mHC streams at a PP, head, Engram or capture seam."""
     stream = residual_batch.stream_of(batch)
@@ -371,6 +426,8 @@ def materialize(hidden_states, batch, *, consume=True, next=None):
     value = pending.for_boundary()
     if isinstance(value, MoeFinalize) and value.pieces is not None:
         result = pending.update.post(value.pieces, stream.residual, next=next)
+    elif isinstance(value, MoeScatteredSlots):
+        result = pending.update.post(value, stream.residual, next=next)
     elif isinstance(value, UnreducedOutput):
         result = pending.update.post(
             mhc.AttnOutput(value.partial), stream.residual, next=next
@@ -506,6 +563,48 @@ class AttentionTransport(ComputeTransport):
         return UnreducedOutput(output.partial, group=_sum_group(group))
 
 
+def uses_dp_moe_slot_mask(batch):
+    return (
+        batch.forward_mode.is_target_verify()
+        and batch.spec_algorithm is not None
+        and batch.spec_algorithm.is_dspark()
+        and batch.dp_padding_mode is not None
+        and batch.dp_padding_mode.is_max_len()
+        and get_parallel().moe_ep_size == 1
+        and get_moe_runner_backend().is_humming()
+    )
+
+
+def _dp_local_route_live_rows(batch, *, moe_gather: bool):
+    """Per-rank live-row bounds for fused pad-sentinel masking in dp_local_router.
+
+    Includes eager idle ranks participating in a peer TARGET_VERIFY step (carried
+    by ``spec_info.is_verify_input()`` with ``not is_extend_in_batch``) so every
+    rank writes its own padded tail (-1 ids, +0.0 weights) before the gather.
+    """
+    live_rows = getattr(batch, "dp_moe_live_rows", None)
+    if not moe_gather or live_rows is None:
+        return None
+    if uses_dp_moe_slot_mask(batch):
+        return live_rows
+    spec_info = getattr(batch, "spec_info", None)
+    if (
+        batch.forward_mode.is_idle()
+        and not getattr(batch, "is_extend_in_batch", False)
+        and not getattr(batch, "dp_spec_prefill_coordination_applied", False)
+        and spec_info is not None
+        and spec_info.is_verify_input()
+        and batch.spec_algorithm is not None
+        and batch.spec_algorithm.is_dspark()
+        and batch.dp_padding_mode is not None
+        and batch.dp_padding_mode.is_max_len()
+        and get_parallel().moe_ep_size == 1
+        and get_moe_runner_backend().is_humming()
+    ):
+        return live_rows
+    return None
+
+
 class MoeTransport(MoeRowTransport):
     def __init__(self, layer, hidden_states, forward_batch, call, rows):
         self.source_rows = hidden_states.shape[0]
@@ -513,6 +612,23 @@ class MoeTransport(MoeRowTransport):
         if (rows.group is None) != (not get_moe_a2a_backend().is_none()):
             raise ValueError("MoE backend does not match its transport output contract")
         cp = TokenAxis.ATTN_CP in rows.source.sharded
+        moe_gather = (
+            not cp and TokenAxis.ATTN_DP in rows.source.sharded - rows.compute.sharded
+        )
+        slot_live_rows = _dp_local_route_live_rows(
+            forward_batch, moe_gather=moe_gather
+        )
+        live_rows = None
+        if (
+            envs.SGLANG_OPT_DSV41_NVLINK_LIVE_PREFIX_AG.get()
+            and slot_live_rows is not None
+            and dp_moe_pad_rows_enabled()
+            and layer.mlp.experts.runner_backend is not None
+            and layer.mlp.experts.runner_backend.is_humming()
+            and not dp_route_observes_pad_rows()
+            and not layer.mlp.topk.enable_waterfill
+        ):
+            live_rows = slot_live_rows
         super().__init__(
             layer.mlp,
             hidden_states,
@@ -522,10 +638,19 @@ class MoeTransport(MoeRowTransport):
             boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
             use_cp=cp,
-            moe_gather=not cp
-            and TokenAxis.ATTN_DP in rows.source.sharded - rows.compute.sharded,
+            moe_gather=moe_gather,
+            moe_live_rows=live_rows,
             attn_scatter=not cp
             and TokenAxis.ATTN_TP in rows.compute.sharded - rows.source.sharded,
+            start_local_route=(
+                partial(
+                    start_dp_local_route,
+                    layer.mlp,
+                    dp_live_rows=slot_live_rows,
+                )
+                if layer.dp_local_router
+                else None
+            ),
         )
         self.sum_in_return = self.mlp_reduce_scatter and rows.group is not None
         self.return_moe_output = self.defers_sum = (
@@ -537,10 +662,83 @@ class MoeTransport(MoeRowTransport):
             and not self._use_tp_moe_gather
             and not self._use_tp_attn_a2a_scatter
         )
+        # Set where return_output may scatter the pieces in place of the
+        # reduce-scatter; HcUpdate.post takes the slots only with pre_from_prev.
+        self._scatter = (
+            dp_moe_scatter_for(
+                global_rows=self.input.shape[0],
+                hidden=layer.hc_cfg.hidden,
+                dtype=hidden_states.dtype,
+            )
+            if layer.boundary_mhc_fusions
+            and layer.boundary_pre_from_prev
+            and self.dp_return is dp_reduce_scatter
+            and rows.group is not None
+            else None
+        )
+        # The MoE skips the deferral when its shared expert runs locally (TP1), so
+        # the transport opens it; gate on direct Humming so wrapper methods (e.g.
+        # KTransformers CPU+GPU merge) never have their merged output replaced.
+        self._can_defer_local_humming = bool(
+            getattr(layer.mlp, "_humming_fused_shared_add", False)
+        )
+        self._local_deferred = None
+
+    @contextmanager
+    def scope(self):
+        with super().scope():
+            if (
+                self._scatter is None
+                or not self.do_shared_local
+                or not self._can_defer_local_humming
+            ):
+                yield
+                return
+            from sglang.srt.layers.moe.moe_runner.humming import (
+                humming_deferred_mul_sum_context,
+            )
+
+            with humming_deferred_mul_sum_context() as deferred:
+                self._local_deferred = deferred
+                yield
+
+    def _take_local_deferred(self, hidden_states):
+        """The MoE output with the sum scope() deferred as its routed piece; a sum
+        nothing can carry is written here, as the humming run would have."""
+        deferred, self._local_deferred = self._local_deferred, None
+        if deferred is None or deferred.mul_sum_kwargs is None:
+            return hidden_states
+        if isinstance(hidden_states, MoEOutput):
+            return hidden_states._replace(routed=deferred)
+        deferred.finalize_with_shared_add(None)
+        return hidden_states
+
+    def _scatters(self, pieces):
+        """Whether return_output scatters these pieces. Rank-uniform."""
+        if self._scatter is None:
+            return False
+        if pieces.shared is None:
+            # Only a locally run shared expert is added after the sum: by the consumer.
+            if not self.do_shared_local:
+                return False
+        elif pieces.shared_is_replicated:
+            return False
+        from sglang.srt.layers.moe.moe_runner.humming import HummingDeferredMulSum
+
+        return isinstance(pieces.routed, HummingDeferredMulSum) and mul_sum_scatters(
+            pieces.routed.mul_sum_kwargs,
+            pieces.shared,
+            rows=self.source_rows,
+            world_size=self._scatter.world_size,
+        )
 
     def prepare_output(self, hidden_states):
         self.input = None
+        hidden_states = self._take_local_deferred(hidden_states)
         if isinstance(hidden_states, MoEOutput):
+            if self._scatters(hidden_states):
+                # Unmerged: return_output scatters them.
+                return hidden_states
             completion = MoeFinalize(hidden_states)
             # Without a declared group, only an a2a combine that already summed
             # the experts finalizes locally; a fallback that did not still owes it.
@@ -559,6 +757,18 @@ class MoeTransport(MoeRowTransport):
     def return_output(self, hidden_states):
         if self.defers_sum:
             return hidden_states
+        if isinstance(hidden_states, MoEOutput):
+            local_shared = None
+            if hidden_states.shared is None and self.do_shared_local:
+                # MoeRowTransport.return_output's `+ _shared_local[:n]`, left to the consumer.
+                assert self._shared_local is not None
+                local_shared = self._shared_local[: self.source_rows]
+            return self._scatter.scatter(
+                hidden_states.routed.mul_sum_kwargs,
+                hidden_states.shared,
+                rows=self.source_rows,
+                local_shared=local_shared,
+            )
         value = super().return_output(hidden_states)
         if value.shape[0] != self.source_rows:
             raise ValueError("MoE transport did not return its source rows")

@@ -122,12 +122,14 @@ class DecodeInputBuffers(ForwardInputBuffers):
     mamba_track_indices: Optional[torch.Tensor]
     mamba_track_mask: Optional[torch.Tensor]
     global_num_tokens_gpu: torch.Tensor
+    dp_moe_request_counts: torch.Tensor
     global_num_tokens_for_logprob_gpu: torch.Tensor
     encoder_lens: Optional[torch.Tensor]
     pp_proxy_tensors: Optional[Dict[str, torch.Tensor]]
     ngram_embedding_info: Optional[NgramEmbeddingInfo]
     rids_int: Optional[torch.Tensor]
     bootstrap_room_ids_int: Optional[torch.Tensor]
+    dp_moe_live_rows: Optional[torch.Tensor] = None
 
     @classmethod
     def create(
@@ -264,11 +266,13 @@ class DecodeInputBuffers(ForwardInputBuffers):
             mamba_track_mask=mamba_track_mask,
             encoder_lens=encoder_lens,
             global_num_tokens_gpu=global_num_tokens_gpu,
+            dp_moe_request_counts=torch.ones_like(global_num_tokens_gpu),
             global_num_tokens_for_logprob_gpu=global_num_tokens_for_logprob_gpu,
             pp_proxy_tensors=pp_proxy_tensors,
             ngram_embedding_info=ngram_embedding_info,
             rids_int=rids_int,
             bootstrap_room_ids_int=bootstrap_room_ids_int,
+            dp_moe_live_rows=torch.zeros_like(global_num_tokens_gpu),
         )
 
 

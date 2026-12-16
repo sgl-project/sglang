@@ -53,6 +53,9 @@ class ForwardContext:
     tbo_parent_token_range: Optional[tuple[int, int]] = None
     # This DP rank's first parent row when the child's MoE sees gathered rows.
     tbo_parent_dp_offset: Optional[int] = None
+    # (captured rows, live-prefix device scalar) for unsharded attention
+    # projections of this rank in the target decode graph.
+    local_decode_token_bound: Optional[tuple[int, torch.Tensor]] = None
 
 
 _current: Optional[ForwardContext] = None

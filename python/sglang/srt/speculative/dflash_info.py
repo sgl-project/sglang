@@ -137,6 +137,8 @@ class DFlashVerifyInput(SpecInput):
                 verify_forward_batch
             )
         elif not batch.forward_mode.is_idle():
+            if target_worker.model_runner.decode_cuda_graph_runner is not None:
+                target_worker.model_runner.decode_cuda_graph_runner.discard_early_verify_metadata()
             target_worker.model_runner.attn_backend.init_forward_metadata(
                 verify_forward_batch
             )

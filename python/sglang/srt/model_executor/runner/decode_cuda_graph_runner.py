@@ -30,6 +30,7 @@ import dataclasses
 import functools
 import inspect
 import logging
+import struct
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
@@ -61,10 +62,15 @@ from sglang.srt.layers.cp.utils import is_mla_cp_enabled
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     dp_capacity_for,
+    dp_moe_pad_rows_enabled,
     require_attn_tp_gather,
     require_mlp_tp_gather,
     set_dp_buffer_len,
     set_is_extend_in_batch,
+)
+from sglang.srt.layers.dsv41_sm90 import (
+    dsv41_sm90_is_decode_or_dp_mix,
+    dsv41_sm90_on,
 )
 from sglang.srt.layers.logits_processor import (
     VERIFY_FULL_LOGITS,
@@ -140,6 +146,7 @@ from sglang.srt.model_executor.runner_utils.shared_read_event import make_extern
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import UOCRDecodeGraphIO
 from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_spec
 from sglang.srt.utils import empty_context, get_available_gpu_memory
+from sglang.srt.utils.device import is_pin_memory_available
 from sglang.srt.utils.device_timer import device_timer_ctx
 from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 
@@ -175,9 +182,71 @@ def _sharded_verify_logits_processor(model) -> Optional[LogitsProcessor]:
 
 # Draft metadata glue: steps between two "draft glue" tally lines per rank
 DRAFT_GLUE_LOG_EVERY = 1000
+_PINNED_H2D_RING_SLOTS = 8
+
+
+class _PinnedInt32Ring:
+    """Reusable ring of pinned host int32 slots for non-blocking H2D copies.
+
+    Each slot lives in pinned host memory (when supported by the target device)
+    and tracks a completion event so wrapping around never races with an
+    in-flight DMA transfer, eliminating per-step pageable ``torch.tensor``
+    allocations and host-device stalls.
+    """
+
+    def __init__(
+        self, width: int, device, slots: int = _PINNED_H2D_RING_SLOTS
+    ) -> None:
+        self.width = int(width)
+        self.slots = int(slots)
+        dev_obj = torch.device(device)
+        use_event = dev_obj.type != "cpu"
+        dev_mod = torch.get_device_module(dev_obj) if use_event else None
+        pin = use_event and is_pin_memory_available(dev_obj)
+        # Pad each ring slot to a 64B cache-line boundary (16 int32s) so consecutive
+        # slots never false-share CPU cache lines with in-flight PCIe DMA reads.
+        self._stride = ((self.width + 15) // 16) * 16 if self.width > 0 else 0
+        self._buf = torch.empty(
+            (self.slots, self._stride),
+            dtype=torch.int32,
+            device="cpu",
+            pin_memory=pin,
+        )
+        self._slot_tensors = [self._buf[i, : self.width] for i in range(self.slots)]
+        self._slot_views = [
+            memoryview(t.numpy()).cast("B") for t in self._slot_tensors
+        ]
+        self._packer = struct.Struct(f"={self.width}i")
+        self._events = (
+            [dev_mod.Event() for _ in range(self.slots)]
+            if dev_mod is not None and hasattr(dev_mod, "Event")
+            else [None] * self.slots
+        )
+        self._recorded = [False] * self.slots
+        self._idx = 0
+
+    def copy_to(self, dst: torch.Tensor, values) -> None:
+        if self.width == 0:
+            return
+        slot = self._idx
+        self._idx = (slot + 1) % self.slots
+        ev = self._events[slot]
+        if ev is not None and self._recorded[slot] and not ev.query():
+            ev.synchronize()
+        mv = self._slot_views[slot]
+        vals = values if isinstance(values, (list, tuple)) else tuple(values)
+        try:
+            self._packer.pack_into(mv, 0, *vals)
+        except TypeError:
+            self._packer.pack_into(mv, 0, *(int(v) for v in vals))
+        dst.copy_(self._slot_tensors[slot], non_blocking=True)
+        if ev is not None:
+            ev.record()
+            self._recorded[slot] = True
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
@@ -187,6 +256,65 @@ def ragged_verify_compact_graphs_enabled(spec_algorithm: SpeculativeAlgorithm) -
     from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
 
     return ragged_verify_compact_enabled()
+
+
+def _compute_dp_moe_live_rows(
+    forward_batch: ForwardBatch,
+    *,
+    captured_req_width: int,
+    capture_bs: list[int],
+    graph_num_tokens: Optional[int],
+) -> list[int]:
+    """Bound the live prefix of each rank's MoE slot for graph replay."""
+    counts = forward_batch.original_global_num_tokens_cpu
+    assert counts is not None
+    if getattr(forward_batch, "dp_spec_prefill_coordination_applied", False):
+        slot_cap = (
+            BaseCudaGraphRunner._pad_to_bucket(max(counts), capture_bs)
+            * captured_req_width
+        )
+        return [slot_cap if c > 0 else 0 for c in counts]
+    if graph_num_tokens is None:
+        return [int(c) * captured_req_width for c in counts]
+
+    # Compact verify packs real tokens before all padding in each rank's slot.
+    live_rows = [
+        min(max(int(c), 0) * captured_req_width, graph_num_tokens) for c in counts
+    ]
+    spec_live = getattr(forward_batch, "global_spec_verify_live_rows_cpu", None)
+    if spec_live is not None and len(spec_live) == len(counts):
+        for rank, (bound, count) in enumerate(zip(spec_live, counts)):
+            # Every real request has an anchor. Unknown (-1) or sub-anchor
+            # bounds keep the full-width limit for this rank.
+            if int(bound) >= count > 0:
+                live_rows[rank] = min(int(bound), live_rows[rank])
+    return live_rows
+
+
+def _stage_swapab_live_tokens(
+    buf: torch.Tensor,
+    forward_batch: ForwardBatch,
+    captured_req_width: int,
+    ragged_layout: RaggedVerifyLayout | None,
+) -> None:
+    """Update the runner-owned scalar before every replay, including preplanned steps."""
+    mode = forward_batch.forward_mode
+    if mode.is_idle() or forward_batch.batch_size == 0:
+        buf.zero_()
+    elif forward_batch.dp_spec_prefill_coordination_applied or not (
+        mode.is_decode() or mode.is_target_verify()
+    ):
+        # Coordinated prefill can count prompt tokens on one DP rank and
+        # fixed-width requests on another. A negative bound runs every tile.
+        buf.fill_(-1)
+    elif ragged_layout is not None:
+        # Packed request rows end at the original planner indptr, before the
+        # attention backend pads that indptr to its graph tier. No D2H sync.
+        buf.copy_(ragged_layout.qo_indptr_device[-1])
+    else:
+        # Fixed-width verify owns every candidate row, including unaccepted
+        # candidates. Plain decode has width one.
+        buf.fill_(forward_batch.batch_size * captured_req_width)
 
 
 def build_replay_fb_view(
@@ -319,6 +447,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     _skips_prefilled_inputs = False
     _prefilled_inputs: Optional[tuple] = None
     num_prefilled_input_skips = 0
+    _swapab_live_num_tokens: Optional[torch.Tensor] = None
+    _private_dp_moe_live_rows = False
+    _dp_moe_counts_h2d_ring: Optional[_PinnedInt32Ring] = None
+    _dp_moe_live_rows_h2d_ring: Optional[_PinnedInt32Ring] = None
     # SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW, read in __init__.
     _skip_glued_replay_view = False
     # Set in __init__ under a MAX_LEN DP gather (see _set_dp_real_rows).
@@ -609,7 +741,59 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and _model_skips_dp_pad_rows(self.model_runner)
             else None
         )
-        self.buffers.share_buffers(exclude=self._private_input_slots())
+        private_slots = set(self._private_input_slots())
+        draft_dp_local_router = (
+            model_runner.is_draft_worker
+            and envs.SGLANG_OPT_DSV41_DRAFT_DP_LOCAL_ROUTER.get()
+        )
+        self._private_dp_moe_live_rows = (
+            (
+                envs.SGLANG_OPT_DSV41_NVLINK_LIVE_PREFIX_AG.get()
+                or envs.SGLANG_OPT_DSV41_FUSE_PAD_SENTINELS.get()
+                or draft_dp_local_router
+            )
+            and dp_moe_pad_rows_enabled()
+            and self.require_mlp_tp_gather
+            and model_runner.spec_algorithm.is_dspark()
+            and (not model_runner.is_draft_worker or draft_dp_local_router)
+        )
+        if self._private_dp_moe_live_rows:
+            # Layer kernels still read this address after the graph's early
+            # attention-metadata release. Draft preparation may reuse pooled IO.
+            private_slots.add("dp_moe_live_rows")
+        self.buffers.share_buffers(exclude=frozenset(private_slots))
+        if (
+            envs.SGLANG_OPT_DSV41_DECODE_FAST_REPLAY_PREP.get()
+            and self.require_mlp_tp_gather
+            and model_runner.spec_algorithm.is_dspark()
+        ):
+            self._dp_moe_counts_h2d_ring = _PinnedInt32Ring(
+                self.buffers.dp_moe_request_counts.numel(),
+                self.buffers.dp_moe_request_counts.device,
+            )
+            if getattr(self.buffers, "dp_moe_live_rows", None) is not None:
+                self._dp_moe_live_rows_h2d_ring = _PinnedInt32Ring(
+                    self.buffers.dp_moe_live_rows.numel(),
+                    self.buffers.dp_moe_live_rows.device,
+                )
+        if (
+            (
+                envs.SGLANG_OPT_DSV41_SWAPAB_SKIP_EMPTY_TILES.get()
+                or envs.SGLANG_OPT_DSV41_LM_HEAD_SKIP_EMPTY_TILES.get()
+            )
+            and dsv41_sm90_on("fp8_gemm")
+            and dsv41_sm90_is_decode_or_dp_mix()
+            and getattr(model_runner.model_config.hf_text_config, "model_type", None)
+            == "deepseek_v41"
+            and not model_runner.is_draft_worker
+            and not self.is_dllm
+            and not self.enable_two_batch_overlap
+            and get_parallel().attn_cp_size == 1
+        ):
+            # Separate runner storage: plan-stream draft and target IO may overlap.
+            self._swapab_live_num_tokens = torch.empty(
+                (), dtype=torch.int32, device=self.device
+            )
         # FB-shared slot registry adopting DecodeInputBuffers storage (same
         # physical tensors, stable data_ptr for capture vs replay). Provides
         # the unified fill_from / slot access surface for capture/replay.
@@ -1311,6 +1495,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return_logprob=False,
             positions=positions,
             global_num_tokens_gpu=buffers.global_num_tokens_gpu,
+            dp_moe_request_counts=buffers.dp_moe_request_counts,
+            dp_moe_live_rows=buffers.dp_moe_live_rows,
             global_num_tokens_for_logprob_gpu=buffers.global_num_tokens_for_logprob_gpu,
             dp_padding_mode=DpPaddingMode.get_default_mode_in_cuda_graph(
                 global_num_tokens_cpu
@@ -1523,6 +1709,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch, attn_backend, pp_proxy_tensors = self.capture_prepare(
             bs, num_tokens=num_tokens
         )
+        local_decode_token_bound = None
+        if (
+            self._swapab_live_num_tokens is not None
+            and not forward_batch.attn_tp_sequence_sharded
+        ):
+            self._swapab_live_num_tokens.fill_(num_tokens)
+            local_decode_token_bound = (num_tokens, self._swapab_live_num_tokens)
 
         # All setup hooks below read get_attn_backend() (TboForwardBatchPreparer,
         # DeepEP adapter, …) so they must run inside the same ForwardContext
@@ -1542,7 +1735,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     self.uocr_graph_io.record_prologue(forward_batch)
                 # Debug replay retains this callback beyond the capture scope.
                 with forward_context(
-                    ForwardContext(attn_backend=attn_backend),
+                    ForwardContext(
+                        attn_backend=attn_backend,
+                        local_decode_token_bound=local_decode_token_bound,
+                    ),
                     forward_batch=forward_batch,
                 ):
                     if forward_batch.lora_ids is not None:
@@ -1679,6 +1875,33 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         else:
             self.dp_real_rows.copy_(counts)
 
+    def _copy_i32_to_device(
+        self, ring_attr: str, dst: torch.Tensor, values
+    ) -> None:
+        if envs.SGLANG_OPT_DSV41_DECODE_FAST_REPLAY_PREP.get():
+            ring = getattr(self, ring_attr, None)
+            if ring is None or ring.width != dst.numel():
+                ring = _PinnedInt32Ring(dst.numel(), dst.device)
+                setattr(self, ring_attr, ring)
+            ring.copy_to(dst, values)
+            return
+        dst.copy_(
+            torch.tensor(values, dtype=torch.int32, device="cpu"), non_blocking=True
+        )
+
+    def _stage_dp_moe_live_rows(self, batch, ragged_layout):
+        live_rows = _compute_dp_moe_live_rows(
+            batch,
+            captured_req_width=self.captured_req_width,
+            capture_bs=self.capture_bs,
+            graph_num_tokens=int(ragged_layout.graph_num_tokens)
+            if ragged_layout is not None
+            else None,
+        )
+        self._copy_i32_to_device(
+            "_dp_moe_live_rows_h2d_ring", self.buffers.dp_moe_live_rows, live_rows
+        )
+
     def load_batch(
         self,
         forward_batch: ForwardBatch,
@@ -1698,6 +1921,25 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         is_ragged = ragged_layout is not None
 
         self.deepep_adapter.replay()
+        # Keep true DP activity separate from graph bucket / collective sizes.
+        # Update before the pre-planned early return as that path reuses storage.
+        if self.require_mlp_tp_gather and self.model_runner.spec_algorithm.is_dspark():
+            counts = forward_batch.original_global_num_tokens_cpu
+            assert (
+                counts is not None
+                and len(counts) == self.buffers.dp_moe_request_counts.numel()
+            )
+            self._copy_i32_to_device(
+                "_dp_moe_counts_h2d_ring", self.buffers.dp_moe_request_counts, counts
+            )
+        if (
+            self.require_mlp_tp_gather
+            and self.model_runner.spec_algorithm.is_dspark()
+            and not self._private_dp_moe_live_rows
+            and getattr(self.buffers, "dp_moe_live_rows", None) is not None
+            and dp_moe_pad_rows_enabled()
+        ):
+            self._stage_dp_moe_live_rows(forward_batch, ragged_layout)
 
         if not forward_batch.needs_forward_metadata_init():
             if self.dllm_input_preparation is not None:
@@ -2263,6 +2505,26 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                         else ""
                     ),
                 )
+            if (
+                self._swapab_live_num_tokens is not None
+                or self._private_dp_moe_live_rows
+            ):
+                # Stage on the replay stream, even if a planning stream already
+                # loaded the next step or prepare_replay skipped load_batch.
+                layout = (
+                    forward_batch.ragged_verify_layout
+                    if self.ragged_verify_mode
+                    else None
+                )
+                if self._swapab_live_num_tokens is not None:
+                    _stage_swapab_live_tokens(
+                        self._swapab_live_num_tokens,
+                        forward_batch,
+                        self.captured_req_width,
+                        layout,
+                    )
+                if self._private_dp_moe_live_rows:
+                    self._stage_dp_moe_live_rows(forward_batch, layout)
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 

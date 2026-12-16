@@ -47,6 +47,8 @@ struct NVLinkCommPullParams {
   const void* __restrict__ residual;
   void* __restrict__ output;
   uint32_t num_vecs;
+  const int32_t* live_rows;  // optional MAX_LEN prefix counts by rank (AG only)
+  uint32_t vecs_per_row;
   // multicast buffer
   uint8_t* input_mc;
   uint8_t* output_mc;
@@ -54,6 +56,26 @@ struct NVLinkCommPullParams {
   Semaphore* sem_mc;
   uint32_t rank;
   uint32_t world_size;
+
+  // McBarrier's per-CTA release/acquire protocol over the shared pull plane.
+  SGL_DEVICE void arrive() const {
+    if (threadIdx.x != 0) return;
+#if SGL_ARCH_HOPPER_OR_GREATER
+    // Order prior producer writes via unicast/multicast aliases before release.
+    asm volatile("fence.proxy.alias;" ::: "memory");
+#endif
+    sem_mc[blockIdx.x].put_release_multicast();
+#if SGL_ARCH_HOPPER_OR_GREATER
+    // Signal and poll address the same semaphore via different VAs.
+    asm volatile("fence.proxy.alias;" ::: "memory");
+#endif
+    sem_local[blockIdx.x].take_acquire(world_size);
+#if SGL_ARCH_HOPPER_OR_GREATER
+    // Follow every peer release with an alias fence on the payload's
+    // synchronization path: its producer and consumer use different VAs, too.
+    asm volatile("fence.proxy.alias;" ::: "memory");
+#endif
+  }
 };
 
 template <bool kHasResidual>
@@ -270,7 +292,14 @@ PUSH_KERNEL void nvlink_push_kernel(const __grid_constant__ NVLinkCommPushParams
   epoch.commit();
 }
 
-template <typename T, bool kHasResidual, Primitive kPrim, bool kUsePDL, uint32_t kPullUnroll>
+template <
+    typename T,
+    bool kHasResidual,
+    Primitive kPrim,
+    bool kUsePDL,
+    uint32_t kPullUnroll,
+    bool kSkipEntryBarrier = false,
+    bool kLivePrefix = false>
 PULL_KERNEL void nvlink_pull_kernel(const __grid_constant__ NVLinkCommPullParams params) {
   using namespace device;
   constexpr uint32_t kVecSize = 16 / sizeof(T);  // 16 bytes per vector
@@ -285,11 +314,22 @@ PULL_KERNEL void nvlink_pull_kernel(const __grid_constant__ NVLinkCommPullParams
   const auto num_warps = gridDim.x * (kPullCTASize / kWarpThreads);
 
   PDLWaitPrimary<kUsePDL>();
-  const auto barrier = distributed::McBarrier{params.sem_local, params.sem_mc, params.world_size};
-  barrier.arrive_relaxed();
-  __syncthreads();
+  if constexpr (!kSkipEntryBarrier) {
+    // Publish the staged RS inputs, or finish consuming the previous AG output
+    // on every rank before a peer starts overwriting it.
+    params.arrive();
+    __syncthreads();
+  }
 
-  const auto num_whole_chunks = params.num_vecs / kNumWarpVecs;
+  auto num_vecs = params.num_vecs;
+  if constexpr (kLivePrefix) {
+    static_assert(kPrim == Primitive::AG && !kHasResidual);
+    // Each rank multicasts its OWN slot to every peer. Only the loop bound
+    // changes. Empty ranks still participate in every per-CTA barrier.
+    const auto rows = static_cast<uint32_t>(std::max(0, params.live_rows[params.rank]));
+    num_vecs = std::min(rows, num_vecs / params.vecs_per_row) * params.vecs_per_row;
+  }
+  const auto num_whole_chunks = num_vecs / kNumWarpVecs;
   // warp uniform unrolled path, 0 predicate
   for (auto chunk = global_warp_id; chunk < num_whole_chunks; chunk += num_warps) {
     vec_t vecs[kPullUnroll];
@@ -330,7 +370,7 @@ PULL_KERNEL void nvlink_pull_kernel(const __grid_constant__ NVLinkCommPullParams
   const auto chunk_offset = num_whole_chunks * kNumWarpVecs;
   const auto global_tid = global_warp_id * kWarpThreads + lane_id;
   const auto global_threads = num_warps * kWarpThreads;
-  for (auto vid = chunk_offset + global_tid; vid < params.num_vecs; vid += global_threads) {
+  for (auto vid = chunk_offset + global_tid; vid < num_vecs; vid += global_threads) {
     vec_t vec;
     if constexpr (kPrim & Primitive::RS) {
       ptx::ld_multimem_16B(vec, params.input_mc, vid);
@@ -349,12 +389,20 @@ PULL_KERNEL void nvlink_pull_kernel(const __grid_constant__ NVLinkCommPullParams
     }
   }
 
-  PDLTriggerSecondary<kUsePDL>();
-  __syncthreads();
   if constexpr (kPrim & Primitive::AG) {
-    barrier.arrive_rel_acq();
-  } else {  // no store multimem, only local store
-    barrier.arrive_relaxed();
+    // Peer multicast stores are only guaranteed visible after the group exit
+    // barrier, so trigger downstream PDL consumers after arrive() completes.
+    __syncthreads();
+    params.arrive();
+    __syncthreads();
+    PDLTriggerSecondary<kUsePDL>();
+  } else {
+    // For RS/AR, wait for all peers to finish reading before downstream PDL
+    // consumers on this stream can launch or reuse the staging buffer.
+    __syncthreads();
+    params.arrive();
+    __syncthreads();
+    PDLTriggerSecondary<kUsePDL>();
   }
 }
 
@@ -409,7 +457,7 @@ struct NVLinkComm {
       const tvm::ffi::Optional<TensorView>& residual,
       uint32_t domain_tokens,
       uint32_t total_tokens,
-      uint32_t prefix_bytes) {
+      uintptr_t prefix_bytes) {
     if (!residual.has_value()) return nullptr;
     const auto tokens = static_cast<uint32_t>(residual.value().size(0));
     const auto* base = static_cast<const uint8_t*>(residual.value().data_ptr());
@@ -514,7 +562,7 @@ struct NVLinkComm {
     host::LaunchKernel(push.default_blocks, block_size, device).enable_pdl(kUsePDL)(kernel, params);
   }
 
-  template <Primitive kPrim, uint32_t kPullUnroll>
+  template <Primitive kPrim, uint32_t kPullUnroll, bool kSkipEntryBarrier = false, bool kLivePrefix = false>
   static void run_pull(
       const PullPlaneObj& pull,
       const TensorView in,
@@ -522,9 +570,17 @@ struct NVLinkComm {
       const tvm::ffi::Optional<TensorView> residual,
       uintptr_t in_mc_ptr,
       uintptr_t out_mc_ptr,
-      uint32_t num_blocks_hint) {
+      uint32_t num_blocks_hint,
+      tvm::ffi::Optional<TensorView> live_rows = {}) {
     CHECK_HOST(pull.mc_semaphore != nullptr);
     const auto [hidden_size, device] = check_params(in, out, residual);
+    CHECK_HOST(hidden_size * sizeof(T) % kVecBytes == 0) << "row size must be a multiple of 16 bytes";
+    CHECK_HOST(in_mc_ptr % kVecBytes == 0 && out_mc_ptr % kVecBytes == 0) << "unaligned multicast pointer";
+    CHECK_HOST(std::bit_cast<uintptr_t>(in.data_ptr()) % kVecBytes == 0 &&
+               std::bit_cast<uintptr_t>(out.data_ptr()) % kVecBytes == 0)
+        << "unaligned tensor pointer";
+    CHECK_HOST(!residual.has_value() || std::bit_cast<uintptr_t>(residual.value().data_ptr()) % kVecBytes == 0)
+        << "unaligned residual pointer";
     const auto rank = pull.rank;
     const auto world_size = pull.world_size;
     const auto num_tokens = static_cast<uint32_t>(in.size(0));
@@ -532,8 +588,7 @@ struct NVLinkComm {
     const auto total_tokens = kPrim == Primitive::AG ? out_tokens : num_tokens;
     const auto routing = get_routing(total_tokens, rank, world_size);
     const auto num_vecs_per_token = static_cast<uint32_t>(hidden_size / kVecSize);
-    const auto bytes_per_token = static_cast<uint32_t>(num_vecs_per_token * kVecBytes);
-    const auto prefix_bytes = static_cast<uint32_t>(routing.prefix_tokens * bytes_per_token);
+    const auto prefix_bytes = static_cast<uintptr_t>(routing.prefix_tokens) * hidden_size * sizeof(T);
 
     // 0 = no hint, autotune; > 0 always use hint but clip to upper bound
     if constexpr (kPrim == Primitive::AR) {
@@ -549,7 +604,9 @@ struct NVLinkComm {
       static_assert(kPrim == Primitive::AG);
       CHECK_HOST(num_tokens == routing.num_rank_tokens && out_mc_ptr != 0);
       out_mc_ptr += prefix_bytes;
-      if (num_blocks_hint == 0) num_blocks_hint = host::div_ceil(128u, kPullUnroll * world_size);
+      if (num_blocks_hint == 0) {
+        num_blocks_hint = std::min(pull.default_blocks, kSkipEntryBarrier ? 8u : 32u);
+      }
     }
     /// NOTE: hard limit upper bound is `pull.capacity`
     num_blocks_hint = std::min(num_blocks_hint, pull.capacity);
@@ -557,11 +614,17 @@ struct NVLinkComm {
     // Every pull primitive works on this rank's shard, so a full-length
     // residual is sliced onto it.
     const auto residual_ptr = get_residual_ptr(residual, routing.num_rank_tokens, total_tokens, prefix_bytes);
+    if constexpr (kLivePrefix) {
+      CHECK_HOST(!residual.has_value() && hidden_size > 0 && static_cast<int64_t>(num_tokens) * world_size == out_tokens);
+      host::TensorMatcher({world_size}).with_dtype<int32_t>().with_device(device).verify(live_rows.value());
+    }
     const auto params = NVLinkCommPullParams{
         .input = in.data_ptr(),
         .residual = residual_ptr,
         .output = out.data_ptr(),
         .num_vecs = static_cast<uint32_t>(routing.num_rank_tokens * num_vecs_per_token),
+        .live_rows = live_rows.has_value() ? static_cast<const int32_t*>(live_rows.value().data_ptr()) : nullptr,
+        .vecs_per_row = num_vecs_per_token,
         .input_mc = std::bit_cast<uint8_t*>(in_mc_ptr),
         .output_mc = std::bit_cast<uint8_t*>(out_mc_ptr),
         .sem_local = pull.semaphores[rank],
@@ -574,8 +637,10 @@ struct NVLinkComm {
     const auto max_vecs_in_world = host::div_ceil(total_tokens, world_size) * num_vecs_per_token;
     const auto max_num_blocks = host::div_ceil(max_vecs_in_world, kPullUnroll * kPullCTASize);
     const auto num_blocks = std::max(1u, std::min(max_num_blocks, num_blocks_hint));
-    const auto kernel = residual.has_value() ? nvlink_pull_kernel<T, true, kPrim, kUsePDL, kPullUnroll>
-                                             : nvlink_pull_kernel<T, false, kPrim, kUsePDL, kPullUnroll>;
+    auto kernel = nvlink_pull_kernel<T, false, kPrim, kUsePDL, kPullUnroll, kSkipEntryBarrier, kLivePrefix>;
+    if constexpr (!kLivePrefix) {
+      if (residual.has_value()) kernel = nvlink_pull_kernel<T, true, kPrim, kUsePDL, kPullUnroll, kSkipEntryBarrier>;
+    }
     host::LaunchKernel(num_blocks, kPullCTASize, device).enable_pdl(kUsePDL)(kernel, params);
   }
 
@@ -596,10 +661,45 @@ struct NVLinkComm {
       tvm::ffi::Optional<TensorView> residual,
       int64_t out_mc_ptr,
       uint32_t num_blocks_hint) {
-    return run_pull<Primitive::AG, kPullUnroll>(
+    return run_pull<Primitive::AG, kPullUnroll, false>(
         comm->get_pull_obj(), in, out, residual, 0, out_mc_ptr, num_blocks_hint);
   }
 
+  template <uint32_t kPullUnroll>
+  static void all_gather_pull_1bar(
+      CommunicatorRef comm,
+      TensorView in,
+      TensorView out,
+      tvm::ffi::Optional<TensorView> residual,
+      int64_t out_mc_ptr,
+      uint32_t num_blocks_hint) {
+    return run_pull<Primitive::AG, kPullUnroll, true>(
+        comm->get_pull_obj(), in, out, residual, 0, out_mc_ptr, num_blocks_hint);
+  }
+
+  template <uint32_t kPullUnroll, bool kSkipEntryBarrier>
+  static void all_gather_live_prefix(
+      CommunicatorRef comm,
+      TensorView in,
+      TensorView out,
+      TensorView live_rows,
+      int64_t out_mc_ptr,
+      uint32_t num_blocks_hint) {
+    return run_pull<Primitive::AG, kPullUnroll, kSkipEntryBarrier, true>(
+        comm->get_pull_obj(), in, out, {}, 0, out_mc_ptr, num_blocks_hint, live_rows);
+  }
+
+  template <uint32_t kPullUnroll>
+  static void reduce_scatter_pull(
+      CommunicatorRef comm,
+      TensorView in,
+      TensorView out,
+      tvm::ffi::Optional<TensorView> residual,
+      int64_t in_mc_ptr,
+      uint32_t num_blocks_hint) {
+    return run_pull<Primitive::RS, kPullUnroll>(
+        comm->get_pull_obj(), in, out, residual, in_mc_ptr, 0, num_blocks_hint);
+  }
   template <uint32_t kWorldSize>
   static void
   all_reduce_push(CommunicatorRef comm, TensorView in, TensorView out, tvm::ffi::Optional<TensorView> residual) {

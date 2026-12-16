@@ -111,12 +111,15 @@ class _Graph:
 
 
 class RowBucketGraphRunner:
-    def __init__(self, *, row_step: int, max_rows: int, label: str) -> None:
+    def __init__(
+        self, *, row_step: int, max_rows: int, label: str, share_outputs: bool = True
+    ) -> None:
         self.row_step = row_step
         self.max_rows = max_rows - max_rows % row_step
         self.label = label
         self._graphs: dict[tuple, _Graph] = {}
         self._static: dict[tuple, List[torch.Tensor]] = {}
+        self._share_outputs = share_outputs
         # One key's buckets never replay together, so they write their outputs
         # into the same buffers (sized by the largest bucket so far) instead of
         # each keeping its own.
@@ -219,7 +222,7 @@ class RowBucketGraphRunner:
                             body,
                             batch_scope,
                             global_num_rows=global_num_rows,
-                            output_key=graph_key,
+                            output_key=graph_key if self._share_outputs else None,
                         )
             graph = self._graphs[(rows, graph_key)]
             if graph.packed_token_counts is not None:
@@ -261,7 +264,7 @@ class RowBucketGraphRunner:
         batch_scope: BatchScope,
         *,
         global_num_rows: Optional[int] = None,
-        output_key: tuple = (),
+        output_key: Optional[tuple] = None,
     ) -> _Graph:
         start = time.perf_counter()
         free_before = torch.cuda.mem_get_info()[0]
@@ -343,7 +346,7 @@ class RowBucketGraphRunner:
         start,
         free_before,
         *,
-        output_key: tuple,
+        output_key: Optional[tuple] = None,
     ) -> _Graph:
         pool = get_or_create_global_graph_memory_pool(torch.cuda)
         set_graph_pool_id(pool)
@@ -358,16 +361,21 @@ class RowBucketGraphRunner:
                 torch.cuda.synchronize()
                 tp_group.barrier()
                 warmup_outputs = body()
-            shared = self._outputs.get(output_key)
-            if shared is None or _write_shared(warmup_outputs, shared, dry_run=True):
-                # A larger bucket grows the shared buffers; the graphs captured
-                # before keep the smaller ones they write.
-                self._outputs[output_key] = [
-                    None
-                    if t is None
-                    else torch.empty_like(t, memory_format=torch.contiguous_format)
-                    for t in warmup_outputs
-                ]
+            if output_key is not None:
+                shared = self._outputs.get(output_key)
+                if shared is None or _write_shared(
+                    warmup_outputs, shared, dry_run=True
+                ):
+                    # A larger bucket grows the shared buffers; the graphs captured
+                    # before keep the smaller ones they write.
+                    self._outputs[output_key] = [
+                        None
+                        if t is None
+                        else torch.empty_like(
+                            t, memory_format=torch.contiguous_format
+                        )
+                        for t in warmup_outputs
+                    ]
             del warmup_outputs
             # The warmups' scratch stays cached on the capture stream, which no eager
             # step reuses; release it before this graph grows the pool on top of it.
@@ -382,7 +390,9 @@ class RowBucketGraphRunner:
                     capture_error_mode="thread_local",
                 ),
             ):
-                outputs = _write_shared(body(), self._outputs[output_key])
+                outputs = body()
+                if output_key is not None:
+                    outputs = _write_shared(outputs, self._outputs[output_key])
         torch.cuda.current_stream().wait_stream(ctx.stream)
         torch.cuda.synchronize()
         recorded = _Graph(

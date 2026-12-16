@@ -85,6 +85,15 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="communication.segment_a2a",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.communication.segment_a2a:segment_a2a",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 
 # Muse Spark collectives. The MoE finalize op (with its optional fused TP
 # all-reduce) is built per layer: inventoried through its class methods.
@@ -138,6 +147,52 @@ for _fn in ("all_gather_matmul", "matmul_reduce_scatter"):
             capabilities=frozenset(
                 {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
             ),
+        )
+    )
+del _fn
+
+# DeepSeek-V4.1 CP prefill over symmetric memory.
+for _fn in (
+    "copy_peer_planes",
+    "sum_slots",
+    "embed_owner_scatter",
+    "engram_owner_scatter",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.communication.cp_prefill_symm:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+
+register_kernel(
+    KernelSpec(
+        op="communication.try_moe_fused_mul_sum_scatter_cp8",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.communication.cp_moe_scatter:try_moe_fused_mul_sum_scatter_cp8",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)
+
+# DeepSeek-V4.1 DP decode: the MoE weighted sum stored into the peers' slots, and
+# the reduce and mHC posts that sum those slots.
+for _fn in (
+    "moe_fused_mul_sum_p2p_scatter",
+    "sum_slots8",
+    "mhc_post_slots8",
+    "mhc_post_combine_norm_decode_slots",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.communication.moe_scatter_mhc_decode:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
         )
     )
 del _fn

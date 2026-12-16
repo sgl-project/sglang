@@ -517,6 +517,7 @@ class CudaGraphBufferRegistry:
                     continue
                 dst = slot.head(slot._raw_n(raw_bs, raw_num_tokens))
             if same_tensor_view(dst, src):
+                # the producer wrote the slot in place
                 continue
             # foreach_copy_ requires same-device tensors per call — bucket
             # by device.
@@ -542,13 +543,34 @@ class CudaGraphBufferRegistry:
                 continue
             slot.post_fill(slot.buffer, forward_batch, ctx)
 
-    def copy_slots(self, sources: Dict[str, torch.Tensor]) -> None:
-        """``fill_from`` for an unpadded batch, by slot name: no padding reset or hooks,
-        and no copy for a source that already is the slot's view."""
+    def copy_slots(
+        self,
+        sources: Dict[str, torch.Tensor],
+        *,
+        raw_bs: Optional[int] = None,
+        padded_bs: Optional[int] = None,
+        raw_num_tokens: Optional[int] = None,
+        padded_num_tokens: Optional[int] = None,
+    ) -> None:
+        """``fill_from`` by slot name, resetting padded tails when padded bounds
+        exceed raw bounds, and skipping any copy whose source already is the
+        slot's view."""
+        reset_pad = (
+            raw_bs is not None
+            and padded_bs is not None
+            and raw_num_tokens is not None
+            and padded_num_tokens is not None
+            and (raw_bs < padded_bs or raw_num_tokens < padded_num_tokens)
+        )
         dsts: List[torch.Tensor] = []
         srcs: List[torch.Tensor] = []
         for name, src in sources.items():
             slot = self._slots[name]
+            if reset_pad:
+                slot.reset_padding(
+                    slot._raw_n(raw_bs, raw_num_tokens),
+                    slot._padded_n(padded_bs, padded_num_tokens),
+                )
             dst = (
                 slot.head(src.shape[0])
                 if slot.slice_fn is None and slot.axis != "none"
@@ -745,7 +767,9 @@ def build_decode_registry(
             # passthrough). The dense SBD draft and TBO sub-batches bypass
             # init_new -- they leave the GLOBAL None and set the replicated LOCAL
             # count directly, so carry that through.
-            if fb.global_num_token_non_padded is None:
+            if fb.global_num_token_non_padded is None and (
+                getattr(fb, "global_num_token_non_padded_cpu", None) is None
+            ):
                 # DFLASH's dense draft can omit both optional counts, even
                 # when EP on the target enables this slot. Preserve the
                 # registry's skip-missing-field behavior for that path.
@@ -755,12 +779,13 @@ def build_decode_registry(
             sharded = not enable_prefill_cp and attn_tp_sharded_fn(
                 ctx.padded_num_tokens
             )
-            if fb.global_num_token_non_padded_cpu is not None:
+            host_count = getattr(fb, "global_num_token_non_padded_cpu", None)
+            if host_count is not None:
                 # Every writer of the device scalar sets the host count with it,
                 # so one fill replaces the subtract, clamp and copy launches.
                 buf.fill_(
                     compute_local_num_token_non_padded_cpu(
-                        global_num_token_non_padded=fb.global_num_token_non_padded_cpu,
+                        global_num_token_non_padded=host_count,
                         num_tokens_per_dp=ctx.padded_num_tokens,
                         sharded=sharded,
                     )

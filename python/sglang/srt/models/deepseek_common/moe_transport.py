@@ -14,16 +14,20 @@ from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
     dp_gather_replicate_zero_pad,
     dp_reduce_scatterv_async,
+    dp_topk_3plane_ag_agreed,
+    dp_topk_3plane_live_prefix_ag_agreed,
     get_global_dp_buffer,
     get_global_dp_buffer_len,
     get_is_extend_in_batch,
     get_local_dp_buffer_len,
     get_tbo_persistent_buffer,
+    scoped_dp_3plane_live_rows,
+    try_nvlink_reduce_scatter_tensor,
+    use_nvlink_dp_reduce_scatter,
 )
 from sglang.srt.layers.layer_boundary.exit import select_dp_return
 from sglang.srt.layers.layer_boundary.ops import (
     attn_cp_interleave_reduce_scatter,
-    dp_gather,
     return_to_dp_local,
 )
 from sglang.srt.layers.layer_boundary.output import DeferredFinalize
@@ -51,6 +55,27 @@ def shared_expert_runs_locally(moe):
         SHARED_EXPERT_LOCAL
         and moe.shared_experts is not None
         and moe._shared_expert_tp1
+    )
+
+
+def _moe_gather_is_row_local(moe, shared_local, gathered):
+    """Whether both branches consume each gathered row independently."""
+    from sglang.srt.layers.moe.moe_runner.humming import humming_supports_row_pre_quant
+
+    if not humming_supports_row_pre_quant(moe.experts):
+        return False
+    if shared_local or moe.shared_experts is None:
+        return True
+    # H20 dual quant reads the same BF16 slot for both branches. Its Humming
+    # scale is per row; the dense shared expert groups channels within a row
+    # at BOTH projections. A tensor-wide dynamic scale would depend on tails.
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+    down = moe.shared_experts.down_proj.quant_method
+    return (
+        isinstance(down, Fp8LinearMethod)
+        and down.weight_block_size == [32, 32]
+        and moe._dual_quant_applies(gathered)
     )
 
 
@@ -120,7 +145,11 @@ class MoeRowTransport(ComputeTransport):
         use_cp=None,
         moe_gather=None,
         attn_scatter=None,
+        start_local_route=None,
+        moe_live_rows=None,
     ):
+        # The rows' routing when the rank routed its own rows, else the MoE routes.
+        self.topk_output = None
         self.moe_a2a_backend = get_moe_a2a_backend()
         _use_cp = is_cp_active(forward_batch) if use_cp is None else use_cp
         _use_tp_moe_gather = (
@@ -149,7 +178,10 @@ class MoeRowTransport(ComputeTransport):
         dp_return = (
             select_dp_return(
                 forward_batch,
-                may_reduce_scatter=boundary_reduction in ("rs", "rs+rsv")
+                may_reduce_scatter=(
+                    boundary_reduction in ("rs", "rs+rsv")
+                    or use_nvlink_dp_reduce_scatter()
+                )
                 and parallel.tp_size == parallel.attn_dp_size,
                 may_reduce_scatterv=boundary_reduction in ("rsv", "rs+rsv"),
                 reduce_scatterv=boundary_reduction in ("rsv", "rs+rsv")
@@ -179,11 +211,27 @@ class MoeRowTransport(ComputeTransport):
                     f"got {moe_a2a_backend.value!r}."
                 )
         elif _use_tp_moe_gather:
-            if do_shared_local and hidden_states.shape[0] > 0:
-                _shared_local = moe._forward_shared_experts(hidden_states)
+            local_hidden_states = hidden_states
+            hidden_states = get_global_dp_buffer(get_parallel().tp_group)
+            # MoeRowTransport always follows MoE compute with a TP-group collective
+            # (all_reduce or reduce_scatter) when tp_size > 1 before returning.
+            release_guarded = (
+                get_parallel().tp_size > 1 and not _use_tp_attn_a2a_scatter
+            )
+            finish_local_route = (
+                None
+                if start_local_route is None
+                else start_local_route(
+                    local_hidden_states,
+                    gathered_rows=hidden_states.shape[0],
+                    input_ids_global=input_ids_global,
+                    release_guarded=release_guarded,
+                    ag_global_tokens=hidden_states,
+                )
+            )
+            if do_shared_local and local_hidden_states.shape[0] > 0:
+                _shared_local = moe._forward_shared_experts(local_hidden_states)
             if _is_hip:
-                local_hidden_states = hidden_states
-                hidden_states = get_global_dp_buffer(get_parallel().tp_group)
                 if routed_mxfp8_gather_applies(
                     moe,
                     local_hidden_states,
@@ -208,9 +256,52 @@ class MoeRowTransport(ComputeTransport):
                     dp_gather_replicate(
                         hidden_states, local_hidden_states, forward_batch
                     )
+                if finish_local_route is not None:
+                    self.topk_output = finish_local_route()
             else:
-                # Attention TP has already reduced these rows; gather replicas.
-                hidden_states = dp_gather(hidden_states, forward_batch)
+                gathered_3plane = None
+                if (
+                    finish_local_route is not None
+                    and dp_topk_3plane_ag_agreed()
+                    and hasattr(finish_local_route, "try_gather_with_hidden")
+                ):
+                    live_rows_3plane = (
+                        moe_live_rows
+                        if moe_live_rows is not None
+                        and dp_topk_3plane_live_prefix_ag_agreed()
+                        and _moe_gather_is_row_local(
+                            moe, do_shared_local, hidden_states
+                        )
+                        else None
+                    )
+                    with scoped_dp_3plane_live_rows(live_rows_3plane):
+                        gathered_3plane = finish_local_route.try_gather_with_hidden(
+                            hidden_states,
+                            local_hidden_states,
+                            forward_batch,
+                            release_guarded=release_guarded,
+                        )
+                if gathered_3plane is not None:
+                    self.topk_output = gathered_3plane
+                else:
+                    # self_attn has already reduced across attention TP, so these hidden
+                    # states are replicated and must not be summed by a partial gather.
+                    dp_gather_replicate(
+                        hidden_states,
+                        local_hidden_states,
+                        forward_batch,
+                        release_guarded=release_guarded,
+                        moe_live_rows=(
+                            moe_live_rows
+                            if moe_live_rows is not None
+                            and _moe_gather_is_row_local(
+                                moe, do_shared_local, hidden_states
+                            )
+                            else None
+                        ),
+                    )
+                    if finish_local_route is not None:
+                        self.topk_output = finish_local_route()
         _a2a_scatter_chunks = None
         if _use_tp_attn_a2a_scatter:
             s, r = get_parallel().attn_tp_size, get_parallel().attn_tp_rank
@@ -266,9 +357,11 @@ class MoeRowTransport(ComputeTransport):
                     local = hidden_states.new_empty(
                         (rows // cp_size, *hidden_states.shape[1:])
                     )
-                    parallel.tp_group.reduce_scatter_tensor(
-                        local, hidden_states.contiguous()
-                    )
+                    src = hidden_states.contiguous()
+                    if not try_nvlink_reduce_scatter_tensor(
+                        parallel.tp_group, local, src
+                    ):
+                        parallel.tp_group.reduce_scatter_tensor(local, src)
                     hidden_states = local
                 else:
                     hidden_states = parallel.tp_group.all_reduce(hidden_states)
@@ -408,6 +501,8 @@ class OverlappedMoeTransport(ComputeTransport):
         self.ep = not get_moe_a2a_backend().is_none()
         self.sub = subbatch_index
         self.do_shared_local = not self.ep and shared_expert_runs_locally(moe)
+        # No local-route path here; the MoE routes its own rows.
+        self.topk_output = None
         self.shared_local = None
         self.gather_event = self.combine_event = None
         self.gather_keepalive = self.combine_keepalive = None
