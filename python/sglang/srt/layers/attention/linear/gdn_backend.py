@@ -718,10 +718,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
             not is_cpu()
             and not is_npu()
             and backends.decode.is_triton()
+            # Packed decode rounds sigmoid(b) through the input dtype. Match
+            # that rounding in batch-invariant Triton verification unless the
+            # model explicitly selects a beta precision.
             and getattr(
                 self._model_runner.model_config.hf_config,
                 "gdn_round_beta_to_input_dtype",
-                False,
+                is_cuda()
+                and backends.verify.is_triton()
+                and is_batch_invariant_mode_enabled(),
             )
         )
         return GDNKernelDispatcher(
