@@ -217,6 +217,44 @@ def _use_interleave_rows(x) -> bool:
     return x.device.type != "cpu" and x.is_contiguous() and x.ndim >= 2
 
 
+def cp_interleave_to_sequence_order_and_split(
+    hidden_states: torch.Tensor,
+    forward_batch,
+    split_sizes: Sequence[int],
+) -> tuple[torch.Tensor, ...]:
+    """Restore sequence order and split the last dim into contiguous tensors."""
+    if not is_interleave_extend(forward_batch):
+        return tuple(
+            t.contiguous()
+            for t in torch.split(hidden_states, list(split_sizes), dim=-1)
+        )
+    metadata = forward_batch.attn_cp_metadata
+    if metadata.gather_index is not None:
+        seq = hidden_states.index_select(0, metadata.gather_index)
+        return tuple(
+            t.contiguous() for t in torch.split(seq, list(split_sizes), dim=-1)
+        )
+    size = get_parallel().attn_cp_size
+    block_size = getattr(metadata, "block_size", 1)
+    num_tokens = (
+        metadata.graph_num_tokens
+        if metadata.graph_num_tokens is not None
+        else metadata.total_seq_lens
+    )
+    if (
+        hidden_states.device.type != "cpu"
+        and hidden_states.ndim == 2
+        and hidden_states.stride(1) == 1
+    ):
+        from sglang.kernels.ops.memory.interleave_rows import interleave_rows_split
+
+        return interleave_rows_split(
+            hidden_states, size, num_tokens, split_sizes, block_size=block_size
+        )
+    seq = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+    return tuple(t.contiguous() for t in torch.split(seq, list(split_sizes), dim=-1))
+
+
 def warmup_interleave_rows(model_config: Any, device: Any, cp_size: int) -> None:
     """Pre-compile the distinct (WIDTH, dtype, to_rank_major) Triton specializations
     of ``interleave_rows`` using tiny dummy tensors during model initialization.
@@ -245,6 +283,7 @@ def warmup_interleave_rows(model_config: Any, device: Any, cp_size: int) -> None
         specs.append((int(hidden_size), dtype, False))
         specs.append((int(hidden_size), dtype, True))
 
+    split_widths: Optional[tuple[int, int, int]] = None
     if text_cfg is not None:
         kv_lora_rank = getattr(text_cfg, "kv_lora_rank", None)
         qk_rope_head_dim = getattr(text_cfg, "qk_rope_head_dim", 0) or 0
@@ -256,6 +295,26 @@ def warmup_interleave_rows(model_config: Any, device: Any, cp_size: int) -> None
                 specs.append((2 * int(index_head_dim), dtype, False))
             if getattr(text_cfg, "index_topk", None):
                 specs.append((int(get_dsa_mtp_topk_width(dsa_cfg)), torch.int32, False))
+        linear_attn_cfg = getattr(text_cfg, "linear_attn_config", None)
+        if isinstance(linear_attn_cfg, dict):
+            num_heads = linear_attn_cfg.get("num_heads")
+            head_dim = linear_attn_cfg.get("head_dim")
+            if num_heads and head_dim:
+                from sglang.srt.runtime_context import linear_attn_tp_size
+
+                try:
+                    head_shard_size = max(1, linear_attn_tp_size())
+                except ValueError:
+                    head_shard_size = 1
+                if int(num_heads) % head_shard_size == 0:
+                    local_num_heads = int(num_heads) // head_shard_size
+                    local_proj_size = local_num_heads * int(head_dim)
+                    specs.append((local_proj_size, dtype, True))
+                    split_widths = (
+                        3 * local_proj_size,
+                        local_num_heads,
+                        2 * int(head_dim),
+                    )
 
     seen = set()
     block_size = getattr(strategy, "block_size", 1)
@@ -275,6 +334,24 @@ def warmup_interleave_rows(model_config: Any, device: Any, cp_size: int) -> None
                 cp_size,
                 cp_size * block_size,
                 to_rank_major=to_rank_major,
+                block_size=block_size,
+            )
+
+    if split_widths is not None:
+        from sglang.kernels.ops.memory.interleave_rows import interleave_rows_split
+
+        total_split_width = sum(split_widths)
+        dummy = torch.empty((cp_size, total_split_width), dtype=dtype, device=device)
+        interleave_rows_split(dummy, cp_size, cp_size, split_widths)
+        if block_size > 1:
+            dummy_blk = torch.empty(
+                (cp_size * block_size, total_split_width), dtype=dtype, device=device
+            )
+            interleave_rows_split(
+                dummy_blk,
+                cp_size,
+                cp_size * block_size,
+                split_widths,
                 block_size=block_size,
             )
 

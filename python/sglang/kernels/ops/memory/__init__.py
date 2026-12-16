@@ -104,3 +104,10 @@ register_kernel(
         target="sglang.kernels.ops.memory.interleave_rows:interleave_rows",
     )
 )
+register_kernel(
+    KernelSpec(
+        op="memory.interleave_rows_split",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.memory.interleave_rows:interleave_rows_split",
+    )
+)

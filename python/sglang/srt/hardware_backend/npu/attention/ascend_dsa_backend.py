@@ -26,6 +26,7 @@ from sglang.srt.layers.attention.dsa.kpool_plan import (
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.interleave import (
     interleave_contiguous_runs,
+    interleave_rows_per_request,
     is_interleave_extend,
 )
 from sglang.srt.layers.cp.interleave_kpool import materialize_compression_inputs
@@ -433,11 +434,6 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         total = sum(forward_batch.extend_seq_lens_cpu)
         device = forward_batch.positions.device
         local_idx = strategy.local_q_indices(total, forward_batch)
-        batch_ids = torch.repeat_interleave(
-            torch.arange(forward_batch.batch_size, device=device),
-            forward_batch.extend_seq_lens[: forward_batch.batch_size],
-            output_size=total,
-        ).index_select(0, local_idx)
         positions = forward_batch.positions.index_select(0, local_idx)
         causal_lens = positions.to(torch.int32) + 1
         metadata.cp_query_num_tokens = local_idx.numel()
@@ -515,6 +511,17 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         # A request-level causal indexer assumes consecutive query positions.
         # Single-row interleave queries have gaps: represent each as a one-query
         # request whose KV endpoint is its original position, including any prefix.
+        counts = interleave_rows_per_request(
+            extend_lens_cpu,
+            strategy.cp_rank,
+            strategy.cp_size,
+            block_size=cp_block_size,
+        )
+        batch_ids = torch.tensor(
+            [req_idx for req_idx, count in enumerate(counts) for _ in range(count)],
+            dtype=torch.long,
+            device=device,
+        )
         metadata.cp_read_metadata = AscendDSACPReadMetadata(
             pool_query_ends=torch.arange(
                 1, local_idx.numel() + 1, dtype=torch.int64, device=device
