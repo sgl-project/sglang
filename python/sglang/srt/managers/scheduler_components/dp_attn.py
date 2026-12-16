@@ -453,8 +453,10 @@ def _has_bidir_prefill_reqs(batch: ScheduleBatch) -> bool:
     )
 
 
-def _has_dsv4_image_spans(local_batch: ScheduleBatch, model_config) -> bool:
-    if not has_dsv4_vision(model_config.hf_config):
+def _has_dsv4_image_spans(
+    local_batch: Optional[ScheduleBatch], model_config
+) -> bool:
+    if local_batch is None or not has_dsv4_vision(model_config.hf_config):
         return False
     return any(
         any(iter_image_spans(mm_input))
@@ -529,7 +531,8 @@ def _local_prefill_cuda_graph_vote(
         return False
     # Visible-window overrides are per-token: DeepSeek-V4 image spans cannot
     # replay a fixed-shape prefill graph.
-    if _has_dsv4_image_spans(local_batch, model_config):
+    has_dsv4_image_spans = _has_dsv4_image_spans(local_batch, model_config)
+    if has_dsv4_image_spans:
         return False
     backend_vote = prefill_graph_runner._backend_vote_prefill_cuda_graph
     if (
@@ -565,6 +568,7 @@ def _local_prefill_cuda_graph_vote(
         ),
         has_bidir_blocks=mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
         and _has_bidir_prefill_reqs(local_batch),
+        has_dsv4_image_spans=has_dsv4_image_spans,
     )
 
 

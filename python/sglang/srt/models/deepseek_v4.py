@@ -240,6 +240,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
     get_platform,
+    get_schedule,
 )
 from sglang.srt.utils import (
     LazyValue,
@@ -5055,6 +5056,30 @@ class DeepseekV4ForCausalLM(
                     "DeepSeek-V4 vision supports TP/EP/DP and prefill CP without PP"
                 )
             if is_dsv4_flash_vision_config(config):
+                if get_parallel().attn_cp_size > 1:
+                    raise ValueError(
+                        "DeepSeek-V4-Flash-Vision-Exp does not support context "
+                        "parallel (attn_cp_size > 1): visible-window attention "
+                        "indices and image masks are not localized across CP shards"
+                    )
+                min_chunk = int(getattr(config, "vision_max_n_token", 0) or 0)
+                if min_chunk > 0:
+                    schedule = get_schedule()
+                    chunked_prefill_size = schedule.chunked_prefill_size
+                    if 0 < chunked_prefill_size < min_chunk:
+                        raise ValueError(
+                            f"chunked_prefill_size={chunked_prefill_size} is smaller "
+                            f"than vision_max_n_token={min_chunk}; image blocks must "
+                            "fit in one prefill chunk. Use --chunked-prefill-size >= "
+                            f"{min_chunk} or -1 to disable chunking."
+                        )
+                    max_prefill_tokens = schedule.max_prefill_tokens
+                    if 0 < max_prefill_tokens < min_chunk:
+                        raise ValueError(
+                            f"max_prefill_tokens={max_prefill_tokens} is smaller "
+                            f"than vision_max_n_token={min_chunk}; image blocks must "
+                            "fit in one prefill batch."
+                        )
                 self.is_dsv4_flash_vision = True
                 self.vision = DeepseekV4FlashVisionTower(config)
                 self.aligner = DeepseekV4FlashVisionAligner(config)
@@ -5798,8 +5823,13 @@ class DeepseekV4ForCausalLM(
                         ("vision.", "aligner.", "image_")
                     ):
                         skip_group = "vision"
-                    elif self.vision is None and name.endswith(
-                        ".gate.e_score_correction_bias_vl"
+                    elif (
+                        self.vision is None
+                        and name.endswith(".gate.e_score_correction_bias_vl")
+                        and not any(
+                            key.endswith(".gate.e_score_correction_bias_vl")
+                            for key in params_dict
+                        )
                     ):
                         skip_group = "gate.bias_vl"
                     if skip_group is not None:

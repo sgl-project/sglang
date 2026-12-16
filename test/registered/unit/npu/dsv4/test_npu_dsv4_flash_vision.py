@@ -1,13 +1,24 @@
 """Unit tests for DeepSeek-V4-Flash-Vision-Exp NPU adaptation."""
 
+import os
+import tempfile
+from dataclasses import fields
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from PIL import Image
 
 from sglang.srt.configs.deepseek_v4 import (
+    DeepSeekV4Config,
     has_dsv4_vision,
     is_dsv4_flash_vision_config,
+)
+from sglang.srt.hardware_backend.npu.cann_version import (
+    cann_version_at_least,
+    get_cann_version,
+    parse_cann_version,
 )
 from sglang.srt.layers.attention.dsv4.visible_window import (
     compute_visible_window_overrides,
@@ -65,6 +76,12 @@ class TestDsv4FlashVisionConfig(CustomTestCase):
         self.assertTrue(has_dsv4_vision(flash))
         self.assertTrue(has_dsv4_vision(v41))
         self.assertFalse(has_dsv4_vision(text))
+
+    def test_native_config_defaults_match_checkpoint(self):
+        defaults = {f.name: f.default for f in fields(DeepSeekV4Config)}
+        self.assertEqual(defaults["vision_max_n_token"], 384)
+        self.assertEqual(defaults["vision_min_pixels"], 147456)
+        self.assertEqual(defaults["vision_max_wh_ratio"], 8)
 
     def test_language_model_only_flag(self):
         cfg = SimpleNamespace(
@@ -212,6 +229,23 @@ class TestVisibleWindow(CustomTestCase):
                 padded_num_tokens=20,
             )
 
+    def test_request_length_mismatch_rejected(self):
+        mm = _fake_mm([(10, 21)])
+        with self.assertRaises(ValueError):
+            has_visible_window_span([mm], [0, 0], [30])
+        with self.assertRaises(ValueError):
+            has_visible_window_span([mm], [-1], [30])
+        with self.assertRaises(ValueError):
+            build_visible_window_sparse_metadata(
+                mm_inputs=[mm],
+                extend_prefix_lens=[0],
+                extend_seq_lens=[30, 30],
+                swa_window=4,
+                sparse_width=16,
+                num_tokens=60,
+                device=torch.device("cpu"),
+            )
+
     def test_text_chunk_has_no_span(self):
         mm = _fake_mm([(0, 9)])
         self.assertFalse(has_visible_window_span([mm], [20], [10]))
@@ -248,6 +282,28 @@ class TestVisibleWindowSparseRows(CustomTestCase):
                 [0], [5], width=4, num_tokens=1, device=torch.device("cpu")
             )
 
+    def test_malformed_rows_rejected(self):
+        cases = [
+            ([0], [1, 2], 1, 4),
+            ([0, 1], [1], 2, 4),
+            ([0, 1], [1, 1], 1, 4),
+            ([-1], [1], 1, 4),
+            ([0], [-1], 1, 4),
+            ([0], [1], 1, 0),
+        ]
+        for starts, lengths, num_tokens, width in cases:
+            with self.subTest(
+                starts=starts, lengths=lengths, num_tokens=num_tokens, width=width
+            ):
+                with self.assertRaises(ValueError):
+                    build_visible_window_sparse_rows(
+                        starts,
+                        lengths,
+                        width=width,
+                        num_tokens=num_tokens,
+                        device=torch.device("cpu"),
+                    )
+
     def test_metadata_for_image_span_and_text(self):
         mm = _fake_mm([(10, 21)])
         device = torch.device("cpu")
@@ -277,6 +333,32 @@ class TestVisibleWindowSparseRows(CustomTestCase):
                 device=device,
             )
         )
+
+
+class TestCannVersion(CustomTestCase):
+    def test_parse_version(self):
+        self.assertEqual(parse_cann_version("9.2.0"), (9, 2))
+        self.assertEqual(parse_cann_version("CANN=9.10.1"), (9, 10))
+        self.assertIsNone(parse_cann_version(None))
+        self.assertIsNone(parse_cann_version("no-version"))
+
+    def test_detects_toolkit_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "version.cfg").write_text(
+                "[version]\nCANN=9.1.0\n", encoding="utf-8"
+            )
+            env = {
+                "ASCEND_HOME_PATH": tmp,
+                "ASCEND_TOOLKIT_HOME": tmp,
+                "ASCEND_INSTALL_PATH": tmp,
+            }
+            with patch.dict(os.environ, env):
+                get_cann_version.cache_clear()
+                try:
+                    self.assertEqual(get_cann_version(), "9.1.0")
+                    self.assertFalse(cann_version_at_least(9, 2))
+                finally:
+                    get_cann_version.cache_clear()
 
 
 if __name__ == "__main__":

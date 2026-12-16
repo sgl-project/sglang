@@ -8,11 +8,9 @@ import torch
 
 from sglang.srt.configs.deepseek_v4 import is_dsv4_flash_vision_config
 from sglang.srt.environ import envs
-from sglang.srt.managers.mm_utils import hash_feature
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.dsv4_flash_vision_image_processing import (
-    COMPRESS_PAD_TO,
     IMAGE_PLACEHOLDER,
     build_image_block,
     load_image as load_flash_image,
@@ -74,6 +72,15 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
             if image_token_id is None or image_token_id == _processor.unk_token_id:
                 raise ValueError(f"Token not found in tokenizer: {IMAGE_PLACEHOLDER}")
             self.image_token_id = image_token_id
+            configured_id = getattr(hf_config, "image_token_id", None)
+            if configured_id is None:
+                hf_config.image_token_id = image_token_id
+            elif int(configured_id) != int(image_token_id):
+                raise ValueError(
+                    f"Tokenizer {IMAGE_PLACEHOLDER!r} resolves to id "
+                    f"{image_token_id}, but config.image_token_id="
+                    f"{configured_id}; processor and model routing must agree"
+                )
             image_token = IMAGE_PLACEHOLDER
         else:
             self.image_token_id = hf_config.image_token_id
@@ -133,20 +140,17 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
             types, perm = build_image_block(n_llm_h, n_llm_w, start)
             count = len(types)
             assert count == num_block_tokens(n_llm_h, n_llm_w, start)
+            max_block_tokens = int(getattr(self.hf_config, "vision_max_n_token", 0))
+            if max_block_tokens > 0 and count > max_block_tokens:
+                raise ValueError(
+                    f"Image block has {count} tokens, exceeding "
+                    f"vision_max_n_token={max_block_tokens}"
+                )
             tokens.extend([self.image_token_id] * count)
             items.append(
                 MultimodalDataItem(
                     modality=Modality.IMAGE,
                     feature=patches,
-                    hash=hash_feature(
-                        [
-                            patches,
-                            torch.tensor(
-                                [n_vit_h, n_vit_w, start % COMPRESS_PAD_TO],
-                                dtype=torch.int64,
-                            ),
-                        ]
-                    ),
                     offsets=[(start, start + count - 1)],
                     model_specific_data={
                         "types": types,

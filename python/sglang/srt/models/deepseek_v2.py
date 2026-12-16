@@ -2398,23 +2398,41 @@ class DeepseekV2MoE(nn.Module):
         topk_kwargs = {}
         if getattr(self, "is_hash", False):
             topk_kwargs["input_ids"] = state.forward_batch.input_ids
-        if (
-            self.is_dsv4_flash_vision
-            and self.is_hash
-            and state.forward_batch.dsv4_image_mask is not None
-        ):
-            topk_kwargs["image_mask"] = state.forward_batch.dsv4_image_mask
+        image_mask = (
+            state.forward_batch.dsv4_image_mask
+            if self.is_dsv4_flash_vision
+            else None
+        )
+        if self.is_dsv4_flash_vision and self.is_hash and image_mask is not None:
+            topk_kwargs["image_mask"] = image_mask
             topk_kwargs["bias_vl"] = self.gate.e_score_correction_bias_vl
 
         if router_logits is not None:
+            if image_mask is not None and image_mask.shape[0] != router_logits.shape[0]:
+                raise ValueError(
+                    "DeepSeek-V4 image mask rows "
+                    f"{image_mask.shape[0]} != router rows {router_logits.shape[0]}"
+                )
             with get_global_expert_distribution_recorder().with_current_layer(
                 self.layer_id
             ):
-                state.topk_output = self.topk(
-                    hidden_states=hidden_states,
-                    router_logits=router_logits,
-                    **topk_kwargs,
-                )
+                # Non-hash Flash Vision layers route with per-token bias_vl.
+                if (
+                    self.gate.e_score_correction_bias_vl is not None
+                    and not self.is_hash
+                ):
+                    state.topk_output = vision_topk(
+                        self,
+                        router_logits,
+                        state.forward_batch.input_ids,
+                        image_mask=image_mask,
+                    )
+                else:
+                    state.topk_output = self.topk(
+                        hidden_states=hidden_states,
+                        router_logits=router_logits,
+                        **topk_kwargs,
+                    )
         else:
             state.topk_output = self.topk.empty_topk_output(
                 hidden_states.device,

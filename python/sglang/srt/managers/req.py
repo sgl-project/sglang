@@ -62,6 +62,7 @@ from sglang.srt.managers.req_types import (
     get_return_hidden_states_mode,
     media_kv_namespace_identities,
 )
+from sglang.srt.layers.attention.dsv4.visible_window import image_span_cut_point
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     CacheRequestHandle,
@@ -1235,10 +1236,6 @@ class Req(ReqDllmMixin):
         max_prefix_len = input_len - 1
         if self.multimodal_inputs is not None:
             # A cached prefix must end on a DeepSeek-V4 image block boundary.
-            from sglang.srt.layers.attention.dsv4.visible_window import (
-                image_span_cut_point,
-            )
-
             cut = image_span_cut_point(self.multimodal_inputs, max_prefix_len)
             if cut is not None:
                 max_prefix_len = cut

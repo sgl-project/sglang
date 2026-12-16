@@ -27,6 +27,10 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
+from sglang.srt.hardware_backend.npu.cann_version import (
+    cann_version_at_least,
+    get_cann_version,
+)
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.dsv4.visible_window_sparse import (
     build_visible_window_sparse_metadata,
@@ -3192,6 +3196,16 @@ class DeepseekV4AscendAttnBackend(
         )
         if rows is None:
             return
+        if (self._dsv4_has_c4 or self._dsv4_has_c128) and not cann_version_at_least(
+            9, 2
+        ):
+            raise RuntimeError(
+                "DeepSeek-V4-Flash-Vision-Exp image prefill combines explicit "
+                "visible-window indices with compressed attention (c4/c128), "
+                "which requires CANN 9.2+ in sgl_kernel_npu; detected CANN "
+                f"{get_cann_version() or 'unknown'}. Upgrade CANN or use "
+                "--language-model-only for text-only serving."
+            )
         fm.ori_sparse_indices, fm.ori_topk_length = rows
         fm.ori_mask_mode = 0
         # Widest possible visible window; explicit indices define the mask.

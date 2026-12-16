@@ -40,11 +40,34 @@ def iter_image_spans(
                 yield int(start), int(end) + 1
 
 
+def validate_visible_window_inputs(
+    mm_inputs,
+    prefix_lens: Sequence[int],
+    extend_lens: Sequence[int],
+) -> None:
+    """Require request-aligned multimodal inputs and non-negative lengths."""
+    if mm_inputs is None:
+        mm_inputs = []
+    if len(mm_inputs) != len(prefix_lens) or len(prefix_lens) != len(extend_lens):
+        raise ValueError(
+            "DeepSeek-V4 visible-window inputs must have equal lengths: "
+            f"mm_inputs={len(mm_inputs)}, prefix_lens={len(prefix_lens)}, "
+            f"extend_lens={len(extend_lens)}"
+        )
+    for req_idx, (prefix, extend_len) in enumerate(zip(prefix_lens, extend_lens)):
+        if int(prefix) < 0 or int(extend_len) < 0:
+            raise ValueError(
+                "DeepSeek-V4 visible-window lengths must be non-negative: "
+                f"request {req_idx}, prefix={prefix}, extend={extend_len}"
+            )
+
+
 def _iter_visible_window_spans(
     mm_inputs,
     prefix_lens: Sequence[int],
     extend_lens: Sequence[int],
 ) -> Iterator[Tuple[int, int, int]]:
+    validate_visible_window_inputs(mm_inputs, prefix_lens, extend_lens)
     for req_idx, mm_input in enumerate(mm_inputs or []):
         prefix = int(prefix_lens[req_idx])
         extend_end = prefix + int(extend_lens[req_idx])
@@ -87,9 +110,10 @@ def compute_visible_window_overrides(
     an image span get the visible window instead. Returns None on text chunks.
     Partial image blocks are rejected instead of silently changing attention.
 
-    The returned lists have length ``padded_num_tokens``; padding rows carry
-    the (start=0, len=1) values that match the padded causal metadata
-    (``seq_lens_casual == 1``).
+    The first ``sum(extend_seq_lens)`` entries are live extend tokens. If
+    ``padded_num_tokens`` is larger, extra rows carry (start=0, len=1) to
+    match causal padded metadata; the NPU sparse row builder instead emits
+    -1 indices and length 0 for rows past the live tokens.
     """
     spans = list(
         _iter_visible_window_spans(mm_inputs, extend_prefix_lens, extend_seq_lens)

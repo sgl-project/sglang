@@ -90,6 +90,8 @@ def _image_data_url(width, height, color):
 
 
 class TestDeepseekV4FlashVisionExpNPU(CustomTestCase):
+    model = MODEL_PATH
+
     @classmethod
     def setUpClass(cls):
         cls.base_url = DEFAULT_URL_FOR_TEST
@@ -141,16 +143,17 @@ class TestDeepseekV4FlashVisionExpNPU(CustomTestCase):
         self.assertGreater(body["usage"]["prompt_tokens"], 2000)
 
     def test_mmmu_pro_accuracy(self):
-        threshold = float(os.environ.get("DSV4_VISION_MMMU_PRO_THRESHOLD", "0.2"))
+        threshold = float(os.environ.get("DSV4_VISION_MMMU_PRO_THRESHOLD", "0.5"))
         num_examples = int(os.environ.get("DSV4_VISION_MMMU_PRO_EXAMPLES", "100"))
+        num_threads = int(os.environ.get("DSV4_VISION_MMMU_PRO_THREADS", "32"))
+        max_tokens = int(os.environ.get("DSV4_VISION_MMMU_PRO_MAX_TOKENS", "32768"))
         _run_accuracy_eval(
             self,
             eval_name="mmmu_pro",
             score_threshold=threshold,
             num_examples=num_examples,
-            num_threads=16,
-            model=None,
-            max_tokens=4096,
+            num_threads=num_threads,
+            max_tokens=max_tokens,
         )
 
     def test_image_request_throughput(self):

@@ -61,10 +61,15 @@ import tqdm
 from sglang.kernels.ops.attention.kv_indices import (
     create_chunked_prefix_cache_kv_indices,
 )
+from sglang.srt.configs.deepseek_v4 import has_dsv4_vision
 from sglang.srt.configs.model_config import is_kimi_k31, is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
+from sglang.srt.layers.attention.dsv4.visible_window import (
+    has_visible_window_span,
+    iter_image_spans,
+)
 from sglang.srt.layers.cp.bcg import supports_prefill_cp_bcg
 from sglang.srt.layers.cp.bcg.bcg import (
     PrefillCPBCGInput,
@@ -461,6 +466,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             hf_config.model_type == "deepseek_v4"
             and int(getattr(hf_config, "vision_n_layers", 0) or 0) > 0
         )
+        self._dsv4_vision_model = has_dsv4_vision(hf_config)
         self.enable_lora = model_runner.lora_manager is not None
         # Classification/reward forwards branch on return_pooled_hidden_states;
         # capture must use the same flag value as replay for those models.
@@ -1563,6 +1569,23 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch.mha_return_lse = False
         forward_batch.set_attn_attend_prefix_cache(False)
 
+    def _has_dsv4_image_spans(self, forward_batch: ForwardBatch) -> bool:
+        if not self._dsv4_vision_model or not forward_batch.mm_inputs:
+            return False
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        if (
+            prefix_lens is not None
+            and extend_lens is not None
+            and len(prefix_lens) == len(forward_batch.mm_inputs) == len(extend_lens)
+        ):
+            return has_visible_window_span(
+                forward_batch.mm_inputs, prefix_lens, extend_lens
+            )
+        return any(
+            any(iter_image_spans(mm_input)) for mm_input in forward_batch.mm_inputs
+        )
+
     def can_replay_locally(
         self,
         *,
@@ -1579,6 +1602,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         batch_max_context_len: Optional[int] = None,
         contains_mm_inputs: bool = False,
         has_bidir_blocks: bool = False,
+        has_dsv4_image_spans: bool = False,
     ) -> bool:
         """Rank-local replay eligibility: the single source of truth for
         ``can_run_graph`` (ForwardBatch, forward time) and the dp mlp-sync
@@ -1587,6 +1611,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ``capture_hidden_mode=None`` when unknown at the call site (it is
         rank-uniform; forward-time-only checking cannot split the group).
         """
+        # Image spans need per-token visible-window metadata; the fixed-shape
+        # prefill graph cannot represent them.
+        if has_dsv4_image_spans:
+            return False
         if getattr(
             self, "enable_cp_bcg_capture", False
         ) and not self.prefill_cp_bcg_input.allows_replay(
@@ -1735,6 +1763,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             ),
             batch_max_context_len=batch_max_context_len,
             has_bidir_blocks=forward_batch.bidir_blocks is not None,
+            has_dsv4_image_spans=self._has_dsv4_image_spans(forward_batch),
         ):
             return False
         if getattr(self, "enable_cp_bcg_capture", False):

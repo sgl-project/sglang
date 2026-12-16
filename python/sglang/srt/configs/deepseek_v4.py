@@ -151,9 +151,9 @@ class DeepSeekV4Config(PretrainedConfig):
     vision_patch_size: int = 14
     vision_rope_theta: float = 10000.0
     vision_downsample_ratio: int = 3
-    vision_max_n_token: int = 1024
-    vision_min_pixels: int = 295936
-    vision_max_wh_ratio: Optional[int] = None
+    vision_max_n_token: int = 384
+    vision_min_pixels: int = 147456
+    vision_max_wh_ratio: Optional[int] = 8
     image_token_id: int = 129264
 
     n_hash_layers: int = 3
