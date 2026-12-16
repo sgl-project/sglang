@@ -1038,6 +1038,46 @@ class TestDflashDraftKvBudget(CustomTestCase):
             charged, (rows + page_size) * config.dflash_draft_cell_size_per_token
         )
 
+    def test_paged_mha_draft_kv_ring_charge_uses_draft_window_size(self):
+        from sglang.srt.model_executor.pool_configurator import (
+            _charges_dflash_draft_kv_per_token,
+        )
+        from sglang.srt.speculative.dflash_draft_ring import (
+            draft_kv_ring_paged_rows_per_req,
+            draft_kv_ring_pool_rows_from_config,
+        )
+
+        page_size = 64
+        with mock_cpu_env(tp_size=4):
+            config = self._ring_target_configurator(
+                page_size=page_size, mha=True, max_running_requests=32
+            )
+            config.spec_aux_config.draft_model_config.hf_config = {
+                "num_hidden_layers": 5,
+                "layer_types": ["full_attention"] * 5,
+            }
+            with get_spec().override(
+                speculative_dflash_draft_kv_ring=True,
+                speculative_draft_window_size=1024,
+            ):
+                self.assertFalse(_charges_dflash_draft_kv_per_token(config))
+                charged = config._dflash_draft_kv_ring_bytes()
+                req_rows = config._build_req_to_token_pool(
+                    max_num_reqs=config._req_pool_rows(32)
+                ).req_to_token.shape[0]
+                rows = draft_kv_ring_pool_rows_from_config(
+                    config.spec_aux_config.draft_model_config.hf_config,
+                    req_to_token_rows=req_rows,
+                    page_size=page_size,
+                )
+        rows_per_req = draft_kv_ring_paged_rows_per_req(
+            window_left=1023, block_size=8, page_size=page_size
+        )
+        self.assertEqual(rows, page_size + req_rows * rows_per_req)
+        self.assertEqual(
+            charged, (rows + page_size) * config.dflash_draft_cell_size_per_token
+        )
+
     def test_hybrid_swa_budget_shrinks_by_draft_pool(self):
         """The HybridSWA budget must charge the DFLASH draft pool."""
         available = 10_000_000

@@ -89,6 +89,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
+    draft_kv_ring_window_left,
 )
 from sglang.srt.speculative.dflash_fused_select import FusedSelect, build_fused_select
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -103,7 +104,6 @@ from sglang.srt.speculative.dflash_utils import (
     block_accept_tokens,
     can_dflash_use_fused_qkv_proj,
     compute_dflash_sampling_correct_drafts_and_bonus,
-    get_dflash_attention_sliding_window_size,
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
     parse_dflash_draft_config,
@@ -624,7 +624,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.page_size = get_schedule().page_size
         # Normalized in arg_groups.speculative_hook.handle_speculative_decoding.
         self.draft_window_size: Optional[int] = get_spec().speculative_draft_window_size
-        self.use_compact_draft_cache = self.draft_window_size is not None
+        self.use_compact_draft_cache = (
+            self.draft_window_size is not None
+            and not get_spec().speculative_dflash_draft_kv_ring
+        )
         self.device = target_worker.device
         self.draft_kv_ring: Optional[DFlashDraftKVRing] = None
         self.corrector_context: Optional[CorrectorContext] = None
@@ -1182,7 +1185,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             dcp_size=dcp_size,
             req_to_token_rows=req_to_token_rows,
             device=self.device,
-            window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
+            window_left=draft_kv_ring_window_left(
+                draft_hf_config, draft_window_size=self.draft_window_size
+            ),
             dcp_rank=parallel.attn_dcp_rank,
             pool=pool,
             page_size=(

@@ -17,6 +17,7 @@ from sglang.srt.speculative.dflash_draft_ring import (
     draft_kv_ring_paged_rows_per_req,
     draft_kv_ring_pool_rows,
     draft_kv_ring_rows_per_req,
+    draft_kv_ring_window_left,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -177,13 +178,131 @@ class TestResolveMHADraftKVRing(CustomTestCase):
             "dcp": _mha_args(dcp_size=8),
             "attn cp": _mha_args(attn_cp_size=2),
             "dp attention": _mha_args(attn_dp_size=2),
-            "draft window": _mha_args(speculative_draft_window_size=512),
         }
         for name, args in cases.items():
             with self.subTest(name), _switch():
                 self._assert_rejected(args, draft_cfg=None)
         with self.subTest("not cuda"), _switch():
             self._assert_rejected(_mha_args(), draft_cfg=None, cuda=False)
+
+    def test_mha_on_with_draft_window_size(self):
+        drafts = {
+            "all sliding": SWA_MHA_DRAFT,
+            "full attention": {
+                "num_hidden_layers": 5,
+                "layer_types": ["full_attention"] * 5,
+            },
+            "no layer_types": {"num_hidden_layers": 5},
+            "mixed": dict(
+                SWA_MHA_DRAFT,
+                layer_types=["sliding_attention"] * 4 + ["full_attention"],
+            ),
+        }
+        for name, draft_cfg in drafts.items():
+            for backend in ("trtllm_mha", "fa3", "fa4"):
+                with self.subTest(draft=name, backend=backend), _switch():
+                    args = _mha_args(
+                        speculative_draft_attention_backend=backend,
+                        speculative_draft_window_size=512,
+                    )
+                    self.assertTrue(self._resolve(args, draft_cfg=draft_cfg))
+        with self.subTest("mla still rejected"), _switch():
+            self._assert_rejected(
+                _mha_args(speculative_draft_window_size=512), draft_cfg=SWA_MLA_DRAFT
+            )
+        with self.subTest("env opt-out"), _switch(False):
+            args = _mha_args(speculative_draft_window_size=512)
+            self.assertFalse(self._resolve(args, draft_cfg=drafts["full attention"]))
+
+    def test_draft_kv_ring_window_left(self):
+        full = {"num_hidden_layers": 5, "layer_types": ["full_attention"] * 5}
+        mixed = dict(
+            SWA_MHA_DRAFT,
+            layer_types=["sliding_attention"] * 4 + ["full_attention"],
+            sliding_window=512,
+        )
+        self.assertEqual(draft_kv_ring_window_left(SWA_MHA_DRAFT), 2047)
+        self.assertEqual(
+            draft_kv_ring_window_left(SWA_MHA_DRAFT, draft_window_size=1024), 1023
+        )
+        self.assertEqual(
+            draft_kv_ring_window_left(SWA_MHA_DRAFT, draft_window_size=4096), 2047
+        )
+        self.assertEqual(draft_kv_ring_window_left(full, draft_window_size=2048), 2047)
+        self.assertEqual(
+            draft_kv_ring_window_left({"num_hidden_layers": 5}, draft_window_size=2048),
+            2047,
+        )
+        self.assertEqual(draft_kv_ring_window_left(mixed, draft_window_size=2048), 2047)
+
+    def test_dflash_layer_attention_params_bind_ring_window(self):
+        from sglang.srt.layers.radix_attention import AttentionType
+        from sglang.srt.models import dflash as dflash_mod
+        from sglang.srt.models.dflash import _get_dflash_layer_attention_params
+
+        def _cfg(layer_types, sliding_window=None):
+            ns = SimpleNamespace(
+                layer_types=layer_types,
+                sliding_window=sliding_window,
+                is_causal=None,
+            )
+            ns.get_text_config = lambda: ns
+            return ns
+
+        full_cfg = _cfg(["full_attention"] * 2)
+        swa_cfg = _cfg(["sliding_attention"] * 2, sliding_window=2048)
+        none_cfg = _cfg(None)
+
+        with patch.object(
+            dflash_mod,
+            "get_spec",
+            return_value=SimpleNamespace(
+                speculative_dflash_draft_kv_ring=True,
+                speculative_draft_window_size=1024,
+            ),
+        ):
+            self.assertEqual(
+                _get_dflash_layer_attention_params(full_cfg, 0),
+                (1023, AttentionType.ENCODER_ONLY),
+            )
+            self.assertEqual(
+                _get_dflash_layer_attention_params(none_cfg, 0),
+                (1023, AttentionType.ENCODER_ONLY),
+            )
+            self.assertEqual(
+                _get_dflash_layer_attention_params(swa_cfg, 0),
+                (1023, AttentionType.DECODER),
+            )
+
+        with patch.object(
+            dflash_mod,
+            "get_spec",
+            return_value=SimpleNamespace(
+                speculative_dflash_draft_kv_ring=True,
+                speculative_draft_window_size=4096,
+            ),
+        ):
+            self.assertEqual(
+                _get_dflash_layer_attention_params(swa_cfg, 0),
+                (2047, AttentionType.DECODER),
+            )
+
+        with patch.object(
+            dflash_mod,
+            "get_spec",
+            return_value=SimpleNamespace(
+                speculative_dflash_draft_kv_ring=False,
+                speculative_draft_window_size=1024,
+            ),
+        ):
+            self.assertEqual(
+                _get_dflash_layer_attention_params(full_cfg, 0),
+                (-1, AttentionType.ENCODER_ONLY),
+            )
+            self.assertEqual(
+                _get_dflash_layer_attention_params(swa_cfg, 0),
+                (2047, AttentionType.DECODER),
+            )
 
     def test_mha_rejected_for_drafts_it_does_not_fit(self):
         cases = {
