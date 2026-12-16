@@ -39,7 +39,11 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import (
+    CommonKVManager,
+    CommonKVSender,
+    Rb3Plan,
+)
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -256,6 +260,24 @@ class PrefillBootstrapQueue:
             )
         else:
             self.scheduler.kv_checksum_computer = None
+        # Q38 rb3 (CommonKVManager.rb3): the single-segment Mooncake send only.
+        self.rb3 = (
+            self.transfer_backend == TransferBackend.MOONCAKE
+            and self.kv_manager.rb3
+            and not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+            and not envs.SGLANG_PERFPF_STAGING_GATHER_EVENT.get()
+            and self.scheduler.kv_checksum_computer is None
+            and parallel.attn_tp_size == 1
+            and parallel.attn_cp_size == 1
+            and self.pp_size == 1
+            and self.kv_manager.kv_shard_size == 1
+            and not self.kv_manager.enable_all_cp_ranks_for_transfer
+            and not _is_npu
+            and set(self.kv_manager.kv_args.state_types)
+            <= {StateType.MAMBA, StateType.QSA_PENDING, StateType.QSA_COMPRESSED}
+        )
+        if self.transfer_backend == TransferBackend.MOONCAKE and self.kv_manager.rb3:
+            logger.info("Q38_RB3 engaged=%s", self.rb3)
 
     def _init_kv_manager(self) -> CommonKVManager:
         kv_args_class = get_kv_class(self.transfer_backend, KVClassType.KVARGS)
@@ -1116,6 +1138,8 @@ class SchedulerDisaggregationPrefillMixin:
                     get_disagg().disaggregation_decode_allocation_policy
                     == "prefill_complete"
                 ):
+                    if req.pending_bootstrap and self.disagg_prefill_bootstrap_queue.rb3:
+                        self._rb3_arm(req)
                     req.disagg_kv_sender.mark_prefill_complete()
                 if not req.pending_bootstrap:
                     self.send_kv_chunk(req, last_chunk=True)
@@ -1237,6 +1261,9 @@ class SchedulerDisaggregationPrefillMixin:
                     undone_reqs.append(req)
                     continue
 
+            if req.pending_bootstrap and poll != KVPoll.Bootstrapping:
+                # Q38 rb3: the bootstrap thread may have sent it already.
+                self._rb3_settle(req)
             if req.pending_bootstrap:
                 # Parked: prefill finished before bootstrap completed.
                 if self.handle_pending_bootstrap(req, poll):
@@ -1614,157 +1641,7 @@ class SchedulerDisaggregationPrefillMixin:
         state_indices: Optional[List] = None
         if last_chunk:
             self.disagg_metadata_buffers.set_buf(req)
-
-            # Most state payloads read token-pool rows and should match the KV
-            # range actually materialized on prefill. C128 state is request
-            # scoped, so its transfer index must use the logical input length
-            # that decode used to register the destination row.
-            seq_len = min(req.extend_end, transfer_input_len)
-            c128_seq_len = transfer_input_len
-
-            def _mamba_payload():
-                state_ids = self.token_to_kv_pool_allocator.state_ids(
-                    self.req_to_token_pool.state_sub_pool
-                )
-                return [
-                    state_ids.ids(
-                        self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                            req.kv.req_pool_idx
-                        ]
-                    )
-                    .cpu()
-                    .numpy()
-                ]
-
-            def _swa_payload():
-                allocator = self.token_to_kv_pool_allocator
-                kvcache = allocator.get_kvcache()
-                # A unified pool (one with transfer storage) keeps its window
-                # in a sub-pool, never in per-request window rows.
-                request_window = (
-                    None if allocator.storage is not None else kvcache.request_window
-                )
-                # Under encoder replay the scheduler is not hybrid SWA and keeps no
-                # window size; the pool holds it.
-                window_size = (
-                    self.sliding_window_size
-                    if request_window is None
-                    else kvcache.sliding_window
-                )
-                window_start = max(req.disagg_decode_prefix_len, seq_len - window_size)
-                window_start = (window_start // page_size) * page_size
-                if request_window is not None:
-                    return request_window.page_indices(
-                        int(req.kv.req_pool_idx), window_start, seq_len
-                    )
-                window_kv_indices_full = self.req_to_token_pool.req_to_token[
-                    req.kv.req_pool_idx, window_start:seq_len
-                ]
-                window_kv_indices_swa = (
-                    self.token_to_kv_pool_allocator.translate_swa_indices_for_transfer(
-                        window_kv_indices_full
-                    )
-                )
-                return kv_to_page_indices(window_kv_indices_swa, page_size)
-
-            def _full_kv_pages_payload():
-                kv_indices_full = self.req_to_token_pool.req_to_token[
-                    req.kv.req_pool_idx, :seq_len
-                ]
-                return kv_to_page_indices(kv_indices_full, page_size)
-
-            def _minimax_payload():
-                return minimax_index_transfer_pages(
-                    self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
-                    page_size=page_size,
-                    prefix_len=req.disagg_decode_prefix_len,
-                )
-
-            def _dsa_pages_payload():
-                # Decode already holds the indexer rows of the prefix it cached
-                # (decode_prefix_len, page-aligned), and its rows for a prefix
-                # still being restored point at no page yet: send only the
-                # suffix, positionally matching decode's _dsa_pages_payload.
-                return suffix_page_indices(
-                    self.req_to_token_pool.req_to_token,
-                    req.kv.req_pool_idx,
-                    req.disagg_decode_prefix_len,
-                    seq_len,
-                    page_size,
-                )
-
-            def _dsa_tail_payload():
-                return get_dsa_tail_state_indices(
-                    self.token_to_kv_pool_allocator.get_kvcache(),
-                    req.kv.req_pool_idx,
-                    seq_len,
-                )
-
-            def _qsa_pending_payload():
-                # Raw index-K/RoPE state is one full compression-group ring per
-                # request, addressed by the request-pool slot rather than KV pages.
-                return get_qsa_pending_state_indices(req)
-
-            def _swa_ring_payload():
-                # Unified_kv SWA ring rows (req_pool_idx*ring_stride + pos%ring_stride)
-                # for the last `window` positions, in ascending position order so
-                # decode (its own req_pool_idx) matches positionally.
-                _pool = self.token_to_kv_pool_allocator.get_kvcache()
-                ring_stride = _pool.unified_swa_ring_size
-                window_size = _pool.unified_swa_window
-                window_start = max(0, seq_len - window_size)
-                positions = np.arange(window_start, seq_len, dtype=np.int64)
-                state_slot = int(req.kv.req_pool_idx)
-                ring_rows = state_slot * ring_stride + (positions % ring_stride)
-                return ring_rows.astype(np.int32)
-
-            def _request_state_payload():
-                kvcache = self.token_to_kv_pool_allocator.get_kvcache()
-                return kvcache.request_state_transfer_indices(
-                    int(req.kv.req_pool_idx), c128_seq_len
-                )
-
-            def _request_row_payload():
-                return np.array([req.kv.req_pool_idx], dtype=np.int32)
-
-            state_types = (
-                self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
-            )
-            payloads = {
-                StateType.MAMBA: _mamba_payload,
-                StateType.QSA_PENDING: _qsa_pending_payload,
-                StateType.QSA_COMPRESSED: _full_kv_pages_payload,
-                StateType.SWA: _swa_payload,
-                StateType.DSA: _dsa_pages_payload,
-                StateType.DSA_TAIL: _dsa_tail_payload,
-                StateType.MINIMAX_INDEX_K: _minimax_payload,
-                StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
-                StateType.SWA_RING: _swa_ring_payload,
-                StateType.DSV4_REQUEST_STATE: _request_state_payload,
-                StateType.REQUEST_ROW: _request_row_payload,
-                StateType.BLOCK_SCALE: _full_kv_pages_payload,
-                StateType.BLOCK_SCALE_SWA: _swa_payload,
-            }
-            if _is_npu and isinstance(
-                self.token_to_kv_pool_allocator.get_kvcache(),
-                DeepSeekV4TokenToKVPool,
-            ):
-                from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
-                    dsv4_state_payloads,
-                )
-
-                payloads.update(
-                    dsv4_state_payloads(
-                        self.req_to_token_pool,
-                        req.kv.req_pool_idx,
-                        seq_len,
-                        page_size,
-                        prefix_len=req.disagg_decode_prefix_len,
-                    )
-                )
-            state_indices = [
-                payloads[st]() if st in payloads else None for st in state_types
-            ]
+            state_indices = self._last_chunk_state_indices(req)
 
         transfer_chunk_tokens = req.disagg_kv_sender.get_max_transfer_tokens()
         if self.enable_staging:
@@ -1845,6 +1722,223 @@ class SchedulerDisaggregationPrefillMixin:
             self.disagg_prefill_pending_chunk_rids.discard(req.rid)
         else:
             self.disagg_prefill_pending_chunk_rids.add(req.rid)
+
+    def _rb3_arm(self: Scheduler, req: Req) -> None:
+        """Build the last send at prefill completion (the work the scheduler
+        would do at pickup) so the bootstrap thread can issue it the moment
+        decode publishes destinations."""
+        sender = req.disagg_kv_sender
+        num_tokens = len(req.origin_input_ids)
+        if (
+            not isinstance(sender, CommonKVSender)
+            or req.metadata_buffer_index < 0
+            or min(req.extend_end, num_tokens) != num_tokens
+            or _uses_write_through_cache(self.tree_cache)
+            or sender._early_send_wait_event is not None
+        ):
+            return
+        page_size = self.token_to_kv_pool_allocator.page_size
+        self.disagg_metadata_buffers.set_buf(req)
+        state_indices = self._last_chunk_state_indices(req)
+        kv_indices = self.token_to_kv_pool_allocator.translate_kv_indices_for_transfer(
+            self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :num_tokens]
+        )
+        page_indices_dev = kv_indices[::page_size] // page_size
+        page_indices = torch.empty(
+            page_indices_dev.shape,
+            dtype=page_indices_dev.dtype,
+            device="cpu",
+            pin_memory=True,
+        )
+        page_indices.copy_(page_indices_dev, non_blocking=True)
+        indices_event = torch.cuda.Event()
+        indices_event.record(torch.cuda.current_stream())
+        armed = sender.rb3_set_plan(
+            Rb3Plan(
+                page_indices=page_indices,
+                indices_event=indices_event,
+                state_indices=state_indices,
+                aux_index=req.metadata_buffer_index,
+                num_tokens=num_tokens,
+                page_size=page_size,
+            )
+        )
+        counts = sender.kv_mgr.rb3_counts
+        if armed and counts[0] % 4096 == 1:
+            logger.info(
+                "Q38_RB3 armed=%d issued=%d published=%d", *counts
+            )
+
+    def _rb3_settle(self: Scheduler, req: Req) -> None:
+        """Finish the bookkeeping of a send the bootstrap thread issued."""
+        sender = req.disagg_kv_sender
+        if getattr(sender, "_rb3_plan", None) is None or not sender.kv_mgr.rb3_settle(
+            sender
+        ):
+            return
+        plan = sender._rb3_plan
+        req.time_stats.set_bootstrap_done_time(sender._rb3_issued_at)
+        req.start_send_idx = plan.num_tokens
+        req.disagg_decode_prefix_len = plan.prefix
+        req.pending_bootstrap = False
+        self.checkpoint_disagg_prefill(req)
+        self.disagg_prefill_pending_chunk_rids.discard(req.rid)
+
+    def _last_chunk_state_indices(self: Scheduler, req: Req) -> List:
+        """State payloads of a request's last send (one entry per state type)."""
+        page_size = self.token_to_kv_pool_allocator.page_size
+        transfer_input_len = len(req.origin_input_ids)
+
+        # Most state payloads read token-pool rows and should match the KV
+        # range actually materialized on prefill. C128 state is request
+        # scoped, so its transfer index must use the logical input length
+        # that decode used to register the destination row.
+        seq_len = min(req.extend_end, transfer_input_len)
+        c128_seq_len = transfer_input_len
+
+        def _mamba_payload():
+            state_ids = self.token_to_kv_pool_allocator.state_ids(
+                self.req_to_token_pool.state_sub_pool
+            )
+            return [
+                state_ids.ids(
+                    self.req_to_token_pool.req_index_to_mamba_index_mapping[
+                        req.kv.req_pool_idx
+                    ]
+                )
+                .cpu()
+                .numpy()
+            ]
+
+        def _swa_payload():
+            allocator = self.token_to_kv_pool_allocator
+            kvcache = allocator.get_kvcache()
+            # A unified pool (one with transfer storage) keeps its window
+            # in a sub-pool, never in per-request window rows.
+            request_window = (
+                None if allocator.storage is not None else kvcache.request_window
+            )
+            # Under encoder replay the scheduler is not hybrid SWA and keeps no
+            # window size; the pool holds it.
+            window_size = (
+                self.sliding_window_size
+                if request_window is None
+                else kvcache.sliding_window
+            )
+            window_start = max(req.disagg_decode_prefix_len, seq_len - window_size)
+            window_start = (window_start // page_size) * page_size
+            if request_window is not None:
+                return request_window.page_indices(
+                    int(req.kv.req_pool_idx), window_start, seq_len
+                )
+            window_kv_indices_full = self.req_to_token_pool.req_to_token[
+                req.kv.req_pool_idx, window_start:seq_len
+            ]
+            window_kv_indices_swa = (
+                self.token_to_kv_pool_allocator.translate_swa_indices_for_transfer(
+                    window_kv_indices_full
+                )
+            )
+            return kv_to_page_indices(window_kv_indices_swa, page_size)
+
+        def _full_kv_pages_payload():
+            kv_indices_full = self.req_to_token_pool.req_to_token[
+                req.kv.req_pool_idx, :seq_len
+            ]
+            return kv_to_page_indices(kv_indices_full, page_size)
+
+        def _minimax_payload():
+            return minimax_index_transfer_pages(
+                self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
+                page_size=page_size,
+                prefix_len=req.disagg_decode_prefix_len,
+            )
+
+        def _dsa_pages_payload():
+            # Decode already holds the indexer rows of the prefix it cached
+            # (decode_prefix_len, page-aligned), and its rows for a prefix
+            # still being restored point at no page yet: send only the
+            # suffix, positionally matching decode's _dsa_pages_payload.
+            return suffix_page_indices(
+                self.req_to_token_pool.req_to_token,
+                req.kv.req_pool_idx,
+                req.disagg_decode_prefix_len,
+                seq_len,
+                page_size,
+            )
+
+        def _dsa_tail_payload():
+            return get_dsa_tail_state_indices(
+                self.token_to_kv_pool_allocator.get_kvcache(),
+                req.kv.req_pool_idx,
+                seq_len,
+            )
+
+        def _qsa_pending_payload():
+            # Raw index-K/RoPE state is one full compression-group ring per
+            # request, addressed by the request-pool slot rather than KV pages.
+            return get_qsa_pending_state_indices(req)
+
+        def _swa_ring_payload():
+            # Unified_kv SWA ring rows (req_pool_idx*ring_stride + pos%ring_stride)
+            # for the last `window` positions, in ascending position order so
+            # decode (its own req_pool_idx) matches positionally.
+            _pool = self.token_to_kv_pool_allocator.get_kvcache()
+            ring_stride = _pool.unified_swa_ring_size
+            window_size = _pool.unified_swa_window
+            window_start = max(0, seq_len - window_size)
+            positions = np.arange(window_start, seq_len, dtype=np.int64)
+            state_slot = int(req.kv.req_pool_idx)
+            ring_rows = state_slot * ring_stride + (positions % ring_stride)
+            return ring_rows.astype(np.int32)
+
+        def _request_state_payload():
+            kvcache = self.token_to_kv_pool_allocator.get_kvcache()
+            return kvcache.request_state_transfer_indices(
+                int(req.kv.req_pool_idx), c128_seq_len
+            )
+
+        def _request_row_payload():
+            return np.array([req.kv.req_pool_idx], dtype=np.int32)
+
+        state_types = (
+            self.disagg_prefill_bootstrap_queue.kv_manager.kv_args.state_types
+        )
+        payloads = {
+            StateType.MAMBA: _mamba_payload,
+            StateType.QSA_PENDING: _qsa_pending_payload,
+            StateType.QSA_COMPRESSED: _full_kv_pages_payload,
+            StateType.SWA: _swa_payload,
+            StateType.DSA: _dsa_pages_payload,
+            StateType.DSA_TAIL: _dsa_tail_payload,
+            StateType.MINIMAX_INDEX_K: _minimax_payload,
+            StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
+            StateType.SWA_RING: _swa_ring_payload,
+            StateType.DSV4_REQUEST_STATE: _request_state_payload,
+            StateType.REQUEST_ROW: _request_row_payload,
+            StateType.BLOCK_SCALE: _full_kv_pages_payload,
+            StateType.BLOCK_SCALE_SWA: _swa_payload,
+        }
+        if _is_npu and isinstance(
+            self.token_to_kv_pool_allocator.get_kvcache(),
+            DeepSeekV4TokenToKVPool,
+        ):
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
+                dsv4_state_payloads,
+            )
+
+            payloads.update(
+                dsv4_state_payloads(
+                    self.req_to_token_pool,
+                    req.kv.req_pool_idx,
+                    seq_len,
+                    page_size,
+                    prefix_len=req.disagg_decode_prefix_len,
+                )
+            )
+        return [
+            payloads[st]() if st in payloads else None for st in state_types
+        ]
 
     def _fence_kv_send(self: Scheduler, req: Req) -> None:
         # The staging gather fences on this event instead of the whole default stream;

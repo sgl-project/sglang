@@ -2902,6 +2902,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     # acknowledge Success while this worker can still erase
                     # bookkeeping for a subsequent transfer using the same room.
                     self._staging_outstanding.pop(kv_chunk.room, None)
+                    if self.rb3:
+                        self.rb3_publish(kv_chunk.room)
 
             except Exception as e:
                 # NOTE(shangming): Remove this when we make sure the transfer thread is bug-free
@@ -3060,6 +3062,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             0,
                         )
                         self.update_status(room, KVPoll.WaitingForInput)
+                        if self.rb3:
+                            self.rb3_on_destinations(room)
 
         t = threading.Thread(target=bootstrap_thread, daemon=True)
         t.start()

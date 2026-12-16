@@ -9,6 +9,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from typing import (
+    Any,
     Dict,
     List,
     Literal,
@@ -64,7 +65,7 @@ from sglang.srt.runtime_context import (
     max_prefill_buffer_tokens,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.common import ceil_align, get_bool_env_var
 from sglang.srt.utils.network import (
     NetworkAddress,
     get_local_ip_auto,
@@ -443,6 +444,17 @@ class CommonKVManager(BaseKVManager):
                 )
         # room -> decode endpoints that received the KV, for the deferred Success.
         self._deferred_success_targets: Dict[int, List[Tuple[str, int]]] = {}
+        # Q38 rb3: a parked prefill's send is issued by the bootstrap thread when
+        # decode publishes destinations, and its deferred Success by the transfer
+        # worker, not at the next prefill scheduler-loop poll.
+        self.rb3 = self.deferred_bootstrap is not None and get_bool_env_var(
+            "SGLANG_Q38_RB3"
+        )
+        self._rb3_lock = threading.Lock()
+        self._rb3_armed: Dict[int, "CommonKVSender"] = {}
+        self._rb3_issued: Dict[int, "CommonKVSender"] = {}
+        # armed, issued by the bootstrap thread, Success published by the worker
+        self.rb3_counts = [0, 0, 0]
 
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # When SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER is True, all CP ranks
@@ -944,6 +956,48 @@ class CommonKVManager(BaseKVManager):
             targets=targets,
             failure_reason=failure_reason,
         )
+
+    def rb3_arm(self, sender: "CommonKVSender") -> bool:
+        """Scheduler thread, prefill finished: the bootstrap thread may issue."""
+        with self._rb3_lock:
+            if self.request_status.get(sender.bootstrap_room) != KVPoll.Bootstrapping:
+                return False
+            self._rb3_armed[sender.bootstrap_room] = sender
+            self.rb3_counts[0] += 1
+            return True
+
+    def rb3_on_destinations(self, room: int) -> None:
+        """Bootstrap thread, after ``room`` turned WaitingForInput."""
+        with self._rb3_lock:
+            sender = self._rb3_armed.pop(room, None)
+            if sender is not None and sender.rb3_issue():
+                self._rb3_issued[room] = sender
+                self.rb3_counts[1] += 1
+
+    def rb3_settle(self, sender: "CommonKVSender") -> bool:
+        """Scheduler thread: True if the bootstrap thread issued the send,
+        else disarm it so the scheduler sends as usual."""
+        with self._rb3_lock:
+            if sender._rb3_issued_at is not None:
+                return True
+            if self._rb3_armed.get(sender.bootstrap_room) is sender:
+                del self._rb3_armed[sender.bootstrap_room]
+            sender._rb3_plan = None
+            return False
+
+    def rb3_forget(self, sender: "CommonKVSender") -> None:
+        with self._rb3_lock:
+            for table in (self._rb3_armed, self._rb3_issued):
+                if table.get(sender.bootstrap_room) is sender:
+                    del table[sender.bootstrap_room]
+
+    def rb3_publish(self, room: int) -> None:
+        """Transfer worker, after its own cleanup of a concluded room."""
+        with self._rb3_lock:
+            sender = self._rb3_issued.pop(room, None)
+        if sender is not None and self.request_status.get(room) == KVPoll.Success:
+            if sender.rb3_publish_success():
+                self.rb3_counts[2] += 1
 
     def apply_prefill_status(
         self,
@@ -2135,7 +2189,25 @@ class CommonKVManager(BaseKVManager):
         )
 
 
+@dataclasses.dataclass
+class Rb3Plan:
+    """A parked prefill's last send, built when its prefill finishes (Q38 rb3)."""
+
+    page_indices: Any  # host page ids of tokens [0, num_tokens); D2H in flight
+    indices_event: Any  # recorded after that copy
+    state_indices: Optional[List]
+    aux_index: int
+    num_tokens: int
+    page_size: int
+    prefix: int = 0  # decode prefix, known at issue
+
+
 class CommonKVSender(BaseKVSender):
+    # Q38 rb3 (CommonKVManager.rb3): set on the scheduler thread before arming.
+    _rb3_plan: Optional[Rb3Plan] = None
+    _rb3_issued_at: Optional[float] = None
+    _rb3_clear_lock = nullcontext()
+
     def __init__(
         self,
         mgr: CommonKVManager,
@@ -2379,7 +2451,15 @@ class CommonKVSender(BaseKVSender):
         if self.conclude_state is not None:
             return self.conclude_state
 
-        if self.bootstrap_room in self.kv_mgr.request_status:
+        if self._rb3_issued_at is not None:
+            # The transfer worker may conclude and clear this room concurrently;
+            # it sets conclude_state before popping the room.
+            status = self.kv_mgr.request_status.get(self.bootstrap_room)
+            if self.conclude_state is not None:
+                return self.conclude_state
+            if status is None:
+                status = KVPoll.Failed
+        elif self.bootstrap_room in self.kv_mgr.request_status:
             status = check_status(self.bootstrap_room)
         else:
             status = KVPoll.Failed
@@ -2435,7 +2515,79 @@ class CommonKVSender(BaseKVSender):
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Failed)
         return KVPoll.Failed
 
+    def rb3_set_plan(self, plan: Rb3Plan) -> bool:
+        """Scheduler thread, prefill finished and bootstrap pending."""
+        self._rb3_clear_lock = threading.Lock()
+        self._rb3_plan = plan
+        if self.kv_mgr.rb3_arm(self):
+            return True
+        self._rb3_plan = None
+        return False
+
+    def rb3_issue(self) -> bool:
+        """Bootstrap thread (manager rb3 lock held), destinations just published.
+        Host work only: slice the plan to decode's prefix and enqueue it."""
+        plan = self._rb3_plan
+        room = self.bootstrap_room
+        if (
+            plan is None
+            or self.conclude_state is not None
+            or self.kv_mgr.request_status.get(room) != KVPoll.WaitingForInput
+        ):
+            return False
+        prefix = self.kv_mgr.req_to_decode_prefix_len.get(room, 0)
+        if (
+            prefix % plan.page_size
+            or prefix > plan.num_tokens
+            or self.get_max_transfer_tokens() is not None
+        ):
+            return False  # the scheduler sends it as usual
+        pages = plan.page_indices[prefix // plan.page_size :]
+        num_pages = -(-(plan.num_tokens - prefix) // plan.page_size)
+        if len(pages) != num_pages:
+            return False
+        self.kv_mgr.req_to_decode_prefix_len.pop(room, None)
+        plan.prefix = prefix
+        self.init(num_pages, plan.aux_index)
+        self.send(
+            pages,
+            plan.state_indices,
+            num_kv_tokens=plan.num_tokens - prefix,
+            indices_event=plan.indices_event,
+        )
+        self._rb3_issued_at = time.perf_counter()
+        return True
+
+    def rb3_publish_success(self) -> bool:
+        """Transfer worker, after its cleanup: clear the room and tell decode."""
+        with self._rb3_clear_lock:
+            if (
+                not self._owns_bootstrap_room
+                or self.conclude_state is not None
+                or self.kv_mgr.request_status.get(self.bootstrap_room)
+                != KVPoll.Success
+            ):
+                return False
+            if (
+                self.kv_mgr.reports_transfer_latency
+                and self._transfer_start_time is not None
+            ):
+                self._transfer_metric.transfer_latency_s = (
+                    time.perf_counter() - self._transfer_start_time
+                )
+            # Before the room is popped: the scheduler's poll returns this.
+            self.conclude_state = KVPoll.Success
+            self.trace_ctx.trace_req_finish()
+            self._clear()
+            return True
+
     def clear(self) -> None:
+        with self._rb3_clear_lock:
+            self._clear()
+
+    def _clear(self) -> None:
+        if self._rb3_plan is not None:
+            self.kv_mgr.rb3_forget(self)
         notification = owners = None
         if self.kv_mgr.deferred_bootstrap is not None:
             if not self._owns_bootstrap_room:
