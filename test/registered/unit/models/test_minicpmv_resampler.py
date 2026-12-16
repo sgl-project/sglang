@@ -79,6 +79,32 @@ class TestMiniCPMV45Resampler(unittest.TestCase):
             0.5,
         )
 
+    def test_temporal_cache_includes_largest_id(self):
+        resampler = Resampler4_5(
+            num_queries=1,
+            embed_dim=16,
+            num_heads=1,
+            max_size=(1, 1),
+            max_temporal_size=16,
+        )
+        resampler.attn = _SpyAttention()
+
+        x = torch.zeros(1, 1, 16)
+        sizes = torch.tensor([[1, 1]])
+        resampler(x, sizes)
+        spatial = resampler.attn.captured["key"]
+        for temporal_id in (-1, 15, 16, 23, 0):
+            with self.subTest(temporal_id=temporal_id):
+                capacity = resampler.temporal_pos_embed.size(0)
+                resampler(x, sizes, temporal_ids=[[temporal_id]])
+                self.assertEqual(
+                    resampler.temporal_pos_embed.size(0), max(capacity, temporal_id + 1)
+                )
+                expected = spatial
+                if temporal_id >= 0:
+                    expected = spatial + resampler.temporal_pos_embed[temporal_id]
+                torch.testing.assert_close(resampler.attn.captured["key"], expected)
+
 
 if __name__ == "__main__":
     unittest.main()
