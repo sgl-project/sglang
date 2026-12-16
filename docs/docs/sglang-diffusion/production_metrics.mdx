@@ -24,6 +24,7 @@ not multiply request counts. The table lists additional labels.
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
+| `sglang:diffusion_num_transport_reqs` | Gauge | none | Original generation requests sent by the HTTP server to a local monolithic replica and not yet reported as received by the scheduler. |
 | `sglang:diffusion_num_queue_reqs` | Gauge | none | Original generation requests waiting for their first dispatch. |
 | `sglang:diffusion_num_running_reqs` | Gauge | none | Number of diffusion generation requests dispatched by the scheduler and not yet finished. |
 | `sglang:diffusion_requests_total` | Counter | `status`, `is_warmup` | Completed diffusion generation requests. Dynamic batches are counted per original scheduler request after the merged output is split. |
@@ -60,10 +61,25 @@ endpoint. Use a separate, empty `PROMETHEUS_MULTIPROC_DIR` per server launch if
 you set it yourself; otherwise SGLang creates and owns a temporary directory.
 Do not share this directory between independent servers or reuse stale files.
 
-## Query throughput
+## Query throughput and queue depth
 
 Successful, non-warmup request throughput:
 
 ```promql
 sum(rate(sglang:diffusion_requests_total{status="success",is_warmup="false"}[5m]))
 ```
+
+Estimated waiting requests per tracked local monolithic replica (combining
+requests buffered in ZMQ transport with those accepted into the scheduler
+waiting queue):
+
+```promql
+sglang:diffusion_num_queue_reqs + sglang:diffusion_num_transport_reqs
+```
+
+`sglang:diffusion_num_transport_reqs` tracks local (same-host IPC) replicas
+only; remote replicas are not counted. Because receipt acknowledgments are
+best-effort non-blocking IPC messages, this sum is an estimate: a request may
+appear in both gauges during handoff, and a dropped acknowledgment can overcount
+until the client request completes, cancels, or fails.
+`sglang:diffusion_queue_time_seconds` still starts at scheduler acceptance.
