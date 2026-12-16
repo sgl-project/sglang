@@ -1271,7 +1271,7 @@ def resolve_engram_config(columns: int) -> EngramConfig:
     per process, at model construction, when the parallel layout and the GPUs are
     known; the result is recorded in the config so later layers read it."""
     config = get_exec().offload.engram_config or EngramConfig()
-    if config.lookup != EngramLookup.AUTO:
+    if config.lookup != EngramLookup.AUTO or config.placement == EngramPlacement.SSD:
         return config
     parallel = get_parallel()
     tp = parallel.tp_size
@@ -1396,7 +1396,8 @@ class EngramEmbedding(nn.Module):
     the peers' shards in place or keep the rows in host memory instead, as one
     shard per rank or one copy per node on CUDA/HIP (see _HostTable), one
     mapped INT8 shard per rank with host_uva on Ascend A2, or a shared
-    acc_offload pool on Ascend A3/A5. Each rank loads its own row range.
+    acc_offload pool on Ascend A3/A5. The A5 SSD backend reads full-table
+    row IDs from local storage and keeps only scales and working buffers on device.
     """
 
     def __init__(
@@ -1447,15 +1448,22 @@ class EngramEmbedding(nn.Module):
                 raise ValueError("--engram-config: host_uva requires an Ascend A2 NPU")
             if not int8_storage:
                 raise ValueError("--engram-config: host_uva requires an INT8 table")
-        elif config.placement == EngramPlacement.CPU:
-            if int8_storage:
-                from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+        elif config.placement in (EngramPlacement.CPU, EngramPlacement.SSD):
+            if config.placement == EngramPlacement.CPU and int8_storage:
+                from sglang.srt.hardware_backend.npu.utils import (
+                    is_npu_arch22,
+                    is_npu_arch35,
+                )
 
-                if not is_npu_arch22():
+                if not (is_npu_arch22() or is_npu_arch35()):
                     raise ValueError("INT8 Engram requires device-local table shards")
             if is_npu():
-                self._init_offload_backend(layout, dim, layer_id, storage)
+                self._init_offload_backend(
+                    layout, dim, layer_id, storage, config.placement
+                )
                 return
+            if config.placement == EngramPlacement.SSD:
+                raise ValueError("SSD Engram requires an Ascend A5 NPU")
         tp_rank = get_parallel().tp_rank
         self.row_start, row_end = shard_range(
             num_embeddings, column_bounds, tp_rank, self.tp_size
@@ -1538,19 +1546,29 @@ class EngramEmbedding(nn.Module):
         layout: Optional[EngramLayout],
         dim: int,
         layer_id: int,
-        storage: dict | None = None,
+        storage: dict | None,
+        placement: str,
     ) -> None:
         if self.mxfp4:
             raise ValueError("NPU Engram offload supports INT8/FP8 tables, not MXFP4")
         assert layout is not None, (
-            "the NPU engram host offload needs the layer's EngramLayout; "
+            "NPU Engram offload needs the layer's EngramLayout; "
             "Engram must pass layout= to EngramEmbedding"
         )
-        from sglang.srt.hardware_backend.npu.modules.engram_offload import (
-            NpuEngramOffloadBackend,
-        )
+        if placement == EngramPlacement.SSD:
+            from sglang.srt.hardware_backend.npu.modules.engram_ssd import (
+                NpuEngramSsdBackend,
+            )
 
-        self._offload_backend = NpuEngramOffloadBackend(layout, dim, layer_id, storage)
+            self._offload_backend = NpuEngramSsdBackend(layout, dim, layer_id, storage)
+        else:
+            from sglang.srt.hardware_backend.npu.modules.engram_offload import (
+                NpuEngramOffloadBackend,
+            )
+
+            self._offload_backend = NpuEngramOffloadBackend(
+                layout, dim, layer_id, storage
+            )
         self._offload_backend.install_params(self)
 
     def _init_host_table(
@@ -1648,7 +1666,7 @@ class EngramEmbedding(nn.Module):
         cp_all_tokens: bool = False,
     ) -> torch.Tensor:
         if self._offload_backend is not None:
-            # Full-replica host offload: the lookup carries no collective, so
+            # Full-table offload: the lookup carries no collective, so
             # the CP/DP sharding below never applies.
             return self._offload_backend.gather(indices)
         if self.peer is not None:

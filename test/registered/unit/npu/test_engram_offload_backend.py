@@ -961,7 +961,7 @@ class TestPlacementRouting(CustomTestCase):
             ):
                 self._embedding(storage)
 
-    def test_int8_cpu_placement_defaults_to_mapped_pool(self):
+    def test_int8_cpu_placement_uses_mapped_pool_or_staged_gather(self):
         for soc_version, replication in (
             (220, EngramReplication.NONE),
             (250, EngramReplication.NONE),
@@ -994,9 +994,40 @@ class TestPlacementRouting(CustomTestCase):
                 EngramConfig(placement=EngramPlacement.CPU),
                 soc_version=260,
             ),
-            self.assertRaisesRegex(ValueError, "device-local table shards"),
+        ):
+            embed = self._embedding(self._int8_storage)
+            self.assertEqual(embed.weight.dtype, torch.int8)
+            self.assertEqual(embed.weight.device.type, "meta")
+            self.assertEqual(embed.scale.device.type, "cpu")
+            self.assertIsNone(embed._offload_backend._mapped_bases)
+            self.assertFalse(embed._offload_backend._packed)
+
+    def test_ssd_placement_uses_local_backend_only_on_npu(self):
+        config = EngramConfig.from_dict(
+            {
+                "placement": "ssd",
+                "ssd": {
+                    "manifest": "table.json",
+                    "connection": "connection.json",
+                    "model_revision": "v1",
+                },
+            }
+        )
+        with (
+            _routing_patches(config, soc_version=None),
+            self.assertRaisesRegex(ValueError, "A5"),
         ):
             self._embedding(self._int8_storage)
+        with (
+            _routing_patches(config, soc_version=260),
+            patch(
+                "sglang.srt.hardware_backend.npu.modules.engram_ssd.NpuEngramSsdBackend"
+            ) as backend,
+        ):
+            embed = self._embedding(self._int8_storage)
+            backend.assert_called_once_with(_LAYOUT, _HEAD_DIM, 5, self._int8_storage)
+            backend.return_value.install_params.assert_called_once_with(embed)
+            self.assertIs(embed._offload_backend, backend.return_value)
 
     def test_multinode_npu_replication_config_is_accepted(self):
         from sglang.srt.arg_groups import deepseek_v4_hook as hook
