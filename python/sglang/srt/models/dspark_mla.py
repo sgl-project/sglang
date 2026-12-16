@@ -177,7 +177,6 @@ class MistralDSparkMLAAttention(nn.Module):
         self.q_size = self.num_heads * self.head_dim
         self._q_kv_a_weight: Optional[torch.Tensor] = None
         self._q_kv_a_fp8: Optional[_Fp8BlockDraftWeight] = None
-        self._o_proj_fp8: Optional[_Fp8BlockDraftWeight] = None
         if self.v_head_dim > self.head_dim:
             raise ValueError(
                 f"MLA DSpark draft caches V in the K head dim {self.head_dim}; "
@@ -360,12 +359,6 @@ class MistralDSparkMLAAttention(nn.Module):
             if self._q_kv_a_weight is not None
             else None
         )
-        self._o_proj_fp8 = (
-            _Fp8BlockDraftWeight.maybe_pack(self.o_proj.weight, into=self._o_proj_fp8)
-            if isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
-            and self.o_proj.bias is None
-            else None
-        )
 
     def forward(
         self,
@@ -415,17 +408,7 @@ class MistralDSparkMLAAttention(nn.Module):
                 ..., : self.v_head_dim
             ]
         attn_flat = attn_output.reshape(-1, self.num_heads * self.v_head_dim)
-        return _fp8_linear(
-            attn_flat,
-            self._o_proj_fp8,
-            lambda x: self.o_proj(x)[0],
-            all_reduce=(
-                get_parallel().attn_tp_group.all_reduce
-                if self.o_proj.reduce_results
-                and get_group_rank_size(self.o_proj.tp_group)[1] > 1
-                else None
-            ),
-        )
+        return self.o_proj(attn_flat)[0]
 
 
 class MistralDSparkMLADecoderLayer(DFlashDecoderLayer):
