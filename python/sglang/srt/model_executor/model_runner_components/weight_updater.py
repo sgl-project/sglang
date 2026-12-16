@@ -206,16 +206,14 @@ class WeightUpdater:
             )
             success, message = True, ""
         except Exception as exc:
-            success, message = (
-                False,
-                (
-                    f"Failed to install ModelExpress version {weight_version}: {exc}. "
-                    "The weights may be partially updated."
-                ),
-            )
-            # Fail closed, as a failed disk or IPC load does: forward raises
-            # until a later load replaces every weight.
-            self.get_model()._weights_invalid_error = message
+            message = f"Failed to install ModelExpress version {weight_version}: {exc}."
+            if reloads:
+                # ModelExpress does not report whether its installer started
+                # writing, so treat every failed reload as a partial write:
+                # forward raises until a later load replaces every weight.
+                message += " The weights may be partially updated."
+                self.get_model()._weights_invalid_error = message
+            success = False
         finally:
             try:
                 staged.release()
@@ -225,6 +223,18 @@ class WeightUpdater:
                 logger.exception(
                     "Failed to release ModelExpress weight version %s after install",
                     weight_version,
+                )
+        if success and not reloads:
+            invalid = getattr(self.get_model(), "_weights_invalid_error", None)
+            if isinstance(invalid, str):
+                # Nothing was written, so the earlier failed load is still in place.
+                success, message = (
+                    False,
+                    (
+                        f"ModelExpress already serves version {weight_version}, so it "
+                        "reloaded nothing, and an earlier failed load left the weights "
+                        f"invalid: {invalid} Refit another version to reload them."
+                    ),
                 )
         success, message = _combine_tp_results(success, message)
         if success and reloads:

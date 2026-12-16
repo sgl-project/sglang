@@ -498,10 +498,31 @@ def test_only_a_reload_clears_an_earlier_invalid_weights_marker(serving):
     updater = model_updater(generator)
     updater.get_model()._weights_invalid_error = "disk rollback failed"
 
-    assert updater.update_weights_from_modelexpress("2") == (True, "")
-    # An already-installed version writes nothing, so it repairs nothing.
-    expected = "disk rollback failed" if serving else None
-    assert updater.get_model()._weights_invalid_error == expected
+    success, message = updater.update_weights_from_modelexpress("2")
+
+    if serving:
+        # An already-installed version writes nothing, so it repairs nothing,
+        # and reporting success would let the next forward end the server.
+        assert success is False
+        assert "disk rollback failed" in message
+        assert updater.get_model()._weights_invalid_error == "disk rollback failed"
+    else:
+        assert (success, message) == (True, "")
+        assert updater.get_model()._weights_invalid_error is None
+
+
+def test_failed_apply_of_an_installed_version_does_not_mark_weights_invalid():
+    generator = Generator()
+    generator.serving_version = "2"
+    generator.apply_error = RuntimeError("apply failed")
+    updater = model_updater(generator)
+
+    success, message = updater.update_weights_from_modelexpress("2")
+
+    assert success is False
+    # Nothing was restored or written, so the weights are still intact.
+    assert message == "Failed to install ModelExpress version 2: apply failed."
+    assert not hasattr(updater.get_model(), "_weights_invalid_error")
 
 
 def test_update_can_retry_after_staging_failure():

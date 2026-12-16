@@ -403,7 +403,7 @@ for endpoint, payload in (
     response.raise_for_status()
 ```
 
-The explicit cache flush runs while generation is paused; `flush_cache=False` avoids flushing twice. The refit response contains `success` and `message`. The server records the installed version after all tensor-parallel workers succeed.
+The explicit cache flush runs while generation is paused; `flush_cache=False` avoids flushing twice. The refit response contains `success` and `message`. The server records the installed version after all tensor-parallel workers succeed. If the response is not successful after the install started, do not call `continue_generation`; refit again first, because the server stops on the next forward until a refit reloads all weights.
 
 Attention data parallelism (`--attn-dp-size`) is supported with the default control broadcast over the whole tensor-parallel group.
 
