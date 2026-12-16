@@ -40,17 +40,14 @@ from sglang.srt.configs.nemotron_shortcut import (
     gdp_value_dim,
 )
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
-from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     dp_gather_replicate,
-    dp_reduce_scatter_tensor,
     dp_scatter,
-    get_dp_global_num_tokens,
     get_global_dp_buffer,
     get_local_dp_buffer,
     is_dp_attention_enabled,
-    is_dp_max_padding,
 )
+from sglang.srt.layers.layer_boundary.exit import select_dp_return
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     ColumnParallelLinear,
@@ -64,8 +61,10 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import TopK
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
+    current_moe_backends,
     get_moe_a2a_backend,
     get_moe_runner_backend,
+    should_use_dp_reduce_scatterv,
 )
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -521,10 +520,12 @@ class NemotronShortcutMoE(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("fc2_latent_proj", prefix),
         )
-        # With the flag, the shared expert runs on local rows over attention TP.
+        # --boundary-reduction rs/rsv/rs+rsv: the shared expert runs on local rows
+        # over attention TP, and the routed latent returns by reduce-scatter.
+        self.boundary_reduction = current_moe_backends().boundary_reduction
         self.dp_reduce_scatter = (
             get_parallel().attn_dp_size > 1
-            and envs.SGLANG_OPT_NEMOTRON_SHORTCUT_DP_MOE_REDUCE_SCATTER.get()
+            and self.boundary_reduction in ("rs", "rsv", "rs+rsv")
         )
         self.shared_experts = NemotronShortcutMLP(
             config,
@@ -577,7 +578,7 @@ class NemotronShortcutMoE(nn.Module):
         local = get_local_dp_buffer(
             get_parallel().tp_group, hidden_size=partial.shape[-1]
         )
-        _reduce_scatter_dp_latent(local, partial, forward_batch)
+        _return_dp_latent(local, partial, forward_batch, self.boundary_reduction)
         if rows == 0:  # idle DP rank: joined the collectives, nothing to compute
             return routed_input.new_empty((0, routed_input.shape[-1]))
         out, _ = self.fc2_latent_proj(self.fc2_norm(local[:rows]))
@@ -603,25 +604,31 @@ class NemotronShortcutMoE(nn.Module):
         return out + self.shared_experts(shared_input)
 
 
-def _reduce_scatter_dp_latent(
-    local: torch.Tensor, partial: torch.Tensor, forward_batch: ForwardBatch
+def _return_dp_latent(
+    local: torch.Tensor,
+    partial: torch.Tensor,
+    forward_batch: ForwardBatch,
+    boundary_reduction: str,
 ) -> None:
     """Sum the partial latent over the TP group and hand each DP rank its rows.
 
-    The gathered buffer holds the ranks' rows back to back (SUM_LEN) or in equal
-    padded slots (MAX_LEN); an equal split only fits the second, or a SUM_LEN
-    batch whose ranks all have the same row count. Otherwise the split follows
-    the per-rank counts. Idle ranks (0 rows) join the collective all the same.
+    The reduce-scatter is the one the stage boundary selects for this batch
+    (equal split or variable split over the per-rank row counts); when it
+    selects none, reduce fully and take this rank's rows. Idle ranks (0 rows)
+    join the collective all the same.
     """
     parallel = get_parallel()
-    sizes = get_dp_global_num_tokens()
-    if is_dp_max_padding() or (parallel.attn_tp_size == 1 and len(set(sizes)) == 1):
-        dp_reduce_scatter_tensor(local, partial)
-    elif parallel.attn_tp_size == 1:
-        parallel.tp_group.reduce_scatterv(
-            partial, output=local[: sizes[parallel.attn_dp_rank]], sizes=sizes
-        )
-    else:  # a DP shard spans several TP ranks: reduce fully, then take our slot
+    reduce_scatterv = boundary_reduction in ("rsv", "rs+rsv")
+    dp_return = select_dp_return(
+        forward_batch,
+        may_reduce_scatter=boundary_reduction in ("rs", "rs+rsv")
+        and parallel.tp_size == parallel.attn_dp_size,
+        may_reduce_scatterv=reduce_scatterv,
+        reduce_scatterv=reduce_scatterv and should_use_dp_reduce_scatterv(),
+    )
+    if dp_return is not None:
+        dp_return(local, partial, forward_batch)
+    else:
         dp_scatter(
             local_tokens=local,
             global_tokens=parallel.tp_group.all_reduce(partial),

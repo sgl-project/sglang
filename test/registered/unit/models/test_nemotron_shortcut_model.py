@@ -22,6 +22,7 @@ from sglang.srt.configs.linear_attn_model_registry import (  # noqa: E402
     get_linear_attn_spec,
 )
 from sglang.srt.configs.nemotron_shortcut import (  # noqa: E402
+    MTP_ARCH,
     NemotronShortcutLayout,
     gdp_conv_dim,
     sdsa_index_head_dim,
@@ -29,6 +30,10 @@ from sglang.srt.configs.nemotron_shortcut import (  # noqa: E402
 from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
     build_gdp_track_plan,
 )
+from sglang.srt.arg_groups.boundary_reduction import (  # noqa: E402
+    model_boundary_reduction,
+)
+from sglang.srt.layers.layer_boundary.exit import select_dp_return  # noqa: E402
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutGDPMixer,
@@ -36,7 +41,7 @@ from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutWideResidualConnection,
     _check_parallel_layout,
     _fp8_linear_scale_name,
-    _reduce_scatter_dp_latent,
+    _return_dp_latent,
     gdp_in_proj_blocks,
     shard_gdp_rows,
 )
@@ -329,50 +334,105 @@ class TestIdleRank(CustomTestCase):
         self.assertEqual(out.shape, (0, 8))
 
 
-class TestReduceScatterDpLatent(CustomTestCase):
-    """The combine follows the batch's per-rank row counts (4 simulated ranks)."""
+_EXIT = "sglang.srt.layers.layer_boundary.exit"
 
-    def _combine(self, sizes, rank, max_len=False):
-        width = 8
-        partial = torch.arange(sum(sizes) * width, dtype=torch.float32).view(-1, width)
-        local = torch.zeros(sizes[rank], width)
+
+class TestBoundaryReductionDefault(CustomTestCase):
+    def test_auto_keeps_the_all_reduce_path(self):
+        for arch in ("Nemotron4ForConditionalGeneration", MTP_ARCH):
+            with self.subTest(arch=arch):
+                config = SimpleNamespace(architectures=[arch])
+                self.assertEqual(model_boundary_reduction(config), "ar")
+
+
+class TestReturnDpLatent(CustomTestCase):
+    """The combine is the reduce-scatter that --boundary-reduction selects for
+    the batch (4 simulated attention-DP ranks, one attention rank each)."""
+
+    def _combine(self, mode, max_len, rsv_allowed=True):
+        batch = SimpleNamespace(
+            dp_padding_mode=SimpleNamespace(is_max_len=lambda: max_len)
+        )
+        with (
+            patch(f"{_EXIT}.dp_gather_is_variable", lambda fb: not max_len),
+            patch(f"{_EXIT}.can_use_dp_reduce_scatter", lambda: True),
+            patch(f"{_EXIT}.dp_reduce_scatterv", "rsv"),
+            patch(f"{_EXIT}.dp_reduce_scatter", "rs"),
+        ):
+            return select_dp_return(
+                batch,
+                may_reduce_scatter=mode in ("rs", "rs+rsv"),
+                may_reduce_scatterv=mode in ("rsv", "rs+rsv"),
+                reduce_scatterv=mode in ("rsv", "rs+rsv") and rsv_allowed,
+            )
+
+    def test_selection_per_flag_value(self):
+        # uneven rows (SUM_LEN): only the variable split can scatter back
+        self.assertEqual(self._combine("rs", False), None)
+        self.assertEqual(self._combine("rsv", False), "rsv")
+        self.assertEqual(self._combine("rs+rsv", False), "rsv")
+        # equal padded slots (MAX_LEN): rs picks the equal split
+        self.assertEqual(self._combine("rs", True), "rs")
+        self.assertEqual(self._combine("rs+rsv", True, rsv_allowed=False), "rs")
+
+    def _run(self, mode, fn_name):
         calls = []
-
-        def split(inp, output, sizes):
-            calls.append(("v", sizes))
-            output.copy_(inp[sum(sizes[:rank]) : sum(sizes[: rank + 1])])
-
-        def equal(out, inp):
-            calls.append(("equal", None))
-            out.copy_(inp[out.shape[0] * rank : out.shape[0] * (rank + 1)])
-
         parallel = _parallel(
             attn_tp_size=1,
-            attn_dp_rank=rank,
-            tp_group=SimpleNamespace(reduce_scatterv=split),
+            attn_dp_size=4,
+            tp_group=SimpleNamespace(all_reduce=lambda t: calls.append("ar") or t),
+        )
+        chosen = (
+            None
+            if fn_name is None
+            else lambda local, partial, fb: calls.append(fn_name)
         )
         with (
             patch(f"{_MODEL}.get_parallel", return_value=parallel),
-            patch(f"{_MODEL}.get_dp_global_num_tokens", return_value=sizes),
-            patch(f"{_MODEL}.is_dp_max_padding", return_value=max_len),
-            patch(f"{_MODEL}.dp_reduce_scatter_tensor", equal),
+            patch(f"{_MODEL}.should_use_dp_reduce_scatterv", lambda: True),
+            patch(f"{_MODEL}.select_dp_return", lambda fb, **kw: chosen),
+            patch(f"{_MODEL}.dp_scatter", lambda **kw: calls.append("scatter")),
         ):
-            _reduce_scatter_dp_latent(local, partial, None)
-        return local, partial, calls
+            _return_dp_latent(torch.zeros(0, 8), torch.zeros(0, 8), None, mode)
+        return calls
 
-    def test_uneven_sizes_use_variable_split(self):
-        sizes = [7, 0, 3, 1]  # includes an idle (zero-row) rank
-        for rank in range(4):
-            local, partial, calls = self._combine(sizes, rank)
-            start = sum(sizes[:rank])
-            torch.testing.assert_close(local, partial[start : start + sizes[rank]])
-            self.assertEqual(calls, [("v", sizes)])
+    def test_selected_collective_runs_and_none_falls_back(self):
+        self.assertEqual(self._run("rsv", "rsv"), ["rsv"])
+        self.assertEqual(self._run("rs", "rs"), ["rs"])
+        self.assertEqual(self._run("rs", None), ["ar", "scatter"])
 
-    def test_equal_sizes_and_max_len_use_equal_split(self):
-        _, _, calls = self._combine([2, 2, 2, 2], 1)
-        self.assertEqual(calls, [("equal", None)])
-        _, _, calls = self._combine([2, 2, 2, 2], 1, max_len=True)
-        self.assertEqual(calls, [("equal", None)])
+    def test_flag_value_maps_to_selector_arguments(self):
+        seen = {}
+
+        def selector(fb, **kw):
+            seen.update(kw)
+
+        parallel = _parallel(
+            attn_tp_size=1,
+            attn_dp_size=4,
+            tp_group=SimpleNamespace(all_reduce=lambda t: t),
+        )
+        for mode, rs, rsv in (
+            ("rs", True, False),
+            ("rsv", False, True),
+            ("rs+rsv", True, True),
+        ):
+            with (
+                self.subTest(mode=mode),
+                patch(f"{_MODEL}.get_parallel", return_value=parallel),
+                patch(f"{_MODEL}.should_use_dp_reduce_scatterv", lambda: True),
+                patch(f"{_MODEL}.select_dp_return", selector),
+                patch(f"{_MODEL}.dp_scatter", lambda **kw: None),
+            ):
+                _return_dp_latent(torch.zeros(0, 8), torch.zeros(0, 8), None, mode)
+            self.assertEqual(
+                (
+                    seen["may_reduce_scatter"],
+                    seen["may_reduce_scatterv"],
+                    seen["reduce_scatterv"],
+                ),
+                (rs, rsv, rsv),
+            )
 
 
 class TestDpMoeReduceScatter(CustomTestCase):
@@ -395,6 +455,7 @@ class TestDpMoeReduceScatter(CustomTestCase):
             fc2_latent_proj=linear(self.HIDDEN, self.LATENT, 2),
             shared_experts=lambda x: x * 0.5,
             reduce_routed=False,
+            boundary_reduction="rsv",
         )
         moe._routed_latent = lambda x: moe.experts(moe.fc1_latent_proj(x)[0], None)
         return moe
@@ -403,7 +464,7 @@ class TestDpMoeReduceScatter(CustomTestCase):
         moe = self._moe()
         x = torch.randn(rows, self.HIDDEN)
 
-        def reduce_scatter(local, partial, forward_batch):
+        def reduce_scatter(local, partial, forward_batch, boundary_reduction):
             local[: partial.shape[0]].copy_(partial)
 
         with (
@@ -412,7 +473,7 @@ class TestDpMoeReduceScatter(CustomTestCase):
                 f"{_MODEL}.get_local_dp_buffer",
                 lambda g, hidden_size=None: torch.zeros(8, hidden_size),
             ),
-            patch(f"{_MODEL}._reduce_scatter_dp_latent", reduce_scatter),
+            patch(f"{_MODEL}._return_dp_latent", reduce_scatter),
             patch(f"{_MODEL}.get_parallel", return_value=_parallel(tp_group=None)),
         ):
             got = NemotronShortcutMoE._forward_dp_reduce_scatter(moe, x, x, None)
