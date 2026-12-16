@@ -42,7 +42,7 @@ def _bench_argv_text(row: Row) -> str:
     if cell is None:
         return ""
     parts = [
-        "python -m sglang.bench_serving",
+        "python -m sglang.benchmark.serving",
         "--backend sglang-oai",
         f"--dataset-name {cell.dataset_name}",
     ]

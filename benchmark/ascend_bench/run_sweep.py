@@ -84,6 +84,21 @@ def main(argv: list[str] | None = None) -> int:
     run_dir.mkdir(parents=True, exist_ok=True)
     print(f"run_id: {run_id}  workdir: {run_dir}" + ("  (resume)" if resumed else ""))
 
+    if resumed:
+        last_records = Manifest.last_records_by_cell(run_dir / "manifest.jsonl")
+        for cell in cells:
+            record = last_records.get(cell.cell_id)
+            recorded_hash = (record or {}).get("cell_hash")
+            if recorded_hash and recorded_hash != cell.cell_hash:
+                print(
+                    f"[{cell.cell_id}] resume rejected: manifest has cell_hash="
+                    f"{recorded_hash} but the current config hashes to "
+                    f"{cell.cell_hash} (grid changed). Use a new --run-id or a "
+                    "fresh workdir.",
+                    file=sys.stderr,
+                )
+                return 2
+
     probe = None if args.skip_hbm_gate else hbm_used_mb
     runner = Runner(
         cfg,

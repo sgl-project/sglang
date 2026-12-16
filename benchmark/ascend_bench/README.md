@@ -11,7 +11,7 @@ Core features:
 
 - **Config-driven sweeps** — cartesian product over server/workload axes;
   every key in the YAML is a literal `sglang.launch_server` /
-  `sglang.bench_serving` CLI flag.
+  `sglang.benchmark.serving` CLI flag.
 - **Hard HBM gate** — after each cell the tool kills the server process
   group and polls `npu-smi info` until per-device HBM is back near the
   pre-run baseline; orphaned workers holding tens of GB are killed and the

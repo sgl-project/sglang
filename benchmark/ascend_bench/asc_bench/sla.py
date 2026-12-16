@@ -120,6 +120,13 @@ def evaluate(
     measured accuracy below the floor are excluded from ranking.
     """
     for row in rows.values():
+        if row.repeats == 0 or not row.mean:
+            # No measurements (every repeat failed to launch/bench): keep
+            # the row in the compatibility/failure view, but never rank it
+            # or put it under "Recommended command".
+            row.sla_pass = None
+            row.rank = None
+            continue
         checks = []
         for key, threshold in sla.thresholds.items():
             if key not in row.mean:
@@ -143,7 +150,9 @@ def evaluate(
     eligible = [
         row
         for row in rows.values()
-        if row.sla_pass and not row.unrankable and row.accuracy_ok is not False
+        if row.sla_pass is True
+        and not row.unrankable
+        and row.accuracy_ok is not False
     ]
     def _rank_key(row: Row) -> tuple[float, float]:
         # Missing rank metric must sort last, not first: -inf would put it on

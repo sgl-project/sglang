@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from asc_bench.config import load_config
 from asc_bench.expand import expand_cells
 from asc_bench.runner import Manifest, Runner
@@ -235,3 +237,38 @@ def test_hbm_gate_passes_hostwide_optin_flag(tmp_path):
     runner, cell = make_runner(tmp_path, probe=probe, straggler_kill=killer)
     assert runner.run_cell(cell) == "failed_hbm"
     assert calls == [(4321, False)]  # host-wide cleanup is opt-in (default off)
+
+
+def test_bench_argv_uses_benchmark_serving_module(tmp_path):
+    runner, cell = make_runner(tmp_path)
+    argv = runner.bench_argv(cell, tmp_path / "b.jsonl")
+    assert argv[1:3] == ["-m", "sglang.benchmark.serving"]
+
+
+def test_relative_workdir_resolves_to_absolute_paths(tmp_path, monkeypatch):
+    runner, cell = make_runner(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    r2 = Runner(
+        runner.cfg, Path("relrun"), procs=FakeProcs(), hbm_probe=lambda: {0: 100}
+    )
+    assert r2.run_dir.is_absolute()
+    out = r2.run_dir / "cells" / cell.cell_id / "bench.jsonl"
+    argv = r2.bench_argv(cell, out)
+    assert Path(argv[argv.index("--output-file") + 1]).is_absolute()
+
+
+def test_keyboard_interrupt_cleans_up_server_and_active_client(tmp_path):
+    runner, cell = make_runner(tmp_path)
+    client = FakeProc()
+    runner.procs.procs.append(client)  # let FakeProcs.killpg reach it
+    runner._active_client = client
+
+    def raise_kb(_cell, _server):
+        raise KeyboardInterrupt
+
+    runner._wait_healthy = raise_kb
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_cell(cell)
+    assert len(runner.procs.kill_signals) >= 2  # server + active client
+    # no terminal record: a resume re-runs the cell instead of skipping it
+    assert Manifest.result_rows(runner.manifest.path) == []

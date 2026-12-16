@@ -152,6 +152,22 @@ class Manifest:
         self._fh.close()
 
     @classmethod
+    def last_records_by_cell(cls, path: Path) -> dict[str, dict[str, Any]]:
+        """Latest manifest record per cell_id (any status), for resume checks."""
+        if not path.exists():
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if record.get("cell_id"):
+                    out[record["cell_id"]] = record
+        return out
+
+    @classmethod
     def last_status_by_cell(cls, path: Path) -> dict[str, str]:
         if not path.exists():
             return {}
@@ -210,12 +226,15 @@ class Runner:
         log: Callable[[str], None] = lambda msg: print(msg, flush=True),
     ) -> None:
         self.cfg = cfg
-        self.run_dir = Path(run_dir)
+        # Absolute so the bench client (cwd = cell dir) writes the same
+        # bench.jsonl the parent later reads, even with a relative --workdir.
+        self.run_dir = Path(run_dir).resolve()
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.procs = procs or RealProcs()
         self.hbm_probe = hbm_probe
         self.straggler_kill = straggler_kill
         self.log = log
+        self._active_client: ProcessHandle | None = None
         self.cells_dir = self.run_dir / "cells"
         self.manifest = Manifest(self.run_dir / "manifest.jsonl")
 
@@ -234,7 +253,7 @@ class Runner:
         argv = [
             python,
             "-m",
-            "sglang.bench_serving",
+            "sglang.benchmark.serving",
             "--backend",
             "sglang-oai",
             "--host",
@@ -353,13 +372,17 @@ class Runner:
         proc = None
         try:
             proc = self.procs.popen(self.gsm8k_argv(cell), env, out_path)
+            self._active_client = proc
             rc = proc.wait(timeout=self.cfg.run.bench_timeout_s)
         except subprocess.TimeoutExpired:
             if proc is not None:
                 self._kill_tree(proc)
+            self._active_client = None
             return None
         except Exception:  # noqa: BLE001
+            self._active_client = None
             return None
+        self._active_client = None
         if rc != 0:
             return None
         text = out_path.read_text(encoding="utf-8", errors="replace")
@@ -401,6 +424,7 @@ class Runner:
             self._record(cell, "failed_launch", detail=str(exc))
             return "failed_launch"
 
+        bench: ProcessHandle | None = None
         try:
             healthy, health_s = self._wait_healthy(cell, server)
             durations["health_s"] = round(health_s, 1)
@@ -431,15 +455,17 @@ class Runner:
                     self.log(f"[{cell.cell_id}] {gsm8k_note}")
 
             self._record(cell, "benching", durations=durations)
-            bench = None
             try:
                 bench = self.procs.popen(
                     self.bench_argv(cell, bench_jsonl), env, cdir / "bench.log"
                 )
+                self._active_client = bench
                 bench_rc = bench.wait(timeout=self.cfg.run.bench_timeout_s)
+                self._active_client = None
             except subprocess.TimeoutExpired:
                 if bench is not None:
                     self._kill_tree(bench)
+                self._active_client = None
                 bench_rc = -9
             if bench_rc != 0:
                 return self._finish(
@@ -471,6 +497,16 @@ class Runner:
                 accuracy=accuracy,
                 detail=gsm8k_note,
             )
+        except KeyboardInterrupt:
+            # Children run in their own session (start_new_session), so Ctrl+C
+            # in the sweep terminal does not reach them: stop the server and
+            # any active client before the interrupt propagates.
+            self._kill_tree(server)
+            client = self._active_client
+            if client is not None:
+                self._kill_tree(client)
+                self._active_client = None
+            raise
         except Exception as exc:  # noqa: BLE001 - never leave the node dirty
             self._kill_tree(server)
             self._record(

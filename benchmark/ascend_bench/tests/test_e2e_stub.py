@@ -1,5 +1,5 @@
 """True end-to-end: run_sweep.main() with real subprocesses against a stub
-`sglang` package (fake launch_server serving /health, fake bench_serving
+`sglang` package (fake launch_server serving /health, fake benchmark.serving
 writing metrics).  No GPU, no torch — but everything else is the real
 production path: RealProcs popen/kill, health polling, manifest, report.
 """
@@ -97,7 +97,10 @@ def _make_stub_pkg(tmp_path: Path) -> Path:
     pkg.mkdir(parents=True)
     (pkg / "__init__.py").write_text("", encoding="utf-8")
     (pkg / "launch_server.py").write_text(LAUNCH_SERVER_STUB, encoding="utf-8")
-    (pkg / "bench_serving.py").write_text(BENCH_STUB, encoding="utf-8")
+    bench_pkg = pkg / "benchmark"
+    bench_pkg.mkdir()
+    (bench_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (bench_pkg / "serving.py").write_text(BENCH_STUB, encoding="utf-8")
     return stubdir
 
 

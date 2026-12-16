@@ -1,3 +1,5 @@
+import json
+
 import run_sweep
 from asc_bench.config import ConfigError, load_config
 
@@ -144,3 +146,28 @@ def expect_config_error(path, needle):
         assert needle in str(exc)
         return
     raise AssertionError(f"expected ConfigError mentioning {needle!r}")
+
+
+def test_resume_rejects_mismatched_cell_hash(tmp_path, monkeypatch):
+    calls: list[str] = []
+    _stub_runner(monkeypatch, calls)
+    cfg = write_cfg(tmp_path, TWO_CELL)
+    workdir = tmp_path / "runs"
+    run_dir = workdir / "r1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "manifest.jsonl").write_text(
+        json.dumps(
+            {
+                "cell_id": "qwen3-8b__s00__w00__r0",
+                "cell_hash": "deadbeef",
+                "status": "done",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    code = run_sweep.main(
+        ["--config", str(cfg), "--workdir", str(workdir), "--run-id", "r1"]
+    )
+    assert code == 2
+    assert calls == []

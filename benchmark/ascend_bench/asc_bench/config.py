@@ -4,7 +4,7 @@ A config describes one model spec: the server argument grid, the workload
 grid, SLA thresholds, and run policy.  The schema is deliberately flat —
 every key in ``server.args`` / ``server.axes`` / ``workload.args`` /
 ``workload.axes`` is a literal ``sglang.launch_server`` or
-``sglang.bench_serving`` CLI flag, so the YAML stays verifiable against
+``sglang.benchmark.serving`` CLI flag, so the YAML stays verifiable against
 upstream documentation.
 """
 

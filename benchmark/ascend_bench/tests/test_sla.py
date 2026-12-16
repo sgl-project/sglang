@@ -98,3 +98,13 @@ def test_row_missing_rank_metric_ranks_last():
     assert real.rank == 1
     assert no_metric.rank == 2
     assert [r.cell_hash for r in out] == ["bbb", "aaa"]
+
+
+def test_row_without_measurements_is_not_ranked():
+    sla = type("S", (), {"thresholds": {}, "cv_max": 0.15})()
+    failed = make_row("dead", {}, repeats=0)
+    good = make_row("good", {"output_throughput": 100.0})
+    evaluate({"dead": failed, "good": good}, sla)
+    assert failed.sla_pass is None
+    assert failed.rank is None
+    assert good.rank == 1
