@@ -12,8 +12,8 @@ from sglang.srt.models.dflash import (
     CandidateSelector,
     DFlashDecoderLayer,
     DFlashDraftModel,
-    candidate_topk,
 )
+from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
 from sglang.srt.speculative.dspine_components import (
     DSpineCodeBridge,
     resolve_dspine_head_topk,

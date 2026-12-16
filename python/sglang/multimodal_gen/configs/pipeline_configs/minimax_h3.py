@@ -38,6 +38,8 @@ logger = init_logger(__name__)
 class MiniMaxH3PipelineConfig(PipelineConfig):
     """MiniMax H3 native audio-video pipeline configuration."""
 
+    light_decoder_arch: str | None = "taeh3"
+
     # Canonical H3 materials are prepared by the model-specific stages. The
     # generic TI2V image resize would both duplicate that work and overwrite
     # the already-resolved target canvas.
@@ -131,6 +133,26 @@ class MiniMaxH3PipelineConfig(PipelineConfig):
             auto_enable_cfg_parallel=False,
             supports_cfg_parallel=False,
         )
+
+    def checkpoint_subfolder(self, server_args) -> str | None:
+        from sglang.multimodal_gen.runtime.pipelines.minimax_h3_pipeline import (
+            MiniMaxH3Pipeline,
+        )
+
+        if server_args.model_variant:
+            try:
+                return MiniMaxH3Pipeline.model_subfolder_for_variant(
+                    server_args.model_variant
+                )
+            except ValueError:
+                return server_args.model_subfolder
+        # as the pipeline resolves it: FL2VA unless a subfolder is given or the
+        # path is a directory with its own model_index.json
+        if server_args.model_subfolder is not None or os.path.isfile(
+            os.path.join(server_args.model_path, "model_index.json")
+        ):
+            return server_args.model_subfolder
+        return MiniMaxH3Pipeline.default_model_subfolder
 
     def extra_dit_components(self, server_args) -> tuple[str, ...]:
         from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.task_profiles import (

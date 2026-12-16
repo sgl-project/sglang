@@ -263,6 +263,7 @@ class TestMooncakePrefetch(CustomTestCase):
         linker.load_mode = "prefetch"
         linker.staging = None
         linker.num_layers = 2
+        linker.page_size = 2
         linker.layer_done_counter = LayerWiseLoadCounter(2)
         linker.gc_frozen = True
         linker.pending_loads, linker.broadcast_loads = {}, {}
@@ -929,6 +930,168 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         cache.evict(EvictParams(num_tokens=12))
         assert allocator.available_size() == 32
         cache.sanity_check()
+
+    def test_prefetch_marks_restored_prefix_stored_and_skips_reoffload(self):
+        cache, backend, req, allocator = self._fixture()
+        offloaded = []
+        backend.offload = lambda transfers, session_id=None: (
+            offloaded.append(transfers) or True
+        )
+
+        self._enqueue(cache, req)
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+
+        match = self._match(cache, req)
+        assert match.device_prefix_len == 6
+        assert cache.tree_core.is_external_cache_stored(match.last_device_node)
+        assert offloaded == []
+
+        prefix = cache.path_device_indices(match.last_device_node)
+        new_slots = allocator.alloc(2)
+        extended = array("q", range(1, 9))
+        cache.insert(
+            InsertParams(
+                key=RadixKey(extended),
+                value=torch.cat([prefix, new_slots]),
+                prev_prefix_len=6,
+                inserted_len=6,
+            )
+        )
+        assert len(offloaded) == 1
+        (kv_offload,) = offloaded[0]
+        assert len(kv_offload.keys) == 1
+        self._assert_balanced(cache, allocator)
+
+    def test_select_prefetch_path_receives_empty_list_on_lookup_error_and_reduces(self):
+        cache, backend, req, allocator = self._fixture(async_lookup=True)
+        seen_results = []
+        reduce_calls = []
+
+        def select_path(result, num_pages, prefetch_size, reduce):
+            seen_results.append(result)
+            mask = torch.zeros(num_pages + 1, dtype=torch.int)
+            if isinstance(result, tuple):
+                for page in result[0]:
+                    mask[page] = 1
+            reduce(mask, torch.distributed.ReduceOp.MIN)
+            reduce_calls.append(mask.tolist())
+            return int(mask.sum().item()), backend.prefetch
+
+        backend.select_prefetch_path = select_path
+
+        self._enqueue(cache, req, complete_lookup=False)
+        backend.lookup_futures[-1].set_exception(RuntimeError("lookup boom"))
+        with self.assertLogs(
+            "sglang.srt.mem_cache.unified_cache.unified_cache_linker",
+            level="WARNING",
+        ):
+            cache.linker.check_prefetch_events()
+
+        assert seen_results == [[]]
+        assert len(reduce_calls) == 1
+        assert all(v == 0 for v in reduce_calls[0])
+        assert not backend.prefetch.called
+        assert not cache.linker.prefetches
+        self._assert_balanced(cache, allocator)
+
+    def test_publish_inserted_kv_locks_until_sync_and_cleans_up_on_error_or_reset(self):
+        """publish_inserted_kv must hold a tree lock until the packed all-reduce
+        drains completion, and release the lock on error or reset."""
+        cache, backend, _, allocator = self._fixture(async_lookup=True)
+        backend.offload = lambda transfers, session_id=None: False
+        backend.publishes_inserted_kv = True
+        pub_futures: list[Future] = []
+        fail_next = {"value": False}
+
+        def publish_fn(transfers):
+            if fail_next["value"]:
+                raise RuntimeError("publish boom")
+            fut: Future = Future()
+            pub_futures.append(fut)
+            return fut
+
+        backend.publish_inserted_kv = publish_fn
+
+        slots = allocator.alloc(4)
+        res = cache.insert(
+            InsertParams(key=RadixKey(array("q", range(1, 5))), value=slots)
+        )
+        assert len(pub_futures) == 1
+        assert len(cache.linker.pending_publications) == 1
+        # Node stays locked while publication is in flight.
+        assert cache.evictable_size() == 0
+
+        cache.linker.check_prefetch_events()
+        assert len(cache.linker.pending_publications) == 1
+
+        pub_futures[0].set_result(None)
+        cache.linker.check_prefetch_events()
+        assert len(cache.linker.pending_publications) == 0
+        assert cache.evictable_size() == 4
+
+        # Exception during publish must not leak lock ref.
+        fail_next["value"] = True
+        with self.assertRaisesRegex(RuntimeError, "publish boom"):
+            cache.linker.publish_inserted_kv(res.last_device_node)
+        assert len(cache.linker.pending_publications) == 0
+        assert cache.evictable_size() == 4
+
+        # Reset must release locks for still-pending publications.
+        fail_next["value"] = False
+        cache.linker.publish_inserted_kv(res.last_device_node)
+        assert len(cache.linker.pending_publications) == 1
+        cache.linker.reset()
+        assert len(cache.linker.pending_publications) == 0
+        assert cache.evictable_size() == 4
+        self._assert_balanced(cache, allocator)
+
+    def test_unsupported_load_mode_rejected_by_wrapper(self):
+        cache, backend, _, _ = self._fixture()
+        backend.supported_load_modes = ("prefetch",)
+        backend.load_mode = "layer_wise"
+        with self.assertRaisesRegex(ValueError, "does not support load_mode"):
+            UnifiedCacheLinkerWrapper(cache, backend)
+
+    def test_peer_hint_forwarded_only_when_supported_and_header_bounded(self):
+        from sglang.srt.entrypoints.openai.serving_chat import (
+            _inject_supernode_peer_hint,
+        )
+
+        # Header injection honors <= 256 byte cap and ignores oversized headers.
+        params_ok: dict = {}
+        _inject_supernode_peer_hint(
+            SimpleNamespace(headers={"x-sgl-supernode-peer": "http://peer:8000"}),
+            params_ok,
+        )
+        assert params_ok["custom_params"]["supernode_peer"] == "http://peer:8000"
+        params_too_long: dict = {}
+        _inject_supernode_peer_hint(
+            SimpleNamespace(headers={"x-sgl-supernode-peer": "x" * 257}),
+            params_too_long,
+        )
+        assert "custom_params" not in params_too_long
+
+        for supported, expected_hint in ((False, None), (True, "http://peer:8000")):
+            with self.subTest(supported=supported):
+                cache, backend, req, allocator = self._fixture(async_lookup=True)
+                backend.supports_peer_hint = supported
+                req.sampling_params = SimpleNamespace(
+                    custom_params={"supernode_peer": "http://peer:8000"}
+                )
+                seen_hints = []
+                orig_submit = backend.submit_lookup
+
+                def record_submit(rid, transfers, peer_hint=None):
+                    seen_hints.append(peer_hint)
+                    return orig_submit(rid, transfers)
+
+                backend.submit_lookup = record_submit
+                self._enqueue(cache, req, complete_lookup=False)
+                assert seen_hints == [expected_hint]
+                backend.lookup_futures[-1].set_result([])
+                cache.linker.reset()
+                self._assert_balanced(cache, allocator)
 
     def test_miss_refusal_or_no_capacity_can_retry_but_active_read_is_deduplicated(
         self,
@@ -2333,7 +2496,9 @@ def test_linker_filters_unstored_swa_from_lookup(full_linker_component):
         best_match_node=0,
     )
     matched = wrapper.match(
-        RadixKey(array("q", [1, 2, 3, 4])), SimpleNamespace(rid="match"), result
+        RadixKey(array("q", [1, 2, 3, 4])),
+        SimpleNamespace(rid="match", bidir_prefix_len=-1),
+        result,
     )
     assert matched.host_hit_length == 4
     assert [c.args[0] for c in full.build_external_linker_transfer.call_args_list] == [
@@ -2489,6 +2654,74 @@ def test_linker_load_preserves_swa_boundaries(
     if not participates:
         swa.build_external_linker_transfer.assert_not_called()
         swa.update_external_linker_load.assert_not_called()
+
+
+def test_bidir_linker_rejects_partial_and_preserves_complete_split_state(
+    full_linker_component,
+):
+    full = full_linker_component
+    cache = _cache_for_wrapper(
+        _components_tuple=(full,),
+        components={ComponentType.FULL: full},
+        tree_core=SimpleNamespace(enable_external_cache_linker=False, is_eagle=False),
+        page_size=2,
+        disable=False,
+        prefetch_timeout_base=1.0,
+        prefetch_timeout_per_page=0.1,
+        _all_reduce_attn_groups=lambda _value, _op: None,
+        get_last_hash_value=lambda _node: "prev",
+        inc_lock_ref=lambda _node: SimpleNamespace(to_dec_params=lambda: object()),
+    )
+    backend = _FakeLinker()
+    wrapper = UnifiedCacheLinkerWrapper(cache=cache, cache_linker=backend)
+    key = RadixKey(array("q", [1, 2, 3, 4]))
+
+    with patch(
+        "sglang.srt.mem_cache.unified_cache.unified_cache_linker.get_storage_hash_str",
+        return_value=["h0", "h1"],
+    ):
+        backend.restorable = [1]
+        partial_res = MatchResult(
+            device_prefix_len=0,
+            last_device_node=0,
+            last_host_node=0,
+            best_match_node=0,
+        )
+        req_partial = SimpleNamespace(rid="bidir-partial", bidir_prefix_len=4)
+        out_partial = wrapper.match(key=key, req=req_partial, result=partial_res)
+        assert out_partial.host_hit_length == 0
+        assert "bidir-partial" not in wrapper.hit_markers
+
+        split_res = MatchResult(
+            device_prefix_len=2,
+            last_device_node=1,
+            last_host_node=1,
+            best_match_node=1,
+        )
+        req_split = SimpleNamespace(rid="bidir-split", bidir_prefix_len=4)
+        out_split = wrapper.match(key=key, req=req_split, result=split_res)
+        assert out_split.host_hit_length == 2
+        assert out_split.full_kv_hit_length == 4
+        assert "bidir-split" in wrapper.hit_markers
+
+        wrapper.load_mode = "prefetch"
+        prefetch_req = SimpleNamespace(
+            rid="bidir-prefetch",
+            cache_request_handle=CacheRequestHandle(rid="bidir-prefetch", attempt_id=0),
+            bidir_prefix_len=4,
+            prefix_len=0,
+            last_node=0,
+            positional_embed_overrides=None,
+            full_untruncated_fill_ids=array("q", [1, 2, 3, 4, 5, 6]),
+            extra_key=None,
+            cache_salt=None,
+            _user_cache_salt=None,
+            media_prefix_identity=None,
+            init_next_round_input=lambda *_args, **_kwargs: None,
+            _compute_max_prefix_len=lambda _n: 4,
+        )
+        wrapper.prefetch(prefetch_req)
+        assert prefetch_req.cache_request_handle not in wrapper.prefetches
 
 
 if __name__ == "__main__":
