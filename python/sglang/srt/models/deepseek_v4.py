@@ -3046,7 +3046,19 @@ class MQALayer(MqaAttentionBase):
         else:
             attn_q = q_padded if q_padded is not None else q
             save_kv_cache = False
-            if forward_batch.forward_mode.is_extend() and is_in_breakable_cuda_graph():
+            # The AFD NPU graph owns capacity-sized attention metadata. When
+            # capture uses every row, consume the backend result directly
+            # instead of copying the whole attention output just before RoPE.
+            if (
+                forward_batch.forward_mode.is_extend()
+                and is_in_breakable_cuda_graph()
+                and not (
+                    _is_npu
+                    and get_disagg().afd_config is not None
+                    and attn_backend.use_captured_forward_metadata_for_breakable_cuda_graph
+                    and forward_batch.global_num_token_non_padded_cpu == attn_q.shape[0]
+                )
+            ):
                 assert q_rope_freqs is None, "the breakable-graph op takes a roped q"
                 o = attn_q.new_empty(
                     (*attn_q.shape[:-1], self.attn_mqa.v_head_dim),
@@ -3244,6 +3256,22 @@ class MQALayer(MqaAttentionBase):
                         # One local group needs no grouped contraction; linear
                         # avoids materializing a transpose of the BF16 weight.
                         o = F.linear(o, wo_a_weight)
+                    elif (
+                        _NPU_BF16_WO_A_GEMM
+                        and get_disagg().afd_config is not None
+                        and o.dtype == wo_a_weight.dtype == torch.bfloat16
+                        and o.shape[1:] == (8, 4096)
+                        and self.o_lora_rank == 1024
+                    ):
+                        # Flash TP1. Use the checkpoint [G, R, D] layout
+                        # directly and produce token-major rows for WO_B.
+                        o = torch.ops.npu.npu_transpose_batchmatmul(
+                            o,
+                            wo_a_weight.view(8, 1024, 4096),
+                            perm_x1=(1, 0, 2),
+                            perm_x2=(0, 2, 1),
+                            perm_y=(1, 0, 2),
+                        )
                     else:
                         wo_a = wo_a_weight.view(
                             self.n_local_groups, self.o_lora_rank, -1

@@ -61,6 +61,13 @@ to the installed SDK. The FFN process needs no change. Run
 `python test/manual/npu/afd/test_mhc.py` on one NPU to check the selector
 and compare all three output tensors with the default implementation.
 
+For V4 Flash TP1 with BF16 WO_A weights on A3, set
+`SGLANG_OPT_NPU_BF16_WO_A_GEMM=1` on the attention worker to fuse the
+transposes with grouped projection. The eight groups use the checkpoint
+weight layout directly. BF16 rounding can differ from einsum. Test
+`SGLANG_NPU_USE_MULTI_STREAM=1` separately for small decode batches.
+Neither setting changes expert activation clipping.
+
 For DSpark, set `AFD_DSPARK=1` in both shells before launching. This
 adds three draft stages under `mtp.0` to `mtp.2` with wire layer IDs
 43 to 45. Once both roles are ready, run the greedy smoke test.
