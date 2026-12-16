@@ -746,10 +746,6 @@ def test_receive_waits_for_copy_before_freeing_slot(monkeypatch, cancel):
     asyncio.run(asyncio.wait_for(run(), 5))
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-x"]))
-
-
 class _UnknownMetadata:
     pass
 
@@ -798,7 +794,7 @@ def test_nested_stage_context_has_separate_contract():
     req.scheduler = FlowUniPCMultistepScheduler(shift=2.0)
     req.extra["_deployment_result"] = OutputBatch(output=[torch.ones(2)])
     context = capture_request(req)
-    restored = Req()
+    restored = Req(prompt="receiver")
     restore_request(restored, context, "cpu", WanT2V_1_3B_SamplingParams)
     assert restored.scheduler.config.shift == 2.0
     torch.testing.assert_close(restored.scheduler.sigmas, req.scheduler.sigmas)
@@ -823,3 +819,35 @@ def test_stage_router_never_binds_wildcard(host):
     with pytest.raises(ValueError, match="concrete address"):
         transport.bind_router(Mock(), socket, f"tcp://{host}:1234")
     socket.bind.assert_not_called()
+
+
+def test_coordinator_continues_after_rejecting_message():
+    async def run():
+        context = zmq.asyncio.Context()
+        holder = context.socket(zmq.REP)
+        port = holder.bind_to_random_port("tcp://127.0.0.1")
+        holder.close()
+        endpoint = f"tcp://127.0.0.1:{port}"
+        coordinator = DeploymentServer(SimpleNamespace(roles={}))
+        task = asyncio.create_task(coordinator.serve(endpoint))
+        try:
+            with pytest.raises(RuntimeError, match="Invalid stage request"):
+                await rpc(
+                    context,
+                    endpoint,
+                    {"method": "ping", "extra": _UnknownMetadata()},
+                    3,
+                )
+            assert await rpc(context, endpoint, {"method": "ping"}, 3) == {
+                "status": "ok"
+            }
+        finally:
+            coordinator.stopped.set()
+            await task
+            context.destroy(linger=0)
+
+    asyncio.run(run())
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-x"]))

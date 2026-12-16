@@ -72,17 +72,24 @@ _CONTROL_REQ_TYPES = (
 )
 
 
-def _load_scheduler_reply(server_args, payload):
-    if getattr(server_args, "stage_deployment", None):
-        from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
-            load_reply,
-        )
+def _load_stage_result(payload: bytes) -> OutputBatch:
+    from sglang.multimodal_gen.runtime.disaggregation.deployment.payload import (
+        load_reply,
+    )
 
-        reply = load_reply(payload)
-        if not isinstance(reply, OutputBatch):
-            raise ValueError("Invalid deployment scheduler reply")
-        return reply
-    return pickle.loads(payload)
+    reply = load_reply(payload)
+    if not isinstance(reply, OutputBatch):
+        raise ValueError("Invalid deployment scheduler reply")
+    return reply
+
+
+def _connect_scheduler(socket, endpoint, server_args):
+    if getattr(server_args, "stage_deployment", None):
+        from sglang.srt.utils.network import zmq_connect
+
+        zmq_connect(socket, endpoint)
+    else:
+        socket.connect(endpoint)
 
 
 def _configure_recv_timeout(socket: Any, timeout_ms: int | None) -> None:
@@ -234,7 +241,7 @@ class SchedulerClient:
             with array_ipc_request(endpoint) as identity:
                 if identity is not None:
                     socket.setsockopt(zmq.IDENTITY, identity)
-                socket.connect(endpoint)
+                _connect_scheduler(socket, endpoint, self.server_args)
                 socket.send_pyobj(_prepare_local_payload(endpoint, batch))
                 if check_worker_health is not None:
                     # Poll so an owned worker's exit can interrupt an otherwise
@@ -257,9 +264,7 @@ class SchedulerClient:
                         if socket.poll(poll_timeout_ms, zmq.POLLIN):
                             break
                 if getattr(self.server_args, "stage_deployment", None):
-                    output_batch = _load_scheduler_reply(
-                        self.server_args, socket.recv()
-                    )
+                    output_batch = _load_stage_result(socket.recv())
                 else:
                     output_batch = socket.recv_pyobj()
                 _materialize_output_batch_file_refs(output_batch)
@@ -316,7 +321,7 @@ class SchedulerClient:
             ping_socket.setsockopt(zmq.LINGER, 0)
             ping_socket.setsockopt(zmq.RCVTIMEO, 2000)  # 2-second timeout for pings
             try:
-                ping_socket.connect(endpoint)
+                _connect_scheduler(ping_socket, endpoint, self.server_args)
                 ping_socket.send_pyobj({"method": "ping"})
                 ping_socket.recv()
             except zmq.error.Again:
@@ -421,10 +426,14 @@ class AsyncSchedulerClient:
             with array_ipc_request(endpoint) as identity:
                 if identity is not None:
                     socket.setsockopt(zmq.IDENTITY, identity)
-                socket.connect(endpoint)
+                _connect_scheduler(socket, endpoint, self.server_args)
                 await socket.send(pickle.dumps(_prepare_local_payload(endpoint, batch)))
                 payload = await socket.recv()
-                output_batch = _load_scheduler_reply(self.server_args, payload)
+                output_batch = (
+                    _load_stage_result(payload)
+                    if getattr(self.server_args, "stage_deployment", None)
+                    else pickle.loads(payload)
+                )
                 _materialize_output_batch_file_refs(output_batch)
                 _materialize_local_cuda_refs(endpoint, output_batch)
                 return output_batch
@@ -452,7 +461,7 @@ class AsyncSchedulerClient:
             ping_socket.setsockopt(zmq.LINGER, 0)
             ping_socket.setsockopt(zmq.RCVTIMEO, 2000)
             try:
-                ping_socket.connect(endpoint)
+                _connect_scheduler(ping_socket, endpoint, self.server_args)
                 await ping_socket.send(pickle.dumps({"method": "ping"}))
                 await ping_socket.recv()
             except zmq.error.Again:

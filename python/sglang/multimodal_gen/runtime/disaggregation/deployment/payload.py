@@ -7,7 +7,6 @@ import io
 import json
 import pickle
 from functools import lru_cache
-from types import SimpleNamespace
 
 import torch
 from diffusers.configuration_utils import FrozenDict
@@ -57,7 +56,6 @@ def _context_globals(sampling_params_cls):
     allowed = request_pickle_globals(sampling_params_cls)
     for cls in (
         OutputBatch,
-        SimpleNamespace,
         FrozenDict,
         FlowMatchEulerDiscreteScheduler,
         FlowUniPCMultistepScheduler,
