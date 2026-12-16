@@ -148,7 +148,8 @@ def _mha_ring_unsupported_reason(
 ) -> Optional[str]:
     if not is_cuda:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
-    if dcp_size > 1 and (not ml4_dspark or disaggregation_mode != "null"):
+    allow_parallel_ring = ml4_dspark and disaggregation_mode == "null"
+    if dcp_size > 1 and not allow_parallel_ring:
         return "an MHA draft's ring has no supported context-parallel layout"
     # Under CP-TP group sharing the draft runs plain TP over the CP group
     # (draft_attn_parallel_group), and a PD prefill pairs CP rank r with decode
@@ -160,7 +161,7 @@ def _mha_ring_unsupported_reason(
             "an MHA draft's ring has no context-parallel layout outside a "
             "CP-TP group-sharing PD prefill"
         )
-    if enable_dp_attention and (not ml4_dspark or disaggregation_mode != "null"):
+    if enable_dp_attention and not allow_parallel_ring:
         return "an MHA draft's ring is not supported with DP attention in this configuration"
     if draft_window_size is not None:
         return "--speculative-draft-window-size keeps its own compact draft table"

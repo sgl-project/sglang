@@ -192,9 +192,9 @@ class TestResolveMHADraftKVRing(CustomTestCase):
     def test_mha_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
             "dcp": _mha_args(dcp_size=8),
+            "attn cp": _mha_args(attn_cp_size=2),
             "dp attention": _mha_args(attn_dp_size=2),
             "dcp pd": _mha_args(dcp_size=8, disaggregation_mode="decode"),
-            "attn cp": _mha_args(attn_cp_size=2),
             "dp attention pd": _mha_args(attn_dp_size=2, disaggregation_mode="decode"),
             "draft window": _mha_args(speculative_draft_window_size=512),
         }
