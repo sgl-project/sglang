@@ -427,11 +427,11 @@ async def _router_messages(socket, histogram):
 
 
 class MultiTokenizerRouter:
-    """A router between tokenizer managers and the scheduler/detokenizer manager.
+    """Route requests from tokenizer workers and dispatch replies to their owners.
 
-    Forward: tokenizer managers → router → scheduler.
-    Backward: detokenizer manager → router → tokenizer managers.
-    Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state.
+    The router broadcasts pause and continue requests to keep workers in sync.
+    Detokenizers send decoded results directly to workers. When tokenizer
+    initialization is skipped, the scheduler routes generation outputs here.
     """
 
     _forward_seconds = None
@@ -608,7 +608,7 @@ class MultiTokenizerRouter:
         ]
 
     async def handle_loop(self):
-        """Backward path: detokenizer → route results to correct worker."""
+        """Dispatch replies from the shared tokenizer socket to the owning workers."""
         async for recv_obj in _router_messages(
             self.recv_from_detokenizer, self._backward_seconds
         ):

@@ -176,9 +176,15 @@ Mean TPOT is `rate(..._sum[5m]) / rate(..._count[5m])`. Per-request decode token
 With multiple tokenizer workers and `--enable-metrics`, the histogram
 `sglang:tokenizer_router_processing_seconds` measures how long the router spends
 handling each IPC message after receipt, including time spent sending it.
-The `direction` label distinguishes messages from tokenizer workers (`forward`)
-from results arriving from the detokenizer (`backward`). Use
-`sglang:tokenizer_router_processing_seconds_count` to count messages by direction.
+
+- `forward` measures messages from tokenizer workers, including registrations and requests to the scheduler.
+- `backward` measures replies the router dispatches to workers, such as scheduler control replies and aborts. With `--skip-tokenizer-init`, it also includes generation outputs.
+
+During normal detokenization, detokenizers send decoded results directly to
+tokenizer workers. These results bypass the router and contribute neither to
+the `backward` message count nor to its processing time.
+
+Use `sglang:tokenizer_router_processing_seconds_count` to count messages by direction.
 A batch counts as one message even when the router sends results to several workers.
 
 ## Rust frontend metrics

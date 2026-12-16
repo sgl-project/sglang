@@ -198,7 +198,7 @@ async def _cancel_loop_tasks():
 @contextmanager
 def _tokenizer_router(receive, kill, *, enable_metrics):
     port_args = SimpleNamespace(
-        tokenizer_ipc_name="from-detokenizer",
+        tokenizer_ipc_name="tokenizer-replies",
         scheduler_input_ipc_name="to-scheduler",
         tokenizer_worker_ipc_name="from-worker",
         instance_id="test",
@@ -286,7 +286,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
                         TokenizerWorkerRegistrationReq(worker_ipc_name="a"),
                         TokenizerWorkerRegistrationReq(worker_ipc_name="b"),
                     ],
-                    "from-detokenizer": [AbortReq(rid="r", http_worker_ipc="a")],
+                    "tokenizer-replies": [AbortReq(rid="r", http_worker_ipc="a")],
                 }
                 ready = asyncio.Event()
                 drained = threading.Event()
@@ -312,7 +312,7 @@ class TestMultiTokenizerMixin(CustomTestCase):
     def test_tokenizer_router_loop_failure_kills_the_server(self):
         """A failure in either router loop takes the whole server down; it must
         not leave a live server that no longer forwards requests or outputs."""
-        for failing_socket in ("from-worker", "from-detokenizer"):
+        for failing_socket in ("from-worker", "tokenizer-replies"):
             with self.subTest(failing_socket=failing_socket):
                 killed = threading.Event()
                 kill_calls = []
