@@ -115,6 +115,37 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         self._topk_cache: dict = {}
         self._topk_cache_owner: Optional[ForwardBatch] = None
 
+    def _init_linear_verify_metadata(self, forward_batch: ForwardBatch):
+        super()._init_linear_verify_metadata(forward_batch)
+        if (
+            self._use_grouped_verify_indexer
+            and self.kv_is_nvfp4
+            and envs.SGLANG_MINIMAX_M3_AMD_FP8_INDEX.get()
+            and not self.index_cache_enabled
+            and self.indexer_cp is None
+            and self.hisparse_coordinator is None
+            and not is_tbo_enabled()
+            and self.speculative_num_draft_tokens in (4, 8)
+            and self.kv_pool.main_pool.head_num == 1
+            and self.topk_blocks == 16
+            and self.block_size_k == self.page_size == 128
+            and 0 < self._max_seqlen_k <= 128 * 16384
+            and forward_batch.seq_lens.numel()
+        ):
+            from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
+                AmdFp8VerifyIndexer,
+            )
+
+            self._verify_indexer = AmdFp8VerifyIndexer(
+                self.req_to_token,
+                forward_batch.req_pool_indices,
+                self._linear_verify_meta.seq_lens,
+                self.speculative_num_draft_tokens,
+                self._max_seqlen_k,
+            )
+        else:
+            self._verify_indexer = None
+
     def skips_unused_dense_metadata(self) -> bool:
         return dense_metadata_unused(self)
 

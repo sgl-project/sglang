@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check AMD verify selection against the FP8 index contract, including replay."""
+
+import importlib.util
+import unittest
+
+import torch
+
+from sglang.srt.utils import is_gfx95_supported
+from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
+
+
+@unittest.skipUnless(
+    is_gfx95_supported() and importlib.util.find_spec("amd_kernels"),
+    "requires gfx950 and amd-kernels",
+)
+class TestMiniMaxAmdVerify(CustomTestCase):
+    def test_paged_verify(self):
+        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.reference import (
+            decode_scores_reference,
+            nvfp4_index_pages,
+            topk_reference,
+        )
+        from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+        from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
+            AmdFp8VerifyIndexer,
+        )
+
+        gen = torch.Generator(device="cuda").manual_seed(772)
+        pages = nvfp4_index_pages(
+            torch.randn((96 * 128, 128), generator=gen, device="cuda")
+        )
+        flat = pages.flatten(1)
+        cache = Nvfp4Cache(
+            flat[:, :8192].view(-1, 128, 64),
+            flat[:, 8192:].view(-1, 128, 8),
+        )
+        table = torch.zeros((3, 1048719), device="cuda", dtype=torch.int32)
+        table[:, :4096:128] = (
+            torch.randperm(96, generator=gen, device="cuda").reshape(3, 32) * 128
+        )
+        for d in (4, 8):
+            for bound in (4096, table.size(1)):
+                ids = torch.tensor([2, 1], device="cuda", dtype=torch.int64)
+                final = torch.tensor([3481, 128], device="cuda", dtype=torch.int32)
+                q = torch.randn(
+                    (2 * d, 1, 128), device="cuda", dtype=torch.bfloat16, generator=gen
+                )
+
+                def run():
+                    lengths = (
+                        final[:, None]
+                        + torch.arange(1 - d, 1, device="cuda", dtype=torch.int32)
+                    ).flatten()
+                    plan = AmdFp8VerifyIndexer(table, ids, lengths, d, bound)
+                    return plan(q, cache, lengths, 1, 4), lengths
+
+                run()
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    out, lengths = run()
+                for swap in (False, True):
+                    if swap:
+                        ids.copy_(torch.tensor([1, 0], device="cuda"))
+                        final.copy_(torch.tensor([2561, 3969], device="cuda"))
+                    g.replay()
+                    scores = decode_scores_reference(
+                        q.to(torch.float8_e4m3fn),
+                        pages,
+                        table[ids, :4096:128] // 128,
+                        final.tolist(),
+                        1,
+                        4,
+                        d,
+                    )
+                    expected = torch.full(
+                        (1, 2 * d, 64), -torch.inf, dtype=torch.float32, device="cuda"
+                    )
+                    for i, score in enumerate(scores):
+                        expected[:, i * d : (i + 1) * d, : score.size(2)] = score
+                    ref = topk_reference(expected, (lengths + 127) // 128, 4096)
+                    with self.subTest(d=d, bound=bound, swap=swap):
+                        # SGLang's wide selector can order the same ids differently.
+                        torch.testing.assert_close(
+                            out.sort().values, ref.sort().values, rtol=0, atol=0
+                        )
+
+
+if __name__ == "__main__":
+    unittest.main()

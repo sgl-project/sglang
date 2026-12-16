@@ -95,6 +95,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         self.kv_is_nvfp4 = False
         self.index_topk_freq = 1
         self.index_cache_enabled = False
+        self._verify_indexer = None
         self._init_platform_extensions(spec)
 
         _decode_cuda_graph = not check_cuda_graph_backend(
@@ -567,6 +568,21 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             disable_value,
             attn_fn is not None,
         )
+
+        if (
+            self._verify_indexer is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and disable_value
+            and attn_fn is None
+            and idx_q.shape[1:] == (1, 128)
+        ):
+            _cached_topk = self._verify_indexer(
+                idx_q,
+                idx_k_cache,
+                forward_batch.seq_lens,
+                self.init_blocks,
+                self.local_blocks,
+            )
 
         hisparse_swap_in_fn = None
         if self.hisparse_coordinator is not None:

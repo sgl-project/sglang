@@ -2807,6 +2807,9 @@ class Envs:
     SGLANG_MINIMAX_M3_AMD_MOE = EnvBool(False)
     # Extra 586 MiB per rank for the shared target / DSpark BF16 projection.
     SGLANG_MINIMAX_M3_AMD_LM_HEAD = EnvBool(False)
+    # Optional amd-kernels FP8 index scores over NVFP4 pages during linear verify.
+    # Rounding keys and queries to E4M3 can change which pages are selected.
+    SGLANG_MINIMAX_M3_AMD_FP8_INDEX = EnvBool(False)
     # gfx950 M3.1 at TP4 sets ROCM_QUICK_REDUCE_QUANTIZATION=INT4 when it is unset, measured
     # faster at equal GSM8K; a level already set (the ROCm images export INT8) stays, and 0
     # leaves an unset level unset
