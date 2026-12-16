@@ -569,6 +569,7 @@ class Scheduler(
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
+    _afd_idle_probe: Optional[Callable[[int], None]] = None
     # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
@@ -683,6 +684,10 @@ class Scheduler(
 
         # Launch a model worker and draft model worker if using speculative decoding
         self.init_model_worker()
+        if _is_npu and get_disagg().afd_config is not None:
+            from sglang.srt.hardware_backend.npu.afd.attention import static_idle_probe
+
+            self._afd_idle_probe = static_idle_probe(self.tp_worker.model_runner.model)
 
         if (t := envs.SGLANG_TEST_STUCK_SCHEDULER_INIT.get()) > 0:
             time.sleep(t)
@@ -6927,6 +6932,8 @@ class Scheduler(
 
         self.invariant_checker.run(CheckPhase.IDLE)
         self.gc_controller.on_idle(self.forward_ct)
+        if _is_npu and self._afd_idle_probe is not None:
+            self._afd_idle_probe(self.forward_ct)
 
         # metrics every 30s
         self.metrics_reporter._maybe_log_idle_metrics()

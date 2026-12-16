@@ -1,5 +1,7 @@
 """Attention owns shared experts and scaling, and routing for Async CAM."""
 
+import logging
+import time
 from functools import lru_cache
 
 import torch
@@ -18,6 +20,43 @@ def connection(cfg, shape, rank):
     from .cam import open_cam
 
     return open_cam(cfg, shape, rank)
+
+
+def static_idle_probe(model):
+    """One source can unblock every receiver, including zero-route shards."""
+    from .cam import IDLE_CHECK_SECONDS
+
+    first = next(m for m in model.modules() if isinstance(m, RemoteExperts))
+    if (
+        first.rank
+        or first.cfg.transport != "async"
+        or first.cfg.elastic_dir
+        or first.cfg.executor == "mega"
+    ):
+        return None
+
+    link = first.link
+    previous = 0
+    deadline = time.monotonic() + IDLE_CHECK_SECONDS
+
+    def on_idle(forwards):
+        nonlocal previous, deadline
+        now = time.monotonic()
+        if now < deadline:
+            return
+        # Run on the scheduler thread outside capture/replay. Never inject
+        # a dispatch between a real graph's dispatch and combine.
+        if forwards == previous:
+            torch.npu.synchronize()
+            link.send_probe(0)
+            torch.npu.current_stream().synchronize()
+            logging.getLogger(__name__).info(
+                "AFD static idle probe completed on EP %d", link.cfg.ffn
+            )
+        previous = forwards
+        deadline = now + IDLE_CHECK_SECONDS
+
+    return on_idle
 
 
 class RemoteExperts(torch.nn.Module):

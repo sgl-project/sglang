@@ -681,7 +681,12 @@ sweep normally uses an uncapped client, multiple rates and repeats.
   The A worker splits longer batches. Changing the token limit also requires
   checking the native workspace and HCCL window capacity.
 * A static group is coupled for startup and shutdown. The FFN receive is
-  blocking. Supervise the processes as a unit and set process lifetimes
-  appropriate to the job. Graph capture, warmup and eager traffic all submit
-  real FFN operations. No production SLO, fault tolerance or quality claim
-  follows from these smoke tests.
+  blocking. During fully idle periods, static Async CAM Push source 0 checks
+  the scheduler's forward count every 120 seconds. If unchanged, it sends
+  one layer-0 row to bound the wait in DispatchRecv. This consumes a replay
+  slot and counts as an FFN transaction. A paused or stalled scheduler cannot
+  send probes. Elastic pools have a separate watcher. This check does not
+  cover CAMP2P or Mega Pull.
+* Supervise the processes as a unit. Graph capture, warmup and eager traffic
+  all submit real FFN operations. No production SLO, fault tolerance or
+  quality claim follows from these smoke tests.

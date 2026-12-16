@@ -18,11 +18,10 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from .cam import CAM
+from .cam import CAM, IDLE_CHECK_SECONDS
 from .config import AFDConfig, Shape
 
 logger = logging.getLogger(__name__)
-_IDLE_CHECK_SECONDS = 120
 
 
 def directory(cfg):
@@ -150,7 +149,7 @@ class ElasticCAM:
     def _watch(self, device):
         torch.npu.set_device(device)
         path = self.root / "requested.json"
-        deadline = time.monotonic() + _IDLE_CHECK_SECONDS
+        deadline = time.monotonic() + IDLE_CHECK_SECONDS
         previous = 0
         while not self._stop.wait(0.05):
             try:
@@ -159,10 +158,10 @@ class ElasticCAM:
                     with torch.npu.stream(torch.npu.Stream()):
                         self.resize(replace(cfg, offset=self.link.cfg.offset))
                     previous = 0
-                    deadline = time.monotonic() + _IDLE_CHECK_SECONDS
+                    deadline = time.monotonic() + IDLE_CHECK_SECONDS
                 elif self.link.rank == 0 and time.monotonic() >= deadline:
                     previous = self._keepalive(previous)
-                    deadline = time.monotonic() + _IDLE_CHECK_SECONDS
+                    deadline = time.monotonic() + IDLE_CHECK_SECONDS
             except Exception as exc:
                 self._failure = exc
                 publish(

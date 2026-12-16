@@ -13,6 +13,8 @@ import torch
 import torch.distributed as dist
 from torch.distributed import distributed_c10d as c10d
 
+IDLE_CHECK_SECONDS = 120
+
 
 def load_ops():
     root = Path(os.environ["SGLANG_NPU_AFD_OPS"])

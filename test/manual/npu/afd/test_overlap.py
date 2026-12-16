@@ -2,11 +2,14 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.hardware_backend.npu.afd.attention import RemoteExperts
+from sglang.srt.hardware_backend.npu.afd.attention import (
+    RemoteExperts,
+    static_idle_probe,
+)
 from sglang.srt.hardware_backend.npu.afd.overlap import _split_cache, bind_decode_slots
 from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -22,6 +25,32 @@ def child(lens, span, prefixes=None):
 
 
 class TestDispatchOrder(unittest.TestCase):
+    def test_static_idle_probe(self):
+        from sglang.srt.hardware_backend.npu.afd import attention, cam
+
+        remote = Mock(spec=RemoteExperts, rank=0)
+        remote.modules.return_value = [remote]
+        remote.cfg = SimpleNamespace(
+            transport="async", elastic_dir="", executor="layered"
+        )
+        remote.link = Mock(cfg=SimpleNamespace(ffn=8))
+        with (
+            patch.object(attention, "time") as clock,
+            patch.object(cam, "IDLE_CHECK_SECONDS", 10),
+            patch.object(torch, "npu", create=True) as npu,
+        ):
+            clock.monotonic.side_effect = [0, 10, 19, 20, 30]
+            idle = static_idle_probe(remote)
+            idle(1)  # real traffic
+            idle(1)  # too early
+            remote.link.send_probe.assert_not_called()
+            idle(1)
+            idle(2)  # traffic resumed
+            remote.link.send_probe.assert_called_once_with(0)
+            npu.current_stream.return_value.synchronize.assert_called_once()
+        remote.rank = 1
+        self.assertIsNone(static_idle_probe(remote))
+
     def test_tp_rows_with_padding(self):
         from sglang.srt.models.deepseek_common import moe_transport
 
