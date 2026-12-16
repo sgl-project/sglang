@@ -1,5 +1,5 @@
 # Adapted from https://github.com/openai/simple-evals/ and simple_eval_aime25.py
-"""AIME competition math evaluation (AIME 2024鈥?026)."""
+"""AIME competition math evaluation (AIME 2024-2026)."""
 
 import re
 from dataclasses import dataclass
@@ -52,19 +52,39 @@ _AIME_SOURCES: Dict[int, List[AimeSource]] = {
     ],
 }
 
+# AIME24 sources are alternate mirrors of the same 30 problems (review P2).
+# Use the first source that loads; later entries are fallbacks only.
+_AIME_FALLBACK_YEARS = frozenset({24})
+
 
 def normalize_aime_answer(answer: Optional[str]) -> Optional[str]:
-    """Normalize AIME answer to a canonical integer string (0鈥?99)."""
+    """Normalize AIME answer to a canonical integer string in [0, 999].
+
+    Accepts leading zeros (`042` -> `42`). Rejects fractions, scientific
+    notation, non-finite values, and any non-integer token so they never score
+    as a match against a gold integer.
+    """
     if answer is None:
         return None
     answer = str(answer).strip()
+    # Strict integer token only (optional sign). No floats / 1e999 / nan / inf.
+    if not re.fullmatch(r"[+-]?\d+", answer):
+        return None
     try:
-        num = int(float(answer))
-        if 0 <= num <= 999:
-            return str(num)
-    except (ValueError, TypeError):
-        pass
-    return answer
+        num = int(answer, 10)
+    except ValueError:
+        return None
+    if 0 <= num <= 999:
+        return str(num)
+    return None
+
+
+def extract_aime_final_answer(response_text: str) -> Optional[str]:
+    """Take the last `Answer:` line so a later correction wins."""
+    matches = list(re.finditer(ANSWER_PATTERN, response_text or ""))
+    if not matches:
+        return None
+    return matches[-1].group(1).strip()
 
 
 def _row_question_answer(
@@ -99,9 +119,19 @@ def load_aime_examples(year: int) -> List[Dict[str, str]]:
     if year not in _AIME_SOURCES:
         raise ValueError(f"Unsupported AIME year: {year}")
 
+    sources = _AIME_SOURCES[year]
     examples: List[Dict[str, str]] = []
-    for source in _AIME_SOURCES[year]:
-        examples.extend(_load_source(source))
+    if year in _AIME_FALLBACK_YEARS:
+        # Primary mirror first; later sources only if the primary fails to load.
+        for source in sources:
+            loaded = _load_source(source)
+            if loaded:
+                examples = loaded
+                break
+    else:
+        # Complementary configs (e.g. AIME2025-I + AIME2025-II).
+        for source in sources:
+            examples.extend(_load_source(source))
 
     if not examples:
         raise ValueError(
@@ -131,11 +161,17 @@ class AIMEEval(Eval):
                 sampler._pack_message(content=QUERY_TEMPLATE.format(**row), role="user")
             ]
             response_text = sampler(prompt_messages) or ""
-            match = re.search(ANSWER_PATTERN, response_text)
-            extracted_answer = match.group(1).strip() if match else None
+            extracted_answer = extract_aime_final_answer(response_text)
             normalized_extracted = normalize_aime_answer(extracted_answer)
             normalized_correct = normalize_aime_answer(row["answer"])
-            score = 1.0 if normalized_extracted == normalized_correct else 0.0
+            score = (
+                1.0
+                if (
+                    normalized_extracted is not None
+                    and normalized_extracted == normalized_correct
+                )
+                else 0.0
+            )
             html = common.jinja_env.from_string(HTML_JINJA).render(
                 prompt_messages=prompt_messages,
                 next_message=dict(content=response_text, role="assistant"),
@@ -152,4 +188,8 @@ class AIMEEval(Eval):
             )
 
         results = common.map_with_progress(fn, self.examples, self.num_threads)
-        return common.aggregate_results(results)
+        result = common.aggregate_results(results)
+        metrics = dict(result.metrics or {})
+        metrics["num_examples"] = len(results)
+        result.metrics = metrics
+        return result

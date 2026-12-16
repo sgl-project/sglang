@@ -294,7 +294,7 @@ class DatasetArgs(OptionGroup):
             "--dataset-path",
             type=str,
             default=cls.dataset_path,
-            help="Path to the dataset. For --eval-accuracy, also the optional local corpus file (gsm8k/gpqa/aime/mmmu).",
+            help="Path to the dataset. With --eval-accuracy, only gsm8k currently loads a local corpus file; other accuracy datasets reject --dataset-path.",
         )
         parser.add_argument(
             "--seed", type=int, default=cls.seed, help="The random seed."

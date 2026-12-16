@@ -95,6 +95,22 @@ def _local_data_path(args) -> Optional[str]:
     return path or None
 
 
+
+def validate_accuracy_dataset_path(dataset_name: str, dataset_path: Optional[str]) -> None:
+    """Reject --dataset-path for accuracy datasets that do not load local files."""
+    path = (dataset_path or "").strip()
+    if not path:
+        return
+    # Only the GSM8K legacy scorer currently consumes a local corpus path.
+    if dataset_name == "gsm8k":
+        return
+    raise ValueError(
+        f"--dataset-path is not supported for accuracy dataset '{dataset_name}'. "
+        "Only gsm8k loads a local corpus today; omit --dataset-path or use "
+        "--dataset-name gsm8k."
+    )
+
+
 def resolve_eval_name(dataset_name: str) -> str:
     # Prefer explicit aime24/25/26 names; bare 'aime' maps to aime25.
     # gpqa / gpqa_diamond both map to sgl-eval ``gpqa`` (Diamond subset).
@@ -119,15 +135,19 @@ def cli_accuracy_mode(
     Decide how ``benchmark.serving`` should treat ``dataset_name``.
 
     Returns:
-      - ``"refuse"``: pure accuracy corpus without an accuracy flag
+      - ``"refuse"``: pure accuracy corpus without an accuracy flag, or an
+        accuracy flag set on a dataset that does not support scoring
       - ``"score_and_exit"``: run accuracy scoring then return (no throughput)
       - ``"throughput"``: continue into the serving throughput path
     """
     want_accuracy = bool(eval_accuracy or accuracy_only)
-    if dataset_name in ACCURACY_ONLY_DATASET_NAMES and not want_accuracy:
-        return "refuse"
-    if dataset_name in ACCURACY_DATASET_NAMES and want_accuracy:
+    if want_accuracy:
+        # Accuracy flags must not fall through into a load-test on sharegpt/etc.
+        if dataset_name not in ACCURACY_DATASET_NAMES:
+            return "refuse"
         return "score_and_exit"
+    if dataset_name in ACCURACY_ONLY_DATASET_NAMES:
+        return "refuse"
     return "throughput"
 
 
@@ -167,6 +187,22 @@ def _build_run_eval_args(args, base_url: str, eval_name: str) -> SimpleNamespace
     )
 
 
+
+def _resolve_num_samples(metrics: Dict[str, Any]) -> int:
+    """Prefer the count actually scored by the evaluator, not the CLI request."""
+    num_samples = metrics.get("num_examples")
+    if num_samples is None:
+        overall = metrics.get("Overall")
+        if isinstance(overall, dict) and overall.get("num") is not None:
+            num_samples = overall["num"]
+    if num_samples is None:
+        num_samples = metrics.get("n")
+    try:
+        return int(num_samples) if num_samples is not None else 0
+    except (TypeError, ValueError):
+        return 0
+
+
 def run_accuracy_eval(args, base_url: str) -> AccuracyResult:
     """
     Run dataset accuracy via ``run_sgl_eval`` (gpqa / aime25 / aime26) or
@@ -188,6 +224,8 @@ def run_accuracy_eval(args, base_url: str) -> AccuracyResult:
             f"choose one of {sorted(ACCURACY_DATASET_NAMES)}"
         )
 
+    validate_accuracy_dataset_path(dataset_name, getattr(args, "dataset_path", None))
+
     eval_name = resolve_eval_name(dataset_name)
     eval_args = _build_run_eval_args(args, base_url, eval_name)
 
@@ -200,11 +238,7 @@ def run_accuracy_eval(args, base_url: str) -> AccuracyResult:
     if score is None:
         raise KeyError("accuracy metrics missing score")
 
-    num_samples = metrics.get("num_examples")
-    if num_samples is None:
-        num_samples = eval_args.num_examples or metrics.get("n", 0)
-    if not num_samples:
-        num_samples = args.num_prompts
+    num_samples = _resolve_num_samples(metrics)
 
     return AccuracyResult(
         dataset=dataset_name,

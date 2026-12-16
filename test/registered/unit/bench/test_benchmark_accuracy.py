@@ -12,14 +12,19 @@ from sglang.benchmark.accuracy import (
     resolve_eval_name,
     run_accuracy_eval,
     uses_sgl_eval,
+    validate_accuracy_dataset_path,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.sgl_eval_utils import SGL_EVAL_BENCHMARKS
+from sglang.test.simple_eval_aime import (
+    extract_aime_final_answer,
+    load_aime_examples,
+    normalize_aime_answer,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
-# Expected scorer backend for each acceptance dataset name.
 _EXPECTED_EVAL = {
     "gsm8k": ("gsm8k", False),
     "gpqa": ("gpqa", True),
@@ -44,7 +49,6 @@ class TestAccuracyRouting(CustomTestCase):
                 self.assertIn(eval_name, SGL_EVAL_BENCHMARKS)
 
     def test_gpqa_aliases_select_diamond_sgl_eval_benchmark(self):
-        # sgl-eval registers GPQA-Diamond under the name ``gpqa``.
         self.assertEqual(resolve_eval_name("gpqa"), "gpqa")
         self.assertEqual(resolve_eval_name("gpqa_diamond"), "gpqa")
         self.assertTrue(uses_sgl_eval("gpqa"))
@@ -99,6 +103,68 @@ class TestAccuracyRouting(CustomTestCase):
                     mock_run_eval.call_args.args[0].eval_name, eval_name
                 )
 
+    def test_num_samples_prefers_scored_count_not_cli_request(self):
+        # Review P2: 12 local rows, 5 few-shot, --num-prompts 10 -> 7 scored.
+        args = SimpleNamespace(
+            dataset_name="gsm8k",
+            dataset_path="/tmp/fake_gsm8k.jsonl",
+            max_concurrency=8,
+            num_prompts=10,
+            host="127.0.0.1",
+            port=30000,
+            model="dummy-model",
+            temperature=0.0,
+            top_p=1.0,
+            gsm8k_num_shots=5,
+            response_answer_regex=None,
+            hf_endpoint=None,
+        )
+        fake_metrics = {"score": 0.25, "num_examples": 7}
+        with mock.patch(
+            "sglang.test.run_eval.run_eval", return_value=fake_metrics
+        ), mock.patch(
+            "sglang.test.sgl_eval_utils.run_sgl_eval", return_value=fake_metrics
+        ):
+            result = run_accuracy_eval(args, base_url="http://127.0.0.1:30000")
+        self.assertEqual(result.num_samples, 7)
+        self.assertNotEqual(result.num_samples, args.num_prompts)
+
+    def test_num_samples_uses_mmmu_overall_num(self):
+        args = SimpleNamespace(
+            dataset_name="mmmu",
+            dataset_path=None,
+            max_concurrency=8,
+            num_prompts=100,
+            host="127.0.0.1",
+            port=30000,
+            model="dummy-model",
+            temperature=0.0,
+            top_p=1.0,
+            gsm8k_num_shots=5,
+            response_answer_regex=None,
+            hf_endpoint=None,
+        )
+        fake_metrics = {
+            "score": 0.53,
+            "Overall": {"num": 100, "acc": 0.53},
+        }
+        with mock.patch(
+            "sglang.test.run_eval.run_eval", return_value=fake_metrics
+        ), mock.patch(
+            "sglang.test.sgl_eval_utils.run_sgl_eval", return_value=fake_metrics
+        ):
+            result = run_accuracy_eval(args, base_url="http://127.0.0.1:30000")
+        self.assertEqual(result.num_samples, 100)
+
+    def test_dataset_path_rejected_for_non_gsm8k_accuracy(self):
+        validate_accuracy_dataset_path("gsm8k", "/tmp/x.jsonl")
+        with self.assertRaises(ValueError):
+            validate_accuracy_dataset_path("aime24", "/tmp/x.jsonl")
+        with self.assertRaises(ValueError):
+            validate_accuracy_dataset_path("gpqa", "/tmp/x.jsonl")
+        with self.assertRaises(ValueError):
+            validate_accuracy_dataset_path("mmmu", "/tmp/x.jsonl")
+
 
 class TestAccuracyCliMode(CustomTestCase):
     def test_eval_accuracy_exits_after_scoring(self):
@@ -130,6 +196,86 @@ class TestAccuracyCliMode(CustomTestCase):
                 ),
                 "refuse",
             )
+
+    def test_accuracy_flag_refuses_unsupported_dataset(self):
+        # Review P2: sharegpt + --accuracy-only must not fall through to throughput.
+        self.assertEqual(
+            cli_accuracy_mode(
+                "sharegpt", eval_accuracy=False, accuracy_only=True
+            ),
+            "refuse",
+        )
+        self.assertEqual(
+            cli_accuracy_mode(
+                "sharegpt", eval_accuracy=True, accuracy_only=False
+            ),
+            "refuse",
+        )
+
+
+class TestAimeAnswerNormalization(CustomTestCase):
+    def test_leading_zeros_and_rejects(self):
+        self.assertEqual(normalize_aime_answer("042"), "42")
+        self.assertEqual(normalize_aime_answer("42"), "42")
+        self.assertEqual(normalize_aime_answer("000"), "0")
+        self.assertEqual(normalize_aime_answer("999"), "999")
+        self.assertIsNone(normalize_aime_answer("42.9"))
+        self.assertIsNone(normalize_aime_answer("1/2"))
+        self.assertIsNone(normalize_aime_answer("1e999"))
+        self.assertIsNone(normalize_aime_answer("nan"))
+        self.assertIsNone(normalize_aime_answer("inf"))
+        self.assertIsNone(normalize_aime_answer("1000"))
+
+    def test_final_answer_line_wins(self):
+        text = "Answer: 1\nwork...\nAnswer: 042\n"
+        extracted = extract_aime_final_answer(text)
+        self.assertEqual(extracted, "042")
+        self.assertEqual(normalize_aime_answer(extracted), "42")
+        text2 = "Answer: 42.9\nAnswer: 042\n"
+        self.assertEqual(
+            normalize_aime_answer(extract_aime_final_answer(text2)), "42"
+        )
+        self.assertEqual(
+            normalize_aime_answer(extract_aime_final_answer("Answer: 042")),
+            normalize_aime_answer("042"),
+        )
+
+
+class TestAimeLoadFallback(CustomTestCase):
+    def test_aime24_uses_fallback_when_primary_empty(self):
+        secondary = [{"question": "s1", "answer": "2"}] * 30
+
+        def fake_load(source):
+            if "HuggingFaceH4" in source.hf_id:
+                return []
+            if "Maxwell-Jia" in source.hf_id:
+                return list(secondary)
+            return []
+
+        with mock.patch(
+            "sglang.test.simple_eval_aime._load_source", side_effect=fake_load
+        ):
+            examples = load_aime_examples(24)
+        self.assertEqual(len(examples), 30)
+        self.assertEqual(examples[0]["question"], "s1")
+
+    def test_aime24_does_not_extend_both_sources(self):
+        primary = [{"question": "p1", "answer": "1"}] * 30
+        secondary = [{"question": "s1", "answer": "2"}] * 30
+
+        def fake_load(source):
+            if "HuggingFaceH4" in source.hf_id:
+                return list(primary)
+            if "Maxwell-Jia" in source.hf_id:
+                return list(secondary)
+            return []
+
+        with mock.patch(
+            "sglang.test.simple_eval_aime._load_source", side_effect=fake_load
+        ):
+            examples = load_aime_examples(24)
+        self.assertEqual(len(examples), 30)
+        self.assertEqual(examples[0]["question"], "p1")
 
 
 if __name__ == "__main__":

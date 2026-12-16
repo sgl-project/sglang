@@ -10,6 +10,7 @@ from sglang.benchmark.accuracy.runner import (
     resolve_eval_name,
     run_accuracy_eval,
     uses_sgl_eval,
+    validate_accuracy_dataset_path,
     write_accuracy_result,
 )
 
@@ -22,5 +23,6 @@ __all__ = [
     "resolve_eval_name",
     "run_accuracy_eval",
     "uses_sgl_eval",
+    "validate_accuracy_dataset_path",
     "write_accuracy_result",
 ]

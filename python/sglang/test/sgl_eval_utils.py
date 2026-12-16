@@ -195,6 +195,7 @@ def run_sgl_eval(args, *, prompt_yaml: Path | None = None):
         "invalid": sum(answer is None for answer in extracted) / len(extracted),
         "latency": result.latency,
         "output_throughput": result.output_throughput,
+        "num_examples": result.num_examples,
         "sgl_eval_metrics_path": str(out_dir / "metrics.json"),
     }
     (out_dir / "metrics.json").write_text(
