@@ -117,7 +117,7 @@ class TestEngramAllGatherStartup(CustomTestCase):
                 dim=256,
                 layer_id=1,
                 column_bounds=bounds,
-                mxfp4=True,
+                weight_dtype=torch.uint8,
             )
 
 

@@ -655,6 +655,8 @@ class _PPServingRunner:
         self.port = get_free_port()
         self.output_dir = tmp_path / "output"
         env = os.environ.copy()
+        cpus = sorted(os.sched_getaffinity(0))
+        env.setdefault("SGLANG_CPU_OMP_THREADS_BIND", f"{cpus[0]}|{cpus[-1]}")
         env.update(
             CUDA_VISIBLE_DEVICES="",
             SGLANG_USE_CPU_ENGINE="1",

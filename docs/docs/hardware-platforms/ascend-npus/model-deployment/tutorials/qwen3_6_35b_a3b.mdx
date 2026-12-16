@@ -10,7 +10,7 @@ Qwen3.6-35B-A3B is a Mixture-of-Experts model in the Qwen3.6 series developed by
 parameters with 3B active parameters per token. It uses a hybrid architecture that combines Gated DeltaNet (linear,
 O(n) complexity) with full attention applied every Nth layer, enabling efficient long-context modeling. The model
 supports multimodal inputs (text, image, video) with long context lengths, and includes built-in multi-token prediction
-(NEXTN) for speculative decoding. It delivers strong performance in instruction following, reasoning, text
+(MTP) for speculative decoding. It delivers strong performance in instruction following, reasoning, text
 comprehension, and tool usage.
 
 This document demonstrates the deployment of Qwen3.6-35B-A3B on Ascend NPUs using SGLang, including single-node PD mixed
@@ -91,7 +91,7 @@ The command requires
 [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name

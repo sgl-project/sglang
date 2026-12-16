@@ -14,7 +14,7 @@ from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
-from sglang.kernels.ops.moe.ergo import pack_shared_routed
+from sglang.kernels.ops.moe.ergo import finalize_local_routes, pack_shared_routed
 from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -23,7 +23,14 @@ from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.ergo_mega_moe import (
+    allocate_ergo_mega_moe_buffer,
+    check_ergo_mega_moe_parallelism,
+    forward_ergo_mega_moe,
+    use_ergo_mega_moe,
+)
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
 from sglang.srt.layers.moe.token_dispatcher.base import (
     CombineInput,
     DispatchOutput,
@@ -48,6 +55,9 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.utils import is_gfx95_supported
+
+_is_gfx95 = is_gfx95_supported()
 
 
 class ErgoModel(nn.Module):
@@ -65,6 +75,8 @@ class ErgoModel(nn.Module):
         )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
         self.aux_capture_layer_ids: tuple[int, ...] = ()
+        if use_ergo_mega_moe() and c.num_experts:
+            self._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -253,9 +265,15 @@ class ErgoMoEFeedForward(nn.Module):
                 "to hold all tokens: use attention TP over the whole EP group "
                 "(no attention DP)."
             )
+        self.use_mega_moe = use_ergo_mega_moe()
+        if self.use_mega_moe:
+            check_ergo_mega_moe_parallelism()
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        # The AITER runner keeps global expert ids and masks the experts of other
+        # ranks, while the per-expert norm indexes this rank's scale table.
+        self.keeps_global_expert_ids = get_moe_runner_backend().is_aiter()
         if get_moe_runner_backend().is_flashinfer_mxfp4():
             raise ValueError(
                 "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
@@ -297,7 +315,7 @@ class ErgoMoEFeedForward(nn.Module):
     def _should_combine_shared(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
     ) -> bool:
-        if not self.shard_shared_expert:
+        if not self.shard_shared_expert or self.use_mega_moe:
             return False
         # Preserve prefill reduction order.
         if not (
@@ -319,7 +337,11 @@ class ErgoMoEFeedForward(nn.Module):
         shared, _ = self.shared_down_proj(
             relu2(shared, fast_math=False), skip_all_reduce=combine_shared
         )
-        if self.allreduce_ep:
+        if self.use_mega_moe:
+            routed = forward_ergo_mega_moe(
+                self, hidden_states, forward_batch=forward_batch
+            )
+        elif self.allreduce_ep:
             routed = self._routed_experts(hidden_states)
             shared, routed = self._reduce_allreduce_ep(
                 shared, routed, combine_shared=combine_shared
@@ -337,10 +359,27 @@ class ErgoMoEFeedForward(nn.Module):
                 num_tokens=hidden_states.shape[0],
                 combine_shared=combine_shared,
             )
+        if (
+            _is_gfx95
+            and shared.shape[0] > 0
+            and shared.dtype == routed.dtype == hidden_states.dtype == torch.bfloat16
+            and shared.is_contiguous()
+            and routed.is_contiguous()
+        ):
+            return fused_rmsnorm(
+                shared,
+                self.shared_expert_output_norm.scale,
+                self.rms_norm_eps,
+                inplace=True,
+                post_add=routed,
+            )
         shared_normed = _rms_norm_rows_(
             shared, self.shared_expert_output_norm.scale, self.rms_norm_eps
         )
         return (routed.float() + shared_normed.float()).to(hidden_states.dtype)
+
+    def allocate_mega_moe_buffer(self):
+        return allocate_ergo_mega_moe_buffer(self)
 
     def _allreduce_packed_shared_routed(
         self,
@@ -441,6 +480,15 @@ class ErgoMoEFeedForward(nn.Module):
             combine_input=self._finalize_routes(dispatch_output, routes)
         )
 
+    def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Expert ids as slots of this rank's experts.
+
+        Ids of other ranks' experts fall outside [0, n_local), which the finalize kernels
+        already treat as "not on this rank".
+        """
+        ids = topk_ids.to(torch.int32)
+        return ids - self.first_local_expert_id if self.keeps_global_expert_ids else ids
+
     def _finalize_routes(
         self, d_out: DispatchOutput, routes: CombineInput
     ) -> CombineInput:
@@ -449,7 +497,32 @@ class ErgoMoEFeedForward(nn.Module):
         ]
         if isinstance(routes, StandardCombineInput):
             local_topk = d_out.topk_output
-            local_ids = local_topk.topk_ids.to(torch.int32)
+            rows = routes.hidden_states
+            if (
+                _is_gfx95
+                and self.allreduce_ep
+                and routes.route_index is None
+                and rows.shape[1:] == (8, 8192)
+                and rows.dtype == torch.bfloat16
+                and rows.is_contiguous()
+                and scales.is_contiguous()
+            ):
+                # AITER retains global IDs. Already-local IDs (remote = -1)
+                # must index this rank's scale slice without another offset.
+                first_expert = (
+                    self.first_local_expert_id if self.keeps_global_expert_ids else 0
+                )
+                return StandardCombineInput(
+                    hidden_states=finalize_local_routes(
+                        rows,
+                        local_topk.topk_ids,
+                        local_topk.topk_weights,
+                        scales,
+                        first_expert,
+                        self.rms_norm_eps,
+                    )
+                )
+            local_ids = self._local_expert_ids(local_topk.topk_ids)
             if routes.route_index is not None:
                 return StandardCombineInput(
                     hidden_states=_ep.expert_rmsnorm_weighted_sum_indexed(
