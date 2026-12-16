@@ -43,21 +43,23 @@ RUN cargo install cargo-chef --locked --version ^0.1
 WORKDIR /work/sgl-router
 COPY sgl-router/Cargo.toml sgl-router/Cargo.lock ./
 COPY sgl-router/sgl-kv-indexer/Cargo.toml sgl-kv-indexer/Cargo.toml
+COPY sgl-router/sgl-kv-orchestrator/Cargo.toml sgl-kv-orchestrator/Cargo.toml
 # sglang-processor is a path dependency that inherits from the rust/ workspace manifest.
 COPY rust/Cargo.toml /work/rust/Cargo.toml
 COPY rust/sglang-api-types /work/rust/sglang-api-types
 COPY rust/sglang-processor/Cargo.toml /work/rust/sglang-processor/Cargo.toml
 # Stub a minimal src tree so cargo can see the workspace targets, then
 # prepare the chef recipe.
-RUN mkdir -p src sgl-kv-indexer/src/bin /work/rust/sglang-processor/src \
+RUN mkdir -p src sgl-kv-indexer/src/bin sgl-kv-orchestrator/src /work/rust/sglang-processor/src \
     && touch /work/rust/sglang-processor/src/lib.rs \
     && echo "fn main() {}" > src/main.rs \
     && echo "" > src/lib.rs \
     && echo "" > sgl-kv-indexer/src/lib.rs \
     && echo "fn main() {}" > sgl-kv-indexer/src/bin/kv-indexer-server.rs \
     && echo "fn main() {}" > sgl-kv-indexer/src/bin/kv-indexer-bridge.rs \
+    && echo "" > sgl-kv-orchestrator/src/lib.rs \
     && cargo chef prepare --recipe-path recipe.json \
-    && rm -rf src sgl-kv-indexer/src
+    && rm -rf src sgl-kv-indexer/src sgl-kv-orchestrator/src
 
 ######################## STAGE 2 — builder ##############################
 FROM rust:${RUST_VERSION}-${DEBIAN_VERSION} AS builder
@@ -83,6 +85,7 @@ ENV PCRE2_SYS_STATIC=1
 
 COPY --from=chef /work/sgl-router/recipe.json ./recipe.json
 COPY sgl-router/sgl-kv-indexer/Cargo.toml sgl-kv-indexer/Cargo.toml
+COPY sgl-router/sgl-kv-orchestrator/Cargo.toml sgl-kv-orchestrator/Cargo.toml
 # The recipe omits path dependencies outside this workspace, so cook against a
 # stub of sglang-processor; its real sources arrive with the router's below.
 COPY rust/Cargo.toml /work/rust/Cargo.toml
@@ -103,9 +106,11 @@ COPY sgl-router/sgl-kv-indexer/Cargo.toml sgl-kv-indexer/Cargo.toml
 COPY sgl-router/sgl-kv-indexer/build.rs sgl-kv-indexer/build.rs
 COPY sgl-router/sgl-kv-indexer/proto sgl-kv-indexer/proto
 COPY sgl-router/sgl-kv-indexer/src sgl-kv-indexer/src
+COPY sgl-router/sgl-kv-orchestrator/Cargo.toml sgl-kv-orchestrator/Cargo.toml
+COPY sgl-router/sgl-kv-orchestrator/src sgl-kv-orchestrator/src
 COPY rust/sglang-processor/src /work/rust/sglang-processor/src
 
-RUN touch sgl-kv-indexer/build.rs /work/rust/sglang-processor/src/lib.rs \
+RUN touch sgl-kv-indexer/build.rs sgl-kv-orchestrator/src/lib.rs /work/rust/sglang-processor/src/lib.rs \
     && cargo build --locked --release --bin sgl-router \
        ${CARGO_FEATURES:+--features "$CARGO_FEATURES"} \
     && strip target/release/sgl-router

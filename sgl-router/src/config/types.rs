@@ -330,6 +330,7 @@ pub struct ServerConfig {
     pub worker_auth: Option<HeaderValue>,
     /// `Authorization` required by Worker management mutation endpoints.
     pub worker_management_auth: Option<HeaderValue>,
+    pub orchestration: Option<crate::orchestration::OrchestrationConfig>,
 }
 
 impl ServerConfig {
@@ -363,6 +364,7 @@ impl Default for ServerConfig {
             termination_grace_secs: None,
             worker_auth: None,
             worker_management_auth: None,
+            orchestration: None,
         }
     }
 }
