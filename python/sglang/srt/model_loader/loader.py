@@ -486,6 +486,20 @@ class _FullWeightLoadValidatedModel(Protocol):
     def validate_loaded_weights(self) -> None: ...
 
 
+def _load_validated_weights(
+    model: nn.Module,
+    weights: Iterable[Tuple[str, torch.Tensor]],
+    *,
+    validate_complete: bool = True,
+) -> None:
+    validate = validate_complete and isinstance(model, _FullWeightLoadValidatedModel)
+    if validate:
+        model.begin_full_weight_load()
+    model.load_weights(weights)
+    if validate:
+        model.validate_loaded_weights()
+
+
 class DefaultModelLoader(BaseModelLoader):
     """Model loader that can load different file types from disk."""
 
@@ -1230,14 +1244,7 @@ class DefaultModelLoader(BaseModelLoader):
             )
 
         weights = monokernel_weights_iterator(model=model, weights=weights)
-        validate = validate_complete and isinstance(
-            model, _FullWeightLoadValidatedModel
-        )
-        if validate:
-            model.begin_full_weight_load()
-        model.load_weights(weights)
-        if validate:
-            model.validate_loaded_weights()
+        _load_validated_weights(model, weights, validate_complete=validate_complete)
         if (is_nvfp4_online or is_modelopt_fp4_online) and target_device.type == "cuda":
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
@@ -3220,7 +3227,7 @@ class BitsAndBytesModelLoader(BaseModelLoader):
             model_config.model_path, model_config.revision, pre_quant, load_8bit
         )
 
-        model.load_weights(qweight_iterator)
+        _load_validated_weights(model, qweight_iterator)
 
         current_platform.empty_cache()
 
@@ -3443,7 +3450,7 @@ class GGUFModelLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with target_device:
                 model = _initialize_model(model_config, self.load_config, quant_config)
-            model.load_weights(weights)
+            _load_validated_weights(model, weights)
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3789,7 +3796,7 @@ class RemoteModelLoader(BaseModelLoader):
 
         target_device = torch.device(device_config.device)
         with set_default_torch_dtype(model_config.dtype):
-            model.load_weights(self._get_weights_iterator_fs(client))
+            _load_validated_weights(model, self._get_weights_iterator_fs(client))
 
             for _, module in model.named_modules():
                 quant_method = getattr(module, "quant_method", None)
@@ -3859,7 +3866,7 @@ def load_model_with_cpu_quantization(
         )
 
         if not isinstance(self, DummyModelLoader):
-            model.load_weights(self._get_all_weights(model_config, model))
+            _load_validated_weights(model, self._get_all_weights(model_config, model))
 
         for _, module in model.named_modules():
             quant_method = getattr(module, "quant_method", None)
