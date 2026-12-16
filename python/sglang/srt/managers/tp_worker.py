@@ -223,6 +223,8 @@ class BaseTpWorker(ABC):
 
     def release_own_rank(self, serialized_named_tensors):
         """Load this rank's payload without opening its CUDA tensors, releasing each."""
+        # other devices' tensors are rebuilt, as deserialize_own_rank rebuilds them
+        monkey_patch_torch_reductions()
         return MultiprocessingSerializer.release(
             _own_rank_payload(serialized_named_tensors)
         )
