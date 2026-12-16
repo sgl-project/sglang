@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import _register_op, register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels.spec import CUDA_ONLY, KernelBackend, KernelSpec
 
 if TYPE_CHECKING:
     import torch
@@ -75,4 +75,13 @@ _register_op(
     "kvcache.store_fp4_index_k_cache",
     KernelBackend.TRITON,
     module="dsv4_fp4_index_k_cache",
+)
+
+register_kernel(
+    KernelSpec(
+        op="kvcache.transfer_page_runs",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.kvcache.page_runs:transfer_page_runs",
+        capabilities=CUDA_ONLY,
+    )
 )
