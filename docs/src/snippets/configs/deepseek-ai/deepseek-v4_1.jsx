@@ -27,6 +27,7 @@ export const config = {
   variants: [
     { id: "flash", label: "DeepSeek-V4.1-Flash" },
     { id: "flash-1017", label: "DeepSeek-V4.1-Flash-1017" },
+    { id: "flash-1214", label: "DeepSeek-V4.1-Flash-1214" },
   ],
   quantizations: [
     { id: "fp4", label: "FP4" },
@@ -44,6 +45,7 @@ export const config = {
   modelNames: {
     "flash|fp4": "deepseek-ai/DeepSeek-V4.1-Flash",
     "flash-1017|fp4": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "flash-1214|fp4": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
     "flash-1017|w8a8": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8",
   },
 
@@ -167,6 +169,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
     // validated on ROCm for this model yet.
     hicache: {
       excludesHw: ["mi355x"],
+      excludesPdModes: ["decode"],
       writePolicies: [
         { id: "auto",                    label: "Auto" },
         { id: "write_through",           label: "Write-through" },
@@ -664,6 +667,231 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
     },
     {
       match: { hw: "mi355x", variant: "flash-1017", quant: "fp4", strategy: "high-throughput", nodes: "single" },
+      nnodes: 1,
+      verified: false,
+      env: [
+        "SGLANG_USE_ROCM700A=0",
+        "TORCH_BLAS_PREFER_HIPBLASLT=1",
+        "SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=true",
+      ],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 2",
+        "--ep-size 1",
+        "--mem-fraction-static 0.85",
+        // DSpark with graphs up to the running-request cap: 47% more throughput
+        // than plain decode at 256 concurrent requests.
+        "--speculative-algorithm DSPARK",
+        "--speculative-dspark-block-size 5",
+        "--enforce-shared-experts-fusion",
+        "--fp8-gemm-backend aiter",
+        "--cuda-graph-max-bs-decode 128",
+        "--max-running-requests 128",
+        "--enable-decoder-swa-bounded-replay",
+        "--cuda-graph-backend-prefill disabled",
+        "--engram-config '{\"placement\": \"cpu\"}'",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+
+    // The 1214 recipes reuse the original recipes. The B300 cells are transcribed from
+    // runs on that hardware; GPU validation is pending on the others.
+    {
+      match: { hw: "gb300", variant: "flash-1214", quant: "fp4", strategy: "low-latency", nodes: "single" },
+      nnodes: 1,
+      verified: false,
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep-size 4",
+        // The derived value OOMs at 128K shapes while capturing the verify graphs.
+        "--mem-fraction-static 0.8",
+        "--speculative-algorithm DSPARK",
+        "--speculative-dspark-block-size 5",
+        // Decode CUDA graphs: the derived batch list does not fit here.
+        "--cuda-graph-max-bs-decode 64",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "gb300", variant: "flash-1214", quant: "fp4", strategy: "high-throughput", nodes: "single" },
+      nnodes: 1,
+      verified: false,
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep-size 4",
+        // No speculation: the DSpark step has a fixed cost over a plain decode
+        // step, so it stops paying for itself once the batch is large.
+        "--max-running-requests 256",
+        // Leave the backends alone — they resolve to dsv4 / flashinfer_mxfp4 /
+        // flashinfer_cutedsl. Overriding them is the usual cause of slow decode.
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "h200", variant: "flash-1214", quant: "fp4", strategy: "low-latency", nodes: "single" },
+      nnodes: 1,
+      verified: false,
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 8",
+        "--ep-size 8",
+        "--mem-fraction-static 0.8",
+        "--attention-backend dsv4",
+        "--moe-runner-backend flashinfer_mxfp4",
+        "--enable-decoder-swa-bounded-replay",
+        // Decode CUDA graphs: the derived batch list does not fit here.
+        "--cuda-graph-max-bs-decode 64",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "h200", variant: "flash-1214", quant: "fp4", strategy: "high-throughput", nodes: "single" },
+      nnodes: 1,
+      verified: false,
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 8",
+        "--ep-size 8",
+        "--mem-fraction-static 0.8",
+        "--attention-backend dsv4",
+        "--moe-runner-backend flashinfer_mxfp4",
+        "--max-running-requests 256",
+        // Decode CUDA graphs: the derived batch list does not fit here.
+        "--cuda-graph-max-bs-decode 64",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "b200", variant: "flash-1214", quant: "fp4", strategy: "low-latency", nodes: "single" },
+      nnodes: 1,
+      verified: false,
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep-size 4",
+        "--mem-fraction-static 0.8",
+        "--speculative-algorithm DSPARK",
+        "--speculative-dspark-block-size 5",
+        // Decode CUDA graphs: the derived batch list does not fit here.
+        "--cuda-graph-max-bs-decode 64",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "b200", variant: "flash-1214", quant: "fp4", strategy: "high-throughput", nodes: "single" },
+      nnodes: 1,
+      verified: false,
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep-size 4",
+        "--max-running-requests 256",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "b300", variant: "flash-1214", quant: "fp4", strategy: "low-latency", nodes: "single" },
+      nnodes: 1,
+      verified: true,
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep-size 4",
+        "--mem-fraction-static 0.8",
+        "--speculative-algorithm DSPARK",
+        "--speculative-dspark-block-size 5",
+        // Decode CUDA graphs: the derived batch list does not fit here.
+        "--cuda-graph-max-bs-decode 64",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "b300", variant: "flash-1214", quant: "fp4", strategy: "high-throughput", nodes: "single" },
+      nnodes: 1,
+      verified: true,
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 4",
+        "--ep-size 4",
+        "--max-running-requests 256",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "mi355x", variant: "flash-1214", quant: "fp4", strategy: "low-latency", nodes: "single" },
+      nnodes: 1,
+      verified: false,
+      env: [
+        "SGLANG_USE_ROCM700A=0",
+        "TORCH_BLAS_PREFER_HIPBLASLT=1",
+        "SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL=true",
+      ],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--tp 2",
+        "--ep-size 1",
+        "--mem-fraction-static 0.85",
+        "--speculative-algorithm DSPARK",
+        "--speculative-dspark-block-size 5",
+        // Fuses the shared expert into the routed MoE launch, which is worth more
+        // at TP2 than TP4: the same fused GEMM covers twice the experts per rank.
+        "--enforce-shared-experts-fusion",
+        // The one backend worth naming on gfx950: aiter's fp8 GEMM beats what the
+        // automatic selection resolves to for this model's 32-wide ue8m0 blocks.
+        "--fp8-gemm-backend aiter",
+        // Decode CUDA graphs: the derived batch list does not fit here; a cap of 64
+        // fits and keeps 64-request decode batches on the graph.
+        "--cuda-graph-max-bs-decode 64",
+        "--enable-decoder-swa-bounded-replay",
+        "--cuda-graph-backend-prefill disabled",
+        "--engram-config '{\"placement\": \"cpu\"}'",
+        "--reasoning-parser auto",
+        "--tool-call-parser auto",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "mi355x", variant: "flash-1214", quant: "fp4", strategy: "high-throughput", nodes: "single" },
       nnodes: 1,
       verified: false,
       env: [

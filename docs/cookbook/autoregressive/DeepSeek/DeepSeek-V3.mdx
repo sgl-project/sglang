@@ -3,8 +3,10 @@ title: "DeepSeek-V3"
 metatags:
     description: "Deploy DeepSeek-V3 MoE model with SGLang - efficient architecture with strong reasoning, coding, and tool-augmented capabilities."
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## 1. Model Introduction
 
