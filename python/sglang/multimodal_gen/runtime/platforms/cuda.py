@@ -1010,19 +1010,29 @@ class NvmlCudaPlatform(CudaPlatformBase):
     @classmethod
     def get_available_gpu_memory_without_context(cls, device_id: int = 0) -> float:
         # NVML reads the driver's count, so asking creates no CUDA context
-        # (about 0.5 GiB per GPU) in this process.
-        try:
-            free_bytes = cls._get_nvml_free_memory(device_id)
-        except pynvml.NVMLError:
-            # e.g. integrated GPUs report no memory info through NVML
-            return super().get_available_gpu_memory_without_context(device_id)
-        return free_bytes / (1 << 30)
+        # (about 0.5 GiB per GPU) in this process. Integrated GPUs share host
+        # memory and MIG slices are not the whole GPU; both keep the CUDA query.
+        if not _device_is_integrated(device_id):
+            try:
+                free_bytes = cls._get_nvml_free_memory(device_id)
+            except pynvml.NVMLError:
+                free_bytes = None
+            if free_bytes is not None:
+                return free_bytes / (1 << 30)
+        return super().get_available_gpu_memory_without_context(device_id)
 
     @classmethod
     @with_nvml_context
-    def _get_nvml_free_memory(cls, device_id: int) -> int:
-        physical_device_id = device_id_to_physical_device_id(device_id)
-        handle = pynvml.nvmlDeviceGetHandleByIndex(physical_device_id)
+    def _get_nvml_free_memory(cls, device_id: int) -> int | None:
+        # Match by UUID: CUDA and NVML can number devices differently.
+        uuid = torch.cuda.get_device_properties(device_id).uuid
+        handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{uuid}")
+        try:
+            mig_mode = pynvml.nvmlDeviceGetMigMode(handle)[0]
+        except pynvml.NVMLError_NotSupported:
+            mig_mode = None
+        if mig_mode == pynvml.NVML_DEVICE_MIG_ENABLE:
+            return None
         return int(pynvml.nvmlDeviceGetMemoryInfo(handle).free)
 
     @classmethod

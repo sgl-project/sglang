@@ -1196,11 +1196,15 @@ class ServerArgsAutoTuner:
 
     def _local_device_ids(self) -> range:
         args = self.server_args
-        # num_gpus is the total across nodes; probe only this node's GPUs.
-        return range(
-            args.base_gpu_id,
-            args.base_gpu_id + max(1, args.num_gpus // max(1, args.nnodes)),
+        # The GPUs launch_server gives this node's workers: a monolithic server
+        # starts at GPU 0, a stage or disaggregated role at base_gpu_id.
+        first = (
+            args.base_gpu_id
+            if args.stage_role or args.disagg_role != RoleType.MONOLITHIC
+            else 0
         )
+        # num_gpus is the total across nodes; probe only this node's GPUs.
+        return range(first, first + max(1, args.num_gpus // max(1, args.nnodes)))
 
     def _get_min_available_device_memory_gb(
         self, *, without_context: bool = False
