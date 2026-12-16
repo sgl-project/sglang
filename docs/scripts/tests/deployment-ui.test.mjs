@@ -146,6 +146,10 @@ test("Deployment and Playground makeStyles enforce neutral dark palette, aligned
     assert.equal(pg.select.maxWidth, "100%");
     assert.equal(pg.select.boxSizing, "border-box");
     assert.equal(pg.select.textOverflow, "ellipsis");
+    assert.equal(pg.baseStrip.alignItems, "flex-start");
+    assert.equal(pg.baseStripLabel.minHeight, "24px");
+    assert.equal(pg.baseStripSummary.display, "inline-flex");
+    assert.equal(pg.baseStripSummary.alignItems, "center");
     assert.equal(pg.baseStripTokens.display, "inline-flex");
     assert.equal(pg.primaryBtn.background, s.primaryBtn.background);
 
