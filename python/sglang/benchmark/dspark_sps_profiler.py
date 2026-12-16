@@ -36,6 +36,7 @@ try:
         should_skip_due_to_max_running_requests,
         should_skip_due_to_token_capacity,
     )
+    from sglang.benchmark.traffic_requests import get_server_info
     from sglang.benchmark.utils import get_tokenizer
     from sglang.srt.speculative.dspark_components.dspark_sps import (
         SpsAdditiveCostTable,
@@ -57,6 +58,7 @@ except ImportError as exc:
     load_sps_table_from_path = _table_module.load_sps_table_from_path
     profile_sps_table = _table_module.profile_sps_table
     DEFAULT_TIMEOUT = 60
+    get_server_info = None
     get_tokenizer = None
     should_skip_due_to_max_running_requests = None
     should_skip_due_to_token_capacity = None
@@ -427,9 +429,7 @@ def fetch_server_context(
     admin_api_key: Optional[str] = None,
     load_url: Optional[str] = None,
 ) -> ServerContext:
-    response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
-    response.raise_for_status()
-    info = response.json()
+    info = get_server_info(base_url, timeout=DEFAULT_TIMEOUT)
 
     speculative_algorithm = info.get("speculative_algorithm")
     if speculative_algorithm not in PROFILED_ALGORITHMS:
@@ -896,9 +896,8 @@ def set_forced_budget_frac(
 
 
 def fetch_rank_rows(*, base_url: str) -> list[list[SpsRow]]:
-    response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
-    response.raise_for_status()
-    internal_states = response.json().get("internal_states") or []
+    server_info = get_server_info(base_url, timeout=DEFAULT_TIMEOUT)
+    internal_states = server_info.get("internal_states") or []
     rank_rows: list[list[SpsRow]] = []
     for state in internal_states:
         payload = state.get(INFO_RECORD_PAYLOAD_KEY) or {}

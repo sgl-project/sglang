@@ -148,13 +148,28 @@ from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 logger = logging.getLogger(__name__)
 
 
-def _should_elide_dsa_index_k(*, is_draft_worker: bool) -> bool:
+def _should_elide_dsa_index_k(
+    *, is_draft_worker: bool, kv_cache_dtype: torch.dtype | None = None
+) -> bool:
     """Shared-topk layers get a 0-row index-K buffer; HiCache and PD must skip those entries."""
     memory_config = get_memory()
-    # Ascend PD slices the KV list positionally (index-K rides in it, not in
-    # StateType.DSA), so a compact layout would mis-slice PP>1 against PP=1.
-    if _is_npu and get_disagg().disaggregation_mode != "null":
-        return False
+    # Both PD peers use the same owners even when only decode enables offload.
+    if _is_npu and (disagg := get_disagg()).disaggregation_mode != "null":
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        parallel = get_parallel()
+        # Mooncake pairs each stage's packed KV, index keys and scales by global layer ID.
+        if parallel.pp_size != 1 and not (
+            disagg.disaggregation_mode == "prefill"
+            and disagg.disaggregation_transfer_backend == "mooncake"
+        ):
+            return False
+        if not (
+            kv_cache_dtype == torch.float8_e4m3fn
+            and is_npu_arch35()
+            and parallel.attn_dcp_size == 1
+        ):
+            return False
     # The NPU HiCache host pool has no compact index-K layout.
     if _is_npu and memory_config.enable_hierarchical_cache:
         return False
@@ -1103,7 +1118,7 @@ class KVCacheConfigurator:
                 "out-of-tree platform declaring prefill_only_noop_kv_pool) with the FA "
                 "(fa3/fa4) prefill backend, --is-embedding, --chunked-prefill-size=-1, "
                 "--disable-radix-cache, no context-parallel attention, no HiSparse, "
-                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16}."
+                "and --kv-cache-dtype not in {nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
             )
         return _InitializedPools(
             req_to_token_pool=req_to_token_pool,
@@ -1124,13 +1139,15 @@ class KVCacheConfigurator:
                 "The unified target storage plan must declare the draft payload "
                 "before the draft runner binds its KV views."
             )
+        from sglang.srt.mem_cache.kv.decl import StateGeometry
+
         # The draft's resolved dtype must match its region, which can differ
         # from the target's rows. Compare logical KV dtypes, not their storage:
         # every fp8 flavor is stored as uint8.
-        for host in placement.hosts():
-            if placement.host_kind(host).family != "dense":
+        for part in placement.parts.values():
+            if isinstance(part.geometry, StateGeometry):
                 continue
-            region_kv_dtype = placement.region(host).resolved_kv_dtype()
+            region_kv_dtype = part.geometry.kv_cache_dtype
             if self.kv_cache_dtype != region_kv_dtype:
                 raise ValueError(
                     f"Fused draft KV: the draft resolved its KV cache dtype to "
@@ -1603,13 +1620,13 @@ class KVCacheConfigurator:
         An empty decision means this worker has no target-owned draft storage.
         Invalid declarations are reported before the unified arena is built.
         """
-        from sglang.srt.mem_cache.kv.layout.base import _store_dtype_for
         from sglang.srt.mem_cache.layout.fused_draft import (
             FusedDraftDecision,
             draft_kv_profile,
             place_fused_draft,
             window_sharing_refusal,
         )
+        from sglang.srt.mem_cache.layout.token_major import store_dtype_for
 
         aux = self.spec_aux_config
         host_has_fusable_full_pool = (
@@ -1695,7 +1712,7 @@ class KVCacheConfigurator:
         resolves_auto = (
             draft_kv_cache_dtype if draft_kv_cache_dtype is not None else kv_cache_dtype
         ) == "auto"
-        _, region_kv_dtype = configure_kv_cache_dtype(
+        region_kv_label, region_kv_dtype = configure_kv_cache_dtype(
             server_args_kv_cache_dtype=kv_cache_dtype,
             quant_config=(
                 _draft_quant_config(aux.draft_model_config) if resolves_auto else None
@@ -1707,12 +1724,21 @@ class KVCacheConfigurator:
             speculative_draft_kv_cache_dtype=draft_kv_cache_dtype,
             model_config=aux.draft_model_config,
         )
+        if region_kv_label == "mxfp8":
+            # A draft region stores no block scales, and a draft view reads none.
+            return FusedDraftDecision(
+                declined=(
+                    "the draft would store its KV cache as mxfp8, which a fused draft "
+                    "region does not hold; pass --speculative-draft-kv-cache-dtype "
+                    "bf16 or fp8_e4m3"
+                )
+            )
         ctx = self._placement_context()
         decision = place_fused_draft(
             profile=profile,
             num_runners=num_runners,
             ctx=ctx,
-            store_dtype=_store_dtype_for(region_kv_dtype),
+            store_dtype=store_dtype_for(region_kv_dtype),
             kv_dtype=region_kv_dtype,
         )
 
@@ -1773,8 +1799,7 @@ class KVCacheConfigurator:
         placement = self._fused_draft_decision().placement
         if placement is None:
             return None
-        region = placement.region(sub_pool_name)
-        if region is None:
+        if sub_pool_name not in placement.parts:
             return None
         plan = plan_kv_storage(
             self._kv_layer_decls(), page_size=self.page_size, fused_draft=placement
@@ -1795,6 +1820,7 @@ class KVCacheConfigurator:
     def _fused_draft_for_pool_factory(self, decision):
         """The placement a pool factory is handed. It logs the decision it
         returns, so the boot log shows whether fusion engaged or why not."""
+        from sglang.srt.mem_cache.layout.fused_draft import describe_draft_parts
 
         if decision.placement is None:
             if decision.declined is not None:
@@ -1810,9 +1836,10 @@ class KVCacheConfigurator:
         for host in placement.hosts():
             logger.info(
                 "[unified-memory-pool] %s",
-                placement.host_kind(host).describe(
-                    region=placement.region(host),
-                    lanes=[
+                describe_draft_parts(
+                    host,
+                    placement.parts[host],
+                    [
                         tuple(placement.lanes_for(r, host))
                         for r in range(len(placement.runners))
                     ],
@@ -1863,7 +1890,7 @@ class KVCacheConfigurator:
                 "prefill_only_noop_kv_pool) with the FA (fa3/fa4) prefill backend, "
                 "--is-embedding, --chunked-prefill-size=-1, --disable-radix-cache, no "
                 "context-parallel attention, no HiSparse, and --kv-cache-dtype not in "
-                "{nvfp4, fp4_mx_block16}."
+                "{nvfp4, fp4_mx_block16, fp4_e4m3_block16}."
             )
 
     def _req_pool_rows(self, max_running_requests: int) -> int:
@@ -2658,7 +2685,7 @@ class KVCacheConfigurator:
         # Shared layers never access the indexer; pool sizing uses the same gate
         # so the saved indexer memory can be used for additional KV tokens.
         use_compact_indexer_layout = is_dsa_model and _should_elide_dsa_index_k(
-            is_draft_worker=self.is_draft_worker
+            is_draft_worker=self.is_draft_worker, kv_cache_dtype=self.kv_cache_dtype
         )
         indexer_layer_ids = None
         if use_compact_indexer_layout:
@@ -2702,14 +2729,29 @@ class KVCacheConfigurator:
             )
         main_kv_packed = kv_capability is not None and kv_capability.main_kv_packed
         if main_kv_packed and envs.SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD.get():
-            # The sparse KV offload reads the main KV as separate unquantized
-            # latent and rope buffers; it has no packed-record path.
-            requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
-            raise ValueError(
-                f"--kv-cache-dtype {requested} stores the DSA MLA KV as a packed "
-                "quantized record, which SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD "
-                "cannot read. Disable it or use --kv-cache-dtype bf16."
+            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.config import (
+                get_sparse_kv_offload_mode,
             )
+
+            sparse_kv_offload_mode = get_sparse_kv_offload_mode(
+                model_config=self.model_config,
+                use_mla_backend=self.use_mla_backend,
+                is_draft_worker=self.is_draft_worker,
+            )
+            # Fused PD prefill and draft workers keep full FP8 KV (mode None).
+            # Legacy offload requires separate unquantized KV buffers.
+            if (
+                self.kv_cache_dtype != torch.float8_e4m3fn
+                or sparse_kv_offload_mode == "legacy"
+            ):
+                requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
+                raise ValueError(
+                    f"--kv-cache-dtype {requested} stores the DSA MLA KV as a "
+                    "packed quantized record. SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD "
+                    "supports only the arch35 fp8_e4m3 KV record with fused "
+                    "LIM/Copy-SFA; disable sparse KV offload or use "
+                    "--kv-cache-dtype bf16."
+                )
         if (
             main_kv_packed
             and self.kv_cache_dtype == torch.int8
@@ -2858,6 +2900,12 @@ class KVCacheConfigurator:
         skip_kv_layers = dsa_shared_kv_layer_flags(self)
         if skip_kv_layers is not None:
             pool_kwargs["skip_kv_layers"] = skip_kv_layers
+        if self.post_capture_kv_active:
+            if PoolCls is not dsa_pool_class:
+                raise ValueError(
+                    f"Post-capture KV sizing does not support {PoolCls.__name__}."
+                )
+            pool_kwargs["post_capture_active"] = True
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -2972,6 +3020,13 @@ class KVCacheConfigurator:
             mla_pool_class = PageInterleaveMLATokenToKVPool
             mla_pool_kwargs["shard_spec"] = self.kv_shard_spec
             mla_pool_kwargs["shard_group"] = self.kv_shard_group
+        if self.post_capture_kv_active:
+            if mla_pool_class is not MLATokenToKVPool:
+                raise ValueError(
+                    "Post-capture KV sizing does not support "
+                    f"{mla_pool_class.__name__}."
+                )
+            mla_pool_kwargs["post_capture_active"] = True
         token_to_kv_pool = mla_pool_class(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -4108,7 +4163,7 @@ class KVCacheConfigurator:
             sized = size_plan(
                 self._unified_plan,
                 msgspec.structs.replace(
-                    inp, max_total_tokens=full, max_running_requests=running
+                    inp, max_total_tokens=full, running_cap=running
                 ),
                 frozen=frozen,
             )

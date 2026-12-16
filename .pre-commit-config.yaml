@@ -151,6 +151,12 @@ repos:
         language: system
         files: ^(test/registered/.*\.py|scripts/ci/.*|\.github/(workflows|actions)/.*)$
         pass_filenames: false
+      - id: check-test-constructor-bypass
+        name: reject new constructor bypasses (X.__new__) in tests
+        entry: python3 scripts/lint/check_test_constructor_bypass.py
+        language: system
+        files: ^(test/registered/.*\.py|python/sglang/test/.*\.py|scripts/lint/check_test_constructor_bypass\.py)$
+        pass_filenames: false
       - id: check-no-registered-tests-in-package
         name: reject CI-registered tests inside the sglang package
         entry: python3 scripts/lint/check_no_registered_tests_in_package.py
@@ -182,7 +188,7 @@ repos:
         # non-default features, so `--workspace` alone never compiles them. protoc
         # is not required: the shared protocol crate falls back to a vendored binary.
         # sglang-server uses Linux-only APIs and nothing depends on it, so macOS skips it.
-        entry: bash -c 'cd rust && EXCLUDE=; [ "$(uname)" = Darwin ] && EXCLUDE="--exclude sglang-server"; cargo clippy --workspace $EXCLUDE --fix --allow-dirty --allow-staged && cargo clippy --workspace $EXCLUDE -- -D warnings && cargo clippy -p sglang-mm --features python,parallel --lib -- -D warnings && cargo clippy --manifest-path sglang-radix-tree/Cargo.toml --all-targets --no-default-features --features tch/doc-only -- -D warnings'
+        entry: bash -c 'cd rust && EXCLUDE=; [ "$(uname)" = Darwin ] && EXCLUDE="--exclude sglang-server"; cargo clippy --workspace $EXCLUDE --fix --allow-dirty --allow-staged && cargo clippy --workspace $EXCLUDE -- -D warnings && cargo clippy -p sglang-mm --features python,parallel --lib -- -D warnings && cargo clippy --manifest-path sglang-radix-tree/Cargo.toml --locked --all-targets --no-default-features --features tch/doc-only -- -D warnings'
         language: system
         files: ^(rust/.*\.(rs|toml)|proto/.*\.(rs|proto|toml))$
         pass_filenames: false
