@@ -1810,30 +1810,55 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             arch, ServerArgs(model_path="dummy", **invalid), config
                         )
 
-    def test_exaone4_without_sliding_layers_keeps_the_requested_backend(self):
-        """An EXAONE 4.0 checkpoint whose layers are all full attention is not
-        held to the backends that sliding-window layers need."""
+    def test_exaone4_backend_rules_follow_the_sliding_layers(self):
+        """Sliding-window layers restrict the EXAONE 4.0 attention backend. A
+        checkpoint without them accepts any backend, and its default backend
+        is the same as for a checkpoint with them."""
         full_only = {
             "sliding_window": None,
             "sliding_window_pattern": None,
             "layer_types": ["full_attention", "full_attention"],
         }
         mixed = dict(full_only, layer_types=["sliding_attention", "full_attention"])
-        with override_platform(is_cuda=True, is_sm100=False, device_sm=90):
-            for config, backend, declares in (
-                (full_only, "flashinfer", False),
-                (full_only, None, False),
-                (mixed, None, True),
+        for device_sm, default_backend in (
+            (80, "fa3"),
+            (90, "fa3"),
+            (100, "trtllm_mha"),
+            (120, "triton"),
+        ):
+            with override_platform(
+                is_cuda=True,
+                is_hip=False,
+                is_sail=False,
+                is_sm100=device_sm == 100,
+                is_hopper_with_cuda_12_3=device_sm == 90,
+                device_sm=device_sm,
             ):
-                with self.subTest(config=config, backend=backend):
+                for name, config in (("full_only", full_only), ("mixed", mixed)):
+                    with self.subTest(device_sm=device_sm, config=name):
+                        sa = self._construct(
+                            "Exaone4ForCausalLM", "exaone4", config_extra=config
+                        )
+                        self.assertEqual(
+                            self._resolved(sa, "attention_backend"), default_backend
+                        )
+                with self.subTest(device_sm=device_sm, requested="flashinfer"):
                     sa = self._construct(
                         "Exaone4ForCausalLM",
                         "exaone4",
-                        config_extra=config,
-                        attention_backend=backend,
+                        config_extra=full_only,
+                        attention_backend="flashinfer",
                     )
-                    sources = [source for source, _ in sa._resolved_overrides]
-                    self.assertEqual("_exaone_overrides" in sources, declares)
+                    self.assertEqual(
+                        self._resolved(sa, "attention_backend"), "flashinfer"
+                    )
+                    with self.assertRaisesRegex(AssertionError, "is required for"):
+                        self._construct(
+                            "Exaone4ForCausalLM",
+                            "exaone4",
+                            config_extra=mixed,
+                            attention_backend="flashinfer",
+                        )
 
 
 class TestDeclarationValidation(CustomTestCase):
