@@ -57,9 +57,11 @@ class InternS1_1ImageProcessor(QwenVLImageProcessor):
         rid = getattr(request_obj, "rid", "anonymous_rid")
 
         video_metadata = None
-        decodes_videos = bool(base_output.videos) and not isinstance(
-            base_output.videos[0], dict
-        )
+        videos = base_output.videos or []
+        precomputed = sum(isinstance(video, dict) for video in videos)
+        if 0 < precomputed < len(videos):
+            raise ValueError("Cannot mix precomputed and raw videos in one request")
+        decodes_videos = bool(videos) and not precomputed
         async with (
             self._hold_decode_slot(base_output) if decodes_videos else nullcontext()
         ):

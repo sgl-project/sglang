@@ -234,9 +234,17 @@ def _resize_frames(video, size, retry_on_cpu_after_gpu_oom, **resize_kwargs):
     def run():
         if video.device.type == "cpu" or video.shape[0] <= _GPU_RESIZE_CHUNK_FRAMES:
             return resize(video)
-        return torch.cat(
-            [resize(frames) for frames in video.split(_GPU_RESIZE_CHUNK_FRAMES)]
-        )
+        chunks = iter(video.split(_GPU_RESIZE_CHUNK_FRAMES))
+        first = resize(next(chunks))
+        output = first.new_empty((video.shape[0], *first.shape[1:]))
+        offset = first.shape[0]
+        output[:offset].copy_(first)
+        del first
+        for frames in chunks:
+            end = offset + frames.shape[0]
+            output[offset:end].copy_(resize(frames))
+            offset = end
+        return output
 
     def run_on_cpu():
         return torchvision.transforms.functional.resize(

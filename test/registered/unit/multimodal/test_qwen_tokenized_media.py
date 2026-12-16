@@ -929,6 +929,26 @@ class TestQwenTokenizedMedia(CustomTestCase):
         decode.assert_not_called()
         self.assertEqual(seen, {"videos": [precomputed], "slot_held": False})
 
+    def test_interns1pro_rejects_mixed_videos_in_either_order(self):
+        processor = self._legacy_processor(InternS1_1ImageProcessor, mm_decode_slots=1)
+        precomputed = {"format": "processor_output"}
+        raw = object()
+        for videos in ([precomputed, raw], [raw, precomputed]):
+            loaded = SimpleNamespace(videos=videos, input_ids=None)
+            with (
+                self.subTest(precomputed_first=videos[0] is precomputed),
+                patch.object(processor, "load_mm_data", AsyncMock(return_value=loaded)),
+                patch.object(processor, "_preprocess_videos", AsyncMock()) as decode,
+                self.assertRaisesRegex(ValueError, "Cannot mix precomputed and raw"),
+            ):
+                asyncio.run(
+                    processor.process_mm_data_async(
+                        [], "", SimpleNamespace(video_data=videos, audio_data=None)
+                    )
+                )
+            decode.assert_not_called()
+            self.assertFalse(processor.media_decode_slots.locked())
+
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))
         actual_items, expected_items = actual.pop("mm_items"), expected.pop("mm_items")
