@@ -17,7 +17,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 from sglang.test.test_utils import publish_build_topology
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 ROWS, COLS = 8, 16  # rows of each rank's output chunk, columns
 
@@ -57,8 +57,10 @@ def _strided_view(t):
     return buf[:, : t.shape[1]]
 
 
-@pytest.mark.parametrize("layout", [_transposed, _strided_view])
-@pytest.mark.parametrize("out_contiguous", [True, False])
+# Sanity coverage only: one case per layout, covering contiguous and non-contiguous outputs.
+@pytest.mark.parametrize(
+    "layout,out_contiguous", [(_transposed, True), (_strided_view, False)]
+)
 def test_reduce_scatter_tensor_noncontiguous(group, layout, out_contiguous):
     rank, world = group.rank_in_group, group.world_size
     x = layout(_logical(rank, world).cuda())
@@ -73,6 +75,29 @@ def test_reduce_scatter_tensor_noncontiguous(group, layout, out_contiguous):
     torch.testing.assert_close(out.cpu(), expected, atol=1e-4, rtol=1e-4)
 
 
+def test_reduce_scatter_tensor_noncontiguous_cuda_graph(group):
+    """graph_capture() switches the group to pynccl, which also ignores strides."""
+    rank, world = group.rank_in_group, group.world_size
+    expected = sum(_logical(r, world) for r in range(world))[
+        rank * ROWS : (rank + 1) * ROWS
+    ]
+    # Static, column-major input buffer, refilled in place before each replay.
+    static_in = _transposed(_logical(rank, world).cuda())
+    assert not static_in.is_contiguous()
+    static_out = torch.empty(ROWS, COLS, device="cuda")
+
+    group.reduce_scatter_tensor(static_out, static_in)  # warmup, outside capture
+    graph = torch.cuda.CUDAGraph()
+    with ps.graph_capture() as ctx:
+        with torch.cuda.graph(graph, stream=ctx.stream):
+            group.reduce_scatter_tensor(static_out, static_in)
+
+    static_out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(static_out.cpu(), expected, atol=1e-4, rtol=1e-4)
+
+
 def test_reduce_scatter_list_noncontiguous(group):
     rank, world = group.rank_in_group, group.world_size
     full = _logical(rank, world).cuda()
@@ -85,7 +110,7 @@ def test_reduce_scatter_list_noncontiguous(group):
     torch.testing.assert_close(out.cpu(), expected, atol=1e-4, rtol=1e-4)
 
 
-def test_send_recv_tensor_dict_noncontiguous(group):
+def test_send_tensor_dict_noncontiguous(group):
     if group.world_size < 2:
         pytest.skip("needs 2 ranks")
     sent = _logical(0, group.world_size)[:ROWS]

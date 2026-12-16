@@ -1245,32 +1245,33 @@ class GroupCoordinator:
         output: torch.Tensor,
         input: torch.Tensor,
     ) -> torch.Tensor:
+        # PyTorch assumes contiguous tensors: ProcessGroupNCCL2 fails on non-contiguous
+        # ones, ProcessGroupNCCL returns wrong results; pynccl ignores strides too.
+        # See https://github.com/pytorch/pytorch/issues/209788
+        out_c = (
+            output
+            if output.is_contiguous()
+            else torch.empty_like(output, memory_format=torch.contiguous_format)
+        )
+        input = input.contiguous()
+
         pynccl_comm = self.get_available_pynccl_comm()
         if pynccl_comm is not None and (
             not pynccl_comm.disabled or self.is_symmetric_memory_enabled()
         ):
             self.debug_check_symmetric_mempool(
-                self, {"output": output, "input": input}, "reduce_scatter_tensor"
+                self, {"output": out_c, "input": input}, "reduce_scatter_tensor"
             )
             with pynccl_comm.change_state(enable=True):
-                pynccl_comm.reduce_scatter(output, input)
+                pynccl_comm.reduce_scatter(out_c, input)
         elif _is_cpu and is_shm_available(
             input.dtype, self.world_size, self.local_size
         ):
-            torch.ops.sgl_kernel.shm_reduce_scatter_tensor(output, input, REDUCE_OP_SUM)
+            torch.ops.sgl_kernel.shm_reduce_scatter_tensor(out_c, input, REDUCE_OP_SUM)
         else:
-            # The torch NCCL process groups require contiguous tensors: the legacy
-            # ProcessGroupNCCL ignores strides and silently returns wrong values for a
-            # non-contiguous input, ProcessGroupNCCL2 raises.
-            # See https://github.com/pytorch/pytorch/issues/209788
-            out_c = (
-                output
-                if output.is_contiguous()
-                else torch.empty_like(output, memory_format=torch.contiguous_format)
-            )
-            reduce_scatter_single(out_c, input.contiguous(), group=self.device_group)
-            if out_c is not output:
-                output.copy_(out_c)
+            reduce_scatter_single(out_c, input, group=self.device_group)
+        if out_c is not output:
+            output.copy_(out_c)
         return output
 
     def reduce_scatter_tensor(self, output: torch.Tensor, input: torch.Tensor):
