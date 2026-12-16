@@ -22,7 +22,7 @@ from sglang.test.test_utils import (
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=91, stage="base-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=106, stage="base-a", runner_config="1-gpu-small")
 # backend-specific: SAIL DFLASH verification kernels, decode graphs, and sampling masks.
 register_ppu_ci(est_time=450, suite="extra-test-1-gpu-ppu")
 
@@ -74,7 +74,11 @@ class TestBasicSanityDFlash(
                 "--enable-metrics",
                 "--cuda-graph-backend-prefill=disabled",
             ],
-            env={"SGLANG_ENABLE_METRICS_DEVICE_TIMER": "1"},
+            env={
+                "SGLANG_ENABLE_METRICS_DEVICE_TIMER": "1",
+                # The DFlash draft derives a shorter context than the target.
+                "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1",
+            },
         )
 
     @classmethod
