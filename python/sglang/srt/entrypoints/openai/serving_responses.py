@@ -2636,8 +2636,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                 msg.get("reasoning_content") or msg.get("tool_calls") for msg in turns
             )
 
-        def _flush_trailing_instruction() -> None:
-            """Place an instruction that arrives after the last user turn.
+        def _flush_instruction() -> None:
+            """Place a pending instruction that arrives after the last user turn
+            (either trailing or before the next assistant turn on replay).
 
             A user turn keeps the generation marker the encoder writes for the answer
             that follows it, and folds into the user turn before it so no template
@@ -2697,9 +2698,9 @@ class OpenAIServingResponses(OpenAIServingChat):
                     content = _append_user_message(_take_pending(), m.get("content"))
                     _append_to_prev_or_new_user(content, m)
                     continue
-                _flush_pending_to_prev_or_new()
+                _flush_instruction()
                 other_msgs.append(m)
-        _flush_trailing_instruction()
+        _flush_instruction()
         if system_chunks:
             return [
                 {"role": "system", "content": "\n\n".join(system_chunks)}

@@ -2076,6 +2076,37 @@ def test_late_instruction_after_tool_result_keeps_the_dsv32_prefix():
         )
     assert "thinking about results" in render(after, "thinking")
 
+    # Replaying the next tool turn must keep that earlier developer update as a
+    # system message so the first call's reasoning and prefix stay intact.
+    next_turn = update + [
+        {
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "thinking about next step"}],
+        },
+        {"type": "function_call", "call_id": "c2", "name": "pwd", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "c2", "output": "/tmp"},
+    ]
+    replayed = messages_with(next_turn)
+    assert [m["role"] for m in replayed] == [
+        "system",
+        "user",
+        "assistant",
+        "tool",
+        "system",
+        "assistant",
+        "tool",
+    ]
+    for mode, marker in (
+        ("thinking", encoding_dsv32.thinking_start_token),
+        ("chat", encoding_dsv32.thinking_end_token),
+    ):
+        turn1, turn2 = render(after, mode), render(replayed, mode)
+        assert turn2.startswith(turn1)
+        assert turn2.endswith(f"</function_results>\n\n{marker}")
+    replayed_thinking = render(replayed, "thinking")
+    assert "thinking about results" in replayed_thinking
+    assert "thinking about next step" in replayed_thinking
+
 
 def test_late_instruction_after_a_plain_reply_keeps_the_generation_marker():
     """A plain assistant reply is invalid past the dsv32 thinking boundary: the encoder
