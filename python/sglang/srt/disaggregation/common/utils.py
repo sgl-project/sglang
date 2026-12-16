@@ -124,8 +124,20 @@ class AuxDataCodec:
     @staticmethod
     def deserialize_data_to_buffer(kv_args, buffer_index, aux_index, data):
         """Deserialize bytes into target memory buffer."""
+        if not (0 <= buffer_index < len(kv_args.aux_data_ptrs)):
+            raise ValueError(
+                f"Metadata buffer index {buffer_index} out of range for "
+                f"{len(kv_args.aux_data_ptrs)} local buffers: the peer has "
+                "a different metadata buffer layout."
+            )
         dst_aux_ptr = kv_args.aux_data_ptrs[buffer_index]
         item_len = kv_args.aux_item_lens[buffer_index]
+        if len(data) > item_len:
+            raise ValueError(
+                f"Metadata item of {len(data)} bytes does not fit buffer "
+                f"{buffer_index}, whose items are {item_len} bytes: the peer has "
+                "a different metadata buffer layout."
+            )
         dst_addr = dst_aux_ptr + item_len * aux_index
         buffer = (ctypes.c_byte * len(data)).from_address(dst_addr)
         # One memcpy through the buffer protocol. Assigning a ctypes slice converts every
@@ -160,6 +172,38 @@ def group_concurrent_contiguous(
     dst_groups = [g.tolist() for g in dst_groups]
 
     return src_groups, dst_groups
+
+
+def contiguous_runs(
+    src_indices: npt.NDArray[np.integer], dst_indices: npt.NDArray[np.integer]
+) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """The runs of group_concurrent_contiguous as (src starts, dst starts,
+    lengths) arrays, without one Python list per run."""
+    src = np.asarray(src_indices, dtype=np.int64)
+    dst = np.asarray(dst_indices, dtype=np.int64)
+    if src.size == 0 or dst.size == 0:
+        return (np.empty((0,), dtype=np.int64),) * 3
+    if src.size != dst.size:
+        raise ValueError(
+            "contiguous_runs requires equal-length src/dst index arrays, "
+            f"got {src.size} and {dst.size}"
+        )
+    brk = np.flatnonzero((np.diff(src) != 1) | (np.diff(dst) != 1)) + 1
+    starts = np.concatenate(([0], brk))
+    lengths = np.diff(np.concatenate((starts, [src.size])))
+    return src[starts], dst[starts], lengths
+
+
+def contiguous_units(
+    src_indices: npt.NDArray[np.integer], dst_indices: npt.NDArray[np.integer]
+) -> npt.NDArray[np.uint64]:
+    """Rows of (src start, dst start, length), without one Python list per run."""
+    src_starts, dst_starts, lengths = contiguous_runs(src_indices, dst_indices)
+    units = np.empty((lengths.size, 3), dtype=np.uint64)
+    units[:, 0] = src_starts
+    units[:, 1] = dst_starts
+    units[:, 2] = lengths
+    return units
 
 
 @dataclasses.dataclass(frozen=True)
