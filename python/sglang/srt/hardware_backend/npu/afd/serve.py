@@ -57,6 +57,12 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
                     graph.replay()
             stream.synchronize()
             if cfg.elastic_dir and info[2].item() == len(bank):
+                if status is not None and count > 1:
+                    # Only part of the last replay group may be real work.
+                    # Exclude the alignment probes and the drain itself.
+                    total = int(cam.store.get("submitted"))
+                    status.completed = total
+                    status.completed_batches += int(total > step)
                 break
             if cfg.executor == "mega":
                 cam.check_status()

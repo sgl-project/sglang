@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--port", type=int, default=29601)
     parser.add_argument("--sources", type=int, choices=(1, 2), default=1)
     parser.add_argument("--graph", action="store_true", help="Replay FFN graphs")
+    parser.add_argument("--submit-batch-size", type=int, default=1)
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     if int(os.environ["WORLD_SIZE"]) != args.sources + 4:
@@ -41,6 +42,7 @@ def main():
             elastic_dir=args.control_dir,
             executor="layered",
             graph=args.graph,
+            submit_batch_size=args.submit_batch_size,
             model_id=Path(args.model_path).name,
         )
         for i, n in enumerate((1, 2, 1))
@@ -70,7 +72,8 @@ def main():
             # Every source is idle while the group changes. A switch
             # driven by the next dispatch alone would deadlock here.
             wait_for_pool(pool, 100)
-        for _ in range(3):
+        # Exercise both partial and full submission groups at retirement.
+        for _ in range(3 + i):
             y = link.combine(link.dispatch(0, x, ids, weights))
             assert y.isfinite().all() and y.norm() > 0
             if ref is None:

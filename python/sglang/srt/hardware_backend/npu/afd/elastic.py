@@ -124,6 +124,7 @@ class ElasticCAM:
     def __init__(self, cfg, shape, rank):
         self.root = directory(cfg)
         self.link = CAM(cfg, shape, rank)
+        self._submitted = 0
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._failure = None
@@ -147,36 +148,22 @@ class ElasticCAM:
 
     def _watch(self, device):
         torch.npu.set_device(device)
-        while not self._stop.wait(0.05):
-            if (self.root / "requested.json").exists():
-                with self._lock:
-                    if self._stop.is_set():
-                        return
-                    try:
-                        self._maybe_resize()
-                    except Exception:
-                        logger.exception(
-                            "AFD pool switch failed on source %d", self.link.rank
-                        )
-                        return
-
-    def _maybe_resize(self):
         path = self.root / "requested.json"
-        if self._failure is not None:
-            raise RuntimeError(
-                "AFD switch failed, restart this group"
-            ) from self._failure
-        if path.exists():
+        while not self._stop.wait(0.05):
+            if not path.exists():
+                continue
             try:
                 cfg = AFDConfig.parse(path.read_text())
-                self.resize(replace(cfg, offset=self.link.cfg.offset))
+                with torch.npu.stream(torch.npu.Stream()):
+                    self.resize(replace(cfg, offset=self.link.cfg.offset))
             except Exception as exc:
                 self._failure = exc
                 publish(
                     self.root / "failed.json",
                     {"rank": self.link.rank, "error": str(exc)},
                 )
-                raise
+                logger.exception("AFD pool switch failed on source %d", self.link.rank)
+                return
 
     def commit(self):
         cfg = self.link.cfg
@@ -192,9 +179,21 @@ class ElasticCAM:
         # the final real layer (including draft layers) marks the last
         # receive on every F, including those with zero routed tokens.
         link = self.link
+        k = link.cfg.submit_batch_size
+        if k > 1:
+            link.store.add("submitted", self._submitted)
+        link.source_fence("paused")
         if link.rank == 0:
+            if k > 1:
+                # F serves the first receive eagerly, then observes only
+                # the last header of each k replays. With N real receives,
+                # pad so that N + padding + drain is 1 modulo k.
+                total = int(link.store.get("submitted"))
+                for _ in range(-total % k):
+                    link.send_probe(0)
             link.send_probe(link.shape.layers + link.cfg.draft_layers)
         link.close()
+        self._submitted = 0
 
     def resize(self, cfg):
         start = time.monotonic()
@@ -207,23 +206,32 @@ class ElasticCAM:
         for i in range(cfg.ffn):
             if json.loads(ready(cfg, i).read_text()) != cfg.signature(old.shape):
                 raise ValueError("Incompatible replacement weights")
-        # combine_recv is asynchronous. Finish its device work before drain.
-        torch.npu.synchronize()
+        # Let the old pool keep serving while the watcher establishes
+        # the new communicator and warms its independent CAM windows.
         new = CAM(cfg, old.shape, old.rank)
-        # All sources have stopped sending to the old group by the end of
-        # the new CAM warmup. Each F shard must see exactly one drain.
-        self._retire()
-        self.link = new
-        new.source_fence("retired_old")
-        if new.rank == 0:
-            self.commit()
-            (self.root / "requested.json").unlink()
-        new.source_fence("published")
+        joined = time.monotonic()
+        with self._lock:
+            paused = time.monotonic()
+            # combine_recv is asynchronous. No source can drain until
+            # all sources have stopped issuing work on the old group.
+            torch.npu.synchronize()
+            synced = time.monotonic()
+            self._retire()
+            self.link = new
+            new.source_fence("retired_old")
+            if new.rank == 0:
+                self.commit()
+                (self.root / "requested.json").unlink()
+            new.source_fence("published")
+        end = time.monotonic()
         logger.info(
-            "AFD resized EP %d -> %d in %.3f s",
+            "AFD resized EP %d -> %d in %.3f s (join %.3f, pause %.3f, sync %.3f)",
             old.cfg.ffn,
             cfg.ffn,
-            time.monotonic() - start,
+            end - start,
+            joined - start,
+            end - paused,
+            synced - paused,
         )
 
     def dispatch(self, layer, x, ids, weights):
@@ -233,7 +241,10 @@ class ElasticCAM:
         # matching combine, including the intervening local shared expert.
         self._lock.acquire()
         try:
-            self._maybe_resize()
+            if self._failure is not None:
+                raise RuntimeError(
+                    "AFD switch failed, restart this group"
+                ) from self._failure
             return self.link.dispatch(layer, x, ids, weights)
         except BaseException:
             self._lock.release()
@@ -241,7 +252,9 @@ class ElasticCAM:
 
     def combine(self, pending):
         try:
-            return self.link.combine(pending)
+            out = self.link.combine(pending)
+            self._submitted += 1
+            return out
         finally:
             self._lock.release()
 
@@ -250,7 +263,6 @@ class ElasticCAM:
         self._watcher.join()
         with self._lock:
             torch.npu.synchronize()
-            self.link.source_fence("end_sources")
             self._retire()
 
 

@@ -334,10 +334,11 @@ class TestAFD(unittest.TestCase):
         for size in (False, 0, -1, 1.5, 65):
             with self.assertRaises(ValueError):
                 replace(graph, submit_batch_size=size)
+        elastic = replace(graph, elastic_dir=str(Path.cwd() / "ctrl"), model_id="test")
+        self.assertEqual(elastic.submit_batch_size, 8)
         for options in (
             {"graph": False},
             {"executor": "mega", "expert_quant": "w4a8"},
-            {"elastic_dir": str(Path.cwd() / "ctrl"), "model_id": "test"},
         ):
             with self.assertRaisesRegex(ValueError, "Batched submission"):
                 replace(graph, **options)
