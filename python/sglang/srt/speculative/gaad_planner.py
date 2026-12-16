@@ -26,49 +26,41 @@ def plan_grammar_draft(
     remaining_tokens: int,
     draft_tokens: Sequence[int] = (),
 ) -> GrammarDraft:
-    """Merge XGrammar jumps with an optional linear draft on the host.
+    """Keep the grammar-valid model prefix, then extend it with an XGrammar jump.
 
     The matcher must reflect the committed prefix. Both the draft and its
     budget exclude the verified root. Reserve one remaining output token for
-    the target's prediction after the accepted prefix.
+    the target's prediction after the accepted prefix. Matchers without
+    token-level jumps can still validate the model draft.
     """
     limit = min(max_draft_tokens, remaining_tokens - 1)
     cursor = matcher
     tokens = []
-    from_grammar = []
-    while len(tokens) < limit and not cursor.is_terminated():
-        start = len(tokens)
-        # XGrammar returns a read-only jump. The budget caps the returned
-        # draft, not the length of the jump computed by XGrammar.
-        jump = cursor.find_jump_forward_tokens()
-        if jump:
-            for pos, token in enumerate(jump[: limit - start], start):
-                if not 0 <= token < vocab_size:
-                    break
-                # Even a different tokenization of the same text invalidates the
-                # model's predictions after the first mismatched token.
-                if pos < len(draft_tokens) and token != draft_tokens[pos]:
-                    draft_tokens = ()
-                tokens.append(token)
-                from_grammar.append(True)
 
-        # At a choice or an out-of-vocabulary jump, try one model token.
-        # Its boundary can change the next jump, so discard the old suffix.
-        pos = len(tokens)
-        if pos >= limit or pos >= len(draft_tokens):
-            break
+    # XGrammar can tokenize the same text differently. Keep the model's
+    # token boundaries so its later predictions remain valid.
+    for pos in range(min(limit, len(draft_tokens))):
         token = draft_tokens[pos]
-        if not 0 <= token < vocab_size:
+        if not 0 <= token < vocab_size or cursor.is_terminated():
             break
-
-        # Fork only when we need to validate a model token. Replay the
-        # preceding jump on the fork, never on the live matcher.
         if cursor is matcher:
             cursor = matcher.fork()
+        if not cursor.accept_token(token):
+            break
         tokens.append(token)
-        from_grammar.append(False)
-        for i in range(start, len(tokens)):
-            if not cursor.accept_token(tokens[i]):
-                return GrammarDraft(tuple(tokens[:i]), tuple(from_grammar[:i]))
 
-    return GrammarDraft(tuple(tokens), tuple(from_grammar))
+    # Never resume a model suffix conditioned on a rejected token.
+    model_len = len(tokens)
+    if (
+        model_len < limit
+        and not cursor.is_terminated()
+        and hasattr(matcher, "find_jump_forward_tokens")
+    ):
+        jump = cursor.find_jump_forward_tokens()
+        for token in jump[: limit - model_len]:
+            if not 0 <= token < vocab_size:
+                break
+            tokens.append(token)
+
+    from_grammar = (False,) * model_len + (True,) * (len(tokens) - model_len)
+    return GrammarDraft(tuple(tokens), from_grammar)
