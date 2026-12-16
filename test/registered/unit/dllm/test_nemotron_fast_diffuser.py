@@ -668,9 +668,13 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         uocr_runtime=None,
                         _embedding_preserve_last_token_id=False,
                         _lacks_decode_peer=lambda _r: False,
+                        _validate_bidir_prompt_cut=lambda _r: None,
                         enable_overlap=False,
                         max_req_input_len=8,
                         _bind_pp_arrival_prefetch=noop,
+                        _can_batch_linker_ingress_request=lambda _r: False,
+                        _flush_linker_ingress_batch=noop,
+                        _uses_pp_linker_boundary=lambda: False,
                         invariant_checker=SimpleNamespace(expect_output=noop),
                         grammar_manager=SimpleNamespace(
                             process_req_with_grammar=lambda _r: False
@@ -678,6 +682,9 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         request_retirer=_make_retirer(
                             lambda msg, r: aborted.append((r, msg))
                         ),
+                    )
+                    sched_stub._finish_generate_request = lambda r: (
+                        Scheduler._finish_generate_request(sched_stub, r)
                     )
                     with (
                         patch(
@@ -836,6 +843,9 @@ class TestNemotronFastDiffuser(CustomTestCase):
                         queue_sched._abort_on_queued_limit = lambda r: (
                             Scheduler._abort_on_queued_limit(queue_sched, r)
                         )
+                        queue_sched._finish_generate_request = lambda r: (
+                            Scheduler._finish_generate_request(queue_sched, r)
+                        )
                         queue_sched._abort_unavailable = lambda r, *, message: (
                             Scheduler._abort_unavailable(
                                 queue_sched, r, message=message
@@ -929,6 +939,9 @@ class TestNemotronFastDiffuser(CustomTestCase):
                                 "validate_dllm_request": lc_cfg.validate_request,
                                 "request_retirer": lc_retirer,
                             }
+                        )
+                        lc_sched._finish_generate_request = lambda r: (
+                            Scheduler._finish_generate_request(lc_sched, r)
                         )
                         for lc_rid in ("lc-a", "lc-b", "lc-c"):
                             with ExitStack() as stack:
