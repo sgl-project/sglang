@@ -20,7 +20,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_draft_metadata_fused import (
 from sglang.srt.utils import ceil_align
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 SWA_WINDOW = 128
 PAGE_INDEX_ALIGNED_SIZE = 64
@@ -54,15 +54,18 @@ def _unfused(
         return [(swa_out, pages, lens)]
     swa_out = full_to_swa[out_loc].to(torch.int32)
     results = []
-    for impl in ("triton", "torch"):
-        gather = getattr(ComputeDsparkWindowGather, impl)(
+    for window_gather, page_indices in (
+        (ComputeDsparkWindowGather.triton, BuildDsparkSwaPageIndices.triton),
+        (ComputeDsparkWindowGather.torch, BuildDsparkSwaPageIndices.torch),
+    ):
+        gather = window_gather(
             seq_lens_casual=seq_lens_casual,
             req_pool_indices_repeated=req_pool_rep,
             block_size=block,
             swa_window=SWA_WINDOW,
             valid_from=valid_from,
         )
-        pages, lens = getattr(BuildDsparkSwaPageIndices, impl)(
+        pages, lens = page_indices(
             req_to_token=req_to_token,
             full_to_swa_mapping=full_to_swa,
             req_pool_indices_per_request=gather.req_pool_indices_per_request,

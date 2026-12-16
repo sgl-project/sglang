@@ -1251,6 +1251,8 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         *,
         npu=False,
         draft_stages=0,
+        side_rows=None,
+        draft=False,
     ):
         from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
         from sglang.srt.model_executor import pool_configurator
@@ -1278,8 +1280,8 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             enable_hisparse=False,
         )
         mr.server_args = get_server_args()
-        mr.kv_side_row_bytes = getattr(_make_model_runner, "side_rows", None)
-        mr.is_draft_worker = getattr(_make_model_runner, "draft", False)
+        mr.kv_side_row_bytes = side_rows
+        mr.is_draft_worker = draft
         mr.kv_cache_dtype_str = "fp8_e4m3"
         mr.model_config.qk_nope_head_dim = 448
         mr.model_config.qk_rope_head_dim = 64
@@ -1378,8 +1380,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             asked.clear()
             with (
                 self.subTest(layout=layout),
-                patch.object(_make_model_runner, "side_rows", declared, create=True),
-                self._planner(layout, None, 256, 128, ratios, sources) as planner,
+                self._planner(
+                    layout, None, 256, 128, ratios, sources, side_rows=declared
+                ) as planner,
             ):
                 self.assertEqual(dict(planner.side_rows), want)
                 self.assertEqual(
@@ -1409,11 +1412,9 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         def declared(query):
             raise AssertionError("asked")
 
-        with (
-            patch.object(_make_model_runner, "side_rows", declared, create=True),
-            patch.object(_make_model_runner, "draft", True, create=True),
-            self._planner("v4", None, 256, 128, [1, 2], [0, 1]) as planner,
-        ):
+        with self._planner(
+            "v4", None, 256, 128, [1, 2], [0, 1], side_rows=declared, draft=True
+        ) as planner:
             self.assertEqual(dict(planner.side_rows), {})
 
     def test_low_ratio_coefficient_matches_allocated_growth(self):

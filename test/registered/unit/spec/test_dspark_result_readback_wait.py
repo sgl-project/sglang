@@ -29,14 +29,14 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 # The DSparkWorkerV2 methods a decode round runs up to its verify launch
 _ROUND_METHODS = (
-    "forward_batch_generation",
-    "_forward_decode",
-    "_gather_step_inputs_now",
-    "_take_step_input_relay",
-    "_wait_result_readback",
-    "note_result_readback",
-    "_dp_verify_tier_num_tokens",
-    "_decode_idle_result",
+    DSparkWorkerV2.forward_batch_generation,
+    DSparkWorkerV2._forward_decode,
+    DSparkWorkerV2._gather_step_inputs_now,
+    DSparkWorkerV2._take_step_input_relay,
+    DSparkWorkerV2._wait_result_readback,
+    DSparkWorkerV2.note_result_readback,
+    DSparkWorkerV2._dp_verify_tier_num_tokens,
+    DSparkWorkerV2._decode_idle_result,
 )
 
 
@@ -158,9 +158,8 @@ class TestResultReadbackWait(CustomTestCase):
                 )
             ),
         )
-        for name in _ROUND_METHODS:
-            method = getattr(DSparkWorkerV2, name)
-            setattr(worker, name, types.MethodType(method, worker))
+        for method in _ROUND_METHODS:
+            setattr(worker, method.__name__, types.MethodType(method, worker))
         return worker
 
     def _decode(self, worker: SimpleNamespace, *, idle: bool = False):

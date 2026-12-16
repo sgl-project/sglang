@@ -46,13 +46,12 @@ def _pool(*, ring=None, layout=KVLayout.V4):
     # source layer each. A DeepSeek-V4 pool by type with the state the view reads
     # and the pool's own layer and index helpers (its constructor allocates the KV).
     pool = NonCallableMock(spec=DeepSeekV4TokenToKVPool)
-    for name in (
-        "swa_layer_ids",
-        "_swa_local_layer_id",
-        "translate_loc_from_full_to_swa",
+    for method in (
+        DeepSeekV4TokenToKVPool.swa_layer_ids,
+        DeepSeekV4TokenToKVPool._swa_local_layer_id,
+        DeepSeekV4TokenToKVPool.translate_loc_from_full_to_swa,
     ):
-        method = getattr(DeepSeekV4TokenToKVPool, name)
-        setattr(pool, name, types.MethodType(method, pool))
+        setattr(pool, method.__name__, types.MethodType(method, pool))
     pool.kv_layout = layout
     pool._unified_kv = False
     pool.uniform_fp8 = False

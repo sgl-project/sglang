@@ -22,11 +22,11 @@ def _device():
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def _bind(receiver, cls, *names):
-    """Bind ``cls``'s methods ``names`` to ``receiver``, a namespace holding only the
-    state the methods under test read, for a class whose constructor needs a server."""
-    for name in names:
-        setattr(receiver, name, types.MethodType(getattr(cls, name), receiver))
+def _bind(receiver, *methods):
+    """Bind ``methods`` to ``receiver``, a namespace holding only the state they read,
+    for a class whose constructor needs a server."""
+    for method in methods:
+        setattr(receiver, method.__name__, types.MethodType(method, receiver))
     return receiver
 
 
@@ -331,8 +331,9 @@ class TestDraftSlots(unittest.TestCase):
                             req_pool_indices=req,
                             seq_lens=seq.to(seq_dtype),
                         )
+                        fields = slots._asdict()
                         for name, want in ref.items():
-                            got = getattr(slots, name)
+                            got = fields[name]
                             self.assertEqual(got.dtype, want.dtype, name)
                             self.assertTrue(torch.equal(got, want), name)
                         self.assertTrue(bool((anchor[:, 1:] == 77).all()))
@@ -515,8 +516,7 @@ class TestRelayStepInputConsumers(unittest.TestCase):
 
         worker = _bind(
             SimpleNamespace(num_eager_step_input_gathers=0),
-            DSparkWorkerV2,
-            "_gather_step_inputs_now",
+            DSparkWorkerV2._gather_step_inputs_now,
         )
         batch = SimpleNamespace(spec_info=draft_input, seq_lens=seq_lens)
         relay = DSparkWorkerV2._take_step_input_relay(worker, batch, launches=launches)
@@ -607,9 +607,8 @@ class TestRelayStepInputConsumers(unittest.TestCase):
                 _result_readback=None,
                 num_eager_step_input_gathers=0,
             ),
-            DSparkWorkerV2,
-            "_gather_step_inputs_now",
-            "_wait_result_readback",
+            DSparkWorkerV2._gather_step_inputs_now,
+            DSparkWorkerV2._wait_result_readback,
         )
         self.assertEqual(
             DSparkWorkerV2.forward_batch_generation(worker, batch), "result"
@@ -712,9 +711,8 @@ class TestStockRoundTakesTheDraftSlots(unittest.TestCase):
                 ),
                 num_eager_step_input_gathers=0,
             ),
-            DSparkWorkerV2,
-            "_gather_step_inputs_now",
-            "_take_step_input_relay",
+            DSparkWorkerV2._gather_step_inputs_now,
+            DSparkWorkerV2._take_step_input_relay,
         )
         lens = torch.tensor([5, 7])
         batch = SimpleNamespace(
@@ -889,12 +887,12 @@ class TestFusedInputSlotsRunner(unittest.TestCase):
 
         slots = self._ask(graph_runner, bs=2)
         self.assertIsNotNone(slots)
-        for name in ("input_ids", "positions", "out_cache_loc"):
-            view = getattr(slots, name)
-            self.assertEqual(view.data_ptr(), buffers[name].data_ptr())
-            self.assertEqual(view.numel(), 2 * self.Q)
-        for name in ("req_pool_indices", "seq_lens"):
-            self.assertEqual(getattr(slots, name).numel(), 2)
+        for name, view in slots._asdict().items():
+            if name in ("req_pool_indices", "seq_lens"):
+                self.assertEqual(view.numel(), 2, name)
+            else:
+                self.assertEqual(view.data_ptr(), buffers[name].data_ptr(), name)
+                self.assertEqual(view.numel(), 2 * self.Q, name)
         self.assertIsNone(self._ask(graph_runner, bs=3))
 
 
