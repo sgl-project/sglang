@@ -109,8 +109,7 @@ class FusedMoEWithLoRAInplaceTest(CustomTestCase):
 
 class SM120ContiguousPrePermuteTest(CustomTestCase):
     def test_out_of_place_runner_keeps_hidden_states(self):
-        """A deferred shared expert reads hidden_states after the routed experts,
-        so the SM120 contiguous pre-permute frees it only for in-place runners."""
+        # A deferred shared expert reads hidden_states after the routed experts.
         from sglang.kernels.ops.moe import ep_moe_kernels
         from sglang.kernels.ops.quantization import fp8_kernel
         from sglang.srt.layers.moe.moe_runner.deep_gemm_sm120 import (

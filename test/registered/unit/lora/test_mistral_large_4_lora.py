@@ -215,8 +215,7 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             load(_DummyLlama())
 
     def test_v_proj_only_adapter_packs_into_qkv_proj(self):
-        """A v_proj-only adapter on a fused qkv_proj applies exactly its V delta,
-        with zero Q and K slices."""
+        # A v_proj-only adapter on a fused qkv_proj applies only its V delta.
         hidden, r, q_dim, kv_dim = 16, 2, 16, 8
         prefix = "base_model.model.model.layers.0.self_attn."
         v_a, v_b = torch.randn(r, hidden), torch.randn(kv_dim, r)
