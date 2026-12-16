@@ -3,6 +3,7 @@
 import json
 
 from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.mistral_detector import MistralDetector
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -277,6 +278,48 @@ class TestMistralDetector(CustomTestCase):
         self.assertEqual([c.name for c in all_calls if c.name], ["get_weather"])
         params = json.loads("".join(c.parameters for c in all_calls))
         self.assertEqual(params, {"city": "Beijing"})
+
+    def test_streaming_json_array_emits_every_parallel_call(self):
+        """Streaming returns every call of a [TOOL_CALLS] array, as
+        detect_and_parse does, whatever whitespace surrounds the comma between
+        calls and even when a later call's arguments quote the marker.
+        test_streaming_chunk_boundaries covers ", " with plain arguments."""
+        for separator, query in (
+            (",", "x"),
+            (",\n  ", "x"),
+            (" , ", "x"),
+            (", ", "[TOOL_CALLS] x"),
+        ):
+            text = (
+                'Let me help.[TOOL_CALLS] [{"name": "get_weather", '
+                '"arguments": {"city": "NYC"}}' + separator + '{"name": "search", '
+                '"arguments": ' + json.dumps({"query": query}) + "}] Done."
+            )
+            for size in (1, 7, len(text)):
+                with self.subTest(separator=separator, query=query, chunk=size):
+                    parser = FunctionCallParser(self.tools, "mistral")
+                    names, params, normal_text = {}, {}, ""
+                    steps = [
+                        parser.parse_stream_chunk(text[i : i + size])
+                        for i in range(0, len(text), size)
+                    ]
+                    for chunk_text, calls in steps + [parser.parse_stream_end()]:
+                        normal_text += chunk_text
+                        for call in calls:
+                            if call.name:
+                                names[call.tool_index] = call.name
+                            params[call.tool_index] = (
+                                params.get(call.tool_index, "") + call.parameters
+                            )
+
+                    self.assertEqual(normal_text, "Let me help. Done.")
+                    self.assertEqual(
+                        [names[i] for i in sorted(names)], ["get_weather", "search"]
+                    )
+                    self.assertEqual(
+                        [json.loads(params[i]) for i in sorted(params)],
+                        [{"city": "NYC"}, {"query": query}],
+                    )
 
 
 if __name__ == "__main__":
