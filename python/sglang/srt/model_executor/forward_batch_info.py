@@ -564,6 +564,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # The seqlens to track mamba state if masked, prefill only.
     mamba_track_seqlens: Optional[torch.Tensor] = None  # shape: [b], int64
     mamba_prefill_track_mask_cpu: Optional[List[bool]] = None
+    # Host-side decode track mask from ScheduleBatch, so the linear backends can
+    # resolve tracked rows without a blocking D2H `mamba_track_mask.any()`.
+    mamba_track_mask_cpu: Optional[List[bool]] = None
     mamba_track_seqlens_cpu: Optional[List[int]] = None
     # Deferred mamba init ops: COW pairs and clear indices (performed on forward stream)
     mamba_cow_src_indices: Optional[torch.Tensor] = None
@@ -1166,6 +1169,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mamba_prefill_track_mask_cpu=(
                 list(batch.mamba_prefill_track_mask_cpu)
                 if batch.mamba_prefill_track_mask_cpu is not None
+                else None
+            ),
+            mamba_track_mask_cpu=(
+                list(batch.mamba_track_mask_cpu)
+                if getattr(batch, "mamba_track_mask_cpu", None) is not None
                 else None
             ),
             mamba_track_seqlens_cpu=(
@@ -2272,6 +2280,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             self.mamba_prefill_track_mask_cpu = self.mamba_prefill_track_mask_cpu + [
                 False
             ] * (bs - len(self.mamba_prefill_track_mask_cpu))
+        if self.mamba_track_mask_cpu is not None:
+            # Padding must not turn an incomplete host mask into a valid one.
+            if self.mamba_track_mask is None or len(self.mamba_track_mask_cpu) != len(
+                self.mamba_track_mask
+            ):
+                self.mamba_track_mask_cpu = None
+            else:
+                self.mamba_track_mask_cpu = self.mamba_track_mask_cpu + [False] * (
+                    bs - len(self.mamba_track_mask_cpu)
+                )
         if self.mamba_track_seqlens_cpu is not None:
             self.mamba_track_seqlens_cpu = self.mamba_track_seqlens_cpu + [0] * (
                 bs - len(self.mamba_track_seqlens_cpu)

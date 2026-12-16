@@ -1584,6 +1584,9 @@ class CPUGraphRunner:
         dynamic_forward_batch.spec_algorithm = forward_batch.spec_algorithm
         dynamic_forward_batch.spec_info = forward_batch.spec_info
         dynamic_forward_batch.rids = copy.copy(forward_batch.rids)
+        dynamic_forward_batch.mamba_track_mask_cpu = copy.copy(
+            getattr(forward_batch, "mamba_track_mask_cpu", None)
+        )
         dynamic_forward_batch.lora_ids = copy.copy(forward_batch.lora_ids)
         dynamic_forward_batch.encoder_lens_cpu = copy.copy(
             forward_batch.encoder_lens_cpu

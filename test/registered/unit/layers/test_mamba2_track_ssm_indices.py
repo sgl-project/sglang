@@ -97,5 +97,141 @@ class TestMamba2TrackSsmIndices(unittest.TestCase):
             self.assertGreaterEqual(end, starts[i])
 
 
+class _GuardedMask(torch.Tensor):
+    fail = True
+    reads: list[str] = []
+
+    def _hit(self, op: str):
+        if self.fail:
+            raise AssertionError(f"host CPU mask must avoid mamba_track_mask.{op}()")
+        self.reads.append(op)
+
+    def any(self, *a, **kw):
+        self._hit("any")
+        return super().any(*a, **kw)
+
+    def nonzero(self, *a, **kw):
+        self._hit("nonzero")
+        return super().nonzero(*a, **kw)
+
+
+class TestMambaTrackMaskCpuZeroSync(unittest.TestCase):
+    @staticmethod
+    def _make_backend():
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
+
+        b = _backend()
+        b.topk, b.state_pool = 1, None
+        b.req_to_token_pool = SimpleNamespace(get_mamba_indices=lambda rows: rows)
+        b._state_ids = IdSpace(key=("mamba", None))
+        return b
+
+    @staticmethod
+    def _make_decode_batch(mask_cpu, mask, bs=None):
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        bs = len(mask_cpu) if bs is None else bs
+        z = torch.zeros(bs, dtype=torch.int64)
+        return ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=bs,
+            input_ids=z,
+            req_pool_indices=torch.arange(bs),
+            seq_lens=torch.ones(bs, dtype=torch.int64),
+            seq_lens_sum=bs,
+            out_cache_loc=z,
+            positions=z,
+            mamba_track_mask_cpu=mask_cpu,
+            mamba_track_mask=mask,
+        )
+
+    def test_pad_and_forward_metadata_zero_sync(self):
+        batch = self._make_decode_batch([True, False], torch.tensor([True, False]))
+        runner = SimpleNamespace(
+            device="cpu",
+            attn_backend=SimpleNamespace(
+                get_cpu_graph_seq_len_fill_value=lambda: 1,
+                get_cuda_graph_seq_len_fill_value=lambda: 1,
+            ),
+        )
+        batch._pad_inputs_to_size(runner, num_tokens=4, bs=4)
+        self.assertEqual(batch.mamba_track_mask_cpu, [True, False, False, False])
+        batch.mamba_track_mask_cpu = [False]
+        batch._pad_inputs_to_size(runner, num_tokens=4, bs=4)
+        self.assertIsNone(batch.mamba_track_mask_cpu)
+
+        _GuardedMask.fail = True
+        for mask_cpu in ([], [True, False, True], [False, False]):
+            mask = torch.tensor(mask_cpu, dtype=torch.bool).as_subclass(_GuardedMask)
+            meta = self._make_backend()._forward_metadata(
+                self._make_decode_batch(mask_cpu, mask)
+            )
+            self.assertEqual(meta.has_mamba_track_mask, any(mask_cpu))
+            if any(mask_cpu):
+                exp = torch.tensor(
+                    [i for i, t in enumerate(mask_cpu) if t], dtype=torch.int64
+                )
+                torch.testing.assert_close(meta.mamba_track_mask_indices, exp)
+            else:
+                self.assertIsNone(meta.mamba_track_mask_indices)
+
+        _GuardedMask.fail = False
+        for mask_cpu in (None, [True], [False] * 4):
+            _GuardedMask.reads = []
+            dev_mask = torch.tensor([True, False, True]).as_subclass(_GuardedMask)
+            meta = self._make_backend()._forward_metadata(
+                self._make_decode_batch(mask_cpu, dev_mask, bs=3)
+            )
+            self.assertEqual(_GuardedMask.reads, ["any"])
+            self.assertTrue(
+                meta.has_mamba_track_mask and meta.mamba_track_mask_indices is None
+            )
+
+    def test_prepare_mixed_reuses_precomputed_indices(self):
+        from sglang.srt.layers.attention.mamba.mamba2_metadata import (
+            ForwardMetadata,
+            Mamba2Metadata,
+        )
+        from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        _GuardedMask.fail = True
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            input_ids=torch.zeros(5, dtype=torch.int64),
+            req_pool_indices=torch.arange(2),
+            seq_lens=torch.tensor([3, 2]),
+            seq_lens_sum=5,
+            out_cache_loc=torch.zeros(5, dtype=torch.int64),
+            extend_num_tokens=5,
+            extend_seq_lens=torch.tensor([3, 2]),
+            extend_seq_lens_cpu=[3, 2],
+            extend_prefix_lens=torch.zeros(2, dtype=torch.int64),
+            extend_prefix_lens_cpu=[0, 0],
+            mamba_track_indices=torch.tensor([7, 9]),
+            mamba_track_mask=torch.tensor([True, True]).as_subclass(_GuardedMask),
+        )
+        pre = torch.arange(2)
+        for indices in (pre, None):
+            if indices is None:
+                batch.mamba_track_mask = torch.tensor([True, True])
+            meta = Mamba2Metadata.prepare_mixed(
+                ForwardMetadata(
+                    query_start_loc=torch.tensor([0, 3, 5], dtype=torch.int32),
+                    mamba_cache_indices=torch.arange(2),
+                    has_mamba_track_mask=True,
+                    mamba_track_mask_indices=indices,
+                ),
+                64,
+                batch,
+            )
+            torch.testing.assert_close(meta.mamba_track_mask_indices, pre)
+            torch.testing.assert_close(
+                meta.conv_states_mask_indices, torch.tensor([7, 9])
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

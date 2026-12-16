@@ -305,7 +305,14 @@ class Mamba2Metadata(ForwardMetadata):
         context_lens_tensor = forward_batch.extend_prefix_lens
         assert context_lens_tensor is not None
         has_initial_states = context_lens_tensor > 0
-        prep_initial_states = torch.any(has_initial_states[:num_prefills]).item()
+        extend_prefix_lens_cpu = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+        if (
+            extend_prefix_lens_cpu is not None
+            and len(extend_prefix_lens_cpu) == num_prefills
+        ):
+            prep_initial_states = any(x > 0 for x in extend_prefix_lens_cpu)
+        else:
+            prep_initial_states = torch.any(has_initial_states[:num_prefills]).item()
 
         query_start_loc = forward_metadata.query_start_loc[: num_prefills + 1]
         _seq_idx_output_size = (
@@ -336,16 +343,26 @@ class Mamba2Metadata(ForwardMetadata):
             if forward_batch.spec_info is not None
             else 1
         )
-        # Resolve the tracked-row selection once per forward
+        # Reuse the backend's tracked rows to avoid a synchronizing nonzero().
         mamba_track_mask_indices = None
         conv_states_mask_indices = None
         if forward_metadata.has_mamba_track_mask:
-            mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
-                as_tuple=True
-            )[0]
-            conv_states_mask_indices = forward_batch.mamba_track_indices[
+            mamba_track_mask_indices = getattr(
+                forward_metadata, "mamba_track_mask_indices", None
+            )
+            conv_states_mask_indices = getattr(
+                forward_metadata, "conv_states_mask_indices", None
+            )
+            if mamba_track_mask_indices is None:
+                mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
+                    as_tuple=True
+                )[0]
+            if conv_states_mask_indices is None or len(conv_states_mask_indices) != len(
                 mamba_track_mask_indices
-            ]
+            ):
+                conv_states_mask_indices = forward_batch.mamba_track_indices[
+                    mamba_track_mask_indices
+                ]
         return Mamba2Metadata(
             query_start_loc=query_start_loc,
             mamba_cache_indices=forward_metadata.mamba_cache_indices,

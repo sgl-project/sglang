@@ -305,7 +305,7 @@ class MambaAttnBackendBase(AttentionBackend):
                     forward_batch.mamba_prefill_track_mask_cpu,
                     forward_batch.mamba_track_seqlens_cpu,
                     forward_batch.extend_seq_lens_cpu,
-                    forward_batch.extend_prefix_lens_cpu,
+                    getattr(forward_batch, "extend_prefix_lens_cpu", None),
                 )
             )
         )
@@ -346,14 +346,17 @@ class MambaAttnBackendBase(AttentionBackend):
             forward_batch.mamba_track_indices = self._translate_mamba_indices(
                 forward_batch.mamba_track_indices
             ).to(torch.int64)
-        # Resolve the tracked-row selection once per forward
-        cpu_track_metadata = self._has_cpu_prefill_track_metadata(forward_batch)
-        if cpu_track_metadata:
-            rows = [
-                i
-                for i, track in enumerate(forward_batch.mamba_prefill_track_mask_cpu)
-                if track
-            ]
+        # Only decode owns the scheduler's boundary mask. Mixed batches
+        # must use their prefill plan, even if a decode mask is still present.
+        host_track_mask = None
+        if logical_mode.is_decode() and forward_batch.mamba_track_mask is not None:
+            mask = getattr(forward_batch, "mamba_track_mask_cpu", None)
+            if mask is not None and len(mask) == bs:
+                host_track_mask = mask
+        elif self._has_cpu_prefill_track_metadata(forward_batch):
+            host_track_mask = forward_batch.mamba_prefill_track_mask_cpu
+        if host_track_mask is not None:
+            rows = [i for i, track in enumerate(host_track_mask) if track]
             has_mamba_track_mask = bool(rows)
             track_mask_indices = self._track_indices_to_device(rows) if rows else None
         else:
