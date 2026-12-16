@@ -86,6 +86,18 @@ For the native fast tokenizer, SGLang can split long turns at word boundaries af
 
 Check for exact input ID agreement on the same rendered messages. Measure CPU encoding separately from server TTFT and track the p99 gap between streaming responses under load. A shorter tokenizer call alone cannot establish a change in model throughput.
 
+### Reduce decode padding at 96 sessions
+
+For a separate experiment, run the 96-session profile with extra graph sizes for both target verification and draft proposals.
+
+```bash
+bash benchmark/minimax_m31_agentx/launch_tp4.sh 96 "$MODEL" --extra-decode-graphs
+```
+
+A batch uses the smallest captured size that fits. For example, 73 requests normally replay a graph for 80. This variant selects 76. It retains all 43 default sizes through 192 and adds 17, 19, 21, 23, 36, 68, 76, 84, 92, 100 and 108. The one-session profile already captures both possible batch sizes.
+
+Check that both graph capture logs show 54 sizes and that memory use leaves room for prefill and KV. Compare with the original 96-session launch using the same tokenization mode and cache settings. Report padded rows, peak memory, capture time, and the full AgentX metrics. Extra shapes can increase initialization cost and memory use. Fewer padded rows do not guarantee faster kernels.
+
 ## Screen one change at a time
 
 Change one variable in the server process before launch. Restart between arms, warm the same shapes and check the profile for the expected kernel. Both launch examples above leave these experiments off.

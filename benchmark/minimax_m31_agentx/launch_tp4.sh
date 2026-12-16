@@ -4,15 +4,17 @@
 set -euo pipefail
 
 usage() {
-    echo 'Usage: bash launch_tp4.sh {1|96} MODEL_DIRECTORY [--language-model-only] [--agentx-speed]' >&2
+    echo 'Usage: bash launch_tp4.sh {1|96} MODEL_DIRECTORY [--language-model-only] [--extra-decode-graphs] [--agentx-speed]' >&2
     exit 2
 }
 (( $# >= 2 )) || usage
 text_only=0
+extra_graphs=0
 speed=0
 for option in "${@:3}"; do
     case "$option" in
         --language-model-only) text_only=1 ;;
+        --extra-decode-graphs) extra_graphs=1 ;;
         --agentx-speed) speed=1 ;;
         *) usage ;;
     esac
@@ -40,6 +42,7 @@ args=(
 )
 case "$1" in
     1)
+        (( extra_graphs == 0 )) || usage
         unset SGLANG_MINIMAX_M3_INDEXER_CP
         export SGLANG_MINIMAX_M3_AMD_LM_HEAD=1 SGLANG_MINIMAX_M3_AMD_FP8_INDEX=1
         export SGLANG_RENDERED_PROMPT_CACHE_TOKENS=1048576 RAYON_NUM_THREADS=8
@@ -76,6 +79,14 @@ PY
             --enable-hierarchical-cache --hicache-size 240
             --hicache-write-policy write_back
         )
+        if (( extra_graphs )); then
+            # Keep all existing static DSpark sizes. Capture the common
+            # 16-24 batches exactly and use steps of four from 32 to 112.
+            args+=(
+                --cuda-graph-bs-decode
+                {1..8} {10..16..2} {17..24} {26..32..2} {36..112..4} {120..192..8}
+            )
+        fi
         acceptance=2.88
         ;;
     *) usage ;;
