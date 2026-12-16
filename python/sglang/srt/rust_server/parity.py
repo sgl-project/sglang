@@ -78,6 +78,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "SGLANG_MM_AVOID_RETOKENIZE": "Rust always keeps the prompt's own token ids, which this opts into.",
     "disable_radix_cache": "Python's precondition for input_embeds requests; Rust has no input_embeds field and drops it like any unknown field.",
     "SGLANG_BATCH_TOKENIZER_OUTPUTS": "Routes Python's multi-tokenizer outputs; Rust runs no tokenizer workers.",
+    "SGLANG_OPT_DSV41_SM90": "Initializes Python's multi-tokenizer worker flags; Rust runs no tokenizer workers.",
     "enable_dp_attention_local_control_broadcast": "Fans Python's control requests out to DP ranks; each Rust listener serves its own rank.",
     # The Python HTTP server.
     "SGLANG_HTTP_SERVER_APP_PATH": "Python HTTP server (Granian) setting.",

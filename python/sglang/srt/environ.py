@@ -2343,6 +2343,12 @@ class Envs:
     SGLANG_DSV4_FP8_HCA_PERSIST_MIN_ROWS = EnvInt(15)
 
     SGLANG_OPT_ENGRAM_EXTEND_HASH = EnvBool(False)
+    # DeepSeek-V4.1 SM90 optimization switch. DISABLE drops subsystems by name;
+    # LOSSY opts into non-bitwise paths (empty string clears role defaults).
+    SGLANG_OPT_DSV41_SM90 = EnvBool(False)
+    SGLANG_OPT_DSV41_SM90_DISABLE = EnvTuple(())
+    SGLANG_OPT_DSV41_SM90_LOSSY = EnvTuple(())
+
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
     SGLANG_OPT_DSV41_MEGA_MHC_PREFILL = EnvBool(False)
