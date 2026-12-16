@@ -22,7 +22,7 @@ import contextlib
 import math
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -73,6 +73,22 @@ def _fake_runner(*, req_to_token_row_width, kv_cache_dtype=torch.bfloat16, model
         runner_ids=SimpleNamespace(is_translating=False, is_fused_draft=False),
         max_running_requests=4,
         model=torch.nn.Identity() if model is None else model,
+    )
+
+
+def _draft_pool(*, hnd=False):
+    # 256-token pages, which a draft runner's backend reads as 64-token pages.
+    return MHATokenToKVPool(
+        size=512,
+        page_size=256,
+        dtype=torch.bfloat16,
+        head_num=2,
+        head_dim=8,
+        layer_num=1,
+        device="cpu",
+        enable_memory_saver=False,
+        enable_alt_stream=False,
+        kv_cache_layout="hnd" if hnd else None,
     )
 
 
@@ -195,8 +211,7 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
         runner = _fake_runner(req_to_token_row_width=512)
         runner.page_size = 256
         runner.is_draft_worker = True
-        runner.token_to_kv_pool = object.__new__(MHATokenToKVPool)
-        runner.token_to_kv_pool.use_hnd = False
+        runner.token_to_kv_pool = _draft_pool()
         backend, _ = _construct_backend(runner, xqa=True)
         layer = SimpleNamespace(tp_k_head_num=2, tp_v_head_num=2)
         keys = _strided_rows(512, (2, 8), 32)
@@ -216,11 +231,11 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
         runner.page_size = 256
         runner.is_draft_worker = True
         for unsupported_pool in (
-            object.__new__(SWAKVPool),
-            object.__new__(MHAView),
+            Mock(spec=SWAKVPool),
+            Mock(spec=MHAView),
             SimpleNamespace(),
         ):
-            with self.subTest(pool_type=type(unsupported_pool).__name__):
+            with self.subTest(pool_type=unsupported_pool.__class__.__name__):
                 runner.token_to_kv_pool = unsupported_pool
                 with self.assertRaisesRegex(
                     ValueError, "plain, non-NVFP4 MHA KV cache"
@@ -231,8 +246,7 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
         runner = _fake_runner(req_to_token_row_width=512)
         runner.page_size = 256
         runner.is_draft_worker = True
-        runner.token_to_kv_pool = object.__new__(MHATokenToKVPool)
-        runner.token_to_kv_pool.use_hnd = True
+        runner.token_to_kv_pool = _draft_pool(hnd=True)
         with self.assertRaisesRegex(ValueError, "needs the NHD KV layout"):
             _construct_backend(runner, xqa=True)
 
@@ -241,8 +255,7 @@ class TestTRTLLMHAPagedKV(CustomTestCase):
         runner.page_size = 256
         runner.is_draft_worker = True
         runner.runner_ids.is_translating = True
-        runner.token_to_kv_pool = object.__new__(MHATokenToKVPool)
-        runner.token_to_kv_pool.use_hnd = False
+        runner.token_to_kv_pool = _draft_pool()
         with self.assertRaisesRegex(ValueError, "Drop --enable-unified-memory"):
             _construct_backend(runner, xqa=True)
 
