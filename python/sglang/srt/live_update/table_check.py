@@ -1,9 +1,8 @@
-"""Static CI check that STAGE_MARKERS and post-capture steps match the source tree.
+"""Static CI checks for live-update stage markers and startup boundaries.
 
-Fails when a marker file or synchronous function is renamed or removed, when
-the standalone top-level stage calls inside ``Scheduler.init_model_worker`` are
-reordered or duplicated, or when any new direct or indirect call is added after
-``self.init_all_cuda_graphs()`` without being classified.
+Check the marker targets, the order of scheduler stages, and the weight-loading
+paths that straddle graph capture. Ordinary helpers within a stage need no
+separate registration here.
 """
 
 from __future__ import annotations
@@ -12,9 +11,12 @@ import ast
 from pathlib import Path
 from typing import Iterator, Mapping, Optional, Sequence
 
+from sglang.srt.live_update.plan import STAGE_LEVEL, Level
 from sglang.srt.live_update.recorder import (
     FORWARD_MARKER,
     LOAD_MODEL_UTILS,
+    LOADER,
+    RUNNER,
     SCHED,
     STAGE_MARKERS,
     WORKER_MARKER,
@@ -23,52 +25,38 @@ from sglang.srt.live_update.recorder import (
 
 _SGLANG_ROOT = Path(__file__).resolve().parents[2]
 
-INIT_MODEL_WORKER_CALLS: tuple[str, ...] = (
-    "init_tp_model_worker",
-    "init_memory_pools",
-    "init_all_attention_backends",
-    "init_all_cuda_graphs",
+_WORKER_STAGES = {
+    "init_tp_model_worker": Stage.LOAD_OTHER,
+    "init_memory_pools": Stage.POOLS,
+    "init_all_attention_backends": Stage.BACKENDS,
+    "init_all_cuda_graphs": Stage.GRAPHS,
+}
+INIT_MODEL_WORKER_CALLS = tuple(_WORKER_STAGES)
+
+# Direct worker calls in init_model_worker would be skipped when live update
+# replays only the corresponding scheduler stage.
+_REPLAY_ENTRY_POINTS = {
+    "init_attention_backends": "init_all_attention_backends",
+    "init_cuda_graphs": "init_all_cuda_graphs",
+}
+
+_OVERLAP_START = "start_startup_weight_load"
+_OVERLAP_FINALIZE = "finalize_startup_weight_load"
+_OVERLAP_BOUNDARIES = (
+    ("tp_worker", _OVERLAP_START),
+    ("self", "init_all_cuda_graphs"),
+    ("tp_worker", _OVERLAP_FINALIZE),
 )
 
-# Attributed (receiver, func) calls permitted after self.init_all_cuda_graphs()
-# inside Scheduler.init_model_worker. Any new call fails CI until classified.
-POST_CAPTURE_CALLS: frozenset[tuple[str, str]] = frozenset(
-    {
-        ("", "MinFreeSlotsDelayer"),
-        ("", "get_available_gpu_memory"),
-        ("", "get_context"),
-        ("", "get_device"),
-        ("", "get_dp_tp_group"),
-        ("", "get_exec"),
-        ("", "get_model"),
-        ("", "get_parallel"),
-        ("", "get_schedule"),
-        ("", "max"),
-        ("", "prewarm_graph_pool_borrow"),
-        ("", "refresh_deep_gemm_layout_memory_budget"),
-        ("", "resolve_min_free_slots"),
-        ("", "set_random_seed"),
-        ("device_module", "stream"),
-        ("draft_worker", "_draft_model_runners"),
-        ("draft_worker", "prewarm_sampling"),
-        ("get_context()", "override"),
-        ("kv_cache_builder", "agree_on_stage_request_capacity"),
-        ("kv_cache_builder", "prepare_hicache_staging"),
-        ("logger", "info"),
-        ("model_runner", "post_capture_elastic_ep_recover"),
-        ("model_runner", "post_capture_resize_kv_pool"),
-        ("model_runner", "prewarm_sampling"),
-        ("self", "init_min_free_slots_delayer"),
-        ("self", "init_streams"),
-        ("spec_algorithm", "is_dflash_family"),
-        ("spec_algorithm", "is_none"),
-        ("time", "perf_counter"),
-        ("torch", "get_device_module"),
-        ("tp_worker", "finalize_startup_weight_load"),
-        ("tp_worker", "get_pad_input_ids_func"),
-        ("tp_worker", "get_worker_info"),
-    }
-)
+# Independent expectations for the boundaries checked below. Iterating just
+# STAGE_MARKERS would miss a deleted marker or one assigned to the wrong stage.
+_REQUIRED_MARKERS = {
+    **{(SCHED, f"Scheduler.{name}"): stage for name, stage in _WORKER_STAGES.items()},
+    (LOAD_MODEL_UTILS, "load_model_with_memory_saver"): Stage.WEIGHTS,
+    (LOADER, "*.load_model"): Stage.WEIGHTS,
+    (RUNNER, f"ModelRunner.{_OVERLAP_START}"): Stage.WEIGHTS,
+    (RUNNER, f"ModelRunner.{_OVERLAP_FINALIZE}"): Stage.WEIGHTS,
+}
 
 
 def _collect_qualnames(tree: ast.Module) -> dict[str, ast.AST]:
@@ -133,8 +121,6 @@ def _call_receiver_and_name(func: ast.expr) -> tuple[str, str]:
             and val.value.id == "self"
         ):
             return (val.attr, func.attr)
-        if isinstance(val, ast.Call) and isinstance(val.func, ast.Name):
-            return (f"{val.func.id}()", func.attr)
         return ("<expr>", func.attr)
     return ("<indirect>", f"line {func.lineno}:{ast.unparse(func)}")
 
@@ -153,33 +139,37 @@ def _matches_sync_qualname(defs: Mapping[str, ast.AST], pattern: str) -> bool:
     return isinstance(defs.get(pattern), ast.FunctionDef)
 
 
-def _check_init_model_worker(fn_node: ast.FunctionDef) -> list[str]:
+def _check_init_model_worker(
+    fn_node: ast.FunctionDef, require_overlap: bool = False
+) -> list[str]:
     errors: list[str] = []
-    top_self_calls: list[tuple[int, str]] = []
-    for idx, stmt in enumerate(fn_node.body):
-        if (
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Call)
-            and isinstance(stmt.value.func, ast.Attribute)
-            and isinstance(stmt.value.func.value, ast.Name)
-            and stmt.value.func.value.id == "self"
-        ):
-            top_self_calls.append((idx, stmt.value.func.attr))
+    top_stages: list[str] = []
+    all_stages: list[str] = []
+    for stmt in fn_node.body:
+        after_capture = "init_all_cuda_graphs" in top_stages
+        for call in _iter_immediate_calls((stmt,), include_generators=True):
+            receiver, name = _call_receiver_and_name(call.func)
+            if receiver == "self" and name in _WORKER_STAGES:
+                all_stages.append(name)
+                if isinstance(stmt, ast.Expr) and stmt.value is call:
+                    top_stages.append(name)
+            elif (
+                receiver in ("tp_worker", "draft_worker")
+                and name in _REPLAY_ENTRY_POINTS
+            ):
+                errors.append(
+                    f"Scheduler.init_model_worker calls {receiver}.{name}() directly; "
+                    f"it must run inside Scheduler.{_REPLAY_ENTRY_POINTS[name]}()"
+                )
+            elif after_capture and receiver == "<indirect>":
+                # Opaque dispatch (e.g. self.hooks[i]()) has no identifiable target.
+                errors.append(
+                    f"Indirect post-capture call in Scheduler.init_model_worker: {name}"
+                )
 
-    all_self_calls = [
-        call.func.attr
-        for call in _iter_immediate_calls(fn_node.body, include_generators=True)
-        if isinstance(call.func, ast.Attribute)
-        and isinstance(call.func.value, ast.Name)
-        and call.func.value.id == "self"
-    ]
-
-    top_names = [name for _, name in top_self_calls]
-    positions: list[int] = []
     for expected in INIT_MODEL_WORKER_CALLS:
-        top_count = top_names.count(expected)
-        total_count = all_self_calls.count(expected)
-        if top_count == 0:
+        total_count = all_stages.count(expected)
+        if expected not in top_stages:
             errors.append(
                 f"Scheduler.init_model_worker no longer calls self.{expected}() as a standalone top-level statement"
             )
@@ -187,35 +177,26 @@ def _check_init_model_worker(fn_node: ast.FunctionDef) -> list[str]:
             errors.append(
                 f"Scheduler.init_model_worker calls self.{expected}() {total_count} times; expected once"
             )
-        else:
-            positions.append(top_names.index(expected))
 
-    if len(positions) == len(INIT_MODEL_WORKER_CALLS) and positions != sorted(
-        positions
-    ):
-        saw = tuple(top_names[p] for p in sorted(positions))
+    saw = tuple(top_stages)
+    if len(saw) == len(INIT_MODEL_WORKER_CALLS) and saw != INIT_MODEL_WORKER_CALLS:
         errors.append(
             "Scheduler.init_model_worker stage order changed: "
             f"expected {INIT_MODEL_WORKER_CALLS}, saw {saw}"
         )
 
-    capture_indices = [
-        idx for idx, name in top_self_calls if name == "init_all_cuda_graphs"
-    ]
-    if capture_indices:
-        unattributed: set[str] = set()
-        for call in _iter_immediate_calls(
-            fn_node.body[capture_indices[-1] + 1 :], include_generators=True
-        ):
-            pair = _call_receiver_and_name(call.func)
-            if pair not in POST_CAPTURE_CALLS:
-                recv, attr = pair
-                unattributed.add(f"{recv}.{attr}" if recv else attr)
-        if unattributed:
-            errors.append(
-                "Unattributed post-capture call(s) in Scheduler.init_model_worker: "
-                + ", ".join(sorted(unattributed))
-            )
+    # Both overlap hooks are conditional. Ignore unrelated calls and don't
+    # count a deferred generator body as invoking a required hook.
+    boundaries = tuple(
+        pair
+        for call in _iter_immediate_calls(fn_node.body)
+        if (pair := _call_receiver_and_name(call.func)) in _OVERLAP_BOUNDARIES
+    )
+    if (require_overlap or len(boundaries) > 1) and boundaries != _OVERLAP_BOUNDARIES:
+        errors.append(
+            "Scheduler.init_model_worker startup weight overlap must bracket "
+            f"graph capture: expected {_OVERLAP_BOUNDARIES}, saw {boundaries}"
+        )
     return errors
 
 
@@ -224,12 +205,27 @@ def check_stage_markers(
     markers: Mapping[tuple[str, str], Stage] = STAGE_MARKERS,
     extra_markers: Sequence[tuple[str, str]] = (WORKER_MARKER, FORWARD_MARKER),
 ) -> tuple[str, ...]:
-    """Return all stale-marker or post-capture drift errors (empty when valid)."""
+    """Return all marker and startup boundary errors (empty when valid)."""
     root = sglang_root if sglang_root is not None else _SGLANG_ROOT
     errors: list[str] = []
     parsed: dict[Path, dict[str, ast.AST]] = {}
 
-    all_specs = list(markers.keys()) + list(extra_markers)
+    all_specs = dict.fromkeys((*markers, *extra_markers))
+    # A caller can validate a subset of markers. A full worker check also
+    # requires the boundaries themselves to be present.
+    check_worker = WORKER_MARKER in all_specs
+    for key, expected in _REQUIRED_MARKERS.items():
+        if not check_worker and key not in markers:
+            continue
+        actual = markers.get(key)
+        if actual != expected:
+            errors.append(
+                f"{key[0]}::{key[1]} must be marked {expected}, "
+                f"got {actual if actual is not None else 'no marker'}"
+            )
+    if check_worker and STAGE_LEVEL.get(Stage.WEIGHTS) != Level.WEIGHT:
+        errors.append("Stage.WEIGHTS must require Level.WEIGHT")
+
     for rel_path, pattern in all_specs:
         fp = root / rel_path
         if not fp.is_file():
@@ -264,6 +260,8 @@ def check_stage_markers(
                 f"Synchronous Scheduler.init_model_worker not found in {SCHED}"
             )
         else:
-            errors.extend(_check_init_model_worker(init_mw))
+            errors.extend(
+                _check_init_model_worker(init_mw, require_overlap=check_worker)
+            )
 
     return tuple(errors)
