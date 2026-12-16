@@ -60,12 +60,27 @@ class TestGLM53MXFP4HipPlan(CustomTestCase):
                         self.assertEqual(scales.shape, (64, 16))
                         self.assertEqual(rope.shape, (64, 64))
                         self.assertEqual(indices.shape, (1000, 1024))
+                        launched_q, launched_q_rope, launched_indices = args[:3]
+                        self.assertEqual(launched_q.shape[0], 1000)
+                        self.assertIn(launched_q.shape[1], (16, 32))
+                        self.assertEqual(
+                            launched_q_rope.shape, (1000, launched_q.shape[1], 64)
+                        )
+                        self.assertEqual(launched_indices.shape, (1000, 1024))
+                        extent = launched_q_rope.data_ptr() - q_rope.data_ptr()
+                        self.assertEqual(
+                            extent % (q_rope.stride(0) * q_rope.element_size()), 0
+                        )
+                        self.assertIn(
+                            extent // (q_rope.stride(0) * q_rope.element_size()),
+                            (0, 16),
+                        )
                         launches.append((args[-4], args[-3]))
 
                 def launch(*args, **kwargs):
                     self.assertEqual(
                         set(kwargs),
-                        {'plan', 'role', 'sink', 'out', 'softmax_scale', 'workspace'},
+                        {"plan", "role", "sink", "out", "softmax_scale", "workspace"},
                     )
                     launches.append((kwargs["plan"], kwargs["role"]))
 

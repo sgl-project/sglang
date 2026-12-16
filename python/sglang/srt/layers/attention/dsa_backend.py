@@ -561,7 +561,7 @@ _DSA_IMPL_T: TypeAlias = Literal[
     "trtllm",
     "prims_ts",
     "intel_xpu",
-    "mxfp4_sparse_mla",
+    "mxfp4_ds_mla",
 ]
 
 

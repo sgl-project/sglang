@@ -107,8 +107,8 @@ class TestDSAMXFP4LaneGPU(CustomTestCase):
             dsa_index_kpool=1,
             physical_page_size=64,
             dsa_index_topk=TOPK,
-            dsa_prefill_impl="mxfp4_sparse_mla",
-            dsa_decode_impl="mxfp4_sparse_mla",
+            dsa_prefill_impl="mxfp4_ds_mla",
+            dsa_decode_impl="mxfp4_ds_mla",
             token_to_kv_pool=self.pool,
             req_to_token=torch.zeros((64, 8), dtype=torch.int32, device="cuda"),
         )

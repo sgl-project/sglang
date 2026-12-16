@@ -25,7 +25,7 @@ _GLM53_ROPE_WIDTH = 64
 _GLM53_KV_ROW_BYTES = 400
 _GLM53_TOPK = 2048
 _GLM53_PAGE_SIZES = frozenset((1, 64))
-_BACKEND = "mxfp4_sparse_mla"
+_BACKEND = "mxfp4_ds_mla"
 
 
 def _check_glm53_mxfp4_geometry(

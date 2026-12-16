@@ -584,22 +584,22 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
             not in ("GlmMoeDsaForCausalLM", "GlmMoeDsaForCausalLMNextN")
             or _mxfp4_gpu_architecture() != "gfx950"
             or bool(getattr(hf_config, "learnable_sink", False))
-            or view.dsa_prefill_backend != "mxfp4_sparse_mla"
-            or view.dsa_decode_backend != "mxfp4_sparse_mla"
+            or view.dsa_prefill_backend != "mxfp4_ds_mla"
+            or view.dsa_decode_backend != "mxfp4_ds_mla"
         ):
             raise ValueError(
                 "--kv-cache-dtype mxfp4_ds_mla requires GLM-5.3 on gfx950 with "
-                "--dsa-prefill-backend mxfp4_sparse_mla and "
-                "--dsa-decode-backend mxfp4_sparse_mla, and no learnable "
+                "--dsa-prefill-backend mxfp4_ds_mla and "
+                "--dsa-decode-backend mxfp4_ds_mla, and no learnable "
                 "attention sinks."
             )
         return {}
-    if "mxfp4_sparse_mla" in (
+    if "mxfp4_ds_mla" in (
         view.dsa_prefill_backend,
         view.dsa_decode_backend,
     ):
         raise ValueError(
-            "The mxfp4_sparse_mla DSA backend requires --kv-cache-dtype mxfp4_ds_mla; "
+            "The mxfp4_ds_mla DSA backend requires --kv-cache-dtype mxfp4_ds_mla; "
             f"got kv_cache_dtype={view.kv_cache_dtype!r}."
         )
 

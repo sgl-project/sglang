@@ -22,8 +22,8 @@ def arguments(**changes):
         kv_cache_dtype="mxfp4_ds_mla",
         speculative_draft_kv_cache_dtype=None,
         speculative_algorithm="EAGLE",
-        dsa_prefill_backend="mxfp4_sparse_mla",
-        dsa_decode_backend="mxfp4_sparse_mla",
+        dsa_prefill_backend="mxfp4_ds_mla",
+        dsa_decode_backend="mxfp4_ds_mla",
         prefill_attention_backend="dsa",
         decode_attention_backend="dsa",
         page_size=64,
@@ -169,8 +169,8 @@ class TestMXFP4Admission(CustomTestCase):
         # --dsa-prefill-policy; an MXFP4 recipe that keeps it must not start.
         argv = ["--model-path", "dummy"]
         argv += ["--kv-cache-dtype", "mxfp4_ds_mla"]
-        argv += ["--dsa-prefill-backend", "mxfp4_sparse_mla"]
-        argv += ["--dsa-decode-backend", "mxfp4_sparse_mla"]
+        argv += ["--dsa-prefill-backend", "mxfp4_ds_mla"]
+        argv += ["--dsa-decode-backend", "mxfp4_ds_mla"]
         with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
             prepare_server_args(
                 argv + ["--dsa-prefill-policy", "glm53-mi350x-tp4-fp8-v1"]
@@ -208,8 +208,8 @@ class TestDSAMXFP4Resolution(CustomTestCase):
         arch="GlmMoeDsaForCausalLM",
         gfx950=True,
         sink=False,
-        prefill="mxfp4_sparse_mla",
-        decode="mxfp4_sparse_mla",
+        prefill="mxfp4_ds_mla",
+        decode="mxfp4_ds_mla",
     ):
         from sglang.srt.arg_groups.overrides import (
             ResolvedView,
@@ -255,8 +255,8 @@ class TestDSAMXFP4Resolution(CustomTestCase):
     def test_backend_without_MXFP4_is_rejected(self):
         for dtype in ("fp8_e4m3", "bfloat16", "auto"):
             for change in (
-                dict(prefill="mxfp4_sparse_mla"),
-                dict(decode="mxfp4_sparse_mla"),
+                dict(prefill="mxfp4_ds_mla"),
+                dict(decode="mxfp4_ds_mla"),
             ):
                 with (
                     self.subTest(dtype=dtype, change=change),

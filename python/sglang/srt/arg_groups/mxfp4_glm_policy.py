@@ -187,7 +187,7 @@ def _mxfp4_dsa_implementations(
     """Return the resolved DSA implementations relevant to the MXFP4 KV layout.
 
     On HIP the DSA resolver defaults omitted sub-backends to TileLang, so the
-    GLM row matches only when both explicitly select mxfp4_sparse_mla.
+    GLM row matches only when both explicitly select mxfp4_ds_mla.
     """
     if model_architecture == "GlmMoeDsaForCausalLM":
         return cfg.dsa_prefill_backend, cfg.dsa_decode_backend
@@ -268,8 +268,8 @@ def _glm53_capability(role, runtime_features, page_size, speculative_algorithm=N
         role=role,
         prefill_backend="dsa",
         decode_backend="dsa",
-        dsa_prefill_backend="mxfp4_sparse_mla",
-        dsa_decode_backend="mxfp4_sparse_mla",
+        dsa_prefill_backend="mxfp4_ds_mla",
+        dsa_decode_backend="mxfp4_ds_mla",
         gpu_architecture="gfx950",
         runtime_features=runtime_features,
         page_size=page_size,

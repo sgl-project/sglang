@@ -72,7 +72,7 @@ def make_backend(
     obj.physical_page_size = 64
     obj.dsa_index_topk = 2048
     obj.dsa_prefill_impl = obj.dsa_decode_impl = (
-        "mxfp4_sparse_mla" if mxfp4 else "flashmla_sparse"
+        "mxfp4_ds_mla" if mxfp4 else "flashmla_sparse"
     )
     obj.dsa_kv_cache_store_fp8 = False
     obj.use_mha = False
