@@ -460,8 +460,7 @@ def maybe_clone_nz_weight(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
     ):
         return src
 
-    # On torch_npu 2.10.0.post6, view(dtype) can retain a uint8 bucket's byte
-    # count as the element count, so an NZ slice copy can overwrite its neighbor.
+    # After view(dtype), the NPU descriptor may still count bytes as elements.
     storage_bytes = torch.ops.npu.get_storage_size(src) * src.element_size()
     if storage_bytes > src.untyped_storage().nbytes():
         return src.clone(memory_format=torch.contiguous_format)
