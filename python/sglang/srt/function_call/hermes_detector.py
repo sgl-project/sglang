@@ -38,20 +38,26 @@ class HermesDetector(BaseFormatDetector):
         """
         One-time parsing: Detects and parses tool calls in the provided text.
         """
-        idx = text.find(self.bot_token)
-        normal_text = text[:idx].strip() if idx != -1 else text
         if self.bot_token not in text:
-            return StreamingParseResult(normal_text=normal_text, calls=[])
+            return StreamingParseResult(normal_text=text, calls=[])
+
+        text_parts = []
+        last_end = 0
 
         calls = []
         try:
-            for match in self.tool_call_regex.findall(text):
-                raw = match[0] or match[1]
+            for match in self.tool_call_regex.finditer(text):
+                text_parts.append(text[last_end : match.start()])
+                last_end = match.end()
+                raw = match.group(1) or match.group(2)
                 if not raw:
                     continue
                 parsed = json.loads(raw.strip())
                 calls.extend(self.parse_base_json(parsed, tools))
-            return StreamingParseResult(normal_text=normal_text, calls=calls)
+            text_parts.append(text[last_end:])
+            return StreamingParseResult(
+                normal_text="".join(text_parts).strip(), calls=calls
+            )
         except Exception as e:
             logger.error(f"Error in detect_and_parse: {e}")
             return StreamingParseResult(normal_text=text)

@@ -80,6 +80,22 @@ class TestXing4_0DetectorNonStream(CustomTestCase):
     def setUp(self):
         self.tools = _tools()
 
+    def test_text_between_and_after_calls(self):
+        weather = _tag_call("get_weather", [("city", "Paris")])
+        time = _json_call("get_time", {})
+        text = f"Start {weather} then {time} done."
+        result = Xing4_0Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(result.normal_text, "Start  then  done.")
+        self.assertEqual(
+            [call.name for call in result.calls], ["get_weather", "get_time"]
+        )
+
+    def test_unfinished_call_is_not_exposed_as_content(self):
+        text = _json_call("get_time", {}) + "Done.<tool_call>get_weather"
+        result = Xing4_0Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(result.normal_text, "Done.")
+        self.assertEqual([call.name for call in result.calls], ["get_time"])
+
     def test_tag_format_parses_arguments_and_declared_types(self):
         text = _tag_call("get_weather", [("city", "Paris"), ("count", "42")])
 
