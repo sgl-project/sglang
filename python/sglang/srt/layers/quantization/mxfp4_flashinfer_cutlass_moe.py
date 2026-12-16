@@ -14,7 +14,7 @@ import torch
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
-from sglang.srt.runtime_context import get_exec, get_platform
+from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import is_flashinfer_available, log_info_on_rank0
 
 # Suppress TRT-LLM CUTLASS trace logs without overriding user configuration.
@@ -71,7 +71,13 @@ class Mxfp4FlashinferCutlassMoEMethod:
     def __init__(self, fp8_method, prefix: str):
         if not is_flashinfer_available():
             raise RuntimeError("Mxfp4FlashinferCutlassMoEMethod requires FlashInfer.")
-        self._use_mxfp8_act_scaling = get_platform().is_sm120
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            _worker_device_capability,
+        )
+
+        # The layout follows this worker's GPU; the platform flags describe
+        # device 0, which is not this one under --base-gpu-id.
+        self._use_mxfp8_act_scaling = _worker_device_capability()[0] == 12
         precision = get_exec().moe.flashinfer_mxfp4_moe_precision
         # precision=fp8 is an SM90 knob (Humming W4A8); on SM120 the MXFP8
         # activation path already computes in FP8, so the flag is simply inert
