@@ -1043,7 +1043,7 @@ def _software_stack() -> dict[str, str]:
     _, driver = cuda_driver.cuDriverGetVersion()
     properties = torch.cuda.get_device_properties(torch.cuda.current_device())
     stack = {
-        "layout_version": "5",
+        "layout_version": "6",
         "gpu": properties.name,
         "sm": f"{properties.major}.{properties.minor}",
         "sms": str(properties.multi_processor_count),
