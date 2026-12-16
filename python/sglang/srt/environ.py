@@ -1609,8 +1609,6 @@ class Envs:
     SGLANG_NPU_OFFLOAD_WAIT_SAMPLE = EnvInt(64)
     # Hard device-memory budget (GiB) for all MoE layers' paged tables; 0 disables the cap.
     SGLANG_NPU_OFFLOAD_DEVICE_BUDGET_GB = EnvFloat(0.0)
-    # Device memory (GiB) left free when auto-sizing from the device budget.
-    SGLANG_NPU_OFFLOAD_RESERVE_GB = EnvFloat(16.0)
 
     # ===================================================================
     # MUSA

@@ -18,6 +18,7 @@ from sglang.srt.layers.moe.expert_offload.budget import (
 )
 from sglang.srt.layers.moe.expert_offload.predictor import (
     ExpertPredictor,
+    NextLayerRouterPredictor,
     make_predictor,
 )
 
@@ -28,7 +29,6 @@ class ExpertOffloadConfig(msgspec.Struct, frozen=True, kw_only=True):
     max_prefetch: Optional[int] = None
     wait_sample: int = 64
     device_budget_gb: Optional[float] = None
-    reserve_gb: float = 16.0
 
 
 def load_config_from_env() -> ExpertOffloadConfig:
@@ -38,7 +38,6 @@ def load_config_from_env() -> ExpertOffloadConfig:
         max_prefetch=envs.SGLANG_NPU_OFFLOAD_PREFETCH_MAX.get() or None,
         wait_sample=envs.SGLANG_NPU_OFFLOAD_WAIT_SAMPLE.get(),
         device_budget_gb=envs.SGLANG_NPU_OFFLOAD_DEVICE_BUDGET_GB.get() or None,
-        reserve_gb=envs.SGLANG_NPU_OFFLOAD_RESERVE_GB.get(),
     )
 
 
@@ -64,6 +63,7 @@ class ExpertOffloadManager:
         self._config = None
         self._gate_weights.clear()
         self._predictor = None
+        self._coordinator = MultiDeviceCoordinator()
 
     # ------------------------------------------------------------------ layers
     def register_layer(self, layer_id: int, offload: object) -> None:
@@ -160,6 +160,9 @@ class ExpertOffloadManager:
         return {"layers": layers, "total": totals}
 
     def shutdown(self) -> None:
+        if isinstance(self._predictor, NextLayerRouterPredictor):
+            self._predictor.close()
+        self._predictor = None
         for offload in self._layers.values():
             offload.shutdown()
         self._layers.clear()

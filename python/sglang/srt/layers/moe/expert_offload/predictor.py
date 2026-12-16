@@ -78,6 +78,10 @@ class NextLayerRouterPredictor:
         self._gate_lookup = gate_lookup
         self._stream = None
 
+    def close(self) -> None:
+        """Drop the predictor stream; it is recreated on the next prediction."""
+        self._stream = None
+
     def _target_and_weight(self, ctx: PredictContext):
         target = ctx.layer_id + 1
         weight = self._gate_lookup(target)

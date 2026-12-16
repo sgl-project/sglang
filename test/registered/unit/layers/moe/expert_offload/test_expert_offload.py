@@ -14,6 +14,7 @@ from sglang.srt.layers.moe.expert_offload.budget import (
     MultiDeviceCoordinator,
 )
 from sglang.srt.layers.moe.expert_offload.cache import PagedExpertCache
+from sglang.srt.layers.moe.expert_offload.manager import get_offload_manager
 from sglang.srt.layers.moe.expert_offload.predictor import (
     NextLayerRouterPredictor,
     NoPrefetchPredictor,
@@ -291,6 +292,33 @@ class TestPredictors(CustomTestCase):
         )
         with self.assertRaises(ValueError):
             make_predictor("bogus", lambda _: None)
+
+
+class _FakeOffloadLayer:
+    def __init__(self):
+        self.closed = False
+
+    def shutdown(self) -> None:
+        self.closed = True
+
+
+class TestManager(CustomTestCase):
+    def test_shutdown_releases_predictor_and_layers(self):
+        # Manager shutdown must release the predictor's stream and every layer, so
+        # a server restart does not leak streams or stale layer state.
+        manager = get_offload_manager()
+        manager.reset()
+        try:
+            predictor = manager.predictor()
+            predictor._stream = object()
+            layer = _FakeOffloadLayer()
+            manager.register_layer(1, layer)
+            manager.shutdown()
+            self.assertIsNone(predictor._stream)
+            self.assertTrue(layer.closed)
+            self.assertIsNone(manager.layer_offload(1))
+        finally:
+            manager.reset()
 
 
 class TestBudget(CustomTestCase):

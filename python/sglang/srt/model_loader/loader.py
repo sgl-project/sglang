@@ -1395,6 +1395,12 @@ class DefaultModelLoader(BaseModelLoader):
             # to be on the global target device. This scope is for the
             # case where cpu offloading is used, where we will move the
             # parameters onto device for processing and back off after.
+            if (
+                isinstance(quant_method, QuantizeMethodBase)
+                and not quant_method.post_load_device_staging
+            ):
+                quant_method.process_weights_after_loading(module)
+                continue
             with device_loading_context(module, target_device):
                 quant_method.process_weights_after_loading(module)
         finalize_gfx115_weight_padding(model)

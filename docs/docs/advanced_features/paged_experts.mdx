@@ -462,8 +462,9 @@ The compute stream never blocks on the host.
   on-demand paging, the baseline).
 - **`SGLANG_NPU_OFFLOAD_WAIT_SAMPLE`**: record timing for every Nth compute wait (default
   `64`); timing reads happen once the event completes and never synchronize the device.
-- **`SGLANG_NPU_OFFLOAD_RESERVE_GB`**: device memory left free when sizing from a device
-  budget (default `16`).
+
+NPU graph capture is skipped when expert offload is enabled: slot plans and predictions are
+planned on the host every step, so captured graphs cannot replay them.
 
 The process-wide `ExpertOffloadManager` (`get_offload_manager()`) owns the layers, gate
 weights, predictor and aggregated metrics. `snapshot()` reports per layer and totals:
