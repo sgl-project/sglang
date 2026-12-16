@@ -244,6 +244,12 @@ def supports_cuda_vmm_feature_transport(model_config: ModelConfig) -> bool:
     return bool(getattr(model_cls, "supports_cuda_vmm_feature_transport", False))
 
 
+def supports_pd_decode_metadata_only_mm_inputs(model_config: ModelConfig) -> bool:
+    """Opt in when PD decode can pad and run with only multimodal metadata."""
+    model_cls, _ = get_model_architecture(model_config)
+    return vars(model_cls).get("supports_pd_decode_metadata_only_mm_inputs") is True
+
+
 def get_resolved_model_impl(model_config: ModelConfig) -> ModelImpl:
     resolved_model_impl = getattr(model_config, "_resolved_model_impl", None)
     if resolved_model_impl is not None:
@@ -269,9 +275,10 @@ def should_deepgemm_weight_requant_ue8m0(
     """Should we requant fp8 weights into UE8M0 format when loading the model.
 
     When output_dtype or weight_shape are provided, also checks that DeepGEMM
-    can actually run this layer at runtime (bf16 output, N%64==0, K%128==0).
-    Without these checks, scales would be converted to UE8M0 but the GEMM would
-    fall back to triton which expects float32 scales, causing wrong results.
+    can actually run this layer at runtime (bf16 output, N%64==0, K%128==0, or
+    K a multiple of the block for grouped MoE). Without these checks, scales
+    would be converted to UE8M0 but the GEMM would fall back to triton which
+    expects float32 scales, causing wrong results.
     """
     if not (
         deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
@@ -285,8 +292,9 @@ def should_deepgemm_weight_requant_ue8m0(
         return False
     if output_dtype is not None and output_dtype != torch.bfloat16:
         return False
+    k_alignment = weight_block_size[1] if grouped_moe else 128
     if weight_shape is not None and (
-        weight_shape[0] % 64 != 0 or weight_shape[1] % 128 != 0
+        weight_shape[0] % 64 != 0 or weight_shape[1] % k_alignment != 0
     ):
         return False
     return True

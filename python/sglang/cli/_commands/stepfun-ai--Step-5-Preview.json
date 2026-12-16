@@ -1,0 +1,3 @@
+[
+  {"hw":"b300","mode":null,"verified":"verified","gpus":4,"env":{},"url":"https://docs.sglang.io/cookbook/autoregressive/StepFun/Step-5-Preview#hw=b300&parallel=main&quant=fp8&moe=trtllm&hicache=off&kvDtype=bf16&spec=off","command":"sglang serve \\\n  --model-path stepfun-ai/Step-5-Preview \\\n  --tp 4 \\\n  --language-model-only \\\n  --page-size 64 \\\n  --kv-cache-dtype bfloat16 \\\n  --chunked-prefill-size 16384 \\\n  --max-running-requests 64 \\\n  --reasoning-parser step5 \\\n  --tool-call-parser step5 \\\n  --host 0.0.0.0 \\\n  --port 30000"}
+]
