@@ -838,30 +838,26 @@ class OpenAIServingChat(OpenAIServingBase):
     ) -> ChatCompletionRequest:
         """Build the chat request for a continuation turn of the web tool loop."""
         session = request._web_tools
-        if allow_builtins:
-            turn_tools = session.user_tools + session.builtin_tools
-            tool_choice = "auto"
-        else:
-            # The wrap-up turn hides the built-in tools from the prompt so the
-            # model answers instead of calling them again. It still declares
-            # them when the caller has no tools of its own, because an empty
-            # tool list switches the tool-call parser off and a <tool_call> the
-            # model writes anyway would reach the caller as raw markup in
-            # content; tool_choice="none" keeps them out of the rendered prompt.
-            turn_tools = session.user_tools or session.builtin_tools
-            tool_choice = "auto" if session.user_tools else "none"
+        # The wrap-up turn hides the built-in tools from the prompt so the model
+        # answers instead of calling them again, but the output parser keeps
+        # them: a parser that meets a name it does not know drops the call it
+        # had buffered into content, markup and arguments and all.
         updates: dict[str, Any] = {
             "messages": list(messages),
-            "tools": turn_tools,
-            "tool_choice": tool_choice,
+            "tools": session.user_tools + session.builtin_tools,
+            "tool_choice": "auto" if allow_builtins or session.user_tools else "none",
         }
         if remaining_tokens is not None:
             updates["max_completion_tokens"] = remaining_tokens
             updates["max_tokens"] = None
         turn_request = request.model_copy(update=updates)
-        # The prompt shows at most the caller's tools now, so a call to any
-        # other tool is parsed and dropped rather than left as markup.
-        turn_request._drops_unlisted_tool_calls = not allow_builtins
+        if not allow_builtins:
+            # With no caller tools, tool_choice="none" already renders no tool
+            # block, and this keeps the parser on for the call it must swallow.
+            turn_request._drops_unlisted_tool_calls = True
+            turn_request._template_tools = [
+                tool.model_dump() for tool in session.user_tools
+            ]
         return turn_request
 
     async def _convert_web_turn(
@@ -1054,6 +1050,7 @@ class OpenAIServingChat(OpenAIServingBase):
             reasoning_parts: list[str] = []
             turn_finish_reason = "stop"
             turn_usage: dict[str, Any] | None = None
+            logprobs_owed_to_visible_text = False
             try:
                 if turn == 0:
                     turn_adapted, turn_request = adapted_request, request
@@ -1106,6 +1103,22 @@ class OpenAIServingChat(OpenAIServingBase):
                             turn_finish_reason = choice["finish_reason"]
 
                         delta = choice.get("delta") or {}
+                        chunk_logprobs = choice.get("logprobs")
+                        if not delta:
+                            # The child flushes logprobs it could not attach to
+                            # a content chunk as a frame of its own; forward it
+                            # only behind text the caller actually saw, never
+                            # behind a suppressed built-in call.
+                            if (
+                                chunk_logprobs is not None
+                                and logprobs_owed_to_visible_text
+                            ):
+                                logprobs_owed_to_visible_text = False
+                                yield sse_frame(
+                                    {}, logprobs=chunk_logprobs, turn_usage=turn_usage
+                                )
+                            continue
+
                         visible: dict[str, Any] = {}
                         if delta.get("role") and not role_sent:
                             visible["role"] = delta["role"]
@@ -1119,11 +1132,12 @@ class OpenAIServingChat(OpenAIServingBase):
                         visible_calls = tool_calls.feed(delta.get("tool_calls") or [])
                         if visible_calls:
                             visible["tool_calls"] = visible_calls
+                        logprobs_owed_to_visible_text = bool(visible)
                         if visible:
                             streamed_any = True
                             yield sse_frame(
                                 visible,
-                                logprobs=choice.get("logprobs"),
+                                logprobs=chunk_logprobs,
                                 turn_usage=turn_usage,
                             )
 
@@ -1142,6 +1156,10 @@ class OpenAIServingChat(OpenAIServingBase):
                 builtin_calls = tool_calls.builtin_calls()
                 has_client_calls = tool_calls.has_client_calls()
                 if not builtin_calls:
+                    if not has_client_calls and turn_finish_reason == "tool_calls":
+                        # Every call the turn made was suppressed or unusable,
+                        # so the caller is not waiting on a tool result.
+                        final_finish_reason = "stop"
                     break
                 if (
                     allow_builtins
@@ -1546,6 +1564,27 @@ class OpenAIServingChat(OpenAIServingBase):
 
     def _request_id_prefix(self) -> str:
         return "chatcmpl-"
+
+    def _prompt_tools(self, request: ChatCompletionRequest) -> list[dict] | None:
+        """The tools the chat template renders.
+
+        This can be a subset of ``request.tools``, which drives tool-call
+        parsing instead: a web-search wrap-up turn hides the built-in tools
+        whose calls it still has to parse, and muse renders its own list.
+        """
+        if not isinstance(request.tool_choice, str):
+            return [
+                item.model_dump()
+                for item in request.tools or []
+                if item.function.name == request.tool_choice.function.name
+            ] or None
+        if not request.tools:
+            return None
+        if request._web_tools is not None and request._template_tools is not None:
+            return request._template_tools or None
+        if self.tool_call_parser == "muse" and request._template_tools:
+            return request._template_tools
+        return [item.model_dump() for item in request.tools]
 
     def _effective_tools(self, request: ChatCompletionRequest) -> list[Tool]:
         tools = list(request.tools or [])
@@ -2809,16 +2848,7 @@ class OpenAIServingChat(OpenAIServingBase):
         tools = None
         if effective_tools and request.tool_choice != "none":
             request.skip_special_tokens = False
-            if not isinstance(request.tool_choice, str):
-                tools = [
-                    item.model_dump()
-                    for item in request.tools or []
-                    if item.function.name == request.tool_choice.function.name
-                ] or None
-            elif request.tools:
-                tools = [item.model_dump() for item in request.tools]
-                if self.tool_call_parser == "muse" and request._template_tools:
-                    tools = request._template_tools
+            tools = self._prompt_tools(request)
 
         # When input_ids are provided, skip template tokenization entirely;
         # only stop tokens and tool_call_constraint are needed.

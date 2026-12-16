@@ -131,6 +131,48 @@ def _sse(frame: dict) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
 
+def _qwen_replay_stream(turn_outputs: list[list[str]]):
+    """A _generate_chat_stream stub that runs the real Qwen parser per turn.
+
+    It mirrors the child stream's frames: the parser's normal text and its
+    tool-call deltas, then one terminal finish_reason frame.
+    """
+
+    def fake_stream(adapted, processed, raw, wire=None):
+        chunks = turn_outputs.pop(0)
+        parser = FunctionCallParser(processed.tools or [], "qwen")
+
+        async def generate():
+            yield _sse({"delta": {"role": "assistant"}})
+            saw_call = False
+            for position, chunk in enumerate(chunks):
+                for text, calls in parser.parse_stream_segments(
+                    chunk, finished=position == len(chunks) - 1
+                ):
+                    if text:
+                        yield _sse({"delta": {"content": text}})
+                    for call in calls:
+                        saw_call = True
+                        function = {"arguments": call.parameters or ""}
+                        delta = {"index": call.tool_index, "function": function}
+                        if call.name:
+                            function["name"] = call.name
+                            delta["id"] = f"call_{call.tool_index}"
+                            delta["type"] = "function"
+                        yield _sse({"delta": {"tool_calls": [delta]}})
+            yield _sse(
+                {
+                    "finish_reason": "tool_calls" if saw_call else "stop",
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 8},
+                }
+            )
+            yield "data: [DONE]\n\n"
+
+        return generate()
+
+    return fake_stream
+
+
 def _search_call_frame(index: int = 0, name: str = "web_search") -> dict:
     return {
         "delta": {
@@ -313,6 +355,7 @@ class TestWebToolPolicyAndExecution(unittest.IsolatedAsyncioTestCase):
             "https://docs.sglang.io:99999/page",
             "https://docs.sglang.io:0/page",
             "http://127.0.0.1/admin",
+            "http://127.0.0.1./admin",
             "http://[::1]/admin",
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.5/internal",
@@ -970,12 +1013,14 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(label):
                 turn = self._wrap_up_turn_request(chat, user_tools)
-                prompt_tool_names = (
-                    []
-                    if turn.tool_choice == "none"
-                    else [t.function.name for t in turn.tools]
+                prompt_tools = (
+                    [] if turn.tool_choice == "none" else chat._prompt_tools(turn) or []
                 )
-                self.assertNotIn("web_search", prompt_tool_names)
+                self.assertNotIn(
+                    "web_search", [tool["function"]["name"] for tool in prompt_tools]
+                )
+                # The parser still knows the built-ins the prompt hides.
+                self.assertIn("web_search", [t.function.name for t in turn.tools])
                 self.assertTrue(chat._tool_call_parsing_active(turn))
                 effective_tools = chat._effective_tools(turn)
                 parser = FunctionCallParser(effective_tools, "qwen")
@@ -1301,6 +1346,193 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(details.cached_tokens, 0)
         self.assertEqual(details.image_tokens, 7)
         self.assertEqual(details.audio_tokens, 3)
+
+    async def test_streaming_wrap_up_never_spills_a_built_in_call_into_content(self):
+        """The cap is spent and the model calls web_search once more anyway.
+
+        The wrap-up turn used to drop the built-in tools from the request, so
+        the parser met a name it did not know mid-call, discarded what it had
+        buffered and streamed the rest of the call - arguments and all - as
+        content.
+        """
+        client_tool = {
+            "type": "function",
+            "function": {"name": "get_weather", "parameters": {"type": "object"}},
+        }
+        runner, base_url, seen = await start_mock_search_server()
+        try:
+            client = EpochalClient("test-key", base_url=base_url)
+            try:
+                chat = self._make_chat_serving(client)
+                chat._convert_to_internal_request = lambda req, raw: (
+                    SimpleNamespace(rid="rid-web-tools"),
+                    req,
+                )
+                chat._generate_chat_stream = _qwen_replay_stream(
+                    [list(QWEN_TOOL_CALL_CHUNKS), list(QWEN_TOOL_CALL_CHUNKS)]
+                )
+                with envs.SGLANG_WEB_SEARCH_MAX_CALLS.override(1):
+                    response = await chat.handle_request(
+                        ChatCompletionRequest(
+                            model="x",
+                            messages=[{"role": "user", "content": "Search sglang"}],
+                            tools=[client_tool],
+                            web_search_options={},
+                            stream=True,
+                        ),
+                        None,
+                    )
+                    frames = await _collect(response)
+                payloads = _deltas(frames)
+                content = "".join(
+                    choice["delta"].get("content") or ""
+                    for payload in payloads
+                    for choice in payload.get("choices") or []
+                )
+                self.assertNotIn("<tool_call>", content)
+                self.assertNotIn("arguments", content)
+                self.assertNotIn("sglang", content)
+                self.assertEqual(content, "Let me look it up.Let me look it up.")
+                self.assertEqual(
+                    [
+                        choice["delta"].get("tool_calls")
+                        for payload in payloads
+                        for choice in payload.get("choices") or []
+                        if choice["delta"].get("tool_calls")
+                    ],
+                    [],
+                )
+                # One turn ran the search; the wrap-up turn's call was dropped.
+                self.assertEqual([path for path, _ in seen], ["/v1/search"])
+                self.assertEqual(
+                    [
+                        choice["finish_reason"]
+                        for payload in payloads
+                        for choice in payload.get("choices") or []
+                        if choice["finish_reason"] is not None
+                    ],
+                    ["stop"],
+                )
+            finally:
+                await client.close()
+        finally:
+            await runner.cleanup()
+
+    async def test_streaming_discards_a_name_the_model_never_finished(self):
+        """A truncated internal name is hidden, and must not be dispatched.
+
+        Running it raises, which used to reach the caller as an SSE error
+        instead of the answer the turn actually produced.
+        """
+        chat = self._make_chat_serving(Mock())
+        chat._convert_to_internal_request = lambda req, raw: (
+            SimpleNamespace(rid="rid-web-tools"),
+            req,
+        )
+        chat._generate_chat_stream = _child_stream(
+            [
+                [
+                    {
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_truncated",
+                                    "type": "function",
+                                    "function": {"name": "__sglang_"},
+                                }
+                            ],
+                        }
+                    },
+                    {
+                        "finish_reason": "tool_calls",
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 3},
+                    },
+                ]
+            ]
+        )
+        response = await chat.handle_request(
+            ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "hi"}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "web_search",
+                            "parameters": {"type": "object"},
+                        },
+                    }
+                ],
+                web_search_options={},
+                stream=True,
+            ),
+            None,
+        )
+        payloads = _deltas(await _collect(response))
+        self.assertEqual([payload for payload in payloads if "error" in payload], [])
+        self.assertEqual(
+            [
+                choice["delta"].get("tool_calls")
+                for payload in payloads
+                for choice in payload.get("choices") or []
+                if choice["delta"].get("tool_calls")
+            ],
+            [],
+        )
+        self.assertEqual(
+            [
+                choice["finish_reason"]
+                for payload in payloads
+                for choice in payload.get("choices") or []
+                if choice["finish_reason"] is not None
+            ],
+            ["stop"],
+        )
+
+    async def test_streaming_forwards_a_standalone_logprobs_frame(self):
+        """With a parser on, the child flushes logprobs in a frame of its own."""
+        chat = self._make_chat_serving(Mock())
+        chat._convert_to_internal_request = lambda req, raw: (
+            SimpleNamespace(rid="rid-web-tools"),
+            req,
+        )
+        text_logprobs = {"content": [{"token": "hi", "logprob": -0.5}]}
+        hidden_logprobs = {"content": [{"token": "web_search", "logprob": -0.1}]}
+        chat._generate_chat_stream = _child_stream(
+            [
+                [
+                    {"delta": {"role": "assistant", "content": "hi"}},
+                    {"logprobs": text_logprobs},
+                    _search_call_frame(),
+                    {"logprobs": hidden_logprobs},
+                    {
+                        "finish_reason": "stop",
+                        "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+                    },
+                ]
+            ]
+        )
+        response = await chat.handle_request(
+            ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "hi"}],
+                web_search_options={},
+                stream=True,
+                logprobs=True,
+            ),
+            None,
+        )
+        streamed_logprobs = [
+            choice["logprobs"]
+            for payload in _deltas(await _collect(response))
+            for choice in payload.get("choices") or []
+            if choice["logprobs"] is not None
+        ]
+        # The flush behind visible text is forwarded; the one behind the
+        # suppressed built-in call is not.
+        self.assertEqual(streamed_logprobs, [text_logprobs])
 
 
 if __name__ == "__main__":

@@ -191,7 +191,9 @@ def _check_url_policy(
     try:
         parsed = urlparse(url)
         # .hostname and .port each re-parse the netloc, so each raises on its own.
-        host = (parsed.hostname or "").lower()
+        # A trailing dot is the same host, and hides an IP literal from
+        # ipaddress.ip_address: "127.0.0.1." must not read as a public name.
+        host = (parsed.hostname or "").lower().rstrip(".")
         port = parsed.port
     except ValueError:
         return f"URL {url!r} is not a parseable URL."
@@ -382,7 +384,11 @@ class WebToolCallStreamFilter:
         return self._release()
 
     def builtin_calls(self) -> list[tuple[str, str, str]]:
-        """``(call_id, tool_name, raw_arguments)`` for every built-in call seen."""
+        """``(call_id, tool_name, raw_arguments)`` for every runnable built-in call.
+
+        A name the model never finished is hidden like a built-in one but is
+        not one: running it would raise instead of answering, so it is dropped.
+        """
         return [
             (
                 self._calls[index]["id"] or f"call_{uuid.uuid4().hex[:24]}",
@@ -390,7 +396,7 @@ class WebToolCallStreamFilter:
                 self._calls[index]["arguments"],
             )
             for index in sorted(self._calls)
-            if self._is_builtin.get(index)
+            if self._config.kind_for_name(self._calls[index]["name"]) is not None
         ]
 
     def has_client_calls(self) -> bool:
