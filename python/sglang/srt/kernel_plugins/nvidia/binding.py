@@ -48,6 +48,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     SupportsStateSlotReset,
     WeightRelayout,
     find_spec,
+    find_spec_with_path,
     registered_architectures,
     spec_registered,
 )
@@ -1111,13 +1112,22 @@ _DEFAULT_LAUNCH_REJECTIONS = {
 }
 
 
+def _launch_arg_value(cfg: Any, arg: str) -> Any:
+    value = getattr(cfg, arg)
+    if arg == "enable_lora" and value is None and cfg.lora_paths:
+        # Match the implicit enablement in check_lora_server_args.
+        return True
+    return value
+
+
 def megakernel_launch_disable_reasons(cfg: Any, spec: MegakernelSpec) -> list[str]:
     """Check shared megakernel admission against the resolving config."""
     requires = spec.requires
     reasons = [
         f"{arg}={value!r} is in use and {spec.name} does not accept it"
         for arg, rejects in _DEFAULT_LAUNCH_REJECTIONS.items()
-        if arg not in requires.server_args and rejects(value := getattr(cfg, arg))
+        if arg not in requires.server_args
+        and rejects(value := _launch_arg_value(cfg, arg))
     ]
     if cfg.speculative_algorithm is not None and requires.ragged_verify_modes:
         mode = envs.SGLANG_RAGGED_VERIFY_MODE.get().lower()
@@ -1166,7 +1176,7 @@ def megakernel_disable_reasons(
             cfg.cuda_graph_config.decode.backend,
             req.decode_graph_backends,
         ),
-    ] + [(arg, getattr(cfg, arg), ok) for arg, ok in req.server_args.items()]
+    ] + [(arg, _launch_arg_value(cfg, arg), ok) for arg, ok in req.server_args.items()]
     exactly = [
         # another model's config may not have the field at all
         (f"config.{key}", getattr(hf_config, key, None), want)
@@ -1230,10 +1240,12 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     reasons = plugin_reasons()
     if not reasons:
         model_config = model_config_of(server_args)
-        hf_config, target = model_config.hf_config, get_device_target()
-        env_set = set_flag_env(
-            find_spec(architectures=hf_config.architectures, isa=target)[0]
+        hf_config = model_config.hf_config
+        target = get_device_target(cfg.base_gpu_id)
+        selected, path, _ = find_spec_with_path(
+            architectures=hf_config.architectures, isa=target
         )
+        env_set = set_flag_env(selected)
         spec, reasons = megakernel_disable_reasons(
             cfg=cfg, hf_config=hf_config, isa=target
         )
@@ -1249,7 +1261,8 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
             f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
         )
     logger.warning("%s is experimental. Its kernels and coverage may change.", FLAG)
-    logger.info("%s: %s on %s", FLAG, spec.name, get_device_target())
+    server_args._nvidia_megakernel_provider = (path, spec.name, spec.api_version)
+    logger.info("%s: %s on %s", FLAG, spec.name, target)
     for name in env_set:
         logger.info(
             "%s: set %s=%s for %s", FLAG, name, getattr(envs, name).get(), spec.name
@@ -1320,11 +1333,14 @@ def install_megakernel(
     hf_config: PretrainedConfig,
     capture_tail_hooks: list[Callable[..., None]],
     is_draft: bool,
+    launch_provider: tuple[str, str, int] | None = None,
 ) -> None:
     """Build the model's spec and install its forward; runs before KV cache sizing."""
     if not megakernel_enabled() or msa_serves(hf_config.architectures):
         return
-    spec = _find_spec_on_every_rank(hf_config=hf_config, is_draft=is_draft)
+    spec = _find_spec_on_every_rank(
+        hf_config=hf_config, is_draft=is_draft, launch_provider=launch_provider
+    )
     if spec is None:
         return
     # Argument resolution checks the target against launch settings. Installation
@@ -1620,19 +1636,34 @@ def _binding_class(architectures: Optional[list[str]], kind: str = "") -> type:
 
 
 def _find_spec_on_every_rank(
-    *, hf_config: PretrainedConfig, is_draft: bool
+    *,
+    hf_config: PretrainedConfig,
+    is_draft: bool,
+    launch_provider: tuple[str, str, int] | None = None,
 ) -> Optional[MegakernelSpec]:
     """The spec every rank found; for a draft model, None when no rank has one
     registered; else raise on every rank."""
     archs = hf_config.architectures
-    target = get_device_target(get_device().gpu_id)
-    spec, why = find_spec(architectures=archs, isa=target)
+    gpu_id = get_device().gpu_id
+    target = get_device_target(gpu_id)
+    spec, path, why = find_spec_with_path(architectures=archs, isa=target)
+    identity = None if spec is None else (path, spec.name, spec.api_version)
+    if (
+        identity is not None
+        and not is_draft
+        and launch_provider not in (None, identity)
+    ):
+        why = (
+            f"GPU {gpu_id} ({target}) selected {identity!r}, "
+            f"but launch validated {launch_provider!r}"
+        )
+        identity = None
     # Ranks branch together; one skipping the collectives below would hang its peers.
     lookups = _gather_tp(
         (
             spec_registered(archs, target=target) or spec_registered(archs),
             why,
-            None if spec is None else (spec.name, spec.api_version),
+            identity,
         )
     )
     if not any(is_registered for is_registered, _, _ in lookups):

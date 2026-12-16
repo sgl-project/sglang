@@ -98,7 +98,9 @@ class TestMegakernelRuntime(CustomTestCase):
         self.addCleanup(finish_patch.stop)
 
     def _install_spec(self, spec, **kw):
-        with patch.object(binding, "find_spec", return_value=(spec, "")):
+        with patch.object(
+            binding, "find_spec_with_path", return_value=(spec, "_fakes:SPEC", "")
+        ):
             return install(**kw)
 
     def test_covered_steps_run_the_megakernel_and_others_the_forward(self):

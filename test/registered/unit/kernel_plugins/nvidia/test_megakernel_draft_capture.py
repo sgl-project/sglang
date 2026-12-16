@@ -86,7 +86,9 @@ def capture_draft_graphs(spec, capture_bs, steps=2):
     lm, hooks = Lm(), []
     gpu = SimpleNamespace(multi_processor_count=160)
     with (
-        patch.object(binding, "find_spec", return_value=(spec, "")),
+        patch.object(
+            binding, "find_spec_with_path", return_value=(spec, "_fakes:SPEC", "")
+        ),
         patch.object(binding, "get_device_target", return_value=ISA),
         patch.object(binding, "deadline_s", return_value=30.0),
         patch.object(binding, "_gather_tp", side_effect=lambda x, group=None: [x]),

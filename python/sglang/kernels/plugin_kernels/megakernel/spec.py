@@ -428,6 +428,19 @@ def find_spec(
     An invalid exact registration is a rejection. Set allow_default=False to
     consider only registrations for the active device target.
     """
+    spec, _, why = find_spec_with_path(
+        architectures=architectures, isa=isa, allow_default=allow_default
+    )
+    return spec, why
+
+
+def find_spec_with_path(
+    *,
+    architectures: Optional[Sequence[str]],
+    isa: Optional[str],
+    allow_default: bool = True,
+) -> tuple[Optional[MegakernelSpec], Optional[str], str]:
+    """Resolve a spec and the registration path that supplied it."""
     why = []
     for arch in architectures or ():
         path = _REGISTRY.get((arch, isa)) if isa is not None else None
@@ -456,10 +469,15 @@ def find_spec(
                     f"{label} supports {sorted(spec.requires.device_targets)}, not {isa}"
                 )
             else:
-                return spec, ""
+                return spec, path, ""
         if exact:
             break
-    return None, "; ".join(why) or (
-        f"no megakernel spec is registered for {list(architectures or ())} on {isa} "
-        f"(registered: {registered_architectures()})"
+    return (
+        None,
+        None,
+        "; ".join(why)
+        or (
+            f"no megakernel spec is registered for {list(architectures or ())} on {isa} "
+            f"(registered: {registered_architectures()})"
+        ),
     )
