@@ -58,6 +58,7 @@ from sglang.srt.speculative.spec_utils import (
     fill_draft_window_rail,
     resolve_draft_decode_window,
 )
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     get_device_core_count,
     is_cuda,
@@ -861,14 +862,21 @@ class TritonAttnBackend(AttentionBackend):
         the serial ``extend_attention_fwd`` kernel in both eager and CUDA-graph
         modes.
         """
-        return (
-            forward_mode.is_target_verify()
-            and type(self) is TritonAttnBackend
-            and not self.is_draft_runner
-            and self.runs_decode
-            and not self.is_encoder_decoder
-            and self._target_verify_num_tokens_per_req(spec_info) == 1
-        )
+        if (
+            not forward_mode.is_target_verify()
+            or type(self) is not TritonAttnBackend
+            or self.is_draft_runner
+            or not self.runs_decode
+            or self.is_encoder_decoder
+        ):
+            return False
+        if spec_info is not None and (
+            spec_info.spec_input_type
+            not in (SpecInputType.NGRAM_VERIFY, SpecInputType.EAGLE_VERIFY)
+            or getattr(spec_info, "ragged_verify_layout", None) is not None
+        ):
+            return False
+        return self._target_verify_num_tokens_per_req(spec_info) == 1
 
     def _draft_extend_num_tokens_per_req(
         self, forward_mode: ForwardMode, spec_info: Optional[SpecInput]
@@ -2016,18 +2024,28 @@ class TritonAttnBackend(AttentionBackend):
                 forward_batch.forward_mode, forward_batch.spec_info
             )
             and self.forward_metadata.num_kv_splits is not None
-            and not layer.is_cross_attention
-            and layer.attn_type == AttentionType.DECODER
-            and getattr(forward_batch, "_attn_output", None) is None
-            and not (save_kv_cache and (k is None or v is None))
         ):
-            return self.forward_decode(
+            assert (
+                not layer.is_cross_attention
+                and layer.attn_type != AttentionType.ENCODER_ONLY
+            ), (
+                "Single-token TARGET_VERIFY decode fast path requires decoder "
+                f"self-attention; got is_cross_attention={layer.is_cross_attention}, "
+                f"attn_type={layer.attn_type}"
+            )
+            if k is None and v is None:
+                effective_save_kv = False
+            elif k is None or v is None:
+                raise ValueError("Both k and v should be None or not None")
+            else:
+                effective_save_kv = save_kv_cache
+            res = self.forward_decode(
                 q,
                 k,
                 v,
                 layer,
                 forward_batch,
-                save_kv_cache=save_kv_cache,
+                save_kv_cache=effective_save_kv,
                 sinks=sinks,
                 score_mod=score_mod,
                 aux_tensors=aux_tensors,
@@ -2037,6 +2055,15 @@ class TritonAttnBackend(AttentionBackend):
                 pack_gqa=pack_gqa,
                 gate_sink=gate_sink,
             )
+            attn_out = getattr(forward_batch, "_attn_output", None)
+            if attn_out is not None:
+                if return_lse:
+                    out_tensor, lse_out = res
+                    attn_out.copy_(out_tensor)
+                    return (attn_out, lse_out)
+                attn_out.copy_(res)
+                return attn_out
+            return res
         if _is_hip:
             _hip.check_extend(self, rel_bias, sinks, layer, gate_sink)
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)

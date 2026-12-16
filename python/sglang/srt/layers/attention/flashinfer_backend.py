@@ -933,6 +933,12 @@ class FlashInferAttnBackend(AttentionBackend):
             or not self.decode_wrappers
         ):
             return False
+        if spec_info is not None and (
+            spec_info.spec_input_type
+            not in (SpecInputType.NGRAM_VERIFY, SpecInputType.EAGLE_VERIFY)
+            or getattr(spec_info, "ragged_verify_layout", None) is not None
+        ):
+            return False
         width = (
             spec_info.num_tokens_per_req
             if spec_info is not None and spec_info.num_tokens_per_req > 0

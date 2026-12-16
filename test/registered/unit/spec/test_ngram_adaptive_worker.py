@@ -31,7 +31,7 @@ from sglang.srt.speculative import ngram_worker as nw
 from sglang.srt.speculative.adaptive_runtime_state import AdaptiveController
 from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
 from sglang.srt.speculative.ngram_info import NgramVerifyInput
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_info import SpecInputType, SpeculativeAlgorithm
 
 
 def _make_stub_worker(
@@ -767,6 +767,7 @@ class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
         backend.max_kv_len = 64
         backend.lean_total_programs = 1
         backend.lean_block_m = 16
+        backend.lean_v_head_dim = 64
         backend.device = "cpu"
         backend.dllm_attention = None
         backend.kv_indptr = torch.zeros((9,), dtype=torch.int32)
@@ -794,6 +795,21 @@ class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
             backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, spec4)
         )
         self.assertFalse(backend._is_single_token_verify(ForwardMode.EXTEND, spec1))
+        # DFLASH_VERIFY and ragged_verify_layout must NOT use single-token decode shortcut.
+        dflash1 = SimpleNamespace(
+            spec_input_type=SpecInputType.DFLASH_VERIFY, num_tokens_per_req=1
+        )
+        ragged1 = SimpleNamespace(
+            spec_input_type=SpecInputType.EAGLE_VERIFY,
+            num_tokens_per_req=1,
+            ragged_verify_layout=SimpleNamespace(),
+        )
+        self.assertFalse(
+            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, dflash1)
+        )
+        self.assertFalse(
+            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, ragged1)
+        )
 
         # 1) Eager init_forward_metadata builds decode metadata over seq_lens + 1.
         recorded_fill = []
@@ -824,9 +840,17 @@ class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
         backend.init_forward_metadata(fb)
         self.assertEqual(recorded_fill, [(2, [11, 21], 32)])
         self.assertEqual(recorded_splits, [[11, 21]])
+        self.assertEqual(fb.seq_lens.tolist(), [10, 20])
         self.assertIsNotNone(backend.forward_metadata.num_kv_splits)
         self.assertIsNone(backend.forward_metadata.qo_indptr)
         self.assertIsNone(backend.forward_metadata.custom_mask)
+
+        # Eager with seq_lens_sum=None over-allocates bs * max_kv_len safely.
+        recorded_fill.clear()
+        fb_no_sum = SimpleNamespace(**{**fb.__dict__, "seq_lens_sum": None})
+        backend.init_forward_metadata(fb_no_sum)
+        self.assertEqual(recorded_fill, [(2, [11, 21], 2 * 64)])
+        self.assertEqual(fb_no_sum.seq_lens.tolist(), [10, 20])
 
         # 2) CUDA-graph metadata capture + replay uses decode buffers over seq_lens + 1.
         recorded_cg = []
@@ -861,9 +885,9 @@ class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
         self.assertIsNone(cg_meta.qo_indptr)
         self.assertIsNone(cg_meta.custom_mask)
 
-        # 3) forward_extend delegates directly to forward_decode at d == 1.
+        # 3) forward_extend delegates directly to forward_decode at d == 1 (never falls through).
         backend.forward_metadata = cg_meta
-        sentinel = torch.zeros((2, 64))
+        sentinel = torch.full((2, 64), 3.0)
         backend.forward_decode = Mock(return_value=sentinel)
         layer = SimpleNamespace(
             is_cross_attention=False, attn_type=AttentionType.DECODER
@@ -874,6 +898,47 @@ class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
         out = backend.forward_extend(q, k, v, layer, fb, save_kv_cache=True)
         self.assertIs(out, sentinel)
         backend.forward_decode.assert_called_once()
+        self.assertTrue(backend.forward_decode.call_args.kwargs["save_kv_cache"])
+
+        # KV-sharing layers (k=None, v=None, save_kv_cache=True) pass save_kv_cache=False.
+        backend.forward_decode.reset_mock()
+        out_shared = backend.forward_extend(q, None, None, layer, fb, save_kv_cache=True)
+        self.assertIs(out_shared, sentinel)
+        self.assertFalse(backend.forward_decode.call_args.kwargs["save_kv_cache"])
+        with self.assertRaises(ValueError):
+            backend.forward_extend(q, k, None, layer, fb, save_kv_cache=True)
+
+        # DECODER_BIDIRECTIONAL delegates cleanly; ENCODER_ONLY/cross-attn fail fast.
+        backend.forward_decode.reset_mock()
+        bidir_layer = SimpleNamespace(
+            is_cross_attention=False, attn_type=AttentionType.DECODER_BIDIRECTIONAL
+        )
+        out_bidir = backend.forward_extend(q, k, v, bidir_layer, fb, save_kv_cache=True)
+        self.assertIs(out_bidir, sentinel)
+        backend.forward_decode.assert_called_once()
+
+        enc_layer = SimpleNamespace(
+            is_cross_attention=False, attn_type=AttentionType.ENCODER_ONLY
+        )
+        with self.assertRaises(AssertionError):
+            backend.forward_extend(q, k, v, enc_layer, fb, save_kv_cache=True)
+
+        # Preallocated _attn_output receives copy (with and without return_lse).
+        attn_out_buf = torch.zeros((2, 64))
+        fb_out = SimpleNamespace(**{**fb.__dict__, "_attn_output": attn_out_buf})
+        out_copied = backend.forward_extend(q, k, v, layer, fb_out, save_kv_cache=True)
+        self.assertIs(out_copied, attn_out_buf)
+        self.assertTrue(torch.equal(attn_out_buf, sentinel))
+
+        lse_sentinel = torch.ones((2, 4))
+        backend.forward_decode.return_value = (sentinel, lse_sentinel)
+        attn_out_buf.zero_()
+        out_lse, lse_ret = backend.forward_extend(
+            q, k, v, layer, fb_out, save_kv_cache=True, return_lse=True
+        )
+        self.assertIs(out_lse, attn_out_buf)
+        self.assertIs(lse_ret, lse_sentinel)
+        self.assertTrue(torch.equal(attn_out_buf, sentinel))
 
     def test_flashinfer_single_token_verify_uses_decode_wrappers_and_fast_plan(self):
         from sglang.srt.layers.attention import flashinfer_backend as fi
@@ -909,6 +974,20 @@ class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
         self.assertFalse(
             backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, spec4)
         )
+        dflash1 = SimpleNamespace(
+            spec_input_type=SpecInputType.DFLASH_VERIFY, num_tokens_per_req=1
+        )
+        ragged1 = SimpleNamespace(
+            spec_input_type=SpecInputType.EAGLE_VERIFY,
+            num_tokens_per_req=1,
+            ragged_verify_layout=SimpleNamespace(),
+        )
+        self.assertFalse(
+            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, dflash1)
+        )
+        self.assertFalse(
+            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, ragged1)
+        )
 
         # 1) Eager init_forward_metadata plans decode_wrappers over seq_lens + 1.
         fb = SimpleNamespace(
@@ -934,6 +1013,21 @@ class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
         self.assertEqual(args[2], 32)
         self.assertIsNone(kwargs["spec_info"])
         self.assertIs(kwargs["decode_wrappers"], backend.decode_wrappers)
+        # ForwardBatch seq_lens / seq_lens_cpu must remain unmutated.
+        self.assertEqual(fb.seq_lens.tolist(), [10, 20])
+        self.assertEqual(fb.seq_lens_cpu.tolist(), [10, 20])
+
+        # Eager with seq_lens_cpu=None and seq_lens_sum=None falls back cleanly.
+        backend.indices_updater_decode.update.reset_mock()
+        fb_gpu_only = SimpleNamespace(
+            **{**fb.__dict__, "seq_lens_cpu": None, "seq_lens_sum": None}
+        )
+        backend.init_forward_metadata(fb_gpu_only)
+        args, kwargs = backend.indices_updater_decode.update.call_args
+        self.assertEqual(args[0].tolist(), [11, 21])
+        self.assertIsNone(args[1])
+        self.assertEqual(args[2], 32)
+        self.assertEqual(fb_gpu_only.seq_lens.tolist(), [10, 20])
 
         # 2) CUDA-graph capture creates decode wrappers & installs fast_decode_plan.
         fake_fast_plan = Mock()
@@ -955,8 +1049,22 @@ class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
         backend.init_forward_metadata_out_graph(fb, in_capture=False)
         args, kwargs = backend.indices_updater_decode.update.call_args
         self.assertEqual(args[0].tolist(), [11, 21])
+        self.assertEqual(args[1].tolist(), [11, 21])
+        self.assertEqual(args[2], 32)
         self.assertIsNone(kwargs["spec_info"])
         self.assertEqual(kwargs["decode_wrappers"], [cg_wrapper])
+        self.assertEqual(fb.seq_lens.tolist(), [10, 20])
+        self.assertEqual(fb.seq_lens_cpu.tolist(), [10, 20])
+
+        # 2c) CUDA-graph replay with seq_lens_cpu=None and seq_lens_sum=None.
+        backend.indices_updater_decode.update.reset_mock()
+        backend.init_forward_metadata_out_graph(fb_gpu_only, in_capture=False)
+        args, kwargs = backend.indices_updater_decode.update.call_args
+        self.assertEqual(args[0].tolist(), [11, 21])
+        self.assertIsNone(args[1])
+        self.assertIsNone(args[2])
+        self.assertIsNone(kwargs["spec_info"])
+        self.assertEqual(fb_gpu_only.seq_lens.tolist(), [10, 20])
 
         # 3) forward_extend delegates to forward_decode when DecodeMetadata is active.
         sentinel = torch.zeros((2, 64))
