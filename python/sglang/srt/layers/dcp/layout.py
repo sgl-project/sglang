@@ -392,40 +392,6 @@ def _chunk_bounds(plan: DcpPackedReadPlan):
     return q, rem, n
 
 
-def packed_row_of(pos: int, plan: DcpPackedReadPlan) -> int:
-    """Reference implementation of the remap, one position at a time.
-
-    Exists to be the thing ``remap_topk_to_packed`` is checked against on CPU:
-    the tensor version has to fuse the branch into ``where`` and do floor
-    division on a signed tensor, and those are the two places this kind of
-    arithmetic goes wrong.
-    """
-    if pos < 0:
-        return pos
-    if pos < plan.prefix_len:
-        c = plan.dcp_size
-        b = plan.interleave_size
-        block, offset = divmod(pos, b)
-        i = block // c * b + offset
-        r = block % c
-        if plan.chunks == 1:
-            return r * plan.send_rows + i
-        # Chunk-major: local row i of rank r = chunk k, in-chunk row j, and
-        # chunk k's block starts at c * (k * q) rows in (chunks before it each
-        # held q local rows x c ranks).
-        q, rem, n = _chunk_bounds(plan)
-        if i < (n - 1) * q:
-            k = i // q
-            j = i - k * q
-            sk = q
-        else:
-            k = n - 1
-            j = i - (n - 1) * q
-            sk = q + rem
-        return c * (k * q) + r * sk + j
-    return plan.gathered_rows + (pos - plan.prefix_len)
-
-
 def remap_topk_to_packed(
     topk_indices: torch.Tensor, plan: DcpPackedReadPlan
 ) -> torch.Tensor:
@@ -447,9 +413,9 @@ def remap_topk_to_packed(
     else:
         # D2v2 chunk-major: local row i of rank r sits in chunk k = i // q
         # (the last chunk absorbs the remainder) at in-chunk row j, and chunk
-        # k's block starts c * (k * q) rows in. Same arithmetic as
-        # packed_row_of, fused into where/clamp because this runs on a
-        # [tokens, k] tensor 21 times a forward.
+        # k's block starts c * (k * q) rows in. The arithmetic is fused into
+        # where/clamp because this runs on a [tokens, k] tensor 21 times a
+        # forward.
         q, rem, n = _chunk_bounds(plan)
         k = torch.div(local_row, q, rounding_mode="floor").clamp(max=n - 1)
         j = torch.where(k == n - 1, local_row - (n - 1) * q, local_row - k * q)

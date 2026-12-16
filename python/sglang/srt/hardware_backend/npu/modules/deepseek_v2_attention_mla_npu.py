@@ -597,8 +597,9 @@ def prepare_dcp_extend_metadata_npu(
     NPU decode and short-tail extends gather the query and read rank-local
     metadata off the attention backend instead.
     """
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
     # Draft KV is replicated and never uses this target KV gather plan.
-    if get_mla_dcp_backend(forward_context.get_attn_backend()).is_draft_worker:
+    if backend.is_draft_worker:
         return None
 
     # The gathered-KV operator path is bf16/fp16 only; any other KV dtype keeps
@@ -607,10 +608,6 @@ def prepare_dcp_extend_metadata_npu(
         torch.bfloat16,
         torch.float16,
     ):
-        return None
-    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-    # Draft workers keep a replicated KV pool even with a DCP target.
-    if getattr(backend, "is_draft_worker", False):
         return None
     pool = getattr(backend, "token_to_kv_pool", None)
     # The gathered operator reads separate latent and RoPE buffers.
@@ -658,35 +655,6 @@ def _pad_dcp_extend_send(shards: torch.Tensor, plan) -> torch.Tensor:
         src += local_len
         dst += padded_len
     return send
-
-
-def _dcp_extend_send_rows(pool, layer, md, plan):
-    """This rank's padded prefix shard for the current layer.
-
-    Prefix rows only, so it reads nothing the current forward wrote. One send
-    per gathered key, in scratch order (latent then rope); None when the plan
-    gathers nothing.
-    """
-    if not plan.send_rows:
-        return None
-    send_nope, send_rope = pool.get_mla_kv_buffer(layer, md.dcp_local_prefix_kv_indices)
-    if plan.local_lens != plan.padded_lens:
-        # Served prefixes are cycle-aligned and need no padding; this is the
-        # general case.
-        send_nope = _pad_dcp_extend_send(send_nope, plan)
-        send_rope = _pad_dcp_extend_send(send_rope, plan)
-    return [send_nope, send_rope]
-
-
-def _dcp_extend_all_gather(parallel, piece, pairs) -> None:
-    """The collectives for one piece; ``pairs`` is [(scratch, send), ...]."""
-    gathered = (piece.send_end - piece.send_start) * parallel.dcp_size
-    if not gathered:
-        return
-    for scratch, send in pairs:
-        parallel.dcp_group.all_gather_into_tensor(
-            scratch[:gathered], send[piece.send_start : piece.send_end]
-        )
 
 
 class _DcpGatherPrefetcher:
@@ -842,10 +810,7 @@ def _dcp_gather_extend_kv_npu(
     minutes. The keys travel separately because the operator takes them apart.
     """
     parallel = runtime_context.get_parallel()
-    # The byte rule decided once per forward in build_dcp_extend_gather_plan.
     plan = metadata.extend_gather_plan
-
-    pool = get_token_to_kv_pool()
     total_rows = plan.pieces[-1].out_end if plan.pieces else 0
     out_nope = dcp_extend_gather_buffer("latent", k_nope, total_rows)
     out_rope = dcp_extend_gather_buffer("rope", k_pe, total_rows)
@@ -860,25 +825,35 @@ def _dcp_gather_extend_kv_npu(
         ),
     ]
 
+    # Prefix rows only, so it reads nothing this forward wrote.
+    sends = [None, None]
+    if plan.send_rows:
+        sends = list(
+            get_token_to_kv_pool().get_mla_kv_buffer(
+                m.attn_mqa, metadata.dcp_local_prefix_kv_indices
+            )
+        )
+        if plan.local_lens != plan.padded_lens:
+            # Served prefixes are cycle-aligned and need no padding; this is
+            # the general case.
+            sends = [_pad_dcp_extend_send(send, plan) for send in sends]
+
     # Every rank runs (or skips) the same collectives in the same order. Gather
     # and index_select stay INTERLEAVED per piece: pieces share one scratch, so
     # hoisting the gathers would let piece n+1 overwrite piece n unread.
-    sends = _dcp_extend_send_rows(pool, m.attn_mqa, metadata, plan)
-
     for piece in plan.pieces:
         gathered = (piece.send_end - piece.send_start) * parallel.dcp_size
         rows = gathered + piece.extend_end - piece.extend_start
-        if sends is not None:
-            _dcp_extend_all_gather(
-                parallel, piece, [(buf, s) for (buf, _), s in zip(scratches, sends)]
-            )
-        for out, (buf, own) in zip((out_nope, out_rope), scratches):
+        for out, (buf, own), send in zip((out_nope, out_rope), scratches, sends):
+            if gathered:
+                parallel.dcp_group.all_gather_into_tensor(
+                    buf[:gathered], send[piece.send_start : piece.send_end]
+                )
             scratch = buf[:rows]
             scratch[gathered:] = own[piece.extend_start : piece.extend_end]
             torch.index_select(
                 scratch, 0, piece.index, out=out[piece.out_start : piece.out_end]
             )
-
     return out_nope, out_rope
 
 

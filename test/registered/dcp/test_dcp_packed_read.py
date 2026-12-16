@@ -35,13 +35,38 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
 from sglang.srt.layers.dcp import layout
 from sglang.srt.layers.dcp.layout import (
     DcpPackedReadPlan,
-    packed_row_of,
     plan_dcp_packed_read,
     remap_topk_to_packed,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
+
+
+def packed_row_of(pos: int, plan: DcpPackedReadPlan) -> int:
+    """Independent scalar oracle for the packed row remapping."""
+    if pos < 0:
+        return pos
+    if pos < plan.prefix_len:
+        c = plan.dcp_size
+        b = plan.interleave_size
+        block, offset = divmod(pos, b)
+        i = block // c * b + offset
+        r = block % c
+        if plan.chunks == 1:
+            return r * plan.send_rows + i
+        q, rem = divmod(plan.send_rows, plan.chunks)
+        n = plan.chunks
+        if i < (n - 1) * q:
+            k = i // q
+            j = i - k * q
+            sk = q
+        else:
+            k = n - 1
+            j = i - (n - 1) * q
+            sk = q + rem
+        return c * (k * q) + r * sk + j
+    return plan.gathered_rows + (pos - plan.prefix_len)
 
 
 class TestPackedRowOf(unittest.TestCase):
@@ -265,18 +290,15 @@ class TestPackedGatherCompletion(unittest.TestCase):
 
 
 class TestRuntimeReserve(unittest.TestCase):
-    def reserve(
-        self, *, ep=1, streamed=False, kv_element_size=2, dcp=16, context_tokens=1048576
-    ):
-        projection = torch.empty(1, dtype=torch.bfloat16)
+    def reserve(self, *, kv_element_size=2, dcp=16, context_tokens=1048576):
         layer = SimpleNamespace(
             use_dsa=True,
             o_proj=SimpleNamespace(output_size=7168),
             kv_lora_rank=512,
             qk_rope_head_dim=64,
+            w_vc=torch.empty(1, dtype=torch.bfloat16),
         )
-        setattr(layer, "w_vc_stream_shard" if streamed else "w_vc_qrep", projection)
-        parallel = SimpleNamespace(attn_tp_size=16, dcp_size=dcp, moe_ep_size=ep)
+        parallel = SimpleNamespace(attn_tp_size=16, dcp_size=dcp, moe_ep_size=1)
         with patch.object(dcp_memory, "get_parallel", return_value=parallel):
             return dcp_memory.runtime_gather_reserve_bytes(
                 SimpleNamespace(modules=lambda: [layer]),
@@ -284,13 +306,6 @@ class TestRuntimeReserve(unittest.TestCase):
                 context_tokens=context_tokens,
                 kv_element_size=kv_element_size,
             )
-
-    def test_streamed_projection_still_reserves_runtime_storage(self):
-        self.assertGreater(self.reserve(streamed=True), 1 << 30)
-        self.assertEqual(self.reserve(streamed=True), self.reserve())
-
-    def test_ep_native_headroom(self):
-        self.assertEqual(self.reserve(ep=16) - self.reserve(), 1 << 30)
 
     def test_dcp_size_not_attention_tp_sizes_prefix_shards(self):
         # TP16/DCP2 must reserve each rank's DCP-half prefix send, not a

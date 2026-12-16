@@ -17,12 +17,7 @@ def runtime_gather_reserve_bytes(
     row_bytes = 0
     prefix_row_bytes = 0
     for layer in model.modules():
-        # Prepared projection rings are already resident in the free-memory sample.
-        projection = getattr(layer, "w_vc_qrep", None)
-        if projection is None:
-            projection = getattr(layer, "w_vc_stream_shard", None)
-        if projection is None:
-            projection = getattr(layer, "w_vc", None)
+        projection = getattr(layer, "w_vc", None)
         if projection is not None and getattr(layer, "use_dsa", False):
             hidden = layer.o_proj.output_size
             row_bytes = max(row_bytes, 2 * tokens * hidden * projection.element_size())

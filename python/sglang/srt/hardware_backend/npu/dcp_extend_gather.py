@@ -381,18 +381,6 @@ def dcp_packed_kv_lens(forward_batch, plan: DcpPackedReadPlan, device) -> torch.
     return cached
 
 
-def _dcp_all_gather_async(group, out: torch.Tensor, send: torch.Tensor):
-    """The chunked gather's async collective; returns a Work handle or None.
-
-    torch.distributed directly rather than a GroupCoordinator method: the
-    chunked DCP gather is the only async all-gather user on NPU, so the async
-    path stays NPU-side and GroupCoordinator keeps its synchronous API.
-    """
-    return torch.distributed.all_gather_into_tensor(
-        out, send, group=group.device_group, async_op=True
-    )
-
-
 def dcp_issue_gather_chunks(
     group, out: torch.Tensor, send: torch.Tensor, plan: DcpPackedReadPlan
 ) -> None:
@@ -426,8 +414,11 @@ def dcp_issue_gather_chunks(
     for k in range(n):
         sz = q + (rem if k == n - 1 else 0)
         works.append(
-            _dcp_all_gather_async(
-                group, out[c * st : c * (st + sz)], send[st : st + sz]
+            torch.distributed.all_gather_into_tensor(
+                out[c * st : c * (st + sz)],
+                send[st : st + sz],
+                group=group.device_group,
+                async_op=True,
             )
         )
         st += sz
