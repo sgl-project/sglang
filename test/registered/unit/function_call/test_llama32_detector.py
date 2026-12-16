@@ -101,11 +101,15 @@ class TestLlama32Detector(CustomTestCase):
         self.assertEqual(result.calls[1].name, "search")
 
     def test_trailing_text_without_separator_preserves_first_character(self):
-        """Plain text immediately after a tool call must remain intact."""
-        text = '<|python_tag|>{"name":"search","arguments":{}}Done'
-        result = self.detector.detect_and_parse(text, self.tools)
-        self.assertEqual(len(result.calls), 1)
-        self.assertEqual(result.normal_text, "Done")
+        """A JSON prefix in trailing text must not swallow text or lose the call."""
+        call = '<|python_tag|>{"name":"search","arguments":{"query":"x"}}'
+        for suffix in ("Done", "1 result found", '{"count":1}', "{'count': 1}"):
+            with self.subTest(suffix=suffix):
+                result = self.detector.detect_and_parse(call + suffix, self.tools)
+                self.assertEqual(len(result.calls), 1)
+                self.assertEqual(result.calls[0].name, "search")
+                self.assertEqual(json.loads(result.calls[0].parameters), {"query": "x"})
+                self.assertEqual(result.normal_text, suffix)
 
     def test_tool_call_with_multiple_arguments(self):
         text = '<|python_tag|>{"name": "get_weather", "arguments": {"city": "London", "unit": "celsius"}}'

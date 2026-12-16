@@ -62,19 +62,15 @@ class Llama32Detector(BaseFormatDetector):
 
         decoder = json.JSONDecoder()
         idx = 0
-        safe_idx = idx  # the index of the last valid JSON object
+        safe_idx = idx  # End of the last tool call and its optional separator.
         all_actions = []
         action_text_len = len(action_text)
         while idx < action_text_len:
             try:
-                obj, end = decoder.raw_decode(action_text[idx:])
-                all_actions.append(obj)
-                idx += end
-                if action_text.startswith(self.tool_call_separator, idx):
-                    idx += len(self.tool_call_separator)
-                safe_idx = idx
+                obj, end = decoder.raw_decode(action_text, idx)
             except json.JSONDecodeError:
                 # Try Python dict conversion as fallback
+                obj = None
                 try:
                     dict_end = idx
                     brace_count = 0
@@ -92,19 +88,26 @@ class Llama32Detector(BaseFormatDetector):
                         json_version = self._convert_python_dict_to_json(potential_dict)
                         if json_version != potential_dict:
                             obj, _ = decoder.raw_decode(json_version)
-                            all_actions.append(obj)
-                            idx = dict_end
-                            if action_text.startswith(self.tool_call_separator, idx):
-                                idx += len(self.tool_call_separator)
-                            safe_idx = idx
-                            continue
-                except:
+                            end = dict_end
+                except json.JSONDecodeError:
                     pass
 
-                next_obj_start = action_text.find('{"name":', idx + 1)
-                if next_obj_start == -1:
-                    break
-                idx = next_obj_start
+                if obj is None:
+                    idx = action_text.find('{"name":', idx + 1)
+                    if idx == -1:
+                        break
+                    continue
+
+            # Trailing text can start with a JSON value, e.g. "1 result found".
+            name = obj.get("name") if isinstance(obj, dict) else None
+            if not isinstance(name, str) or not name:
+                break
+
+            all_actions.append(obj)
+            idx = end
+            if action_text.startswith(self.tool_call_separator, idx):
+                idx += len(self.tool_call_separator)
+            safe_idx = idx
 
         # Only process if we found valid JSON objects
         calls = self.parse_base_json(all_actions, tools) if all_actions else []
