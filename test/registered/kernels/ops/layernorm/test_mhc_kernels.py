@@ -261,6 +261,21 @@ def _mhc_mix_reference(x, w, scale, base):
     return pre, post, comb
 
 
+@pytest.mark.parametrize("rows", [5, 6, 12, 30, 31])
+def test_hopper_packed_mhc_stats(rows):
+    from sglang.kernels.ops.layernorm.mhc import hc_mix_stats_sinkhorn
+    from sglang.srt.utils import is_sm90_supported
+
+    if not is_sm90_supported():
+        pytest.skip("Hopper V4.1 packed mHC statistics")
+    x, w, scale, base = _mhc_mix_inputs(rows)
+    actual = hc_mix_stats_sinkhorn(
+        x.flatten(1), w, scale, base, 4, 20, 1e-6, 1e-6, packed=True
+    )
+    for result, expected in zip(actual, _mhc_mix_reference(x, w, scale, base)):
+        torch.testing.assert_close(result.double(), expected, rtol=1e-5, atol=2e-6)
+
+
 @pytest.mark.parametrize("num_tokens", [32, 33, 64, 128, 257, 4096, 4097, 8192])
 def test_hopper_compensated_mhc(num_tokens):
     from sglang.srt.environ import envs

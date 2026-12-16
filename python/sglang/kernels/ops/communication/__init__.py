@@ -107,6 +107,18 @@ for _bk in ("torch", "cute_dsl", "helion"):
     )
 del _bk
 
+# DeepSeek V4.1 uses four equal vocabulary shards and a cyclic mHC reduction.
+for _fn in ("gather_vocabulary_shards", "scatter_markov_latent", "mhc_peer_post"):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.communication.dsv41:{_fn}",
+            capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))}),
+        )
+    )
+del _fn
+
 # DSA prefill ShardQ exchange: peer pushes into symmetric-memory buffers.
 for _fn in ("push_rows_to_peers", "push_cols_to_peers"):
     _register_op(

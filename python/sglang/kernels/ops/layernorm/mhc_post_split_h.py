@@ -6,11 +6,42 @@ import triton.language as tl
 
 
 @triton.jit
-def _mhc_post_split_h_kernel(X, R, P, C, Y, H: tl.constexpr, B: tl.constexpr):
+def _cyclic_sum(X, Peer1, Peer2, Peer3, pos, valid):
+    # Match the cyclic BF16 reduction before the FP32 post FMAs.
+    a = tl.load(X + pos, valid, 0).to(tl.float32)
+    b = tl.load(Peer1 + pos, valid, 0).to(tl.float32)
+    c = tl.load(Peer2 + pos, valid, 0).to(tl.float32)
+    d = tl.load(Peer3 + pos, valid, 0).to(tl.float32)
+    ab = (a + b).to(tl.bfloat16)
+    abc = (ab.to(tl.float32) + c).to(tl.bfloat16)
+    return (abc.to(tl.float32) + d).to(tl.bfloat16)
+
+
+@triton.jit
+def _mhc_post_split_h_kernel(
+    X,
+    R,
+    P,
+    C,
+    Y,
+    H: tl.constexpr,
+    B: tl.constexpr,
+    Peer1=None,
+    Peer2=None,
+    Peer3=None,
+    Live=None,
+    rank=0,
+    offset=0,
+):
     token = tl.program_id(0)
     h = tl.program_id(1) * B + tl.arange(0, B)
     channel = tl.arange(0, 4)
-    x = tl.load(X + token * H + h, h < H, 0).to(tl.float32)
+    if Live is None:
+        x = tl.load(X + token * H + h, h < H, 0).to(tl.float32)
+    else:
+        pos = offset + token * H + h
+        valid = token < tl.load(Live + rank)
+        x = _cyclic_sum(X, Peer1, Peer2, Peer3, pos, valid).to(tl.float32)
     post = tl.load(P + token * 4 + channel)
     residual0 = tl.load(R + token * 4 * H + h, h < H, 0).to(tl.float32)
     comb0 = tl.load(C + token * 16 + channel)

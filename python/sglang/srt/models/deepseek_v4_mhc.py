@@ -56,7 +56,7 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.models.deepseek_v2 import MoEOutput
-from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
+from sglang.srt.runtime_context import get_exec, get_forward, get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu, is_xpu
 
 _is_gfx95_supported = is_gfx95_supported()
@@ -133,6 +133,7 @@ class HcConfig(NamedTuple):
     hidden: int
     pre_from_prev: bool
     cp_prefill: bool
+    is_dsv41: bool = False
 
 
 class HcSubLayer(NamedTuple):
@@ -332,8 +333,45 @@ def make_boundary(
 # ---------------------------------------------------------------------------
 
 
-def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor):
+def use_stats_stream(
+    cfg: HcConfig,
+    forward_batch: ForwardBatch,
+    x: torch.Tensor,
+    *,
+    dspark_draft: bool = False,
+):
     if not cfg.pre_from_prev:
+        return False
+    width = 5 if dspark_draft else 6
+    if (
+        cfg.is_dsv41
+        and get_platform().is_sm90
+        and forward_batch.forward_mode.is_target_verify()
+        and width <= x.shape[0] < 32
+        and x.shape[0] == width * forward_batch.batch_size
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and x.is_contiguous()
+        and not get_exec().deterministic.enable_deterministic_inference
+        and not is_batch_invariant_mode_enabled()
+    ):
+        from sglang.srt.model_executor.forward_context import (
+            get_forward_context,
+            has_forward_context,
+        )
+
+        # Only the serialized DP4 DSpark graphs publish this padded row stride.
+        # Fork at the residual producer and join before the post, as in decode.
+        if not has_forward_context():
+            return False
+        context = get_forward_context()
+        # The draft has no MoE live counts. Its peer head is only published
+        # for padded, non-breakable graphs with five rows per request.
+        bounds = context.peer_verify if dspark_draft else context.moe_dp_live
+        return bounds is not None and bounds[1] == x.shape[0]
+    if cfg.is_dsv41 and dspark_draft and get_platform().is_sm90:
         return False
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
@@ -420,8 +458,21 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     use_bf16_projection = bf16_parts is not None and (
         hopper_medium or bf16_decode_grid or 4096 <= x_flat.shape[0] <= 65536
     )
+    # Fuse the ordered split-K reduction and Sinkhorn for small Hopper batches.
+    # Keep the TileLang transcendental lowering in batch-invariant mode.
+    packed_stats = (
+        cfg.is_dsv41
+        and get_platform().is_sm90
+        and not get_exec().deterministic.enable_deterministic_inference
+        and 1 < x.shape[0] < 32
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and not is_batch_invariant_mode_enabled()
+    )
     hopper_fused_stats = get_platform().is_sm90 and (
-        x.shape[0] == 1 or (bf16_parts is not None and 32 <= x.shape[0] <= 65536)
+        packed_stats
+        or x.shape[0] == 1
+        or (bf16_parts is not None and 32 <= x.shape[0] <= 65536)
     )
     # gfx950 uses the fused Triton port at every row count (MI350X).
     use_fused_stats = _is_gfx95_supported or (
@@ -470,6 +521,7 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
                 cfg.sinkhorn_iters,
                 cfg.rms_eps,
                 cfg.eps,
+                packed=packed_stats,
             )
         return pre, post, comb
     if x.is_cuda and torch.version.cuda is not None:
@@ -532,6 +584,7 @@ def combine(
     hc: HcSubLayer,
     state: HcState,
     quantized: Optional[list] = None,
+    paired_dp=None,
 ) -> torch.Tensor:
     """The sublayer's input: ``norm(sum_k pre[k] * R[k])``, short-circuited by
     whatever the previous post left in ``state.input``."""
@@ -542,7 +595,7 @@ def combine(
         return shortcut.rows
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
-    return _combine(hc, state, quantized)
+    return _combine(hc, state, quantized, paired_dp)
 
 
 def _npu_combine_premix(
@@ -589,6 +642,7 @@ def _combine(
     hc: HcSubLayer,
     state: HcState,
     quantized: Optional[list],
+    paired_dp=None,
 ) -> torch.Tensor:
     """The combine computed from the residual's rows."""
     cfg, norm = hc.cfg, hc.norm
@@ -636,7 +690,10 @@ def _combine(
             return y
         from sglang.kernels.ops.layernorm.hc_combine_norm import hc_combine_norm
 
-        return hc_combine_norm(x_flat, apply_pre, norm.weight, norm.variance_epsilon)
+        peers = paired_dp.destinations(x.shape[0]) if paired_dp is not None else None
+        return hc_combine_norm(
+            x_flat, apply_pre, norm.weight, norm.variance_epsilon, peers=peers
+        )
     return norm(mhc_combine(x_flat, apply_pre, cfg.mult, x.dtype))
 
 

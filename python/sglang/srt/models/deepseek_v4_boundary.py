@@ -96,6 +96,13 @@ class HcUpdate:
                 world_size=self.layer.self_attn.attn_tp_size,
                 precomputed=state.stats,
             )
+        from sglang.srt.models.deepseek_common.paired_dp import PairedDpTransport
+
+        if isinstance(output, PairedDpTransport):
+            pre, post, comb = mhc._compute_triplet(
+                hc, state.streams, state.stats_stream, state.stats
+            )
+            return mhc.HcState(output.consume_post(state.streams, post, comb), pre)
         return mhc.run_moe_post(
             hc,
             output,
@@ -219,7 +226,12 @@ class HcReadCall(HcRead):
             streams = residual.residual
             stream = (
                 layer.hc_stats_stream
-                if mhc.use_stats_stream(layer.hc_cfg, self.batch, streams)
+                if mhc.use_stats_stream(
+                    layer.hc_cfg,
+                    self.batch,
+                    streams,
+                    dspark_draft=getattr(layer, "is_dspark_draft", False),
+                )
                 else None
             )
             if (
@@ -236,7 +248,8 @@ class HcReadCall(HcRead):
                 else None
             )
             hc = layer.attn_hc if self.attention else layer.ffn_hc
-            x = mhc.combine(hc, residual, quantized)
+            pair = None if self.attention else getattr(self.batch, "_paired_dp", None)
+            x = mhc.combine(hc, residual, quantized, paired_dp=pair)
             stats = residual.stats
             residual.release()
             return x, ReadState(
@@ -512,6 +525,7 @@ class MoeTransport(MoeRowTransport):
         self.rows = rows
         if (rows.group is None) != (not get_moe_a2a_backend().is_none()):
             raise ValueError("MoE backend does not match its transport output contract")
+        self.paired_dp = getattr(forward_batch, "_paired_dp", None)
         cp = TokenAxis.ATTN_CP in rows.source.sharded
         super().__init__(
             layer.mlp,
@@ -520,6 +534,7 @@ class MoeTransport(MoeRowTransport):
             call.input_ids,
             call.input_ids_global,
             boundary_reduction=layer.boundary_reduction,
+            paired_dp=self.paired_dp,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
             use_cp=cp,
             moe_gather=not cp
@@ -540,6 +555,26 @@ class MoeTransport(MoeRowTransport):
 
     def prepare_output(self, hidden_states):
         self.input = None
+        if self.paired_dp is not None:
+            from sglang.srt.layers.quantization.mxfp4_humming_moe import (
+                Mxfp4HummingMoEMethod,
+            )
+
+            # Humming has already applied the route scale. Add the TP-sharded
+            # shared contribution directly into the return buffer exactly once.
+            if (
+                type(hidden_states) is MoEOutput
+                and not hidden_states.shared_is_replicated
+                and isinstance(
+                    hidden_states.experts.quant_method, Mxfp4HummingMoEMethod
+                )
+            ):
+                return self.paired_dp.publish(
+                    hidden_states.routed, hidden_states.shared
+                )
+            if isinstance(hidden_states, MoEOutput):
+                hidden_states = MoeFinalize(hidden_states).complete(reduce=False)
+            return self.paired_dp.publish(hidden_states, None)
         if isinstance(hidden_states, MoEOutput):
             completion = MoeFinalize(hidden_states)
             # Without a declared group, only an a2a combine that already summed
@@ -557,7 +592,7 @@ class MoeTransport(MoeRowTransport):
         return hidden_states
 
     def return_output(self, hidden_states):
-        if self.defers_sum:
+        if self.paired_dp is not None or self.defers_sum:
             return hidden_states
         value = super().return_output(hidden_states)
         if value.shape[0] != self.source_rows:
