@@ -590,13 +590,8 @@ for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
     )
 del _name
 
-register_kernel(
-    KernelSpec(
-        op="attention.sparse_gqa_prefill_sm120",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.attention.sparse_gqa_prefill_sm120:sparse_gqa_prefill_sm120",
-        capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}
-        ),
-    )
+register_op(
+    "attention.sparse_gqa_prefill_sm120",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )
