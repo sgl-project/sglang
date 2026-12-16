@@ -1095,12 +1095,10 @@ def validate_prefill_decode_interval(server_args: Any):
             or cfg.attn_cp_size != 1
             or cfg.dcp_size != 1
             or cfg.nnodes != 1
-            or cfg.enable_dp_attention
             or cfg.speculative_algorithm is not None
             or cfg.enable_mixed_chunk
             or cfg.enable_dynamic_chunking
             or cfg.dllm_algorithm is not None
-            or cfg.num_continuous_decode_steps != 1
             or cfg.schedule_policy != "fcfs"
             or cfg.prefill_decode_interval_min_bs != 0
             or cfg.disaggregation_mode != "null"
