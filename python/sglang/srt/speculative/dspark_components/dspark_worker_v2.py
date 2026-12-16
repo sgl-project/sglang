@@ -72,6 +72,7 @@ from sglang.srt.speculative.dspark_components.dspark_observability import (
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import (
     DSparkVerifyPlanner,
+    StepInputRelay,
     alloc_verify_window,
     dp_global_verify_tier_num_tokens,
     idle_ragged_layout,
@@ -638,7 +639,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         if self._runtime is not None:
             runtime_cls = type(self._runtime)
             self._runtime_gathers_step_inputs = (
-                "gather_step_inputs" in runtime_cls.bindings
+                "take_step_input_relay" in runtime_cls.bindings
             )
             self._runtime_waits_for_readback = (
                 "wait_result_readback" in runtime_cls.bindings
@@ -914,18 +915,42 @@ class DSparkWorkerV2(BaseSpecWorker):
                 "step-input launch (first time)."
             )
 
-    def _note_relay_step_inputs(self, *, seq_lens_relay, bonus_relay) -> None:
+    def _take_step_input_relay(
+        self, batch: ScheduleBatch, *, launches: bool
+    ) -> Optional[StepInputRelay]:
+        """The step's inputs the FutureMap left on the verify relay (the bonus, and
+        seq_lens), for the round's step-input launch: alloc_verify_window(relay=). A
+        round that does not run that launch (``launches`` False), or whose
+        batch.seq_lens are not the relay's output, gets them gathered here and None.
+        Either way the draft input no longer holds them. After the launch, the round
+        calls _note_relay_step_inputs with the relay."""
+        draft_input = batch.spec_info
+        seq_lens_relay = draft_input.seq_lens_relay
+        if not launches or (
+            seq_lens_relay is not None and seq_lens_relay.out is not batch.seq_lens
+        ):
+            self._gather_step_inputs_now(batch)
+            return None
+        bonus_relay = draft_input.bonus_relay
+        draft_input.seq_lens_relay = draft_input.bonus_relay = None
+        if seq_lens_relay is None and bonus_relay is None:
+            return None
+        return StepInputRelay(
+            index=draft_input.future_indices, seq_lens=seq_lens_relay, bonus=bonus_relay
+        )
+
+    def _note_relay_step_inputs(self, relay: StepInputRelay) -> None:
         """After the step-input launch that read the verify relay."""
-        if bonus_relay is not None:
+        if relay.bonus is not None:
             self.num_relay_bonus_steps += 1
             if self.num_relay_bonus_steps == 1:
                 logger.info(
                     "Bonus read from the verify relay by the step-input launch "
                     "(first step)."
                 )
-        if seq_lens_relay is not None:
+        if relay.seq_lens is not None:
             # The schedule stream's later reads of batch.seq_lens wait for this.
-            seq_lens_relay.written.record()
+            relay.seq_lens.written.record()
             self.num_relay_seq_lens_steps += 1
             if self.num_relay_seq_lens_steps == 1:
                 logger.info(
@@ -1163,17 +1188,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         # The FutureMap left this step's bonus (and seq_lens) for the step-input launch
         # below to read from the verify relay; a step that does not run it gathers
         # them here first.
-        seq_lens_relay = draft_input.seq_lens_relay
-        bonus_relay = draft_input.bonus_relay
-        if not (
-            self._prepare_inputs_once
+        relay = self._take_step_input_relay(
+            batch,
+            launches=self._prepare_inputs_once
             and coordination_plan is None
-            and not batch.forward_mode.is_idle()
-            and (seq_lens_relay is None or seq_lens_relay.out is batch.seq_lens)
-        ):
-            self._gather_step_inputs_now(batch)
-            seq_lens_relay = bonus_relay = None
-        draft_input.seq_lens_relay = draft_input.bonus_relay = None
+            and not batch.forward_mode.is_idle(),
+        )
 
         global_num_reqs = (
             max(batch.global_num_tokens)
@@ -1247,13 +1267,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             seq_lens_cpu=window_seq_lens_cpu,
             bonus=draft_input.bonus_tokens.view(-1) if anchor_ids is not None else None,
             anchor_ids=anchor_ids,
-            relay_index=(
-                draft_input.future_indices
-                if seq_lens_relay is not None or bonus_relay is not None
-                else None
-            ),
-            relay_seq_lens=None if seq_lens_relay is None else seq_lens_relay.source,
-            relay_output_tokens=bonus_relay,
+            relay=relay,
             draft_slots=draft_slots,
         )
         if draft_slots is not None:
@@ -1263,10 +1277,8 @@ class DSparkWorkerV2(BaseSpecWorker):
                     "The step-input launch writes the draft graph's input slots "
                     "(first step)."
                 )
-        if seq_lens_relay is not None or bonus_relay is not None:
-            self._note_relay_step_inputs(
-                seq_lens_relay=seq_lens_relay, bonus_relay=bonus_relay
-            )
+        if relay is not None:
+            self._note_relay_step_inputs(relay)
 
         sampling_info = batch.sampling_info
         facts = batch.sampling_info.facts

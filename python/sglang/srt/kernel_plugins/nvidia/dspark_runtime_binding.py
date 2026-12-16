@@ -110,13 +110,15 @@ BINDINGS: dict[str, WorkerMember] = {
     # - wait_result_readback() -> bool: the round calls it, in every round it serves,
     #   before its first launch that rewrites the buffers the previous step's result
     #   readback reads; the worker then no longer waits before decode_round.
-    # - gather_step_inputs(batch): the round consumes the step inputs the FutureMap
-    #   deferred (draft_input.seq_lens_relay / bonus_relay), by passing them to its
-    #   step-input launch (then note_relay_step_inputs) or by calling this before
+    # - take_step_input_relay(batch, *, launches) -> StepInputRelay | None: the round
+    #   consumes the step inputs the FutureMap deferred by calling this before
     #   anything reads batch.seq_lens or the bonus, and leaves them in place in a
     #   round it declines; the worker then no longer gathers them before decode_round.
+    #   ``launches``: the round runs the step-input launch. A relay it returns goes to
+    #   that launch (alloc_verify_window(relay=)), then to note_relay_step_inputs;
+    #   None means the inputs are in place.
     "wait_result_readback": WorkerMember("_wait_result_readback", Callable),
-    "gather_step_inputs": WorkerMember("_gather_step_inputs_now", Callable),
+    "take_step_input_relay": WorkerMember("_take_step_input_relay", Callable),
     "note_relay_step_inputs": WorkerMember("_note_relay_step_inputs", Callable),
     # (*, bs, req_pool_indices, seq_lens) -> DraftSlots | None: the draft graph's input
     # slots, for alloc_verify_window(draft_slots=) with anchor_ids.

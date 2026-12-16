@@ -829,8 +829,8 @@ class TestDSparkWorkerRuntime(CustomTestCase):
         for declared in (
             frozenset(),
             frozenset({"wait_result_readback"}),
-            frozenset({"gather_step_inputs"}),
-            frozenset({"wait_result_readback", "gather_step_inputs"}),
+            frozenset({"take_step_input_relay"}),
+            frozenset({"wait_result_readback", "take_step_input_relay"}),
         ):
             with self.subTest(declared=sorted(declared)):
                 calls = []
@@ -850,7 +850,7 @@ class TestDSparkWorkerRuntime(CustomTestCase):
                 )
                 self.assertEqual(worker.forward_batch_generation(batch), "round")
                 want = [
-                    *(() if "gather_step_inputs" in declared else ("gather",)),
+                    *(() if "take_step_input_relay" in declared else ("gather",)),
                     *(() if "wait_result_readback" in declared else ("wait",)),
                     "round",
                 ]

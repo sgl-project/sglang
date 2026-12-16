@@ -20,6 +20,7 @@ from sglang.srt.managers.overlap_utils import (
     CONFIDENCE_RELAY_RING_LAG,
     FutureMap,
     ResolvedConfidence,
+    SeqLensRelay,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
@@ -878,6 +879,17 @@ def ragged_layout_exceeds_captured_grid(
     return tier_tokens > capture_num_tokens[-1]
 
 
+class StepInputRelay(msgspec.Struct, frozen=True):
+    """A decode step's inputs the FutureMap left on the verify relay, for the
+    step-input launch to read (DSparkWorkerV2._take_step_input_relay): the relay rows
+    at ``index`` hold the step's seq_lens (``seq_lens``, filling ``seq_lens.out``) and
+    bonus (``bonus``, the relay's output tokens). Either may be None, not both."""
+
+    index: torch.Tensor
+    seq_lens: Optional[SeqLensRelay]
+    bonus: Optional[torch.Tensor]
+
+
 def alloc_verify_window(
     *,
     batch: ScheduleBatch,
@@ -889,17 +901,14 @@ def alloc_verify_window(
     seq_lens_cpu: Optional[torch.Tensor],
     bonus: Optional[torch.Tensor] = None,
     anchor_ids: Optional[torch.Tensor] = None,
-    relay_index: Optional[torch.Tensor] = None,
-    relay_seq_lens: Optional[torch.Tensor] = None,
-    relay_output_tokens: Optional[torch.Tensor] = None,
+    relay: Optional[StepInputRelay] = None,
     draft_slots=None,
 ) -> VerifyWindow:
     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
     plan's read table. ``anchor_ids``, when given, gets ``bonus`` in column 0
     by the same launch (SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE). With
-    ``relay_seq_lens`` (``relay_output_tokens``) that launch first fills
-    ``batch.seq_lens`` (``bonus``) from the verify relay rows at ``relay_index``,
-    the FutureMap's gathers. ``draft_slots`` (with ``anchor_ids``) get the draft
+    ``relay`` that launch first fills ``batch.seq_lens`` (``bonus``) from the verify
+    relay rows, the FutureMap's gathers. ``draft_slots`` (with ``anchor_ids``) get the draft
     graph's inputs from that launch too, so its replay copies none of them."""
     prefix_lens = batch.seq_lens
     verify_w = verify_num_draft_tokens
@@ -916,9 +925,11 @@ def alloc_verify_window(
         positions_out=positions_2d,
         anchor_src=bonus,
         anchor_out=anchor_ids,
-        relay_index=relay_index,
-        relay_seq_lens=relay_seq_lens,
-        relay_output_tokens=relay_output_tokens,
+        relay_index=None if relay is None else relay.index,
+        relay_seq_lens=(
+            None if relay is None or relay.seq_lens is None else relay.seq_lens.source
+        ),
+        relay_output_tokens=None if relay is None else relay.bonus,
         draft_slots=draft_slots,
     )
     if positions_2d is None:

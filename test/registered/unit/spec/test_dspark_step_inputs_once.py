@@ -481,9 +481,87 @@ class TestFusedStepInputsRelay(unittest.TestCase):
 
 
 class TestRelayStepInputConsumers(unittest.TestCase):
-    """Who consumes the deferred step inputs: the step-input launch notes the relay
-    it read (_note_relay_step_inputs), and a round handed to a bound DSpark runtime
-    gets them gathered first, since it reads batch.seq_lens and the bonus as given."""
+    """Who consumes the deferred step inputs: a round takes the relay for its
+    step-input launch or has them gathered (_take_step_input_relay), the launch notes
+    the relay it read (_note_relay_step_inputs), and a round handed to a bound DSpark
+    runtime that does not take them gets them gathered first, since it reads
+    batch.seq_lens and the bonus as given."""
+
+    @staticmethod
+    def _deferred(*, seq_lens=True, bonus=True):
+        from sglang.srt.managers import overlap_utils
+        from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+
+        draft_input = DFlashDraftInputV2.create_idle_input(device=torch.device("cpu"))
+        draft_input.future_indices = torch.tensor([7, 2, 5])
+        draft_input.bonus_tokens = torch.zeros(3, dtype=torch.int64)
+        out = torch.zeros(3, dtype=torch.int64)
+        written = _Written()
+        if seq_lens:
+            draft_input.seq_lens_relay = overlap_utils.SeqLensRelay(
+                source=torch.arange(10, dtype=torch.int64) + 100,
+                index=draft_input.future_indices,
+                out=out,
+                written=written,
+            )
+        if bonus:
+            draft_input.bonus_relay = torch.arange(10, dtype=torch.int64) + 500
+        return draft_input, out, written
+
+    def _take(self, draft_input, seq_lens, *, launches):
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        worker = _bind(
+            SimpleNamespace(num_eager_step_input_gathers=0),
+            DSparkWorkerV2,
+            "_gather_step_inputs_now",
+        )
+        batch = SimpleNamespace(spec_info=draft_input, seq_lens=seq_lens)
+        relay = DSparkWorkerV2._take_step_input_relay(worker, batch, launches=launches)
+        self.assertIsNone(draft_input.seq_lens_relay)
+        self.assertIsNone(draft_input.bonus_relay)
+        return relay, worker.num_eager_step_input_gathers
+
+    def test_a_round_that_launches_takes_the_relay(self):
+        for seq_lens, bonus in ((True, True), (True, False), (False, True)):
+            with self.subTest(seq_lens=seq_lens, bonus=bonus):
+                draft_input, out, written = self._deferred(
+                    seq_lens=seq_lens, bonus=bonus
+                )
+                seq_lens_relay = draft_input.seq_lens_relay
+                bonus_relay = draft_input.bonus_relay
+                relay, gathers = self._take(draft_input, out, launches=True)
+                self.assertIs(relay.index, draft_input.future_indices)
+                self.assertIs(relay.seq_lens, seq_lens_relay)
+                self.assertIs(relay.bonus, bonus_relay)
+                # nothing gathered: the launch reads the relay rows
+                self.assertEqual(gathers, 0)
+                self.assertEqual(out.tolist(), [0, 0, 0])
+                self.assertEqual(draft_input.bonus_tokens.tolist(), [0, 0, 0])
+                self.assertEqual(written.records, 0)
+
+    def test_other_rounds_get_the_inputs_gathered(self):
+        # no step-input launch; or batch.seq_lens not the relay's output
+        for launches, own_out in ((False, True), (True, False)):
+            with self.subTest(launches=launches, own_out=own_out):
+                draft_input, out, written = self._deferred()
+                seq_lens = out if own_out else torch.zeros(3, dtype=torch.int64)
+                relay, gathers = self._take(draft_input, seq_lens, launches=launches)
+                self.assertIsNone(relay)
+                self.assertEqual(gathers, 1)
+                self.assertEqual(out.tolist(), [107, 102, 105])
+                self.assertEqual(draft_input.bonus_tokens.tolist(), [507, 502, 505])
+                self.assertEqual(written.records, 1)
+
+    def test_nothing_deferred_takes_nothing(self):
+        for launches in (True, False):
+            with self.subTest(launches=launches):
+                draft_input, out, _ = self._deferred(seq_lens=False, bonus=False)
+                self.assertEqual(
+                    self._take(draft_input, out, launches=launches), (None, 0)
+                )
 
     def test_a_runtime_round_gets_the_inputs_gathered_first(self):
         from sglang.srt.managers import overlap_utils
@@ -542,22 +620,27 @@ class TestRelayStepInputConsumers(unittest.TestCase):
         self.assertEqual(written.records, 1)
 
     def test_note_records_the_seq_lens_written_event(self):
+        from sglang.srt.speculative.dspark_components.dspark_planner import (
+            StepInputRelay,
+        )
         from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
             DSparkWorkerV2,
         )
 
         worker = SimpleNamespace(num_relay_bonus_steps=0, num_relay_seq_lens_steps=0)
         written = _Written()
+        index = torch.tensor([1])
         DSparkWorkerV2._note_relay_step_inputs(
             worker,
-            seq_lens_relay=SimpleNamespace(written=written),
-            bonus_relay=object(),
+            StepInputRelay(
+                index=index, seq_lens=SimpleNamespace(written=written), bonus=object()
+            ),
         )
         self.assertEqual(written.records, 1)
         self.assertEqual(worker.num_relay_seq_lens_steps, 1)
         self.assertEqual(worker.num_relay_bonus_steps, 1)
         DSparkWorkerV2._note_relay_step_inputs(
-            worker, seq_lens_relay=None, bonus_relay=object()
+            worker, StepInputRelay(index=index, seq_lens=None, bonus=object())
         )
         self.assertEqual(written.records, 1)
         self.assertEqual(worker.num_relay_bonus_steps, 2)
@@ -631,6 +714,7 @@ class TestStockRoundTakesTheDraftSlots(unittest.TestCase):
             ),
             DSparkWorkerV2,
             "_gather_step_inputs_now",
+            "_take_step_input_relay",
         )
         lens = torch.tensor([5, 7])
         batch = SimpleNamespace(

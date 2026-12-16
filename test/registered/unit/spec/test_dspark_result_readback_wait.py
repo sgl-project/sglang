@@ -32,6 +32,7 @@ _ROUND_METHODS = (
     "forward_batch_generation",
     "_forward_decode",
     "_gather_step_inputs_now",
+    "_take_step_input_relay",
     "_wait_result_readback",
     "note_result_readback",
     "_dp_verify_tier_num_tokens",
