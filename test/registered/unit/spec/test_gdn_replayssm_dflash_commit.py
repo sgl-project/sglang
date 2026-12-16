@@ -21,12 +21,15 @@ from sglang.srt.configs.mamba_utils import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
+    MambaAttnBackendBase,
 )
 from sglang.srt.layers.attention.linear.gdn_backend import (
+    GDNAttnBackend,
     _validate_gdn_target_verify_layout,
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardStateSlots
 from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -210,67 +213,66 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
 
 class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
     @staticmethod
-    def _target_worker(pool):
-        target_worker = MagicMock()
-        router = target_worker.model_runner.token_to_kv_pool.layer_router
-        router.part_view.return_value = pool
-        req_pool = target_worker.model_runner.req_to_token_pool
-        req_pool.get_mamba_indices.side_effect = lambda rows: rows + 100
-        runner_ids = target_worker.model_runner.runner_ids
-        runner_ids.state_ids.return_value.ids.side_effect = lambda ids: ids + 1000
-        runner_ids.request_ids.return_value.ids.side_effect = lambda rows: rows + 10
-        return target_worker
+    def _backend(pool, is_draft_worker=False):
+        backend = GDNAttnBackend.__new__(GDNAttnBackend)
+        backend.is_draft_worker = is_draft_worker
+        backend.state_pool = pool
+        backend.req_to_token_pool = SimpleNamespace(get_mamba_indices=lambda r: r + 100)
+        backend._state_ids = SimpleNamespace(ids=lambda ids: ids + 1000)
+        backend._request_ids = SimpleNamespace(ids=lambda rows: rows + 10)
+        return backend
 
     @staticmethod
-    def _batch(mixed=True):
+    def _batch(mode=ForwardMode.MIXED, real_bs=None):
         # Two prefill rows, then the two running requests mix_with_running appended.
-        batch = MagicMock()
-        batch.forward_mode.is_mixed.return_value = mixed
-        batch.req_pool_indices = torch.tensor([2, 5, 3, 7])
-        batch.decoding_reqs = ["tail0", "tail1"] if mixed else None
-        return batch
-
-    def _fold(self, pool, batch=None, temporal_dtype=torch.float32, flushes=False):
-        from sglang.srt.speculative.spec_utils import (
-            fold_pending_replayssm_before_extend,
+        return SimpleNamespace(
+            forward_mode=mode,
+            req_pool_indices=torch.tensor([2, 5, 3, 7]),
+            _original_batch_size=real_bs,
         )
 
-        state = SimpleNamespace(temporal=torch.zeros(1, dtype=temporal_dtype))
+    def _fold(self, pool, batch=None, *, leaves_history=True, is_draft_worker=False):
+        state = SimpleNamespace(temporal=torch.zeros(1, dtype=torch.float32))
         pool.get_speculative_mamba2_params_all_layers = lambda: state
         with (
             patch(
-                "sglang.srt.speculative.spec_utils.mambaish_config",
-                return_value={"some": "config"},
-            ),
-            patch(
-                "sglang.srt.speculative.spec_utils._gdn_ring_flushes_every_commit",
-                return_value=flushes,
+                "sglang.srt.speculative.spec_utils.gdn_ring_commit_leaves_history",
+                return_value=leaves_history,
             ),
             patch(f"{_KERNELS}.fold_gdn_replayssm_pending") as fold,
         ):
-            fold_pending_replayssm_before_extend(
-                self._target_worker(pool), batch or self._batch()
+            self._backend(pool, is_draft_worker)._fold_pending_spec_ring(
+                batch or self._batch()
             )
         return fold
 
-    def test_folds_only_the_decode_tails_at_their_slots_and_ring_rows(self):
-        pool = _gdn_pool()
-        fold = self._fold(pool)
-        fold.assert_called_once()
-        kwargs = fold.call_args.kwargs
-        self.assertEqual(kwargs["state_batch_indices"].tolist(), [1103, 1107])
-        self.assertEqual(kwargs["replay_indices"].tolist(), [13, 17])
-        self.assertIs(kwargs["write_pos"], pool.replayssm_spec_write_pos)
+    def test_folds_every_extend_row_at_its_slot_and_ring_row(self):
+        # A mixed batch can replay a prefill graph under the EXTEND label.
+        for mode in (ForwardMode.MIXED, ForwardMode.EXTEND):
+            with self.subTest(mode=mode):
+                pool = _gdn_pool()
+                fold = self._fold(pool, self._batch(mode))
+                fold.assert_called_once()
+                kwargs = fold.call_args.kwargs
+                self.assertEqual(
+                    kwargs["state_batch_indices"].tolist(), [1102, 1105, 1103, 1107]
+                )
+                self.assertEqual(kwargs["replay_indices"].tolist(), [12, 15, 13, 17])
+                self.assertIs(kwargs["write_pos"], pool.replayssm_spec_write_pos)
 
-    def test_rings_without_a_lazy_checkpoint_are_left_alone(self):
-        # Rings that fold or flush every commit have nothing pending.
-        self._fold(_gdn_pool(), temporal_dtype=torch.bfloat16).assert_not_called()
-        self._fold(_gdn_pool(), flushes=True).assert_not_called()
-        # A pure prefill has no decode tails with ring history.
-        self._fold(_gdn_pool(), self._batch(mixed=False)).assert_not_called()
-        not_mixed = self._batch()
-        not_mixed.forward_mode.is_mixed.return_value = False
-        self._fold(_gdn_pool(), not_mixed).assert_not_called()
+    def test_padding_rows_are_not_folded(self):
+        fold = self._fold(_gdn_pool(), self._batch(real_bs=2))
+        self.assertEqual(fold.call_args.kwargs["replay_indices"].tolist(), [12, 15])
+        # An idle DP rank has no real rows to launch the fold over.
+        self._fold(_gdn_pool(), self._batch(real_bs=0)).assert_not_called()
+
+    def test_rings_without_pending_history_are_left_alone(self):
+        # Verify reconstructs from the ring itself; decode never reads it unfolded.
+        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE, ForwardMode.IDLE):
+            with self.subTest(mode=mode):
+                self._fold(_gdn_pool(), self._batch(mode)).assert_not_called()
+        self._fold(_gdn_pool(), leaves_history=False).assert_not_called()
+        self._fold(_gdn_pool(), is_draft_worker=True).assert_not_called()
         # Fold-every-commit rings, KDA rings and pools without a compact ring
         # keep `temporal` current already.
         for name, value in (
@@ -283,51 +285,56 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
                 setattr(pool, name, value)
                 self._fold(pool).assert_not_called()
 
-    def test_prefill_batch_folds_before_the_target_forward(self):
-        from sglang.srt.speculative import eagle_worker_v2
-
-        worker = eagle_worker_v2.EAGLEWorkerV2.__new__(eagle_worker_v2.EAGLEWorkerV2)
-        worker.speculative_algorithm = MagicMock()
-        worker._draft_worker = None
-        worker._target_worker = MagicMock()
-        calls = []
-        worker._target_worker.forward_batch_generation.side_effect = (
-            lambda *args, **kwargs: calls.append("target") or MagicMock()
+    def test_every_extend_metadata_entry_folds_before_the_layers(self):
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.MIXED,
+            mamba_track_indices=None,
+            mamba_track_mask=None,
+            extend_seq_lens_cpu=[3, 1],
+            extend_prefix_lens=None,
+            multi_item_delimiter_indices=None,
         )
-        with patch.object(
-            eagle_worker_v2,
-            "fold_pending_replayssm_before_extend",
-            side_effect=lambda *args: calls.append("fold"),
+        metadata = SimpleNamespace(has_mamba_track_mask=False)
+
+        def eager(backend):
+            backend.kernel_dispatcher = SimpleNamespace(extend_kernel=None)
+            with (
+                patch.object(
+                    MambaAttnBackendBase,
+                    "init_forward_metadata",
+                    lambda self, fb: setattr(self, "forward_metadata", metadata),
+                ),
+                patch.object(GDNAttnBackend, "_init_target_verify_qkv_routing"),
+                patch.object(GDNAttnBackend, "_init_prefill_conv_block_table"),
+            ):
+                backend.init_forward_metadata(batch)
+
+        def graph(backend):
+            with patch.object(
+                GDNAttnBackend,
+                "_prefill_graph_cache_indices",
+                return_value=torch.tensor([0, 1]),
+            ):
+                backend.refresh_prefill_graph_metadata(MagicMock(), batch)
+
+        def full_graph(backend):
+            with (
+                patch.object(MambaAttnBackendBase, "init_forward_metadata_out_graph"),
+                patch.object(GDNAttnBackend, "_init_target_verify_qkv_routing"),
+            ):
+                backend.init_forward_metadata_out_graph(batch)
+
+        for name, entry in (
+            ("eager", eager),
+            ("graph", graph),
+            ("full_graph", full_graph),
         ):
-            worker._forward_prefill_batch(self._batch())
-        self.assertEqual(calls, ["fold", "target"])
-
-    def test_multi_layer_prefill_folds_before_the_target_forward(self):
-        from sglang.srt.speculative import multi_layer_eagle_worker_v2 as ml
-
-        worker = ml.MultiLayerEagleWorkerV2.__new__(ml.MultiLayerEagleWorkerV2)
-        worker.speculative_algorithm = MagicMock()
-        worker._draft_worker = MagicMock()
-        worker._target_worker = MagicMock()
-        calls = []
-
-        def target_forward(*args, **kwargs):
-            calls.append("target")
-            raise StopIteration  # The draft extend after it is out of scope.
-
-        worker._target_worker.forward_batch_generation.side_effect = target_forward
-        batch = self._batch()
-        batch.forward_mode.is_extend.return_value = True
-        with (
-            patch.object(
-                ml,
-                "fold_pending_replayssm_before_extend",
-                side_effect=lambda *args: calls.append("fold"),
-            ),
-            self.assertRaises(StopIteration),
-        ):
-            worker.forward_batch_generation(batch)
-        self.assertEqual(calls, ["fold", "target"])
+            with (
+                self.subTest(entry=name),
+                patch.object(GDNAttnBackend, "_fold_pending_spec_ring") as fold,
+            ):
+                entry(GDNAttnBackend.__new__(GDNAttnBackend))
+                fold.assert_called_once_with(batch)
 
 
 class TestGDNReplaySSMRingFlushRule(CustomTestCase):

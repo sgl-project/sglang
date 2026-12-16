@@ -930,6 +930,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         forward_batch: ForwardBatch,
         cache_indices: torch.Tensor,
     ) -> None:
+        self._fold_pending_spec_ring(forward_batch)
         if forward_batch.mamba_track_indices is not None:
             # Same one-time in-place translation as the eager metadata path.
             forward_batch.mamba_track_indices = self._translate_mamba_indices(
@@ -992,12 +993,16 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         # Graph replay must not reuse an eager batch's schedule.
         self.kernel_prefill_metadata = None
+        if not in_capture:
+            # A full prefill graph replays a mixed batch through this entry.
+            self._fold_pending_spec_ring(forward_batch)
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self._init_target_verify_qkv_routing(forward_batch)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # An eager forward never runs on a graph bucket's tables.
         self.prefill_graph_metadata = None
+        self._fold_pending_spec_ring(forward_batch)
         super().init_forward_metadata(forward_batch)
         self._init_target_verify_qkv_routing(forward_batch)
         self.mis_metadata = None
@@ -1048,6 +1053,51 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ),
                 )
         self._init_prefill_conv_block_table(forward_batch)
+
+    def _fold_pending_spec_ring(self, forward_batch: ForwardBatch) -> None:
+        """Fold the batch rows' committed spec-ring history into `temporal` before
+        an extend, which reads `temporal` alone: a lazy verify commit leaves the
+        accepted tokens of a mixed step's decode tails in the ring. A mixed batch
+        can carry the EXTEND label here, so every row is folded; rows without
+        history, such as new prefills, are left unchanged."""
+        mode = forward_batch.forward_mode
+        if self.is_draft_worker or not mode.is_extend() or mode.is_target_verify():
+            return
+        pool = self.state_pool
+        if (
+            pool is None
+            or pool.replayssm_cache_base is None
+            or pool.replayssm_spec_fold
+            or pool.replayssm_is_kda
+        ):
+            return
+        from sglang.srt.speculative.spec_utils import gdn_ring_commit_leaves_history
+
+        spec_state = pool.get_speculative_mamba2_params_all_layers()
+        if not gdn_ring_commit_leaves_history(spec_state):
+            return
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+            fold_gdn_replayssm_pending,
+        )
+
+        rows = forward_batch.req_pool_indices
+        # Padding rows carry the reserved row 0, which never holds ring history.
+        real_bs = forward_batch._original_batch_size
+        if real_bs is not None:
+            rows = rows[:real_bs]
+        # An idle DP rank presents a padded extend with no real rows.
+        if rows.numel() == 0:
+            return
+        fold_gdn_replayssm_pending(
+            spec_state=spec_state,
+            write_pos=pool.replayssm_spec_write_pos,
+            cache_base=pool.replayssm_cache_base,
+            is_flush=pool.replayssm_is_flush,
+            state_batch_indices=self._translate_mamba_indices(
+                self.req_to_token_pool.get_mamba_indices(rows)
+            ),
+            replay_indices=self._request_ids.ids(rows).to(torch.int32),
+        )
 
     def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
         metadata = self.forward_metadata

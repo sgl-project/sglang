@@ -1286,48 +1286,12 @@ def _gdn_ring_flushes_every_commit(spec_state) -> bool:
     )
 
 
-def fold_pending_replayssm_before_extend(
-    target_worker: TpModelWorker, batch: ScheduleBatch
-) -> None:
-    """Fold pending GDN ring history into `temporal` before an extend-class forward;
-    a lazy fp32 commit leaves accepted tokens in the ring, which extend never reads."""
-    # Only a mixed step's decode tails have ring history; mix_with_running
-    # appends them after the prefill rows.
-    if not batch.forward_mode.is_mixed() or not batch.decoding_reqs:
-        return
-    model_runner = target_worker.model_runner
-    if mambaish_config(model_runner.model_config) is None:
-        return
-    mamba_pool = model_runner.token_to_kv_pool.layer_router.part_view(STATE_PART)
-    if (
-        mamba_pool is None
-        or mamba_pool.replayssm_cache_base is None
-        or mamba_pool.replayssm_spec_fold
-        or mamba_pool.replayssm_is_kda
-    ):
-        return
-    spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
-    # A ring that folds or flushes every commit has no pending history here.
-    if spec_state.temporal.dtype != torch.float32 or _gdn_ring_flushes_every_commit(
-        spec_state
-    ):
-        return
-    from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-        fold_gdn_replayssm_pending,
-    )
-
-    rows = batch.req_pool_indices[-len(batch.decoding_reqs) :]
-    req_pool = model_runner.req_to_token_pool
-    runner_ids = model_runner.runner_ids
-    fold_gdn_replayssm_pending(
-        spec_state=spec_state,
-        write_pos=mamba_pool.replayssm_spec_write_pos,
-        cache_base=mamba_pool.replayssm_cache_base,
-        is_flush=mamba_pool.replayssm_is_flush,
-        state_batch_indices=runner_ids.state_ids(req_pool.state_sub_pool).ids(
-            req_pool.get_mamba_indices(rows)
-        ),
-        replay_indices=runner_ids.request_ids().ids(rows).to(torch.int32),
+def gdn_ring_commit_leaves_history(spec_state) -> bool:
+    """Whether the circular GDN ring commit can leave accepted tokens in the ring,
+    so a forward that reads `temporal` alone must fold them first. Only an fp32
+    ring commits lazily."""
+    return spec_state.temporal.dtype == torch.float32 and not (
+        _gdn_ring_flushes_every_commit(spec_state)
     )
 
 

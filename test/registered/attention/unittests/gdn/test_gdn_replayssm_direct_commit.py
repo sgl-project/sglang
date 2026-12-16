@@ -833,7 +833,6 @@ class TestGDNReplaySSMPendingFold(CustomTestCase):
             return state, cursors
 
         eager, lazy = arm(), arm()
-        pending_seen = False
         for _ in range(7):
             accepted = torch.randint(
                 1, spec + 1, (ring_rows.numel(),), device="cuda", dtype=torch.int32
@@ -870,10 +869,13 @@ class TestGDNReplaySSMPendingFold(CustomTestCase):
                     max_spec_len=spec,
                     null_block_id=-1,
                 )
-            pending_seen |= bool((lazy[1]["write_pos"][ring_rows[:live]] > 0).any())
-        self.assertTrue(pending_seen, "the lazy arm never held pending history")
 
         lazy_state, lazy_cursors = lazy
+        live_rows = ring_rows[:live].long()
+        self.assertTrue(
+            bool((lazy_cursors["write_pos"][live_rows] > 0).any()),
+            "the lazy arm holds no pending history to fold",
+        )
         before = {name: c.clone() for name, c in lazy_cursors.items()}
         fold_gdn_replayssm_pending(
             spec_state=lazy_state,
@@ -888,7 +890,6 @@ class TestGDNReplaySSMPendingFold(CustomTestCase):
             rtol=0,
             atol=2e-4,
         )
-        live_rows = ring_rows[:live].long()
         self.assertEqual(lazy_cursors["write_pos"][live_rows].tolist(), [0] * live)
         self.assertEqual(lazy_cursors["is_flush"][live_rows].tolist(), [0] * live)
         untouched = [s for s in range(slots) if s not in live_slots.tolist()]
