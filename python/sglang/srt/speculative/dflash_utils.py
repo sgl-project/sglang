@@ -19,6 +19,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.sampler import top_p_normalize_probs_torch
 from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
+    request_top_p_renorm,
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
@@ -113,7 +114,7 @@ def _dflash_npu_top_k_top_p_renorm_prob(
 def _dflash_top_k_renorm_prob(
     probs: torch.Tensor, top_ks: torch.Tensor
 ) -> torch.Tensor:
-    if top_k_renorm_prob is not None:
+    if top_k_renorm_prob is not None and probs.device.type != "cpu":
         return top_k_renorm_prob(probs, top_ks)
 
     npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ks=top_ks)
@@ -134,7 +135,7 @@ def _dflash_top_k_renorm_prob(
 def _dflash_top_p_renorm_prob(
     probs: torch.Tensor, top_ps: torch.Tensor
 ) -> torch.Tensor:
-    if top_p_renorm_prob is not None:
+    if top_p_renorm_prob is not None and probs.device.type != "cpu":
         return top_p_renorm_prob(probs, top_ps)
     npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ps=top_ps)
     if npu_probs is not None:
@@ -212,24 +213,9 @@ def scale_kv_cell_size_per_token_for_dflash(
 
 
 def resolve_dflash_verify_mask_policy(attn_backend: Any) -> tuple[str, bool]:
-    from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
-    from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
     from sglang.srt.model_executor.forward_mode import ForwardMode
 
-    backend = attn_backend
-    for _ in range(4):
-        if isinstance(backend, HybridAttnBackend):
-            # Resolve wrappers down to the backend that runs TARGET_VERIFY
-            backend = backend._select_backend(ForwardMode.TARGET_VERIFY)
-            continue
-        if isinstance(backend, TboAttnBackend):
-            # primary and children come from the same creator.
-            backend = backend.primary
-            continue
-        full_backend = getattr(backend, "full_attn_backend", None)
-        if full_backend is None:
-            break
-        backend = full_backend
+    backend = attn_backend.resolve(ForwardMode.TARGET_VERIFY)
     backend_name = type(backend).__name__
     return backend_name, (backend_name not in _DFLASH_VERIFY_SKIP_CUSTOM_MASK_BACKENDS)
 
@@ -360,6 +346,20 @@ def get_dflash_attention_sliding_window_size(config: Any) -> Optional[int]:
     )
     if sliding_window is None and is_nemotron_35_draft_config(config):
         sliding_window = _get_dflash_config(config).get("swa_window_size")
+    elif sliding_window is None:
+        dflash_config = _get_dflash_config(config)
+        architectures = _cfg_get(config, "architectures", None) or []
+        if "DFlashDraftModel" in architectures and dflash_config.get("use_swa") is True:
+            # Qwen3Config can clear the window despite explicit sliding layers.
+            sliding_window = dflash_config.get("swa_window_size")
+            if (
+                isinstance(sliding_window, bool)
+                or not isinstance(sliding_window, Integral)
+                or sliding_window <= 0
+            ):
+                raise ValueError(
+                    "DFLASH dflash_config.swa_window_size must be a positive integer."
+                )
     if sliding_window is None:
         raise ValueError(
             "DFLASH sliding_attention layers require config.sliding_window."
@@ -615,10 +615,13 @@ class DFlashDraftConfig:
     pure_draft_prefix_len: Optional[int]
     gru_hidden_dim: Optional[int]
     emb_dim: Optional[int]
+    has_own_lm_head: bool = False
     attention_sink_bias: bool = False
     attention_value_scale: Optional[float] = None
     is_mla: bool = False
     corrector: Optional[dict] = None
+    # A narrow draft's target width; None means the draft's own hidden_size.
+    target_hidden_size: Optional[int] = None
 
     @property
     def is_domino(self) -> bool:
@@ -714,6 +717,11 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
     num_target_layers = _parse_optional_int(
         raw_num_target_layers,
         field_name="DFLASH draft num_target_layers",
+        min_value=1,
+    )
+    target_hidden_size = _parse_optional_int(
+        _cfg_get(draft_hf_config, "target_hidden_size", None),
+        field_name="DFLASH draft target_hidden_size",
         min_value=1,
     )
 
@@ -812,6 +820,12 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
                 "DFLASH dflash_config.mask_token_id must be non-negative, "
                 f"got {mask_token_id}."
             )
+
+    has_own_lm_head = _cfg_get(draft_hf_config, "has_own_lm_head", False)
+    if not isinstance(has_own_lm_head, bool):
+        raise ValueError(
+            f"DFLASH has_own_lm_head must be a bool, got {has_own_lm_head!r}."
+        )
 
     # MiMo DFlash draft extras: per-head attention sink bias and V value scale.
     raw_attention_sink_bias = dflash_cfg.get("attention_sink_bias", False)
@@ -954,10 +968,12 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
         pure_draft_prefix_len=pure_draft_prefix_len,
         gru_hidden_dim=gru_hidden_dim,
         emb_dim=emb_dim,
+        has_own_lm_head=has_own_lm_head,
         attention_sink_bias=attention_sink_bias,
         attention_value_scale=attention_value_scale,
         is_mla=is_mla,
         corrector=corrector,
+        target_hidden_size=target_hidden_size,
     )
 
 
@@ -1302,7 +1318,12 @@ def build_speculative_verify_target_probs(
                         - torch.logsumexp(scaled_logits, dim=-1)
                     )
                     adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
-                topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
+                topk_probs = request_top_p_renorm(
+                    topk_probs,
+                    adjusted_top_ps,
+                    sampling_info,
+                    _dflash_top_p_renorm_prob,
+                )
 
             target_probs = topk_probs.new_zeros(next_token_logits.shape)
             target_probs.scatter_(1, topk_indices, topk_probs)
@@ -1311,9 +1332,11 @@ def build_speculative_verify_target_probs(
     if not sparse_topk_applied:
         target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
         if need_top_p:
-            target_probs = _dflash_top_p_renorm_prob(
+            target_probs = request_top_p_renorm(
                 target_probs,
                 torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
+                sampling_info,
+                _dflash_top_p_renorm_prob,
             )
         if need_top_k:
             target_probs = _dflash_top_k_renorm_prob(
@@ -1351,3 +1374,7 @@ def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
         )
 
     return None
+
+
+def is_dmtp_draft_config(draft_hf_config: Any) -> bool:
+    return bool(_get_dflash_config(draft_hf_config).get("mtp_t1_residual", False))

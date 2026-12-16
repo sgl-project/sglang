@@ -654,6 +654,48 @@ class TestTemplateRegistry(CustomTestCase):
         result = get_conv_template_by_model_path("openbmb/MiniCPM-V-2_6")
         self.assertEqual(result, "minicpmv")
 
+    def test_get_conv_template_by_model_path_minicpm_v_4_5(self):
+        """Test that MiniCPM-V 4.5 matches minicpmv-4.5 by path and config.json."""
+        self.assertEqual(
+            get_conv_template_by_model_path("openbmb/MiniCPM-V-4_5"), "minicpmv-4.5"
+        )
+        self.assertEqual(
+            get_conv_template_by_model_path("openbmb/MiniCPM-V-4.5"), "minicpmv-4.5"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_type": "minicpmv", "version": 4.5}, f)
+            self.assertEqual(get_conv_template_by_model_path(tmpdir), "minicpmv-4.5")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "config.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_type": "minicpmv", "version": 2.6}, f)
+            self.assertEqual(get_conv_template_by_model_path(tmpdir), "minicpmv")
+
+    def test_minicpm_v_4_5_template_prompt_format(self):
+        """Test minicpmv-4.5 omits default system prompt and trailing period."""
+        conv = chat_templates["minicpmv-4.5"].copy()
+        conv.append_message(conv.roles[0], "(<image>./</image>)\nDescribe this.")
+        conv.append_message(conv.roles[1], None)
+        self.assertEqual(
+            conv.get_prompt(),
+            "<|im_start|>user\n(<image>./</image>)\nDescribe this.<|im_end|>\n<|im_start|>assistant\n",
+        )
+
+        self.assertEqual(
+            conv.enable_thinking_suffix,
+            {True: "<think>\n", False: "<think>\n\n</think>\n\n"},
+        )
+        self.assertIsNone(chat_templates["minicpmv"].enable_thinking_suffix)
+
+        conv_sys = chat_templates["minicpmv-4.5"].copy()
+        conv_sys.system_message = "Be concise"
+        conv_sys.append_message(conv_sys.roles[0], "Hi")
+        conv_sys.append_message(conv_sys.roles[1], None)
+        self.assertEqual(
+            conv_sys.get_prompt(),
+            "<|im_start|>system\nBe concise<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n",
+        )
+
     def test_get_conv_template_by_model_path_minicpm_o(self):
         """Test that minicpm-o model path returns minicpmo."""
         result = get_conv_template_by_model_path("openbmb/MiniCPM-o-2_6")
