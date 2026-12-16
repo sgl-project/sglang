@@ -307,6 +307,42 @@ def test_unified_target_verify_uses_resolved_metadata(with_spec_info):
     )
 
 
+def test_monokernel_mla_draft_keeps_its_verify_kernel(monkeypatch):
+    """The DFlash draft SWA verify kernel took the monokernel's MLA draft verify."""
+    from sglang.kernels.ops.attention import dflash_draft_swa_verify as dsv
+
+    batch_size = 2
+    backend = _make_extend_backend(batch_size, deterministic=False)
+    backend._use_dflash_draft_verify = True
+    backend.req_to_token_pool = SimpleNamespace(size=batch_size)
+    backend.token_to_kv_pool.get_key_buffer = lambda _layer_id: torch.zeros((1, 1, 4))
+    backend.token_to_kv_pool.get_value_buffer = backend.token_to_kv_pool.get_key_buffer
+    calls = []
+    backend.verify_mla_draft_fwd = lambda *args, **kwargs: calls.append("mla") or True
+    monkeypatch.setattr(dsv, "can_handle", lambda *args, **kwargs: True)
+    monkeypatch.setattr(
+        dsv, "draft_swa_verify_fwd", lambda *args, **kwargs: calls.append("swa")
+    )
+    layer = _make_layer(sliding_window_size=16)
+    layer.tp_k_head_num = layer.tp_v_head_num = 1
+    forward_batch = SimpleNamespace(
+        batch_size=batch_size,
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        mha_one_shot=False,
+        out_cache_loc=torch.zeros(batch_size * 7, dtype=torch.int64),
+        extend_seq_lens=None,
+        extend_start_loc=None,
+        extend_prefix_lens=None,
+        seq_lens=torch.tensor([32, 64], dtype=torch.int64),
+        spec_info=None,
+    )
+    q = torch.zeros((batch_size * 7, 4))
+
+    backend.forward_extend(q, q, q, layer, forward_batch, save_kv_cache=False)
+
+    assert calls == ["mla"]
+
+
 def test_bidir_triton_guards_non_causal_swa_fp8_hip_and_one_shot(monkeypatch):
     from sglang.srt.layers.attention import triton_backend as tb_mod
     from sglang.srt.layers.attention import triton_backend_hip as hip_mod
