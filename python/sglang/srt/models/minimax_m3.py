@@ -594,6 +594,8 @@ class MiniMaxM3MoE(nn.Module):
                 ),
             )
             topk_ids, topk_weights = output.topk_ids, output.topk_weights
+        elif self.topk.moe_load_balancer is not None:
+            self.topk.empty_topk_output(hidden_states.device)
         if self.trtllm_decode_with_mega_moe and forward_batch.forward_mode.is_decode():
             if not num_tokens:
                 return hidden_states

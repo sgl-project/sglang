@@ -729,6 +729,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             )
             topk_ids = topk_output.topk_ids
             topk_weights = topk_output.topk_weights
+        elif self.topk.moe_load_balancer is not None:
+            self.topk.empty_topk_output(hidden_states.device)
 
         final_hidden_states = run_mega_routed_experts(
             self.experts,

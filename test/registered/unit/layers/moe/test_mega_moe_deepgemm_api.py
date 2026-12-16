@@ -82,6 +82,46 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         self.assertEqual(deep_gemm.set_num_sms.call_args_list, [call(130), call(132)])
         self.assertEqual(mega_moe._MEGA_MOE_SYMM_BUFFER, {})
 
+    def test_qwen_megamoe_routes_idle_rank_before_dispatch(self):
+        from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
+        from sglang.srt.models.qwen3_moe import Qwen3MoeSparseMoeBlock
+
+        hidden = torch.empty((0, 4))
+        moe = SimpleNamespace(
+            experts=object(),
+            _mega_hidden_size=4,
+            _mega_intermediate_size=8,
+            _mega_top_k=2,
+        )
+        events = []
+
+        def route(device):
+            self.assertEqual(device, hidden.device)
+            events.append("route")
+
+        def dispatch(*args, **kwargs):
+            events.append("dispatch")
+            return hidden
+
+        with (
+            patch.object(mega_moe, "is_mega_moe_experts_ready", return_value=True),
+            patch.object(mega_moe, "run_mega_routed_experts", dispatch),
+        ):
+            for block in (Qwen2MoeSparseMoeBlock, Qwen3MoeSparseMoeBlock):
+                for balancer, expected in (
+                    (None, ["dispatch"]),
+                    (object(), ["route", "dispatch"]),
+                ):
+                    with self.subTest(
+                        block=block.__name__, balanced=balancer is not None
+                    ):
+                        events.clear()
+                        moe.topk = SimpleNamespace(
+                            moe_load_balancer=balancer, empty_topk_output=route
+                        )
+                        block._forward_mega_moe(moe, hidden, None)
+                        self.assertEqual(events, expected)
+
     def test_minimax_m3_reserves_shared_sms_on_idle_ranks_in_decode_graphs(self):
         """Every EP rank must pass the same SM budget to the collective MegaMoE
         kernel, an idle rank included; breakable prefill graphs reserve none."""
@@ -97,6 +137,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 num_experts_per_tok=2,
                 swiglu_limit=None,
             ),
+            topk=MagicMock(moe_load_balancer=object()),
             trtllm_decode_with_mega_moe=False,
             _add_shared=lambda output, shared, fork_shared: output,
         )
@@ -117,6 +158,8 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                 minimax_m3.MiniMaxM3MoE.forward_mega_moe(
                     moe, torch.empty((0, 4)), SimpleNamespace()
                 )
+            moe.topk.empty_topk_output.assert_called_once_with(torch.device("cpu"))
+            moe.topk.reset_mock()
             self.assertEqual(
                 run_experts.call_args.kwargs["min_reserved_num_sms"], reserved
             )
@@ -238,6 +281,39 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         [3.0 + fused_shared, 3.0 + fused_shared, 0.0]
                     )[:, None].expand_as(hidden)
                     torch.testing.assert_close(text_out, text_expected)
+
+    def test_v41_megamoe_balances_vision_and_empty_rows(self):
+        moe = self._v41_moe(0, False)
+        moe.topk.moe_load_balancer = object()
+        events = []
+
+        def route(*, topk_output, num_tokens, moe_load_balancer, **kwargs):
+            self.assertIs(moe_load_balancer, moe.topk.moe_load_balancer)
+            events.append(("route", num_tokens))
+            return topk_output._replace(topk_ids=topk_output.topk_ids + 4)
+
+        def dispatch(_experts, x, ids, weights, **kwargs):
+            events.append(("dispatch", x.shape[0]))
+            if x.shape[0]:
+                self.assertEqual(ids.tolist(), [[4, 5], [7, 6], [4, 5]])
+            return x
+
+        with (
+            get_context().override_server_args(ep_dispatch_algorithm=None),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            get_parallel().override(tp_group=SimpleNamespace(world_size=1)),
+            patch.object(mega_moe, "_mega_moe_buffer"),
+            patch.object(mega_moe, "run_mega_routed_experts", dispatch),
+            patch("sglang.srt.multimodal.dsv41.vl_routing.is_cuda", return_value=False),
+            patch("sglang.srt.eplb.moe_load_balancer_glue.route_topk_with_mlb", route),
+        ):
+            for n in (3, 0):
+                mega_moe._run_mega_routed(
+                    moe, torch.ones((n, 4)), None, torch.tensor([7, 99, 7])[:n], n
+                )
+        self.assertEqual(
+            events, [("route", 3), ("dispatch", 3), ("route", 0), ("dispatch", 0)]
+        )
 
     def test_v41_megamoe_empty_rank_still_participates(self):
         """An idle DP rank must reach A2A combine without running its router."""

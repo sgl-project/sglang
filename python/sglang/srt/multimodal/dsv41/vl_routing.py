@@ -160,6 +160,7 @@ def _finish_vision_topk(
         num_token_non_padded=num_token_non_padded,
         expert_location_dispatch_info=expert_location_dispatch_info,
         padded_rows_masked=padded_rows_masked,
+        moe_load_balancer=moe.topk.moe_load_balancer,
     )
     if recorder_ids is not None:
         get_global_expert_distribution_recorder().on_select_experts(

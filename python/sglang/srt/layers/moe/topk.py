@@ -760,10 +760,6 @@ class TopK(BaseFusedOp):
         from sglang.srt.eplb.moe_load_balancer_glue import resolve_moe_load_balancer
 
         self.moe_load_balancer = None if self.is_draft else resolve_moe_load_balancer()
-        if self.moe_load_balancer is not None:
-            from sglang.srt.eplb.moe_routing_ledger import register_router
-
-            register_router(self)
         self._runner_backend_bound = False
 
         if shared_experts is None:

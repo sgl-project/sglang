@@ -108,7 +108,6 @@ from sglang.srt.eplb.expert_location import (
     set_global_expert_location_metadata,
 )
 from sglang.srt.eplb.expert_location_updater import ExpertLocationUpdater
-from sglang.srt.eplb.moe_routing_ledger import reset_routing_ledger
 from sglang.srt.kernel_plugins.amd.binding import (
     install_monokernel_forward,
 )
@@ -2323,10 +2322,6 @@ class ModelRunner:
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors],
     ) -> ModelRunnerOutput:
-        if not self.is_draft_worker:
-            # Bounds a balancer routing no dispatch consumed to one run (an
-            # Elastic EP rank fault reruns the forward from here).
-            reset_routing_ledger()
         # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:
