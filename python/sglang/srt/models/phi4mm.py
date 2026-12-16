@@ -429,8 +429,10 @@ class Phi4MMForCausalLM(nn.Module):
         embed_tokens_extend_param = next(self.embed_tokens_extend.parameters())
         device = embed_tokens_extend_param.device
         dtype = embed_tokens_extend_param.dtype
-        audio_embeds = [
-            self.embed_tokens_extend(
+        audio_embeds = []
+        for item in items:
+            # (num_audios_in_a_sequence, num_tokens, hidden_size)
+            item_embeds = self.embed_tokens_extend(
                 # item.feature: (num_audios_in_a_sequence, T, D)
                 # item.audio_attention_mask: (num_audios_in_a_sequence, T, D) BoolTensor or None
                 audio_features=item.feature.type(dtype),
@@ -440,8 +442,13 @@ class Phi4MMForCausalLM(nn.Module):
                     else None
                 ),
             )
-            for item in items
-        ]
+            # Clips are padded to the longest one in their request; keep valid tokens only.
+            audio_embeds.extend(
+                clip[:length]
+                for clip, length in zip(
+                    item_embeds, item.audio_feature_lens.tolist(), strict=True
+                )
+            )
         return torch.cat(audio_embeds).type(dtype)
 
     def forward(
