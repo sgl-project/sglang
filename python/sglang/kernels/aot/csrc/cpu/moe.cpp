@@ -1097,9 +1097,11 @@ at::Tensor fused_experts_cpu(
           with_bias);
     } else if (moe_comp_method == CPUQuantMethod::INT4_W4A8) {
       // packed_w: [E, Nc, (K/2)*BLOCK_N + KB*BLOCK_N*sizeof(int32_t)]
-      // w_scale: [E, Nc, KB, BLOCK_N], w_zero (group meta): [E, Nc, G, kInt4GroupMetaBytes]
+      // w_scale: [E, Nc, KB, BLOCK_N], w_zero (group meta): [E, Nc, G, 64 (sym) or 96 (asym)]
       int64_t num_groups = w1_zero.value().size(2);
       const int group_size = K / num_groups;
+      const bool w1_is_sym = w1_zero.value().size(3) == kInt4GroupMetaSymBytes;
+      const bool w2_is_sym = w2_zero.value().size(3) == kInt4GroupMetaSymBytes;
       fused_experts_int4_w4a8_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
           intermediate_cache1,
@@ -1117,6 +1119,8 @@ at::Tensor fused_experts_cpu(
           w1_scale.value().data_ptr<float>(),
           w2_scale.value().data_ptr<float>(),
           group_size,
+          w1_is_sym,
+          w2_is_sym,
           topk_weights_.data_ptr<float>(),
           sorted_ids,
           expert_ids,

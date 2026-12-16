@@ -539,9 +539,8 @@ class TestGemm(CustomTestCase):
                 gptq_weight, gptq_zero, scales, 1, is_symmetric=True
             )
         )
-        # First 32 bytes per (nc, g) store int8 qzeros; trailing 64 bytes store int16 group multipliers.
-        packed_qzeros = packed_zero_points[..., :32]
-        torch.testing.assert_close(packed_qzeros, torch.full_like(packed_qzeros, 8))
+        # Symmetric packing omits qzeros (implicit zp=8) and stores 64B cache-line-aligned int16 multipliers.
+        self.assertEqual(packed_zero_points.size(-1), 64)
         torch.testing.assert_close(gptq_zero, original_zero, rtol=0, atol=0)
         actual = torch.ops.sgl_kernel.int4_scaled_mm_cpu(
             inputs, packed_weight, packed_zero_points, packed_scales, bias

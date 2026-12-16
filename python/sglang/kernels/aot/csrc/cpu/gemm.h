@@ -136,8 +136,15 @@ inline int64_t int4_w4a8_num_k_blocks(int64_t K) {
   return div_up(K, kInt4W4A8KBlock);
 }
 
-// Per-(Nc, group) metadata bytes in packed_qzeros: 32B int8 qzeros + 64B int16 fixed-point multipliers.
-constexpr int64_t kInt4GroupMetaBytes = block_size_n() * 3;
+// Per-(Nc, group) metadata bytes in packed_qzeros:
+//   Symmetric (all qzeros == 8): 64B (32 x int16 fixed-point multipliers, 64B cache-line aligned).
+//   Asymmetric: 96B (32B int8 qzeros + 64B int16 fixed-point multipliers).
+constexpr int64_t kInt4GroupMetaSymBytes = block_size_n() * 2;
+constexpr int64_t kInt4GroupMetaAsymBytes = block_size_n() * 3;
+
+inline bool int4_w4a8_moe_use_brgemm(int64_t M) {
+  return M > 8 && can_use_brgemm<int8_t>(M);
+}
 
 inline int64_t get_row_size(CPUQuantMethod quant, int64_t K) {
   switch (quant) {
@@ -409,6 +416,8 @@ void fused_experts_int4_w4a8_kernel_impl(
     const float* __restrict__ w1s,
     const float* __restrict__ w2s,
     int group_size,
+    bool w1_is_sym,
+    bool w2_is_sym,
     const float* __restrict__ topk_weights,
     const int32_t* __restrict__ sorted_ids,
     const int32_t* __restrict__ expert_ids,
@@ -551,7 +560,7 @@ void tinygemm_kernel_mxfp4_w4a8(
     bool do_unpack = true);
 
 // int4 w4a8 (K-block=512 scale folding + grouped asymmetric uint8 activation)
-template <typename out_t, bool has_bias>
+template <typename out_t, bool has_bias, bool is_sym>
 void tinygemm_kernel_int4_w4a8(
     const uint8_t* __restrict__ A,
     const uint8_t* __restrict__ B,
