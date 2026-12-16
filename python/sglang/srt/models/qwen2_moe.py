@@ -527,6 +527,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._mega_hidden_size = config.hidden_size
         self._router_quant_overlap_spec = None
         self._finalize_gate_mode = envs.SGLANG_OPT_QWEN_MOE_FINALIZE_GATE_MODE.get()
+        if not _is_cuda or self._finalize_gate_mode not in (
+            QwenMoeFinalizeGateMode.TRITON,
+            QwenMoeFinalizeGateMode.CUDA,
+        ):
+            self._finalize_gate_mode = QwenMoeFinalizeGateMode.OFF
         if (
             _is_cuda
             and config.hidden_size == _FUSED_FINALIZE_GATE_HIDDEN_DIM
@@ -1231,9 +1236,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not self.topk.uses_native_compile_routing
             and self.topk.topk_config.output_format == TopKOutputFormat.BYPASSED
         )
-        qwen4_finalize_gate = self._finalize_gate_mode in (
-            QwenMoeFinalizeGateMode.TRITON,
-            QwenMoeFinalizeGateMode.CUDA,
+        qwen4_finalize_gate = (
+            self._finalize_gate_mode != QwenMoeFinalizeGateMode.OFF
         ) and self._can_fuse_finalize_gate(
             hidden_states,
             use_fused_gate=use_fused_gate,

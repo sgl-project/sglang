@@ -619,6 +619,22 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
                 qwen2_moe._supports_qwen4_fp8_deferred_finalize(config), expected
             )
 
+    def test_init_maps_unsupported_finalize_gate_modes_to_off(self):
+        from sglang.srt.environ import QwenMoeFinalizeGateMode
+
+        for is_cuda, mode, expected in (
+            (True, QwenMoeFinalizeGateMode.TRITON, QwenMoeFinalizeGateMode.TRITON),
+            (True, QwenMoeFinalizeGateMode.CUDA, QwenMoeFinalizeGateMode.CUDA),
+            (True, 3, QwenMoeFinalizeGateMode.OFF),
+            (False, QwenMoeFinalizeGateMode.TRITON, QwenMoeFinalizeGateMode.OFF),
+        ):
+            with (
+                patch.object(qwen2_moe, "_is_cuda", is_cuda),
+                envs.SGLANG_OPT_QWEN_MOE_FINALIZE_GATE_MODE.override(mode),
+            ):
+                moe = _make_block()
+            self.assertEqual(moe._finalize_gate_mode, expected)
+
     def test_forward_checks_finalize_gate_mode_before_eligibility(self):
         from sglang.srt.environ import QwenMoeFinalizeGateMode
 
@@ -653,7 +669,6 @@ class TestQwen2MoeRouterQuantOverlap(CustomTestCase):
             (QwenMoeFinalizeGateMode.OFF, 0),
             (QwenMoeFinalizeGateMode.TRITON, 1),
             (QwenMoeFinalizeGateMode.CUDA, 1),
-            (3, 0),
         ):
             eligibility.clear()
             moe._finalize_gate_mode = mode
