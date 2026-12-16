@@ -232,8 +232,8 @@ class TestInlineBase64Media(CustomTestCase):
         self.encoded = pybase64.b64encode(self.raw).decode()
 
     def test_wrapped_or_unpadded_base64_decodes(self):
-        """Line-wrapped, whitespace-padded or unpadded base64 media must decode
-        to the original bytes instead of failing as invalid base64."""
+        """Line-wrapped, whitespace-padded, unpadded or partially padded base64
+        media must decode to the original bytes instead of failing as invalid base64."""
         self.assertTrue(self.encoded.endswith("="))
         lf_wrapped = base64.encodebytes(self.raw).decode()
         crlf_wrapped = "".join(
@@ -253,6 +253,12 @@ class TestInlineBase64Media(CustomTestCase):
             ):
                 with self.subTest(variant=name, fn=fn, prefix=prefix):
                     self.assertEqual(fn(prefix + variant), self.raw)
+        # One "=" of a two-"=" padding ("QQ="), which the Rust fetch path also accepts.
+        data = self.raw + b"\0" * ((1 - len(self.raw)) % 3)
+        partial = pybase64.b64encode(data).decode()[:-1]
+        self.assertTrue(partial.endswith("=") and not partial.endswith("=="))
+        with self.subTest(variant="partial padding"):
+            self.assertEqual(get_image_bytes("data:image/webp;base64," + partial), data)
         image, _ = load_image(
             "data:image/webp;base64," + lf_wrapped, gpu_image_decode=False
         )
@@ -260,12 +266,19 @@ class TestInlineBase64Media(CustomTestCase):
 
     def test_other_non_base64_characters_stay_invalid(self):
         """Only ASCII whitespace and missing padding are forgiven; any other
-        non-base64 character must still be rejected as invalid base64."""
-        mid = len(self.encoded) // 2
-        for junk in ("*", "-", "%2B"):
-            payload = self.encoded[:mid] + junk + self.encoded[mid:]
-            with self.subTest(junk=junk), self.assertRaises(binascii.Error):
-                get_image_bytes("data:image/webp;base64," + payload)
+        character, inserted or in place of data, must still be invalid base64."""
+        # Past the first line break, so the whitespace retry reaches the character.
+        mid = 87
+        lf_wrapped = base64.encodebytes(self.raw).decode()
+        for name, base in (("unwrapped", self.encoded), ("lf", lf_wrapped)):
+            for junk in ("*", "-", "_", "%2B", "\x0b", "\xa0"):
+                for mode, rest in (("inserted", mid), ("replacing", mid + len(junk))):
+                    payload = base[:mid] + junk + base[rest:]
+                    with (
+                        self.subTest(base=name, junk=junk, mode=mode),
+                        self.assertRaises(binascii.Error),
+                    ):
+                        get_image_bytes("data:image/webp;base64," + payload)
 
     def test_whitespace_joined_payloads_stay_invalid(self):
         """Two padded payloads joined by whitespace leave "=" mid-string once the

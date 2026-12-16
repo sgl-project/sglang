@@ -232,7 +232,7 @@ fn decode_base64_budgeted(encoded: &str, budget: &ByteBudget) -> Result<Vec<u8>,
     })?;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded.as_bytes())
-        .or_else(|error| decode_forgiving_base64(encoded).ok_or(error));
+        .or_else(|error| decode_forgiving_base64(encoded, error));
     match decoded {
         Ok(decoded) => {
             budget.release(estimate - decoded.len() as u64);
@@ -252,41 +252,42 @@ const STANDARD_OPTIONAL_PAD: base64::engine::GeneralPurpose = base64::engine::Ge
         .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
 );
 
-fn is_ascii_whitespace(byte: &u8) -> bool {
-    matches!(byte, b'\t' | b'\n' | b'\x0c' | b'\r' | b' ')
-}
-
 /// Chunked so the inner loop vectorizes; a plain `any` tests one byte at a time.
 fn has_ascii_whitespace(bytes: &[u8]) -> bool {
     bytes.chunks(64).any(|chunk| {
         chunk
             .iter()
-            .fold(false, |found, byte| found | is_ascii_whitespace(byte))
+            .fold(false, |found, byte| found | byte.is_ascii_whitespace())
     })
 }
 
-/// Retry after the strict decode failed, matching Python's `_decode_forgiving_base64`.
-/// Like WHATWG forgiving-base64 (https://infra.spec.whatwg.org/#forgiving-base64-decode),
-/// which browsers use for data: URLs, ASCII whitespace is ignored and padding is
-/// optional; unlike the spec, partial padding ("QQ=") decodes. Returns `None`
-/// without copying when normalization cannot change the result.
-fn decode_forgiving_base64(encoded: &str) -> Option<Vec<u8>> {
+/// Retry a failed strict decode as Python's `_decode_forgiving_base64` does:
+/// ASCII whitespace is ignored and any padding, even partial ("QQ="), decodes.
+fn decode_forgiving_base64(
+    encoded: &str,
+    strict_error: base64::DecodeError,
+) -> Result<Vec<u8>, String> {
     let bytes = encoded.as_bytes();
-    let stripped: std::borrow::Cow<'_, [u8]> = if has_ascii_whitespace(bytes) {
-        let mut stripped = bytes.to_vec();
-        stripped.retain(|byte| !is_ascii_whitespace(byte));
-        stripped.into()
-    } else if bytes.len().is_multiple_of(4) {
-        // Already normalized, and the strict decode of it failed.
-        return None;
-    } else {
-        bytes.into()
-    };
-    if stripped.len() % 4 == 1 {
-        // No padding makes this valid, so skip the decode.
-        return None;
+    if !has_ascii_whitespace(bytes) {
+        // Only padding is left to forgive, which no length of 0 or 1 mod 4 needs.
+        if bytes.len() % 4 < 2 {
+            return Err(strict_error.to_string());
+        }
+        return (STANDARD_OPTIONAL_PAD.decode(bytes)).map_err(|_| strict_error.to_string());
     }
-    STANDARD_OPTIONAL_PAD.decode(&stripped).ok()
+    let mut stripped = bytes.to_vec();
+    stripped.retain(|byte| !byte.is_ascii_whitespace());
+    // The strict error points at the first whitespace, so report the retry's own.
+    let error = if stripped.len() % 4 == 1 {
+        // No padding makes this valid, so skip the decode.
+        base64::DecodeError::InvalidLength(stripped.len())
+    } else {
+        match STANDARD_OPTIONAL_PAD.decode(&stripped) {
+            Ok(decoded) => return Ok(decoded),
+            Err(error) => error,
+        }
+    };
+    Err(format!("{error} (after removing whitespace)"))
 }
 
 fn over_budget(what: &str) -> String {
@@ -494,21 +495,31 @@ mod tests {
         }
     }
 
-    /// Only ASCII whitespace and padding are forgiven; other characters still
-    /// fail with the strict decoder's error and release the reservation.
+    /// Only ASCII whitespace and padding are forgiven; any other character,
+    /// inserted or in place of data, still fails and releases the reservation.
     #[test]
     fn other_non_base64_characters_stay_invalid() {
         let encoded = base64::engine::general_purpose::STANDARD.encode([7u8; 300]);
-        let mid = encoded.len() / 2;
-        for junk in ["*", "-", "_", "%2B", "\u{a0}"] {
-            let payload = format!("{}{junk}{}", &encoded[..mid], &encoded[mid..]);
-            let budget = ByteBudget::new(4096);
-            let err = fetch_bytes_budgeted(&payload, &budget).err().unwrap();
-            assert!(
-                err.starts_with("media fetch: base64 decode: "),
-                "{junk:?}: {err}"
-            );
-            assert_eq!(budget.remaining(), 4096, "{junk:?}");
+        let wrapped: String = (encoded.as_bytes().chunks(76))
+            .map(|line| std::str::from_utf8(line).unwrap().to_owned() + "\n")
+            .collect();
+        // Past the first line break, so the whitespace retry reaches the character.
+        let mid = 87;
+        for base in [&encoded, &wrapped] {
+            for junk in ["*", "-", "_", "%2B", "\u{b}", "\u{a0}"] {
+                for rest in [mid, mid + junk.len()] {
+                    let payload = format!("{}{junk}{}", &base[..mid], &base[rest..]);
+                    let budget = ByteBudget::new(4096);
+                    let err = fetch_bytes_budgeted(&payload, &budget).err().unwrap();
+                    assert!(
+                        err.starts_with("media fetch: base64 decode: "),
+                        "{junk:?}: {err}"
+                    );
+                    // Not the line break that the strict decode stops at first.
+                    assert!(!err.contains("Invalid symbol 10,"), "{junk:?}: {err}");
+                    assert_eq!(budget.remaining(), 4096, "{junk:?}");
+                }
+            }
         }
         // A stripped length of 1 mod 4 is invalid whatever padding is added.
         assert!(fetch_bytes(&format!("{encoded}\nA")).is_err());
