@@ -287,7 +287,7 @@ The machine cannot directly access the HuggingFace server due to network restric
 
 ### Cause
 
-FP8 model is not supported
+FP8 model is not supported.
 
 ### Solution
 
@@ -411,7 +411,7 @@ docker run -itd --shm-size=16g --name "$NAME" \
 
 `pip install sgl-eval` installs into the active Python environment, which is usually the SGLang runtime environment
 inside the container. To keep that environment unchanged, install the evaluation client in a dedicated virtual
-environment. `sgl-eval` only sends HTTP requests to the service, so it does not need SGLang or torch_npu in the same
+environment. `sgl-eval` only sends HTTP requests to the service, so it does not need SGLang or TorchNPU in the same
 environment.
 
 ```shell Command
