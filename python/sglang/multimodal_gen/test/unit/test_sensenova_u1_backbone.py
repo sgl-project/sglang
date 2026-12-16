@@ -166,6 +166,20 @@ def test_sensenova_deep_fm_head_maps_tokens_with_timesteps():
     assert out.shape == (5, 12)
 
 
+def _generation_config():
+    return NEOLLMConfig(
+        vocab_size=32,
+        hidden_size=128,
+        intermediate_size=192,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=32,
+        max_position_embeddings_hw=32,
+    )
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available() or torch.version.hip is not None,
     reason="requires CUDA graph capture",
@@ -189,17 +203,7 @@ def test_dense_generation_graph_uses_each_requests_prefix():
         create_block_causal_mask,
     )
 
-    config = NEOLLMConfig(
-        vocab_size=32,
-        hidden_size=128,
-        intermediate_size=192,
-        num_hidden_layers=2,
-        num_attention_heads=2,
-        num_key_value_heads=1,
-        head_dim=64,
-        max_position_embeddings=32,
-        max_position_embeddings_hw=32,
-    )
+    config = _generation_config()
     config._attn_implementation = "eager"
     model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
     image = torch.randn(2, 4, 128, device="cuda", dtype=torch.bfloat16)
@@ -294,3 +298,75 @@ def test_dense_generation_graph_uses_each_requests_prefix():
     for warmup in (True, False):
         actual = predict([8, 9, 7, 4, 1], (new_runner, warmup))
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="requires CUDA graph capture",
+)
+@torch.inference_mode()
+def test_high_cfg_graph_tracks_both_live_prefixes():
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_neo_chat import (
+        NEOChatModel,
+        prepare_flash_kv_cache,
+    )
+    from sglang.multimodal_gen.runtime.models.sensenova_u1.neo_unify.modeling_qwen3 import (
+        create_block_causal_mask,
+    )
+
+    config = _generation_config()
+    config._attn_implementation = "eager"
+    model = Qwen3ForCausalLM(config).to(device="cuda", dtype=torch.bfloat16).eval()
+    image = torch.randn(1, 4, 128, device="cuda", dtype=torch.bfloat16)
+    runner = model.model.generation_graph_for_request(warmup=True)
+
+    def prepare(tokens):
+        positions = torch.arange(len(tokens), device="cuda")
+        zeros = torch.zeros_like(positions)
+        cache = model.model(
+            input_ids=torch.tensor([tokens], device="cuda"),
+            indexes=torch.stack((positions, zeros, zeros)),
+            attention_mask={
+                "full_attention": create_block_causal_mask(positions[None])
+            },
+            use_cache=True,
+        ).past_key_values
+        prepare_flash_kv_cache(cache, current_len=4, batch_size=1)
+        indexes = NEOChatModel._build_t2i_image_indexes(
+            model, 2, 2, len(tokens), image.device
+        )
+        return indexes, cache
+
+    def cfg(positive, negative, warmup=False, hidden=image):
+        a, pos = prepare(positive)
+        b, neg = prepare(negative)
+        value = runner.predict_cfg(hidden, a, b, (pos, neg), warmup)
+        assert runner.transformer.cache.get(None) is None
+        return value
+
+    indexes, cache = prepare([1, 2, 3])
+    single = runner.predict(image, indexes, cache, warmup=True)
+    assert len(runner.entries) == 1
+    # A warm single-branch entry must not serve a paired prediction.
+    short, long = [1, 2, 3], [8, 9, 7, 4, 1]
+    assert cfg(short, long) is None
+    first = cfg(short, long, warmup=True)
+    assert len(runner.entries) == 2
+    assert all(entry.num_segments == 3 for entry in runner.entries.values())
+    assert not torch.equal(first[0], first[1])
+    assert runner.predict_cfg(image, indexes, indexes, (cache,), False) is None
+    torch.testing.assert_close(cfg(long, short), first[::-1], rtol=0, atol=0)
+    # Changing the negative prefix alone must leave the positive lane intact.
+    changed = cfg(short, [2, 3, 4, 5, 6])
+    assert torch.equal(changed[0], first[0])
+    assert not torch.equal(changed[1], first[1])
+    assert not torch.equal(cfg(short, long, hidden=-image)[0], first[0])
+    torch.testing.assert_close(cfg(short, long), first, rtol=0, atol=0)
+    assert len(runner.entries) == 2
+    again = runner.predict(image, indexes, cache, warmup=False)
+    torch.testing.assert_close(again, single, rtol=0, atol=0)
+
+    model.model.release_cuda_graphs()
+    assert not runner.entries
+    assert cfg(short, long) is None
+    assert not runner.entries

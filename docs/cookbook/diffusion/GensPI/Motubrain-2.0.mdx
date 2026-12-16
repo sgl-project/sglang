@@ -4,13 +4,13 @@ description: Deploy GensPI Motubrain 2.0 world action policies over HTTP and Ope
 tag: WAM
 modalities: [action]
 use_cases: [robotics]
+highlights: ["robot policy", "HTTP + OpenPI WebSocket", "single GPU"]
 ---
 
-import { DiffusionModelTags } from "/src/snippets/diffusion/model-tags.jsx"
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=wam">WAM</a><span>robot policy</span><span>HTTP + OpenPI WebSocket</span><span>single GPU</span></div>
+
 import { Deployment } from "/src/snippets/_deployment.jsx"
 import { config } from "/src/snippets/configs/GensPI/motubrain2.jsx"
-
-<DiffusionModelTags tags={["world action model", "robot policy", "HTTP + OpenPI WebSocket", "single GPU"]} />
 
 ## 1. Quick start
 
