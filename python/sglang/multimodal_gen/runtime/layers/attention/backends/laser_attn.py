@@ -62,14 +62,6 @@ class LaserAttentionImpl(AttentionImpl):
         key: torch.Tensor,
         value: torch.Tensor,
         attn_metadata: AttentionMetadata,
-    ) -> torch.Tensor:
-        return self._forward_dense(query, key, value)
-
-    def _forward_dense(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
         *,
         preserve_bf16_range: bool = False,
     ) -> torch.Tensor:
@@ -147,10 +139,11 @@ class LaserAttentionImpl(AttentionImpl):
         if total == 0 or used == 0:
             return torch.zeros_like(query)
         if used is not None:
-            output = self._forward_dense(
+            output = self.forward(
                 query[None, :used],
                 key[None, :used],
                 value[None, :used],
+                attn_metadata=None,
                 preserve_bf16_range=True,
             )[0]
             return torch.cat((output, torch.zeros_like(query[used:])), dim=0)
@@ -158,10 +151,11 @@ class LaserAttentionImpl(AttentionImpl):
         if any(stop - start > max_seqlen for start, stop in pairwise(bounds)):
             raise ValueError("Packed sequence length exceeds max_seqlen")
         segments = [
-            self._forward_dense(
+            self.forward(
                 query[None, start:stop],
                 key[None, start:stop],
                 value[None, start:stop],
+                attn_metadata=None,
                 preserve_bf16_range=self.packed_trailing_padding,
             )[0]
             for start, stop in pairwise(bounds)

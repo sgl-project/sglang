@@ -563,7 +563,7 @@ These keys are read from the nested `moba_config` object, for example `--attenti
 **Ascend sparse attention (`ascend_sparse_attn`)**
 
 On Linux with Ascend NPUs, install the [NPU software stack](/docs/sglang-diffusion/installation#ascend-npu)
-and a compatible [MindIE-SD build](https://pypi.org/project/mindiesd/3.3.3/) exposing
+with CANN >= 9.2.0 and [MindIE-SD 3.3.3](https://pypi.org/project/mindiesd/3.3.3/) exposing
 `sparse_attention` and the native operators for your selected sparse mode.
 Backend loading reports a missing MindIE-SD dependency before model execution.
 
@@ -592,6 +592,10 @@ video-span route requires matching Q/KV blocks, so this adapter defaults
 `block_size` to 256 for those modes. The public sparse API does not forward a
 separate KV block-size override. On A5, MindIE-SD remaps `rf_v2` to `rf_v3` and
 rejects `ada_bsa`.
+
+CANN 9.1.0 has an FP8 sparse-attention block-shape incompatibility: its operator
+requires `[128, 256]`, while the MindIE-SD video-span route requires equal Q/KV
+block sizes. Use CANN >= 9.2.0 for this backend.
 
 The Ascend FA dense route requires the public metadata API from
 [PR #46029](https://github.com/sgl-project/sglang/pull/46029), including for
@@ -1239,18 +1243,46 @@ self-attention. H3 refiners and cross-attention do not inherit its quantized pat
 
 #### Install the optional SDK
 
-For quantized FA, use Linux with an Ascend 950 (A5) and matching CANN,
-Torch and TorchNPU versions. Install the official
-[MindIE-SD 3.3.3 wheel](https://pypi.org/project/mindiesd/3.3.3/#files)
-if its Python, architecture, glibc and Torch ABI match your environment.
+For quantized FA, use Linux with an Ascend 950 (A5), CANN >= 9.2.0 toolkit/operator packages, and a
+matching Torch/TorchNPU installation. Activate the Python environment that runs
+SGLang before building: the SDK's native extension uses that environment's Torch
+ABI. Keep the Torch/TorchNPU versions required by your SGLang checkout; the SDK's
+root `requirements.txt` specifies Torch/TorchNPU >= 2.9.0 and must not override
+your SGLang environment. The CANN requirement here applies to the MindIE-SD
+quantized and sparse attention backends, not to native Ascend FA.
+
+Install the official [MindIE-SD 3.3.3 wheel](https://pypi.org/project/mindiesd/3.3.3/#files)
+if its Python, architecture, glibc, and Torch ABI match your environment.
 
 ```bash
 python3 -m pip install --no-deps --only-binary=:all: "mindiesd==3.3.3"
 ```
 
-`--no-deps` preserves your installed Torch and TorchNPU versions. For a source
-build, follow the [MindIE-SD build guide](https://gitcode.com/Ascend/MindIE-SD/blob/master/docs/en/developer_guide/build_guide.md)
-for your target chip and SDK release.
+`--no-deps` preserves the installed Torch/TorchNPU versions.
+
+If no compatible wheel is available, build the pinned `dev` source below in a
+user-owned directory. The pinned commit includes the FIA helper visibility fix.
+Use `MINDIE_SD_VERSION_OVERRIDE=3.3.3` for the local wheel. This source snapshot is built separately from the PyPI wheel.
+The example sets `ASCEND_COMPUTE_UNIT=ascend950` for quantized FA on Ascend 950.
+For sparse attention on a supported 910-series device, set `ASCEND_COMPUTE_UNIT`
+to the target chip or leave it unset to use the SDK defaults for your CANN version.
+
+```bash
+# Adjust this path to your CANN installation.
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+git clone --branch dev --single-branch https://gitcode.com/Ascend/MindIE-SD.git
+cd MindIE-SD
+git checkout b4544d3896647aaa1e95c9e1661fdf3419030f74
+python3 -m pip install "setuptools>=65.5" build wheel "cmake<4.1"
+
+MINDIE_SD_VERSION_OVERRIDE=3.3.3 ASCEND_COMPUTE_UNIT=ascend950 \
+  python3 -m build --wheel --no-isolation
+python3 -m pip install --no-deps dist/mindiesd-3.3.3-*.whl
+```
+
+You also need the CANN development toolchain; see the
+[installation guide](https://gitcode.com/Ascend/MindIE-SD/blob/dev/docs/en/installation.md)
+and [build guide](https://gitcode.com/Ascend/MindIE-SD/blob/dev/docs/en/developer_guide/build_guide.md).
 
 | Environment | Validation status |
 | --- | --- |
