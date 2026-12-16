@@ -533,6 +533,8 @@ class TestMiniMaxSparseHiCacheTransfer(CustomTestCase):
                 device_pool, host_pool = self._make_hisparse_mha_pools(
                     page_size, size=max(512, 2 * n_tokens)
                 )
+                if is_cuda():
+                    self.assertTrue(host_pool.can_use_jit)
                 for key, value in self._hisparse_mha_layers(device_pool):
                     key.normal_()
                     value.normal_()

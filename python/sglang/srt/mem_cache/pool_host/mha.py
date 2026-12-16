@@ -193,8 +193,6 @@ def _transfer_rows(buffer: torch.Tensor, info: MHABufferInfo) -> torch.Tensor:
 
 
 class MHATokenToKVPoolHost(HostKVCache):
-    _use_layer_major_backup = False
-
     def __init__(
         self,
         buffer_info: MHABufferInfo,
@@ -698,12 +696,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             if self.layout == "layer_first":
                 if self.can_use_jit:
                     jit_transfer_hicache_all_layer(
-                        layer_major=(
-                            self._use_layer_major_backup
-                            and _is_cuda
-                            and self.page_size == 1
-                            and host_indices.numel() > 4096
-                        ),
+                        layer_major=getattr(self, "_use_layer_major_backup", False),
                         page_size=self.page_size,
                         k_ptr_dst=self.k_data_ptrs,
                         v_ptr_dst=self.v_data_ptrs,
