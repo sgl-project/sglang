@@ -15,6 +15,7 @@ from pydantic import (
     NonNegativeInt,
     ValidationInfo,
     field_validator,
+    model_serializer,
     model_validator,
 )
 from pydantic.json_schema import SkipJsonSchema, WithJsonSchema
@@ -105,6 +106,8 @@ class SystemOneRequest(BaseModel):
     questions: Dict[str, SystemOneQuestion] = Field(min_length=1)
     # SGLang extension, for chat templates whose reasoning toggle needs a kwarg.
     chat_template_kwargs: Dict[str, Any] = Field(default_factory=dict)
+    # Assert the checkpoint's serving mode; never silently reinterpret isolated.
+    mode: Optional[Literal["separate", "isolated"]] = None
 
     read_kwargs: Optional[Dict[str, Any]] = Field(
         default=None, description="Model-specific options for decision reads."
@@ -247,7 +250,15 @@ class SystemOneUsage(BaseModel):
 
 class SystemOneResponse(BaseModel):
     model: str
+    mode: Optional[Literal["separate", "isolated"]] = None
     answers: Dict[
         str, Union[SystemOneNoulAnswer, SystemOneChoiceAnswer, SystemOneScoreAnswer]
     ]
     usage: SystemOneUsage
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler):
+        data = handler(self)
+        if self.mode is None:
+            data.pop("mode", None)
+        return data
