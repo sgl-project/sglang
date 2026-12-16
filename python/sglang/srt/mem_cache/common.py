@@ -60,6 +60,8 @@ class RetractionBackup(NamedTuple):
     mamba_cpu: Any = None
     # Finish events of the copies still filling the host slots.
     copy_events: tuple = ()
+    # Request-owned snapshots: the existing CPU discard path drops these too.
+    draft_cpu_tensors: tuple[Any, ...] = ()
 
 
 def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
