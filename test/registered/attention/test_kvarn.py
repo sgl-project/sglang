@@ -50,6 +50,8 @@ class TestKVarN(CustomTestCase):
             self.assertLessEqual(
                 sum(pool.get_kv_size_bytes()) + layout.workspace_bytes, budget
             )
+            for row in pool.sink_directory:
+                self.assertEqual(row.data_ptr() % 16, 0)
             self.assertLessEqual(pool.allocated_bytes + layout.workspace_bytes, budget)
         for d, g, b in [(96, 64, 4), (128, 32, 4), (128, 64, 3)]:
             with self.assertRaises(ValueError):

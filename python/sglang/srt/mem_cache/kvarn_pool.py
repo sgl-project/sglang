@@ -149,12 +149,19 @@ class KVarNLayout:
         return 2 * (self.requests + 1)
 
     @property
+    def directory_stride(self) -> int:
+        # Triton specializes on 16-byte pointer alignment. Pad each layer's
+        # int32 directory so layer-zero warmup covers every layer.
+        entries = self.sink_slots + self.requests + 1
+        return (entries + 3) // 4 * 4
+
+    @property
     def fixed_bytes(self) -> int:
         tail = (
             4 * self.layers * (self.requests + 1) * self.heads * self.group * self.dim
         )
         sinks = 4 * self.layers * self.sink_slots * self.heads * self.group * self.dim
-        directory = 4 * self.layers * (self.sink_slots + self.requests + 1)
+        directory = 4 * self.layers * self.directory_stride
         # Page zero for padding. Reserve a large-block rounding unit per
         # allocation (nine cache, six scratch, one rotation). The caching
         # allocator can hand out a larger block than tensor.nbytes.
@@ -252,7 +259,7 @@ class KVarNPool(KVCache):
 
         # Per layer: physical page IDs, then 1-based slot IDs by request.
         self.sink_directory = torch.zeros(
-            (layer_num, layout.sink_slots + layout.requests + 1),
+            (layer_num, layout.directory_stride),
             dtype=torch.int32,
             device=device,
         )

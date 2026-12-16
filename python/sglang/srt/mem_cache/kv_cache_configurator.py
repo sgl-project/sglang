@@ -537,6 +537,13 @@ class KVCacheConfigurator:
         return MemoryPoolConfig
 
     def __post_init__(self) -> None:
+        # Reject this before the SWA configurator bypasses KVarNLayout.
+        if self.is_hybrid_swa and self.kv_cache_dtype_str in KVARN_PRESETS:
+            raise ValueError(
+                "KVarN does not support hybrid SWA pools. Use a non-KVarN "
+                "KV dtype and backend, or --disable-hybrid-swa-memory for "
+                "models that support full attention without sliding windows."
+            )
         aux = self.spec_aux_config
         if (
             not self.is_draft_worker
@@ -3710,6 +3717,22 @@ class KVCacheConfigurator:
                     )
         return token_to_kv_pool_allocator
 
+    def _kvarn_prefill_reserve_gb(self) -> float:
+        # KVarNLayout already accounts for persistent attention scratch. The
+        # activation reserve in mem_fraction_static can cover transient prefill
+        # buffers, so only raise it by the shortfall. Target and draft share it.
+        if self.kv_cache_dtype_str not in KVARN_PRESETS or self.is_draft_worker:
+            return 0.0
+        schedule = get_schedule()
+        chunk = schedule.chunked_prefill_size
+        if not chunk or chunk <= 0:
+            chunk = schedule.max_prefill_tokens
+        # PR #31967 budgets three hidden-state tensors per prefill token.
+        reserve_bytes = (
+            3 * chunk * self.model_config.hidden_size * self.model_dtype.itemsize
+        )
+        return reserve_bytes / (1 << 30)
+
     def _profile_available_bytes(self, pre_model_load_memory: int) -> int:
         # KV pool budget = currently-free GPU memory minus the non-static runtime
         # slack (pre_model_load_memory * (1 - mem_fraction_static)). Whatever is
@@ -3729,6 +3752,8 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        kvarn_reserve_gb = self._kvarn_prefill_reserve_gb()
+        slack_gb = max(slack_gb, kvarn_reserve_gb)
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
@@ -3776,6 +3801,15 @@ class KVCacheConfigurator:
             # budget at any fraction, so the fraction has to leave room for them
             # as well as for the weights.
             reserved_gb = mm_reservation_gb + draft_kv_ring_gb
+            if (
+                kvarn_reserve_gb
+                and available_gpu_memory <= reserved_gb + kvarn_reserve_gb
+            ):
+                raise ValueError(
+                    f"KVarN prefill requires {kvarn_reserve_gb:.3f} GiB of runtime "
+                    "workspace and leaves no space for KV pages. Reduce "
+                    "--chunked-prefill-size or free GPU memory."
+                )
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )

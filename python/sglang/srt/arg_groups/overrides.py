@@ -1504,6 +1504,8 @@ def _attention_backend_default(view: Any) -> dict:
     ):  # override the default attention backend
         return {"attention_backend": view.prefill_attention_backend}
     if view.attention_backend is None:
+        if view.kv_cache_dtype in KVARN_PRESETS:
+            return {"attention_backend": "kvarn"}
         backend = get_default_attn_backend(
             view, use_mla_backend(view), model_config_of(view)
         )
@@ -1810,6 +1812,17 @@ def _deterministic_aiter_prefill_page_size(view: Any) -> dict:
 
 @register_post_process
 def _page_size_default(view: Any) -> dict:
+    if view.kv_cache_dtype in KVARN_PRESETS:
+        group = KVARN_PRESETS[view.kv_cache_dtype][1]
+        if view.page_size not in (None, group):
+            logger.warning(
+                "Overriding page size %d with %d for %s",
+                view.page_size,
+                group,
+                view.kv_cache_dtype,
+            )
+        return {"page_size": group} if view.page_size != group else {}
+
     if view.page_size is not None:
         return {}
 

@@ -26,6 +26,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import torch
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -35,14 +36,30 @@ register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 SUGGESTION = re.compile(r"Raise --mem-fraction-static above (\d+\.\d+)")
 
 
-def profile(mem_fraction_static, *, available, pre, mm_reservation, draft_ring):
+def profile(
+    mem_fraction_static,
+    *,
+    available,
+    pre,
+    mm_reservation,
+    draft_ring,
+    dtype="auto",
+    chunk=8192,
+    draft=False,
+):
     configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
     configurator.device = "cpu"
+    configurator.kv_cache_dtype_str = dtype
+    configurator.model_dtype = torch.float16
+    configurator.is_draft_worker = draft
     configurator.gpu_id = 0
     configurator.mambaish_config = None
-    configurator.model_config = SimpleNamespace(is_multimodal=True)
+    configurator.model_config = SimpleNamespace(is_multimodal=True, hidden_size=4096)
     schedule = SimpleNamespace(
-        mem_fraction_static=mem_fraction_static, prefill_max_requests=None
+        mem_fraction_static=mem_fraction_static,
+        prefill_max_requests=None,
+        chunked_prefill_size=chunk,
+        max_prefill_tokens=16384,
     )
     with (
         patch.object(kcc, "get_available_gpu_memory", return_value=available),
@@ -79,6 +96,24 @@ class TestBudgetHint(CustomTestCase):
         self.assertGreater(profile(suggested, **budget), 0)
         with self.assertRaises(ValueError):
             profile(round(suggested - 0.001, 3), **budget)
+
+    def test_kvarn_prefill_reserve(self):
+        budget = {
+            "available": 4,
+            "pre": 8,
+            "mm_reservation": 0.25,
+            "draft_ring": 0.5,
+            "dtype": "kvarn_k4v4",
+        }
+        # Three 8192 x 4096 FP16 tensors need 192 MiB. Existing slack
+        # covers this at 0.875, but falls short at 0.99.
+        self.assertEqual(profile(0.875, **budget), 2304 << 20)
+        self.assertEqual(profile(0.99, **budget), (3328 - 192) << 20)
+        self.assertEqual(profile(0.99, chunk=-1, **budget), (3328 - 384) << 20)
+        self.assertEqual(profile(1.0, draft=True, **budget), 3328 << 20)
+        budget["available"] = 0.9
+        with self.assertRaisesRegex(ValueError, "chunked-prefill-size"):
+            profile(0.99, **budget)
 
     def test_multimodal_reservation(self):
         # Qwen3-ASR-1.7B after Qwen3-4B on an 80 GB A100: 45.80 GB free after

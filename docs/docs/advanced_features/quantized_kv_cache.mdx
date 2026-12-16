@@ -3,7 +3,7 @@ title: "Quantized KV Cache"
 metatags:
     description: "SGLang quantized KV cache: FP8 E4M3/E5M2, FP4 E2M1 and Ascend INT8 formats, memory savings up to 3.56x, scaling factors, accuracy benchmarks."
 ---
-Quantized KV cache reduces the memory footprint of key-value cache storage by using lower-precision data types (FP8, FP4 or INT8) instead of the default model precision in BF16. During autoregressive generation, LLMs cache previously computed key-value pairs to avoid redundant calculations. The KV cache typically consumes a significant portion of GPU memory, especially for long sequences.
+Quantized KV cache reduces the memory footprint of key-value cache storage by using lower-precision data types (FP8, FP4, KVarN or INT8) instead of the default model precision in BF16. During autoregressive generation, LLMs cache previously computed key-value pairs to avoid redundant calculations. The KV cache typically consumes a significant portion of GPU memory, especially for long sequences.
 
 Quantized KV cache is a memory optimization technique that primarily benefits throughput by allowing more tokens to be cached, but may introduce minimal accuracy degradation depending on the quantization format used.
 
@@ -34,6 +34,12 @@ FP4 quantization is currently experimental.
 
 - **`nvfp4`**: NVIDIA FP4 with 16-value blocks, E4M3 block scales, and a per-tensor global scale.
 - **`fp4_mx_block16`**: An E2M1 block-size-16 compatibility recipe. It is distinct from the standard OCP MXFP4 block-size-32 format.
+
+### KVarN (CUDA)
+
+Choose `kvarn_k4v4` for 4-bit keys and values or `kvarn_k4v2` for 2-bit
+values. Append `_g128` for 128-token pages. The default is 64 tokens.
+See [KVarN](./attention_backend#kvarn) for launch examples and memory sizing.
 
 ### INT8 Format (Ascend NPU)
 

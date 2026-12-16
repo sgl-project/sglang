@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import torch
 from sglang.srt.arg_groups.kv_cache_hook import _check_kvarn
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -12,6 +13,72 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestKVarNConfig(CustomTestCase):
+    def test_preset_defaults(self):
+        from sglang.srt.arg_groups.choices import KVARN_PRESETS
+        from sglang.srt.arg_groups.overrides import (
+            _attention_backend_default,
+            _page_size_default,
+        )
+
+        for name, (_, group) in KVARN_PRESETS.items():
+            with self.subTest(name=name):
+                view = SimpleNamespace(
+                    kv_cache_dtype=name,
+                    attention_backend=None,
+                    prefill_attention_backend=None,
+                    page_size=None,
+                )
+                self.assertEqual(
+                    _attention_backend_default(view), {"attention_backend": "kvarn"}
+                )
+                self.assertEqual(_page_size_default(view), {"page_size": group})
+                view.page_size = 128 if group == 64 else 64
+                self.assertEqual(_page_size_default(view), {"page_size": group})
+                view.attention_backend = "triton"
+                self.assertEqual(_attention_backend_default(view), {})
+
+    def test_request_defaults(self):
+        from sglang.srt.arg_groups.kv_cache_hook import _kvarn_defaults
+
+        model = SimpleNamespace(is_hybrid_swa=False, context_len=129)
+        cfg = SimpleNamespace(
+            kv_cache_dtype="kvarn_k4v2_g128",
+            cuda_graph_config=SimpleNamespace(decode=SimpleNamespace(max_bs=8)),
+            max_running_requests=None,
+            max_total_tokens=None,
+        )
+        self.assertEqual(
+            _kvarn_defaults(cfg, model),
+            {"max_running_requests": 8, "max_total_tokens": 2048},
+        )
+        cfg.cuda_graph_config.decode.max_bs = None
+        cfg.max_total_tokens = 8192
+        self.assertEqual(_kvarn_defaults(cfg, model), {"max_running_requests": 256})
+        cfg.max_running_requests = 4
+        self.assertEqual(_kvarn_defaults(cfg, model), {})
+        model.is_hybrid_swa = True
+        with self.assertRaisesRegex(ValueError, "disable-hybrid-swa-memory"):
+            _kvarn_defaults(cfg, model)
+
+    def test_hybrid_swa(self):
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        cfg = KVCacheConfigurator.__new__(KVCacheConfigurator)
+        cfg.kv_cache_dtype_str = "kvarn_k4v2_g128"
+        cfg.is_hybrid_swa = True
+        with self.assertRaisesRegex(ValueError, "disable-hybrid-swa-memory"):
+            cfg.__post_init__()
+
+    def test_mamba_conv_dtype(self):
+        from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+
+        config = SimpleNamespace(text_config=SimpleNamespace(dtype=torch.float16))
+        with envs.SGLANG_MAMBA_CONV_DTYPE.override(None):
+            self.assertEqual(mamba2_state_dtype(config).conv, torch.float16)
+            self.assertEqual(mamba2_state_dtype().conv, torch.bfloat16)
+        with envs.SGLANG_MAMBA_CONV_DTYPE.override("bfloat16"):
+            self.assertEqual(mamba2_state_dtype(config).conv, torch.bfloat16)
+
     def test_kvarn_environment(self):
         for field, default, override in [
             (envs.SGLANG_KVARN_COUNT, False, True),
@@ -166,6 +233,7 @@ class TestKVarNConfig(CustomTestCase):
                 {"dcp_size": 2},
                 dict(chunked_prefill_size=-1),
                 dict(max_running_requests=None),
+                {"max_running_requests": -1},
             ]:
                 with (
                     self.subTest(override=override),

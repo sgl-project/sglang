@@ -537,7 +537,7 @@ def _check_kvarn(cfg: Any) -> None:
         raise ValueError("KVarN requires NVIDIA CUDA SM80 or newer")
     if (
         cfg.page_size != KVARN_PRESETS[cfg.kv_cache_dtype][1]
-        or not cfg.max_running_requests
+        or (cfg.max_running_requests or 0) <= 0
         or (cfg.chunked_prefill_size or 0) <= 0
     ):
         raise ValueError(
@@ -575,8 +575,33 @@ def _check_kvarn(cfg: Any) -> None:
             raise ValueError(f"Disable {name} to use KVarN")
 
 
+def _kvarn_defaults(cfg: Any, model_config: Any) -> dict:
+    if model_config.is_hybrid_swa:
+        raise ValueError(
+            "KVarN cannot serve hybrid SWA pools. Choose another KV cache dtype "
+            "and backend, or use --disable-hybrid-swa-memory if the model "
+            "supports full attention without sliding windows."
+        )
+    if cfg.max_running_requests is not None:
+        return {}
+    # Speculative defaults have priority. Cover all decode graph buckets.
+    slots = cfg.cuda_graph_config.decode.max_bs or 256
+    defaults = {"max_running_requests": slots}
+    if cfg.max_total_tokens is None:
+        # Allow one page-rounded context per slot. An explicit token budget
+        # can retain additional cached prefixes.
+        group = KVARN_PRESETS[cfg.kv_cache_dtype][1]
+        pages = (model_config.context_len + group - 1) // group
+        defaults["max_total_tokens"] = slots * pages * group
+    return defaults
+
+
 def handle_cache_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
+    if cfg.kv_cache_dtype in KVARN_PRESETS:
+        defaults = _kvarn_defaults(cfg, model_config_of(server_args))
+        if defaults:
+            declare_resolution(server_args, "kvarn_request_slots", **defaults)
     _check_kvarn(cfg)
     if (
         cfg.disaggregation_decode_retraction_backup == "host_pool"

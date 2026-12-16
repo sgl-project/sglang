@@ -13,14 +13,8 @@ register_cuda_ci(est_time=200, stage="base-b", runner_config="1-gpu-small")
 class TestKVarNServer(DefaultServerBase):
     model = "Qwen/Qwen2.5-1.5B-Instruct"
     other_args: ClassVar[list[str]] = [
-        "--attention-backend",
-        "kvarn",
         "--kv-cache-dtype",
         "kvarn_k4v4",
-        "--page-size",
-        "64",
-        "--max-running-requests",
-        "4",
         "--dtype",
         "float16",
         "--context-length",
@@ -89,6 +83,8 @@ class TestKVarNServer(DefaultServerBase):
 
 class TestKVarNSpecServer(TestKVarNServer):
     other_args = TestKVarNServer.other_args + [
+        "--max-running-requests",
+        "4",
         "--speculative-algorithm",
         "STANDALONE",
         "--speculative-draft-model-path",

@@ -53,6 +53,16 @@ The support matrix is split into two parts: MHA (standard attention) and MLA (mu
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**[KVarN](#kvarn)**</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>❌</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>❌</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**FA3 (FlashAttention 3)**</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>✅</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>✅</td>
@@ -174,6 +184,54 @@ The support matrix is split into two parts: MHA (standard attention) and MLA (mu
     </tr>
   </tbody>
 </table>
+
+#### KVarN
+
+KVarN stores complete KV pages with 4-bit keys and either 4-bit or 2-bit values.
+The packed codes use integer quantization, separate from the FP4 formats in the table.
+It keeps attention sinks and incomplete tails in FP16. Scales, metadata and
+these FP16 buffers contribute to the actual memory footprint.
+
+```bash
+sglang serve \
+  --model-path Qwen/Qwen3.5-9B \
+  --kv-cache-dtype kvarn_k4v4_g128 \
+  --attention-backend kvarn
+```
+
+You can omit `--attention-backend kvarn`. Both prefill and decode must use
+KVarN. The preset sets the page size and overrides a conflicting
+`--page-size` with a warning.
+
+| KV cache dtype | Key bits | Value bits | Tokens per page |
+| --- | --- | --- | --- |
+| `kvarn_k4v4`, `kvarn_k4v4_g64` | 4 | 4 | 64 |
+| `kvarn_k4v2`, `kvarn_k4v2_g64` | 4 | 2 | 64 |
+| `kvarn_k4v4_g128` | 4 | 4 | 128 |
+| `kvarn_k4v2_g128` | 4 | 2 | 128 |
+
+**Memory sizing.** When the scheduler has no request limit, KVarN uses the
+maximum decode CUDA graph batch size, falling back to 256 slots. With both
+limits automatic, the pool holds at most one page-rounded context per slot,
+subject to the available memory budget. Set `--max-total-tokens` to allow more
+cached prefixes or set a smaller limit if allocation fails on a long-context model.
+Lower `--max-running-requests` to reduce per-request storage.
+Keep `--chunked-prefill-size` positive. Runtime slack covers at least three
+hidden-state tensors per prefill chunk. Persistent kernel buffers are budgeted
+separately.
+
+**Requirements.** Use NVIDIA SM80 or newer, FP16 or BF16 compute, head
+dimension 64, 128 or 256, and 1 to 16 query heads per KV head. Tensor parallelism
+is supported. MLA, hybrid sliding-window pools, HiCache, CPU offload and
+disaggregated serving are unsupported. Speculative decoding requires a linear
+draft chain (top-k 1). For hybrid Mamba models, the convolution state follows
+FP16 model configs and otherwise defaults to BF16. Set
+`SGLANG_MAMBA_CONV_DTYPE` to override it.
+
+**Startup.** Kernel warmup and decode autotuning run by default.
+`SGLANG_KVARN_WARMUP=0` skips warmup and can move compilation into the first
+request. Use `SGLANG_KVARN_AUTOTUNE=0` to skip tuning only. Leave
+`SGLANG_KVARN_DECODE_SPLITS=auto` for adaptive splitting.
 
 ### MLA Backends
 

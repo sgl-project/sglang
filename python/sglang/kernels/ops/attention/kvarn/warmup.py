@@ -54,14 +54,22 @@ def warmup(pool, table, rotation, workspace, counts, sm_count, tune):
     keys, values = (tuple(t[0] for t in group) for group in (pool.keys, pool.values))
     req = torch.zeros(1, dtype=torch.int64, device=q.device)
     seq = torch.ones_like(req)
-    loc = torch.zeros_like(req)
+    loc = torch.zeros(16, dtype=req.dtype, device=q.device)
     # SGLang request IDs and lengths are int64. Ragged offsets are int32.
     start = torch.zeros_like(req, dtype=torch.int32)
     extend = torch.ones_like(start)
     scale = d**-0.5
-    inputs = (model_out[:1].zero_(), model_out[:1, :h], model_out[:1, :h])
 
-    def compile_path(plan):
+    def compile_path(plan, tokens=1):
+        # Precompile the single-token, general and 16-aligned rotation
+        # specializations using the same int32 offsets as a real prefill.
+        seq.fill_(tokens)
+        extend.fill_(tokens)
+        inputs = (
+            model_out[:tokens].zero_(),
+            model_out[:tokens, :h],
+            model_out[:tokens, :h],
+        )
         starts, ext = (None, None) if plan else (start, extend)
         kvarn_attention(
             *inputs,
@@ -72,7 +80,7 @@ def warmup(pool, table, rotation, workspace, counts, sm_count, tune):
             seq,
             starts,
             ext,
-            loc,
+            loc[:tokens],
             rotation,
             workspace,
             scale,
@@ -81,7 +89,9 @@ def warmup(pool, table, rotation, workspace, counts, sm_count, tune):
             decode_plan=plan,
         )
 
-    compile_path(None)
+    for tokens in (1, 2, 16):
+        if tokens <= model_out.shape[0]:
+            compile_path(None, tokens)
     plans = {}
     # Exercise the low-batch and saturated regimes without reading live
     # metadata or measuring on a captured stream. One private dummy page
