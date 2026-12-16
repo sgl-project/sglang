@@ -102,7 +102,7 @@ class TestEagle3MultiLoRA(CustomTestCase):
                 "--max-lora-rank=64",
                 # +1: the base model occupies a memory-pool slot too, and the
                 # batches below co-batch base requests with adapter requests.
-                f"--max-loras-per-batch={len(ADAPTERS) + 1}",
+                f"--max-device-loras={len(ADAPTERS) + 1}",
                 "--mem-fraction-static=0.7",
                 f"--cuda-graph-max-bs-decode={DECODE_GRAPH_MAX_BS}",
                 "--enable-metrics",
