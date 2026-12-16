@@ -2083,7 +2083,8 @@ export const Playground = ({ config }) => {
           ...(typeof config.dockerMounts === "function" ? config.dockerMounts(sel) : config.dockerMounts || []),
           ...(cell.pd ? cell.dockerMounts || [] : []),
         ].map((mount) => `  -v ${mount}`),
-        `  --env "HF_TOKEN={{HF_TOKEN}}"`,
+        ...(config.placeholders && config.placeholders.HF_TOKEN
+          ? [`  --env "HF_TOKEN={{HF_TOKEN}}"`] : []),
         ...cellEnv.map((e) => `  --env ${e}`),
         "  --ipc=host",
         `  ${image}`,
