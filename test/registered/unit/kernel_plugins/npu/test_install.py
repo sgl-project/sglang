@@ -1,9 +1,11 @@
 import logging
+import sys
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 from sglang.kernels.plugin_kernels.npu.spec import Decline, MegakernelSpec
+from sglang.srt.kernel_plugins import npu
 from sglang.srt.kernel_plugins.npu.binding import install_megakernels
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -60,6 +62,40 @@ class TestInstallMegakernels(unittest.TestCase):
         result = self._install(runner, lambda resources, cfg: npu_binding)
         self.assertIs(result, npu_binding)
         built.assert_called_once_with(runner.model)
+
+    def test_disabled_or_non_npu_skips_installation(self):
+        for device, enabled in (("npu", False), ("cuda", True), ("cpu", True)):
+            runner = NS(device=device)
+            with (
+                self.subTest(device=device),
+                patch.object(npu, "get_exec") as get_exec,
+                patch(f"{_LOG}.install_megakernels") as install,
+            ):
+                get_exec.return_value.kernel.enable_npu_megakernel = enabled
+                npu.install_npu_megakernel(runner)
+                install.assert_not_called()
+                self.assertFalse(hasattr(runner, "npu_binding"))
+
+    def test_peer_decline_prevents_local_build(self):
+        binding = NS(role="target", draft_mode="stepwise", build=Mock())
+        result = self._install(
+            self._runner(),
+            Mock(return_value=binding),
+            peers=lambda local: [local, (None, None, Decline("layout", expected=True))],
+            world=2,
+        )
+        self.assertIsNone(result)
+        binding.build.assert_not_called()
+
+    def test_build_failure_propagates(self):
+        binding = NS(
+            role="target",
+            draft_mode="stepwise",
+            build=Mock(side_effect=RuntimeError("build failed")),
+        )
+        with self.assertRaisesRegex(RuntimeError, "build failed"):
+            self._install(self._runner(), Mock(return_value=binding))
+        binding.build.assert_called_once()
 
     def test_expected_decline_logs_info_without_reading_the_text(self):
         declined = Decline("nextn: fused draft is off", expected=True)
@@ -171,6 +207,34 @@ class TestInstallMegakernels(unittest.TestCase):
                 peers=peers,
                 world=2,
             )
+
+
+class TestDecodeBackend(unittest.TestCase):
+    def test_provider_selection_and_native_fallback(self):
+        from sglang.srt.model_executor.runner_backend import utils
+
+        module = "sglang.srt.hardware_backend.npu.graph_runner.npu_cudagraph_backend"
+        native = Mock()
+        runner = NS(model_runner=NS(device="npu"))
+        with (
+            patch.dict(sys.modules, {module: NS(NPUCudaGraphBackend=native)}),
+            patch.object(utils, "get_exec") as get_exec,
+        ):
+            get_exec.return_value.graph.cuda_graph_config = None
+            get_exec.return_value.features.enable_memory_saver = False
+            self.assertIs(utils.resolve_decode_backend(runner), native.return_value)
+
+            provider = Mock(return_value=None)
+            runner.model_runner.npu_binding = NS(graph_backend=provider)
+            self.assertIs(utils.resolve_decode_backend(runner), native.return_value)
+            provider.assert_called_once_with(runner, False)
+
+            provider.return_value = object()
+            self.assertIs(utils.resolve_decode_backend(runner), provider.return_value)
+            provider.side_effect = RuntimeError("backend failed")
+            with self.assertRaisesRegex(RuntimeError, "backend failed"):
+                utils.resolve_decode_backend(runner)
+            self.assertEqual(native.call_count, 2)
 
 
 if __name__ == "__main__":
