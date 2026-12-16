@@ -93,6 +93,8 @@ def _run_l2_mode(mlb, metadata, recorder, rank, mode, device, context):
     else:
         logical_ids = torch.tensor([[0, 1], [1, 1]], dtype=torch.int32, device=device)
     num_tokens = logical_ids.shape[0]
+    ep_group = context.parallel.moe_ep_group
+    before = ep_group.all_reduce_calls
     with patch.object(glue, "get_context", return_value=context):
         output = glue.route_topk_with_mlb(
             moe_load_balancer=mlb,
@@ -112,6 +114,12 @@ def _run_l2_mode(mlb, metadata, recorder, rank, mode, device, context):
             ),
             routed_scaling_factor=1.0,
         )
+
+    calls = ep_group.all_reduce_calls - before
+    if mode == "waterfill_global":
+        assert calls == 1, calls
+    elif mode == "waterfill_local":
+        assert calls == 0, calls
 
     expected_width = 3 if mlb.routing_capabilities.routes_shared_expert else 2
     assert output.topk_ids.shape == (num_tokens, expected_width)
@@ -165,12 +173,13 @@ def main():
                 os.environ["WATERFILL_LOAD_VIEW"] = load_view
             context.config_bag = lambda name: SimpleNamespace(
                 moe=SimpleNamespace(
-                    moe_load_balancer_algorithm=algorithm, ep_num_redundant_experts=2
+                    moe_load_balancer_algorithm=algorithm,
+                    ep_num_redundant_experts=2,
+                    eplb_algorithm="auto",
                 )
             )
             mlb = MoELoadBalancer.from_algorithm(**to_load_balancer_kwargs(context))
             commit_placement(mlb, context, [0])
-            ep_group.all_reduce_calls = 0
             _run_l2_mode(mlb, metadata, recorder, rank, mode, device, context)
             replacement = _Metadata(device, rank)
             replacement.physical_to_logical_map = (
@@ -186,12 +195,6 @@ def main():
             commit_placement(mlb, context, [0])
             _run_l2_mode(mlb, replacement, recorder, rank, mode, device, context)
             context.resources.expert_location_metadata = metadata
-            # Pin the load view: the global view gathers load with an EP
-            # all-reduce on every routing call, the local view has none.
-            if mode == "waterfill_global":
-                assert ep_group.all_reduce_calls >= 2, ep_group.all_reduce_calls
-            elif mode == "waterfill_local":
-                assert ep_group.all_reduce_calls == 0, ep_group.all_reduce_calls
             dist.barrier()
 
     if rank == 0:
