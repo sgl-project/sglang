@@ -47,6 +47,7 @@ def _serving(
         served_model_name="dummy",
         server_args=args,
         tokenizer=tokenizer,
+        mm_processor=None,
         model_config=SimpleNamespace(
             is_multimodal=is_multimodal,
             vocab_size=len(tokenizer),
@@ -306,8 +307,8 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 generated, _ = chat._convert_to_internal_request(
                     ChatCompletionRequest(**deepcopy(body))
                 )
-                token_ids = tokenize._tokenize_chat_request(
-                    TokenizeRequest(**deepcopy(body))
+                token_ids = asyncio.run(
+                    tokenize._tokenize_chat_request(TokenizeRequest(**deepcopy(body)))
                 )
                 _, _, engine_prompts, _ = asyncio.run(
                     responses._make_request(

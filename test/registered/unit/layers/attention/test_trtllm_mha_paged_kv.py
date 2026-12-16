@@ -90,7 +90,7 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         backend.kv_cache_quant_method = SimpleNamespace(
             resolve_attention_access=lambda *args: access
         )
-        backend.runner_ids = SimpleNamespace(is_translating=False)
+        backend.runner_ids = SimpleNamespace(is_translating=False, is_fused_draft=False)
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(
