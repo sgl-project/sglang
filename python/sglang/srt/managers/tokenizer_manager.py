@@ -1897,9 +1897,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def supports_pd_decode_image_sizes(self) -> bool:
         return bool(
             getattr(self, "_pd_decode_metadata_only_mm_inputs", False)
-        ) and bool(
-            getattr(self.mm_processor, "supports_image_size_only_decode", False)
-        )
+        ) and bool(getattr(self.mm_processor, "supports_image_size_only_decode", False))
 
     def _can_use_decode_image_sizes(
         self,

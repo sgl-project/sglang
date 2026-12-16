@@ -523,10 +523,6 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         {
             "max_image_tokens",
             "min_image_tokens",
-            "patch_size",
-            "merge_size",
-            "temporal_patch_size",
-            "patch_expand_factor",
             "size",
             "do_resize",
         }
@@ -550,6 +546,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         return bool(
             getattr(size, "shortest_edge", None) and getattr(size, "longest_edge", None)
         )
+
     models = [
         m
         for m in [
@@ -772,20 +769,10 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         ip = self._processor.image_processor
         cfg = self.image_config or {}
         return {
-            "patch_size": int(cfg.get("patch_size", ip.patch_size)),
-            "merge_size": int(cfg.get("merge_size", ip.merge_size)),
-            "temporal": int(
-                cfg.get(
-                    "temporal_patch_size",
-                    getattr(ip, "temporal_patch_size", 2) or 2,
-                )
-            ),
-            "expand_factor": int(
-                cfg.get(
-                    "patch_expand_factor",
-                    getattr(ip, "patch_expand_factor", 1) or 1,
-                )
-            ),
+            "patch_size": int(ip.patch_size),
+            "merge_size": int(ip.merge_size),
+            "temporal": int(getattr(ip, "temporal_patch_size", 2) or 2),
+            "expand_factor": int(getattr(ip, "patch_expand_factor", 1) or 1),
             "max_image_tokens": cfg.get(
                 "max_image_tokens", getattr(ip, "max_image_tokens", None)
             ),
@@ -836,7 +823,9 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                         spec.width,
                         temporal_factor=temporal,
                         factor=factor,
-                        min_pixels=min_tokens * temporal * (patch_size * merge_size) ** 2,
+                        min_pixels=min_tokens
+                        * temporal
+                        * (patch_size * merge_size) ** 2,
                         max_pixels=int(max_image_tokens)
                         * temporal
                         * (patch_size * merge_size) ** 2,

@@ -377,8 +377,16 @@ class TestPDDecodeMMFeatures(CustomTestCase):
             # Fail closed on fake bootstrap, session_id, or video_data.
             for bad_extra in (
                 {"bootstrap_host": FAKE_BOOTSTRAP_HOST, "bootstrap_room": 42},
-                {"bootstrap_host": "10.0.0.1", "bootstrap_room": 42, "session_id": "s1"},
-                {"bootstrap_host": "10.0.0.1", "bootstrap_room": 42, "video_data": ["v.mp4"]},
+                {
+                    "bootstrap_host": "10.0.0.1",
+                    "bootstrap_room": 42,
+                    "session_id": "s1",
+                },
+                {
+                    "bootstrap_host": "10.0.0.1",
+                    "bootstrap_room": 42,
+                    "video_data": ["v.mp4"],
+                },
             ):
                 bad = io_struct.GenerateReqInput(
                     rid="r1", input_ids=[1, 10, 2], image_data=[uri], **bad_extra

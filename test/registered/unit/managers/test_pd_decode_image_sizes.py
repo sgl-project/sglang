@@ -287,7 +287,9 @@ class TestGlm4vDecodeImageSizes(CustomTestCase):
             hf_config=proc_default.hf_config,
             image_grid_thw=torch.tensor([[1, 20, 40]], dtype=torch.long),
             video_grid_thw=None,
-            attention_mask=torch.ones((1, len(out_default.input_ids)), dtype=torch.long),
+            attention_mask=torch.ones(
+                (1, len(out_default.input_ids)), dtype=torch.long
+            ),
         )
         self.assertTrue(torch.equal(out_default.mrope_positions, ref_pos.squeeze(1)))
         self.assertTrue(torch.equal(out_default.mrope_position_delta, ref_delta))
@@ -319,9 +321,12 @@ class TestGlm4vDecodeImageSizes(CustomTestCase):
         )
         self.assertGreater(len(out_min.input_ids) - 4, 200)
 
-        # 4. Unsupported image_config (do_resize=False or unknown key) fails closed.
+        # 4. Unsupported image_config (do_resize=False, merge_size, or unknown key) fails closed.
         self.assertFalse(
             self._make_processor({"do_resize": False}).supports_image_size_only_decode
+        )
+        self.assertFalse(
+            self._make_processor({"merge_size": 4}).supports_image_size_only_decode
         )
         self.assertFalse(
             self._make_processor(
