@@ -68,6 +68,9 @@ def _pack_kv(
 
 def pack_prefix_current(k, v, kb, vb, qo, ki, ids, kd, vd, cu, max_length):
     h, d = k.shape[1:]
+    if max_length == 0:
+        cu.zero_()
+        return
     _pack_kv[(triton.cdiv(max_length * h * d, 1024), qo.numel() - 1)](
         k,
         v,
