@@ -2301,12 +2301,6 @@ class ModelRunner:
             else contextlib.nullcontext()
         )
 
-        refresh_ctx = (
-            self.layer_placement_refresher.forward_scope(forward_batch)
-            if self.layer_placement_refresher is not None
-            else contextlib.nullcontext()
-        )
-
         recorder = get_global_expert_distribution_recorder()
         # Draft batches can also use TARGET_VERIFY; ownership comes from the runner.
         record_ctx = (
@@ -2318,7 +2312,6 @@ class ModelRunner:
         with (
             canary_ctx,
             step_span_ctx,
-            refresh_ctx,
             record_ctx,
             recorder.with_forward_pass(
                 self.forward_pass_id,

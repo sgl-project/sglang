@@ -848,28 +848,6 @@ class TopK(BaseFusedOp):
             output_format = TopKOutputFormat.STANDARD
         self.topk_config.output_format = output_format
 
-    def _apply_moe_load_balancer(
-        self,
-        topk_output: TopKOutput,
-        *,
-        num_token_non_padded: Optional[torch.Tensor] = None,
-    ) -> TopKOutput:
-        if self.moe_load_balancer is None:
-            return topk_output
-        if not TopKOutputChecker.format_is_standard(topk_output):
-            raise RuntimeError("MoE load balancer routing requires StandardTopKOutput.")
-
-        topk_ids, topk_weights, _ = _post_process_topk_ids(
-            topk_ids=topk_output.topk_ids,
-            topk_weights=topk_output.topk_weights,
-            topk_config=self.topk_config,
-            router_logits=topk_output.router_logits,
-            layer_id=self.layer_id,
-            num_token_non_padded=num_token_non_padded,
-            moe_load_balancer=self.moe_load_balancer,
-        )
-        return StandardTopKOutput(topk_weights, topk_ids, topk_output.router_logits)
-
     def forward_musa(self, *args, **kwargs) -> TopKOutput:
         # MUSA follows the CUDA path explicitly: select_experts branches on
         # _is_musa internally (hardware_backend.musa topk kernels), so the
@@ -900,7 +878,7 @@ class TopK(BaseFusedOp):
         if router_logits_partials is not None:
             rocm_router_reduce_partials(router_logits_partials, router_logits)
         self.topk_config.torch_native = True
-        topk_output = select_experts(
+        return select_experts(
             hidden_states=hidden_states,
             layer_id=self.layer_id,
             router_logits=router_logits,
@@ -910,7 +888,6 @@ class TopK(BaseFusedOp):
             dynamic_expert_bias=dynamic_expert_bias,
             moe_load_balancer=self.moe_load_balancer,
         )
-        return topk_output
 
     def forward_cuda(
         self,
@@ -967,7 +944,7 @@ class TopK(BaseFusedOp):
             with use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             ):
-                topk_output = select_experts(
+                return select_experts(
                     hidden_states=hidden_states,
                     layer_id=self.layer_id,
                     router_logits=router_logits,
@@ -978,7 +955,6 @@ class TopK(BaseFusedOp):
                     moe_load_balancer=self.moe_load_balancer,
                     router_logits_partials=router_logits_partials,
                 )
-        return topk_output
 
     def forward_cpu(
         self,
@@ -994,7 +970,7 @@ class TopK(BaseFusedOp):
                 num_token_non_padded, expert_location_dispatch_info
             )
         )
-        topk_output = select_experts(
+        return select_experts(
             hidden_states=hidden_states,
             layer_id=self.layer_id,
             router_logits=router_logits,
@@ -1004,7 +980,6 @@ class TopK(BaseFusedOp):
             dynamic_expert_bias=dynamic_expert_bias,
             moe_load_balancer=self.moe_load_balancer,
         )
-        return topk_output
 
     def forward_npu(
         self,
@@ -1047,29 +1022,14 @@ class TopK(BaseFusedOp):
         self, device: torch.device, *, layer_id: Optional[int] = None
     ) -> TopKOutput:
         """Return empty routing output, including load-balancer collectives."""
-        topk = self.topk_config.top_k - self.topk_config.num_shared_topk_slots
-        with use_symmetric_memory(
-            get_parallel().tp_group, disabled=not is_allocation_symmetric()
-        ):
-            topk_weights = torch.empty((0, topk), dtype=torch.float32, device=device)
-            topk_ids = torch.full((0, topk), -1, dtype=torch.int32, device=device)
-        # FIXME: router_logits should be of size (0, num_experts)
-        router_logits = torch.empty((0, topk), dtype=torch.float32, device=device)
-        topk_output = StandardTopKOutput(topk_weights, topk_ids, router_logits)
-        if has_per_rank_fused_shared_slots(self.topk_config.num_shared_topk_slots) or (
-            self.moe_load_balancer is not None
-            and self.topk_config.num_shared_topk_slots > 0
-        ):
-            n = self.topk_config.num_shared_topk_slots
-            topk_output = topk_output._replace(
-                topk_ids=topk_output.topk_ids.new_empty(
-                    (0, topk_output.topk_ids.shape[-1] + n)
-                ),
-                topk_weights=topk_output.topk_weights.new_empty(
-                    (0, topk_output.topk_weights.shape[-1] + n)
-                ),
-            )
-        return self._apply_moe_load_balancer(topk_output)
+        return _empty_topk_output(
+            device,
+            self.topk_config,
+            self.moe_load_balancer,
+            allocation_ctx=use_symmetric_memory(
+                get_parallel().tp_group, disabled=not is_allocation_symmetric()
+            ),
+        )
 
     def forward_xpu(
         self,
@@ -2659,6 +2619,46 @@ def capture_routed_experts_if_allowed(
         )
 
 
+def _empty_topk_output(
+    device: torch.device, config: TopKConfig, moe_load_balancer, *, allocation_ctx
+) -> StandardTopKOutput:
+    slots = config.num_shared_topk_slots
+    routed = config.top_k - slots
+    width = (
+        config.top_k
+        if moe_load_balancer is not None or has_per_rank_fused_shared_slots(slots)
+        else routed
+    )
+    with allocation_ctx:
+        weights = torch.empty((0, width), dtype=torch.float32, device=device)
+        ids = torch.empty((0, width), dtype=torch.int32, device=device)
+    logits = torch.empty((0, routed), dtype=torch.float32, device=device)
+    if moe_load_balancer is None:
+        return StandardTopKOutput(weights, ids, logits)
+    # Idle ranks must participate in the same routing collectives.
+    return _route_standard_topk(weights, ids, logits, config, moe_load_balancer)
+
+
+def _route_standard_topk(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    router_logits: torch.Tensor,
+    config: TopKConfig,
+    moe_load_balancer,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+) -> StandardTopKOutput:
+    topk_ids, topk_weights, _ = _post_process_topk_ids(
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        topk_config=config,
+        router_logits=router_logits,
+        layer_id=config.layer_id,
+        num_token_non_padded=num_token_non_padded,
+        moe_load_balancer=moe_load_balancer,
+    )
+    return StandardTopKOutput(topk_weights, topk_ids, router_logits)
+
+
 def _post_process_topk_ids(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
@@ -2749,13 +2749,11 @@ def _post_process_topk_ids(
                 else topk_config.routed_scaling_factor or 1.0
             ),
         )
-        if router_wrote_shared_cols:
-            shared_ids = topk_ids[:, -num_shared_topk_slots:]
-            if not use_per_rank_shared_slots:
-                # Global shared slots follow all physical routed replicas.
-                shared_ids = shared_ids + (
-                    num_physical_routed_experts - router_logits.shape[1]
-                )
+        if router_wrote_shared_cols and not use_per_rank_shared_slots:
+            # Global slots follow physical replicas. Per-rank slots are rebuilt below.
+            shared_ids = topk_ids[:, -num_shared_topk_slots:] + (
+                num_physical_routed_experts - router_logits.shape[1]
+            )
             topk_ids = torch.cat([output.topk_ids, shared_ids], dim=-1)
             topk_weights = torch.cat(
                 [output.topk_weights, topk_weights[:, -num_shared_topk_slots:]], dim=-1
@@ -2951,7 +2949,7 @@ def _post_process_topk_ids(
     elif use_per_rank_shared_slots:
         # DeepEP/MegaMOE: remap to per-rank shared-slot layout where each
         # rank's shared expert has a unique ID for dispatch routing.
-        if router_wrote_shared_cols:
+        if router_wrote_shared_cols and moe_load_balancer is None:
             # Placeholders; the remap appends the real shared columns.
             topk_ids = topk_ids[:, :-num_shared_topk_slots]
             topk_weights = topk_weights[:, :-num_shared_topk_slots]
@@ -3353,7 +3351,7 @@ def select_experts(
         moe_load_balancer=moe_load_balancer,
     )
 
-    if recorder_topk_ids is not None and moe_load_balancer is None:
+    if recorder_topk_ids is not None:
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=recorder_topk_ids
         )

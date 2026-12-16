@@ -19,7 +19,7 @@ requires_evenmoe = pytest.mark.skipif(
 
 from sglang.srt.eplb.expert_location import ExpertLocationMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_forward
 
 
 def metadata(quota, layers=(0, 1)):
@@ -231,7 +231,7 @@ def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(emp
         get_expert_location_updater=lambda: updater,
         refresh_interval=2,
     )
-    manager._forward_batch = SimpleNamespace(
+    batch = SimpleNamespace(
         global_forward_mode=ForwardMode.EXTEND,
         forward_mode=ForwardMode.DECODE,
         is_extend_in_batch=True,
@@ -277,6 +277,7 @@ def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(emp
         ),
         patch("torch.cuda.is_current_stream_capturing", return_value=False),
         patch.object(ExpertLocationMetadata, "_init_raw", side_effect=init_raw),
+        get_forward().scoped(forward_batch=batch),
     ):
         ids = torch.tensor([[0, 1], [0, -1]])
         if empty:
@@ -290,12 +291,12 @@ def test_current_batch_refresh_includes_idle_rank_and_commits_before_routing(emp
         manager.refresh_layer(1, ids)
         assert len(payloads) == 2
         # A decode-only pass (idle DP ranks included) neither refreshes nor counts.
-        manager._forward_batch.global_forward_mode = ForwardMode.DECODE
-        manager._forward_batch.is_extend_in_batch = False
+        batch.global_forward_mode = ForwardMode.DECODE
+        batch.is_extend_in_batch = False
         before = dict(manager._refresh_gate._batches_since_refresh)
         manager.refresh_layer(1, ids)
-        manager._forward_batch.global_forward_mode = None
-        manager._forward_batch.forward_mode = ForwardMode.IDLE
+        batch.global_forward_mode = None
+        batch.forward_mode = ForwardMode.IDLE
         manager.refresh_layer(1, ids)
         assert manager._refresh_gate._batches_since_refresh == before
         assert len(payloads) == 2
@@ -323,8 +324,11 @@ def test_verify_and_idle_ranks_advance_only_with_global_prefill(mode):
     batch.forward_mode = mode
     gate = Mock()
     gate.should_refresh.return_value = True
-    state = SimpleNamespace(_forward_batch=batch, _refresh_gate=gate)
-    with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+    state = SimpleNamespace(_refresh_gate=gate)
+    with (
+        get_forward().scoped(forward_batch=batch),
+        patch("torch.cuda.is_current_stream_capturing", return_value=False),
+    ):
         assert not LayerPlacementRefresher._should_refresh_layer(state, 0)
         gate.is_due.assert_not_called()
         batch.is_extend_in_batch = True
@@ -345,12 +349,12 @@ def test_refresh_decision_bootstraps_then_waits_for_representative_batches():
     )
 
     def decide(batch):
-        with manager.forward_scope(batch):
+        with get_forward().scoped(forward_batch=batch):
             return manager._should_refresh_layer(0)
 
     with patch("torch.cuda.is_current_stream_capturing", return_value=False):
         assert not decide(None)  # ModelRunner published no batch
-        assert manager._forward_batch is None  # the scope always clears it
+        assert get_forward().forward_batch is None  # the scope always clears it
         assert not decide(refresh_batch(1024, decode=True))  # decode never counts
         assert manager._refresh_gate._batches_since_refresh == {}
         assert decide(refresh_batch(100))  # the first call always bootstraps

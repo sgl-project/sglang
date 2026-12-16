@@ -18,7 +18,7 @@ from sglang.srt.layers.moe.utils import (
     MoeRunnerBackend,
     resolve_shared_experts_config,
 )
-from sglang.srt.runtime_context import get_context, get_model, get_parallel
+from sglang.srt.runtime_context import get_context, get_exec, get_model, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -36,6 +36,13 @@ def _draft_build():
     )
 
 
+def _routing_balancer():
+    return SimpleNamespace(
+        routing_capabilities=SimpleNamespace(requires_post_topk_routing=True),
+        transform_topk_inputs=lambda logits, bias: (logits, bias),
+    )
+
+
 class _SharedModel:
     @staticmethod
     def shared_experts_fusion_disable_reason(config, quant_config):
@@ -49,7 +56,6 @@ class _SharedModel:
 class TestRoutingBoundary(CustomTestCase):
     def test_draft_build_keeps_native_routing_without_touching_the_flag(self):
         from sglang.srt.eplb.moe_load_balancer_glue import resolve_moe_load_balancer
-        from sglang.srt.runtime_context import get_exec
 
         with (
             get_context().override_server_args(
@@ -67,13 +73,10 @@ class TestRoutingBoundary(CustomTestCase):
                 self.assertEqual(get_exec().moe.ep_num_redundant_experts, 8)
 
     def test_empty_target_calls_balancer_but_draft_keeps_native_slots(self):
-        pipeline = SimpleNamespace(
-            capabilities=SimpleNamespace(requires_post_topk_routing=True)
-        )
         shared = SharedExpertsConfig(
             num_fused_shared_experts=1, routed_by_load_balancer=True
         )
-        mlb = object()
+        mlb = _routing_balancer()
         for router_type in (TopK, HashTopK):
             with (
                 self.subTest(router=router_type.__name__),
@@ -82,10 +85,9 @@ class TestRoutingBoundary(CustomTestCase):
                 ),
                 get_parallel().override(tp_group=SimpleNamespace(world_size=1)),
                 get_context().resources.override(moe_load_balancer=mlb),
-                # Parse the configured algorithm; the draft scope must still skip it.
                 patch(
                     "sglang.srt.eplb.moe_load_balancer_glue.get_moe_load_balancer_pipeline",
-                    side_effect=lambda algorithm: pipeline if algorithm else None,
+                    side_effect=AssertionError("TopK re-parsed the published pipeline"),
                 ),
             ):
 
@@ -193,21 +195,12 @@ class TestRoutingBoundary(CustomTestCase):
         self.assertEqual(ids.tolist(), (logical + 8).tolist())
 
     def test_routing_router_requires_published_balancer(self):
-        pipeline = SimpleNamespace(
-            capabilities=SimpleNamespace(requires_post_topk_routing=True)
-        )
         with (
             get_context().override_server_args(moe_load_balancer_algorithm="lplb"),
-            patch(
-                "sglang.srt.eplb.moe_load_balancer_glue.get_moe_load_balancer_pipeline",
-                return_value=pipeline,
-            ),
+            get_context().resources.override(moe_load_balancer=None),
+            self.assertRaisesRegex(RuntimeError, "no MoELoadBalancer"),
         ):
-            with (
-                get_context().resources.override(moe_load_balancer=None),
-                self.assertRaisesRegex(RuntimeError, "no MoELoadBalancer"),
-            ):
-                TopK(top_k=2, layer_id=0)
+            TopK(top_k=2, layer_id=0)
 
     @unittest.skipUnless(
         importlib.util.find_spec("evenmoe"), "evenmoe is not installed"
@@ -578,11 +571,7 @@ class TestLoadBalancerBeforeSharedLayout(CustomTestCase):
             self.assertEqual(output.topk_ids.tolist(), [[2, 3]])
 
     def test_topk_and_hash_forward_route_once_before_shared_layout(self):
-        pipeline = SimpleNamespace(
-            capabilities=SimpleNamespace(requires_post_topk_routing=True)
-        )
-        mlb = Mock()
-        mlb.transform_topk_inputs.side_effect = lambda logits, bias: (logits, bias)
+        mlb = _routing_balancer()
         for router_type in (TopK, HashTopK):
             with (
                 self.subTest(router=router_type.__name__),
@@ -591,10 +580,7 @@ class TestLoadBalancerBeforeSharedLayout(CustomTestCase):
                     shared_experts=SharedExpertsConfig(num_fused_shared_experts=1)
                 ),
                 get_context().resources.override(moe_load_balancer=mlb),
-                patch(
-                    "sglang.srt.eplb.moe_load_balancer_glue.get_configured_moe_load_balancer_pipeline",
-                    return_value=pipeline,
-                ),
+                get_exec().moe.override(moe_load_balancer_algorithm="lplb"),
             ):
                 router = (
                     TopK(top_k=2, layer_id=7, routed_scaling_factor=2.5)
@@ -645,9 +631,6 @@ class TestLoadBalancerBeforeSharedLayout(CustomTestCase):
                 )
 
     def test_empty_ranks_route_without_shared_columns(self):
-        pipeline = SimpleNamespace(
-            capabilities=SimpleNamespace(requires_post_topk_routing=True)
-        )
         for router_type in (TopK, HashTopK):
             for per_rank in (False, True):
                 with (
@@ -656,11 +639,10 @@ class TestLoadBalancerBeforeSharedLayout(CustomTestCase):
                     get_model().override(
                         shared_experts=SharedExpertsConfig(num_fused_shared_experts=1)
                     ),
-                    get_context().resources.override(moe_load_balancer=object()),
-                    patch(
-                        "sglang.srt.eplb.moe_load_balancer_glue.get_configured_moe_load_balancer_pipeline",
-                        return_value=pipeline,
+                    get_context().resources.override(
+                        moe_load_balancer=_routing_balancer()
                     ),
+                    get_exec().moe.override(moe_load_balancer_algorithm="lplb"),
                 ):
                     router = (
                         TopK(top_k=2, layer_id=7)

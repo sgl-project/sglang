@@ -14,7 +14,7 @@ import torch
 
 from sglang.srt.batch_overlap.operations import _StateDict
 from sglang.srt.layers.moe import topk as topk_module
-from sglang.srt.layers.moe.topk import TopK, TopKConfig
+from sglang.srt.layers.moe.topk import TopKConfig
 from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.models import deepseek_v2 as deepseek_v2_module
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
@@ -70,11 +70,8 @@ class TestFusedSharedExpertScaling(CustomTestCase):
         return out_weights[0, -1].item()
 
     def _load_balancer_shared_weight(self, *, use_aiter, folded_in_topk):
-        topk = TopK.__new__(TopK)
-        torch.nn.Module.__init__(topk)
-        topk.layer_id = 0
-        topk.moe_load_balancer = object()
-        topk.topk_config = TopKConfig(
+        config = TopKConfig(
+            layer_id=0,
             top_k=8,
             routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
             apply_routed_scaling_factor_on_output=folded_in_topk,
@@ -90,7 +87,9 @@ class TestFusedSharedExpertScaling(CustomTestCase):
                 return_value=output,
             ) as route,
         ):
-            topk._apply_moe_load_balancer(output)
+            topk_module._route_standard_topk(
+                *output, config, moe_load_balancer=object()
+            )
         return 1.0 / route.call_args.kwargs["routed_scaling_factor"]
 
     def test_load_balancer_shared_weight_matches_the_per_rank_slot(self):
