@@ -100,6 +100,21 @@ def build_component_residency_strategy(
     server_args: ServerArgs,
     *,
     pin_budget: HostPinBudget | None = None,
+    keep_load_dtype: bool = False,
+) -> ComponentResidencyStrategy:
+    strategy = _build_residency_strategy(
+        component_name, module, server_args, pin_budget=pin_budget
+    )
+    strategy.keep_load_dtype = keep_load_dtype
+    return strategy
+
+
+def _build_residency_strategy(
+    component_name: str,
+    module: nn.Module,
+    server_args: ServerArgs,
+    *,
+    pin_budget: HostPinBudget | None,
 ) -> ComponentResidencyStrategy:
     residency_mode = server_args.residency_mode(component_name)
     if is_layerwise_offloaded_module(module):
@@ -173,17 +188,24 @@ class ComponentResidencyManager:
             )
         return self._host_pin_budget
 
-    def declared_use_dtypes(self) -> dict[str, torch.dtype]:
-        """Each component's dtype where all of its declared uses name the same one."""
+    def _declared_dtypes(self) -> dict[str, set[torch.dtype | None]]:
         found: dict[str, set[torch.dtype | None]] = {}
         for name, stage in self.pipeline._stage_name_mapping.items():
             for use in stage.component_uses(self.server_args, name):
                 found.setdefault(use.component_name, set()).add(use.target_dtype)
+        return found
+
+    def declared_use_dtypes(self) -> dict[str, torch.dtype]:
+        """Each component's dtype where all of its declared uses name the same one."""
         return {
             component_name: next(iter(dtypes))
-            for component_name, dtypes in found.items()
+            for component_name, dtypes in self._declared_dtypes().items()
             if len(dtypes) == 1 and None not in dtypes
         }
+
+    def _uses_disagree_on_dtype(self, component_name: str) -> bool:
+        dtypes = self._declared_dtypes().get(component_name, set())
+        return len(dtypes - {None}) > 1
 
     def refresh_pipeline(self, pipeline: ComponentResidencyPipeline) -> None:
         custom_strategies = dict(pipeline.component_residency_strategies)
@@ -791,6 +813,7 @@ class ComponentResidencyManager:
                     and self.server_args.pin_cpu_memory
                     else None
                 ),
+                keep_load_dtype=self._uses_disagree_on_dtype(component_name),
             )
         else:
             strategy = custom_strategy

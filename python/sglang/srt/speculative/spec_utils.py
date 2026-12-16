@@ -1052,6 +1052,7 @@ def commit_mamba_states_after_verify(
         state_slots=state_slots,
         request_rows=batch.req_pool_indices,
         num_requests=bs,
+        request_ids=model_runner.runner_ids.request_ids() if by_request_unit else None,
     )
     # PLE side states keep their own static scratch (refused under unified
     # memory).
