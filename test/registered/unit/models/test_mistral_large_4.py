@@ -228,9 +228,7 @@ def _build_single_group_moe(arch_fields: dict, *, topk=None, is_sm100: bool = Tr
         experts_kwargs.update(kwargs)
         return experts
 
-    exec_config = SimpleNamespace(
-        moe=SimpleNamespace(enable_waterfill=False, ep_num_redundant_experts=0)
-    )
+    exec_config = SimpleNamespace(moe=SimpleNamespace(ep_num_redundant_experts=0))
     with (
         get_context().override_server_args(),
         override_platform(is_sm100=is_sm100),

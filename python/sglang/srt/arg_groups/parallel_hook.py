@@ -781,10 +781,6 @@ def handle_elastic_ep(server_args: Any):
             "--elastic-ep-reuse-cuda-graph requires --moe-a2a-backend nixl "
             f"(got {cfg.moe_a2a_backend})."
         )
-        # A shrink rebuilds the LPLB solvers, and a kept graph replays the old ones.
-        assert cfg.ep_dispatch_algorithm != "lp", (
-            "--elastic-ep-reuse-cuda-graph does not support --ep-dispatch-algorithm lp."
-        )
         assert cfg.speculative_algorithm is None, (
             "--elastic-ep-reuse-cuda-graph does not support speculative decoding."
         )
