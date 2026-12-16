@@ -3289,6 +3289,7 @@ class TestNixlWireHv1Tv1(CustomTestCase):
             kv_data_ptrs=[0x1000, 0x2000],
             kv_data_lens=[4096, 4096],
             kv_item_lens=[64, 64],
+            dsa_kv_format=None,
             kv_data_mem_kinds=["VRAM", "DRAM"],
             kv_layer_ids=[0, 1],
             aux_data_ptrs=[0x3000],
@@ -3356,6 +3357,17 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                 self.assertEqual(
                     info.dst_unified_layout,
                     manager._unified_wire_layout() if unified else None,
+                )
+
+        manager.kv_args.dsa_kv_format = "raw_fp8:512:64"
+        for version in (LEGACY_WIRE, self.HV1_TV1, WireVersion(1, 2)):
+            with self.subTest(version=version):
+                info = manager._parse_prefill_inbound(
+                    manager.build_registration_frames(version=version)
+                )
+                self.assertEqual(
+                    info.dst_dsa_kv_format,
+                    None if version == self.HV1_TV1 else manager.kv_args.dsa_kv_format,
                 )
 
     def test_transfer_is_the_same_in_both_versions(self):
@@ -3493,6 +3505,8 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         )
         for name, msg in bad.items():
             with self.subTest(name):
+                peer = manager._parse_prefill_inbound(register())
+                manager.decode_kv_args_table = {peer.agent_name: peer}
                 inbox = iter([msg, good])
 
                 def recv():
@@ -3508,13 +3522,20 @@ class TestNixlWireHv1Tv1(CustomTestCase):
                         recv, manager._parse_prefill_inbound, handled.append
                     )
                 self.assertEqual(handled, [AbortNotification(room=2)])
-                self.assertEqual(manager._peer_agents, {})
+                if name == "abort_not_utf8":
+                    self.assertIsNone(peer.layout_error)
+                else:
+                    self.assertIsNotNone(peer.layout_error)
+                    self.assertEqual(manager._peer_agents, {})
 
     def test_tv1_export_is_frozen(self):
         """NIXL's Transport Ver 1 (tv1) is on the wire: it speaks exactly the
         shared tv1 bodies, whose schema the Mooncake test pins, plus its own
         export. Change either with a new Transport Ver."""
-        self.assertEqual(NixlKVManager.wire_bodies, common_v1.shared_bodies(1))
+        self.assertEqual(
+            NixlKVManager.wire_bodies,
+            {**common_v1.shared_bodies(1), **common_v1.shared_bodies(2)},
+        )
         self.assertEqual(
             {
                 "export": _describe_wire_struct(NixlExport),
