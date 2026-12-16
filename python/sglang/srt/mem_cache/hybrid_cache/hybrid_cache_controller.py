@@ -249,6 +249,7 @@ class PrefetchOperation(StorageOperation):
         # folded hit count. Empty until the query ran on this rank.
         self.query_pool_hit_pages: dict[PoolName, int] = {}
         self.buffer_host_occupied_units: Optional[int] = None
+        self.buffer_host_occupied_bytes: Optional[int] = None
         # The Python transfer worker leaves the unfinished tail to the ACK drain;
         # a controller that releases it itself must set this False.
         self.ack_releases_incomplete_host_indices = True

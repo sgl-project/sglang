@@ -113,6 +113,7 @@ class _UnifiedBackupIntent(msgspec.Struct):
     snapshot: BufferBackupSnapshot
     pool: PoolName
     keys: list[str]
+    oversize_checked: bool = False
 
 
 class _UnifiedBufferBackupEntry(msgspec.Struct):
@@ -153,6 +154,8 @@ class _StagedPrefetch(msgspec.Struct):
     operation_id: int
     media_identity: MediaPrefixIdentity = MediaPrefixIdentity()
     request_cache_salt: str | None | msgspec.UnsetType = msgspec.UNSET
+    retained_units: Optional[int] = None
+    retained_bytes: Optional[int] = None
 
 
 class _OngoingBufferLoadBack(msgspec.Struct):
@@ -175,6 +178,8 @@ class _OngoingBufferLoadBack(msgspec.Struct):
     device_indices: torch.Tensor
     load_transfers: list[PoolTransfer]
     load_contexts: list[BufferLoadBackContext]
+    retained_units: Optional[int] = None
+    retained_bytes: Optional[int] = None
 
 
 class _OwnershipCheck(msgspec.Struct):
@@ -442,21 +447,43 @@ class BufferModePipeline:
             if entry is not None:
                 yield entry.host_pool, self._transfer_tokens(transfer)
 
-    def _host_request_units(
+    def _host_staging_bytes(
         self, kv_tokens: int, aux_xfers: Optional[list[PoolTransfer]]
     ) -> int:
-        """Host staging in anchor-token accounting units."""
+        return sum(
+            tokens * pool.size_per_token
+            for pool, tokens in self._host_staging_sizes(kv_tokens, aux_xfers)
+        )
+
+    def _host_request_units_and_bytes(
+        self, kv_tokens: int, aux_xfers: Optional[list[PoolTransfer]]
+    ) -> tuple[int, Optional[int]]:
+        """Host staging in anchor-token units plus exact bytes on a shared arena."""
         cc = self._cache.cache_controller
         anchor = cc.mem_pool_host.anchor_entry.host_pool
         if self._shared_host_domain() is None:
             # Aux transfers staged through the anchor's own host pool (an
             # entry aliasing it) occupy anchor tokens as well.
-            return kv_tokens + self._anchor_pool_aux_tokens(aux_xfers or [])
-        num_bytes = sum(
-            tokens * pool.size_per_token
-            for pool, tokens in self._host_staging_sizes(kv_tokens, aux_xfers)
-        )
-        return (num_bytes + anchor.size_per_token - 1) // anchor.size_per_token
+            return kv_tokens + self._anchor_pool_aux_tokens(aux_xfers or []), None
+        num_bytes = self._host_staging_bytes(kv_tokens, aux_xfers)
+        return (
+            num_bytes + anchor.size_per_token - 1
+        ) // anchor.size_per_token, num_bytes
+
+    def _host_allocation_units_and_bytes(
+        self,
+        host_indices: Optional[torch.Tensor],
+        aux_xfers: Optional[list[PoolTransfer]],
+    ) -> tuple[int, Optional[int]]:
+        if host_indices is None:
+            return 0, (0 if self._shared_host_domain() is not None else None)
+        return self._host_request_units_and_bytes(len(host_indices), aux_xfers)
+
+    def _host_request_units(
+        self, kv_tokens: int, aux_xfers: Optional[list[PoolTransfer]]
+    ) -> int:
+        """Host staging in anchor-token accounting units."""
+        return self._host_request_units_and_bytes(kv_tokens, aux_xfers)[0]
 
     @staticmethod
     def _parked_hit_cache_key(operation, kv_tokens: int) -> tuple[int, Optional[int]]:
@@ -569,30 +596,41 @@ class BufferModePipeline:
         return max(reachable)
 
     def _active_prefetch_unit_sizes(self, occupied: int) -> list[int]:
-        """Per-prefetch anchor-unit footprints backing ``prefetch_tokens_occupied``."""
+        """Per-prefetch retained anchor-unit footprints backing ``prefetch_tokens_occupied``."""
         sizes: list[int] = []
+        accounted = 0
         staged = self.staged_prefetches
         for request, info in self._cache.ongoing_prefetch.items():
             if info.host_indices is None or request in staged:
                 continue
             units = getattr(info.operation, "buffer_host_occupied_units", None)
             if units is None:
-                units = len(info.host_indices)
+                units = self.host_allocation_units(
+                    info.host_indices, getattr(info.operation, "pool_transfers", None)
+                )
             if units > 0:
                 sizes.append(units)
+                accounted += units
         for f in staged.values():
-            if f.occupied_tokens > 0:
-                sizes.append(f.occupied_tokens)
+            retained = f.retained_units
+            if retained is None:
+                retained = self.host_allocation_units(f.host_indices, f.aux_xfers)
+            if retained > 0:
+                sizes.append(retained)
+            accounted += f.occupied_tokens
         for lb in self.ongoing_buffer_load_back.values():
-            if lb.occupied_tokens > 0:
-                sizes.append(lb.occupied_tokens)
-        accounted = sum(sizes)
+            retained = lb.retained_units
+            if retained is None:
+                retained = self.host_allocation_units(lb.host_indices, lb.aux_xfers)
+            if retained > 0:
+                sizes.append(retained)
+            accounted += lb.occupied_tokens
         if occupied > accounted:
             sizes.append(occupied - accounted)
         return sizes
 
     def _active_prefetch_byte_sizes(self, occupied_units: int) -> list[int]:
-        """Per-prefetch exact byte footprints on a shared host arena."""
+        """Per-prefetch retained exact byte footprints on a shared host arena."""
         anchor_bytes = self._cache.cache_controller.mem_pool_host.anchor_entry.host_pool.size_per_token
         sizes: list[int] = []
         accounted_units = 0
@@ -600,43 +638,40 @@ class BufferModePipeline:
         for request, info in self._cache.ongoing_prefetch.items():
             if info.host_indices is None or request in staged:
                 continue
-            num_bytes = sum(
-                tokens * pool.size_per_token
-                for pool, tokens in self._host_staging_sizes(
+            num_bytes = getattr(info.operation, "buffer_host_occupied_bytes", None)
+            if num_bytes is None:
+                num_bytes = self._host_staging_bytes(
                     len(info.host_indices),
                     getattr(info.operation, "pool_transfers", None),
                 )
-            )
             if num_bytes > 0:
                 sizes.append(num_bytes)
-                units = getattr(info.operation, "buffer_host_occupied_units", None)
-                accounted_units += (
-                    units
-                    if units is not None
-                    else (num_bytes + anchor_bytes - 1) // anchor_bytes
-                )
+            units = getattr(info.operation, "buffer_host_occupied_units", None)
+            accounted_units += (
+                units
+                if units is not None
+                else (num_bytes + anchor_bytes - 1) // anchor_bytes
+            )
         for f in staged.values():
-            num_bytes = sum(
-                tokens * pool.size_per_token
-                for pool, tokens in self._host_staging_sizes(
+            num_bytes = f.retained_bytes
+            if num_bytes is None:
+                num_bytes = self._host_staging_bytes(
                     len(f.host_indices) if f.host_indices is not None else 0,
                     f.aux_xfers,
                 )
-            )
             if num_bytes > 0:
                 sizes.append(num_bytes)
-                accounted_units += f.occupied_tokens
+            accounted_units += f.occupied_tokens
         for lb in self.ongoing_buffer_load_back.values():
-            num_bytes = sum(
-                tokens * pool.size_per_token
-                for pool, tokens in self._host_staging_sizes(
+            num_bytes = lb.retained_bytes
+            if num_bytes is None:
+                num_bytes = self._host_staging_bytes(
                     len(lb.host_indices) if lb.host_indices is not None else 0,
                     lb.aux_xfers,
                 )
-            )
             if num_bytes > 0:
                 sizes.append(num_bytes)
-                accounted_units += lb.occupied_tokens
+            accounted_units += lb.occupied_tokens
         if occupied_units > accounted_units:
             sizes.append((occupied_units - accounted_units) * anchor_bytes)
         return sizes
@@ -1101,7 +1136,12 @@ class BufferModePipeline:
             if not parent_covered or self._backup_oversize(*self._sizing(pool, keys)):
                 self._log_backup_dropped(intent_tokens)
                 continue
-            intent = _UnifiedBackupIntent(snapshot=snapshot, pool=pool, keys=list(keys))
+            intent = _UnifiedBackupIntent(
+                snapshot=snapshot,
+                pool=pool,
+                keys=list(keys),
+                oversize_checked=True,
+            )
             self.pending_write_queue.append(intent)
             self.inflight_backup_pools.setdefault(node_id, set()).add(pool)
             self._retain_queued_span(intent)
@@ -1226,8 +1266,14 @@ class BufferModePipeline:
                 keys = dict(self._write_intents(piece)).get(intent.pool)
                 if not keys:
                     continue  # covered since admission
+                if self._backup_oversize(*self._sizing(intent.pool, keys)):
+                    swept_tokens += len(keys) * page_size
+                    continue
                 repaired = _UnifiedBackupIntent(
-                    snapshot=piece, pool=intent.pool, keys=list(keys)
+                    snapshot=piece,
+                    pool=intent.pool,
+                    keys=list(keys),
+                    oversize_checked=True,
                 )
                 survivors[key] = repaired
                 states[piece.node_id] = BufferBackupState(
@@ -1295,6 +1341,8 @@ class BufferModePipeline:
                         (arena_bytes - occupied_bytes - max(margin_bytes, parked_bytes))
                         // anchor_bytes,
                     )
+                elif arena_bytes - occupied_bytes - margin_bytes <= 0:
+                    live_cap = 0
                 else:
                     # Compute coexistence and subset-sum bounds in exact bytes
                     # so per-prefetch anchor-unit rounding cannot over-admit
@@ -1337,6 +1385,8 @@ class BufferModePipeline:
                         0,
                         pool_tokens - occupied - max(margin, parked_need),
                     )
+                elif pool_tokens - occupied - margin <= 0:
+                    live_cap = 0
                 else:
                     # Active prefetches and the parked hit cannot coexist even
                     # with zero writes: let writes use the headroom left over
@@ -1396,11 +1446,13 @@ class BufferModePipeline:
                     # smaller or independent-aux writes behind it can launch.
                     self._drop_queue_head(intent_tokens, dropped=False)
                     continue
-                if self._backup_oversize(*self._sizing(intent.pool, intent.keys)):
-                    # A permanently unstageable head must not block the queue
-                    # even while active prefetches or parked hits narrow live_cap.
-                    self._drop_queue_head(intent_tokens, dropped=True)
-                    continue
+                if not intent.oversize_checked:
+                    if self._backup_oversize(*self._sizing(intent.pool, intent.keys)):
+                        # A permanently unstageable head must not block the queue
+                        # even while active prefetches or parked hits narrow live_cap.
+                        self._drop_queue_head(intent_tokens, dropped=True)
+                        continue
+                    intent.oversize_checked = True
                 # Wait for current copies to free staging before rebuilding the head.
                 break
             launch = self._launch_transfers(intent)
@@ -1661,7 +1713,7 @@ class BufferModePipeline:
             avail = entry.host_pool.available_size()
             if need <= avail - max(margin, parked_need):
                 continue
-            if parked_need > margin and need <= avail - margin:
+            if parked_need > margin and avail < parked_need and need <= avail - margin:
                 aux_size = entry.host_pool.size
                 if parked_aux_caps is not None and t.name in parked_aux_caps:
                     cached_cap = parked_aux_caps[t.name]
@@ -1935,10 +1987,12 @@ class BufferModePipeline:
         operation.hash_value = operation.hash_value[: alloc_len // cache.page_size]
         operation.host_indices = host_indices
         cache.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
-        operation.buffer_host_occupied_units = self.host_allocation_units(
+        occupied_units, occupied_bytes = self._host_allocation_units_and_bytes(
             host_indices, operation.pool_transfers
         )
-        cc.prefetch_tokens_occupied += operation.buffer_host_occupied_units
+        operation.buffer_host_occupied_units = occupied_units
+        operation.buffer_host_occupied_bytes = occupied_bytes
+        cc.prefetch_tokens_occupied += occupied_units
         if (
             self._parked_hit_requests_cache is not None
             and self._parked_hit_requests_cache[0] is operation
@@ -2312,9 +2366,16 @@ class BufferModePipeline:
             for transfer in operation.pool_transfers or ()
             if transfer.indices_from_pool is not None
         )
+        retained_units, retained_bytes = self._host_allocation_units_and_bytes(
+            host_indices[:num_tokens], aux_xfers
+        )
         occupied_tokens = operation.buffer_host_occupied_units
         if occupied_tokens is None:
-            occupied_tokens = self.host_allocation_units(host_indices, aux_xfers)
+            occupied_tokens = (
+                retained_units
+                if num_tokens == len(host_indices)
+                else self.host_allocation_units(host_indices, aux_xfers)
+            )
 
         staged = self._build_staged_prefetch(
             request,
@@ -2324,6 +2385,8 @@ class BufferModePipeline:
             hash_value,
             aux_xfers,
             occupied_tokens,
+            retained_units=retained_units,
+            retained_bytes=retained_bytes,
             media_identity=(
                 prefix_ctx[3] if prefix_ctx is not None else MediaPrefixIdentity()
             ),
@@ -2365,6 +2428,9 @@ class BufferModePipeline:
         aux_xfers: list[PoolTransfer],
         occupied_tokens: int,
         media_identity: MediaPrefixIdentity = MediaPrefixIdentity(),
+        *,
+        retained_units: Optional[int] = None,
+        retained_bytes: Optional[int] = None,
     ) -> Optional[_StagedPrefetch]:
         has_aux = any(
             t.host_indices is not None and t.host_indices.numel() > 0 for t in aux_xfers
@@ -2391,6 +2457,8 @@ class BufferModePipeline:
             media_identity=media_identity.slice(
                 0, len(prefix_tokens) + num_tokens + int(key.is_bigram)
             ),
+            retained_units=retained_units,
+            retained_bytes=retained_bytes,
         )
 
     def defer_staged_admission(self, req: Req, pool: str) -> None:
@@ -2666,6 +2734,8 @@ class BufferModePipeline:
                 device_indices=device_indices,
                 load_transfers=load_xfers,
                 load_contexts=load_contexts,
+                retained_units=f.retained_units,
+                retained_bytes=f.retained_bytes,
             ),
             "",
         )
