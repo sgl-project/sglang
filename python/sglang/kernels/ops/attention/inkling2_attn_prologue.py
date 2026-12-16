@@ -5,7 +5,7 @@ from triton.language.extra import libdevice
 
 from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.kernels.numerics import rsqrt_approx_f32
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx95_supported, is_hip
 
 REL_WORKERS = 4
 
@@ -950,7 +950,10 @@ def attention_prologue(
     if tokens:
         k_conv = torch.empty((tokens, kv_width), device=device, dtype=dtype)
         v_conv = torch.empty_like(k_conv)
-        _attention_prologue[(tokens, 2 + REL_WORKERS)](
+        # gfx950 verify: one wave and 2 rel workers (bitwise equal to 4 waves and 4 workers in replay)
+        tuned = verify and shear is None and is_gfx95_supported()
+        rel_workers = 2 if tuned else REL_WORKERS
+        _attention_prologue[(tokens, 2 + rel_workers)](
             q_in,
             k_in,
             v_in,
@@ -998,7 +1001,7 @@ def attention_prologue(
             out_heads,
             max(16, triton.next_power_of_2(out_heads)),
             float("-inf") if local_window else 0.0,
-            REL_WORKERS,
+            rel_workers,
             not sheared,
             width,
             dynamic,
@@ -1014,7 +1017,7 @@ def attention_prologue(
                 if kv_pool is not None
                 else ()
             ),
-            num_warps=4,
+            num_warps=1 if tuned else 4,
             enable_fp_fusion=False,
             WindowRows=verify_window_rows,
             WINDOW_ROWS=verify_window_rows is not None,
