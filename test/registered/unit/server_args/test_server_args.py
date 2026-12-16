@@ -2346,6 +2346,22 @@ class TestHiSparseDsaBackendPolicy(unittest.TestCase):
         validate_hisparse_dsa_backend(server_args, "dsa_prefill_backend", "prefill")
         validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
 
+    @override_platform(is_hip=False, is_xpu=False)
+    def test_hisparse_accepts_tilelang_on_cuda_fp8(self):
+        """tilelang is the only DSA backend compiled for SM120 (e.g. RTX PRO
+        6000), so the fp8 hisparse allow-set must admit it or --enable-hisparse
+        cannot start there at all."""
+        server_args = ServerArgs(
+            model_path="dummy",
+            enable_hisparse=True,
+            kv_cache_dtype="fp8_e4m3",
+            dsa_prefill_backend="tilelang",
+            dsa_decode_backend="tilelang",
+        )
+
+        validate_hisparse_dsa_backend(server_args, "dsa_prefill_backend", "prefill")
+        validate_hisparse_dsa_backend(server_args, "dsa_decode_backend", "decode")
+
     @override_platform(is_hip=True)
     def test_hisparse_defaults_to_tilelang_on_rocm(self):
         resolved = self._resolve("bfloat16")
