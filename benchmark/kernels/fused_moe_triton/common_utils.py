@@ -40,17 +40,11 @@ def get_moe_activation(architecture: str, config) -> Tuple[str, bool]:
 
 
 def get_moe_swiglu_limit(architecture: str, config) -> Optional[float]:
-    """Routed-expert `swiglu_limit` passed to `MoeRunnerConfig`, when set."""
-    if architecture in (
-        "Glm5NextForConditionalGeneration",
-        "HYV4ForCausalLM",
-        "HYV4FlashForCausalLM",
-        "HYV4FlashForConditionalGeneration",
-    ):
-        return getattr(config, "swiglu_limit", None)
+    """`swiglu_limit` of the routed experts, as the model builds its MoE layer."""
     if architecture == "DeepseekV4ForCausalLM":
-        limit = getattr(config, "swiglu_limit", None)
-        return 10.0 if limit is None else limit
+        return 10.0
+    if architecture == "HYV4FlashForConditionalGeneration":
+        return config.swiglu_limit
     return None
 
 
@@ -183,14 +177,11 @@ def get_model_config(
         E = config.num_experts // ep_size
         topk = config.num_experts_per_tok
         intermediate_size = config.expert_hidden_dim
-    elif architecture in (
-        "HYV4FlashForCausalLM",
-        "HYV4FlashForConditionalGeneration",
-    ):
+    elif architecture == "HYV4FlashForConditionalGeneration":
         E = config.n_routed_experts // ep_size
         topk = config.num_experts_per_tok
         intermediate_size = config.moe_intermediate_size
-        hidden_size = getattr(config, "routed_expert_hidden_size", None) or hidden_size
+        hidden_size = config.routed_expert_hidden_size or hidden_size
     elif architecture == "NemotronHForCausalLM":
         E = config.n_routed_experts // ep_size
         topk = config.num_experts_per_tok
