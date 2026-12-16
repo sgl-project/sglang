@@ -716,7 +716,11 @@ class ModelRunner:
                 "Recovery into a slot must be driven by /scale_elastic_ep; recovering a "
                 "mid-cohort slot from a bare fault is unsupported."
             ) from exc
-        if ElasticEPStateManager.instance() is not None:
+        state = ElasticEPStateManager.instance()
+        if state is not None:
+            # Survivors commit this grow at the barrier above. Every rank must take the
+            # same rebalance path after it, or the P2P plans diverge and the batch hangs.
+            state.has_scaled = True
             # Not serving_expanded yet: prefill kernels JIT on the first forward.
             ElasticEPStateManager.mark_warming_up()
         # rebalance() is collective: a joiner left disabled hangs the next EPLB round.
