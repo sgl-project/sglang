@@ -211,6 +211,33 @@ def test_sglang_archives_perf_dumps_from_server_output_root(
         assert json.loads(dump.read_text())["total_duration_ms"] == 250
 
 
+def test_video_status_polls_are_summarized_only_in_console(
+    monkeypatch, tmp_path, capsys
+):
+    poll = 'INFO: 127.0.0.1:1 - "GET /v1/videos/test HTTP/1.1" 200 OK\n'
+    colored = poll.replace("GET", "\x1b[1mGET").replace('1.1"', '1.1\x1b[0m"')
+    download = poll.replace("/test ", "/test/content ")
+    failed = poll.replace("200 OK", "404 Not Found")
+    raw = poll + colored + download + failed
+    monkeypatch.setattr(
+        runner.subprocess,
+        "Popen",
+        lambda *a, **kw: SimpleNamespace(stdout=io.StringIO(raw)),
+    )
+    monkeypatch.setattr(runner, "wait_for_health", lambda *a, **kw: None)
+    monkeypatch.setattr(runner, "kill_server", lambda proc: None)
+    monkeypatch.setattr(runner, "send_request", lambda *a, **kw: 0.5)
+    case = {"id": "sample", "model": "test", "task": "text-to-video", "prompt": "test"}
+    result = runner.run_single(case, "vllm-omni", {}, 30000, tmp_path)
+
+    assert result["error"] is None
+    assert (tmp_path / "sample_vllm-omni.log").read_text() == raw
+    console = capsys.readouterr().out
+    assert poll not in console and colored not in console
+    assert download in console and failed in console
+    assert "2 successful video status polls" in console
+
+
 def test_perf_dump_summary_uses_medians():
     perf_dumps = [
         {
@@ -301,7 +328,7 @@ def test_dashboard_uses_historical_median_and_shows_server_breakdown():
     assert alerts == []
     assert "Incomplete Server Telemetry" in markdown
     assert "**model**: 2/3 server samples available" in markdown
-    assert "| 3 | 2/3 | 25.00 | **10.40** |" in markdown
+    assert "| model | ✅ | 3 | 2/3 | 25.00 | **10.40** |" in markdown
     assert "Methodology `client-e2e-v1`" in markdown
     assert "## SGLang Server-Side Breakdown" in markdown
     assert "| model | 10.00 | 0.10 | 9.80 | 0.10 | 196.00 |" in markdown
@@ -311,6 +338,9 @@ def test_dashboard_uses_historical_median_and_shows_server_breakdown():
     "current_metadata,history_metadata,comparable",
     [
         ({}, {}, True),
+        ({"benchmark_ref": "main"}, {"benchmark_ref": "main"}, True),
+        ({"benchmark_ref": "main"}, {"benchmark_ref": "release/v1.0.0"}, False),
+        ({"benchmark_ref": "main"}, {}, False),
         ({"methodology": "client-e2e-v1", "warmup_requests": 1}, {}, False),
         ({}, {"methodology": "client-e2e-v1", "warmup_requests": 1}, False),
         (
@@ -359,6 +389,8 @@ def test_dashboard_compares_only_matching_measurements(
     )
 
     assert bool(alerts) == comparable
+    risk = "⚠️" if comparable else "Not assessed (no baseline)"
+    assert f"| model | {risk} |" in markdown
     assert ("Performance Regression Detected" in markdown) == comparable
     assert ("Excluded 1 historical run(s)" in markdown) != comparable
     assert not charts_dir.exists()
@@ -391,3 +423,52 @@ def test_dashboard_filters_before_limiting_baseline_window():
     assert len(alerts) == 1
     assert "+20.0% vs 1-run median" in alerts[0]
     assert "1-run median 10.00s" in markdown
+
+
+def test_dashboard_risk_uses_only_comparisons_for_the_same_case():
+    def result(case, framework, latency):
+        return dict(case_id=case, model=case, framework=framework, latency_s=latency)
+
+    current = {
+        "results": [
+            result("missing", "sglang", 10),
+            result("missing", "vllm-omni", None),
+            result("new", "sglang", 10),
+            result("regressed", "sglang", 12),
+            result("regressed", "vllm-omni", 8),
+            result("broken", "sglang", None),
+            result("broken", "vllm-omni", 8),
+            result("slower", "sglang", 10),
+            result("slower", "vllm-omni", 8),
+            result("advantage", "sglang", 8),
+            result("advantage", "vllm-omni", 10),
+            result("strong", "sglang", 7),
+            result("strong", "vllm-omni", 10),
+        ],
+    }
+    history = [
+        {
+            "results": [
+                result("missing", "sglang", None),
+                result("regressed", "sglang", 10),
+            ]
+        }
+    ]
+
+    markdown, alerts = dashboard.generate_dashboard(current, history)
+
+    for case, risk in {
+        "missing": "Not assessed (no baseline)",
+        "new": "Not assessed (no baseline)",
+        "regressed": "⚠️",
+        "broken": "❌",
+        "slower": "🔴",
+        "advantage": "🟡",
+        "strong": "🟢",
+    }.items():
+        assert f"| {case} | {risk} |" in markdown
+    assert [reason.split(":")[0] for reason in alerts] == [
+        "regressed",
+        "broken",
+        "slower",
+    ]
