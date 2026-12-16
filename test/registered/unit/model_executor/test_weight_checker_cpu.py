@@ -96,5 +96,89 @@ class TestRawChecksumWithoutCuda(CustomTestCase):
                 )
 
 
+class _DerivedWeights(nn.Module):
+    """A layer that, like MLA attention, serves from tensors it derives from its parameter."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.proj = nn.Linear(2, 2)
+        self.register_buffer("cos_sin_cache", torch.ones(2), persistent=False)
+        self.w_kc = self.proj.weight.detach().clone()
+        self.kernel_scales = (torch.ones(2), torch.zeros(1))
+        self.caches = {"fp32": torch.full((2,), 3.0)}
+        self.kernel_view = self.proj.weight.data
+        self.kernel_layout = self.proj.weight.data.t()
+        self.note = "not a tensor"
+
+
+class TestKernelStateChecksumWithoutCuda(CustomTestCase):
+    def _checksums(self, model: nn.Module, action: str) -> dict:
+        with published_topology():
+            checker = WeightChecker(get_model=lambda: model)
+            return checker.handle(action=action, role="target")["checksums"]
+
+    def test_it_covers_tensors_a_module_holds_outside_parameters_and_buffers(
+        self,
+    ) -> None:
+        """Derived tensors are hashed under their attribute path; an alias of a parameter is hashed once,
+        and another view of its storage is hashed in that view's layout."""
+        model = nn.Sequential(_DerivedWeights())
+
+        checksums = self._checksums(model, "kernel_state_checksum")
+
+        self.assertEqual(
+            set(checksums),
+            {
+                "0.proj.weight",
+                "0.proj.bias",
+                "0.w_kc",
+                "0.kernel_scales.0",
+                "0.kernel_scales.1",
+                "0.caches.fp32",
+                "0.kernel_layout",
+            },
+        )
+        self.assertEqual(
+            checksums["0.w_kc"],
+            hashlib.sha256(
+                model[0].w_kc.view(torch.uint8).numpy().tobytes()
+            ).hexdigest(),
+        )
+
+    def test_a_stale_derived_tensor_changes_it_but_not_raw_checksum(self) -> None:
+        """An update that rewrites the parameter but not what the layer derived from it is visible only here."""
+        model = nn.Sequential(_DerivedWeights())
+        before = {
+            action: self._checksums(model, action)
+            for action in ("raw_checksum", "kernel_state_checksum")
+        }
+
+        model[0].w_kc.add_(1.0)
+
+        self.assertEqual(self._checksums(model, "raw_checksum"), before["raw_checksum"])
+        after = self._checksums(model, "kernel_state_checksum")
+        changed = {
+            name
+            for name in after
+            if after[name] != before["kernel_state_checksum"][name]
+        }
+        self.assertEqual(changed, {"0.w_kc"})
+
+    def test_a_view_replaced_by_another_view_of_the_same_storage_changes_it(
+        self,
+    ) -> None:
+        """A transposed view shares its pointer and byte count with the parameter, so only its layout tells them apart."""
+        model = nn.Sequential(_DerivedWeights())
+        with torch.no_grad():
+            model[0].proj.weight.copy_(torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
+        before = self._checksums(model, "kernel_state_checksum")
+
+        model[0].kernel_layout = model[0].proj.weight.data
+
+        after = self._checksums(model, "kernel_state_checksum")
+        self.assertIn("0.kernel_layout", before)
+        self.assertNotIn("0.kernel_layout", after)
+
+
 if __name__ == "__main__":
     unittest.main()
