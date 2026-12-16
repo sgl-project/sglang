@@ -19,7 +19,7 @@ import io
 import json
 import re
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from typing import List
 from unittest.mock import AsyncMock, Mock
 
@@ -387,13 +387,19 @@ class TestTranscriptionPromptThroughTokenSpaceProcessor(CustomTestCase):
             "<|audio_pad|>" if part["type"] == "audio" else part["text"]
             for part in messages[-1]["content"]
         )
-        mm_processor = object.__new__(TokenSpaceSGLangProcessor)
-        mm_processor._core = SimpleNamespace(
-            _processor=hf_processor, _tokenizer=hf_processor.tokenizer
+        # The method only reads these fields, so a namespace stands in for the
+        # processor and its constructor's model and server setup.
+        mm_processor = SimpleNamespace(
+            _core=SimpleNamespace(
+                _processor=hf_processor, _tokenizer=hf_processor.tokenizer
+            ),
+            mm_tokens=SimpleNamespace(
+                audio_token="<|audio_pad|>",
+                audio_token_regex=re.compile(re.escape("<|audio_pad|>")),
+            ),
         )
-        mm_processor.mm_tokens = SimpleNamespace(
-            audio_token="<|audio_pad|>",
-            audio_token_regex=re.compile(re.escape("<|audio_pad|>")),
+        mm_processor.render_transcription_prompt = MethodType(
+            TokenSpaceSGLangProcessor.render_transcription_prompt, mm_processor
         )
         tm = _MockChunkTokenizerManager([])
         tm.model_config.hf_config.architectures = [
