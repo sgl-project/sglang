@@ -134,6 +134,7 @@ from sglang.srt.rocm_muse_spark.sequence_parallel import (
     ulysses_prepared,
 )
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.utils import is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
 
@@ -2024,7 +2025,7 @@ class MuseSpark1xModel(nn.Module):
             # gfx1250 SP prefill: the BF16 dense GEMMs at the shard widths run unquant's TunableOp picks.
             tuned = (
                 gfx1250_tuned_gemms()
-                if mxfp4_moe._is_gfx1250() and sp is not None and not sp.verify
+                if sp is not None and not sp.verify and is_gfx1250_supported()
                 else contextlib.nullcontext()
             )
             with tuned:

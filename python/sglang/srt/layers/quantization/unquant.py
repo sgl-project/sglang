@@ -194,14 +194,16 @@ _GFX1250_TUNABLEOP_LOADED = False
 @contextlib.contextmanager
 def gfx1250_tuned_gemms():
     """TunableOp lookups in _GFX1250_TUNABLEOP_CSV for the GEMMs launched inside; restores the enclosing state."""
+    if os.environ.get("PYTORCH_TUNABLEOP_FILENAME"):
+        yield
+        return
     global _GFX1250_TUNABLEOP_LOADED
     tunable = torch.cuda.tunable
     if not _GFX1250_TUNABLEOP_LOADED:
         _GFX1250_TUNABLEOP_LOADED = True
-        if not os.environ.get("PYTORCH_TUNABLEOP_FILENAME"):
-            tunable.tuning_enable(False)
-            tunable.set_filename(_GFX1250_TUNABLEOP_CSV, insert_device_ordinal=False)
-            tunable.read_file(_GFX1250_TUNABLEOP_CSV)
+        tunable.tuning_enable(False)
+        tunable.set_filename(_GFX1250_TUNABLEOP_CSV, insert_device_ordinal=False)
+        tunable.read_file(_GFX1250_TUNABLEOP_CSV)
     enabled = tunable.is_enabled()
     tunable.enable(True)
     try:
