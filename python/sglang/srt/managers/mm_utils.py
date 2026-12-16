@@ -12,7 +12,7 @@ from abc import abstractmethod
 from array import array
 from collections import defaultdict
 from multiprocessing import resource_tracker, shared_memory
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import msgspec
 import numpy as np
@@ -43,6 +43,10 @@ from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
+from sglang.srt.multimodal.transport.host_copy import (
+    MIN_STAGED_H2D_BYTES,
+    track_shm_mapping,
+)
 from sglang.srt.runtime_context import (
     get_disagg,
     get_server_args,
@@ -173,8 +177,19 @@ def pad_mm_token_pairs(
     last_idx = 0
     data_idx = -1
 
-    start_indices = [i for i, x in enumerate(input_ids) if x in start_token_ids]
-    end_indices = [i for i, x in enumerate(input_ids) if x in end_tokens_ids]
+    # Start and end markers are distinct ids; a token matching both is treated as a start.
+    ids_view = np.frombuffer(input_ids, dtype=np.int64)
+    start_mask = np.zeros(len(ids_view), dtype=bool)
+    for t in start_token_ids:
+        if t is not None:
+            start_mask |= ids_view == t
+    end_mask = np.zeros(len(ids_view), dtype=bool)
+    for t in end_tokens_ids:
+        if t is not None:
+            end_mask |= ids_view == t
+    end_mask &= ~start_mask
+    start_indices = np.flatnonzero(start_mask).tolist()
+    end_indices = np.flatnonzero(end_mask).tolist()
 
     if len(start_indices) != len(end_indices):
         return input_ids
@@ -653,6 +668,46 @@ def _embed_mm_inputs_with_split(
     return input_embeds, other_info
 
 
+def _collect_embedding_pool_leases(
+    mm_inputs_list: List[MultimodalInputs],
+) -> List[Tuple[torch.device, Any]]:
+    """Collect active EmbeddingPool leases for device-resident precomputed embeddings."""
+    leases: List[Tuple[torch.device, Any]] = []
+    for mm_input_obj in mm_inputs_list:
+        for mm_item in mm_input_obj.mm_items:
+            precomputed = mm_item.precomputed_embeddings
+            if (
+                isinstance(precomputed, torch.Tensor)
+                and precomputed.device.type != "cpu"
+                and mm_item.keep_device_embedding
+            ):
+                lease = mm_item.get_embedding_pool_lease()
+                if lease is not None:
+                    leases.append((precomputed.device, lease))
+    return leases
+
+
+def _record_embedding_pool_leases(leases: List[Tuple[torch.device, Any]]) -> None:
+    """Fence EmbeddingPool slot recycling behind each consuming device stream."""
+    synced_devices = set()
+    first_err: Optional[Exception] = None
+    for device, lease in leases:
+        device_mod = torch.get_device_module(device)
+        stream = device_mod.current_stream(device)
+        try:
+            lease.record_use(stream)
+        except Exception as err:
+            if first_err is None:
+                first_err = err
+            # If event creation/recording fails after reads were queued, synchronize
+            # the consuming stream so the segment cannot be reused while reads run.
+            if device not in synced_devices:
+                stream.synchronize()
+                synced_devices.add(device)
+    if first_err is not None:
+        raise first_err
+
+
 def prepare_mm_inputs(
     input_ids: torch.Tensor,
     forward_batch: ForwardBatch,
@@ -714,33 +769,39 @@ def prepare_mm_inputs(
             # Makes VLM profiles directly attributable: this range includes
             # encoder/ViT execution and multimodal feature placement, while
             # the language model range below excludes both.
-            with torch.profiler.record_function("sglang.vlm.mm_embedding"):
-                if server_args and get_disagg().enable_adaptive_dispatch_to_encoder:
-                    # Split by precomputed vs non-precomputed so get_embedding_and_mask only sees uniform batches
-                    input_embeds, other_info = _embed_mm_inputs_with_split(
-                        mm_inputs_list=mm_inputs_list,
-                        extend_prefix_lens=extend_prefix_lens,
-                        extend_seq_lens=extend_seq_lens,
-                        input_ids=input_ids,
-                        forward_batch=forward_batch,
-                        input_embedding=embed_tokens,
-                        multimodal_model=multimodal_model,
-                        data_embedding_func_mapping=data_embedding_funcs,
-                        placeholder_tokens=placeholder_tokens,
-                        use_deepstack=use_deepstack,
-                    )
-                else:
-                    input_embeds, other_info = embed_mm_inputs(
-                        mm_inputs_list=mm_inputs_list,
-                        extend_prefix_lens=extend_prefix_lens,
-                        extend_seq_lens=extend_seq_lens,
-                        input_ids=input_ids,
-                        input_embedding=embed_tokens,
-                        multimodal_model=multimodal_model,
-                        data_embedding_func_mapping=data_embedding_funcs,
-                        placeholder_tokens=placeholder_tokens,
-                        use_deepstack=use_deepstack,
-                    )
+            pool_leases = _collect_embedding_pool_leases(mm_inputs_list)
+            try:
+                with torch.profiler.record_function("sglang.vlm.mm_embedding"):
+                    if server_args and get_disagg().enable_adaptive_dispatch_to_encoder:
+                        # Split by precomputed vs non-precomputed so get_embedding_and_mask only sees uniform batches
+                        input_embeds, other_info = _embed_mm_inputs_with_split(
+                            mm_inputs_list=mm_inputs_list,
+                            extend_prefix_lens=extend_prefix_lens,
+                            extend_seq_lens=extend_seq_lens,
+                            input_ids=input_ids,
+                            forward_batch=forward_batch,
+                            input_embedding=embed_tokens,
+                            multimodal_model=multimodal_model,
+                            data_embedding_func_mapping=data_embedding_funcs,
+                            placeholder_tokens=placeholder_tokens,
+                            use_deepstack=use_deepstack,
+                        )
+                    else:
+                        input_embeds, other_info = embed_mm_inputs(
+                            mm_inputs_list=mm_inputs_list,
+                            extend_prefix_lens=extend_prefix_lens,
+                            extend_seq_lens=extend_seq_lens,
+                            input_ids=input_ids,
+                            input_embedding=embed_tokens,
+                            multimodal_model=multimodal_model,
+                            data_embedding_func_mapping=data_embedding_funcs,
+                            placeholder_tokens=placeholder_tokens,
+                            use_deepstack=use_deepstack,
+                        )
+            finally:
+                # Fence even on partial-batch errors where earlier async reads were queued.
+                if pool_leases:
+                    _record_embedding_pool_leases(pool_leases)
 
             # add for qwen3_vl deepstack
             if use_deepstack:
@@ -1428,16 +1489,18 @@ class ShmPointerMMData:
             if self._materialization_error is not None:
                 raise RuntimeError(self._materialization_error)
             if sys.platform == "linux":
-                owned = mmap.mmap(
-                    self._shm_handle._fd,
-                    self.tensor.numel() * self.tensor.element_size(),
-                    access=mmap.ACCESS_COPY,
-                )
+                nbytes = self.tensor.numel() * self.tensor.element_size()
+                owned = mmap.mmap(self._shm_handle._fd, nbytes, access=mmap.ACCESS_COPY)
                 try:
-                    return torch.frombuffer(owned, dtype=self.dtype).reshape(self.shape)
+                    tensor = torch.frombuffer(owned, dtype=self.dtype).reshape(
+                        self.shape
+                    )
                 except BaseException:
                     owned.close()
                     raise
+                if nbytes >= MIN_STAGED_H2D_BYTES:
+                    track_shm_mapping(tensor=tensor, mapping=owned)
+                return tensor
             return self.tensor.clone()
         finally:
             self.close_and_unlink()
