@@ -84,7 +84,7 @@ from sglang.srt.utils import (
     is_xpu,
 )
 from sglang.srt.utils.custom_op import register_custom_op
-from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
+from sglang.srt.utils.network import get_local_ip_auto
 from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 
 _is_npu = is_npu()
@@ -2715,10 +2715,12 @@ def get_default_distributed_backend(device: str) -> str:
     return _DEVICE_TO_DISTRIBUTED_BACKEND.get(device, "gloo")
 
 
+_GLOBAL_TCP_STORE_HOST_KEY = "sglang_global_tcp_store_host"
+
+
 def _create_global_tcp_store(
     rank: int,
     world_size: int,
-    dist_init_addr: Optional[str] = None,
     allow_dynamic_membership: bool = False,
     required: bool = False,
 ) -> None:
@@ -2731,24 +2733,14 @@ def _create_global_tcp_store(
 
     base_store_port = envs.SGLANG_TCP_STORE_PORT.get()
 
-    master_ip = os.environ.get("MASTER_ADDR")
-    if not master_ip and dist_init_addr:
-        addr = dist_init_addr.removeprefix("tcp://")
-        if "://" not in addr:
-            # Every rank parses the same address, so all of them skip the broadcast below.
-            master_ip = NetworkAddress.parse(addr).host
-    if not master_ip:
-        logger.warning(
-            "Could not determine master IP for global TCPStore. "
-            "Broadcasting from rank 0 to all ranks."
-        )
-        if rank == 0:
-            master_ip = get_local_ip_auto()
-            ip_list = [master_ip]
-        else:
-            ip_list = [None]
-        torch.distributed.broadcast_object_list(ip_list, src=0)
-        master_ip = ip_list[0]
+    # Share rank 0's host through the rendezvous store every rank has joined;
+    # the rendezvous address (e.g. a k8s Service) may not forward the store port.
+    rendezvous_store = torch.distributed.distributed_c10d._get_default_store()
+    if rank == 0:
+        master_ip = os.environ.get("MASTER_ADDR") or get_local_ip_auto()
+        rendezvous_store.set(_GLOBAL_TCP_STORE_HOST_KEY, master_ip)
+    else:
+        master_ip = rendezvous_store.get(_GLOBAL_TCP_STORE_HOST_KEY).decode()
 
     try:
         if allow_dynamic_membership:
@@ -2870,7 +2862,6 @@ def init_distributed_environment(
             _create_global_tcp_store(
                 rank,
                 world_size,
-                dist_init_addr=distributed_init_method,
                 allow_dynamic_membership=recovered_rank or scalable,
                 required=needs_mooncake_store,
             )
