@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import traceback
 from itertools import chain
 from typing import TYPE_CHECKING
 
@@ -47,6 +48,9 @@ logger = init_logger(__name__)
 # (owner, name, parameter, parameter.data) and (owner, name, buffer)
 _ParameterRef = tuple[nn.Module, str, nn.Parameter, torch.Tensor]
 _BufferRef = tuple[nn.Module, str, torch.Tensor]
+# Set while a failed move leaves part of a module on the device, so the one-tensor
+# readiness checks do not take it for loaded; a later whole move either way clears it.
+_PARTIAL_MOVE_ATTR = "_partially_moved_to_device"
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -60,19 +64,39 @@ def _module_to_local_device(
 ) -> None:
     device = get_local_torch_device()
     tensor = _module_reference_tensor(module)
-    if tensor is not None and tensor.device == device:
+    if (
+        tensor is not None
+        and tensor.device == device
+        and _PARTIAL_MOVE_ATTR not in module.__dict__
+    ):
         if dtype is None or tensor.dtype == dtype:
             return
-    # the checks above read one tensor, so a failed move must not leave a split module
-    original_tensors = _original_tensors(module, device)
+    # a failed move points recorded tensors back and marks the module if any stays on
+    # the device; a shared pool records none, since each host tensor frees as it moves
+    original_tensors = (
+        None
+        if current_platform.device_shares_host_memory()
+        else _original_tensors(module, device)
+    )
     try:
         if dtype is None:
             module.to(device, non_blocking=True)
         else:
             module.to(device, dtype=dtype, non_blocking=True)
-    except BaseException:
-        _restore_original_tensors(module, original_tensors)
+    except BaseException as error:
+        if original_tensors is not None:
+            # Module._apply's frames would keep the last device copy past empty_cache
+            traceback.clear_frames(error.__traceback__)
+            _restore_original_tensors(module, original_tensors)
+        if any(
+            _same_device(tensor.device, device)
+            for tensor in chain(module.parameters(), module.buffers())
+        ):
+            module.__dict__[_PARTIAL_MOVE_ATTR] = True
+        else:
+            module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
         raise
+    module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
 
 
 def _original_tensors(
@@ -83,13 +107,13 @@ def _original_tensors(
         (owner, name, parameter, parameter.data)
         for owner in module.modules()
         for name, parameter in owner._parameters.items()
-        if parameter is not None and parameter.device != device
+        if parameter is not None and not _same_device(parameter.device, device)
     ]
     buffers = [
         (owner, name, buffer)
         for owner in module.modules()
         for name, buffer in owner._buffers.items()
-        if buffer is not None and buffer.device != device
+        if buffer is not None and not _same_device(buffer.device, device)
     ]
     return parameters, buffers
 
@@ -145,6 +169,17 @@ def _point_at_original_tensors(
     return True
 
 
+def _same_device(device: torch.device, other: torch.device) -> bool:
+    # get_local_torch_device() is a bare "mps" while MPS tensors report mps:0;
+    # a missing index means the current device of that type
+    if device.type != other.type:
+        return False
+    if device.index is None or other.index is None:
+        index = other.index if device.index is None else device.index
+        return index is None or index == torch.accelerator.current_device_index()
+    return device.index == other.index
+
+
 def _module_reference_tensor(module: nn.Module) -> torch.Tensor | None:
     tensor = next(module.parameters(), None)
     if tensor is None:
@@ -194,7 +229,10 @@ def _module_ready_on_local_device(
     tensor = _module_reference_tensor(module)
     if tensor is None:
         return True
-    if tensor.device != get_local_torch_device():
+    if (
+        tensor.device != get_local_torch_device()
+        or _PARTIAL_MOVE_ATTR in module.__dict__
+    ):
         return False
     return dtype is None or tensor.dtype == dtype
 
@@ -443,6 +481,7 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
         self.wait_for_use(module, use, state)
         leave_use_dtype(module)
         if restore_weight_snapshot(module):
+            module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
             self._ready_events.pop(use.component_name, None)
             return
         # a failed H2D may leave children on device while the first parameter is on CPU
@@ -459,6 +498,7 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
                 "cpu",
                 non_blocking=not current_platform.device_shares_host_memory(),
             )
+        module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
         self._ready_events.pop(use.component_name, None)
 
     def finish_request(
