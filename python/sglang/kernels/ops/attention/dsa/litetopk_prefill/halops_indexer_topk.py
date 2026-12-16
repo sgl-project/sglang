@@ -1,6 +1,8 @@
-"""Prefill DSA indexer top-k on the optional HALOps wheel (SM100, halops 0.2.0): the contract of
-:func:`fp8_indexer_topk`, for configs the in-repo kernels do not take (FlashIndexer's 8 heads, MXFP4 keys).
-``ke`` must not decrease over a request's rows (``ordered_bounds``), as causal prefill gives; head weights are fp32."""
+"""Prefill DSA indexer top-k on the optional HALOps wheel (SM100, halops 0.2.0), for the DSA indexer configs
+its in-repo kernels do not serve (FlashIndexer's 8 heads, MXFP4 index K): the contract of
+:func:`fp8_indexer_topk` and :func:`fp4_indexer_topk`, except that ``ke`` must not decrease over a request's
+rows (``ordered_bounds``), as causal prefill gives, and that scores and head weights are fp32 where the in-repo
+fp4 op uses bf16, so the two can differ on near-ties at the k-th score."""
 
 from __future__ import annotations
 
