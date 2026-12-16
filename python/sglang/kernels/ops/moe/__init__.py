@@ -112,6 +112,12 @@ _register_op(
     module="ep_moe_kernels",
     capabilities=CUDA_ONLY,
 )
+_register_op(
+    "moe.relu2_row_masked",
+    KernelBackend.TRITON,
+    module="ep_moe_kernels",
+    capabilities=CUDA_ONLY,
+)
 
 
 def moe_align_block_size(
