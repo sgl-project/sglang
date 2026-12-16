@@ -2379,6 +2379,9 @@ class Envs:
     # bf16 logits vary with the tile's row count, so picks near the selection
     # floor can differ there.
     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
+    # In-place q/k RoPE with 16-byte slices per thread instead of one warp per
+    # head slice; bitwise identical output.
+    SGLANG_OPT_DSV4_ROPE_VEC = EnvBool(False)
     SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
     # not request ISL.
