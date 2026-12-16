@@ -38,6 +38,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# backend-specific: the candidate-block kernels run only in the HIP DeepSeek-V4 prefill path.
 register_amd_ci(est_time=60, stage="base-b", runner_config="1-gpu-small-amd-mi35x")
 
 # one value of each Triton int class (== 1, % 16 == 0, other) and both sides of 16
