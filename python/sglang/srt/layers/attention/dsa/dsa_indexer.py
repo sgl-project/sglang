@@ -209,6 +209,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.runner import get_is_capture_mode
 
 if TYPE_CHECKING:
+    from sglang.kernels.ops.attention.dsa.fp4_index_hip import Fp4IndexQuery
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 
@@ -291,6 +292,14 @@ def _skips_eager_idle(forward_batch: ForwardBatch) -> bool:
         and forward_batch.forward_mode.is_idle()
         and not get_is_capture_mode()
     )
+
+
+def _pad_topk_rows(result: torch.Tensor, row_lo: int, row_hi: int) -> None:
+    """Initialize only the rows the selection or gather will not write."""
+    if row_lo:
+        result[:row_lo].fill_(-1)
+    if row_hi < result.shape[0]:
+        result[row_hi:].fill_(-1)
 
 
 def _make_eager_idle_topk_result(
@@ -1556,14 +1565,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         )
 
     def _allocate_topk_rows(
-        self, q: torch.Tensor, row_lo: int, row_hi: int
+        self, q: torch.Tensor | Fp4IndexQuery, row_lo: int, row_hi: int
     ) -> torch.Tensor:
-        """Only initialize the rows the local selection will not write."""
-        result = q.new_empty((q.shape[0], self.index_topk), dtype=torch.int32)
-        if row_lo:
-            result[:row_lo].fill_(-1)
-        if row_hi < q.shape[0]:
-            result[row_hi:].fill_(-1)
+        result = torch.empty(
+            (q.shape[0], self.index_topk), dtype=torch.int32, device=q.device
+        )
+        _pad_topk_rows(result, row_lo, row_hi)
         return result
 
     def _topk_transform(
@@ -2179,7 +2186,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 num_kv_rows=k_offset,
             ):
                 if topk_result is None:
-                    topk_result = self._allocate_topk_rows(q_fp8, row_lo, row_hi)
+                    topk_result = torch.empty(
+                        (token_nums, self.index_topk), dtype=torch.int32, device=device
+                    )
                 self._run_sampled_prefill_topk(
                     q_fp8[row_lo:row_hi],
                     weights[row_lo:row_hi],
@@ -2285,7 +2294,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             return topk_result
 
         if topk_result is None:
-            topk_result = self._allocate_topk_rows(q_fp8, row_lo, row_hi)
+            if split or (tp_split is not None and tp_split.gather):
+                topk_result = self._allocate_topk_rows(q_fp8, 0, q_offset)
+            else:
+                topk_result = self._allocate_topk_rows(q_fp8, row_lo, row_hi)
         topk_dst = topk_result
         if split:
             # Gather in place unless the strides would spill past the real rows.
@@ -2521,6 +2533,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # topk_indices_offset is set exactly for RAGGED.
         offsets = metadata.attn_metadata.topk_indices_offset
         row_hi = row_lo + q.shape[0]
+        _pad_topk_rows(topk_result, row_lo, row_hi)
         out = topk_result[row_lo:row_hi]
         out_offsets = None if offsets is None else offsets[row_lo:row_hi]
         if self.sampled_prefill_topk is SampledPrefillTopk.LITE_TOPK:
@@ -2540,13 +2553,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         if capturing:
             # PAGED still holds positions here, before the in-place page lookup.
-            positions = (
-                out if out_offsets is None else ragged_topk_positions(out, out_offsets)
-            )
-            if row_lo or row_hi < topk_result.shape[0]:
-                positions = torch.nn.functional.pad(
-                    positions, (0, 0, row_lo, topk_result.shape[0] - row_hi), value=-1
-                )
+            positions = topk_result
+            if out_offsets is not None:
+                positions = torch.empty_like(topk_result)
+                _pad_topk_rows(positions, row_lo, row_hi)
+                ragged_topk_positions(out, out_offsets, out=positions[row_lo:row_hi])
             maybe_capture_indexer_topk(layer_id, positions)
         if metadata.topk_transform_method == TopkTransformMethod.PAGED:
             # Through the compact page table (as topk v2 PAGED does): no page_size=1 table needed.

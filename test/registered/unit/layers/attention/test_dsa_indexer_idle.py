@@ -146,6 +146,19 @@ class TestDSAIndexerTopkCapture(CustomTestCase):
         self.assertTrue(torch.equal(result, _ATTENTION_INDICES))
         self.assertTrue(torch.equal(capturer.device_cache.buffer[:, 1], _POSITIONS))
 
+    def test_chunked_prefill_allocates_rows_for_fp4_queries(self):
+        """FP4 queries wrap payload and scale tensors, even without capture."""
+        from sglang.kernels.ops.attention.dsa.fp4_index_hip import Fp4IndexQuery
+
+        q = Fp4IndexQuery(
+            torch.zeros(4, 16, 64, dtype=torch.uint8),
+            torch.zeros(4, 1, 4, 16, 4, dtype=torch.uint8),
+        )
+        out = Indexer._allocate_topk_rows(SimpleNamespace(index_topk=3), q, 1, 3)
+        out[1:3] = _ATTENTION_INDICES
+        self.assertEqual(out.dtype, torch.int32)
+        self.assertEqual(out.tolist(), [[-1] * 3, [64, 65, -1], [64, 65, -1], [-1] * 3])
+
     def test_sampled_prefill_captures_before_page_lookup_and_pads_other_rows(self):
         from sglang.srt.layers.attention.dsa.dsa_indexer import SampledPrefillTopk
 
