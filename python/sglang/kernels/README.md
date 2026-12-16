@@ -214,9 +214,18 @@ backend, and every backend is described by a `KernelSpec` in the registry so
 alternatives can be inventoried and compared:
 
 - `register_kernel(KernelSpec(...))` records metadata only — an operator id
-  (`"<group>.<name>"`), a backend, and an import path (`"module:attr"`). No
-  `torch` or kernel backend is imported, and no JIT compilation is triggered,
-  until a kernel is actually called.
+  (`"<group>.<name>"`), a backend, and an import path (`"module:attr"`). Registration
+  does not resolve the target or trigger a JIT build.
+- Import `register_op` from `sglang.kernels.registry` for group-local
+  functions. Calling `register_op("group.name", backend)`
+  constructs the target `sglang.kernels.ops.group.name:name`. Pass
+  `module="submodule"` when the file and function names differ. Pass
+  `target="package.module:attr"` for aliases, bound methods and external targets.
+  Import `spec` from `sglang.kernels` for shared capability sets, e.g.
+  `register_op("group.name", KernelBackend.JIT, spec.CUDA_ONLY)`.
+- For a fused class or instance with a native reference and CUDA variants,
+  `register_cuda_fused_op` in `sglang.kernels.fused_op` takes the op id, the
+  class or instance target, and the CUDA backends in registration order.
 - `select_kernel(op, backend=None)` resolves an op to its fixed call path.
   There is **no** priority ranking or heuristic auto-selection: an op with a
   single backend resolves to it; an op with several backends must be resolved
