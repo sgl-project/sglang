@@ -68,6 +68,42 @@ def _ids(signature):
     return [item[0] for item in signature]
 
 
+class TestNpuNZWeightCopy(CustomTestCase):
+    def test_packed_projection_preserves_other_half(self):
+        from types import SimpleNamespace
+
+        import torch
+        import torch_npu
+
+        from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+        from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
+
+        config = torch_npu.npu.config
+        enabled = torch_npu._C._npu_getOption("ALLOW_INTERNAL_FORMAT") == b"enable"
+        self.addCleanup(setattr, config, "allow_internal_format", enabled)
+        config.allow_internal_format = True
+
+        layer = SimpleNamespace(
+            moe_runner_config=SimpleNamespace(is_gated=True),
+            quant_method=None,
+            use_padded_loading=False,
+            use_presharded_weights=True,
+        )
+        weight = torch.arange(256 * 512).reshape(256, 512).remainder(127).bfloat16()
+        bucket = FlattenedTensorBucket(named_tensors=[("proj", weight.npu())])
+        _, src = bucket.reconstruct_tensors()[0]
+        nz = NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
+        for half, shard in enumerate(("w1", "w3")):
+            with self.subTest(shard=shard):
+                expected = torch.full((2, 512, 512), -1, dtype=weight.dtype)
+                dst = torch_npu.npu_format_cast(expected.npu(), nz.value)
+                self.assertEqual(torch_npu.get_npu_format(dst), nz)
+                FusedMoE._load_w13(layer, dst[1], 0, shard, src)
+                expected[1].chunk(2)[half].copy_(weight)
+                torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+
+
 class _TensorSuite:
     CASE = None
 
