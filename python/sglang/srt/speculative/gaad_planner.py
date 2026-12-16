@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
 
 import msgspec
+from xgrammar import GrammarMatcher
 
-if TYPE_CHECKING:
-    from xgrammar import GrammarMatcher
+# XGrammar 0.1.33 on Intel XPU can fork matchers but lacks token-level jumps.
+_XGRAMMAR_SUPPORTS_TOKEN_JUMPS = hasattr(GrammarMatcher, "find_jump_forward_tokens")
 
 
 class GrammarDraft(msgspec.Struct, frozen=True):
-    """Unpadded candidates. Provenance never bypasses target verification."""
+    """Model prefix followed by an XGrammar suffix. All tokens need verification."""
 
-    token_ids: tuple[int, ...]
-    from_grammar: tuple[bool, ...]
+    tokens: tuple[int, ...]
+    num_model_tokens: int
 
 
 def plan_grammar_draft(
@@ -29,9 +29,7 @@ def plan_grammar_draft(
     """Keep the grammar-valid model prefix, then extend it with an XGrammar jump.
 
     The matcher must reflect the committed prefix. Both the draft and its
-    budget exclude the verified root. Reserve one remaining output token for
-    the target's prediction after the accepted prefix. Matchers without
-    token-level jumps can still validate the model draft.
+    budget exclude the verified root. Reserve one output slot for the bonus token.
     """
     limit = min(max_draft_tokens, remaining_tokens - 1)
     cursor = matcher
@@ -50,17 +48,13 @@ def plan_grammar_draft(
         tokens.append(token)
 
     # Never resume a model suffix conditioned on a rejected token.
-    model_len = len(tokens)
-    if (
-        model_len < limit
-        and not cursor.is_terminated()
-        and hasattr(matcher, "find_jump_forward_tokens")
-    ):
+    num_model_tokens = len(tokens)
+    budget = limit - num_model_tokens
+    if _XGRAMMAR_SUPPORTS_TOKEN_JUMPS and budget > 0 and not cursor.is_terminated():
         jump = cursor.find_jump_forward_tokens()
-        for token in jump[: limit - model_len]:
+        for token in jump[:budget]:
             if not 0 <= token < vocab_size:
                 break
             tokens.append(token)
 
-    from_grammar = (False,) * model_len + (True,) * (len(tokens) - model_len)
-    return GrammarDraft(tuple(tokens), from_grammar)
+    return GrammarDraft(tuple(tokens), num_model_tokens)
