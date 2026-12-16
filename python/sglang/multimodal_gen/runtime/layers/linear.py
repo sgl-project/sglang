@@ -66,7 +66,7 @@ _USE_TLX_GEMM = (
     fake_impl=lambda x, weight: x.new_empty(*x.shape[:-1], weight.shape[0]),
 )
 def _tlx_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    return tlx_gemm.linear(x, weight, use_public_mm=True)
+    return tlx_gemm.linear(x, weight, use_gfx1250=True)
 
 
 _USE_AITER_TGEMM = current_platform.is_rocm() and envs.SGLANG_USE_ROCM_AITER_TGEMM

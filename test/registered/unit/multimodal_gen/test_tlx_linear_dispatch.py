@@ -22,11 +22,11 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestTlxLinearDispatch(CustomTestCase):
-    def public_op(self):
-        op = ModuleType("triton.tlx.ops")
-        # A distinct result proves the public bridge ran rather than native F.linear.
+    def gfx1250_op(self):
+        op = ModuleType("sglang.kernels.ops.gemm.tlx_mm_gfx1250")
+        # A distinct result proves the vendored gfx1250 bridge ran rather than native F.linear.
         op.mm = lambda a, b: a @ b + 1
-        return patch.dict(sys.modules, {"triton.tlx.ops": op})
+        return patch.dict(sys.modules, {op.__name__: op})
 
     def inputs(self):
         torch.manual_seed(42)
@@ -38,25 +38,28 @@ class TestTlxLinearDispatch(CustomTestCase):
                 sys.executable,
                 "-c",
                 "import sys; from sglang.kernels.ops.gemm import tlx; "
-                "assert 'triton.tlx.ops' not in sys.modules",
+                "assert 'triton.tlx.ops' not in sys.modules; "
+                "assert 'sglang.kernels.ops.gemm.tlx_mm_gfx1250' not in sys.modules",
             ],
             check=True,
         )
 
-    def test_public_bridge_preserves_weight_orientation_and_leading_dims(self):
+    def test_gfx1250_bridge_preserves_weight_orientation_and_leading_dims(self):
         x, weight = self.inputs()
-        with self.public_op():
-            out = tlx.linear(x, weight, use_public_mm=True)
+        with self.gfx1250_op():
+            out = tlx.linear(x, weight, use_gfx1250=True)
         torch.testing.assert_close(out, F.linear(x, weight) + 1)
         self.assertEqual(out.shape, (2, 3, 5))
 
-    def test_public_bridge_reports_missing_dependency(self):
+    def test_gfx1250_bridge_reports_missing_dependency(self):
         x, weight = self.inputs()
-        with patch.dict(sys.modules, {"triton.tlx.ops": None}):
-            with self.assertRaisesRegex(RuntimeError, "requires fbtriton"):
-                tlx.linear(x, weight, use_public_mm=True)
+        with patch.dict(sys.modules, {"sglang.kernels.ops.gemm.tlx_mm_gfx1250": None}):
+            with self.assertRaisesRegex(
+                RuntimeError, "requires compatible Triton and uTLX"
+            ):
+                tlx.linear(x, weight, use_gfx1250=True)
 
-    def test_existing_vendored_bridge_needs_no_public_op(self):
+    def test_existing_vendored_bridge_needs_no_gfx1250_op(self):
         x, weight = self.inputs()
         vendor = ModuleType("sglang.kernels.ops.gemm.tlx_mm")
         vendor.mm = lambda a, b: a @ b
@@ -130,12 +133,12 @@ class TestTlxLinearDispatch(CustomTestCase):
         x, weight = self.inputs()
         bias = torch.randn(5)
         with (
-            self.public_op(),
+            self.gfx1250_op(),
             patch.object(tlx, "gfx1250_mm_supported", return_value=True),
             patch.object(
                 linear,
                 "_tlx_linear",
-                new=lambda x, w: tlx.linear(x, w, use_public_mm=True),
+                new=lambda x, w: tlx.linear(x, w, use_gfx1250=True),
             ),
         ):
             with patch.object(linear, "_USE_TLX_GEMM", True):

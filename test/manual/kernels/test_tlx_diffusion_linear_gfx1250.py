@@ -1,4 +1,4 @@
-"""Real installed TLX bridge: eager, HIP graphs and torch.compile on gfx1250."""
+"""Vendored uTLX bridge: eager, HIP graphs and torch.compile on gfx1250."""
 
 import unittest
 from unittest.mock import patch
@@ -18,7 +18,7 @@ class TestTlxDiffusionLinear(CustomTestCase):
         super().setUpClass()
         if "gfx1250" not in torch.cuda.get_device_properties(0).gcnArchName:
             raise unittest.SkipTest("gfx1250 required")
-        from triton.tlx.ops import mm  # noqa: F401
+        from sglang.kernels.ops.gemm.tlx_mm_gfx1250 import mm  # noqa: F401
 
     @torch.no_grad()
     def test_eager_graph_and_compile(self):

@@ -1,4 +1,4 @@
-"""gfx950 vendored and gfx1250 installed TLX GEMM bridge.
+"""Vendored gfx950 and gfx1250 TLX GEMM bridges.
 
 The default ``linear`` path runs ``x @ weight.T`` for an ``[N, K]`` weight and any leading
 dims and strides, any M/N/K. Rejected (see ``mm_supported``): other or mixed dtypes,
@@ -29,7 +29,7 @@ def gfx1250_mm_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
     """Measured FLUX.2 BF16 coverage; the caller gates gfx1250 and bias.
 
     Keep other projections on their native route. Canonical layouts avoid
-    repacking. The public operation validates pointer alignment inside the
+    repacking. The gfx1250 operation validates pointer alignment inside the
     custom operator, outside torch.compile tracing.
     """
     if (
@@ -63,16 +63,16 @@ def mm_supported(x: torch.Tensor, weight: torch.Tensor) -> bool:
 
 
 def linear(
-    x: torch.Tensor, weight: torch.Tensor, *, use_public_mm: bool = False
+    x: torch.Tensor, weight: torch.Tensor, *, use_gfx1250: bool = False
 ) -> torch.Tensor:
-    """``x @ weight.T``; gfx1250 callers select the installed TLX operation."""
-    if use_public_mm:
+    """``x @ weight.T``; gfx1250 callers select the vendored uTLX operation."""
+    if use_gfx1250:
         try:
-            from triton.tlx.ops import mm
+            from sglang.kernels.ops.gemm.tlx_mm_gfx1250 import mm
         except ImportError as error:
             raise RuntimeError(
-                "gfx1250 TLX GEMM requires fbtriton with public gfx1250 mm support; "
-                "install the compatible TLX branch before enabling SGLANG_USE_TLX_GEMM"
+                "gfx1250 TLX GEMM requires compatible Triton and uTLX packages; "
+                "install triton and triton-utlx before enabling SGLANG_USE_TLX_GEMM"
             ) from error
     else:
         from sglang.kernels.jit.utils.tlx_runtime import (

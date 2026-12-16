@@ -208,26 +208,58 @@ triton-utlx 3.9.0.post4 and post5, its `tl.where` on a `tlx.require_layout`
 tensor and a plain one fails `arith.select` verification on stock Triton.
 
 For gfx1250 diffusion, `SGLANG_USE_TLX_GEMM=1` routes the ten measured FLUX.2
-BF16 linear shapes through the existing `gemm.tlx_linear` bridge to installed
-`triton.tlx.ops.mm`. Install a compatible fbtriton build containing the gfx1250
-public `mm` operation (development is tracked in facebookexperimental/triton
-PR #5618). uTLX alone does not supply that operation library. The bridge keeps
-the kernel, schedule selection and graph-safe metadata preparation in TLX;
+BF16 linear shapes through `gemm.tlx_linear` to SGLang's own
+`gemm/tlx_mm_gfx1250.py` implementation. It includes the persistent 256×256 and
+128×256 schedules, round-gated row tails, Stream-K, and graph-safe metadata
+preparation from facebookexperimental/triton revision `d353549fbf65`.
+It imports `utlx_plugin` directly and does not require `triton.tlx.ops`.
+
+The full kernel source is copied into SGLang and compiled through uTLX; an
+fbtriton installation or source checkout is not required at runtime. Like the
+copied gfx950 kernels, its upstream formatting is retained. Local adaptations
+use uTLX's TDM API names, explicit AMD LDS allocation layouts, and a standalone
+dense wrapper with the original shape/schedule selection.
+
+The ROCm Dockerfile builds this configuration with Triton 3.9.0 and uTLX
+`035dafa07009`, temporarily cherry-picking
+[triton-ext #220](https://github.com/triton-lang/triton-ext/pull/220),
+[#221](https://github.com/triton-lang/triton-ext/pull/221), and
+[#222](https://github.com/triton-lang/triton-ext/pull/222). These fix descriptor
+construction, update result types, and descriptor/LDS layout consistency.
+The kernel uses standard descriptor APIs and does not disable the descriptor
+pass or add frontend compatibility patches. Once the fixes land, advance
+`UTLX_COMMIT` and remove `UTLX_CHERRY_PICK_COMMITS`.
+
+Build from the `docker/` directory, using this PR's Git revision as `SGL_BRANCH`:
+
+```bash
+docker build -f rocm.Dockerfile \
+  --build-arg GPU_ARCH=gfx1250-rocm1010 --build-arg BUILD_UTLX=1 \
+  --build-arg SGL_REPO=https://github.com/suryajasper/sglang.git \
+  --build-arg SGL_BRANCH=gfx1250-tlx-mm-integration \
+  -t sglang-flux2-utlx .
+```
+
+`UTLX_COMMIT` and `UTLX_CHERRY_PICK_COMMITS` pin the tested extension sources;
+the image builds the plugin against its own configured Triton. The image also
+sets `HIP_FORCE_DEV_KERNARG=1`. The combined configuration passes the ten-shape
+GEMM suite and real-input checks through full-model FLUX.2 inference.
+
 SGLang handles eligibility and a Torch custom operation with fake output shape.
 Other shapes, bias, dtypes and unsupported layouts retain native dispatch.
-Targeted operands require 16-byte-aligned bases, validated by the TLX operation.
+Targeted operands require 16-byte-aligned bases, validated by the vendored operation.
 The flag defaults to off, and the existing vendored gfx950 LLM path is preserved.
-Set the flag before starting the SGLang process; changing it requires a new
-process and fresh compilation caches for the selected policy. Kernel checks
-and request/image comparisons are separate: passing GEMM numerics does not
-establish identical diffusion outputs for every prompt and seed.
+Set the flag before starting SGLang; changing it requires a new process and fresh
+compilation caches for the selected policy. Kernel checks and request/image
+comparisons are separate: passing GEMM numerics does not establish identical
+diffusion outputs for every prompt and seed.
 
 The installed bridge can be used directly for supported operands:
 
 ```python
 from sglang.kernels.ops.gemm import tlx
 
-out = tlx.linear(x, weight, use_public_mm=True)
+out = tlx.linear(x, weight, use_gfx1250=True)
 ```
 
 ## How it works

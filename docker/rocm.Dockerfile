@@ -1392,10 +1392,12 @@ RUN case "${GPU_ARCH}" in *-rocm724|gfx950-rocm1000|gfx1250-rocm1010) python3 -c
 # tests are also copied to /sgl-workspace/utlx: triton-ext lists uTLX as
 # disabled, so its conftest.py skips them in the checkout.
 ARG UTLX_REPO="https://github.com/triton-lang/triton-ext.git"
-# triton-ext main at #185. With uTLX loaded, #177 keeps Gluon kernels (e.g.
-# aiter's) compiling, #183 tl.cat and tensor-returning noinline functions
-# (e.g. MiniMax's sparse-attention indexer), and #185 builds against Triton 3.9.
-ARG UTLX_COMMIT="e02b02f56c2ae2d31fe59f73a133a131800e616b"
+# Validated main revision with gfx1250 TDM APIs. Temporary descriptor fixes:
+# triton-lang/triton-ext#220 (AMD construction), #221 (update result types),
+# and #222 (descriptor/LDS allocation consistency, including fused copies).
+# Once all three land, advance UTLX_COMMIT and remove the cherry-picks below.
+ARG UTLX_COMMIT="035dafa07009e2032aa6ea2485b07da97a7f2df1"
+ARG UTLX_CHERRY_PICK_COMMITS="119538283e61253d96515ebef543877a10b0aaec 149c4ac45137a35d232b0944d70df0b7b867facc fb279b3cc86ca6044f45a315bdf9f4583d92304e"
 RUN if [ "${BUILD_UTLX}" = "1" ]; then \
         echo "[uTLX] building ${UTLX_COMMIT} against /sgl-workspace/triton-custom"; \
         cd /sgl-workspace/triton-custom \
@@ -1407,6 +1409,10 @@ RUN if [ "${BUILD_UTLX}" = "1" ]; then \
         && git clone ${UTLX_REPO} /sgl-workspace/triton-ext \
         && cd /sgl-workspace/triton-ext \
         && git checkout ${UTLX_COMMIT} \
+        && for rev in ${UTLX_CHERRY_PICK_COMMITS}; do \
+             git fetch ${UTLX_REPO} "$rev" \
+             && git cherry-pick --no-commit "$rev" || exit 1; \
+           done \
         && unset CPATH LIBRARY_PATH \
         && export TRITON_WHEEL_DIR=/sgl-workspace/triton-custom/python/triton \
         && export LLVM_INSTALL_DIR="$(readlink -f /root/.triton/llvm/llvm-ubuntu-x64)" \
