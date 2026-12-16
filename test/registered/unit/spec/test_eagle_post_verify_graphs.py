@@ -28,7 +28,7 @@ from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 register_cpu_ci(est_time=9, suite="base-a-test-cpu")
-register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=60, stage="extra-a", runner_config="1-gpu-small")
 maybe_stub_sgl_kernel()
 
 from sglang.kernels.ops.speculative.eagle import prepare_verify_commit_outputs
@@ -497,6 +497,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
             get_mamba_indices=lambda rows: mapping[rows]
         )
         linear._state_ids = IdSpace(key=("mamba", None))
+        linear._request_ids = IdSpace(key=("request", None))
         linear.state_pool = SimpleNamespace(
             replayssm_is_kda=False,
             replayssm_is_mamba2=False,
@@ -555,6 +556,7 @@ class TestSideStreamCommitWritesTheForwardSlots(CustomTestCase):
                     model_config=None,
                     model=None,
                     attn_backend=hybrid,
+                    runner_ids=SimpleNamespace(request_ids=lambda: linear._request_ids),
                     token_to_kv_pool=SimpleNamespace(
                         layer_router=SimpleNamespace(
                             part_view=lambda part: SimpleNamespace(

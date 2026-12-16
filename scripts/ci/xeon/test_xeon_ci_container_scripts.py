@@ -126,6 +126,7 @@ class XeonContainerScriptsTest(unittest.TestCase):
         self.finish(self.start("pr_job", XEON_CI_UNTRUSTED="1", HF_TOKEN="hf_secret"))
         args = self.runs()[0]
         self.assertNotIn("HF_TOKEN", args)
+        self.assertIn("HF_HUB_OFFLINE=1", args)
         self.assertFalse(any(a.endswith(":/sglang-checkout/") for a in args), args)
         self.assertIn("pr_job-huggingface:/root/.cache/huggingface", args)
         self.assertIn("pr_job-sgl_eval:/root/.cache/sgl_eval", args)
@@ -164,6 +165,7 @@ class XeonContainerScriptsTest(unittest.TestCase):
         )
         args = self.runs()[0]
         self.assertIn("HF_TOKEN", args)
+        self.assertNotIn("HF_HUB_OFFLINE=1", args)
         self.assertIn(f"{self.tmp / 'ws'}:/sglang-checkout/", args)
         self.assertNotIn("hf_secret", json.dumps(self.calls()))
         self.assertFalse(self.overlay_root.exists())
