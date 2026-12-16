@@ -629,10 +629,10 @@ def _get_quant_config(
                     for key in quant_section[exclude_key]
                 ]
         config["packed_modules_mapping"] = packed_modules_mapping
-
-        if quant_method == "modelslim":
+        if getattr(quant_cls, "needs_hf_config_for_sidecar", False):
             config["hf_config"] = model_config.hf_config
-        elif quant_method.startswith("modelopt") and (
+
+        if quant_method.startswith("modelopt") and (
             config.get("producer", {}).get("name", "").startswith("modelopt")
         ):
             quant_algo = quant_section.get("quant_algo")
