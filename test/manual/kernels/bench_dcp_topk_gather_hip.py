@@ -78,8 +78,8 @@ def _run(
     from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
         TOPK,
         dcp_global_slots_hip,
-        dcp_topk_gather_hip,
     )
+    from sglang.kernels.ops.communication.dcp_topk_gather_hip import dcp_topk_gather_hip
     from sglang.srt.distributed.parallel_state import _aiter_capture_registered
     from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
         destroy_all_dcp_ll_comms_hip,

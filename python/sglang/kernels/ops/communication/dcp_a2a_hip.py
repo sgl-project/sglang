@@ -48,7 +48,7 @@ def preflight_dcp_a2a_hip() -> bool:
     try:
         from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
 
-        from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
+        from sglang.kernels.ops.communication.dcp_topk_gather_hip import (
             preload_dcp_topk_gather_hip,
         )
 

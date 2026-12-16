@@ -151,8 +151,8 @@ def _fused(logits, local, lens, table, rank: int, comm):
     from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
         TOPK,
         dcp_local_candidates_hip,
-        dcp_topk_gather_hip,
     )
+    from sglang.kernels.ops.communication.dcp_topk_gather_hip import dcp_topk_gather_hip
 
     rows = lens.shape[0]
     scores, positions = dcp_local_candidates_hip(logits, local, WORLD_SIZE, rank)
@@ -163,9 +163,9 @@ def _fused(logits, local, lens, table, rank: int, comm):
 
 
 def _run(rank: int, port: int) -> None:
-    from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
+    from sglang.kernels.ops.attention.dsa.dcp_topk_hip import TOPK
+    from sglang.kernels.ops.communication.dcp_topk_gather_hip import (
         GATHER_MAX_ROWS,
-        TOPK,
         supports_dcp_topk_gather_hip,
     )
     from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
@@ -327,10 +327,8 @@ class TestDcpTopkGatherHip(CustomTestCase):
 def _run_cu_masked(rank: int, port: int, use_stream_mask: bool) -> None:
     import ctypes
 
-    from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
-        TOPK,
-        _gather_module,
-    )
+    from sglang.kernels.ops.attention.dsa.dcp_topk_hip import TOPK
+    from sglang.kernels.ops.communication.dcp_topk_gather_hip import _gather_module
     from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
         _hip_runtime,
         destroy_all_dcp_ll_comms_hip,

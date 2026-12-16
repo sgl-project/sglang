@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 import torch.distributed as dist
 
-from sglang.kernels.ops.attention.dsa.dcp_a2a_hip import (
+from sglang.kernels.ops.communication.dcp_a2a_hip import (
     DATA_BYTES,
     NUM_BLOCKS,
     WORLD_SIZE,

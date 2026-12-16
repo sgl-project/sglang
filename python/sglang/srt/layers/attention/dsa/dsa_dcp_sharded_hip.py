@@ -13,9 +13,11 @@ from sglang.kernels.ops.attention.dsa.dcp_topk_hip import (
     _pack_candidates_kernel,
     dcp_global_slots_localized_hip,
     dcp_local_candidates_hip,
+    supports_dcp_topk_hip,
+)
+from sglang.kernels.ops.communication.dcp_topk_gather_hip import (
     dcp_topk_gather_hip,
     supports_dcp_topk_gather_hip,
-    supports_dcp_topk_hip,
 )
 from sglang.srt.runtime_context import get_parallel
 
