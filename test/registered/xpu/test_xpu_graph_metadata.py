@@ -27,6 +27,7 @@ from sglang.srt.layers.attention.xpu_backend import (
     XPUAttentionBackend,
     _check_tree_spec_compat,
     _decode_layer_shapes,
+    _tree_expand_entry_shapes,
     _tree_expand_scratch_layout,
 )
 from sglang.srt.layers.attention.xpu_tree_verify import (
@@ -478,43 +479,57 @@ class TestXPUGraphMetadata(CustomTestCase):
             )
             self.assertEqual(backend.forward_metadata.max_seq_len_k, 128)
 
-    def test_tree_graph_state_allocates_scratch_per_layer_kv_shape(self):
-        """topk > 1 graph state sizes its scratch from the layers' KV shapes,
-        never the pool's (hybrid linear-attention and routed pools have no
-        v_head_dim), one buffer per shape: sliding-window and full layers can
-        differ, and a capture must not allocate."""
-        page_size = 64
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
-        backend.attention_chunk_size = None
-        backend.use_sliding_window_kv_pool = False
-        backend.page_size = page_size
-        backend.max_kv_len = 1024
-        backend.max_num_pages = 1024 // page_size
-        backend.is_encoder_decoder = False
-        backend.device = "cpu"
-        backend.req_to_token = torch.zeros((4, 1024), dtype=torch.int32)
-        backend.topk = 2
-        backend.use_mla = False
-        backend.kv_cache_dtype = torch.bfloat16
-        backend._tree_expand_uses_scratch = True
-        backend._tree_expand_rows_per_req = 6
-        backend._tree_expand_width = 6
-        backend._tree_expand_scratch_width = 11
-        backend._tree_expand_scratch_page = 64
-        backend._tree_expand_graph_scratch = {}
+    def test_tree_expand_scratch_follows_layer_kv_shapes(self):
+        """topk > 1 scratch is sized from the layers' KV entry shapes, never the
+        pool's (hybrid linear-attention and routed pools have no v_head_dim):
+        one entry per distinct shape, as sliding-window and full layers can
+        differ, and each scratch page holds that shape's KV."""
+
+        # (num_kv_heads, head_dim, v_head_dim, sliding_window_size) per layer.
+        layer_shapes = ((2, 128, 96, 127), (1, 256, 256, -1), (2, 128, 96, 127))
+
+        class DummySwaModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList(
+                    RadixAttention(
+                        num_heads=8,
+                        head_dim=head_dim,
+                        v_head_dim=v_head_dim,
+                        scaling=1.0,
+                        num_kv_heads=num_kv_heads,
+                        layer_id=layer_id,
+                        sliding_window_size=window,
+                    )
+                    for layer_id, (num_kv_heads, head_dim, v_head_dim, window) in (
+                        enumerate(layer_shapes)
+                    )
+                )
+
+        # A runner with only the model: the shapes must not come from a pool.
+        model_runner = SimpleNamespace(model=DummySwaModel())
         shapes = (((2, 128), (2, 96)), ((1, 256), (1, 256)))
-        backend._tree_expand_entry_shapes = shapes
-        backend.token_to_kv_pool = SimpleNamespace()
+        self.assertEqual(_tree_expand_entry_shapes(model_runner, use_mla=False), shapes)
+        self.assertEqual(
+            _tree_expand_entry_shapes(model_runner, use_mla=True),
+            (((128,), None), ((256,), None)),
+        )
 
-        backend.init_cuda_graph_state(max_bs=2, max_num_tokens=12)
-
-        self.assertEqual(tuple(backend._tree_expand_graph_scratch), shapes)
-        for (k_shape, v_shape), (scratch_k, scratch_v, page_table) in zip(
-            shapes, backend._tree_expand_graph_scratch.values()
-        ):
-            self.assertEqual(tuple(scratch_k.shape), (12, page_size, *k_shape))
-            self.assertEqual(tuple(scratch_v.shape), (12, page_size, *v_shape))
-            self.assertEqual(tuple(page_table.shape), (12, 1))
+        page_size = 64
+        for k_shape, v_shape in shapes:
+            with self.subTest(k_shape=k_shape):
+                scratch_k, scratch_v, page_table = tree_expand_scratch_buffers(
+                    rows=12,
+                    width=11,
+                    k_shape=k_shape,
+                    v_shape=v_shape,
+                    dtype=torch.bfloat16,
+                    device="cpu",
+                    page=page_size,
+                )
+                self.assertEqual(tuple(scratch_k.shape), (12, page_size, *k_shape))
+                self.assertEqual(tuple(scratch_v.shape), (12, page_size, *v_shape))
+                self.assertEqual(tuple(page_table.shape), (12, 1))
 
     def test_tree_scratch_layout_without_a_tree(self):
         """A backend without a topk > 1 tree, whose width is None when
