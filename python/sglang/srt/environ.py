@@ -2119,6 +2119,14 @@ class Envs:
     # concurrent with the shared expert, joined right before the MegaMoE launch.
     # Same kernels and inputs, so bit-identical routes and outputs.
     SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM = EnvBool(False)
+    # With SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_STREAM: CUDA priority of that side stream
+    # (0 = the default; negative = higher, clamped to the device's range). The CTA
+    # scheduler then dispatches the routing front's kernels (top-k, pre-dispatch) ahead
+    # of the shared expert's pending CTAs (its down GEMM, launched early by
+    # SGLANG_OPT_ERGO_UP_RELU2_EARLY_TRIGGER), which otherwise hold them back until the
+    # up GEMM's CTAs retire. Captured into the CUDA graph's kernel nodes. Same kernels
+    # and inputs: bit-identical routes and outputs.
+    SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_PRIORITY = EnvInt(0)
 
     # ===================================================================
     # Top-k kernels

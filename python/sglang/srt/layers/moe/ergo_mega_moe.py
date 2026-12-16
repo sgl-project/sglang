@@ -54,6 +54,7 @@ _SMALL_M_FLAGS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M.get() | _GCMOE_FLAGS
 # Bit 128 mode 2 (LL broadcast) needs the LL region in the symmetric buffer
 _GCMOE_LL = bool(_SMALL_M_FLAGS & 128) and _GCMOE_FENCE_MODE == 2
 _SMALL_M_MAX_ROWS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS.get()
+_ROUTE_SIDE_PRIORITY = envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_PRIORITY.get()
 _small_m_configured = False
 # DeepGEMM patch 0003 (small-M bit 16, "mailbox_dispatch"): each rank pushes its
 # rows into the other ranks' mailboxes and builds its expert lists locally (no
@@ -410,7 +411,8 @@ class ErgoMegaMoeSideRoute:
         main = torch.cuda.current_stream(device)
         side = _ROUTE_SIDE_STREAMS.get(device)
         if side is None:
-            side = torch.cuda.Stream(device=device)
+            # SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_PRIORITY (0: the default priority).
+            side = torch.cuda.Stream(device=device, priority=_ROUTE_SIDE_PRIORITY)
             _ROUTE_SIDE_STREAMS[device] = side
         first = rank * rows_per_rank
         side.wait_stream(main)
