@@ -24,14 +24,6 @@ def plan_index_k_prefill_gather(
     return pages, block_table.to(device=device, dtype=torch.int32)
 
 
-def gather_index_k_prefill(key, pages, group):
-    # (page, token, 1, dim) -> (page, token, rank, dim). Flatten token
-    # and rank in that order to restore the request's original token order.
-    return group.all_gather(key.index_select(0, pages), dim=2).reshape(
-        -1, *key.shape[1:]
-    )
-
-
 def score_sharded_index_k(
     query: torch.Tensor,
     key: torch.Tensor,

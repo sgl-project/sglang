@@ -35,7 +35,6 @@ if is_npu():
     from sgl_kernel_npu.operators.rope import rotary_mul
 
     from sglang.srt.hardware_backend.npu.attention.dsa_index_k import (
-        gather_index_k_prefill,
         score_sharded_index_k,
     )
     from sglang.srt.hardware_backend.npu.utils import get_indexer_weight_stream
@@ -689,8 +688,10 @@ class DSANPUIndexerMixin:
                     parallel.dcp_group,
                 )
             pages, block_table = metadata.index_k_prefill_gather_plan
-            past_key_states = gather_index_k_prefill(
-                past_key_states, pages, parallel.dcp_group
+            local_keys = past_key_states.index_select(0, pages)
+            # Insert rank after the token axis to restore token order in each request.
+            past_key_states = parallel.dcp_group.all_gather(local_keys, dim=2).reshape(
+                -1, *past_key_states.shape[1:]
             )
         if self.num_init_tokens or self.num_local_tokens:
             return self._forward_npu_lsa_indexer(

@@ -122,16 +122,18 @@ def _backend(
 
 
 class TestForwardNpuDecode(CustomTestCase):
-    def _run(self, indexer, batch, backend, pool):
+    def _run(self, indexer, batch, backend, pool, **parallel_overrides):
         index_k = torch.zeros(_BS, 1, _TOPK, dtype=torch.int32)
         lightning = MagicMock(return_value=(index_k,))
+        parallel = dict(dcp_enabled=False, attn_dcp_size=1)
+        parallel.update(parallel_overrides)
         with (
             patch.object(dsa, "get_attn_backend", return_value=backend),
             patch.object(dsa, "get_token_to_kv_pool", return_value=pool),
             patch.object(
                 dsa,
                 "get_parallel",
-                return_value=SimpleNamespace(dcp_enabled=False, attn_dcp_size=1),
+                return_value=SimpleNamespace(**parallel),
             ),
             patch.object(dsa, "lightning_indexer", lightning, create=True),
         ):
@@ -188,6 +190,36 @@ class TestForwardNpuDecode(CustomTestCase):
         self.assertEqual(tuple(call["block_table"].shape), (2, 1))
         # Prefill derives the query lengths from the cumulative extend lens.
         self.assertEqual(call["actual_seq_lengths_query"].tolist(), [2, 5])
+
+    def test_prefill_interleaves_sharded_index_k(self):
+        pool = _Pool(torch.tensor([[8, 10, 12, 14], [0, 2, 4, 6]]).reshape(2, 4, 1, 1))
+        pool.shard_index_k = True
+        batch = _forward_batch(extend=True)
+        batch.seq_lens = torch.tensor([8, 8])
+        backend = _backend(seq_lens=batch.seq_lens)
+        block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+        backend.forward_metadata.index_k_prefill_gather_plan = (
+            torch.tensor([1, 0]),
+            block_table,
+        )
+        peer_keys = torch.arange(1, 16, 2).reshape(2, 4, 1, 1)
+        group = SimpleNamespace(
+            all_gather=lambda rows, dim: torch.cat((rows, peer_keys), dim=dim)
+        )
+
+        _, lightning = self._run(
+            _Indexer(),
+            batch,
+            backend,
+            pool,
+            dcp_enabled=True,
+            attn_dcp_size=2,
+            dcp_group=group,
+        )
+
+        call = lightning.call_args.kwargs
+        torch.testing.assert_close(call["key"], torch.arange(16).reshape(4, 4, 1, 1))
+        torch.testing.assert_close(call["block_table"], block_table)
 
 
 class TestForwardNpuDispatch(CustomTestCase):

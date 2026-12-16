@@ -92,22 +92,12 @@ class TestNpuDcpIndexK(unittest.TestCase):
         pool._load_index_cache_cpu_copy(saved, indices)
         torch.testing.assert_close(buffer, expected)
 
-    def test_prefill_interleaves_rank_rows_before_building_paged_keys(self):
+    def test_prefill_plans_local_pages_and_temporary_block_table(self):
         pages, block_table = dsa_index_k.plan_index_k_prefill_gather(
             torch.tensor([[2, 0], [3, 0]]), torch.tensor([11, 3]), 4, 2
         )
         self.assertEqual(pages.tolist(), [2, 0, 3])
         self.assertEqual(block_table.tolist(), [[0, 1, 2, 0], [4, 0, 0, 0]])
-        local_keys = torch.tensor(
-            [[8, 10, 12, 14], [-1, -1, -1, -1], [0, 2, 4, 6], [16, 18, 20, 22]]
-        ).reshape(4, 4, 1, 1)
-        peer_keys = torch.arange(1, 24, 2).reshape(3, 4, 1, 1)
-        group = SimpleNamespace(
-            all_gather=lambda rows, dim: torch.cat((rows, peer_keys), dim=dim)
-        )
-        gathered = dsa_index_k.gather_index_k_prefill(local_keys, pages, group)
-        self.assertEqual(gathered.shape, (6, 4, 1, 1))
-        self.assertEqual(gathered.flatten().tolist(), list(range(24)))
 
     def test_verify_preserves_fp32_scores_and_each_query_frontier(self):
         seq_lens = torch.tensor([1, 2], dtype=torch.int32)
