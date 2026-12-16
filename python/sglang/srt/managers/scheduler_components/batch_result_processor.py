@@ -28,6 +28,7 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.managers.auxiliary_output import CommittedTokens
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_MATCHED_TOKEN
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -75,10 +76,7 @@ if TYPE_CHECKING:
         RequestRetirer,
     )
     from sglang.srt.managers.tp_worker import BaseTpWorker
-    from sglang.srt.managers.utils import (
-        EmbeddingBatchResult,
-        GenerationBatchResult,
-    )
+    from sglang.srt.managers.utils import EmbeddingBatchResult
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
     from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
@@ -1139,10 +1137,17 @@ class SchedulerBatchResultProcessor:
     def process_batch_result_idle(
         self,
         batch: ScheduleBatch,
-        result: GenerationBatchResult,
+        result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
         if result.copy_done is not None:
             result.copy_done.synchronize()
+        # An idle (DP attention) forward still returns capture outputs; nothing
+        # finalizes them, and HiCache carry would wait for them forever.
+        if isinstance(result, GenerationBatchResult):
+            for output in (result.routed_experts_output, result.indexer_topk_output):
+                if output is not None:
+                    output.release()
+            result.routed_experts_output = result.indexer_topk_output = None
 
         self.output_streamer._stream_output_generation(
             batch.reqs, batch.return_logprob, is_idle_batch=True

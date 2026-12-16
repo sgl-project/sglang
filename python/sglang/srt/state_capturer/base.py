@@ -11,6 +11,7 @@ from sglang.srt.mem_cache.pool_host.common import (
     _cuda_host_unregister,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.utils import is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,26 @@ class TopkCaptureOutput:
     out_cache_loc: torch.Tensor
     topk: torch.Tensor
     host_cache: Optional[BaseHostCache]
+    # Lets HiCache carry defer backups of rows this output has not written yet;
+    # 0 when nothing waits on it (no host cache here, or released).
+    carry_output_id: int = 0
+
+    def __post_init__(self):
+        if self.host_cache is None:
+            return
+        if not self.carry_output_id:
+            self.carry_output_id = hicache_carry.register_output()
+        hicache_carry.track_output(self, self.carry_output_id)
+
+    def take_carry_output_id(self) -> int:
+        """Hand this output's carry id to the output that will write its rows."""
+        output_id, self.carry_output_id = self.carry_output_id, 0
+        hicache_carry.untrack_output(output_id)
+        return output_id
+
+    def release(self) -> None:
+        """For an output dropped without finalize(): it writes no rows."""
+        hicache_carry.release_output(self.take_carry_output_id())
 
     def map_device_tensors(self, fn):
         # Device-tensor fields only; caller injects the copy+safety primitive
@@ -122,6 +143,7 @@ class TopkCaptureOutput:
 
     def finalize(self):
         self.host_cache.buffer[self.out_cache_loc] = self.topk
+        hicache_carry.release_output(self.take_carry_output_id())
 
 
 class BaseTopkCapturer:
