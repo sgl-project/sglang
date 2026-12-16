@@ -1118,6 +1118,23 @@ def can_serve_block_fp8_as_mxfp8(
     return not resolve_block_fp8_mxfp8_backend().is_unsupported()
 
 
+def _uses_b12x_for_block_fp8_mxfp8(backend: Mxfp8DenseGemmBackend) -> bool:
+    return (
+        backend.is_flashinfer_cutlass()
+        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
+    )
+
+
+def block_fp8_mxfp8_k_alignment(backend: Mxfp8DenseGemmBackend) -> int:
+    """Minimum K alignment for serving a 32-wide-K ue8m0 block-fp8 linear via MXFP8.
+
+    On SM12x, FlashInfer's b12x kernel requires K % 128 == 0; falling back to
+    CUTLASS MXFP8 for K % 128 != 0 is 2-3x slower than keeping the layer on the
+    Triton block-FP8 kernel.
+    """
+    return 128 if _uses_b12x_for_block_fp8_mxfp8(backend) else 32
+
+
 def _b12x_or_cutlass_mxfp8_linear(input, weight, *args, **kwargs):
     # SM12x: b12x has small-M tiles and beats CUTLASS at every M, but needs
     # K % 128 == 0.
@@ -1129,10 +1146,7 @@ def _b12x_or_cutlass_mxfp8_linear(input, weight, *args, **kwargs):
 
 def dispatch_block_fp8_mxfp8_linear(backend: Mxfp8DenseGemmBackend) -> Callable:
     """The MXFP8 linear for a block-fp8 weight served as MXFP8."""
-    if (
-        backend.is_flashinfer_cutlass()
-        and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
-    ):
+    if _uses_b12x_for_block_fp8_mxfp8(backend):
         return _b12x_or_cutlass_mxfp8_linear
     if backend.is_flashinfer_cutlass():
         return partial(
