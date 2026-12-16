@@ -24,6 +24,20 @@ Scope and non-scope
   larger change (it has to reach into the linear layer's input quantization).
   We therefore ask for ``quant_dtype=None`` and hand ``o_proj`` the same BF16
   tensor it receives today.
+* **Short context only under CUDA-graph capture.** aiter's short-context kernel
+  takes the decode batch size as a compile-time constant, so each new batch
+  size is a Triton compile. Capture pays that at startup, once per captured
+  size. An eager decode step -- a batch above the captured sizes, or graphs
+  disabled -- would pay it on a live request, so it keeps the stock path. The
+  long-context kernel has no such constant and is used either way.
+
+Numerics
+--------
+The op rounds ``sigmoid(gate)`` to BF16 before the multiply, which is torch's
+``attn * torch.sigmoid(gate)`` and ``fused_sigmoid_mul(round_sigmoid=True)``.
+The stock HIP path calls ``fused_sigmoid_mul`` with ``round_sigmoid=False`` and
+multiplies by the FP32 sigmoid, so the two can differ by one BF16 step in an
+output element. That is the op's contract in aiter, not something chosen here.
 
 Availability
 ------------
@@ -51,6 +65,10 @@ _is_hip = is_hip()
 
 # The op's FP8 epilogue is deliberately not requested: see "Scope" above.
 _QUANT_DTYPE: Optional[torch.dtype] = None
+
+# Longest KV row aiter serves with its short-context kernel, the one that is
+# compiled per decode batch size (aiter's ``_SHORT_CONTEXT_MAX``).
+_SHORT_CONTEXT_MAX = 32768
 
 # ``None`` = not probed yet, ``False`` = unavailable in this aiter build.
 _OPS: Optional[object] = None
@@ -136,14 +154,18 @@ def fused_gated_decode_attention(
     Args:
         layer: the ``RadixAttention`` module of this full-attention layer.
         q, k, v: as they would be passed to ``layer(q, k, v, forward_batch)``.
-        gate: bf16 pre-sigmoid gate, ``[T, H * head_dim]`` or the
-            ``[T, H, head_dim]`` strided view the native prologue returns.
+        gate: ``[T, H * head_dim]`` bf16 pre-sigmoid gate, as the gfx950
+            prologues return it. Any other layout is declined, not copied.
         forward_batch: the current :class:`ForwardBatch`.
     """
     if not _is_hip or gate is None:
         return None
     if not forward_batch.forward_mode.is_decode():
         return None
+
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        get_is_capture_mode,
+    )
 
     ops = _load_ops()
     if ops is None:
@@ -189,16 +211,19 @@ def fused_gated_decode_attention(
         return None
     if metadata.kv_indices.dim() != 1:
         return None
+    # See "Short context only under CUDA-graph capture" in the module docstring.
+    # Capture mode covers the warmup runs too, so the compile happens there.
+    if backend.max_kv_len <= _SHORT_CONTEXT_MAX and not get_is_capture_mode():
+        _log_once(
+            "eager",
+            "paged_attention_output_gate: short-context decode outside "
+            "CUDA-graph capture keeps the unfused path",
+        )
+        return None
 
-    pool = backend.token_to_kv_pool
-    key_cache = pool.get_key_buffer(layer.layer_id)
-    value_cache = pool.get_value_buffer(layer.layer_id)
+    # Read through kv_layers, as AiterAttnBackend.forward_decode does.
+    key_cache, value_cache = backend.kv_layers.read(layer.layer_id).kv()
     query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
-    # The op takes the gate as [T, H * head_dim]. The fused prologue already
-    # returns that; the native and Triton prologues may hand over a
-    # [T, H, head_dim] view into the [Q || gate] split, which this flattens
-    # (a copy only when the view is strided).
-    gate = gate.reshape(gate.shape[0], -1)
 
     ok, reason = supported(query, key_cache, value_cache, gate, _QUANT_DTYPE)
     if not ok:

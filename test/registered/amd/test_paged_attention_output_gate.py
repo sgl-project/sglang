@@ -1,26 +1,29 @@
 """Qwen3-Next full-attention decode through aiter's fused
 ``paged_attention_output_gate_group_fp8_quant``.
 
-Two things are checked, and they fail for different reasons:
+Three things are checked, and they fail for different reasons:
 
 1. **The kernel computes the right thing.** A single-GPU comparison against an
    fp32 eager reference (dequantize the fp8 KV, softmax, multiply by
    ``sigmoid(gate)``) across both kernel bodies -- the short-context one and
-   the long-context one, which ``max_context > 32768`` selects.
+   the long-context one, which ``max_context > 32768`` selects. The gate's
+   rounding is checked against the stock HIP gate separately, on inputs where
+   the attention result is exact.
 
-2. **The in-tree caller declines instead of raising.** Every ineligible case
+2. **The in-tree caller writes the KV cache, then attends over it.** The caller
+   runs against an ``AiterAttnBackend`` holding a real KV cache and the real
+   write path. The current token's slot is preloaded with a sentinel, so a
+   missing, misplaced or late write changes the output. The cases where the
+   caller must stay out of the way are checked the same way: the cache is left
+   untouched.
+
+3. **The in-tree caller declines instead of raising.** Every ineligible case
    (prefill, no gate, a non-aiter backend, an aiter build without the op) must
    return ``None`` so ``Qwen3HybridAttentionDecoderLayer.self_attention`` runs
-   its existing three-launch path. A crash here would take down any
-   non-gfx950 deployment, so it is tested with stubs and runs on any machine,
-   GPU or not.
+   its existing path. A crash here would take down any non-gfx950 deployment,
+   so it is tested with stubs and runs on any machine, GPU or not.
 
-3. **The in-tree caller, end to end.** The caller is run against a stub
-   backend holding a real KV cache, so a rename in ``AiterAttnBackend`` or a
-   change in the gate layout the prologues hand over fails here rather than
-   on the first decode step of a server.
-
-Requires one gfx950 GPU for (1) and (3); skipped elsewhere. Both also skip on
+Requires one gfx950 GPU for (1) and (2); skipped elsewhere. Both also skip on
 Triton older than 3.9, where the aiter op declines by design and decode stays
 on the unfused path.
 
@@ -34,16 +37,16 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.layers.attention.aiter_paged_attention_output_gate import (
+    _SHORT_CONTEXT_MAX,
     fused_gated_decode_attention,
 )
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.mem_cache_utils import routed
 from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=120, suite="base-c-test-large-8-gpu-amd-mi35x")
 
 HEAD_DIM = 256
-# The op's own crossover between its two bodies, in context tokens.
-SHORT_CONTEXT_MAX = 32768
 
 
 def _is_gfx950() -> bool:
@@ -94,6 +97,26 @@ def _reference(
     return out * torch.sigmoid(gate.to(torch.float32))
 
 
+def _bf16_step(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """One BF16 step at the magnitude of the larger of two fp32 values."""
+    magnitude = torch.maximum(a.abs(), b.abs()).clamp_min(1.0e-30)
+    return torch.pow(2.0, torch.floor(torch.log2(magnitude)) - 7)
+
+
+class _ForwardMode:
+    def __init__(self, decode: bool):
+        self._decode = decode
+
+    def is_decode(self) -> bool:
+        return self._decode
+
+
+class _ForwardBatch:
+    def __init__(self, decode: bool = True, out_cache_loc=None):
+        self.forward_mode = _ForwardMode(decode)
+        self.out_cache_loc = out_cache_loc
+
+
 class TestPagedAttentionOutputGateKernel(CustomTestCase):
     @unittest.skipUnless(
         _is_gfx950() and _have_op(), "needs a gfx950 GPU and a recent aiter"
@@ -107,7 +130,7 @@ class TestPagedAttentionOutputGateKernel(CustomTestCase):
         torch.manual_seed(1234)
         device = torch.device("cuda", 0)
         # (heads, decode rows, context, max_context). The last column picks the
-        # kernel body; the final case is above SHORT_CONTEXT_MAX so the
+        # kernel body; the final case is above the 32768 crossover so the
         # long-context body is exercised with a real long context, not just a
         # large capacity hint.
         cases = [
@@ -187,109 +210,104 @@ class TestPagedAttentionOutputGateKernel(CustomTestCase):
     @unittest.skipUnless(
         _is_gfx950() and _have_op(), "needs a gfx950 GPU and a recent aiter"
     )
-    def test_caller_end_to_end(self):
-        """Run the in-tree caller against a stub backend with a real KV cache.
+    def test_gate_rounding_against_stock(self):
+        """The op rounds ``sigmoid(gate)`` to BF16 before the multiply; the
+        stock HIP gate multiplies by the FP32 sigmoid.
 
-        The backend is an ``AiterAttnBackend`` built without ``__init__`` and
-        given only the attributes the caller reads, so a renamed attribute
-        raises here. The gate is passed both flat and as the strided
-        ``[T, H, head_dim]`` view the native prologue returns; both must give
-        the same output, and it must match the fp32 reference.
+        Every row attends over a single KV token with unit scales, so the
+        attention result is that token's value exactly and only the gate's
+        rounding is left. The op must equal ``round_sigmoid=True`` and stay
+        within one BF16 step of the stock HIP call (``round_sigmoid=False``).
         """
-        from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
-        from sglang.srt.model_executor.forward_context import (
-            ForwardContext,
-            forward_context,
+        from aiter.ops.triton.attention.paged_attention_output_gate import (
+            paged_attention_output_gate_group_fp8_quant,
+            paged_attention_output_gate_supported,
         )
 
-        torch.manual_seed(4321)
+        from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+        torch.manual_seed(99)
         device = torch.device("cuda", 0)
-        heads, rows, context = 4, 6, 3000
-        lengths = [context - 11 * i for i in range(rows)]
-        total = sum(lengths)
-        pages = total + 64
+        heads, rows, pages = 4, 6, 64
+        one = torch.tensor([1.0], device=device)
+        # Values e4m3 holds exactly, so the cache adds no error of its own.
+        grid = torch.arange(-8, 9, device=device) * 0.25
         query = (torch.randn(rows, heads, HEAD_DIM, device=device) * 0.3).to(
             torch.bfloat16
         )
-        # [Q || gate] laid out per head, as qkv_proj produces it.
-        q_gate = torch.randn(rows, heads, 2 * HEAD_DIM, device=device).to(
-            torch.bfloat16
-        )
-        gate_view = q_gate[..., HEAD_DIM:]
-        self.assertFalse(gate_view.is_contiguous())
-        gate_flat = gate_view.reshape(rows, -1)
         key_cache = (torch.randn(pages, 1, HEAD_DIM, device=device) * 0.4).to(
             torch.float8_e4m3fn
         )
-        value_cache = (torch.randn(pages, 1, HEAD_DIM, device=device) * 0.4).to(
-            torch.float8_e4m3fn
-        )
-        kv_indptr = torch.zeros(rows + 1, dtype=torch.int32, device=device)
-        kv_indptr[1:] = torch.tensor(lengths, device=device).cumsum(0)
-        kv_indices = torch.randperm(pages, device=device)[:total].to(torch.int32)
-        k_scale = torch.tensor(0.7, device=device)
-        v_scale = torch.tensor(1.3, device=device)
+        kv_indptr = torch.arange(rows + 1, dtype=torch.int32, device=device)
+        kv_indices = torch.randperm(pages, device=device)[:rows].to(torch.int32)
 
-        kv_writes = []
-        backend = AiterAttnBackend.__new__(AiterAttnBackend)
-        backend.page_size = 1
-        backend.use_mla = False
-        backend.decode_uses_page_table = False
-        backend.max_kv_len = 8192
-        backend.k_scale = k_scale
-        backend.v_scale = v_scale
-        backend.forward_metadata = SimpleNamespace(
-            kv_indptr=kv_indptr, kv_indices=kv_indices
-        )
-        backend.token_to_kv_pool = SimpleNamespace(
-            get_key_buffer=lambda layer_id: key_cache,
-            get_value_buffer=lambda layer_id: value_cache,
-        )
-        backend.save_kv_cache = lambda layer, batch, k, v: kv_writes.append(
-            (tuple(k.shape), tuple(v.shape))
-        )
-        layer = SimpleNamespace(
-            layer_id=0,
-            tp_q_head_num=heads,
-            tp_k_head_num=1,
-            tp_v_head_num=1,
-            qk_head_dim=HEAD_DIM,
-            v_head_dim=HEAD_DIM,
-            k_scale=None,
-            v_scale=None,
-            scaling=HEAD_DIM**-0.5,
-        )
-        q = query.reshape(rows, -1)
-        k = torch.zeros(rows, HEAD_DIM, dtype=torch.bfloat16, device=device)
-        v = torch.zeros(rows, HEAD_DIM, dtype=torch.bfloat16, device=device)
+        def fused(value_cache, gate, max_context):
+            ok, reason = paged_attention_output_gate_supported(
+                query, key_cache, value_cache, gate, None
+            )
+            if not ok and _OLD_TRITON:
+                self.skipTest(f"op unsupported on this Triton: {reason}")
+            self.assertTrue(ok, reason)
+            out, _, _ = paged_attention_output_gate_group_fp8_quant(
+                query,
+                key_cache,
+                value_cache,
+                kv_indptr,
+                kv_indices,
+                gate,
+                scale=HEAD_DIM**-0.5,
+                max_context=max_context,
+                k_scale=one,
+                v_scale=one,
+                quant_dtype=None,
+            )
+            return out
 
-        outputs = []
-        with forward_context(ForwardContext(attn_backend=backend)):
-            for gate in (gate_flat, gate_view):
-                out = fused_gated_decode_attention(
-                    layer, q, k, v, gate, _ForwardBatch()
+        # One KV head serves every query head, so the attention result repeats.
+        def attention(value_cache):
+            token = value_cache[kv_indices.long(), 0, :].to(torch.float32)
+            return token.to(torch.bfloat16).repeat(1, heads)
+
+        for max_context in (8192, 65536):
+            with self.subTest(case="value 1.5, gate 0.5", max_context=max_context):
+                value_cache = torch.full((pages, 1, HEAD_DIM), 1.5, device=device).to(
+                    torch.float8_e4m3fn
                 )
-                if out is None and _OLD_TRITON:
-                    self.skipTest("op unsupported on this Triton")
-                self.assertIsNotNone(out, "the fused path declined")
-                outputs.append(out)
+                gate = torch.full(
+                    (rows, heads * HEAD_DIM), 0.5, dtype=torch.bfloat16, device=device
+                )
+                out = fused(value_cache, gate, max_context)
+                stock = fused_sigmoid_mul(attention(value_cache), gate)
+                # bf16(1.5 * bf16(sigmoid(0.5))) against bf16(1.5 * sigmoid(0.5)).
+                self.assertTrue(torch.all(out == 0.9296875).item())
+                self.assertTrue(torch.all(stock == 0.93359375).item())
 
-        # The KV write got k/v as [tokens, kv heads, head_dim], once per call.
-        self.assertEqual(kv_writes, [((rows, 1, HEAD_DIM),) * 2] * 2)
-        self.assertTrue(torch.equal(outputs[0], outputs[1]))
-        ref = _reference(
-            query,
-            key_cache,
-            value_cache,
-            kv_indptr,
-            kv_indices,
-            gate_flat,
-            k_scale,
-            v_scale,
-        )
-        err = (outputs[0].to(torch.float32) - ref).abs().max().item()
-        tol = 1.0e-2 * max(ref.abs().max().item(), 1.0e-3)
-        self.assertLess(err, tol, f"max abs error {err} >= {tol}")
+            with self.subTest(case="random gates", max_context=max_context):
+                value_cache = grid[
+                    torch.randint(len(grid), (pages, 1, HEAD_DIM), device=device)
+                ].to(torch.float8_e4m3fn)
+                gate = (torch.randn(rows, heads * HEAD_DIM, device=device) * 2).to(
+                    torch.bfloat16
+                )
+                out = fused(value_cache, gate, max_context).to(torch.float32)
+                attn = attention(value_cache)
+                rounded = fused_sigmoid_mul(attn, gate, round_sigmoid=True)
+                stock = fused_sigmoid_mul(attn, gate).to(torch.float32)
+                mismatch = (out != rounded.to(torch.float32)).float().mean().item()
+                self.assertLess(mismatch, 1.0e-3, "differs from round_sigmoid=True")
+                steps = ((out - stock).abs() / _bf16_step(out, stock)).max().item()
+                self.assertLessEqual(steps, 1.0, "more than one BF16 step from stock")
+
+    @unittest.skipUnless(_have_op(), "needs the aiter op")
+    def test_short_context_threshold_matches_aiter(self):
+        """The caller keeps eager short-context decode on the stock path, and
+        decides "short" with its own copy of aiter's crossover."""
+        import aiter.ops.triton.attention.paged_attention_output_gate as op
+
+        crossover = getattr(op, "_SHORT_CONTEXT_MAX", None)
+        if crossover is None:
+            self.skipTest("this aiter does not expose its crossover")
+        self.assertEqual(_SHORT_CONTEXT_MAX, crossover)
 
     @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
     def test_backend_exposes_save_kv_cache(self):
@@ -304,17 +322,199 @@ class TestPagedAttentionOutputGateKernel(CustomTestCase):
         self.assertTrue(callable(getattr(AiterAttnBackend, "save_kv_cache", None)))
 
 
-class _ForwardMode:
-    def __init__(self, decode: bool):
-        self._decode = decode
+@unittest.skipUnless(
+    _is_gfx950() and _have_op(), "needs a gfx950 GPU and a recent aiter"
+)
+class TestPagedAttentionOutputGateCaller(CustomTestCase):
+    """The caller against a real KV cache and the backend's real KV write."""
 
-    def is_decode(self) -> bool:
-        return self._decode
+    def _case(self, max_kv_len: int):
+        """A decode step whose current token is the last slot of each row.
 
+        Those slots hold a sentinel until the caller writes them, and one row
+        is a single token, so its output is that write and nothing else. The
+        current K/V are exact in e4m3 after the scale, which makes the expected
+        cache exact too.
+        """
+        from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
+        from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
 
-class _ForwardBatch:
-    def __init__(self, decode: bool = True):
-        self.forward_mode = _ForwardMode(decode)
+        torch.manual_seed(4321)
+        device = torch.device("cuda", 0)
+        heads = 4
+        lengths = [1, 37, 512, 3000]
+        rows, total = len(lengths), sum(lengths)
+        pages = total + 64
+        k_scale = torch.tensor([0.5], device=device)
+        v_scale = torch.tensor([2.0], device=device)
+
+        key_cache = (torch.randn(pages, 1, HEAD_DIM, device=device) * 0.4).to(fp8_dtype)
+        value_cache = (torch.randn(pages, 1, HEAD_DIM, device=device) * 0.4).to(
+            fp8_dtype
+        )
+        kv_indptr = torch.zeros(rows + 1, dtype=torch.int32, device=device)
+        kv_indptr[1:] = torch.tensor(lengths, device=device).cumsum(0)
+        # Scattered slots, as a real paged cache hands them over.
+        kv_indices = torch.randperm(pages, device=device)[:total].to(torch.int32)
+        out_cache_loc = kv_indices[(kv_indptr[1:] - 1).long()].long()
+        sentinel = torch.full((rows, HEAD_DIM), 3.0, device=device)
+        key_cache[out_cache_loc, 0] = sentinel.to(fp8_dtype)
+        value_cache[out_cache_loc, 0] = (-sentinel).to(fp8_dtype)
+
+        grid = torch.arange(-8, 9, device=device) * 0.25
+        k = (grid[torch.randint(len(grid), (rows, HEAD_DIM), device=device)] * 0.5).to(
+            torch.bfloat16
+        )
+        v = (grid[torch.randint(len(grid), (rows, HEAD_DIM), device=device)] * 2.0).to(
+            torch.bfloat16
+        )
+        expected_key = key_cache.clone()
+        expected_value = value_cache.clone()
+        expected_key[out_cache_loc, 0] = (k.float() / k_scale).to(fp8_dtype)
+        expected_value[out_cache_loc, 0] = (v.float() / v_scale).to(fp8_dtype)
+
+        class _Pool:
+            def get_kv_buffer(self, layer_id):
+                return key_cache, value_cache
+
+        backend = AiterAttnBackend.__new__(AiterAttnBackend)
+        backend.kv_cache_dtype = fp8_dtype
+        backend.k_scale = k_scale
+        backend.v_scale = v_scale
+        backend.kv_cache_is_vectorized_5d = False
+        backend.use_triton_unified_attention = False
+        backend.use_sliding_window_kv_pool = False
+        backend.use_mla = False
+        backend.page_size = 1
+        backend.decode_uses_page_table = False
+        backend.max_kv_len = max_kv_len
+        backend.forward_metadata = SimpleNamespace(
+            kv_indptr=kv_indptr, kv_indices=kv_indices, swa_out_cache_loc=None
+        )
+        backend.token_to_kv_pool = routed(_Pool())
+        layer = SimpleNamespace(
+            layer_id=0,
+            tp_q_head_num=heads,
+            tp_k_head_num=1,
+            tp_v_head_num=1,
+            qk_head_dim=HEAD_DIM,
+            v_head_dim=HEAD_DIM,
+            k_scale=None,
+            v_scale=None,
+            scaling=HEAD_DIM**-0.5,
+        )
+        query = (torch.randn(rows, heads, HEAD_DIM, device=device) * 0.3).to(
+            torch.bfloat16
+        )
+        # [Q || gate] laid out per head, as qkv_proj produces it.
+        q_gate = torch.randn(rows, heads, 2 * HEAD_DIM, device=device).to(
+            torch.bfloat16
+        )
+        return SimpleNamespace(
+            backend=backend,
+            layer=layer,
+            batch=_ForwardBatch(out_cache_loc=out_cache_loc),
+            query=query,
+            k=k,
+            v=v,
+            gate_view=q_gate[..., HEAD_DIM:],
+            gate=q_gate[..., HEAD_DIM:].reshape(rows, -1),
+            key_cache=key_cache,
+            value_cache=value_cache,
+            before=(key_cache.clone(), value_cache.clone()),
+            expected=(expected_key, expected_value),
+            kv_indptr=kv_indptr,
+            kv_indices=kv_indices,
+            k_scale=k_scale,
+            v_scale=v_scale,
+        )
+
+    def _call(self, case, gate):
+        from sglang.srt.model_executor.forward_context import (
+            ForwardContext,
+            forward_context,
+        )
+
+        with forward_context(ForwardContext(attn_backend=case.backend)):
+            return fused_gated_decode_attention(
+                case.layer,
+                case.query.reshape(case.query.shape[0], -1),
+                case.k,
+                case.v,
+                gate,
+                case.batch,
+            )
+
+    def _assert_cache(self, case, expected):
+        for name, got, want in (
+            ("key", case.key_cache, expected[0]),
+            ("value", case.value_cache, expected[1]),
+        ):
+            self.assertTrue(
+                torch.equal(got.view(torch.uint8), want.view(torch.uint8)),
+                f"{name} cache differs from the expected contents",
+            )
+
+    def _assert_fused(self, case, out):
+        if out is None and _OLD_TRITON:
+            self.skipTest("op unsupported on this Triton")
+        self.assertIsNotNone(out, "the fused path declined")
+        # Exactly the current-token slots changed, to exactly the new K/V.
+        self._assert_cache(case, case.expected)
+        ref = _reference(
+            case.query,
+            case.expected[0],
+            case.expected[1],
+            case.kv_indptr,
+            case.kv_indices,
+            case.gate,
+            case.k_scale,
+            case.v_scale,
+        )
+        err = (out.to(torch.float32) - ref).abs().max().item()
+        tol = 1.0e-2 * max(ref.abs().max().item(), 1.0e-3)
+        self.assertLess(err, tol, f"max abs error {err} >= {tol}")
+
+    def test_short_context_under_capture(self):
+        """Capture mode is where a short-context deployment uses the fused
+        path: the warmup runs before each graph capture, and the capture."""
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            model_capture_mode,
+        )
+
+        case = self._case(max_kv_len=8193)
+        with model_capture_mode():
+            out = self._call(case, case.gate)
+        self._assert_fused(case, out)
+
+    def test_long_context_eager(self):
+        """The long-context kernel is not compiled per batch size, so it is
+        used outside capture as well."""
+        case = self._case(max_kv_len=65537)
+        self._assert_fused(case, self._call(case, case.gate))
+
+    def test_short_context_eager_keeps_stock_path(self):
+        """An eager short-context step would compile the kernel for its batch
+        size while the request waits. The caller declines and writes nothing:
+        the stock path owns the KV write then."""
+        case = self._case(max_kv_len=8193)
+        self.assertIsNone(self._call(case, case.gate))
+        self._assert_cache(case, case.before)
+
+    def test_strided_gate_declines_without_copying(self):
+        """The native prologue's gate is a strided view into ``[Q || gate]``.
+        The caller declines it instead of flattening it: no allocation, and no
+        KV write."""
+        case = self._case(max_kv_len=65537)
+        self.assertFalse(case.gate_view.is_contiguous())
+        # Once before measuring, so one-time imports are out of the count.
+        self.assertIsNone(self._call(case, case.gate_view))
+        allocations = torch.cuda.memory_stats(0)["allocation.all.allocated"]
+        self.assertIsNone(self._call(case, case.gate_view))
+        self.assertEqual(
+            torch.cuda.memory_stats(0)["allocation.all.allocated"], allocations
+        )
+        self._assert_cache(case, case.before)
 
 
 class TestPagedAttentionOutputGateFallback(CustomTestCase):
@@ -371,8 +571,8 @@ class TestPagedAttentionOutputGateFallback(CustomTestCase):
         """An AiterAttnBackend that reaches the metadata checks.
 
         Built without __init__, which needs a live ModelRunner. Only the fields
-        the op reads before its metadata checks are set; anything later would
-        raise, so a test that passes proves the op declined before them.
+        the caller reads before it touches the KV cache are set; anything later
+        would raise, so a test that passes proves the caller declined first.
         """
         from sglang.srt.layers.attention.aiter_backend import AiterAttnBackend
 
@@ -380,6 +580,7 @@ class TestPagedAttentionOutputGateFallback(CustomTestCase):
         backend.page_size = 1
         backend.use_mla = False
         backend.decode_uses_page_table = page_table
+        backend.max_kv_len = 8193
         shape = (4,) if kv_indices_dim == 1 else (2, 4)
         backend.forward_metadata = SimpleNamespace(
             kv_indptr=torch.zeros(3, dtype=torch.int32),
@@ -412,6 +613,13 @@ class TestPagedAttentionOutputGateFallback(CustomTestCase):
         """Second line of defence: a 2-D kv_indices declines even if a future
         mode builds one without setting decode_uses_page_table."""
         backend = self._aiter_backend_stub(page_table=False, kv_indices_dim=2)
+        self.assertIsNone(self._decline_with(backend))
+
+    @unittest.skipUnless(_have_op(), "needs the aiter op and the ROCm backend")
+    def test_short_context_outside_capture(self):
+        """Eager short-context decode declines before it reads the KV cache:
+        the stub has no pool, so reaching it would raise."""
+        backend = self._aiter_backend_stub(page_table=False, kv_indices_dim=1)
         self.assertIsNone(self._decline_with(backend))
 
 

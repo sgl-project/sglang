@@ -98,6 +98,8 @@ _use_aiter = use_aiter()
 _use_fused_prologue = _use_aiter and is_gfx95_supported()
 # The Triton prologue (qk_gemma_norm_rope) is validated on gfx950 only.
 _use_triton_prologue = _is_hip and is_gfx95_supported()
+# The fused decode attention + output gate is a gfx950-only aiter op as well.
+_use_fused_output_gate = _use_aiter and is_gfx95_supported()
 _is_amx_available = cpu_has_amx_support()
 
 
@@ -1016,11 +1018,12 @@ class Qwen3HybridAttentionDecoderLayer(nn.Module):
             )
 
         attn_output = None
-        if self.attn_output_gate and _is_hip:
+        if self.attn_output_gate and _use_fused_output_gate:
             # gfx950 + aiter backend + decode only: a single kernel does the
             # paged attention and the sigmoid gate together. It returns None --
             # and never raises -- whenever it does not apply, in which case the
-            # block below runs exactly as it does without it. CUDA is untouched.
+            # block below runs exactly as it does without it. CUDA and other HIP
+            # devices never enter it.
             from sglang.srt.layers.attention.aiter_paged_attention_output_gate import (
                 fused_gated_decode_attention,
             )
