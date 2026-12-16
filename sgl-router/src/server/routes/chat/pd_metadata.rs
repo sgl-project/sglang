@@ -50,7 +50,7 @@ impl PrefillMetadata {
     }
 
     pub(super) fn merge(self, prefill_body: &[u8], decode_body: &[u8]) -> Option<Vec<u8>> {
-        let prefill: Value = serde_json::from_slice(prefill_body).ok()?;
+        let mut prefill: Value = serde_json::from_slice(prefill_body).ok()?;
         let mut decode: Value = serde_json::from_slice(decode_body).ok()?;
         let mut changed = false;
         if self.input_logprobs {
@@ -61,6 +61,21 @@ impl PrefillMetadata {
             ) {
                 d.splice(0..0, p.iter().cloned());
                 changed = true;
+            }
+
+            // Prompt top-k rows belong to prefill. Decode can omit them or emit
+            // empty placeholders. Move the full representation together, including
+            // weights, flat/b64 data, shape, null prefix and dtype fields.
+            if let (Some(prompt), Some(output)) = (
+                prefill.get_mut("meta_info").and_then(Value::as_object_mut),
+                decode.get_mut("meta_info").and_then(Value::as_object_mut),
+            ) {
+                for (key, value) in prompt {
+                    if key == "input_top_logprobs" || key.starts_with("input_top_logprobs_") {
+                        output.insert(key.clone(), value.take());
+                        changed = true;
+                    }
+                }
             }
         }
         if let Some(start) = self.routed_experts_start {
@@ -162,6 +177,75 @@ fn merge_experts(prefill: &Value, decode: &mut Value, start: i64, layout: Layout
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn buffered_generate_retains_prompt_top_k_and_decode_outputs() {
+        let flags = PrefillMetadata {
+            input_logprobs: true,
+            ..Default::default()
+        };
+        let prompt = json!({
+            "input_token_logprobs": [null, [-0.4, 7, null]],
+            "input_top_logprobs": [null, [[-0.4, 7, null]]],
+            "input_top_logprobs_weights": [null, [1.0]],
+        });
+        for mut meta in [
+            json!({"input_token_logprobs": []}),
+            json!({"input_token_logprobs": [], "input_top_logprobs": []}),
+        ] {
+            let output = json!([[[-0.8, 3, null]]]);
+            meta["output_top_logprobs"] = output.clone();
+            let mut p = prompt.clone();
+            p["output_top_logprobs"] = json!([]);
+            let prefill = json!({"meta_info": p}).to_string();
+            let decode = json!({"meta_info": meta}).to_string();
+            let merged = flags.merge(prefill.as_bytes(), decode.as_bytes()).unwrap();
+            let mut expected = prompt.clone();
+            expected["output_top_logprobs"] = output;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&merged).unwrap(),
+                json!({"meta_info": expected})
+            );
+            assert!(PrefillMetadata::default()
+                .merge(prefill.as_bytes(), decode.as_bytes())
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn buffered_generate_keeps_flat_prompt_top_k_fields_together() {
+        let flags = PrefillMetadata {
+            input_logprobs: true,
+            ..Default::default()
+        };
+        for prompt in [
+            json!({
+                "input_top_logprobs_val_flat": [-0.5],
+                "input_top_logprobs_idx_flat": [7],
+                "input_top_logprobs_shape": [1, 1],
+                "input_top_logprobs_null_prefix": 1,
+                "input_top_logprobs_weights_flat": [1.0],
+            }),
+            json!({
+                "input_top_logprobs_val_flat_b64": "AAAAvw==",
+                "input_top_logprobs_idx_flat_b64": "BwAAAA==",
+                "input_top_logprobs_val_flat_b64_dtype": "float32",
+                "input_top_logprobs_idx_flat_b64_dtype": "int32",
+                "input_top_logprobs_shape": [1, 1],
+                "input_top_logprobs_null_prefix": 1,
+            }),
+        ] {
+            let prefill = json!({"meta_info": prompt});
+            let decode = json!({"meta_info": {"input_top_logprobs_shape": [0, 1]}});
+            let merged = flags
+                .merge(
+                    &serde_json::to_vec(&prefill).unwrap(),
+                    &serde_json::to_vec(&decode).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&merged).unwrap(), prefill);
+        }
+    }
 
     #[test]
     fn leaves_decode_metadata_intact_if_rows_cannot_be_paired() {
