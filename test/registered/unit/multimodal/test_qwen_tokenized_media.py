@@ -492,8 +492,9 @@ class TestQwenTokenizedMedia(CustomTestCase):
         )
 
     def test_image_artifacts_without_a_cache_match_the_full_processor_call(self):
-        """Qwen3-VL and Qwen3.5 compose image requests from artifacts without a
-        cache, never through the whole-prompt call, and equal its output."""
+        """Every model type that does not opt out composes image requests from
+        artifacts without a cache, never through the whole-prompt call, and equals
+        its output."""
         hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
         reset_context()
         self.addCleanup(reset_context)
@@ -511,8 +512,13 @@ class TestQwenTokenizedMedia(CustomTestCase):
         images = [Image.new("RGB", (64, 64), (9, 99, 199)), Image.new("RGB", (64, 128))]
         for model_type, architecture in (
             ("qwen3_vl", "Qwen3VLForConditionalGeneration"),
+            ("qwen3_vl_moe", "Qwen3VLMoeForConditionalGeneration"),
             ("qwen3_5", "Qwen3_5ForConditionalGeneration"),
             ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
+            ("qwen4_exp", "Qwen4ExpForConditionalGeneration"),
+            ("intern_s2_preview", "InternS2PreviewForConditionalGeneration"),
+            ("interns2_mobius", "InternS2MobiusForConditionalGeneration"),
+            ("cosmos3_omni", "Cosmos3ForConditionalGeneration"),
         ):
             with self.subTest(model_type=model_type):
                 config = _qwen3_vl_config()
