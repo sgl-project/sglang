@@ -263,6 +263,7 @@ class TestMooncakePrefetch(CustomTestCase):
         linker.load_mode = "prefetch"
         linker.staging = None
         linker.num_layers = 2
+        linker.page_size = 2
         linker.layer_done_counter = LayerWiseLoadCounter(2)
         linker.gc_frozen = True
         linker.pending_loads, linker.broadcast_loads = {}, {}
