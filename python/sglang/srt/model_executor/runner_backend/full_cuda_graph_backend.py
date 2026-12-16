@@ -27,6 +27,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
+from sglang.srt.model_executor.runner_backend import q38_ab
 from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
     BaseCudaGraphBackend,
 )
@@ -150,6 +151,21 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
+        arms = q38_ab.capture_arms(self._cuda_graph_runner, shape_key)
+        if arms is None:
+            return self._capture_one(shape_key, forward_fn, post_warmup_hook)
+        # q38_ab: one graph per arm, each warmed and captured with that arm's env applied
+        for i, key in arms:
+            q38_ab.apply(i)
+            self._capture_one(key, forward_fn, post_warmup_hook)
+        q38_ab.apply(0)
+
+    def _capture_one(
+        self,
+        shape_key: ShapeKey,
+        forward_fn: Callable[[], Any],
+        post_warmup_hook: Optional[Callable[[], None]] = None,
+    ) -> None:
         # When per-bs capture traces are enabled (--enable-profile-cuda-graph +
         # SGLANG_GRAPH_BATCH_CAPTURE), the runner created a scheduled
         # torch profiler (wait=2, active=1) and exposed it as _profiler. We step()
@@ -240,6 +256,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
+        shape_key = q38_ab.replay_key(shape_key, self._graphs)
         with graph_pool_replay_scope():
             self._graphs[shape_key].replay()
         return self._outputs[shape_key]

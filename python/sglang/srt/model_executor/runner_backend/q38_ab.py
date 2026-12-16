@@ -1,0 +1,302 @@
+"""One-boot decode A/B (TOOLS5; BOOT3 design, depstack/README.md §4). Off unless SGLANG_Q38_AB_ARMS is set.
+
+SGLANG_Q38_AB_ARMS: JSON list of env overlays on the boot env, one per arm (a null value unsets the key). Every
+decode-phase graph (target verify, draft, draft extend) is captured once per arm with that arm's overlay applied, and
+stored under ShapeKey.ab = arm (FullCudaGraphBackend); runners keep building ab = 0 keys and the backend maps them.
+The arm of a decode round follows SGLANG_Q38_AB_BLOCK rounds per block in A B .. B A order, counted per rank at the
+target-verify load, so all DP ranks switch on the same round with no signal. SGLANG_Q38_AB_PIN_FILE (node-local)
+holding an arm index pins that arm. Each block logs `Q38_AB_BLOCK arm= bs= rounds= ms=` (mean round period from the
+CPU tick clock, the first SGLANG_Q38_AB_SKIP rounds after a switch left out). Only keys in KEYS may be toggled.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+import time
+from dataclasses import replace
+
+logger = logging.getLogger(__name__)
+
+_ARMS = [dict(a) for a in json.loads(os.environ.get("SGLANG_Q38_AB_ARMS") or "[]")]
+ACTIVE = bool(_ARMS)
+BLOCK = int(os.environ.get("SGLANG_Q38_AB_BLOCK") or 40)
+SKIP = int(os.environ.get("SGLANG_Q38_AB_SKIP") or 4)
+_PIN = os.environ.get("SGLANG_Q38_AB_PIN_FILE", "")
+_SEQ = list(range(len(_ARMS))) + list(reversed(range(len(_ARMS))))
+_BOOT: dict = {}  # boot values of the toggled keys, read at the first capture (after any env-default hooks)
+_GAP_S = 0.25  # a longer tick gap is idle time, not a round: it closes the block
+
+
+def _b(default="0"):
+    return lambda v: (default if v is None else v) == "1"
+
+
+def _rows(v):
+    return tuple(int(x) for x in ((v if v is not None else "") or "17-48").split("-"))
+
+
+# env key -> [(module, attribute, parser of the raw value)]: each parser repeats the module's own import-time expression;
+# prepare() checks that at the boot env before any capture.
+_PX = "sglang.kernels.ops.attention.q38_gdn_front.promote_x"
+_MR = "sglang.kernels.ops.gemm.mid_rows"
+_HC = "sglang.srt.layers.q38_dp.hc_tm64"
+_S1 = "sglang.srt.layers.attention.qsa.qsaf_stage1"
+_QI = "sglang.srt.layers.attention.qsa.qsa_indexer"
+_EPI = "SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE"
+_HF = "sglang.srt.layers.q38_dp.hc_fold"
+_TF = f"{_MR}.hc_decode_tc_first"
+_FD = "sglang.srt.layers.quantization.q38_fp8d"
+
+
+def _fold(v):
+    return sys.modules.get(_HF) if v == "1" else None
+
+
+def _fold_rows(v):
+    return tuple(int(x) for x in ("17:96" if v is None else v).split(":"))
+
+
+KEYS = {
+    _EPI: [(_PX, "GDN_VERIFY_CONV_EPILOGUE", _b()), ("sglang.srt.models.qwen3_5", "_GDN_VERIFY_CONV_EPILOGUE", _b()),
+           ("sglang.srt.layers.attention.hybrid_linear_attn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b()),
+           ("sglang.srt.layers.attention.linear.gdn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b())],
+    "SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS": [(_PX, "_MIN_ROWS", lambda v: _rows(v)[0]),
+                                            (_PX, "_MAX_ROWS", lambda v: _rows(v)[1])],
+    "SGLANG_Q38_GDN_CONV_EPI_FAST": [(f"{_MR}.mid_rows_mm", "CONV_EPI_FAST", _b())],
+    "SGLANG_Q38_HC_UP_W64": [(_HC, "UP_W64", _b())],
+    "SGLANG_Q38_HC_K3": [(_HC, "K3", _b())],
+    "SGLANG_Q38_HC_MIDW": [(_HC, "MIDW", _b())],
+    "SGLANG_Q38_HC_MIDW_T64": [(_HC, "MIDW_T64", _b())],
+    "SGLANG_Q38_HC_INJ2": [("sglang.kernels.ops.gemm.hc_mix_splitk", "_INJ2", _b())],
+    "SGLANG_Q38_QSAF_TRT_BLKSEL": [("sglang.srt.layers.attention.qsa.pool_union_ws_sm103", "_BLKSEL",
+                                    lambda v: int(("0" if v is None else v) or 0))],
+    "SGLANG_Q38_QSAF_STAGE1": [(_QI, "_QSAF_STAGE1", _b()), (_S1, "ENABLED", _b())],
+    "SGLANG_Q38_QSAF_STAGE1_REQ": [(_QI, "_QSAF_STAGE1_REQ", lambda v: tuple(
+        int(x) for x in ((v if v is not None else "") or "0-1048576").split("-")))],
+    "SGLANG_Q38_QSAF_STAGE1_KC_MULT": [(_S1, "KC_MULT", lambda v: float(("3" if v is None else v) or 3))],
+    "SGLANG_Q38_QSAF_STAGE1_STATS": [(_S1, "STATS", _b())],
+    "SGLANG_Q38_QSAF_STAGE1_MIN_REQUESTS": [(_S1, "MIN_REQUESTS", lambda v: int(("13" if v is None else v) or 13))],
+    "SGLANG_Q38_QSAF_STAGE1_MAX_REQUESTS": [(_S1, "MAX_REQUESTS", lambda v: int(("64" if v is None else v) or 64))],
+    "SGLANG_Q38_MID_ROWS_ROUTER": [(_MR, "_MID_ROUTER", _b())],
+    "SGLANG_Q38_MID_ROWS_ROUTER_MAX_ROWS": [(_MR, "MID_ROUTER_MAX_ROWS", lambda v: int("256" if v is None else v))],
+    "SGLANG_Q38_MID_ROWS_ROUTER_NS": [(_MR, "_MID_ROUTER_NS", lambda v: tuple(
+        int(x) for x in ("512,640" if v is None else v).split(",")))],
+    "SGLANG_Q38_MID_ROWS_ROUTER_RT": [(_MR, "_MID_ROUTER_RT", lambda v: int("0" if v is None else v))],
+    "SGLANG_Q38_MID_ROWS_OUT_KS8": [],  # _OUT table: _ks8() below
+    "SGLANG_Q38_SHARED_EXPERT_FIRST": [("sglang.srt.models.qwen2_moe", "_SHARED_EXPERT_FIRST", _b()),
+                                       ("sglang.srt.layers.q38_dp.packed_moe", "SHARED_FIRST", _b())],
+    "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": [("sglang.srt.layers.q38_dp.head_shard_peer", "_DIE_LOCAL", _b())],
+    # L49 fold (HC3 L49R): the call sites test their module-level _HC_FOLD handle
+    "SGLANG_Q38_HC_OUT_PROJ_FOLD": [("sglang.srt.models.qwen4_exp", "_HC_FOLD", _fold),
+                                    ("sglang.srt.layers.quantization.unquant", "_HC_FOLD", _fold)],
+    "SGLANG_Q38_HC_OUT_PROJ_FOLD_ROWS": [(_HF, "LO", lambda v: _fold_rows(v)[0]), (_HF, "HI", lambda v: _fold_rows(v)[1])],
+    "SGLANG_Q38_HC_FOLD_L49R": [(_HF, "_L49R", _b())],
+    "SGLANG_Q38_HC_FOLD_EPI_PRE": [(f"{_MR}.mid_rows_mm", "INJ_PRE", _b())],
+    "SGLANG_Q38_HC_SS_PUSH_LANES": [(_TF, "SS_PUSH_LANES", lambda v: int("1" if v is None else v))],
+    "SGLANG_Q38_HC_SS_PUSH_TMA": [(_TF, "SS_PUSH_TMA", _b())],
+    "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
+    # EAGER1 / EAGER2 (as in the depstack ds10 tree 62536d6d4aa): module constants read per call
+    "SGLANG_Q38_EAGER_EH": [("sglang.srt.speculative.eagle_worker_v2", "_EAGER_EH", _b())],
+    "SGLANG_Q38_EAGER_H2D": [("sglang.srt.speculative.eagle_utils", "_EAGER_H2D", _b())],
+    "SGLANG_Q38_EAGER2_R1": [("sglang.kernels.ops.speculative.eager2_prep", "R1", _b())],
+    "SGLANG_Q38_EAGER2_R3": [("sglang.kernels.ops.speculative.eager2_prep", "R3", _b())],
+    # LLK2 QSA KV prestore (qwen4_exp reads it per call; get_bool_env_var semantics)
+    "SGLANG_QSA_QPF_KV_PRESTORE": [("sglang.srt.models.qwen4_exp", "_Q38_QSA_KV_PRESTORE",
+                                    lambda v: (v or "false").lower() in ("true", "1"))],
+    # LLMK1 GDN front split-K: q38_mkgdn_front reads os.environ per call; its compile key holds split and stages
+    "SGLANG_Q38_GDN_FRONT_SPLITK": [],
+    "SGLANG_Q38_GDN_FRONT_SPLITK_TP1": [],
+    "SGLANG_Q38_GDN_FRONT_SPLITK_MIN_ROWS": [],
+    "SGLANG_Q38_GDN_FRONT_SPLITK_STAGES": [],
+    # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
+    "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],
+    "SGLANG_Q38_MTP_FC_ROUTE": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_FC_ROUTE", _b())],
+    # LLQSA1 QK1: route_for reads _QKV_T32 per call (TP1 attn_qkv warp route, output tile 16 -> 32, same bits)
+    "SGLANG_Q38_QKV_T32": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "_QKV_T32", _b())],
+    # LLQSA1 SP1: qsa_indexer reads _QSA_SCORE_PDL per call; boot SGLANG_QSA_QPF_EARLY_TRIGGER=1 in both arms
+    "SGLANG_QSA_SCORE_PDL": [("sglang.srt.layers.attention.qsa.qsa_indexer", "_QSA_SCORE_PDL", _b())],
+    # LLHC1 HC island (q38fn-rubin-llhc1-mk): the combine sites test _LLHC1_ISLAND per call
+    "SGLANG_LLHC1_ISLAND": [("sglang.srt.layers.hyperconnection", "_LLHC1_ISLAND", _b())],
+    # TP1 b>=2 GDN verify: qwen3_5._fused_verify_glue_eligible reads os.environ per call; "0" hands rows 8/12 to the
+    # MK front + core (LLMK1)
+    "SGLANG_GDN_FUSED_VERIFY_GLUE": [],
+    # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
+    "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
+    "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
+    # FP8DD1 (fp8dd1/ovl q38_fp8d.py): decode FP8 dense route, read per call; copies attached at load only when booted at 1
+    "SGLANG_Q38_FP8DD": [(_FD, "DD", _b())],
+    "SGLANG_Q38_FP8DD_OPS": [(_FD, "DD_OPS", lambda v: frozenset(("gdn_in,qsa_in" if v is None else v).split(",")))],
+    "Q38_GDN_INPROJ_CONV": [],
+}
+# Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
+_BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
+            "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load",
+            "SGLANG_Q38_TP1_LOWM_ROUTES": "the TP1 keys are installed and checked against stock at load",
+            "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on",
+            "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on"}
+
+_cur = 0
+_round = 0
+_switch_round = 0
+_ready = False
+_out0 = None  # mid_rows._OUT at boot (KS8 off)
+_in0 = None  # mid_rows._INPROJ at boot (CTA2 off)
+_blk = None  # [arm, bs, block index, intervals counted, t_first, t_last, ticks after the first, first round]
+_last_t = 0.0
+_pin_seen = (None, None)
+_LOGGED: set = set()
+
+
+def _ks8(table):
+    """mid_rows' SGLANG_Q38_MID_ROWS_OUT_KS8 rewrite of its _OUT table (same expression as the module's import)."""
+    plan = type(table[0][3])
+    return tuple((lo, hi, mp, plan(8, 4, 9, 2) if (hi <= 28 or 49 <= lo <= 96) else p) for lo, hi, mp, p in table)
+
+
+def _cta2(table):
+    """sglang-d3f mid_rows' SGLANG_Q38_MID_ROWS_INPROJ_CTA2 rewrite of _INPROJ (same expression as its import)."""
+    plan = type(table[-1][2])
+    return table[:-1] + ((144, "fine", table[-1][2]), (224, "fine32", plan(1, 4, 7, 1, 16, 0, 1)), table[-1])
+
+
+def _set(key, value):
+    if value is None:
+        os.environ.pop(key, None)
+    else:
+        os.environ[key] = value
+    for mod, attr, parse in KEYS[key]:
+        if mod in sys.modules:
+            setattr(sys.modules[mod], attr, parse(value))
+    if key.startswith(("SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS", "SGLANG_Q38_MID_ROWS")) and _PX in sys.modules:
+        sys.modules[_PX].verify_conv_epilogue_rows_ok.cache_clear()  # rows_ok also reads mid_plan (router, _OUT)
+    if key == "SGLANG_Q38_QSAF_STAGE1_KC_MULT" and _S1 in sys.modules:
+        sys.modules[_S1]._PLANS.clear()  # plans hold KC (kc_for reads KC_MULT); workspaces are keyed by KC
+    if key == "SGLANG_Q38_MID_ROWS_OUT_KS8" and _MR in sys.modules:
+        sys.modules[_MR]._OUT = _ks8(_out0) if value == "1" else _out0
+    if key.startswith("SGLANG_Q38_HC_R1C_K") and _HC in sys.modules:
+        sys.modules[_HC]._logged.clear()  # R1C_HC_ENGAGED logs once per rows: once per arm at its capture
+    if key == "SGLANG_Q38_MID_ROWS_INPROJ_CTA2" and _MR in sys.modules:
+        sys.modules[_MR]._INPROJ = _cta2(_in0) if value == "1" else _in0
+
+
+def prepare():
+    """At the first decode capture: unknown keys and boot-time conflicts fail the boot; parsers checked at boot env."""
+    global _ready, _out0, _in0
+    if _ready:
+        return
+    _BOOT.update({k: os.environ.get(k) for a in _ARMS for k in a})
+    bad = sorted({k for a in _ARMS for k in a} - set(KEYS))
+    assert not bad, f"SGLANG_Q38_AB_ARMS: keys with no refresh hook {bad}; allowed: {sorted(KEYS)}"
+    for k, why in _BOOT_ON.items():
+        if any(k in a for a in _ARMS):
+            assert _BOOT[k] == "1", f"SGLANG_Q38_AB_ARMS toggles {k}: boot it at 1 ({why})"
+    rows = [_rows(a["SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS"])[1] for a in _ARMS if "SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS" in a]
+    assert not rows or max(rows) <= _rows(_BOOT["SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS"])[1], (
+        "an arm's EPI_ROWS exceeds the boot value, which sized xsave")
+    if any("SGLANG_Q38_MID_ROWS_OUT_KS8" in a for a in _ARMS):
+        assert _BOOT["SGLANG_Q38_MID_ROWS_OUT_KS8"] != "1", "boot SGLANG_Q38_MID_ROWS_OUT_KS8 off (it rewrites _OUT)"
+        import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401
+
+        _out0 = sys.modules[_MR]._OUT
+    if any("SGLANG_Q38_MID_ROWS_INPROJ_CTA2" in a for a in _ARMS):
+        assert _BOOT["SGLANG_Q38_MID_ROWS_INPROJ_CTA2"] != "1" and os.environ.get("SGLANG_Q38_MID_ROWS_NMW2") != "1", (
+            "boot SGLANG_Q38_MID_ROWS_INPROJ_CTA2 and _NMW2 off (they rewrite _INPROJ)")
+        import sglang.kernels.ops.gemm.mid_rows as mr  # noqa: F401,F811
+
+        _in0 = sys.modules[_MR]._INPROJ
+    for k in {k for a in _ARMS for k in a}:
+        for mod, attr, parse in KEYS[k]:
+            if mod in sys.modules:
+                got, want = getattr(sys.modules[mod], attr), parse(os.environ.get(k))
+                assert got == want, f"q38_ab parser for {k} disagrees with {mod}.{attr}: {got!r} vs {want!r}"
+    _ready = True
+    apply(0)  # the server rests on arm 0 from the first capture on
+    logger.info("Q38_AB on: %d arms %s, block %d rounds, skip %d, pin file %r", len(_ARMS), _ARMS, BLOCK, SKIP, _PIN)
+
+
+def apply(i: int) -> None:
+    global _cur
+    for k in _BOOT:
+        _set(k, _ARMS[i][k] if k in _ARMS[i] else _BOOT[k])
+    _cur = i
+
+
+def capture_arms(runner, shape_key):
+    """Arms to capture this shape for: every arm for a decode-phase runner (prefill graphs keep arm 0)."""
+    if not ACTIVE or shape_key.ab or not any(c.__name__ == "DecodeCudaGraphRunner" for c in type(runner).__mro__):
+        return None
+    assert not getattr(runner, "ragged_verify_mode", False), "q38_ab counts rounds on the static verify path only"
+    prepare()
+    if type(runner).__name__ not in _LOGGED:
+        _LOGGED.add(type(runner).__name__)
+        logger.info("Q38_AB capture %s: %d arms per shape", type(runner).__name__, len(_ARMS))
+    return [(i, replace(shape_key, ab=i)) for i in range(len(_ARMS))]
+
+
+def replay_key(shape_key, graphs):
+    if not ACTIVE or _cur == 0 or shape_key.ab:
+        return shape_key
+    k = replace(shape_key, ab=_cur)
+    return k if k in graphs else shape_key
+
+
+def _pinned():
+    global _pin_seen
+    try:
+        st = os.stat(_PIN)
+    except OSError:
+        return None
+    if _pin_seen[0] != st.st_mtime_ns:
+        with open(_PIN) as f:
+            txt = f.read().strip()
+        _pin_seen = (st.st_mtime_ns, int(txt) if txt.isdigit() else None)
+    return _pin_seen[1]
+
+
+def _close():
+    global _blk
+    b = _blk
+    if b and b[3] > 0:
+        logger.info("Q38_AB_BLOCK arm=%d bs=%d rounds=%d ms=%.4f blk=%d r0=%d", b[0], b[1], b[3],
+                    1e3 * (b[5] - b[4]) / b[3], b[2], b[7])  # r0: first round (ranks must agree)
+    _blk = None
+
+
+def tick(bs: int) -> None:
+    """One target-verify round starts (every rank, before its replay): pick its arm, keep the block clock."""
+    global _round, _switch_round, _blk, _last_t
+    if not _ready:
+        return
+    t = time.perf_counter()
+    if not _round:  # capture is over: a hook whose module never loaded would be a silent no-op
+        gone = sorted({f"{k}: {m}" for k in _BOOT for m, _, _ in KEYS[k] if m not in sys.modules})
+        if gone:
+            logger.warning("Q38_AB WARN toggled keys whose module is not loaded (no-op there): %s", gone)
+    gap = t - _last_t
+    _last_t = t
+    _round += 1
+    want = _pinned() if _PIN else None
+    if want is None or not 0 <= want < len(_ARMS):
+        want = _SEQ[(_round // BLOCK) % len(_SEQ)]
+    if _blk is not None and (gap > _GAP_S or bs != _blk[1] or want != _cur):
+        _close()
+    if want != _cur:
+        apply(want)
+        _switch_round = _round
+    if _blk is None:
+        _blk = [_cur, bs, _round // BLOCK, 0, t, t, 0, _round]
+        return
+    _blk[6] += 1  # intervals after this block's first tick; the first SKIP (switch transient) are left out
+    if _blk[6] == SKIP:
+        _blk[4] = t
+    elif _blk[6] > SKIP:
+        _blk[3] += 1
+        _blk[5] = t
+
+
+def log_tag(interval: int) -> str:
+    """The arm of a decode log line whose interval saw no switch, else 'x'."""
+    return str(_cur) if _round - _switch_round >= interval + 2 else "x"

@@ -23,9 +23,12 @@ def _view(t, align=2):
 
 
 def _split_k(rows, channels, width):
-    """In-kernel split-K factor; TP4 only (65 M tiles on 148+ SMs; TP1 already has 258)."""
+    """In-kernel split-K factor. TP4 (channels 2560, 65 M tiles); TP1 (channels 10240) only with
+    SGLANG_Q38_GDN_FRONT_SPLITK_TP1=1: its 258 M tiles are 1.22 tiles per SM on VR200's 212 SMs, so the SMs
+    with two tiles stream twice the bytes (LLMK1)."""
     split = int(os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK", "1") or 1)
-    if split <= 1 or channels != 2560 or rows < int(
+    tp1 = channels == 10240 and os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK_TP1", "0") == "1"
+    if split <= 1 or (channels != 2560 and not tp1) or rows < int(
             os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK_MIN_ROWS", "16")):
         return 1
     if split not in (2, 4) or (width // 128) % split:

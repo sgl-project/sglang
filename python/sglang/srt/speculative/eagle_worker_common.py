@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import torch
 
@@ -623,6 +623,7 @@ def run_eagle_verify(
     post_verify_graphs: Optional[EaglePostVerifyGraphs] = None,
     simulated_acc_len_rng: Optional[torch.Generator] = None,
     sparse_bonus_argmax: bool = False,
+    after_target_forward: Optional[Callable[[Any], None]] = None,
 ) -> GenerationBatchResult:
     """Shared verify step: target-verify forward, sampling, acceptance bookkeeping.
 
@@ -731,6 +732,9 @@ def run_eagle_verify(
     if host_trace.ENABLED:
         host_trace.mark(host_trace.VF1)
     logits_output = forward_batch_output.logits_output
+    if after_target_forward is not None and not batch.forward_mode.is_idle():
+        # SGLANG_Q38_EAGER_EH: work that only needs the verify outputs, queued before the sampling tail
+        after_target_forward(logits_output)
 
     kvcache = token_to_kv_pool_allocator.get_kvcache()
     clears_c128 = isinstance(kvcache, DeepSeekV4TokenToKVPool)

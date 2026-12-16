@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
+from sglang.kernels.ops.speculative import eager2_prep as _eager2
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import (
@@ -741,7 +742,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             entry = self._planned_inputs[key] = self._plan_inputs(
                 raw_bs=raw_bs, mask=mask
             )
-        if entry is not None and (not srcs or entry[1](entry[0], srcs)):
+        if entry is not None and (
+            not srcs
+            or (_eager2.active() and _eager2.defer_copy(entry[0], srcs))  # SGLANG_Q38_EAGER2_R2
+            or entry[1](entry[0], srcs)
+        ):
             self._l70_fills_folded = bool(mask & 128)
             return True
         # A refused layout keeps the default path from then on.
@@ -873,6 +878,10 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
         inputs_staged = inputs_staged and bs == raw_bs
         global_filled = False
+        # SGLANG_Q38_EAGER2_R2 (read per call): the input copy and the per-step QSA draft metadata as one launch
+        e2 = _eager2.R2 and frame is None
+        if e2:
+            _eager2.begin("R2")
         staged = frame is not None or (
             _GRAPH_INPUTS
             and bs == raw_bs
@@ -935,7 +944,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     copy_dsts += [dst for dst, _ in pairs]
                     copy_srcs += [src for _, src in pairs]
                     global_filled = True
-            _grouped_foreach_copy_(copy_dsts, copy_srcs)
+            if not (e2 and _eager2.defer_copy(copy_dsts, copy_srcs)):
+                _grouped_foreach_copy_(copy_dsts, copy_srcs)
         if host_trace.ENABLED:
             host_trace.mark(host_trace.DXA)
 
@@ -1026,6 +1036,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.draft_attn_backend.init_forward_metadata_out_graph(
             SimpleNamespace(**vars(forward_batch), num_padding=bs - raw_bs)
         )
+        if e2:
+            _eager2.end()
         if host_trace.ENABLED:
             host_trace.mark(host_trace.DXB)
         self.raw_bs = raw_bs

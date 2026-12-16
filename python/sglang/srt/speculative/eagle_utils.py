@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, List, Optional, Tuple
@@ -1356,6 +1357,27 @@ def _verify_outputs(
 
 
 _DECODE_ALLOC = envs.SGLANG_PERFLL_HOST_DECODE_ALLOC.get()
+# SGLANG_Q38_EAGER_H2D (default off; read per call, q38_ab toggles it; EAGER1): the decode KV lengths built on the
+# host go to the device on a side stream that waits on nothing, instead of on the schedule stream behind the WAR
+# barrier (the previous draft extend), where they sat on the next forward's critical path.
+_EAGER_H2D = os.environ.get("SGLANG_Q38_EAGER_H2D", "0") == "1"
+_H2D_STREAMS: dict = {}
+
+
+def _h2d_off_war(cpu_tensors, device):
+    """The same non_blocking copies as .to(device, non_blocking=True), issued on a side stream; the current stream
+    waits for them (an event long complete by the time it gets there) and keeps the outputs alive for its own use."""
+    dm = torch.get_device_module(device)
+    cur = dm.current_stream()
+    side = _H2D_STREAMS.get(cur.device)
+    if side is None:
+        side = _H2D_STREAMS[cur.device] = dm.Stream(device=cur.device)
+    with dm.stream(side):
+        outs = [t.to(device=device, non_blocking=True) for t in cpu_tensors]
+    cur.wait_stream(side)
+    for t in outs:
+        t.record_stream(cur)
+    return outs
 
 
 def eagle_prepare_for_decode(batch: ScheduleBatch):
@@ -1427,8 +1449,13 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
 
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
-    cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
-    nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+    if _EAGER_H2D and _is_cuda and not torch.cuda.is_current_stream_capturing():
+        cur_kv_lens_device, nxt_kv_lens_device = _h2d_off_war(
+            (cur_kv_lens_cpu, nxt_kv_lens_cpu), batch.device
+        )
+    else:
+        cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+        nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
     tree_cache = batch.tree_cache
     req_to_token_pool = batch.req_to_token_pool
     req_pool_indices = batch.req_pool_indices

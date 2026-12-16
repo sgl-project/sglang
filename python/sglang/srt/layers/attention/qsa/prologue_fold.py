@@ -412,6 +412,12 @@ void qsa_index_prologue_fold(
 }  // namespace sglang
 """
 
+# LLQSA1 SP1: release PDL dependents (the prefetching score) at entry; they still griddepcontrol.wait for completion.
+if os.environ.get("SGLANG_QSA_QPF_EARLY_TRIGGER", "0") == "1":
+    _SOURCE = _SOURCE.replace(
+        "  __shared__ T smem_rows[5][kHeadDim];\n",
+        "  __shared__ T smem_rows[5][kHeadDim];\n  device::PDLTriggerSecondary<kUsePDL>();\n", 1)
+
 _SOURCE_DIGEST = hashlib.sha256(_SOURCE.encode()).hexdigest()[:16]
 
 
