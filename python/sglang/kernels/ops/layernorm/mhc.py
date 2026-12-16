@@ -18,6 +18,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import is_dsa_prefill_cp_interleave
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.layers.utils.common import strict_contiguous
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
@@ -192,8 +193,7 @@ class _LazyTilelang:
             compiled = None
             compile_lock = threading.Lock()
 
-            @functools.wraps(fn)
-            def wrapper(*args, **kwargs):
+            def get_jit():
                 nonlocal compiled
                 if compiled is None:
                     with compile_lock:
@@ -805,7 +805,14 @@ def _compute_num_split_for_mhc_pre(num_tokens: int, hc_hidden_size: int) -> int:
 
     n_sms = current_arch().num_sms
 
-    return max(1, min(n_sms // max(grid_size, 1), num_block_k // 4))
+    n_splits = max(1, min(n_sms // max(grid_size, 1), num_block_k // 4))
+    if get_platform().is_sm90:
+        # Workaround for deepseek-ai/DeepGEMM#449: with splits that leave a K-block
+        # remainder, the SM90 tf32_hc_prenorm_gemm reloads the register A operand of
+        # an in-flight WGMMA; drop once sgl-deep-gemm ships the fix.
+        while num_block_k % n_splits:
+            n_splits -= 1
+    return n_splits
 
 
 def get_mhc_pre_token_count_representatives(
@@ -870,6 +877,59 @@ def prewarm_mhc_pre(
                 norm_weight=norm_weight,
                 norm_eps=norm_eps,
             )
+
+
+def prewarm_mhc_pre_sharded(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    n_splits: int,
+    n_splits_pre: int,
+    norm_weight: torch.Tensor | None,
+    norm_eps: float | None,
+    bucket_share: Tuple[int, int] = (0, 1),
+) -> int:
+    """Compile the prenorm kernel for every n_splits bucket by replaying the
+    prenorm with the call's real weights. ``bucket_share=(i, n)`` replays only
+    buckets ``i, i + n, ...``; returns the total bucket count.
+    """
+    from sglang.srt.runtime_context import get_schedule
+
+    hc_mult, hidden_size = residual.shape[-2], residual.shape[-1]
+    schedule = get_schedule()
+    max_num_tokens = schedule.chunked_prefill_size
+    if max_num_tokens is None or max_num_tokens <= 0:
+        max_num_tokens = schedule.max_prefill_tokens
+    buckets = get_mhc_pre_token_count_representatives(
+        max_num_tokens, hc_mult * hidden_size
+    )
+    share_index, share_count = bucket_share
+
+    logger.info("DeepSeek V4 MHC prenorm prewarm: %d n_splits buckets", len(buckets))
+    with torch.inference_mode():
+        for num_tokens in buckets[share_index::share_count]:
+            mhc_pre(
+                residual.new_zeros(num_tokens, hc_mult, hidden_size),
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                n_splits,
+                n_splits_pre,
+                norm_weight=norm_weight,
+                norm_eps=norm_eps,
+            )
+    return len(buckets)
 
 
 @tilelang.jit(

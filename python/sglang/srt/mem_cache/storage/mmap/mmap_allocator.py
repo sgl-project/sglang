@@ -9,9 +9,11 @@ import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.mem_cache.host_memory import cgroup_hugetlb_headroom_bytes
 
 logger = logging.getLogger(__name__)
@@ -188,11 +190,90 @@ def _mmap_prefaulted(fileno: int, alloc_bytes: int, flags: int) -> mmap.mmap:
     failure (e.g. ENOMEM) instead of leaving pages quietly unpopulated, and fall
     back to MAP_POPULATE only where the kernel lacks it.
     """
+    if alloc_bytes >= _PARALLEL_PREFAULT_MIN_BYTES and dsv41_sm90_on("startup"):
+        threads = envs.SGLANG_HICACHE_PREFAULT_THREADS.get()
+        if threads > 1:
+            mm = mmap.mmap(fileno, alloc_bytes, flags=flags, prot=_PROT_RW)
+            if _has_madv_populate_write() and _libc is not None:
+                base = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+                chunk = max(
+                    mmap.PAGESIZE,
+                    -(-alloc_bytes // (threads * 2) // mmap.PAGESIZE) * mmap.PAGESIZE,
+                )
+                ranges = [
+                    (off, min(chunk, alloc_bytes - off))
+                    for off in range(0, alloc_bytes, chunk)
+                ]
+
+                def _populate(rng: tuple[int, int]) -> None:
+                    off, size = rng
+                    if _libc.madvise(base + off, size, _MADV_POPULATE_WRITE) != 0:
+                        errno = ctypes.get_errno()
+                        raise OSError(errno, os.strerror(errno))
+
+                try:
+                    with ThreadPoolExecutor(
+                        max_workers=min(threads, len(ranges)),
+                        thread_name_prefix="host-pool-prefault",
+                    ) as ex:
+                        list(ex.map(_populate, ranges))
+                except BaseException:
+                    mm.close()
+                    raise
+                return mm
+            try:
+                _touch_pages(mm, threads)
+            except BaseException:
+                mm.close()
+                raise
+            return mm
     if _has_madv_populate_write():
         mm = mmap.mmap(fileno, alloc_bytes, flags=flags, prot=_PROT_RW)
-        mm.madvise(_MADV_POPULATE_WRITE)
+        try:
+            mm.madvise(_MADV_POPULATE_WRITE)
+        except BaseException:
+            mm.close()
+            raise
         return mm
     return mmap.mmap(fileno, alloc_bytes, flags=flags | _MAP_POPULATE, prot=_PROT_RW)
+
+
+# Below this a single MAP_POPULATE call is already fast.
+_PARALLEL_PREFAULT_MIN_BYTES = 1 << 30
+
+
+def prefault_mmap_pages(
+    mm: mmap.mmap, threads: int, *, align_bytes: int = mmap.PAGESIZE
+) -> None:
+    """Fault in every page of a writable mapping by writing one byte per page.
+
+    MAP_POPULATE faults a MAP_SHARED mapping in from one thread (~2.4 GiB/s of
+    4 KiB shmem pages on 5.10); first-touch from 8 threads measured ~7.5 GiB/s.
+    The numpy strided store releases the GIL. A new mapping is zero-filled, so
+    storing 0 leaves its contents unchanged. ``align_bytes`` keeps worker chunks
+    aligned (e.g. 2 MiB for THP mappings so two threads never split a hugepage).
+    """
+    align = max(mmap.PAGESIZE, align_bytes)
+    pages = np.frombuffer(mm, dtype=np.uint8)
+    try:
+        # Several chunks per thread balance the uneven fault cost across threads.
+        chunk = max(
+            align,
+            -(-len(pages) // (max(threads, 1) * 4) // align) * align,
+        )
+
+        def touch(start: int) -> None:
+            pages[start : start + chunk : mmap.PAGESIZE] = 0
+
+        with ThreadPoolExecutor(
+            max(threads, 1), thread_name_prefix="host-pool-prefault"
+        ) as ex:
+            list(ex.map(touch, range(0, len(pages), chunk)))
+    finally:
+        pages = None
+
+
+_touch_pages = prefault_mmap_pages
 
 
 def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mmap.mmap:
@@ -230,8 +311,12 @@ def _mmap_private_parallel_prefaulted(alloc_bytes: int, num_threads: int) -> mma
         _libc.memset(base + off, 0, size)
 
     try:
-        with ThreadPoolExecutor(max_workers=len(ranges)) as pool:
-            list(pool.map(_fault, ranges))
+        if len(ranges) <= 1:
+            if ranges:
+                _fault(ranges[0])
+        else:
+            with ThreadPoolExecutor(max_workers=min(num_threads, len(ranges))) as pool:
+                list(pool.map(_fault, ranges))
     except BaseException:
         mm.close()
         raise
@@ -388,13 +473,16 @@ def alloc_shm(dims: tuple, dtype: torch.dtype) -> tuple[torch.Tensor, int, mmap.
         except Exception as e:
             raise OSError(f"Failed to create shm file: {e}")
 
+    mm = None
     try:
         os.ftruncate(fd, alloc_bytes)
         mm = _mmap_prefaulted(fd, alloc_bytes, mmap.MAP_SHARED)
-    except Exception as e:
+        tensor = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
+    except Exception:
+        if mm is not None:
+            mm.close()
         if fd is not None:
             os.close(fd)
-        raise e
+        raise
 
-    tensor = torch.frombuffer(mm, dtype=dtype, count=math.prod(dims)).reshape(dims)
     return tensor, fd, mm

@@ -2359,6 +2359,8 @@ class Envs:
     SGLANG_OPT_DSV41_H20_SWAPAB_EXTENDED = EnvBool(False)
     SGLANG_OPT_DSV41_H20_SWAPAB_DECODE_TUNED = EnvBool(False)
     SGLANG_OPT_DSV41_SWAPAB_SKIP_EMPTY_TILES = EnvBool(False)
+    SGLANG_HICACHE_PREFAULT_THREADS = EnvInt(8)
+    SGLANG_JIT_MANIFEST_WORKERS = EnvInt(0)
 
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.

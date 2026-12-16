@@ -681,10 +681,15 @@ class DefaultModelLoader(BaseModelLoader):
 
         # Sort and optionally stagger weight files (see SGLANG_SORT_WEIGHT_FILES).
         # k=-1: no sort; k=0: sort only; k>0: sort + stagger by (tp_rank*k).
+        # Distributed collective loaders (FASTSAFETENSORS, INSTANTTENSOR) partition
+        # shard ownership by index across ranks and require an identical canonical list.
         k = envs.SGLANG_SORT_WEIGHT_FILES.get()
         if k >= 0:
             hf_weights_files.sort()
-            if k > 0:
+            if k > 0 and self.load_config.load_format not in (
+                LoadFormat.FASTSAFETENSORS,
+                LoadFormat.INSTANTTENSOR,
+            ):
                 tp_size = get_parallel().tp_size
                 if tp_size > 1:
                     tp_rank = get_parallel().tp_rank

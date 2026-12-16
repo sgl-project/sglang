@@ -112,6 +112,29 @@ def load_jit(
     """
     if cuda_units and not (header_only and cuda_files):
         raise ValueError("cuda_units needs a header-only module with cuda_files.")
+    from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+
+    if dsv41_sm90_on("startup"):
+        from sglang.srt.utils import jit_manifest
+
+        if jit_manifest.is_recording():
+            recorded_kwargs = dict(
+                cpp_files=cpp_files,
+                cuda_files=cuda_files,
+                cpp_wrappers=cpp_wrappers,
+                cuda_wrappers=cuda_wrappers,
+                extra_cflags=extra_cflags,
+                extra_cuda_cflags=extra_cuda_cflags,
+                extra_ldflags=extra_ldflags,
+                extra_include_paths=extra_include_paths,
+                extra_dependencies=extra_dependencies,
+                header_only=header_only,
+                cuda_units=cuda_units,
+            )
+            if cuda_arch_policy is not None:
+                recorded_kwargs["cuda_arch_policy"] = cuda_arch_policy
+            jit_manifest.record_load_jit(args, recorded_kwargs)
+
     # A private copy, so the flags below never mutate the caller's list.
     extra_cuda_cflags = list(extra_cuda_cflags or [])
     if is_hip_runtime():
