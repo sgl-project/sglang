@@ -123,7 +123,8 @@ def _input_defaults(cls):
         if f.init and type(f.default) in (str, bool, float, int, type(None))
     }
     factories = {
-        f.name: f.default_factory for f in fields(cls)
+        f.name: f.default_factory
+        for f in fields(cls)
         if f.init and (f.default_factory is list or f.default_factory is dict)
     }
     schema = [defaults, {k: factory.__name__ for k, factory in factories.items()}]
@@ -141,7 +142,8 @@ class RequestEncoder(MediaEncoder):
                 delta = {
                     k: self.pack(v)
                     for k, v in state.items()
-                    if defaults.get(k, ...) is not v and not (factories.get(k) is type(v) and not v)
+                    if defaults.get(k, ...) is not v
+                    and not (factories.get(k) is type(v) and not v)
                 }
                 return ["input", _name(cls), signature, delta]
         if cls is RequestMetrics and vars(obj) == vars(RequestMetrics(obj.request_id)):

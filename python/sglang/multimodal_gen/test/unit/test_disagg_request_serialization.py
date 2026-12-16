@@ -167,7 +167,9 @@ def test_request_defaults_are_local_and_independent():
     first.extra["changed"] = True
     first.image_embeds.append(torch.zeros(2))
     first.metrics.steps.append(0.25)
-    assert second.extra == {} and second.image_embeds == [] and second.metrics.steps == []
+    assert (
+        second.extra == {} and second.image_embeds == [] and second.metrics.steps == []
+    )
     assert second.seed == 42 and second.prompt == "cat"
     restored = decode_message(encode_message(first), request_types())
     assert restored.extra["changed"] and restored.metrics.steps == [0.25]
@@ -178,12 +180,15 @@ def test_request_defaults_are_local_and_independent():
         decode_message(msgspec.msgpack.encode(decoded), request_types())
 
 
-@pytest.mark.parametrize("field", [
-    ["tensor", "torch.float32", [2], b"bad"],
-    ["array", "|O", [1], bytes(8), False],
-    ["record", "unknown", {}],
-    ["ref", 9],
-])
+@pytest.mark.parametrize(
+    "field",
+    [
+        ["tensor", "torch.float32", [2], b"bad"],
+        ["array", "|O", [1], bytes(8), False],
+        ["record", "unknown", {}],
+        ["ref", 9],
+    ],
+)
 def test_invalid_media_fields(field):
     wire = msgspec.msgpack.encode({"version": 1, "value": field})
     with pytest.raises(ValueError):

@@ -241,9 +241,7 @@ class SchedulerRequestReceiver:
                 work_reqs = None
                 control_reqs = None
 
-            work_reqs = attn_cp_tp_broadcast_pyobj(
-                work_reqs, **wire
-            )
+            work_reqs = attn_cp_tp_broadcast_pyobj(work_reqs, **wire)
 
             # When dp_attention_local_control_broadcast is enabled, each DP
             # group leader already receives control messages from the DP
@@ -251,9 +249,7 @@ class SchedulerRequestReceiver:
             # instead of the full tp_group.  This avoids an expensive
             # all-ranks gloo sync.
             if is_control_broadcast_local():
-                control_reqs = attn_cp_tp_broadcast_pyobj(
-                    control_reqs, **wire
-                )
+                control_reqs = attn_cp_tp_broadcast_pyobj(control_reqs, **wire)
             elif get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
                 control_reqs = broadcast_pyobj(
