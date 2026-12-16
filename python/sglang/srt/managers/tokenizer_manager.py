@@ -987,7 +987,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             or not self.model_config.is_multimodal
             or envs.SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE.get()
             or envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0
-            or spec.speculative_algorithm not in (None, "EAGLE", "EAGLE3")
+            or spec.speculative_algorithm not in (None, "EAGLE", "EAGLE3", "DSPARK")
         ):
             return False
 
@@ -1748,7 +1748,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     else (input_text or input_ids)
                 )
 
-                if (
+                from sglang.srt.multimodal.image_size_uri import (
+                    has_any_image_size_uri,
+                    parse_image_size_uris,
+                )
+
+                if has_any_image_size_uri(obj.image_data):
+                    if not self._can_use_decode_image_sizes(obj):
+                        raise ValueError(
+                            "sglang-image-size:// is only accepted on PD decode "
+                            "workers with decode image-size support for image-only requests"
+                        )
+                    image_sizes = parse_image_size_uris(obj.image_data)
+                    mm_inputs = (
+                        await self.mm_processor.process_mm_data_from_image_sizes_async(
+                            image_sizes=image_sizes,
+                            input_text=mm_processor_input,
+                            request_obj=obj,
+                        )
+                    )
+                elif (
                     not get_disagg().language_only
                     or get_disagg().encoder_transfer_backend == "zmq_to_tokenizer"
                 ):
@@ -1873,6 +1892,26 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 for item in mm_inputs.mm_items
             ],
         )
+
+    @property
+    def supports_pd_decode_image_sizes(self) -> bool:
+        return bool(
+            getattr(self, "_pd_decode_metadata_only_mm_inputs", False)
+        ) and bool(
+            getattr(self.mm_processor, "supports_image_size_only_decode", False)
+        )
+
+    def _can_use_decode_image_sizes(
+        self,
+        obj: Union[GenerateReqInput, EmbeddingReqInput],
+    ) -> bool:
+        if not self.supports_pd_decode_image_sizes:
+            return False
+        if not self._can_strip_decode_mm_features(obj):
+            return False
+        if has_valid_data(obj.video_data) or has_valid_data(obj.audio_data):
+            return False
+        return True
 
     def _can_strip_decode_mm_features(
         self,
