@@ -21,7 +21,8 @@ from typing import Awaitable, Callable, List, NamedTuple, Optional
 
 import requests
 
-from sglang.benchmark.serving import run_benchmark
+from sglang.benchmark.server_traffic import run_benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.sgl_eval_utils import run_sgl_eval
@@ -415,6 +416,79 @@ QWQ_32B_W8A8_WEIGHTS_FOR_TEST = ModelTestConfig(
 DEFAULT_WEIGHTS_FOR_TEST = LLAMA_3_2_1B_INSTRUCT_WEIGHTS_FOR_TEST
 
 
+def maybe_stub_modules(*package_names: str, modules=None):
+    """Stub packages that cannot be imported (e.g. accelerator-only libraries).
+
+    Must be called before any import that transitively depends on them. Each
+    positional argument is a top-level package; its submodules are stubbed too.
+    Packages that import successfully are left untouched, so runs on real
+    hardware use the real libraries.
+
+    ``modules`` maps a dotted module name to a prebuilt module object, for
+    dependencies whose fake needs behavior (real functions or classes) rather
+    than auto-created mocks.
+
+    A meta path finder is used instead of writing to ``sys.modules``, so the
+    stubbing is confined to the import system.
+    """
+    import importlib.abc
+    import importlib.machinery
+    import importlib.util
+    from unittest.mock import MagicMock
+
+    modules = dict(modules or {})
+    missing = []
+    for name in package_names:
+        try:
+            if importlib.util.find_spec(name) is None:
+                missing.append(name)
+        except (ImportError, ValueError):
+            missing.append(name)
+    if not missing and not modules:
+        return
+
+    class _StubLoader(importlib.abc.Loader):
+        def __init__(self, module=None):
+            self._module = module
+
+        def create_module(self, spec):
+            return self._module
+
+        def exec_module(self, module):
+            if self._module is not None:
+                return
+
+            # Cache per attribute so repeated reads return the same mock.
+            module.__getattr__ = lambda name: module.__dict__.setdefault(
+                name, MagicMock()
+            )
+
+    class _StubFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, fullname, path, target=None):
+            if fullname in modules:
+                return importlib.machinery.ModuleSpec(
+                    fullname,
+                    _StubLoader(modules[fullname]),
+                    is_package=True,
+                )
+            if any(
+                fullname == pkg or fullname.startswith(pkg + ".") for pkg in missing
+            ):
+                return importlib.machinery.ModuleSpec(
+                    fullname,
+                    _StubLoader(),
+                    is_package=True,
+                )
+            return None
+
+    sys.meta_path.insert(0, _StubFinder())
+
+
+def maybe_stub_npu():
+    """Stub the NPU-only packages when they are not installed (CPU runners)."""
+    maybe_stub_modules("torch_npu", "sgl_kernel_npu")
+
+
 def run_command(cmd, shell=True):
     """Run ``cmd`` and return its stdout."""
     try:
@@ -456,38 +530,24 @@ def get_benchmark_args(
     header=None,
     max_concurrency=None,
 ):
-    return SimpleNamespace(
+    return TrafficArgs(
         backend=backend,
         base_url=base_url,
-        host=None,
-        port=None,
         dataset_name=dataset_name,
         dataset_path=dataset_path,
-        model=None,
         tokenizer=tokenizer,
         num_prompts=num_prompts,
         sharegpt_output_len=sharegpt_output_len,
         sharegpt_context_len=sharegpt_context_len,
         random_input_len=random_input_len,
         random_output_len=random_output_len,
-        random_range_ratio=0.0,
         request_rate=request_rate,
-        multi=None,
-        output_file=None,
-        disable_tqdm=False,
         disable_stream=disable_stream,
-        return_logprob=False,
-        return_routed_experts=False,
         seed=seed,
         disable_ignore_eos=disable_ignore_eos,
-        extra_request_body=None,
-        apply_chat_template=False,
-        profile=None,
         lora_name=lora_name,
         lora_request_distribution=lora_request_distribution,
         lora_zipf_alpha=lora_zipf_alpha,
-        prompt_suffix="",
-        device=device,
         pd_separated=pd_separated,
         gsp_num_groups=gsp_num_groups,
         gsp_prompts_per_group=gsp_prompts_per_group,
@@ -501,7 +561,7 @@ def get_benchmark_args(
     )
 
 
-def run_bench_serving(
+def run_bench_server_traffic(
     model,
     num_prompts,
     request_rate,
@@ -527,7 +587,7 @@ def run_bench_serving(
     lora_name: Optional[str] = None,
     timeout_for_server_launch=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
 ):
-    """Launch the server, run bench_serving against it, and return the result."""
+    """Launch the server, run server_traffic against it, and return the result."""
 
     if device == "auto":
         device = auto_config_device()
