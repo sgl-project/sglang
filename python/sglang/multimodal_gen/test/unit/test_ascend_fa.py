@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for Ascend FA dispatch and the MindIE-SD adapter."""
 
+import os
 import sys
 from contextlib import ExitStack
 from types import ModuleType, SimpleNamespace
@@ -383,6 +384,59 @@ def test_capabilities_and_lse(adapter):
     with pytest.raises(NotImplementedError, match="LSE"):
         build().forward(query, query, query, None, return_softmax_lse=True)
     provider.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "backend,precision,needs_sdk",
+    [
+        ("fa", "fp8", True),
+        ("FA", "mxfp8", True),
+        ("fa", "mxfp4", True),
+        ("ascend_sparse_attn", "bf16", True),
+        ("fa", None, False),
+        ("fa", "bf16", False),
+        ("torch_sdpa", "fp8", False),
+    ],
+)
+def test_mindiesd_paths_at_device_init(
+    monkeypatch, tmp_path, backend, precision, needs_sdk
+):
+    from sglang.multimodal_gen.runtime import server_args
+
+    args = SimpleNamespace(
+        attention_backend=backend,
+        attention_backend_config={"precision": precision} if precision else {},
+        component_attention_backends={},
+        component_attention_backend_roles={},
+    )
+    monkeypatch.setattr(server_args, "get_global_server_args", lambda: args)
+    sdk = tmp_path / "mindiesd"
+    vendors = [sdk / "extensions" / "custom", sdk / "ops" / "vendors" / "aie_ascendc"]
+    for vendor in vendors:
+        (vendor / "op_impl").mkdir(parents=True)
+    (sdk / "__init__.py").write_text("raise AssertionError('import before set_device')")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "mindiesd", raising=False)
+    monkeypatch.setitem(sys.modules, "sgl_kernel_npu", ModuleType("sgl_kernel_npu"))
+    previous = os.pathsep.join([str(vendors[1]), "/sgl_kernel_npu", "/other"])
+    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", previous)
+
+    # CANN 9.2 can cache this path on the first set_device call.
+    snapshots = []
+
+    def set_device(device):
+        snapshots.append(os.environ["ASCEND_CUSTOM_OPP_PATH"])
+
+    module = SimpleNamespace(
+        set_device=set_device, is_initialized=lambda: bool(snapshots)
+    )
+    monkeypatch.setattr(torch, "npu", module, raising=False)
+    monkeypatch.setattr(torch, "get_device_module", lambda device: module)
+    NPUPlatformBase.set_device(torch.device("cpu"))
+    NPUPlatformBase.set_device(torch.device("cpu"))
+    expected = os.pathsep.join([str(vendors[0]), previous]) if needs_sdk else previous
+    assert snapshots == [expected, previous]
+    assert os.environ["ASCEND_CUSTOM_OPP_PATH"] == previous
 
 
 @pytest.mark.parametrize("missing", [True, False])
