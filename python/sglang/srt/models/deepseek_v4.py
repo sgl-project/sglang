@@ -991,7 +991,7 @@ bcg_deepseek_v4_engram_hash_ids = eager_on_graph(True)(deepseek_v4_engram_hash_i
 
 def _engram_image_token_id(config) -> Optional[int]:
     """The image token Engram hashes as blocked and leaves ungated (vision)."""
-    if has_dsv4_vision(config) and config.model_type in ("deepseek_v41", "deepseek_v4"):
+    if has_dsv4_vision(config):
         return config.image_token_id
     return None
 

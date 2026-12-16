@@ -77,7 +77,7 @@ def vision_topk(
             apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
             num_token_non_padded=num_token_non_padded,
             packed_out=packed_topk,
-            sqrtsoftplus_log1p=True,
+            sqrtsoftplus_log1p=config.sqrtsoftplus_log1p,
         )
         weights, indices = _finish_vision_topk(
             moe,

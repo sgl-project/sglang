@@ -106,6 +106,7 @@ def prewarm_dsv4_aicpu(attn_backend, device) -> None:
     metadata.ori_mask_mode = 4
     metadata.ori_win_left = attn_backend._dsv4_sliding_window_size - 1
     metadata.ori_win_right = 0
+    metadata.dsv4_visible_window_active = False
     previous_metadata = attn_backend.forward_metadata
     try:
         attn_backend.forward_metadata = metadata
@@ -3112,6 +3113,7 @@ class DeepseekV4AscendAttnBackend(
         fm.ori_mask_mode = 4
         fm.ori_win_left = self._dsv4_sliding_window_size - 1
         fm.ori_win_right = 0
+        fm.dsv4_visible_window_active = False
 
         if not self._is_dspark_draft_block(forward_batch):
             return
@@ -3211,6 +3213,7 @@ class DeepseekV4AscendAttnBackend(
         # Widest possible visible window; explicit indices define the mask.
         fm.ori_win_left = width - 1
         fm.ori_win_right = 0
+        fm.dsv4_visible_window_active = True
 
     def _build_dspark_sparse_metadata(
         self, *, seq_lens: torch.Tensor, block_size: int
@@ -3677,6 +3680,7 @@ class DeepseekV4AscendAttnBackend(
         metadata.ori_mask_mode = 4
         metadata.ori_win_left = self._dsv4_sliding_window_size - 1
         metadata.ori_win_right = 0
+        metadata.dsv4_visible_window_active = False
         if self._is_dspark_draft_worker and forward_mode.is_target_verify():
             metadata.ori_sparse_indices = self.graph_metadata["ori_sparse_indices"][:T]
             metadata.ori_sparse_indices.fill_(-1)
@@ -4776,12 +4780,14 @@ class DeepseekV4AscendAttnBackend(
         }
         shared_kwargs = base_kwargs | common
         ori_sparse_indices = fm.ori_sparse_indices
+        c1a_kwargs = shared_kwargs
         if ori_sparse_indices is not None:
-            shared_kwargs = shared_kwargs | {
+            c1a_kwargs = c1a_kwargs | {
                 "ori_topk": ori_sparse_indices.shape[-1],
                 "ori_topk_length": fm.ori_topk_length,
             }
-        c1a_kwargs = shared_kwargs
+        if fm.dsv4_visible_window_active:
+            shared_kwargs = c1a_kwargs
         metadata_op, _ = _sparse_attn_ops()
         c1a_metadata = metadata_op(**c1a_kwargs)
         kernel_metadata = {"c1a_metadata": c1a_metadata}
@@ -5031,6 +5037,14 @@ class DeepseekV4AscendAttnBackend(
             "(see NPUDeepSeekV4SingleKVPool.kernel_page_size)"
         )
 
+        if fm.dsv4_visible_window_active:
+            ori_mask_mode = fm.ori_mask_mode
+            ori_win_left = fm.ori_win_left
+            ori_win_right = fm.ori_win_right
+        else:
+            ori_mask_mode = 4
+            ori_win_left = self._dsv4_sliding_window_size - 1
+            ori_win_right = 0
         attn_kwargs = dict(
             **_sparse_attn_kv_quant_kwargs(),
             **_seqused_kv_kwargs(
@@ -5039,9 +5053,9 @@ class DeepseekV4AscendAttnBackend(
                 has_cmp_kv=True,
             ),
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
-            ori_mask_mode=fm.ori_mask_mode,
-            ori_win_left=fm.ori_win_left,
-            ori_win_right=fm.ori_win_right,
+            ori_mask_mode=ori_mask_mode,
+            ori_win_left=ori_win_left,
+            ori_win_right=ori_win_right,
             layout_q="TND",
             layout_kv="PA_BBND",
             q=q,
@@ -5056,9 +5070,8 @@ class DeepseekV4AscendAttnBackend(
             cmp_block_table=cmp_block_table,
         )
         attn_kwargs |= _seqused_q_kwargs(fm.actual_seq_lengths_q_pa)
-        ori_sparse_indices = fm.ori_sparse_indices
-        if ori_sparse_indices is not None:
-            attn_kwargs["ori_sparse_indices"] = ori_sparse_indices
+        if fm.dsv4_visible_window_active:
+            attn_kwargs["ori_sparse_indices"] = fm.ori_sparse_indices
             attn_kwargs["ori_topk_length"] = fm.ori_topk_length
         # c4 attends via indexer topk; c128 reads the full compressed history
         topk = None

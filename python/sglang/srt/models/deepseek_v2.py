@@ -1261,16 +1261,18 @@ class DeepseekV2MoE(nn.Module):
                 input_ids_global=input_ids_global,
             )
 
-        use_vision_topk = (
-            self.gate.e_score_correction_bias_vl is not None and not self.is_hash
-        )
-        if use_vision_topk and _is_hip:
-            use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         image_mask = (
             forward_batch.dsv4_image_mask
             if self.is_dsv4_flash_vision and forward_batch is not None
             else None
         )
+        use_vision_topk = (
+            self.gate.e_score_correction_bias_vl is not None
+            and not self.is_hash
+            and (not self.is_dsv4_flash_vision or image_mask is not None)
+        )
+        if use_vision_topk and _is_hip:
+            use_vision_topk = _hip_moe.batch_has_images(forward_batch)
         if not self._enable_a2a_moe:
             if self._can_dual_stream_graph(hidden_states):
                 fwd = get_forward()
@@ -1932,7 +1934,11 @@ class DeepseekV2MoE(nn.Module):
             if self.is_dsv4_flash_vision and self.is_hash and image_mask is not None:
                 topk_kwargs["image_mask"] = image_mask
                 topk_kwargs["bias_vl"] = self.gate.e_score_correction_bias_vl
-            if self.gate.e_score_correction_bias_vl is not None and not self.is_hash:
+            if (
+                self.gate.e_score_correction_bias_vl is not None
+                and not self.is_hash
+                and (not self.is_dsv4_flash_vision or image_mask is not None)
+            ):
                 topk_output = vision_topk(
                     self, router_logits, input_ids_global, image_mask=image_mask
                 )
@@ -2420,6 +2426,7 @@ class DeepseekV2MoE(nn.Module):
                 if (
                     self.gate.e_score_correction_bias_vl is not None
                     and not self.is_hash
+                    and (not self.is_dsv4_flash_vision or image_mask is not None)
                 ):
                     state.topk_output = vision_topk(
                         self,

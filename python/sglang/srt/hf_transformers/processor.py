@@ -401,7 +401,10 @@ def _get_processor(
             revision=revision,
             **kwargs,
         )
-    if config.model_type in ("deepseek_v41", "deepseek_v4") and config.vision_n_layers > 0:
+    if (
+        config.model_type in ("deepseek_v41", "deepseek_v4")
+        and getattr(config, "vision_n_layers", 0) > 0
+    ):
         return get_tokenizer(
             tokenizer_name, trust_remote_code=trust_remote_code, revision=revision
         )
