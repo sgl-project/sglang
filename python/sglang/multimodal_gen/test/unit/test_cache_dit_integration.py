@@ -526,6 +526,29 @@ class TestBuildCustomBlockAdapter(unittest.TestCase):
         self.assertEqual(module.cache_dit.disable_calls, [adapter])
         self.assertFalse(hasattr(transformer, "_sglang_cache_dit_adapter"))
 
+    def test_dual_cache_releases_the_normalized_pipeline_owner(self):
+        module = _import_module_with_stub()
+        module.ParamsModifier = types.SimpleNamespace
+        primary = _make_transformer("WanTransformer3DModel")
+        secondary = _make_transformer("WanTransformer3DModel")
+        primary.blocks = ["block_0"]
+        secondary.blocks = ["block_0"]
+        config = module.CacheDitConfig(enabled=True, num_inference_steps=6)
+        normalized_adapter = types.SimpleNamespace(pipe=object())
+        enable = module.cache_dit.enable_cache
+
+        def enable_and_return_normalized_adapter(target, **kwargs):
+            enable(target, **kwargs)
+            return normalized_adapter
+
+        module.cache_dit.enable_cache = enable_and_return_normalized_adapter
+        module.enable_cache_on_dual_transformer(primary, secondary, config, config)
+
+        self.assertIs(primary._sglang_cache_dit_adapter, normalized_adapter)
+        module.disable_cache_on_transformer(primary)
+        self.assertEqual(module.cache_dit.disable_calls, [normalized_adapter])
+        self.assertFalse(hasattr(primary, "_sglang_cache_dit_adapter"))
+
 
 class TestCalibratorSelection(unittest.TestCase):
     def _config(self, module, **kwargs):

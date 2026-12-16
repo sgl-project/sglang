@@ -648,6 +648,8 @@ class DSparkDraftMixin:
     ) -> None:
         if not self.is_nemotron_35_draft:
             self.embed_tokens = embed_tokens
+        if hasattr(self, "configure_embed_dtype"):
+            self.configure_embed_dtype(self.embed_tokens)
         self.lm_head = lm_head
         if (
             not self.supports_vocab_parallel_draft_logits

@@ -11,6 +11,9 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.processors.base_processor import (
+    _pixel_values_transport_dtype,
+)
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
 from sglang.srt.multimodal.serving_preprocessing import (
@@ -142,10 +145,25 @@ class TokenSpaceSGLangProcessor:
         self._image_device = self._serving_image_processor_device()
         self._processor_fingerprint = None
 
+    def normalize_chat_messages(self, messages, template_kwargs):
+        return self._serving_spec.normalize_chat_messages(
+            self._core._processor, messages, template_kwargs
+        )
+
+    def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
+        """Send pixel values in the model dtype where the serving spec opts in."""
+        if self._serving_spec.pixel_values_in_model_dtype:
+            # The core casts each item before its host copy, as legacy does.
+            self._core._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
+
     @property
     def cudaipc_mmfeature_pool(self):
-        # PositionalEmbedsTransport looks this pool up by name.
+        # None until a feature or an embedding override has allocated the pool.
         return self._feature_transport.cudaipc_mmfeature_pool
+
+    def get_cuda_ipc_pool(self):
+        # Shared with PositionalEmbedsTransport; the first call allocates the pool.
+        return self._feature_transport.get_cuda_ipc_pool()
 
     # Adapted from the device choice in sglang.srt.multimodal.processors.base_processor.BaseMultimodalProcessor.process_mm_data.
     def _serving_image_processor_device(self) -> Optional[str]:
