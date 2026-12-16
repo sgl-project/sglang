@@ -3,10 +3,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
+from sglang.srt.distributed.device_communicators.vocab_gather import NcclVocabGather
 from sglang.srt.speculative.dspark_components.batch_sharded_verify import (
     _accept_coins,
     _gather_decisions,
     exchange_draft_logits,
+    supports_batch_sharded_verify,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -14,6 +16,64 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDSparkBatchShardedVerify(unittest.TestCase):
+    def test_dispatch_boundaries(self):
+        def eligible(
+            bs,
+            gamma,
+            *,
+            world=4,
+            width=50016,
+            dtype=torch.bfloat16,
+            filtered=None,
+            **changes,
+        ):
+            facts = dict(
+                need_top_p=True,
+                need_top_k=False,
+                need_min_p=False,
+                any_greedy=False,
+                seeded=False,
+                edits_logits=False,
+            )
+            facts.update(changes)
+            info = SimpleNamespace(
+                facts=SimpleNamespace(**facts),
+                request_filtered_rows=filtered,
+                vocab_size=200064,
+            )
+            gather = NcclVocabGather(SimpleNamespace(world_size=world))
+            block = SimpleNamespace(
+                greedy_draft=False,
+                vocab_shard=SimpleNamespace(gather=gather),
+                corrected_logits=torch.empty(
+                    bs, gamma, width, dtype=dtype, device="meta"
+                ),
+            )
+            return supports_batch_sharded_verify(
+                bs=bs, gamma=gamma, draft_block=block, sampling_info=info
+            )
+
+        for gamma, minimum in ((3, 32), (7, 16)):
+            with self.subTest(gamma=gamma):
+                self.assertFalse(eligible(minimum - 1, gamma))
+                self.assertTrue(eligible(minimum, gamma))
+                self.assertTrue(eligible(minimum + 1, gamma))
+        self.assertFalse(eligible(96, 5))
+        for changes in (
+            dict(world=8),
+            dict(width=50015),
+            dict(dtype=torch.float16),
+            dict(filtered=object()),
+            dict(need_top_p=False),
+            dict(need_top_k=True),
+            dict(need_min_p=True),
+            dict(any_greedy=True),
+            dict(seeded=True),
+            dict(edits_logits=True),
+        ):
+            with self.subTest(changes=changes):
+                self.assertFalse(eligible(96, 3, **changes))
+
     def test_transpose_and_restore(self):
         world, width = 4, 13
         for bs in (16, 17, 18, 19, 43, 96, 127, 192):

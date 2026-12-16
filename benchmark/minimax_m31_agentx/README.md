@@ -120,6 +120,20 @@ python -m torch.distributed.run --standalone --nproc-per-node=4 \
 
 The probe checks exact decisions, trim lengths and RNG advancement across three seeds per shape, then reports median GPU time using the slowest rank. Uneven batches exercise the padded exchange. Run the end-to-end comparison separately with identical served weights, cache policy and sampling parameters.
 
+On four MI355X GPUs, the probe at `dadaee52` gave the following median times for the verifier alone. All 11 tested shapes matched the original decisions and RNG advancement on all three seeds. The speedup depends on how much time a real request spends in the verifier.
+
+| Requests | Draft tokens | Replicated, ms | Split, ms | Time saved |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 3 | 0.8026 | 0.6571 | 18% |
+| 33 | 3 | 0.8359 | 0.6731 | 19% |
+| 64 | 3 | 1.4847 | 0.6612 | 55% |
+| 96 | 3 | 2.2859 | 0.7287 | 68% |
+| 192 | 3 | 4.5697 | 1.2817 | 72% |
+| 16 | 7 | 0.8567 | 0.6490 | 24% |
+| 64 | 7 | 3.2792 | 0.9556 | 71% |
+
+With three drafts, an earlier sweep lost time at 16 and 17 requests and broke even near 24. Keep the minimum at 32 unless a new sweep demonstrates a benefit below it. A log line containing `DSpark sampled block verification split by request` confirms dispatch. For greedy and seeded requests, check the original path instead.
+
 ## Screen one change at a time
 
 Change one variable in the server process before launch. Restart between arms, warm the same shapes and check the profile for the expected kernel. Both launch examples above leave these experiments off.
