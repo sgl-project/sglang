@@ -764,6 +764,12 @@ class KVCacheConfigurator:
 
     @property
     def pool_page_size(self) -> int:
+        if (
+            self.is_draft_worker
+            and get_spec().speculative_dflash_draft_kv_ring
+            and not self.use_mla_backend
+        ):
+            return get_schedule().page_size
         return get_schedule().page_size * self.loc_space_scale
 
     def _derive_pool_sizes(self, *, config: MemoryPoolConfig) -> _PoolSizes:
@@ -3330,9 +3336,16 @@ class KVCacheConfigurator:
         )
 
         max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
-        page_size = get_schedule().page_size * self.dflash_draft_loc_space_scale
+        from sglang.srt.speculative.dflash_draft_ring import draft_kv_ring_is_paged
+
+        draft_hf_config = self.spec_aux_config.draft_model_config.hf_config
+        page_size = (
+            get_schedule().page_size
+            if draft_kv_ring_is_paged(draft_hf_config)
+            else get_schedule().page_size * self.dflash_draft_loc_space_scale
+        )
         rows = draft_kv_ring_pool_rows_from_config(
-            self.spec_aux_config.draft_model_config.hf_config,
+            draft_hf_config,
             # Request rows, PD pre-alloc rows and the padding row.
             req_to_token_rows=(
                 self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1

@@ -145,8 +145,8 @@ def _mha_ring_unsupported_reason(
 ) -> Optional[str]:
     if not is_cuda:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
-    if dcp_size > 1:
-        return "an MHA draft's ring has no context-parallel layout"
+    if dcp_size > 1 and disaggregation_mode != "null":
+        return "an MHA draft's ring has no context-parallel PD transfer layout"
     # Under CP-TP group sharing the draft runs plain TP over the CP group
     # (draft_attn_parallel_group), and a PD prefill pairs CP rank r with decode
     # TP rank r, so its ring rows hold the head shard a TP decode's ring holds.
@@ -157,8 +157,8 @@ def _mha_ring_unsupported_reason(
             "an MHA draft's ring has no context-parallel layout outside a "
             "CP-TP group-sharing PD prefill"
         )
-    if enable_dp_attention:
-        return "an MHA draft's ring is not supported with DP attention"
+    if enable_dp_attention and disaggregation_mode != "null":
+        return "an MHA draft's ring is not supported with DP attention under PD"
     if draft_window_size is not None:
         return "--speculative-draft-window-size keeps its own compact draft table"
 
@@ -427,15 +427,16 @@ def build_draft_kv_ring(
     )
 
     parallel = get_parallel()
+    is_paged = draft_kv_ring_is_paged(draft_hf_config)
     ring = DFlashDraftKVRing(
         rows_per_req=draft_kv_ring_rows_per_req_from_config(draft_hf_config),
-        dcp_size=parallel.attn_dcp_size,
+        dcp_size=1 if is_paged else parallel.attn_dcp_size,
         req_to_token_rows=req_to_token_rows,
         device=device,
         window_left=get_dflash_attention_sliding_window_size(draft_hf_config),
-        dcp_rank=parallel.attn_dcp_rank,
+        dcp_rank=0 if is_paged else parallel.attn_dcp_rank,
         pool=pool,
-        page_size=pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None,
+        page_size=pool.page_size if is_paged else None,
     )
     ring.warm_block_locs(req_to_token_rows, block_size)
     if parallel.tp_rank == 0:

@@ -2474,6 +2474,14 @@ class DeepseekV2AttentionMLA(
         self.is_nextn = is_nextn
         attn_tp_size = get_parallel().attn_tp_size
         self.use_dsa = is_deepseek_dsa(config)
+        if (
+            self.use_dsa
+            and is_mistral_large_4(config)
+            and get_parallel().attn_dcp_size > 1
+        ):
+            from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
+
+            set_dsa_shards_index_k()
         self.defer_cp_decode_attn_tp = (
             self.use_dsa
             and q_lora_rank is not None

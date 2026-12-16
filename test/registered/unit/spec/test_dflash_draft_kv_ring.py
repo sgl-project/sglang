@@ -191,9 +191,9 @@ class TestResolveMHADraftKVRing(CustomTestCase):
 
     def test_mha_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
-            "dcp": _mha_args(dcp_size=8),
+            "dcp pd": _mha_args(dcp_size=8, disaggregation_mode="decode"),
             "attn cp": _mha_args(attn_cp_size=2),
-            "dp attention": _mha_args(attn_dp_size=2),
+            "dp attention pd": _mha_args(attn_dp_size=2, disaggregation_mode="decode"),
             "draft window": _mha_args(speculative_draft_window_size=512),
         }
         for name, args in cases.items():
@@ -289,8 +289,8 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
         ml4 = _ml4_config()
         cases = {
             "switched off": (False, _dspark_args(ml4), True),
-            "dcp": (None, _dspark_args(ml4, dcp_size=2), True),
-            "dp attention": (None, _dspark_args(ml4, attn_dp_size=2), True),
+            "dcp pd": (None, _dspark_args(ml4, dcp_size=2, disaggregation_mode="decode"), True),
+            "dp attention pd": (None, _dspark_args(ml4, attn_dp_size=2, disaggregation_mode="decode"), True),
             "not sm100": (None, _dspark_args(ml4), False),
             "flashinfer": (
                 None,
@@ -311,7 +311,7 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
                     self._resolve(args, None, sm100=sm100), (False, backend)
                 )
         with _switch(True), self.assertRaisesRegex(ValueError, "context-parallel"):
-            self._resolve(_dspark_args(ml4, dcp_size=2), None)
+            self._resolve(_dspark_args(ml4, dcp_size=2, disaggregation_mode="decode"), None)
         with _switch(True), self.assertRaisesRegex(ValueError, "SM100"):
             self._resolve(_dspark_args(ml4), None, sm100=False)
 
