@@ -49,7 +49,8 @@ logger = init_logger(__name__)
 _ParameterRef = tuple[nn.Module, str, nn.Parameter, torch.Tensor]
 _BufferRef = tuple[nn.Module, str, torch.Tensor]
 # Set while a failed move leaves part of a module on the device, so the one-tensor
-# readiness checks do not take it for loaded; a later whole move either way clears it.
+# readiness checks do not take it for loaded. The value is the dtype the failed move
+# was casting to: until a whole move casts again, the module mixes dtypes.
 _PARTIAL_MOVE_ATTR = "_partially_moved_to_device"
 
 if TYPE_CHECKING:
@@ -64,39 +65,50 @@ def _module_to_local_device(
 ) -> None:
     device = get_local_torch_device()
     tensor = _module_reference_tensor(module)
-    if (
-        tensor is not None
-        and tensor.device == device
-        and _PARTIAL_MOVE_ATTR not in module.__dict__
-    ):
+    marked = _PARTIAL_MOVE_ATTR in module.__dict__
+    if tensor is not None and tensor.device == device and not marked:
         if dtype is None or tensor.dtype == dtype:
             return
     # a failed move points recorded tensors back and marks the module if any stays on
     # the device; a shared pool records none, since each host tensor frees as it moves
-    original_tensors = (
-        None
-        if current_platform.device_shares_host_memory()
-        else _original_tensors(module, device)
-    )
+    original_tensors = None
+    if not current_platform.device_shares_host_memory() and not (
+        # unmarked, the whole module is where its reference tensor is
+        not marked and tensor is not None and _same_device(tensor.device, device)
+    ):
+        original_tensors = _original_tensors(module, device)
     try:
         if dtype is None:
             module.to(device, non_blocking=True)
         else:
             module.to(device, dtype=dtype, non_blocking=True)
     except BaseException as error:
+        # Module._apply's frames would hold a device copy for as long as the error lives
+        traceback.clear_frames(error.__traceback__)
+        if current_platform.is_cuda():
+            # copies queued on this stream (the prefetch one when prefetching) still
+            # write the device tensors dropped or read after this
+            torch.get_device_module().current_stream().synchronize()
         if original_tensors is not None:
-            # Module._apply's frames would keep the last device copy past empty_cache
-            traceback.clear_frames(error.__traceback__)
             _restore_original_tensors(module, original_tensors)
-        if any(
-            _same_device(tensor.device, device)
-            for tensor in chain(module.parameters(), module.buffers())
-        ):
-            module.__dict__[_PARTIAL_MOVE_ATTR] = True
-        else:
-            module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
+        _mark_partial_move(module, device=device, dtype=dtype)
         raise
-    module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
+    if dtype is not None or module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:
+        module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
+
+
+def _mark_partial_move(
+    module: nn.Module, *, device: torch.device, dtype: torch.dtype | None
+) -> None:
+    if any(
+        _same_device(tensor.device, device)
+        for tensor in chain(module.parameters(), module.buffers())
+    ):
+        if dtype is not None or _PARTIAL_MOVE_ATTR not in module.__dict__:
+            module.__dict__[_PARTIAL_MOVE_ATTR] = dtype
+    elif module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:
+        # pointed back whole; a dtype an earlier failure left mixed stays pending
+        module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
 
 
 def _original_tensors(
@@ -123,9 +135,6 @@ def _restore_original_tensors(
     original_tensors: tuple[list[_ParameterRef], list[_BufferRef]],
 ) -> None:
     """Point a partially moved module back at its tensors from before the move, without copies."""
-    if current_platform.is_cuda():
-        # copies already queued on this stream still write the device tensors dropped below
-        torch.get_device_module().current_stream().synchronize()
     if not _point_at_original_tensors(*original_tensors):
         device_bytes = sum(
             map(_non_host_nbytes, chain(module.parameters(), module.buffers()))
@@ -498,7 +507,9 @@ class ComponentOffloadStrategy(ComponentResidencyStrategy):
                 "cpu",
                 non_blocking=not current_platform.device_shares_host_memory(),
             )
-        module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
+        # the module is whole on the host, but a cast it missed is still pending
+        if module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:
+            module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
         self._ready_events.pop(use.component_name, None)
 
     def finish_request(
