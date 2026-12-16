@@ -4,7 +4,7 @@ import asyncio
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import torch
@@ -15,6 +15,9 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
 from transformers import PixtralImageProcessor
 from transformers import PixtralProcessor as HFPixtralProcessor
 from transformers import PreTrainedTokenizerFast
+from transformers.models.pixtral.image_processing_pil_pixtral import (
+    PixtralImageProcessorPil,
+)
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_prefix_key import media_prefix_for_prompt
@@ -25,6 +28,7 @@ from sglang.srt.managers.req_types import (
     MultimodalProcessorOutput,
 )
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.models import pixtral as pixtral_model
 from sglang.srt.models.pixtral import PixtralForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.base_processor import (
@@ -76,26 +80,36 @@ class TestPixtralProcessor(CustomTestCase):
             expected = processor(images=[image], patch_size=28, return_tensors="pt")
             torch.testing.assert_close(item.feature, expected["pixel_values"])
 
-    def test_encoder_preprocess_falls_back_when_image_processor_is_none(self):
+    def test_encoder_preprocess_falls_back_to_requested_backend(self):
         images = [Image.new("RGB", (224, 224), "red")]
-        tower = SimpleNamespace(
-            config=SimpleNamespace(
-                vision_config=SimpleNamespace(
-                    patch_size=14, image_size=1024, spatial_merge_size=2
+        for backend, processor_cls in (
+            ("auto", PixtralImageProcessor),
+            ("torchvision", PixtralImageProcessor),
+            ("pil", PixtralImageProcessorPil),
+        ):
+            tower = SimpleNamespace(
+                config=SimpleNamespace(
+                    vision_config=SimpleNamespace(
+                        patch_size=14, image_size=1024, spatial_merge_size=2
+                    )
+                ),
+                vision_args=SimpleNamespace(patch_size=14, spatial_merge_size=2),
+            )
+            mm_args = SimpleNamespace(image_processor_backend=backend)
+            with (
+                self.subTest(backend=backend),
+                patch.object(pixtral_model, "get_mm", return_value=mm_args),
+            ):
+                batch = PixtralForConditionalGeneration.preprocess_mm_for_encoder(
+                    tower,
+                    images,
+                    Modality.IMAGE,
+                    {},
+                    image_processor=None,
                 )
-            ),
-            vision_args=SimpleNamespace(patch_size=14, spatial_merge_size=2),
-        )
-        batch = PixtralForConditionalGeneration.preprocess_mm_for_encoder(
-            tower,
-            images,
-            Modality.IMAGE,
-            {},
-            image_processor=None,
-        )
-        self.assertEqual(batch["image_grid_thw"].tolist(), [[1, 16, 16]])
-        self.assertEqual(len(batch.mm_items), 1)
-        self.assertIsNotNone(tower._fallback_image_processor)
+                self.assertIs(type(tower._fallback_image_processor), processor_cls)
+                self.assertEqual(batch["image_grid_thw"].tolist(), [[1, 16, 16]])
+                self.assertEqual(len(batch.mm_items), 1)
 
     def test_remote_encoder_mixed_image_rows(self):
         processor = self._make_processor()

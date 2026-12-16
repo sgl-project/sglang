@@ -342,7 +342,9 @@ class PixtralForConditionalGeneration(nn.Module):
         if image_processor is None:
             image_processor = getattr(self, "_fallback_image_processor", None)
             if image_processor is None:
-                image_processor = build_pixtral_image_processor(self.config)
+                image_processor = build_pixtral_image_processor(
+                    self.config, get_mm().image_processor_backend
+                )
                 self._fallback_image_processor = image_processor
         patch = self.vision_args.patch_size
         merge = self.vision_args.spatial_merge_size

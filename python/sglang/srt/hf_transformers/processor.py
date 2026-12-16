@@ -524,7 +524,7 @@ def _get_processor(
         isinstance(processor, PreTrainedTokenizerBase)
         and getattr(config, "model_type", None) == "pixtral"
     ):
-        processor = wrap_as_pixtral(processor, config)
+        processor = wrap_as_pixtral(processor, config, image_processor_backend)
 
     tokenizer = get_tokenizer_from_processor(processor)
 
