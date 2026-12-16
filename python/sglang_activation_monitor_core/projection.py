@@ -6,6 +6,12 @@ import torch
 import torch.nn.functional as F
 from sglang_activation_monitor_core.schemas import RMSNormalization
 
+TORCH_DTYPES = {
+    "float32": torch.float32,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+}
+
 _CHUNK_ROWS = 1024
 
 
@@ -17,14 +23,14 @@ def rms_normalize(
 ) -> torch.Tensor:
     """Round to the input dtype, normalize in FP32, round back to the input dtype,
     then cast to the output dtype."""
-    value = value.to(getattr(torch, normalization.input_dtype))
+    value = value.to(TORCH_DTYPES[normalization.input_dtype])
     value = F.rms_norm(
         value.float(),
         (value.shape[-1],),
         norm_weight,
         normalization.epsilon,
     ).to(value.dtype)
-    return value.to(getattr(torch, normalization.output_dtype))
+    return value.to(TORCH_DTYPES[normalization.output_dtype])
 
 
 def projected_chunks(
