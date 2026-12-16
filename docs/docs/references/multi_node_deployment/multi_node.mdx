@@ -37,7 +37,9 @@ Please refer to [DeepSeek documents for reference](/cookbook/autoregressive/Deep
 
 ## Multi-Node Inference on SLURM
 
-Run one Slurm task per node with eight GPUs each for tensor parallelism across 16 GPUs. Before you submit the script with `sbatch`, create the `SLURM_Logs` directory, set your partition, and replace `ENV_FOLDER` and `MODEL_PATH` with paths accessible on both nodes.
+Run one Slurm task per node with eight GPUs each for tensor parallelism across 16 GPUs. Set your partition and replace `ENV_FOLDER` and `MODEL_PATH` with paths accessible on both nodes.
+
+To collect all logs in one place, submit the job from a shared directory mounted at the same path on both nodes. Run `mkdir -p SLURM_Logs` there before submitting with `sbatch`. Make sure your job can write to `SLURM_Logs` from both nodes. The batch script writes the `*_master.*` logs. Each task writes its own logs on its compute node, with `%n` in the filename set to `0` or `1`.
 
 ```bash Command
 #!/bin/bash -l
@@ -90,6 +92,6 @@ srun --ntasks=2 --nodes=2 --output="SLURM_Logs/%x_%j_node%n.out" \
     '
 ```
 
-Check the rank 0 log for server startup. From the head node, send [OpenAI-compatible requests](../../basic_usage/openai_api_completions) to `http://127.0.0.1:30000/v1`.
+Check your job's `*_node0.out` and `*_node0.err` files in `SLURM_Logs` for server startup. From the head node, send [OpenAI-compatible requests](/docs/basic_usage/openai_api_completions) to `http://127.0.0.1:30000/v1`.
 
 Thanks for [aflah02](https://github.com/aflah02) for providing the example, based on his [blog post](https://aflah02.substack.com/p/multi-node-llm-inference-with-sglang).
