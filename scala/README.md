@@ -5,6 +5,9 @@ layer buffers within SGLang. This reduces the GPU memory needed for context
 state at the cost of pinned host memory and transfers on each forward pass.
 Model weights remain on the GPU. SCALA is off by default.
 
+**For developers:** See the [engineering guide](../python/sglang/srt/scala/AGENTS.md)
+for architecture, implementation details, performance tuning and testing.
+
 ## Serving
 
 Use an NVIDIA CUDA environment with a CUDA compiler for the JIT transfer
