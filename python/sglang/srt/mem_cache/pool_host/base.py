@@ -440,6 +440,8 @@ class HostKVCache(abc.ABC):
     storage_page_align = 1
     # Whether a retraction backup into this pool needs the host to wait for its copy.
     backup_needs_host_wait = False
+    token_origins: Optional[torch.Tensor] = None
+    _destroyed: bool = False
 
     def __init__(
         self,
@@ -478,6 +480,7 @@ class HostKVCache(abc.ABC):
         self.device = device
         self.allocator = get_allocator_from_storage(allocator_type)
         self.can_use_write_back_jit = False
+        self._destroyed = False
 
         self.dtype = dtype
         self.size_per_token = size_per_token
@@ -566,6 +569,9 @@ class HostKVCache(abc.ABC):
         """
         return [self.size * self.size_per_token]
 
+    def supports_storage_backend(self, backend: str) -> bool:
+        return True
+
     def destroy(self):
         """Unregister pinned host buffers in userspace before process exit.
 
@@ -574,7 +580,7 @@ class HostKVCache(abc.ABC):
         sleep for tens of seconds. Idempotent. (Only the host_register path
         needs this; npu/musa pin_memory buffers are freed by torch.)
         """
-        if getattr(self, "_destroyed", False):
+        if self._destroyed:
             return
         self._destroyed = True
         buffers = getattr(self, "kv_buffer", None)

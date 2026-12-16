@@ -87,6 +87,8 @@ def _fake_pool(name: str) -> SimpleNamespace:
         size=128,
         logical_size=128,
         can_use_write_back_jit=True,
+        supports_storage_backend=lambda backend: True,
+        token_origins=None,
     )
 
 

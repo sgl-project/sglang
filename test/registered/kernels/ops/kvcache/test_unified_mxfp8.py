@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(
 PS, HD = 128, 128
 
 
-def _make_unified_pool(heads, page_size=PS):
+def _make_unified_pool(heads, page_size=PS, *, has_token_origins=False):
     from sglang.srt.mem_cache.kv.layout.mha import MHASubPoolSpec, MHAView
     from sglang.test.unified_allocator_fixtures import arena_of
 
@@ -31,6 +31,7 @@ def _make_unified_pool(heads, page_size=PS):
             store_dtype=torch.uint8,
             kv_cache_dtype=torch.float8_e4m3fn,
             is_mxfp8=True,
+            has_token_origins=has_token_origins and name == "full",
             grow_direction=grow,
         )
         for name, grow in (("full", "down"), ("swa", "up"))
@@ -44,6 +45,41 @@ def _make_unified_pool(heads, page_size=PS):
     return MHAView(
         arena=arena, spec=specs[0], page_size=page_size, model_layer_ids=(0, 1)
     )
+
+
+@pytest.mark.parametrize("backend", ["direct", "kernel"])
+def test_hicache_roundtrip_preserves_mxfp8_and_token_origins(backend):
+    from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions
+
+    view = _make_unified_pool(2, has_token_origins=True)
+    host = view.host_layout().build(
+        HostPoolOptions(
+            ratio=1,
+            size=0,
+            page_size=PS,
+            layout="page_first_direct" if backend == "direct" else "page_first",
+            allocator_type="default",
+            pool_label="full",
+        )
+    )
+    try:
+        pages = view.get_page_envelope_buffer()
+        source = torch.arange(PS, 2 * PS, device="cuda")
+        dest = source + PS
+        indices = host.alloc(PS)
+        pages[1].copy_(torch.arange(pages.shape[1], device="cuda").to(torch.uint8))
+        pages[2].zero_()
+        transfer_stream = torch.cuda.Stream()
+        transfer_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(transfer_stream):
+            host.backup_from_device_all_layer(view, indices, source, backend)
+            host.load_to_device_per_layer(view, indices, dest, 0, backend)
+        host.destroy()
+        transfer_stream.synchronize()
+        assert torch.equal(pages[1], pages[2])
+        assert torch.equal(view.token_origins[source], view.token_origins[dest])
+    finally:
+        host.destroy()
 
 
 @pytest.mark.parametrize("pack_gqa", [False, True], ids=["unpacked", "packed"])

@@ -250,6 +250,8 @@ class PrefetchAck:
 
 class StorageOperation:
     counter = 0
+    _origin_mismatch_cap: Optional[int] = None
+    _origin_verified_tokens: int = 0
 
     def __init__(
         self,
@@ -377,6 +379,8 @@ def check_dcp_l3_extra_pool(entry: Any, anchor: Any) -> None:
 class HiCacheController:
     # Default for controllers built without __init__ (unit tests read backup_skip).
     storage_backend = None
+    storage_host_pool = None
+    _has_storage_token_origins: bool = False
 
     def __init__(
         self,
@@ -707,6 +711,23 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
+        if not self.storage_host_pool.supports_storage_backend(storage_backend):
+            raise ValueError(
+                f"{type(self.storage_host_pool).__name__} cannot preserve its page format "
+                f"with storage backend {storage_backend!r}"
+            )
+        has_storage_token_origins = (
+            self.storage_host_pool is not None
+            and self.storage_host_pool.token_origins is not None
+        )
+        if (
+            has_storage_token_origins
+            and self.pp_group is not None
+            and torch.distributed.get_world_size(group=self.pp_group) > 1
+        ):
+            raise ValueError(
+                "KV token origins do not support pipeline-parallel HiCache storage."
+            )
         key_scheme = get_memory().hicache_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(
@@ -831,6 +852,7 @@ class HiCacheController:
             # from other collectives and consistent across CPxTP participants.
             self.prefetch_hits_sync_groups = self._create_sync_groups()
             self.prefetch_completion_sync_groups = self._create_sync_groups()
+            self._has_storage_token_origins = has_storage_token_origins
 
             # Select the get and set functions
             self.page_get_func = self._generic_page_get
@@ -878,6 +900,7 @@ class HiCacheController:
             self._destroy_sync_groups(self.prefetch_completion_sync_groups)
             self.prefetch_hits_sync_groups = []
             self.prefetch_completion_sync_groups = []
+            self._has_storage_token_origins = False
             try:
                 if (
                     hasattr(self, "storage_backend")
@@ -1877,6 +1900,38 @@ class HiCacheController:
             except Empty:
                 continue
 
+    def _verify_origin_agreement(
+        self,
+        token_origins: torch.Tensor,
+        host_indices: torch.Tensor,
+        page_size: int,
+    ) -> int:
+        num_pages = host_indices.numel() // page_size
+        if num_pages == 0 or not self.prefetch_completion_sync_groups:
+            return num_pages * page_size
+        indices_cpu = host_indices.detach().to(device="cpu", dtype=torch.long)
+        page_origins = token_origins.index_select(0, indices_cpu).reshape(
+            num_pages, page_size, 2
+        )
+        lo = page_origins.clone()
+        self._all_reduce(
+            lo, torch.distributed.ReduceOp.MIN, self.prefetch_completion_sync_groups
+        )
+        mismatches = (page_origins != lo).any(dim=(1, 2)).to(torch.int64)
+        self._all_reduce(
+            mismatches,
+            torch.distributed.ReduceOp.MAX,
+            self.prefetch_completion_sync_groups,
+        )
+        if not mismatches.any():
+            return num_pages * page_size
+        first_bad = int(mismatches.nonzero(as_tuple=False)[0].item())
+        logger.warning(
+            "HiCache L3 origin mismatch across ranks at page %d; rejecting remaining prefix.",
+            first_bad,
+        )
+        return first_bad * page_size
+
     def _reduce_prefetch_ack(self, ack: PrefetchAck) -> None:
         """Synchronize all ranks to agree on a PrefetchAck."""
         if ack.completed_tokens is not None:
@@ -1890,3 +1945,24 @@ class HiCacheController:
                 self.prefetch_completion_sync_groups,
             )
             ack.completed_tokens = completed_tokens_tensor.item()
+            if self._has_storage_token_origins and ack.operation is not None:
+                if ack.operation._origin_mismatch_cap is not None:
+                    ack.completed_tokens = min(
+                        ack.completed_tokens, ack.operation._origin_mismatch_cap
+                    )
+                elif (
+                    self.prefetch_completion_sync_groups
+                    and ack.completed_tokens > ack.operation._origin_verified_tokens
+                ):
+                    verified = ack.operation._origin_verified_tokens
+                    agreed = self._verify_origin_agreement(
+                        self.storage_host_pool.token_origins,
+                        ack.operation.host_indices[verified : ack.completed_tokens],
+                        self.page_size,
+                    )
+                    if agreed < ack.completed_tokens - verified:
+                        valid_tokens = verified + agreed
+                        ack.operation._origin_mismatch_cap = valid_tokens
+                        ack.completed_tokens = valid_tokens
+                    else:
+                        ack.operation._origin_verified_tokens = ack.completed_tokens

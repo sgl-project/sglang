@@ -416,6 +416,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
 
         # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
         # which holds for EAGLE/MTP drafts that reuse the target's attention config.
+        used_fused_full_entry = False
         if (
             kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
         ) and not kvc.is_draft_worker:
@@ -423,6 +424,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
+                used_fused_full_entry = True
             elif (
                 eagle_draft_num_layers is not None
                 and int(eagle_draft_num_layers) > 0
@@ -520,6 +522,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
+                used_fused_full_entry = True
             elif (
                 draft_num_layers is not None
                 and int(draft_num_layers) > 0
@@ -539,6 +542,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 and is_dmtp_draft_config(draft_model_config.hf_config)
             ):
                 self._cell_size += target_layer_cell_size
+        if not used_fused_full_entry:
+            self._cell_size += kvc.token_metadata_bytes
 
     def _compute_cell_size(
         self,
@@ -1027,6 +1032,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
+        self._token_metadata_bytes = kvc.token_metadata_bytes
         model_config = kvc.model_config
         kv_cache_dtype = kvc.kv_cache_dtype
         kv_size = torch._utils._element_size(kv_cache_dtype)
@@ -1181,13 +1187,12 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         self._recompute_cell_size()
 
     def _full_cell_bytes(self) -> int:
-        """Bytes per full-side token: the fused entry when the draft is placed
-        there, else the target's rows plus the private draft's full rows."""
         if self._fused_full_entry is not None:
             return self._fused_full_entry
         return (
             self._full_per_token * (self._full_layers_num + self._draft_full_layers_num)
             + self._full_dequant_per_token
+            + self._token_metadata_bytes
         )
 
     def _swa_cell_bytes(self) -> int:
@@ -1210,6 +1215,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 + self._swa_per_token * self._draft_swa_layers_num
                 + self._swa_per_token * self._draft_swa_full_layers_num
                 + self._draft_cell_size
+                + self._token_metadata_bytes
             )
         else:
             self._cell_size = (
