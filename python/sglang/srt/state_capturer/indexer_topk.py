@@ -86,12 +86,16 @@ def maybe_capture_shared_indexer_topk(
     topk_indices holds the indices attention reads, not sequence positions, so
     the layer's slot takes the previous layer's captured rows instead.
     """
-    if topk_indices is None:
-        return None
-    if (cap := get_global_indexer_capturer()) is not None:
-        previous = cap.device_cache.buffer[: topk_indices.shape[0], layer_id - 1, :]
-        cap.capture(layer_id=layer_id, topk_indices=previous)
+    if topk_indices is not None:
+        maybe_capture_previous_layer_topk(layer_id, num_rows=topk_indices.shape[0])
     return topk_indices
+
+
+def maybe_capture_previous_layer_topk(layer_id: int, num_rows: int) -> None:
+    """Capture the previous layer's rows of this forward as layer_id's own."""
+    if (cap := get_global_indexer_capturer()) is not None:
+        previous = cap.device_cache.buffer[:num_rows, layer_id - 1, :]
+        cap.capture(layer_id=layer_id, topk_indices=previous)
 
 
 def extract_indexer_topk_from_meta_info(data):

@@ -1565,21 +1565,16 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         self,
         metadata: BaseIndexerMetadata,
         logits: torch.Tensor,
-        positions_out: Optional[torch.Tensor],
+        capturing: bool,
         **kwargs,
-    ) -> torch.Tensor:
-        """metadata.topk_transform, also writing the selected sequence positions to
-        positions_out when it is given."""
-        if positions_out is not None:
-            positions_out.copy_(
-                metadata.topk_positions(
-                    logits,
-                    self.index_topk,
-                    ks=kwargs.get("ks"),
-                    ke_offset=kwargs.get("ke_offset"),
-                )
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """metadata.topk_transform and, when capturing, the sequence positions of
+        the same selection."""
+        if capturing:
+            return metadata.topk_transform_with_positions(
+                logits, self.index_topk, **kwargs
             )
-        return metadata.topk_transform(logits, self.index_topk, **kwargs)
+        return metadata.topk_transform(logits, self.index_topk, **kwargs), None
 
     def _mask_init_and_local_tokens(
         self,
@@ -1933,10 +1928,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         else:
             # NOTE(dark): logits should be cleaned in topk_transform
             self._mask_init_and_local_tokens(logits, seqlens_32)
-            positions = self._new_topk_positions(
-                capturing, logits.shape[0], logits.device
-            )
-            topk_result = self._topk_transform(metadata, logits, positions)
+            topk_result, positions = self._topk_transform(metadata, logits, capturing)
         # Restore possible padding exist in the hidden states.
         if q_offset < q_fp8.shape[0]:
             pad_len = q_fp8.shape[0] - q_offset
@@ -2276,12 +2268,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             assert logits.shape[1] == k_offset
 
             self._mask_init_and_local_tokens(logits, seq_lens_expanded, ks)
-            topk_result[:q_offset] = self._topk_transform(
-                metadata,
-                logits,
-                None if positions is None else positions[:q_offset],
-                ks=ks,
+            topk_result[:q_offset], raw_positions = self._topk_transform(
+                metadata, logits, capturing, ks=ks
             )
+            if positions is not None:
+                positions[:q_offset] = raw_positions
             maybe_capture_indexer_topk(
                 layer_id, positions if positions is not None else topk_result
             )
@@ -2397,10 +2388,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 cu_seqlens_q_chunk = cu_seqlens_q_full[start:end]
                 batch_idx_chunk = token_to_batch_idx[start:end]
 
-            raw_topk_chunk = self._topk_transform(
+            raw_topk_chunk, raw_positions_chunk = self._topk_transform(
                 metadata,
                 logits_chunk,
-                None if positions is None else positions[start:end],
+                capturing,
                 ks=ks[start:end],
                 cu_seqlens_q=cu_seqlens_q_chunk,
                 ke_offset=lengths_chunk,
@@ -2408,6 +2399,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 topk_indices_offset_override=topk_offset_chunk,
             )
             dst[start - dst_base : end - dst_base] = raw_topk_chunk
+            if positions is not None:
+                positions[start:end] = raw_positions_chunk
             del logits_chunk
             start = end
 
@@ -2713,12 +2706,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             dtype=torch.float32,
             device=x_meta.device,
         )
-        positions = self._new_topk_positions(
-            self._captures_topk_positions(metadata),
-            dummy_logits.shape[0],
-            dummy_logits.device,
+        raw_topk_result, positions = self._topk_transform(
+            metadata, dummy_logits, self._captures_topk_positions(metadata)
         )
-        raw_topk_result = self._topk_transform(metadata, dummy_logits, positions)
         maybe_capture_indexer_topk(
             layer_id, positions if positions is not None else raw_topk_result
         )

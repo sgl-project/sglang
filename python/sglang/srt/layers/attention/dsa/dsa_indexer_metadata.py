@@ -148,21 +148,6 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
     def get_token_to_batch_idx(self) -> torch.Tensor:
         return self.attn_metadata.token_to_batch_idx
 
-    def topk_positions(
-        self,
-        logits: torch.Tensor,
-        topk: int,
-        ks: Optional[torch.Tensor] = None,
-        ke_offset: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Top-k as positions in each row's own sequence.
-
-        topk_transform makes the same selection and then remaps it to the indices
-        attention reads; a replay consumer needs the positions.
-        """
-        lengths = ke_offset if ke_offset is not None else self.get_seqlens_expanded()
-        return self.topk_backend.topk_func(logits, lengths, topk, row_starts=ks)
-
     def topk_transform(
         self,
         logits: torch.Tensor,
@@ -173,6 +158,30 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
         batch_idx_list: Optional[List[int]] = None,
         topk_indices_offset_override: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        return self.topk_transform_with_positions(
+            logits,
+            topk,
+            ks=ks,
+            cu_seqlens_q=cu_seqlens_q,
+            ke_offset=ke_offset,
+            batch_idx_list=batch_idx_list,
+            topk_indices_offset_override=topk_indices_offset_override,
+            want_positions=False,
+        )[0]
+
+    def topk_transform_with_positions(
+        self,
+        logits: torch.Tensor,
+        topk: int,
+        ks: Optional[torch.Tensor] = None,
+        cu_seqlens_q: Optional[torch.Tensor] = None,
+        ke_offset: Optional[torch.Tensor] = None,
+        batch_idx_list: Optional[List[int]] = None,
+        topk_indices_offset_override: Optional[torch.Tensor] = None,
+        want_positions: bool = True,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        """topk_transform, plus the same selection as positions in each row's own
+        sequence: what a replay consumer needs, where attention reads KV indices."""
         if topk_indices_offset_override is not None:
             cu_topk_indices_offset = topk_indices_offset_override
             cu_seqlens_q_topk = None
@@ -192,7 +201,7 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             seq_lens_topk = ke_offset
         else:
             seq_lens_topk = self.get_seqlens_expanded()
-        return self.topk_backend.topk_transform(
+        return self.topk_backend.topk_transform_with_positions(
             logits=logits,
             lengths=seq_lens_topk,
             topk=topk,
@@ -204,4 +213,5 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
             batch_idx_list=batch_idx_list,
             force_unfused_topk=self.force_unfused_topk,
             packed_extend_topk=self.packed_extend_topk,
+            want_positions=want_positions,
         )

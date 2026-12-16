@@ -10,6 +10,10 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     _skips_eager_idle,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import DSAIndexerMetadata
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import (
+    DSATopKBackend,
+    TopkTransformMethod,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha import (
     forward_dsa_indexer_for_mha,
@@ -23,6 +27,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 _INDEXER = "sglang.srt.layers.attention.dsa.dsa_indexer"
 _CAPTURER = "sglang.srt.state_capturer.indexer_topk"
 _MHA = "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha"
+_TOPK_BACKEND = "sglang.srt.layers.attention.dsa.dsa_topk_backend"
 
 # Positions [0, 1] of a request whose KV rows start at slot 64.
 _POSITIONS = torch.tensor([[0, 1, -1]], dtype=torch.int32)
@@ -107,15 +112,16 @@ class TestDSAIndexerTopkCapture(unittest.TestCase):
     def test_k_only_forward_captures_positions(self):
         metadata = create_autospec(DSAIndexerMetadata, instance=True)
         metadata.get_seqlens_expanded.return_value = torch.tensor([2])
-        metadata.topk_positions.return_value = _POSITIONS
-        metadata.topk_transform.return_value = _ATTENTION_INDICES
+        metadata.topk_transform_with_positions.return_value = (
+            _ATTENTION_INDICES,
+            _POSITIONS,
+        )
         indexer = MagicMock(spec=Indexer)
         indexer.index_topk = 3
         indexer.dsa_enable_prefill_cp = False
         indexer._captures_topk_positions = partial(
             Indexer._captures_topk_positions, indexer
         )
-        indexer._new_topk_positions = partial(Indexer._new_topk_positions, indexer)
         indexer._topk_transform = partial(Indexer._topk_transform, indexer)
         capturer = _FakeCapturer(num_rows=1, num_layers=2, topk=3)
         batch = SimpleNamespace(
@@ -165,6 +171,53 @@ class TestDSAIndexerTopkCapture(unittest.TestCase):
             )
 
         self.assertTrue(run_indexer.call_args.kwargs["return_indices"])
+
+
+class TestDSATopkPositions(unittest.TestCase):
+    """The captured positions and the indices attention reads come from one top-k
+    selection, so a tie at the k-th score cannot split them."""
+
+    def _transform(self, **kwargs):
+        return DSATopKBackend.SGL_KERNEL.topk_transform_with_positions(
+            logits=torch.zeros(1, 128), lengths=torch.tensor([66]), topk=3, **kwargs
+        )
+
+    def test_ragged_positions_are_the_output_minus_its_offset(self):
+        with patch(
+            f"{_TOPK_BACKEND}._topk_transform_v2_ragged",
+            return_value=_ATTENTION_INDICES.clone(),
+        ) as select:
+            result, positions = self._transform(
+                topk_transform_method=TopkTransformMethod.RAGGED,
+                attn_metadata=None,
+                topk_indices_offset=torch.tensor([64], dtype=torch.int32),
+            )
+
+        select.assert_called_once()
+        self.assertTrue(torch.equal(result, _ATTENTION_INDICES))
+        self.assertTrue(torch.equal(positions, _POSITIONS))
+
+    def test_packed_pages_are_mapped_from_the_selected_positions(self):
+        # Request 1 owns pages 7 and 9 of 64 slots; position 65 is slot 1 of page 9.
+        selected = torch.tensor([[0, 65, -1]], dtype=torch.int32)
+        attn_metadata = SimpleNamespace(
+            real_page_table=torch.tensor([[3, 4], [7, 9]], dtype=torch.int32),
+            page_size=64,
+            prefill_cp_sharded=False,
+            token_to_batch_idx=torch.tensor([1], dtype=torch.int32),
+        )
+        with patch(
+            f"{_TOPK_BACKEND}._topk_transform_v2_ragged", return_value=selected
+        ) as select:
+            result, positions = self._transform(
+                topk_transform_method=TopkTransformMethod.PAGED,
+                attn_metadata=attn_metadata,
+                row_starts=torch.tensor([0], dtype=torch.int32),
+            )
+
+        select.assert_called_once()
+        self.assertEqual(result.tolist(), [[7 * 64, 9 * 64 + 1, -1]])
+        self.assertIs(positions, selected)
 
 
 if __name__ == "__main__":
