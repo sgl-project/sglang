@@ -3,8 +3,11 @@
 import json
 import os
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,8 +17,13 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 from sglang.srt.distributed import parallel_state
-from sglang.srt.managers.io_struct import UpdateWeightFromDiskReqInput
+from sglang.srt.managers.io_struct import (
+    BeginWeightUpdateReqInput,
+    PluginWeightUpdateReqInput,
+    UpdateWeightFromDiskReqInput,
+)
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components import weight_updater as wu
 from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
     gather_pp_weight_update_rejection,
@@ -204,6 +212,144 @@ class TestSharedPpRejection(CustomTestCase):
                 ),
                 REASON,
             )
+
+
+@contextmanager
+def _one_rank_gloo(directory):
+    dist.init_process_group(
+        backend="gloo",
+        init_method=(Path(directory) / "single").as_uri(),
+        rank=0,
+        world_size=1,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        yield
+    finally:
+        dist.destroy_process_group()
+
+
+class TestDraftOnlyIgnoresSharedTargetRejection(CustomTestCase):
+    """The shared refusal is derived from the target model, so only a request
+    that selects the target inherits it."""
+
+    @staticmethod
+    def _runner(role, writes):
+        return SimpleNamespace(
+            weight_updater=SimpleNamespace(
+                load_rejection=lambda op: None,
+                begin_weight_update=lambda: writes.append(f"{role}_restored"),
+            )
+        )
+
+    @contextmanager
+    def _manager(self, *, pp_rejection, draft_error=None):
+        writes = []
+        target = self._runner("target", writes)
+        draft = self._runner("draft", writes)
+        draft_worker = SimpleNamespace(
+            _draft_weight_update_error=draft_error,
+            weight_update_runners=lambda: [("draft", draft)],
+        )
+        with get_parallel().override(
+            tp_group=SimpleNamespace(cpu_group=None, world_size=1),
+            tp_size=1,
+            tp_rank=0,
+            attn_dp_enabled=False,
+        ):
+            manager = SchedulerWeightUpdaterManager(
+                tp_worker=SimpleNamespace(
+                    model_runner=target,
+                    weight_update_runners=lambda: [("target", target)],
+                ),
+                draft_worker=draft_worker,
+                memory_saver_adapter=None,
+                flush_cache=lambda **kwargs: True,
+                is_fully_idle=lambda **kwargs: True,
+                scheduler=SimpleNamespace(
+                    wait_for_launched_forward=lambda: None,
+                    record_weight_version_change=lambda new_version: None,
+                ),
+                pp_weight_update_rejection=pp_rejection,
+            )
+            yield manager, writes
+
+    def test_a_draft_only_begin_ignores_the_shared_target_refusal(self):
+        with self._manager(pp_rejection=REASON) as (manager, writes):
+            output = manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector="draft")
+            )
+        self.assertTrue(output.success, output.message)
+        self.assertEqual(writes, ["draft_restored"])
+
+    def test_a_target_begin_still_refuses_with_the_shared_reason(self):
+        for selector in ("all", "target"):
+            with self.subTest(selector=selector):
+                with self._manager(pp_rejection=REASON) as (manager, writes):
+                    output = manager.begin_weight_update(
+                        BeginWeightUpdateReqInput(selector=selector)
+                    )
+                self.assertFalse(output.success)
+                self.assertEqual(output.message, REASON)
+                self.assertEqual(writes, [])
+
+    def test_a_draft_only_begin_keeps_the_drafts_own_refusal(self):
+        with self._manager(pp_rejection=REASON, draft_error=OWN_REASON) as (
+            manager,
+            writes,
+        ):
+            output = manager.begin_weight_update(
+                BeginWeightUpdateReqInput(selector="draft")
+            )
+        self.assertFalse(output.success)
+        self.assertEqual(output.message, OWN_REASON)
+        self.assertEqual(writes, [])
+
+    def test_a_draft_only_plugin_update_ignores_the_shared_target_refusal(self):
+        calls = []
+        handler = lambda context, payload: (calls.append(context), [])[1]
+        with self._manager(pp_rejection=REASON) as (manager, writes):
+            manager._session = wu._WeightUpdateSession(selector="draft")
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                _one_rank_gloo(tmp),
+                patch.object(
+                    wu,
+                    "current_platform",
+                    SimpleNamespace(
+                        get_weight_update_handlers=lambda: {"test": handler}
+                    ),
+                ),
+            ):
+                output = manager.plugin_weight_update(
+                    PluginWeightUpdateReqInput(handler="test", selector="draft")
+                )
+        self.assertTrue(output.success, output.message)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([role for role, _ in calls[0].runners], ["draft"])
+
+    def test_a_target_plugin_update_still_refuses_with_the_shared_reason(self):
+        calls = []
+        handler = lambda context, payload: (calls.append(context), [])[1]
+        for selector in ("all", "target"):
+            with self.subTest(selector=selector):
+                with self._manager(pp_rejection=REASON) as (manager, writes):
+                    manager._session = wu._WeightUpdateSession(selector=selector)
+                    with patch.object(
+                        wu,
+                        "current_platform",
+                        SimpleNamespace(
+                            get_weight_update_handlers=lambda: {"test": handler}
+                        ),
+                    ):
+                        output = manager.plugin_weight_update(
+                            PluginWeightUpdateReqInput(
+                                handler="test", selector=selector
+                            )
+                        )
+                self.assertFalse(output.success)
+                self.assertEqual(output.message, REASON)
+        self.assertEqual(calls, [])
 
 
 def _run_gather(
@@ -542,6 +688,139 @@ def test_a_rejoining_rank_stays_out_of_the_startup_gather(tmp_path, marked, expe
     joiner = [r for r in records if r["joiner"]]
     assert len(joiner) == 1, records
     assert joiner[0]["shared"] == expected, records
+
+
+def _run_joiner_draft_update(rank, world_size, init_method, outdir):
+    """A recovery joiner and its survivor both update only the draft.
+
+    The survivor still holds the startup target refusal, which a draft-only
+    request does not select; the joiner holds no shared reason of its own.
+    """
+    path = outdir / f"joinerdraft{rank}.json"
+    record = {"rank": rank, "writes": [], "entered_barrier": False}
+
+    def dump():
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(record))
+        tmp.replace(path)
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    group = None
+    try:
+        group = parallel_state.init_model_parallel_group(
+            group_ranks=[[0, 1]],
+            local_rank=rank,
+            backend="gloo",
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            use_mscclpp=False,
+            use_torch_symm_mem_allreduce=False,
+        )
+        target_model = _module(marked=rank == 0)
+        target_worker = SimpleNamespace(
+            model_runner=SimpleNamespace(model=target_model),
+            weight_update_runners=lambda: [],
+        )
+        target_runner = SimpleNamespace(
+            weight_updater=SimpleNamespace(
+                load_rejection=lambda op: stage_weight_update_rejection(target_worker),
+                begin_weight_update=lambda: record["writes"].append("target_restored"),
+            )
+        )
+        target_worker.weight_update_runners = lambda: [("target", target_runner)]
+        draft_runner = SimpleNamespace(
+            weight_updater=SimpleNamespace(
+                load_rejection=lambda op: None,
+                begin_weight_update=lambda: record["writes"].append("draft_restored"),
+            )
+        )
+        draft_worker = SimpleNamespace(
+            _draft_weight_update_error=None,
+            weight_update_runners=lambda: [("draft", draft_runner)],
+        )
+        real_barrier = wu.control_request_barrier
+
+        def barrier():
+            record["entered_barrier"] = True
+            dump()
+
+        wu.control_request_barrier = barrier
+        try:
+            launch = {"tp_size": 2, "ep_size": 2, "pp_size": 1}
+            if rank == world_size - 1:
+                launch["ep_join_mode"] = "recover"
+            with (
+                _published_launch(**launch),
+                get_parallel().override(tp_group=group, pp_group=None, tp_size=2),
+                patch.object(parallel_state, "_is_cpu", True),
+                parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(
+                    False
+                ),
+            ):
+                scheduler = SimpleNamespace(
+                    tp_worker=target_worker,
+                    draft_worker=draft_worker,
+                    memory_saver_adapter=None,
+                    flush_cache=lambda **kwargs: True,
+                    is_fully_idle=lambda **kwargs: True,
+                    metrics_collector=None,
+                    wait_for_launched_forward=lambda: None,
+                    record_weight_version_change=lambda **kwargs: None,
+                )
+                scheduler.scheduler = scheduler
+                if rank == 0:
+                    manager = SchedulerWeightUpdaterManager(
+                        tp_worker=target_worker,
+                        draft_worker=draft_worker,
+                        memory_saver_adapter=None,
+                        flush_cache=lambda **kwargs: True,
+                        is_fully_idle=lambda **kwargs: True,
+                        scheduler=scheduler,
+                        metrics_collector=None,
+                        pp_weight_update_rejection=REASON,
+                    )
+                else:
+                    Scheduler.init_weight_updater(scheduler)
+                    manager = scheduler.weight_updater
+                record["shared"] = manager.pp_weight_update_rejection
+                output = manager.begin_weight_update(
+                    BeginWeightUpdateReqInput(selector="draft")
+                )
+            record.update(success=output.success, message=output.message)
+        finally:
+            wu.control_request_barrier = real_barrier
+    finally:
+        dump()
+        if group is not None:
+            group.destroy()
+        dist.destroy_process_group()
+
+
+def test_a_joiner_and_its_survivor_both_accept_a_draft_only_update_on_gloo(tmp_path):
+    """The survivor's shared target refusal must not reach a draft-only update.
+
+    On the unfixed head the survivor refuses before the barrier while the
+    joiner, whose guard kept it out of the startup gather, enters it.
+    """
+    _spawn_bounded(
+        60,
+        _run_joiner_draft_update,
+        args=(2, (tmp_path / "rendezvous").as_uri(), tmp_path),
+        nprocs=2,
+    )
+    records = [
+        json.loads(p.read_text()) for p in sorted(tmp_path.glob("joinerdraft*.json"))
+    ]
+    assert [r["shared"] for r in records] == [REASON, None], records
+    assert [r["success"] for r in records] == [True, True], records
+    assert [r["writes"] for r in records] == [["draft_restored"]] * 2, records
+    assert [r["entered_barrier"] for r in records] == [True, True], records
 
 
 def _run_joiner_pipeline_gather(rank, world_size, init_method, outdir, reason):

@@ -279,7 +279,8 @@ class SchedulerWeightUpdaterManager:
         return runners
 
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
-        if "draft" in _parse_runner_selector(selector):
+        roles = _parse_runner_selector(selector)
+        if "draft" in roles:
             error = getattr(self.draft_worker, "_draft_weight_update_error", None)
             if error is not None:
                 return error
@@ -289,7 +290,11 @@ class SchedulerWeightUpdaterManager:
             error = runner.weight_updater.load_rejection(op)
             if error is not None:
                 return error
-        return self.pp_weight_update_rejection
+        # The shared refusal is derived from the target model, so a request
+        # that excludes the target does not inherit it.
+        if "target" in roles:
+            return self.pp_weight_update_rejection
+        return None
 
     def update_weights_from_distributed(
         self,
@@ -492,7 +497,10 @@ class SchedulerWeightUpdaterManager:
             rejection = runner.weight_updater.load_rejection("plugin_weight_update")
             if rejection is not None:
                 return PluginWeightUpdateReqOutput(success=False, message=rejection)
-        if self.pp_weight_update_rejection is not None:
+        if (
+            "target" in _parse_runner_selector(recv_req.selector)
+            and self.pp_weight_update_rejection is not None
+        ):
             return PluginWeightUpdateReqOutput(
                 success=False, message=self.pp_weight_update_rejection
             )
