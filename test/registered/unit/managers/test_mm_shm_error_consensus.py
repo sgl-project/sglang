@@ -142,7 +142,9 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
 
     def test_mixed_requests_reject_bad_pixels_before_vision(self):
         """#26751: grayscale/RGBA patch width must not kill a healthy encoder."""
-        from sglang.srt.models.gemma4_vision import Gemma4VisionPatchEmbedder
+        from sglang.srt.models.gemma_common.gemma4_vision import (
+            Gemma4VisionPatchEmbedder,
+        )
 
         projection = Gemma4VisionPatchEmbedder(
             SimpleNamespace(
@@ -197,7 +199,7 @@ class TestGemma4InputFailureConsensus(CustomTestCase):
 
     def test_patch_count_must_fill_the_pooling_kernel(self):
         """The Gemma 4 pooler raises unless patches are a multiple of k**2."""
-        from sglang.srt.models.gemma4_vision import Gemma4VisionPooler
+        from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionPooler
 
         pooler = Gemma4VisionPooler(SimpleNamespace(hidden_size=8))
         for patches in (2, 6):

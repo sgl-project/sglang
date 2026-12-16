@@ -51,13 +51,13 @@ from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
 )
-from sglang.srt.models.gemma4_audio import Gemma4AudioEncoder
 from sglang.srt.models.gemma4_causal import (
     Gemma4TextModel,
     load_tied_lm_head,
     pp_filter_load_weight,
 )
-from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
+from sglang.srt.models.gemma_common.gemma4_audio import Gemma4AudioEncoder
+from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionEncoder
 from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.gemma4_validation import (

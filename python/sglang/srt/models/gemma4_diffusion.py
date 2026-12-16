@@ -58,7 +58,7 @@ from sglang.srt.models.gemma4_mm import (
     Gemma4ForConditionalGeneration,
     Gemma4MultimodalEmbedder,
 )
-from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
+from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionEncoder
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import flatten_nested_list, is_sm100_supported
