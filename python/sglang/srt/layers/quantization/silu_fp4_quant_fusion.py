@@ -24,6 +24,8 @@ from sglang.srt.utils import print_info_once
 
 def maybe_enable_silu_fp4_quant_fusion(mlp: torch.nn.Module) -> None:
     """Fuse SiLU+mul with down_proj's NVFP4 input quant. Kill switch: SGLANG_DISABLE_SILU_FP4_QUANT_FUSION=1."""
+    if mlp.gate_up_proj is None:
+        return
     if envs.SGLANG_DISABLE_SILU_FP4_QUANT_FUSION.get():
         return
     from sglang.srt.layers.quantization.compressed_tensors.schemes import (

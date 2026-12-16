@@ -19,6 +19,7 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.sampler import top_p_normalize_probs_torch
 from sglang.srt.layers.sampling_renorm import (
     min_p_renorm_prob,
+    request_top_p_renorm,
     top_k_renorm_prob,
     top_p_renorm_prob,
 )
@@ -619,6 +620,8 @@ class DFlashDraftConfig:
     attention_value_scale: Optional[float] = None
     is_mla: bool = False
     corrector: Optional[dict] = None
+    # A narrow draft's target width; None means the draft's own hidden_size.
+    target_hidden_size: Optional[int] = None
 
     @property
     def is_domino(self) -> bool:
@@ -714,6 +717,11 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
     num_target_layers = _parse_optional_int(
         raw_num_target_layers,
         field_name="DFLASH draft num_target_layers",
+        min_value=1,
+    )
+    target_hidden_size = _parse_optional_int(
+        _cfg_get(draft_hf_config, "target_hidden_size", None),
+        field_name="DFLASH draft target_hidden_size",
         min_value=1,
     )
 
@@ -965,6 +973,7 @@ def parse_dflash_draft_config(*, draft_hf_config: Any) -> DFlashDraftConfig:
         attention_value_scale=attention_value_scale,
         is_mla=is_mla,
         corrector=corrector,
+        target_hidden_size=target_hidden_size,
     )
 
 
@@ -1309,7 +1318,12 @@ def build_speculative_verify_target_probs(
                         - torch.logsumexp(scaled_logits, dim=-1)
                     )
                     adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
-                topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
+                topk_probs = request_top_p_renorm(
+                    topk_probs,
+                    adjusted_top_ps,
+                    sampling_info,
+                    _dflash_top_p_renorm_prob,
+                )
 
             target_probs = topk_probs.new_zeros(next_token_logits.shape)
             target_probs.scatter_(1, topk_indices, topk_probs)
@@ -1318,9 +1332,11 @@ def build_speculative_verify_target_probs(
     if not sparse_topk_applied:
         target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
         if need_top_p:
-            target_probs = _dflash_top_p_renorm_prob(
+            target_probs = request_top_p_renorm(
                 target_probs,
                 torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
+                sampling_info,
+                _dflash_top_p_renorm_prob,
             )
         if need_top_k:
             target_probs = _dflash_top_k_renorm_prob(
@@ -1358,3 +1374,7 @@ def validate_dflash_request(req: Req, bound_runtime: bool) -> Optional[str]:
         )
 
     return None
+
+
+def is_dmtp_draft_config(draft_hf_config: Any) -> bool:
+    return bool(_get_dflash_config(draft_hf_config).get("mtp_t1_residual", False))
