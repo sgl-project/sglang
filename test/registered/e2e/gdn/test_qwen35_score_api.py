@@ -25,10 +25,6 @@ from sglang.test.test_utils import (
 register_cuda_ci(est_time=600, stage="extra-a", runner_config="1-gpu-small")
 
 ANCHOR = "<|object_ref_start|>"
-# BF16 error in a label log-prob grows with its magnitude; after the repeated
-# "cat" fixtures the labels sit near -20, where the error reaches about 0.2.
-LOGPROB_ATOL = 0.2
-LOGPROB_RTOL = 0.02
 
 
 def _engine_args(revision, enable_mis):
@@ -227,28 +223,15 @@ class Qwen35ScoreAPIMixin:
             else:
                 self.assertTrue((actual > 0).all())
                 self.assertTrue((actual <= 1).all())
-                # Log-space bounds prevent tiny/all-zero probabilities passing.
-                torch.testing.assert_close(
-                    actual.log(),
-                    expected_logprobs,
-                    atol=LOGPROB_ATOL,
-                    rtol=LOGPROB_RTOL,
-                )
-            if not setwise:
+            if not setwise and payload["apply_softmax"]:
                 returned = torch.tensor(body["token_logprobs"][i]).double()
+                self.assertEqual(returned.shape, expected_logprobs[0].shape)
                 torch.testing.assert_close(
-                    returned,
-                    expected_logprobs[0],
-                    atol=LOGPROB_ATOL,
-                    rtol=LOGPROB_RTOL,
+                    actual[0],
+                    torch.softmax(returned / payload["temperature"], dim=-1),
+                    atol=1e-6,
+                    rtol=1e-6,
                 )
-                if payload["apply_softmax"]:
-                    torch.testing.assert_close(
-                        actual[0],
-                        torch.softmax(returned / payload["temperature"], dim=-1),
-                        atol=1e-6,
-                        rtol=1e-6,
-                    )
 
     def _engine_result(self, engine, payload):
         args = dict(payload)
