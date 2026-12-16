@@ -420,6 +420,7 @@ def forward_dsa_prepare_npu(
     dynamic_scale = None
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
+    run_indexer = not m.skip_topk or (m.is_nextn and prev_topk_indices is None)
     mla_preprocess_used = (
         is_mla_preprocess_enabled()
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
@@ -441,6 +442,7 @@ def forward_dsa_prepare_npu(
             positions,
             forward_batch,
             zero_allocator,
+            run_indexer=run_indexer,
         )
     else:
         fused_qkv_a_proj_out = m.fused_qkv_a_proj_with_mqa(hidden_states)[0]
@@ -536,7 +538,7 @@ def forward_dsa_prepare_npu(
             )
 
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-    if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
+    if run_indexer:
         topk_indices = m.indexer(
             hidden_states,
             q_lora,
@@ -826,6 +828,8 @@ def npu_mla_preprocess(
     positions: torch.Tensor,
     forward_batch: "ForwardBatch",
     zero_allocator: "BumpAllocator",
+    *,
+    run_indexer: bool,
 ):
     dynamic_scale = None
     if not hasattr(m, "mla_preprocess"):
@@ -864,19 +868,30 @@ def npu_mla_preprocess(
         ) = m.mla_preprocess.forward(
             positions, hidden_states, forward_batch, zero_allocator
         )
-        if m.mla_preprocess.weight_quant_mode == 2 and m.indexer is not None:
+        if (
+            m.mla_preprocess.weight_quant_mode == 2
+            and run_indexer
+            and m.indexer is not None
+        ):
             from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
                 NPUW8A8Int8DynamicLinearMethod,
             )
 
             if not isinstance(
-                getattr(m.indexer.wq_b.scheme, "kernel", None),
+                getattr(getattr(m.indexer.wq_b, "scheme", None), "kernel", None),
                 NPUW8A8Int8DynamicLinearMethod,
             ):
                 # BF16 indexers need q_lora before INT8 quantization.
                 q = m.fused_qkv_a_proj_with_mqa(hidden_states)[0][..., : m.q_lora_rank]
                 q_lora = m.q_a_layernorm(q)
                 dynamic_scale = None
+        elif m.mla_preprocess.weight_quant_mode == 3 and run_indexer:
+            # LongCat's BF16 indexer consumes normalized BF16 activations.
+            # MLAProlog can return the query norm in MXFP8 format.
+            if q_lora.dtype != hidden_states.dtype:
+                q = m.fused_qkv_a_proj_with_mqa(hidden_states)[0][..., : m.q_lora_rank]
+                q_lora = m.q_a_layernorm(q)
+            dynamic_scale = None
     else:
         if m.alt_stream is not None:
             mla_event = torch.npu.Event()

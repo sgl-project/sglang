@@ -62,6 +62,10 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.ops import move_rows
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    NORM_QUANT_READOUT,
+    NORM_READOUT,
+)
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
@@ -166,13 +170,19 @@ class LongcatFlashMLP(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         reduce_results: bool = False,
         prefix: str = "",
+        npu_prepack_weights: bool = False,
+        npu_down_proj_nz: bool = False,
     ) -> None:
         super().__init__()
+        parallel_group = (
+            "replicated" if _is_npu and get_parallel().moe_dense_tp_size == 1 else None
+        )
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
+            parallel_group=parallel_group,
             prefix=add_prefix("gate_up_proj", prefix),
         )
         self.down_proj = RowParallelLinear(
@@ -181,20 +191,26 @@ class LongcatFlashMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             reduce_results=reduce_results,
+            parallel_group=parallel_group,
             prefix=add_prefix("down_proj", prefix),
         )
+        if _is_npu and npu_prepack_weights:
+            self.gate_up_proj.npu_mxfp8_weight_layout = "nz"
+            self.down_proj.npu_mxfp8_weight_layout = "nz" if npu_down_proj_nz else "nd"
         if hidden_act != "silu":
             raise ValueError(
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
 
-    def forward(
-        self,
-        x,
-    ):
+    def forward(self, x, *, fuse_swiglu_mxfp8: bool = False):
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if fuse_swiglu_mxfp8 and gate_up.shape[0] > 0:
+            x = torch.ops.npu.npu_swiglu_mx_quant(
+                gate_up, activate_left=True, dst_type=24
+            )
+        else:
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -457,6 +473,10 @@ class LongcatFlashDecoderLayer(nn.Module):
                     ),
                     reduce_results=False,
                     prefix=add_prefix(f"mlps.{i}", prefix),
+                    npu_prepack_weights=getattr(
+                        config, "longcat_npu_prepack_weights", False
+                    ),
+                    npu_down_proj_nz=getattr(config, "longcat_npu_down_proj_nz", False),
                 )
                 for i in range(2)
             ]
@@ -469,6 +489,45 @@ class LongcatFlashDecoderLayer(nn.Module):
             prefix=add_prefix("mlp", prefix),
         )
 
+        self.fuse_mla_mxfp8 = getattr(config, "longcat_npu_fuse_mla_mxfp8", False)
+        if self.fuse_mla_mxfp8:
+            if not _is_npu:
+                raise ValueError("LongCat fused MLA requires an NPU")
+            from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
+                is_mla_preprocess_enabled,
+            )
+
+            if not (
+                _is_npu
+                and get_parallel().attn_tp_size == 1
+                and is_mla_preprocess_enabled()
+            ):
+                raise ValueError(
+                    "LongCat fused MLA quantization requires local NPU MLAProlog"
+                )
+
+        self.fuse_ffn_mxfp8 = getattr(config, "longcat_npu_fuse_ffn_mxfp8", False)
+        if self.fuse_ffn_mxfp8:
+            if not _is_npu:
+                raise ValueError("LongCat fused FFN requires an NPU")
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                npu_w8a8_mxfp8_linear,
+            )
+
+            if not (
+                _is_npu
+                and get_parallel().moe_dense_tp_size == 1
+                and all(
+                    getattr(linear.quant_method, "w8a8_block_fp8_linear", None)
+                    is npu_w8a8_mxfp8_linear
+                    for mlp in self.mlps
+                    for linear in (mlp.gate_up_proj, mlp.down_proj)
+                )
+            ):
+                raise ValueError(
+                    "LongCat fused FFN quantization requires local NPU MXFP8 FFNs"
+                )
+        second_ffn_read = NORM_QUANT_READOUT if self.fuse_ffn_mxfp8 else NORM_READOUT
         self.attn_boundary, self.moe_boundary = append_stages(
             (
                 declare_attn(),
@@ -492,7 +551,7 @@ class LongcatFlashDecoderLayer(nn.Module):
                     {"qkv_latent_func": self.self_attn[1].prepare_qkv_latent},
                 ),
                 (
-                    declare_ffn(),
+                    declare_ffn(read=second_ffn_read),
                     self.post_attention_layernorm[1],
                 ),
                 prepared_from=self.moe_boundary.declaration,
@@ -508,8 +567,14 @@ class LongcatFlashDecoderLayer(nn.Module):
         prev_topk_indices: Optional[torch.Tensor],
     ) -> torch.Tensor:
         # first_attn
-        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
-        if hidden_states.shape[0] != 0:
+        hidden_states = self._prepare_attention(
+            self.attn_boundary,
+            self.self_attn[0],
+            hidden_states,
+            forward_batch,
+            prev_topk_indices,
+        )
+        if isinstance(hidden_states, tuple) or hidden_states.shape[0] != 0:
             attn_out = self.self_attn[0](
                 positions=positions,
                 hidden_states=hidden_states,
@@ -552,6 +617,21 @@ class LongcatFlashDecoderLayer(nn.Module):
         )
         return hidden_states, prev_topk_indices
 
+    def _prepare_attention(
+        self, boundary, attention, hidden_states, forward_batch, prev_topk_indices
+    ):
+        quant_format = ""
+        if (
+            self.fuse_mla_mxfp8
+            and forward_batch.forward_mode.is_target_verify()
+            and attention.skip_topk
+            and prev_topk_indices is not None
+            and boundary.reads_quantized(forward_batch)
+        ):
+            # This attention reuses sparse indices, so only MLAProlog reads the norm.
+            quant_format = "npu_mxfp8"
+        return boundary.prepare(hidden_states, forward_batch, quant_format=quant_format)
+
     def forward_mlp(
         self,
         hidden_states,
@@ -560,16 +640,26 @@ class LongcatFlashDecoderLayer(nn.Module):
         zero_allocator,
         prev_topk_indices,
     ):
+        fuse_ffn_mxfp8 = self.fuse_ffn_mxfp8 and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
         # first_mlp, on the input the MoE's boundary read
         hidden_states = self.first_ffn_boundary.branch_input(
             self.moe_boundary, hidden_states, forward_batch
         )
-        hidden_states = self.mlps[0](hidden_states)
+        hidden_states = self.mlps[0](hidden_states, fuse_swiglu_mxfp8=fuse_ffn_mxfp8)
         hidden_states = self.first_ffn_boundary.finish(hidden_states, forward_batch)
 
         # second_attn_boundary
-        hidden_states = self.second_attn_boundary.prepare(hidden_states, forward_batch)
-        if hidden_states.shape[0] != 0:
+        hidden_states = self._prepare_attention(
+            self.second_attn_boundary,
+            self.self_attn[1],
+            hidden_states,
+            forward_batch,
+            prev_topk_indices,
+        )
+        if isinstance(hidden_states, tuple) or hidden_states.shape[0] != 0:
             attn_out = self.self_attn[1](
                 positions=positions,
                 hidden_states=hidden_states,
@@ -584,8 +674,16 @@ class LongcatFlashDecoderLayer(nn.Module):
 
         # second_mlp
         hidden_states = self.second_attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.second_ffn_boundary.prepare(hidden_states, forward_batch)
-        hidden_states = self.mlps[1](hidden_states)
+        quant_format = (
+            "npu_mxfp8"
+            if fuse_ffn_mxfp8
+            and self.second_ffn_boundary.reads_quantized(forward_batch)
+            else ""
+        )
+        hidden_states = self.second_ffn_boundary.prepare(
+            hidden_states, forward_batch, quant_format=quant_format
+        )
+        hidden_states = self.mlps[1](hidden_states, fuse_swiglu_mxfp8=fuse_ffn_mxfp8)
         hidden_states = self.second_ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states, prev_topk_indices
@@ -885,9 +983,14 @@ class LongcatFlashForCausalLM(nn.Module):
                         self_attn.w_kc,
                         w_kc.transpose(1, 2).contiguous().transpose(1, 2),
                     )
-                    self_attn.w_vc = bind_or_assign(
-                        self_attn.w_vc, w_vc.contiguous().transpose(1, 2)
-                    )
+                    if _is_npu and getattr(
+                        self.config, "longcat_npu_prepack_weights", False
+                    ):
+                        # CANN can read this value projection directly without a per-step transpose.
+                        w_vc = w_vc.transpose(1, 2).contiguous()
+                    else:
+                        w_vc = w_vc.contiguous().transpose(1, 2)
+                    self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
                     if (
                         hasattr(self_attn.kv_b_proj, "weight_scale")
                         and self_attn.w_scale is None

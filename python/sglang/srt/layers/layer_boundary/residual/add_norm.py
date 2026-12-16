@@ -45,11 +45,15 @@ from sglang.srt.utils import (
     is_flashinfer_available,
     is_gfx95_supported,
     is_gfx1250_supported,
+    is_npu,
 )
 from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _is_cuda = is_cuda()
+_is_npu = is_npu()
+if _is_npu:
+    import torch_npu
 _is_flashinfer_available = is_flashinfer_available()
 _is_sm90_supported = _is_cuda and get_platform().is_sm90
 _is_sm100_supported = _is_cuda and get_platform().is_sm100
@@ -265,11 +269,34 @@ def _update_and_read_residual_aiter_fp8_per_token(
     )
 
 
+def _update_and_read_residual_npu_mxfp8(
+    norm, hidden_states, residual, post_residual_addition
+):
+    # torch_npu uses the ScalarType enum value for float8_e4m3fn.
+    if residual is None:
+        output, scale, _ = torch_npu.npu_rms_norm_dynamic_mx_quant(
+            hidden_states, norm.weight.data, epsilon=norm.variance_epsilon, dst_type=24
+        )
+        return (output, scale), hidden_states
+    if post_residual_addition is not None:
+        residual = residual + post_residual_addition
+    output, residual, scale, _ = torch_npu.npu_add_rms_norm_dynamic_mx_quant(
+        residual,
+        hidden_states,
+        norm.weight.data,
+        epsilon=norm.variance_epsilon,
+        dst_type=24,
+    )
+    return (output, scale), residual
+
+
 def _norm_quant_kernel(quant_format: str):
     """Add the previous layer's output to the residual and read the attention
     input from it: the input norm, fused with the quantization this format
     wants. Without a residual (the first layer, or one already folded into
     hidden_states) the input itself becomes the residual."""
+    if _is_npu and quant_format == "npu_mxfp8":
+        return _update_and_read_residual_npu_mxfp8
     if _use_aiter and _is_gfx95_supported and "mxfp4" in quant_format:
         return _update_and_read_residual_aiter_mxfp4
     if _use_aiter and _is_gfx95_supported and quant_format == "fp8":
