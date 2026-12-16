@@ -1987,6 +1987,21 @@ class TestNixlElidedSharedKV(CustomTestCase):
         np.testing.assert_array_equal(src_descs[0], [[0x1020, 32, 0], [0x3080, 128, 0]])
         np.testing.assert_array_equal(dst_descs[0], [[0x5040, 32, 0], [0x7100, 128, 0]])
 
+    def test_dram_destination_per_page_path_skips_elided(self):
+        mgr, agent = self._make_manager(
+            src_item_lens=[32, 32, 128],
+            dst_item_lens=[32, 0, 128],
+            dst_mem_kinds=["DRAM"] * 3,
+        )
+        mgr.send_kvcache(
+            "decode",
+            np.array([1], dtype=np.int32),
+            np.array([2], dtype=np.int32),
+        )
+        src_descs, dst_descs = agent.get_xfer_descs_calls
+        np.testing.assert_array_equal(src_descs[0], [[0x1020, 32, 0], [0x3080, 128, 0]])
+        np.testing.assert_array_equal(dst_descs[0], [[0x5040, 32, 0], [0x7100, 128, 0]])
+
     def test_mixed_memory_prepared_kv_skips_elided_layers_and_sends_active_count(self):
         mgr, agent = self._make_manager(
             src_item_lens=[32, 0, 64, 128],
