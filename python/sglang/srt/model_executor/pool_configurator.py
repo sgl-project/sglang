@@ -414,8 +414,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             is_draft_worker=kvc.is_draft_worker,
         )
 
-        # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
-        # which holds for EAGLE/MTP drafts that reuse the target's attention config.
+        # EAGLE/STANDALONE: the draft reuses the target's attention config, so it is
+        # sized per layer from the target's KV layout at the draft's KV dtype.
         if (
             kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
         ) and not kvc.is_draft_worker:
@@ -494,16 +494,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     draft_indexer_size *= dcp_size
                     self._cell_size += draft_kv_size + draft_indexer_size
                 else:
-                    # Under DCP a non-DSA draft pool spans the allocator's widened
-                    # ids (KVCacheConfigurator.loc_space_scale) but keeps its KV
-                    # heads unreplicated (ModelConfig.get_num_kv_heads).
-                    draft_cell_size = (
-                        self._compute_cell_size(kvc, num_layers, dcp_size=1)
-                        if dcp_size > 1
-                        else self._cell_size
-                    )
-                    draft_kv_size = int(
-                        draft_cell_size * draft_num_layers / int(num_layers)
+                    draft_kv_size = self._mha_draft_kv_size(
+                        kvc=kvc,
+                        num_layers=int(num_layers),
+                        draft_num_layers=draft_num_layers,
+                        dcp_size=dcp_size,
                     )
                     self._cell_size += draft_kv_size * draft_loc_space_scale * dcp_size
 
@@ -789,6 +784,38 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             hf_config=model_config.hf_config, num_layers=num_layers
         )
         return cell_size
+
+    def _mha_draft_kv_size(
+        self,
+        *,
+        kvc: KVCacheConfigurator,
+        num_layers: int,
+        draft_num_layers: int,
+        dcp_size: int,
+    ) -> int:
+        """Per-token bytes of a non-DSA EAGLE/MTP draft pool. The draft may store
+        its own KV dtype, and its dense attention has no SDSA index cache."""
+        model_config = kvc.model_config
+        draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
+        if draft_kv_cache_dtype != kvc.kv_cache_dtype:
+            # Unscaled per-head K/V; a packed FP4 draft is overcounted 2x, which is safe.
+            return (
+                model_config.get_num_kv_heads(get_parallel().attn_tp_size)
+                * (model_config.head_dim + model_config.v_head_dim)
+                * torch._utils._element_size(draft_kv_cache_dtype)
+                * draft_num_layers
+            )
+        # Under DCP a non-DSA draft pool spans the allocator's widened
+        # ids (KVCacheConfigurator.loc_space_scale) but keeps its KV
+        # heads unreplicated (ModelConfig.get_num_kv_heads).
+        target_cell_size = (
+            self._compute_cell_size(kvc, num_layers, dcp_size=1)
+            if dcp_size > 1
+            else self._cell_size
+        ) - self._compute_sdsa_cell_size(
+            hf_config=model_config.hf_config, num_layers=num_layers
+        )
+        return int(target_cell_size * draft_num_layers / num_layers)
 
     @staticmethod
     def _compute_sdsa_cell_size(*, hf_config, num_layers: int) -> int:
