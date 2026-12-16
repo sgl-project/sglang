@@ -397,7 +397,11 @@ class PagedExpertsMoEMethod(FusedMoEMethodBase, torch.nn.Module):
             MOE_ALIGN_MAX_BUCKETS,
         )
         from sglang.srt.layers.moe.paged_experts.runners import MARLIN, TRITON
+        from sglang.srt.utils import is_cuda
 
+        # The decide kernel and the MoE align kernel for more than 1024 ids are CUDA only.
+        if not is_cuda():
+            raise _FusedHostCopyUnsupported("devices other than CUDA")
         if self.tiered:
             raise _FusedHostCopyUnsupported(
                 "the disk tier (--paged-experts-enable-disk)"
