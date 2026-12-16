@@ -54,6 +54,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
     UpdatePendingBackupOnNodeSplit,
+    device_kv_slots,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -94,7 +95,7 @@ from sglang.srt.mem_cache.utils import (
 )
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 
 logger = logging.getLogger(__name__)
@@ -474,7 +475,7 @@ class _InsertWalkState(msgspec.Struct):
     overlap_prefix_len: int = 0
     # Emitted actions awaiting the next barrier flush (or the final step).
     pending_actions: list[CacheAction | ComponentAction] = []
-    # The node the walk's last buffer-only backup ended on; later chains stop there.
+    # The node the walk's last queued backup ended on; later chains stop there.
     backup_chain_tail: Optional[NodeId] = None
 
 
@@ -502,9 +503,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.enable_hicache = False
         self.is_host_memory_buffer_only = False
         self.enable_storage = False
-        self.enable_external_cache_linker = False
+        self._enable_external_cache_linker = False
         self.write_through_threshold = 256
         self.is_write_back = False
+        self.mamba_path_cap_counts_host = False
         self.has_swa_host_pool = False
         self.enable_session_radix_cache = params.enable_session_radix_cache
         self.eviction_strategy = get_eviction_strategy(
@@ -630,6 +632,18 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """
         return self._node_arena[node_id]
 
+    @property
+    def enable_external_cache_linker(self) -> bool:
+        return self._enable_external_cache_linker
+
+    @enable_external_cache_linker.setter
+    def enable_external_cache_linker(self, value: bool) -> None:
+        # Stored marks describe the store being detached, not the next one.
+        if not value:
+            for node in self._node_arena.values():
+                node.external_cache_stored = False
+        self._enable_external_cache_linker = value
+
     def is_write_through_compatible(self) -> bool:
         for node in self._node_arena.values():
             if node is self.root_node:
@@ -658,6 +672,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Whether the node is the tree root."""
         return self.node_by_id(node_id) is self.root_node
 
+    def get_parent_node_id(self, node_id: NodeId) -> Optional[NodeId]:
+        """The parent node id, or None for the root."""
+        parent = self.node_by_id(node_id).parent
+        return None if parent is None else parent.id
+
     supports_rotation_base = True
     supports_joint_eviction = True
 
@@ -678,6 +697,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             prefix_len += len(parent.key)
             parent = parent.parent
         return node.rotation_base + prefix_len // self.page_size
+
+    def rotation_base_below(self, node_id: NodeId, key: RadixKey) -> Optional[int]:
+        """Return the rotation of the child that the first page would extend."""
+        child = self.node_by_id(node_id).children.get(key.child_key(self.page_size))
+        return None if child is None else child.rotation_base
 
     def get_last_hash_value(self, node_id: NodeId) -> Optional[str]:
         """The node's last page hash, or None when it was never hashed."""
@@ -716,6 +740,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 extra_key=node.key.extra_key,
                 is_bigram=node.key.is_bigram,
                 cache_salt=node.key.cache_salt,
+                media_identity=node.key.media_identity,
             ),
             prefix_keys=(
                 node.get_prefix_hash_values(parent) if pass_prefix_keys else None
@@ -1537,7 +1562,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     FreeDeviceKVFullOnly([dup[:swa_already_freed]])
                 )
             if swa_already_freed < dup.numel():
-                state.pending_actions.append(FreeDeviceKV([dup[swa_already_freed:]]))
+                # The duplicates are the request's own pages, allocated under
+                # the insert's rotation base.
+                base = state.params.rotation_base
+                start_page = (abs_start + swa_already_freed) // self.page_size
+                phase = None if base is None else base + start_page
+                state.pending_actions.append(
+                    FreeDeviceKV([device_kv_slots(dup[swa_already_freed:], phase)])
+                )
         self._finish_insert_walk_node(state, node, prefix_len)
 
     def _finish_insert_walk_node(
@@ -2736,14 +2768,19 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def set_host_memory_buffer_only(self) -> None:
         self.is_host_memory_buffer_only = True
 
+    def set_mamba_path_cap_counts_host(self, enabled: bool) -> None:
+        self.mamba_path_cap_counts_host = enabled
+
     def insert_host(
         self,
         node_id: NodeId,
         key: RadixKey,
         host_value: torch.Tensor,
         hash_value: list[str],
+        *,
+        rotation_base: Optional[int] = None,
     ) -> InsertResult:
-        """Insert a host-side (backuped) tree path descending from the given node."""
+        """Insert host pages, rejecting sharded pages with a conflicting rotation."""
         node = self.node_by_id(node_id)
         total_len = len(key)
         self._touch_node(node)
@@ -2751,6 +2788,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             return InsertResult(prefix_len=0, mamba_exist=True)
 
         child_key = key.child_key(self.page_size)
+        if rotation_base is not None:
+            child = node.children.get(child_key)
+            if child is not None and child.rotation_base != rotation_base:
+                # Load-back draws one cyclic run. Keep the existing chain and
+                # release the arriving pages at the caller.
+                return InsertResult(
+                    prefix_len=0,
+                    total_len=total_len,
+                    host_insert_dropped=True,
+                )
         matched_length = 0
         host_prefix_len = 0
         refilled_host_node = None
@@ -2826,6 +2873,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         new_node = self._new_node(priority=node.priority)
         new_node.parent = node
         new_node.key = key
+        new_node.rotation_base = rotation_base
         if self.tlru_bookkeeping:
             _set_tlru_lens_and_raise_history(new_node, node)
         new_node.hash_value = hash_value
@@ -2971,9 +3019,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_backup_action(
         self, state: _InsertWalkState, node: UnifiedTreeNode
     ) -> BackupKV:
-        """The walk's write-through backup for a node; buffer-only chains stop where
-        the previous one ended."""
-        if not self.is_host_memory_buffer_only:
+        """Queued backups already hold the ancestors from the previous walk step."""
+        if self.enable_external_cache_linker:
             return self._build_backup_kv_action(node)
         stop_at, state.backup_chain_tail = state.backup_chain_tail, node.id
         return self._build_backup_kv_action(node, stop_at=stop_at)

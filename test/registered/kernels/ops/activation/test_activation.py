@@ -10,6 +10,7 @@ from sglang.kernels.ops.activation.activation import (
     relu2,
     run_activation,
     silu_and_mul_with_activation_rounding,
+    silu_and_mul_with_fp32_gate,
 )
 from sglang.srt.utils import is_sm90_supported
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -58,6 +59,18 @@ def _tolerances(dtype: torch.dtype) -> tuple[float, float]:
     if dtype == torch.float32:
         return 1e-4, 1e-4
     return 1e-2, 1e-2
+
+
+@pytest.mark.skipif(torch.version.cuda is None, reason="CUDA activation kernel")
+def test_silu_and_mul_fp32_gate_rounds_only_the_final_product() -> None:
+    # Exercise every BF16 gate, including signed zeros, subnormals and NaNs.
+    bits = torch.arange(65536, device="cuda", dtype=torch.int32).to(torch.int16)
+    gate = bits.view(torch.bfloat16).reshape(2, 32, 1024)
+    up = gate.flip(-1)
+    packed = torch.cat((gate, up), dim=-1)
+    expected = (F.silu(gate.float()) * up.float()).to(gate.dtype)
+    actual = silu_and_mul_with_fp32_gate(packed)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @pytest.mark.parametrize("op_name", OPS)
@@ -315,7 +328,7 @@ def test_rounded_silu_table_matches_the_computed_kernel(dtype):
     from sglang.kernels.ops.activation import activation as act
 
     if act._silu_rounding_table(torch.empty(1, dtype=dtype, device="cuda")) is None:
-        pytest.skip("the SiLU table runs on sm_10x only")
+        pytest.skip("the SiLU table runs on sm_90 and sm_10x only")
     gate = (
         torch.arange(65536, device="cuda", dtype=torch.int32)
         .to(torch.int16)
