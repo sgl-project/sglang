@@ -54,7 +54,10 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
-from sglang.srt.runtime_context import get_forward, get_parallel, get_platform
+from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.utils import is_gfx95_supported
+
+_is_gfx95 = is_gfx95_supported()
 
 
 class ErgoModel(nn.Module):
@@ -255,7 +258,6 @@ class ErgoMoEFeedForward(nn.Module):
             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
-        self.is_gfx95 = get_platform().is_gfx95
         self.allreduce_ep = p.moe_ep_size > 1 and get_moe_a2a_backend().is_none()
         if self.allreduce_ep and self.attn_tp_size != p.moe_ep_size:
             raise ValueError(
@@ -358,7 +360,7 @@ class ErgoMoEFeedForward(nn.Module):
                 combine_shared=combine_shared,
             )
         if (
-            self.is_gfx95
+            _is_gfx95
             and shared.shape[0] > 0
             and shared.dtype == routed.dtype == hidden_states.dtype == torch.bfloat16
             and shared.is_contiguous()
