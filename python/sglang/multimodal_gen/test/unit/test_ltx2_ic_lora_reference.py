@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 
@@ -141,6 +142,17 @@ class TestLTX2ICLoRAReference(CustomTestCase):
         )
         outputs = (torch.randn(1, 72, 8), None)
         self.assertIs(self.stage._drop_ltx2_reference_tokens(ctx, outputs), outputs)
+
+    def test_rejects_sequence_parallel(self):
+        module = LTX2DenoisingStage.__module__
+        reference = self.ctx.extra[LTX2_REFERENCE_KEY]
+        with mock.patch(f"{module}.get_sp_world_size", return_value=2):
+            with self.assertRaisesRegex(ValueError, "sequence parallelism"):
+                LTX2DenoisingStage._check_ltx2_reference_supported(reference)
+            # requests without references are unaffected
+            LTX2DenoisingStage._check_ltx2_reference_supported(None)
+        with mock.patch(f"{module}.get_sp_world_size", return_value=1):
+            LTX2DenoisingStage._check_ltx2_reference_supported(reference)
 
 
 if __name__ == "__main__":
