@@ -125,6 +125,7 @@ if(MY_ARCH_DIR STREQUAL "x86_64")
         -march=x86-64-v4
         -mavx512bf16
         -mavx512vnni
+        -mavx512vbmi
         -mamx-tile
         -mamx-bf16
         -mamx-int8
