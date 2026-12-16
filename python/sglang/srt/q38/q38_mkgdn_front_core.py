@@ -221,6 +221,9 @@ class MkGdnFront:
         # [r*T/split_k, (r+1)*T/split_k) in FP32 and ranks 1.. push their partials to rank 0
         # through DSMEM (protocol of dense_bf16_gemm_sm100_splitk); rank 0 runs the epilogue.
         self.split_k = split_k
+        # GDN1 CP: the conv epilogue's inputs (indices, conv state rows, taps) are loaded at epilogue entry, before
+        # the PDL wait, instead of after the split-K reduce; the caller sets it (same values, same arithmetic).
+        self.conv_preload = False
         if split_k > 1:
             values_per_thread = cta_m * cta_n // 128
             if use_2cta or has_bias or values_per_thread % 4:
@@ -235,6 +238,7 @@ class MkGdnFront:
             f"{f'_sk{self.split_k}' if self.split_k > 1 else ''}_pdl{int(self.use_pdl)}"
             f"_bias{int(self.has_bias)}"
             f"_out{self.out_dtype.__name__.lower()}"
+            f"{'_cp1' if self.conv_preload else ''}"
         )
 
     @cute.experimental.jit
@@ -937,6 +941,36 @@ class MkGdnFront:
         split_rank: cutlass.Int32,
         n_idx: cutlass.Int32,
     ):
+        # GDN1 CP: the conv inputs depend only on earlier steps (conv state, written by the previous step's commit)
+        # and static data (indices, taps), like the core's pre-wait checkpoint reads; load them now so the conv after
+        # the reduce has no dependent global load. Indices are clamped so every load is in bounds; the conv below
+        # keeps its own guards (request, lane, pad slot) and uses these values only where it would load the same ones.
+        pre = []
+        pre_w = []
+        pre_bias = cutlass.Float32(0.0)
+        if cutlass.const_expr(self.conv_preload):
+            pre_halves = 2 if self.cta_n == 32 else 1
+            pre_lane = epi_tid
+            if cutlass.const_expr(pre_halves == 2):
+                pre_lane = epi_tid % 64
+            pre_channel = cutlass.min(cute.arch.block_idx()[0] * 64 + pre_lane,
+                                      cutlass.Int32(self.qkv_channels - 1))
+            for pre_h in cutlass.range_constexpr(self.cta_n // 4 // pre_halves):
+                pre_local = pre_h
+                if cutlass.const_expr(pre_halves == 2):
+                    pre_local = (epi_tid // 64) * (self.cta_n // 8) + pre_h
+                pre_req = cutlass.min(n_idx * (self.cta_n // 4) + pre_local,
+                                      cutlass.Int32(self.verify_rows // 4 - 1))
+                pre_slot = cutlass.Int64(state_indices[pre_req])
+                pre_inter = cutlass.Int64(intermediate_indices[pre_req])
+                pre_slot_c = cutlass.max(pre_slot, cutlass.Int64(0))
+                pre.append((pre_slot, pre_inter, conv_state[pre_slot_c, pre_channel, 0],
+                            conv_state[pre_slot_c, pre_channel, 1], conv_state[pre_slot_c, pre_channel, 2]))
+            pre_w = [conv_weight[pre_channel, 0], conv_weight[pre_channel, 1], conv_weight[pre_channel, 2],
+                     conv_weight[pre_channel, 3]]
+            if cutlass.const_expr(self.conv_has_bias):
+                pre_bias = cutlass.Float32(conv_bias[pre_channel])
+
         # Sync with MMA's alloc_tmem (phase 0 of bar_tmem_alloc): 128 arrivals
         # from this warp + 32 from MMA = 160. tmem_base_ptr is uninitialized
         # before the wait clears.
@@ -1152,19 +1186,33 @@ class MkGdnFront:
                     if request < self.verify_rows // 4:
                         if epi_tid < 64 * halves:
                             channel = feature_base + lane
-                            slot = cutlass.Int64(state_indices[request])
+                            if cutlass.const_expr(self.conv_preload):
+                                slot = pre[half_request][0]
+                            else:
+                                slot = cutlass.Int64(state_indices[request])
                             if slot != self.pad_slot:
-                                inter = cutlass.Int64(intermediate_indices[request])
-                                c0 = conv_state[slot, channel, 0]
-                                c1 = conv_state[slot, channel, 1]
-                                c2 = conv_state[slot, channel, 2]
-                                w0 = conv_weight[channel, 0]
-                                w1 = conv_weight[channel, 1]
-                                w2 = conv_weight[channel, 2]
-                                w3 = conv_weight[channel, 3]
-                                bias_value = cutlass.Float32(0.0)
-                                if cutlass.const_expr(self.conv_has_bias):
-                                    bias_value = cutlass.Float32(conv_bias[channel])
+                                if cutlass.const_expr(self.conv_preload):
+                                    inter = pre[half_request][1]
+                                    c0 = pre[half_request][2]
+                                    c1 = pre[half_request][3]
+                                    c2 = pre[half_request][4]
+                                    w0 = pre_w[0]
+                                    w1 = pre_w[1]
+                                    w2 = pre_w[2]
+                                    w3 = pre_w[3]
+                                    bias_value = pre_bias
+                                else:
+                                    inter = cutlass.Int64(intermediate_indices[request])
+                                    c0 = conv_state[slot, channel, 0]
+                                    c1 = conv_state[slot, channel, 1]
+                                    c2 = conv_state[slot, channel, 2]
+                                    w0 = conv_weight[channel, 0]
+                                    w1 = conv_weight[channel, 1]
+                                    w2 = conv_weight[channel, 2]
+                                    w3 = conv_weight[channel, 3]
+                                    bias_value = cutlass.Float32(0.0)
+                                    if cutlass.const_expr(self.conv_has_bias):
+                                        bias_value = cutlass.Float32(conv_bias[channel])
                                 for token in cutlass.range_constexpr(4):
                                     xt = sE[lane, local_request * 4 + token]
                                     # Native Triton BF16*BF16 products round to BF16 before

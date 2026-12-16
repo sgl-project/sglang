@@ -123,6 +123,10 @@ KEYS = {
     "SGLANG_Q38_GDN_FRONT_SPLITK_TP1": [],
     "SGLANG_Q38_GDN_FRONT_SPLITK_MIN_ROWS": [],
     "SGLANG_Q38_GDN_FRONT_SPLITK_STAGES": [],
+    # GDN1: q38_mkgdn_front (CONV_PRE) and q38_mkgdn.core (EARLY_HIST, NO_O) read these per call, in their compile keys
+    "SGLANG_Q38_GDN_FRONT_CONV_PRE": [],
+    "SGLANG_Q38_MK_GDN_EARLY_HIST": [],
+    "SGLANG_Q38_MK_GDN_NO_O": [],
     # LLGF1 FP8 front (llgf1/ovl): q38_mkgdn_front reads these per call; e4m3 weights from FP8DD1's gdn_in copies,
     # so boot SGLANG_Q38_FP8DD=1 (SGLANG_Q38_FP8DD_ATTACH may be just gdn_in); without a copy it stays BF16
     "SGLANG_Q38_GDN_FRONT_FP8": [],

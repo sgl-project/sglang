@@ -86,7 +86,9 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     if g4:
         # A 64x32 stage is 24 KB: 8 stages leave room for sE (4 KB) and a split-4 mailbox (24 KB) in 227 KB.
         stages = min(stages, 8)
-    key = (stages, split_k, x.device.index, conv_bias is not None, int(pad_slot),
+    # GDN1 CP (read per call, in the compile key; same bits): conv inputs loaded before the PDL wait.
+    conv_pre = os.environ.get("SGLANG_Q38_GDN_FRONT_CONV_PRE", "0") == "1"
+    key = (stages, split_k, conv_pre, x.device.index, conv_bias is not None, int(pad_slot),
            tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors))
     args = tuple(_view(t, 16 if i in (0, 1, 2, 3) else 2)
                  for i, t in enumerate(tensors))
@@ -94,7 +96,7 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     compiled = _CACHE.get(key)
     if compiled is None:
         import logging
-        logging.getLogger(__name__).info("STACK8_FRONT_COMPILE stages=%d rows=%d channels=%d arch=%s", stages, rows, channels, torch.cuda.get_device_capability(x.device))
+        logging.getLogger(__name__).info("STACK8_FRONT_COMPILE stages=%d rows=%d channels=%d conv_pre=%d arch=%s", stages, rows, channels, int(conv_pre), torch.cuda.get_device_capability(x.device))
         op = MkGdnFront(
             cta_m=64, cta_n=cta_n, cta_k=128, num_ab_stage=stages,
             use_2cta=False, use_pdl=True, has_bias=False,
@@ -103,6 +105,7 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         op.verify_rows = rows
         op.conv_has_bias = conv_bias is not None
         op.pad_slot = int(pad_slot)
+        op.conv_preload = conv_pre
         compiled = cute_ext.compile(op, *args, stream)
         _CACHE[key] = compiled
         if split_k > 1:
