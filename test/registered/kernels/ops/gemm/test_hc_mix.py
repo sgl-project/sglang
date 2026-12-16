@@ -131,5 +131,62 @@ def test_splitk_dense_silu_serves_a_raised_max_m():
     )
 
 
+def test_hc_mix_l2_tile_rows_scales_with_l2_cache():
+    from unittest import mock
+
+    from sglang.srt.layers.hyperconnection import _hc_mix_tile_rows
+
+    x = torch.empty((8192, 4 * 2048), dtype=torch.bfloat16)
+    with mock.patch(
+        "sglang.srt.layers.hyperconnection._l2_cache_bytes",
+        return_value=40 * 1024 * 1024,
+    ):
+        assert _hc_mix_tile_rows(x) == 512
+    with mock.patch(
+        "sglang.srt.layers.hyperconnection._l2_cache_bytes",
+        return_value=64 * 1024 * 1024,
+    ):
+        assert _hc_mix_tile_rows(x) == 1024
+    with mock.patch(
+        "sglang.srt.layers.hyperconnection._l2_cache_bytes",
+        return_value=128 * 1024 * 1024,
+    ):
+        assert _hc_mix_tile_rows(x) == 2048
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("num_tokens", [8192, 10000])
+def test_hc_mix_l2_tiled_bit_exact_with_unsliced(num_tokens: int):
+    from unittest import mock
+
+    from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+
+    torch.manual_seed(11)
+    hc_count, hs, lowrank = 4, 2048, 256
+    cfg = HyperConnectionConfig(
+        hc_count=hc_count,
+        hidden_size=hs,
+        hc_lowrank=lowrank,
+        params_dtype=torch.bfloat16,
+        hc_per_branch_norm=True,
+    )
+    mod = GatedResidual(cfg, use_combine=False).cuda().bfloat16().eval()
+    with torch.no_grad():
+        mod.input_mix_weight_down.weight.normal_(0, 0.02)
+        mod.input_mix_weight_up.weight.normal_(0, 0.02)
+        x = torch.randn(num_tokens, hc_count * hs, dtype=torch.bfloat16, device="cuda")
+
+        with mock.patch(
+            "sglang.srt.layers.hyperconnection._hc_mix_tile_rows", return_value=0
+        ):
+            ref, _ = mod.mix(x)
+        with mock.patch(
+            "sglang.srt.layers.hyperconnection._hc_mix_tile_rows", return_value=2048
+        ):
+            tiled, _ = mod.mix(x)
+
+    assert torch.equal(tiled, ref), "L2-tiled cuBLAS HC mix must be bit-identical"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
