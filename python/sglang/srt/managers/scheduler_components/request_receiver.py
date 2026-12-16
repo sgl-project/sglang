@@ -3,17 +3,22 @@ from __future__ import annotations
 import logging
 import pickle
 import secrets
+from array import array
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
+    Iterator,
     List,
     Optional,
+    Tuple,
     Union,
 )
 
+import numpy as np
 import torch
 import zmq
 from torch.distributed import ReduceOp, all_reduce, barrier
@@ -42,8 +47,10 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
 from sglang.srt.managers.scheduler_components.shm_tag_exchange import (
+    ShmPayloadSlots,
     ShmTagExchange,
     get_shm_exchange,
+    get_shm_payload_slots,
 )
 from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.observability.scheduler_stage_metrics import (
@@ -89,6 +96,20 @@ def _shm_consensus_groups(parallel) -> List:
     return []
 
 
+def num_dispatched_reqs(recv_reqs: Optional[List]) -> int:
+    """Requests the DP controller counts as sent: each generate / embedding
+    request, a batch by its sub-requests."""
+    num_reqs = 0
+    for req in recv_reqs or ():
+        if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
+            num_reqs += 1
+        elif isinstance(
+            req, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+        ):
+            num_reqs += len(req)
+    return num_reqs
+
+
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerRequestReceiver:
     recv_from_tokenizer: Union[zmq.Socket, ScriptedTokenizerRecvProxy, RustServer]
@@ -102,12 +123,17 @@ class SchedulerRequestReceiver:
     # SGLANG_RUST_SERVER: requests are drained from the embedded Rust
     # listener's ring rather than received over zmq.
     rust_server_mode: bool
+    # PD prefill only: tells decode about a request retired before its handoff.
+    fail_before_handoff: Optional[Callable[[Any, str], None]] = None
     scripted_scheduler_hook: Optional[ScriptedSchedulerHook] = None
     scheduler_stage_metrics: Optional[SchedulerStageMetricsRecorder] = None
     mm_input_validator: Optional[MultimodalInputValidator] = None
     # The generation requests taken in from a TokenizerManager, for the load
     # snapshot; in rust_server_mode the ``RustServer`` counts them instead.
     received: IntakeCounter = field(default_factory=IntakeCounter)
+    # Told how many dispatched requests arrived, before the EPD receiver can hold
+    # or abort one and before a busy rank skips a health check.
+    count_received_reqs: Optional[Callable[[int], None]] = None
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         return self.max_recv_per_poll >= 0 and num_recv_reqs >= self.max_recv_per_poll
@@ -163,6 +189,8 @@ class SchedulerRequestReceiver:
             _drop_tokenized_input_text(recv_reqs)
 
         recv_reqs = self._broadcast_reqs_across_ranks(recv_reqs, local_reqs)
+        if self.count_received_reqs is not None:
+            self.count_received_reqs(num_dispatched_reqs(recv_reqs))
 
         if get_parallel().pp_rank == 0:
             self.unwrap_pickle_wrapper(recv_reqs)
@@ -266,7 +294,14 @@ class SchedulerRequestReceiver:
                     kind="recv",
                     multihost=envs.SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST.get(),
                 )
-                if exchange is not None:
+                if envs.SGLANG_OPT_DSV41_FAST_REQ_BROADCAST.get():
+                    recv_reqs = _fast_broadcast_reqs(
+                        recv_reqs,
+                        exchange=exchange,
+                        payload_slots=get_shm_payload_slots(exchange, kind="recv"),
+                        tp_group=tp_group,
+                    )
+                elif exchange is not None:
                     recv_reqs = _broadcast_via_exchange(
                         recv_reqs, exchange=exchange, tp_group=tp_group
                     )
@@ -306,10 +341,15 @@ class SchedulerRequestReceiver:
                     status_code = HTTPStatus.INTERNAL_SERVER_ERROR
                 elif isinstance(error_code, HTTPStatus):
                     status_code = error_code
+                elif int(error_code) == 499:
+                    # Encoder cancellation uses a non-standard HTTP status.
+                    status_code = HTTPStatus.BAD_REQUEST
                 else:
                     status_code = HTTPStatus(int(error_code))
                 prepare_abort(req, error_msg, status_code=status_code)
                 self.request_retirer.retire_unadmitted(req)
+                if self.fail_before_handoff is not None:
+                    self.fail_before_handoff(req, req.finished_reason.message)
         return recv_reqs
 
     def _finalize_shm_features(self, recv_reqs: Optional[List]) -> None:
@@ -446,3 +486,139 @@ def _drop_tokenized_input_text(recv_reqs: List) -> None:
             and not req.encoder_urls
         ):
             req.input_text = None
+
+
+# Arbitrary: shorter token-id sequences are pickled unchanged.
+_PACK_MIN_TOKENS = 512
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+_TOKENIZED_REQ_TYPES = (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
+_BATCH_TOKENIZED_REQ_TYPES = (
+    BatchTokenizedGenerateReqInput,
+    BatchTokenizedEmbeddingReqInput,
+)
+
+
+def _iter_tokenized_reqs(recv_reqs: List) -> Iterator:
+    for req in recv_reqs:
+        if isinstance(req, _TOKENIZED_REQ_TYPES):
+            yield req
+        elif isinstance(req, _BATCH_TOKENIZED_REQ_TYPES):
+            yield from req.batch
+
+
+def _pack_input_ids(input_ids: Any) -> Optional[Tuple[str, bytes]]:
+    """(typecode, int32 bytes) for a long 8-byte integer array or int list whose
+    values fit int32; None leaves the value to pickle as it is."""
+    if isinstance(input_ids, array):
+        if (
+            input_ids.typecode not in "lLqQ"
+            or input_ids.itemsize <= 4
+            or len(input_ids) < _PACK_MIN_TOKENS
+        ):
+            return None
+        values = np.frombuffer(input_ids, dtype=np.dtype(input_ids.typecode))
+        typecode = input_ids.typecode
+    elif type(input_ids) is list:
+        if len(input_ids) < _PACK_MIN_TOKENS:
+            return None
+        try:
+            values = np.array(input_ids)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        # Floats, bools, objects (ints beyond 64 bits) and nested lists stay as they are.
+        if values.ndim != 1 or values.dtype.kind not in "iu":
+            return None
+        typecode = ""
+    else:
+        return None
+    if values.min() < _INT32_MIN or values.max() > _INT32_MAX:
+        return None
+    return typecode, values.astype(np.int32).tobytes()
+
+
+def _unpack_input_ids(typecode: str, raw: bytes) -> Union[array, List[int]]:
+    values = np.frombuffer(raw, dtype=np.int32)
+    if not typecode:
+        return values.tolist()
+    input_ids = array(typecode)
+    input_ids.frombytes(values.astype(np.dtype(typecode)).tobytes())
+    return input_ids
+
+
+@contextmanager
+def _packed_for_broadcast(
+    recv_reqs: List,
+) -> Iterator[Tuple[List[Any], List[Tuple[int, str, bytes]]]]:
+    """Detach long input_ids while the caller pickles; the requests get them back on exit."""
+    detached = []
+    packed_input_ids = []
+    try:
+        for index, req in enumerate(_iter_tokenized_reqs(recv_reqs)):
+            packed = _pack_input_ids(req.input_ids)
+            if packed is None:
+                continue
+            detached.append((req, req.input_ids))
+            req.input_ids = None
+            packed_input_ids.append((index, *packed))
+        yield (recv_reqs, packed_input_ids)
+    finally:
+        for req, input_ids in detached:
+            req.input_ids = input_ids
+
+
+def _dumps_for_broadcast(recv_reqs: List) -> bytes:
+    with _packed_for_broadcast(recv_reqs) as packed:
+        return pickle.dumps(packed, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def _loads_from_broadcast(buf) -> List:
+    reqs, packed_input_ids = pickle.loads(buf)
+    if packed_input_ids:
+        tokenized_reqs = list(_iter_tokenized_reqs(reqs))
+        for index, typecode, raw in packed_input_ids:
+            tokenized_reqs[index].input_ids = _unpack_input_ids(typecode, raw)
+    return reqs
+
+
+def _fast_broadcast_reqs(
+    recv_reqs: Optional[List],
+    *,
+    exchange,
+    payload_slots: Optional[ShmPayloadSlots],
+    tp_group,
+) -> List:
+    """Same result as broadcast_pyobj. The payload goes through payload_slots when
+    it fits, else over the cpu group; its size through the exchange when present."""
+    is_src = tp_group.rank == tp_group.ranks[0]
+    payload = _dumps_for_broadcast(recv_reqs) if is_src and recv_reqs else b""
+    slot = None
+    in_shm = False
+    if exchange is None:
+        size_tensor = torch.tensor([len(payload)], dtype=torch.long)
+        torch.distributed.broadcast(
+            size_tensor, src=tp_group.ranks[0], group=tp_group.cpu_group
+        )
+        size = size_tensor.item()
+    else:
+        if payload_slots is not None:
+            # Every rank advances the slot on every call, payload or not.
+            slot = payload_slots.next_slot()
+            in_shm = is_src and 0 < len(payload) <= payload_slots.slot_bytes
+            if in_shm:
+                payload_slots.write(slot, payload)
+        size, in_shm = exchange.allgather([len(payload), int(in_shm)])[0]
+    if size == 0:
+        return recv_reqs if is_src else []
+    if is_src:
+        if not in_shm:
+            data = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+            torch.distributed.broadcast(
+                data, src=tp_group.ranks[0], group=tp_group.cpu_group
+            )
+        return recv_reqs
+    if in_shm:
+        return payload_slots.read(slot, size, _loads_from_broadcast)
+    data = torch.empty(size, dtype=torch.uint8)
+    torch.distributed.broadcast(data, src=tp_group.ranks[0], group=tp_group.cpu_group)
+    return _loads_from_broadcast(data.numpy())

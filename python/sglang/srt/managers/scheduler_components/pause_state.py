@@ -4,7 +4,23 @@ import time
 from collections import deque
 from typing import Deque, List, Optional, Tuple
 
-from sglang.srt.managers.io_struct import PauseGenerationReqInput
+from sglang.srt.managers.io_struct import (
+    BatchTokenizedEmbeddingReqInput,
+    BatchTokenizedGenerateReqInput,
+    PauseGenerationReqInput,
+    TokenizedEmbeddingReqInput,
+    TokenizedGenerateReqInput,
+)
+
+# Data-plane inference requests that only enqueue work and do not mutate
+# forward-read GPU state; everything else is treated as a control request
+# when `stop_at_control=True`.
+_DATA_REQ_TYPES = (
+    TokenizedGenerateReqInput,
+    BatchTokenizedGenerateReqInput,
+    TokenizedEmbeddingReqInput,
+    BatchTokenizedEmbeddingReqInput,
+)
 
 # Pause windows kept for prefill busy accounting.
 PAUSE_WINDOWS_MAX = 1024
@@ -35,13 +51,25 @@ class PauseState:
         """No new batch while paused or while a pause is held."""
         return not (self._paused or self._held_inputs)
 
-    def take_inputs(self, received: List, *, stop_at_pause: bool) -> List:
+    def take_inputs(
+        self,
+        received: List,
+        *,
+        stop_at_pause: bool,
+        stop_at_control: bool = False,
+    ) -> List:
         """Queue `received` after the held inputs and return the ones to dispatch
         now: all of them, or with `stop_at_pause` those before the first pause,
-        which stays held with everything after it."""
+        or with `stop_at_control` those before the first non-data (control)
+        request, which stays held with everything after it."""
         self._held_inputs.extend(received)
         num_to_dispatch = len(self._held_inputs)
-        if stop_at_pause:
+        if stop_at_control:
+            for index, req in enumerate(self._held_inputs):
+                if not isinstance(req, _DATA_REQ_TYPES):
+                    num_to_dispatch = index
+                    break
+        elif stop_at_pause:
             for index, req in enumerate(self._held_inputs):
                 if isinstance(req, PauseGenerationReqInput):
                     num_to_dispatch = index

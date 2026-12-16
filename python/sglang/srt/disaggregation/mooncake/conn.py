@@ -42,7 +42,6 @@ from sglang.srt.disaggregation.common.messages import (
     Watermark,
     WireAuxData,
     WireChunkReady,
-    WireError,
     WireRegister,
     WireStagingReq,
     WireStagingRsp,
@@ -163,6 +162,46 @@ class FailedSessionProbe:
     interval: float
 
 
+class TransferWorkerHealth:
+    """What the prefill scheduler polls about the mooncake transfer workers.
+
+    A worker that died, or sits on one chunk past ``stall_timeout``, hangs every
+    room hashed to its queue shard while the rank looks healthy, and leaves its
+    writes unknown, so the scheduler fails rather than reuse any of those pages.
+    """
+
+    def __init__(self, stall_timeout: float) -> None:
+        self.stall_timeout = stall_timeout
+        self.workers: List[threading.Thread] = []
+        self.error: Optional[str] = None
+        # worker index -> monotonic start of the chunk it is transferring
+        self.busy_since: Dict[int, float] = {}
+
+    def check(self) -> None:
+        error = self.error
+        if error is None:
+            error = next(
+                (
+                    f"transfer worker {index} exited"
+                    for index, worker in enumerate(self.workers)
+                    if not worker.is_alive()
+                ),
+                None,
+            )
+        if error is None and self.stall_timeout > 0:
+            now = time.monotonic()
+            for index, started in list(self.busy_since.items()):
+                if now - started >= self.stall_timeout:
+                    error = (
+                        f"transfer worker {index} made no progress for "
+                        f"{self.stall_timeout}s"
+                    )
+                    break
+        if error is not None:
+            self.error = error
+            raise RuntimeError(f"Mooncake transfer unhealthy: {error}")
+
+
 class PeerBuffers(msgspec.Struct, frozen=True):
     """A decode peer as imported from its registration: the transport's handle
     and the keys of its buffers."""
@@ -260,6 +299,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # Set while this manager runs prefill transfer workers.
+    transfer_health: Optional[TransferWorkerHealth] = None
 
     def __init__(
         self,
@@ -341,7 +382,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # Peers already cleared at registration; skip the per-transfer check.
             self.state_strides_validated: Set[str] = set()
             self.session_lock = threading.Lock()
-            self.start_prefill_thread()
             # Determine the number of threads to use for kv sender
             cpu_count = os.cpu_count()
             transfer_thread_pool_size = (
@@ -371,6 +411,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._staging_ctx = PrefillStagingContext() if self.enable_staging else None
             if self.enable_staging:
                 self._init_staging_buffers(len(self.transfer_queues))
+            self.transfer_health = TransferWorkerHealth(
+                stall_timeout=envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+            )
             for i, (queue, executor) in enumerate(
                 zip(self.transfer_queues, self.executors)
             ):
@@ -398,6 +441,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
                 t.start()
                 self._worker_threads.append(t)
+                self.transfer_health.workers.append(t)
+            # Decode messages consult the staging context, queues and worker
+            # health, so accept them only once all of that exists.
+            self.start_prefill_thread()
             if self.enable_failed_session_probe:
                 self._failed_session_probe_shutdown = threading.Event()
                 t = threading.Thread(
@@ -459,6 +506,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         here; only mooncake-side registrations / sockets are released.
         """
         self._stopped = True
+        self._stop_liveness_reporter()
+        # Workers stopped on purpose are not a transfer failure.
+        self.transfer_health = None
 
         # Stop the failed-session probe loop (PREFILL role) if running.
         probe_shutdown = getattr(self, "_failed_session_probe_shutdown", None)
@@ -3194,6 +3244,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         worker_index=0,
     ):
         staging_strategy = None
+        health = self.transfer_health
         if self.enable_trace:
             trace_set_thread_info(
                 f"mooncake transfer worker {worker_index}",
@@ -3210,6 +3261,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # _stopped alone can never wake a parked worker during a role switch.
                 if kv_chunk is None:
                     break
+                if health is not None:
+                    health.busy_since[worker_index] = time.monotonic()
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
@@ -3233,10 +3286,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 # A room that already failed skips the wait; the status check
                 # below then drops the chunk, including on an abort during it.
                 if kv_chunk.wait_event is not None:
-                    if (
-                        kv_chunk.room in self.request_status
-                        and self.check_status(kv_chunk.room) != KVPoll.Failed
-                    ):
+                    # One read: the scheduler thread may clear the room at any moment.
+                    room_status = self.request_status.get(kv_chunk.room)
+                    if room_status is not None and room_status != KVPoll.Failed:
                         kv_chunk.wait_event.synchronize()
                     kv_chunk.wait_event = None
                 if kv_chunk.indices_event is not None:
@@ -3245,10 +3297,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 if isinstance(kv_chunk.prefill_kv_indices, torch.Tensor):
                     kv_chunk.prefill_kv_indices = kv_chunk.prefill_kv_indices.numpy()
 
-                if (
-                    kv_chunk.room not in self.request_status
-                    or self.check_status(kv_chunk.room) == KVPoll.Failed
-                ):
+                room_status = self.request_status.get(kv_chunk.room)
+                if room_status is None or room_status == KVPoll.Failed:
                     logger.debug(
                         f"Skipping chunk for room {kv_chunk.room} because it has already failed or been aborted"
                     )
@@ -3339,19 +3389,25 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     req.dst_device_kv_indices[kv_chunk.index_slice]
                                 )
 
-                            # NOTE: This is temporarily a workaround to deal with the case where the prefill_kv_indices
-                            # is mismatched with the dst_kv_indices when page size > 1, this should never happen.
+                            # Decode registered fewer pages than prefill holds: the
+                            # two sides disagree on the prompt, so a truncated send
+                            # would hand decode the KV of a different prompt.
                             if len(chunked_dst_kv_indice) < len(
                                 kv_chunk.prefill_kv_indices
                             ):
-                                logger.warning(
-                                    f"len(chunked_dst_kv_indice) = {len(chunked_dst_kv_indice)}, len(kv_chunk.prefill_kv_indices) = {len(kv_chunk.prefill_kv_indices)}"
+                                failure_reason = (
+                                    f"Decode destination for room {kv_chunk.room} "
+                                    f"has {len(chunked_dst_kv_indice)} KV pages, "
+                                    "prefill sends "
+                                    f"{len(kv_chunk.prefill_kv_indices)}: prefill "
+                                    "and decode disagree on the prompt length"
                                 )
-                                kv_chunk.prefill_kv_indices = (
-                                    kv_chunk.prefill_kv_indices[
-                                        : len(chunked_dst_kv_indice)
-                                    ]
+                                logger.error(failure_reason)
+                                self.conclude_failure(
+                                    bootstrap_room=kv_chunk.room,
+                                    failure_reason=failure_reason,
                                 )
+                                break
                             if chunked_dst_device_kv_indice is not None:
                                 chunked_dst_device_kv_indice = (
                                     chunked_dst_device_kv_indice[
@@ -3670,9 +3726,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     # waits for a send it will never finish.
                     self.record_failure(kv_chunk.room, f"Transfer worker failed: {e}")
                     self.update_status(kv_chunk.room, KVPoll.Failed)
+                if health is not None:
+                    # The scheduler fails on this (check_transfer_health) rather
+                    # than let this worker's queue shard hang its rooms forever.
+                    health.error = f"worker {worker_index}: {e}"
                 raise RuntimeError(
                     f"Transfer thread failed because of {e}. Prefill instance with bootstrap_port={self.bootstrap_port} is dead."
                 )
+            finally:
+                if health is not None:
+                    health.busy_since.pop(worker_index, None)
+
+    def check_transfer_health(self) -> None:
+        if self.transfer_health is not None:
+            self.transfer_health.check()
 
     def _handle_abort_notification(self, msg: List[bytes]) -> bool:
         if not msg or msg[0] != ABORT_TAG:
@@ -3852,7 +3919,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
     def _serve_control_messages(self, recv, parse, handle) -> None:
-        """Parse and handle each control message until teardown."""
+        """Parse and handle each control message until teardown. Overrides the
+        common implementation to also swallow a handler's unexpected exception:
+        one bad message must not stop this rank's control plane."""
         while not self._stopped:
             msg = recv()
             if msg is None:
@@ -3870,8 +3939,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 continue
             try:
                 handle(parsed)
-            except WireError as e:
-                logger.error("Dropping a PD control message: %s", e)
+            except Exception:
+                logger.exception("Dropped a malformed or failing PD control message")
 
     def _on_register(self, decode_kv_args: KVArgsRegisterInfo) -> None:
         mooncake_session_id = decode_kv_args.mooncake_session_id
@@ -3906,20 +3975,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             logger.debug(f"Register KVArgs from {mooncake_session_id} successfully")
 
     def _on_transfer(self, info: TransferInfo) -> None:
-        room = info.room
         mooncake_session_id = info.mooncake_session_id
-        required_dst_info_num = info.required_dst_info_num
         if self.kv_shard_state_peer_only:
             self._reject_decode_without_fan_in(
-                mooncake_session_id, required_dst_info_num
+                mooncake_session_id, info.required_dst_info_num
             )
-        if room not in self.transfer_infos:
-            self.transfer_infos[room] = {}
-
-        self.transfer_infos[room][mooncake_session_id] = info
-        # NOTE: after bootstrapping we can mark the req as waiting for input
-        if len(self.transfer_infos[room]) == required_dst_info_num:
-            self._on_transfer_info_ready(room)
+        self._accept_decode_registration(
+            peer_key=mooncake_session_id, transfer_info=info
+        )
 
     def _on_prefill_inbound(self, body: PrefillInbound) -> None:
         if isinstance(body, Watermark):
@@ -4290,6 +4353,28 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
 
+    def poll(self, *, skip_worker_health_check: bool = False) -> KVPoll:
+        # The batch poller scans this manager's workers once for the whole
+        # batch; see _poll_batched_worker_health in disaggregation/utils.
+        if not skip_worker_health_check:
+            self.kv_mgr.check_transfer_health()
+        return super().poll()
+
+    def poll_pp_consensus(self) -> KVPoll:
+        self.kv_mgr.check_transfer_health()
+        return super().poll_pp_consensus()
+
+    def abort(self):
+        was_failed = self.conclude_state == KVPoll.Failed
+        super().abort()
+        if not was_failed and self.conclude_state == KVPoll.Failed:
+            # Tell decode now; the aborted room never sends its last chunk, so
+            # decode would otherwise wait for its own timeout.
+            self.kv_mgr.conclude_failure(
+                bootstrap_room=self.bootstrap_room,
+                failure_reason="Aborted by prefill scheduler",
+            )
+
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(
         self,
@@ -4299,6 +4384,7 @@ class MooncakeKVSender(CommonKVSender):
         indices_event: Optional[object] = None,
         send_aux: bool = True,
     ):
+        self.kv_mgr.check_transfer_health()
         super().send(
             kv_indices=kv_indices,
             state_indices=state_indices,

@@ -44,6 +44,7 @@ from sglang.srt.arg_groups.kv_shard_hook import (
     KV_SHARD_NATIVE_STORAGE_BACKENDS,
     check_kv_shard_storage,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
@@ -55,7 +56,12 @@ from sglang.srt.mem_cache.hicache_key_scheme import (
     plan_unified_kv,
 )
 from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
-from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
+from sglang.srt.mem_cache.l2_transfer import (
+    L2Transfer,
+    L2TransferEngine,
+    LayerwiseHostToDevice,
+)
+from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_memory, get_parallel
@@ -86,22 +92,53 @@ def storage_model_name(
     return "-".join(part for part in parts if part)
 
 
+_LOAD_LAYER_WINDOW = 2
+
+
 class LayerLoadingEvent:
     def __init__(self, num_layers: int):
         self._num_layers = num_layers
-        self.load_events = [device_module.Event() for _ in range(num_layers)]
+        self._load_events = [device_module.Event() for _ in range(num_layers)]
         self.start_event = device_module.Event()  # start event on controller stream
+        self.submission: LayerwiseHostToDevice | None = None
 
     def complete(self, layer_index: int):
         assert 0 <= layer_index < self._num_layers
-        self.load_events[layer_index].record()
+        self._load_events[layer_index].record()
+
+    def attach_submission(self, submission: LayerwiseHostToDevice):
+        submission.advance(_LOAD_LAYER_WINDOW)
+        self.submission = submission
+
+    def finish_submission(self):
+        submission = self.submission
+        if submission is not None:
+            submission.finish_submission()
+            if self.submission is submission:
+                self.submission = None
 
     def wait(self, layer_index: int):
-        device_module.current_stream().wait_event(self.load_events[layer_index])
+        event = self._load_events[layer_index]
+        submission = self.submission
+        if submission is not None:
+            # A wait before this round's record would observe the previous load.
+            if layer_index < 0:
+                layer_index += self._num_layers
+            submission.advance(layer_index + 1 + _LOAD_LAYER_WINDOW)
+            if submission.finished and self.submission is submission:
+                self.submission = None
+        device_module.current_stream().wait_event(event)
+
+    @property
+    def load_events(self):
+        # Graph replay binds native event handles without calling wait().
+        self.finish_submission()
+        return self._load_events
 
     @property
     def finish_event(self):
-        return self.load_events[-1]
+        self.finish_submission()
+        return self._load_events[-1]
 
 
 class LayerDoneCounter:
@@ -114,14 +151,21 @@ class LayerDoneCounter:
         self.consumer_index = -1
 
     def update_producer(self):
+        # Keep submissions ordered on the transfer stream when batches overlap.
+        if self.producer_index >= 0:
+            self.events[self.producer_index].finish_submission()
         self.producer_index = (self.producer_index + 1) % self.num_counters
         assert self.events[self.producer_index].finish_event.query(), (
             "Producer finish event should be ready before being reused."
         )
         return self.producer_index
 
-    def set_consumer(self, index: int):
+    def set_consumer(self, index: int) -> LayerwiseHostToDevice | None:
         self.consumer_index = index
+        if index >= 0:
+            # The forward owns this submission even if a layer wait finishes it.
+            return self.events[index].submission
+        return None
 
     def wait_until(self, threshold: int):
         if self.consumer_index < 0:
@@ -129,6 +173,8 @@ class LayerDoneCounter:
         self.events[self.consumer_index].wait(threshold)
 
     def reset(self):
+        if self.producer_index >= 0:
+            self.events[self.producer_index].finish_submission()
         self.producer_index = -1
         self.consumer_index = -1
 
@@ -220,6 +266,31 @@ class HiCacheAck(NamedTuple):
     # Total bytes moved by the op across all pools, including draft piggyback
     # and sidecar transfers that the per-pool token counts exclude.
     num_bytes: int = 0
+
+
+class _LayerwiseLoadAck:
+    def __init__(
+        self,
+        submission: LayerwiseHostToDevice,
+        *,
+        node_ids: list[int],
+        num_tokens: int,
+        num_tokens_by_pool: dict[str, int],
+        num_bytes: int,
+    ):
+        self._submission = submission
+        self.start_event = submission.start_event
+        self.timing_enabled = submission.timing_enabled
+        self.node_ids = node_ids
+        self.num_tokens = num_tokens
+        self.num_tokens_by_pool = num_tokens_by_pool
+        self.num_bytes = num_bytes
+
+    @property
+    def finish_event(self):
+        # Polling, waiting, and timing all require this specific submission's
+        # final record, even if its reusable layer-event slot has since changed.
+        return self._submission.finish_submission()
 
 
 @dataclass
@@ -467,7 +538,7 @@ class HiCacheController:
         # self.write_queue = PriorityQueue[CacheOperation]()
         self.load_queue: List[CacheOperation] = []
         self.write_queue: List[CacheOperation] = []
-        self.ack_load_queue: List[HiCacheAck] = []
+        self.ack_load_queue: List[HiCacheAck | _LayerwiseLoadAck] = []
         # Set by the scheduler to the forward stream; gate load-back H2D and
         # write D2H behind in-flight forwards (see start_loading, start_writing).
         self.load_fence_stream = None
@@ -1141,6 +1212,7 @@ class HiCacheController:
         # Reuse detach's queue wakeups and bounded joins, and fail if any
         # storage thread remains alive before clearing shared state.
         self._stop_storage_threads()
+        self.drain_deferred_loads()
 
         self.write_queue.clear()
         self.load_queue.clear()
@@ -1326,6 +1398,11 @@ class HiCacheController:
     ) -> list[L2Transfer]:
         return self._l2_transfers(host_indices, device_indices, pool_transfers)
 
+    def drain_deferred_loads(self) -> None:
+        for ack in self.ack_load_queue:
+            if isinstance(ack, _LayerwiseLoadAck):
+                ack.finish_event.synchronize()
+
     def start_loading(self) -> int:
         if len(self.load_queue) == 0:
             return -1
@@ -1348,31 +1425,47 @@ class HiCacheController:
         transfers = self._l2_load_transfers(
             host_indices, device_indices, pool_transfers
         )
-        completion = self.l2_transfer_engine.submit_host_to_device(
-            transfers,
-            start_event=producer_event.start_event,
-            on_layer_done=producer_event.complete,
-            transfer_layer_id_max=self.transfer_layer_id_max,
-        )
-
-        if self.kv_storage is not None:
-            self.kv_storage.record_host_transfer(
-                completion.finish_event, transfers, writes=True
+        ack_fields = {
+            "node_ids": op.node_ids,
+            "num_tokens": len(op.device_indices),
+            "num_tokens_by_pool": self._num_tokens_by_pool(op),
+            "num_bytes": self._transfer_num_bytes(op),
+        }
+        if (
+            envs.SGLANG_OPT_HICACHE_ON_DEMAND_LOAD.get()
+            and self.kv_storage is None
+            # A compactable host layout holds a thread-local lease while enqueuing.
+            and not any(uses_shared_host_layout(t.host_pool) for t in transfers)
+        ):
+            submission = self.l2_transfer_engine.begin_host_to_device(
+                transfers,
+                start_event=producer_event.start_event,
+                on_layer_done=producer_event.complete,
+                transfer_layer_id_max=self.transfer_layer_id_max,
             )
-            # The submitted copy now orders moves of the rows it loads into.
-            self.kv_storage.end_load_reservations()
+            producer_event.attach_submission(submission)
+            ack = _LayerwiseLoadAck(submission, **ack_fields)
+        else:
+            completion = self.l2_transfer_engine.submit_host_to_device(
+                transfers,
+                start_event=producer_event.start_event,
+                on_layer_done=producer_event.complete,
+                transfer_layer_id_max=self.transfer_layer_id_max,
+            )
 
-        self.ack_load_queue.append(
-            HiCacheAck(
+            if self.kv_storage is not None:
+                self.kv_storage.record_host_transfer(
+                    completion.finish_event, transfers, writes=True
+                )
+                # The submitted copy now orders moves of the rows it loads into.
+                self.kv_storage.end_load_reservations()
+            ack = HiCacheAck(
                 start_event=completion.start_event,
                 finish_event=completion.finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
                 timing_enabled=completion.timing_enabled,
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
+                **ack_fields,
             )
-        )
+        self.ack_load_queue.append(ack)
         return producer_id
 
     def evict_host(self, host_indices: torch.Tensor, backup_only: bool = True) -> int:

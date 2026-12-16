@@ -676,6 +676,9 @@ class OpenAIServingChat(OpenAIServingBase):
                 revision=get_model().revision,
                 default_chat_template_kwargs=get_serving().default_chat_template_kwargs,
                 inkling2_tool_call_author_name_mode=get_model().inkling2_tool_call_author_name_mode,
+                long_prompt_tokenizer=getattr(
+                    self.tokenizer_manager, "long_prompt_tokenizer", None
+                ),
             )
         )
 

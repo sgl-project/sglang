@@ -3,11 +3,12 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, NamedTuple, Optional
 
 import torch
 
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyLayout,
     MHABufferInfo,
@@ -36,6 +37,7 @@ from sglang.srt.mem_cache.memory_pool_host import (
 )
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
+from sglang.srt.mem_cache.pool_host.base import sync_fixed_hicache_size
 from sglang.srt.mem_cache.pool_host.common import get_allocator_type
 from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
 from sglang.srt.mem_cache.pool_host.mamba import MambaPoolHost
@@ -546,6 +548,8 @@ def _deepseek_v4_num_host_pages(
     kvcache: Any,
     page_size: int,
     swa_page_size: int,
+    infos: dict[PoolName, DevicePoolInfo],
+    num_draft_swa_layers: int,
     c128_attn_allocator: Any,
 ) -> tuple[int, int, int]:
     device_full_size = params.token_to_kv_pool_allocator.size_full
@@ -554,9 +558,24 @@ def _deepseek_v4_num_host_pages(
     device_swa_pages = (kvcache.swa_size + swa_page_size - 1) // swa_page_size
 
     if get_memory().hicache_size > 0:
-        raise ValueError(
-            "DeepSeek V4 HiCache currently does not support --hicache-size; "
-            "use --hicache-ratio instead."
+        if not dsv41_sm90_on("runtime"):
+            raise ValueError(
+                "DeepSeek V4 HiCache currently does not support --hicache-size; "
+                "use --hicache-ratio instead."
+            )
+        return _deepseek_v4_fixed_host_pages(
+            budget_bytes=int(get_memory().hicache_size * 1e9),
+            page_bytes=_deepseek_v4_host_page_bytes(
+                kvcache=kvcache,
+                infos=infos,
+                page_size=page_size,
+                num_draft_swa_layers=num_draft_swa_layers,
+            ),
+            device_full_pages=device_full_pages,
+            device_swa_pages=device_swa_pages,
+            device_c128_pages=(
+                None if c128_attn_allocator is None else c128_attn_allocator.num_pages
+            ),
         )
     ratio = get_memory().hicache_ratio
     full_host_pages = int(device_full_pages * ratio)
@@ -569,6 +588,131 @@ def _deepseek_v4_num_host_pages(
     if c128_attn_allocator is not None:
         c128_host_pages = int(c128_attn_allocator.num_pages * ratio)
     return full_host_pages, swa_host_pages, c128_host_pages
+
+
+class _DeepSeekV4HostPageBytes(NamedTuple):
+    """Host bytes per page of each page space the V4 stack mirrors."""
+
+    full: int
+    swa: int
+    c128: int
+
+
+def _dsv4_paged_page_bytes(info: Optional[DevicePoolInfo]) -> int:
+    if info is None:
+        return 0
+    region = info.buffer_info
+    return len(region.buffers) * region.page_bytes
+
+
+def _dsv4_state_page_bytes(info: Optional[DevicePoolInfo]) -> int:
+    if info is None:
+        return 0
+    return sum(state.pages.shape[1] for state in info.buffer_info.states)
+
+
+def _deepseek_v4_host_page_bytes(
+    *,
+    kvcache: Any,
+    infos: dict[PoolName, DevicePoolInfo],
+    page_size: int,
+    num_draft_swa_layers: int,
+) -> _DeepSeekV4HostPageBytes:
+    """Price every host pool build_deepseek_v4_hicache_stack builds, draft SWA
+    included; the logical anchor holds no data."""
+    swa = c128 = 0
+    full = sum(
+        len(buffers) * buffers[0].shape[1] * buffers[0].element_size()
+        for _, _, buffers, _ in _dsv4_low_ratio_regions(kvcache, infos, page_size)
+    )
+    swa_info = infos.get(PoolName.SWA)
+    if swa_info is not None:
+        region = swa_info.buffer_info
+        swa += (len(region.buffers) + num_draft_swa_layers) * region.page_bytes
+    c4 = infos.get(PoolName.DEEPSEEK_V4_C4)
+    if c4 is not None and c4.layer_ids:
+        full += sum(
+            _dsv4_paged_page_bytes(infos.get(name))
+            for name in (
+                PoolName.DEEPSEEK_V4_C4,
+                PoolName.DEEPSEEK_V4_C4_INDEXER,
+                PoolName.DEEPSEEK_V4_C4_INDEXER_SCALE,
+                PoolName.DEEPSEEK_V4_C4_ROPE,
+            )
+        )
+        swa += _dsv4_state_page_bytes(
+            infos.get(PoolName.DEEPSEEK_V4_C4_STATE)
+        ) + _dsv4_state_page_bytes(infos.get(PoolName.DEEPSEEK_V4_C4_INDEXER_STATE))
+    c128_info = infos.get(PoolName.DEEPSEEK_V4_C128)
+    if c128_info is not None and c128_info.layer_ids:
+        c128 += _dsv4_paged_page_bytes(c128_info) + _dsv4_paged_page_bytes(
+            infos.get(PoolName.DEEPSEEK_V4_C128_ROPE)
+        )
+    return _DeepSeekV4HostPageBytes(full=full, swa=swa, c128=c128)
+
+
+def _deepseek_v4_fixed_host_pages(
+    *,
+    budget_bytes: int,
+    page_bytes: _DeepSeekV4HostPageBytes,
+    device_full_pages: int,
+    device_swa_pages: int,
+    device_c128_pages: Optional[int],
+) -> tuple[int, int, int]:
+    """(FULL, SWA, C128) host pages: the most FULL pages whose mirrors fit
+    ``budget_bytes``, with SWA scaled by the device FULL:SWA page ratio. C128
+    follows FULL unless it has its own device allocator (NPU)."""
+
+    def pages(num_full: int) -> tuple[int, int, int]:
+        num_swa = max(1, num_full * device_swa_pages // device_full_pages)
+        if device_c128_pages is None:
+            return num_full, num_swa, num_full
+        return (
+            num_full,
+            num_swa,
+            max(1, num_full * device_c128_pages // device_full_pages),
+        )
+
+    def cost(num_full: int) -> int:
+        num_full, num_swa, num_c128 = pages(num_full)
+        return (
+            num_full * page_bytes.full
+            + num_swa * page_bytes.swa
+            + num_c128 * page_bytes.c128
+        )
+
+    if device_full_pages <= 0 or sum(page_bytes) <= 0:
+        raise ValueError(
+            f"Invalid DeepSeek V4 HiCache geometry: {device_full_pages} device "
+            f"FULL pages, {page_bytes}"
+        )
+    if cost(1) > budget_bytes:
+        raise ValueError(
+            f"--hicache-size {budget_bytes / 1e9:.3f} GB cannot hold one DeepSeek V4 "
+            f"host page of every pool ({cost(1)} bytes)"
+        )
+    lo, hi = 1, 2
+    while cost(hi) <= budget_bytes:
+        if hi > budget_bytes:
+            # Only SWA has data and the device has no SWA pages to scale it by.
+            raise ValueError(f"Invalid DeepSeek V4 HiCache geometry: {page_bytes}")
+        lo, hi = hi, 2 * hi
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if cost(mid) <= budget_bytes:
+            lo = mid
+        else:
+            hi = mid
+    # PP stages own different layers: every stage takes the smallest page count.
+    host_pages = pages(sync_fixed_hicache_size(lo, budget_bytes))
+    logger.info(
+        "DeepSeek V4 HiCache --hicache-size %.3f GB per rank: FULL %d, SWA %d, "
+        "C128 %d host pages, %.3f GB of host data.",
+        budget_bytes / 1e9,
+        *host_pages,
+        cost(host_pages[0]) / 1e9,
+    )
+    return host_pages
 
 
 def _require_single_row_dsv4_swa_pages(
@@ -1172,6 +1316,8 @@ def build_deepseek_v4_hicache_stack(
         kvcache=kvcache,
         page_size=page_size,
         swa_page_size=kvcache.swa_page_size,
+        infos=infos,
+        num_draft_swa_layers=len(mtp_swa_device_buffers),
         c128_attn_allocator=c128_attn_allocator,
     )
 

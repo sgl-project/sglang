@@ -29,6 +29,7 @@ import torch
 
 from sglang.srt.disaggregation.kv_events import StorageMedium
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     DecLockRefResult,
@@ -468,6 +469,8 @@ class _InsertWalkState(msgspec.Struct):
     priority: int
     result: InsertResult
     total_prefix_length: int = 0
+    # Units of ``key`` already walked; 0 while the walk slices ``key`` instead.
+    key_offset: int = 0
     is_new_leaf: bool = False
     target_node: Optional[UnifiedTreeNode] = None
     overlap_node: Optional[UnifiedTreeNode] = None
@@ -499,6 +502,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self._family_slot_ids.setdefault(slot.family, slot_ids[slot.component])
         self._independent_windows = windows_stand_alone(params.tree_slots)
         self.is_eagle = params.is_eagle and TREE_STATE not in self._family_slot_ids
+        # Slicing the remaining key copies its tokens at every walked node, which
+        # can add significant wall time at long context lengths.
+        self._insert_walk_keeps_key = dsv41_sm90_on("runtime")
         self.enable_hicache = False
         self.is_host_memory_buffer_only = False
         self.enable_storage = False
@@ -564,6 +570,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         for component in self.components:
             if component.is_evict_device_ongoing:
                 component.evict_device_end()
+            component.on_tree_reset()
         # Internal victims awaiting the controller's backup and finish call.
         self._pending_internal_evictions: dict[ComponentType, NodeId] = {}
         # Maintains the NodeId -> active tree node mapping.
@@ -1314,7 +1321,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         key = params.key
         value = params.value
         key, value = key.maybe_to_bigram_view(self.is_eagle, value)
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned(self.page_size).trimmed()
         if value is not None:
             value = value[: len(key)]
         else:
@@ -1462,7 +1469,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_walk_step(self, state: _InsertWalkState) -> None:
         """Process one walked node, appending its barrier actions to the state."""
         key = state.key
-        child_key = key.child_key(self.page_size) if len(key) else None
+        offset = state.key_offset
+        child_key = (
+            key.child_key_at(offset, self.page_size) if offset < len(key) else None
+        )
         if child_key not in state.node.children:
             state.phase = _InsertPhase.COMMIT
             return
@@ -1471,7 +1481,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # Under joint_lru an access to only the prefix keeps the suffix's recency.
         suffix_time = node.last_access_time if self.joint_lru is not None else None
         self._touch_node(node)
-        prefix_len = node.key.match(key, page_size=self.page_size)
+        prefix_len = node.key.match_at(key, offset, page_size=self.page_size)
         if prefix_len < len(node.key):
             suffix = node
             node, action = self._split_node(node.key, node, prefix_len)
@@ -1568,7 +1578,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             state.pending_actions.append(self._insert_backup_action(state, node))
         state.node = node
         state.total_prefix_length += prefix_len
-        state.key = state.key[prefix_len:]
+        if self._insert_walk_keeps_key:
+            state.key_offset += prefix_len
+        else:
+            state.key = state.key[prefix_len:]
         state.value = state.value[prefix_len:]
         state.overlap_node = None
         state.overlap_prefix_len = 0
@@ -1580,15 +1593,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         # value alone; auxiliary components (SWA, Mamba) may legitimately hold
         # only a tombstone for this span (e.g. the whole leaf is outside the SWA
         # window). Materialize it anyway so the Full KV stays cacheable.
-        if len(state.key):
+        remaining = len(state.key) - state.key_offset
+        if remaining:
             state.result.record_adopted_range(
                 BASE_COMPONENT_TYPE,
                 state.total_prefix_length,
-                state.total_prefix_length + len(state.key),
+                state.total_prefix_length + remaining,
             )
             state.target_node = self._add_new_node(
                 state.node,
-                state.key,
+                state.key[state.key_offset :] if state.key_offset else state.key,
                 state.value,
                 priority=state.priority,
                 session_id=state.params.session_id,

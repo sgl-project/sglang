@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import msgspec
@@ -232,6 +233,7 @@ class ConfidenceRelay(msgspec.Struct):
     req_pool_size: int
     pool: Any
     confidence_buf: Optional[torch.Tensor] = None
+    scored_generation: Optional[torch.Tensor] = None
     conf_ring: Optional[torch.Tensor] = None
     gen_ring: Optional[torch.Tensor] = None
     copy_done: Optional[list] = None
@@ -244,7 +246,10 @@ class ConfidenceRelay(msgspec.Struct):
         self.confidence_buf = torch.empty(
             (self.req_pool_size, gamma), dtype=torch.float32, device=self.device
         )
-        if _is_cuda:
+        # Only a score publication owns a row. A PD allocation or a seq-lens
+        # publication can precede the new owner's first scored forward.
+        self.scored_generation = torch.full_like(self.pool.req_generation, -1)
+        if _is_cuda or _is_npu:
             depth = CONFIDENCE_RELAY_RING_DEPTH
             self.conf_ring = torch.empty(
                 (depth, self.req_pool_size, gamma),
@@ -256,7 +261,12 @@ class ConfidenceRelay(msgspec.Struct):
                 torch.get_device_module(self.device).Event() for _ in range(depth)
             ]
 
-    def scatter(self, indices: torch.Tensor, confidence: torch.Tensor) -> None:
+    def scatter(
+        self,
+        indices: torch.Tensor,
+        confidence: torch.Tensor,
+        scored_rows: tuple[torch.Tensor, torch.Tensor],
+    ) -> None:
         if not self.initialized:
             self._lazy_init(confidence)
         elif self.copy_done is not None and self.ring_pos > 0:
@@ -266,6 +276,8 @@ class ConfidenceRelay(msgspec.Struct):
                 self.copy_done[last]
             )
         self.confidence_buf[indices] = confidence.to(self.confidence_buf.dtype)
+        indices_cpu, generations = scored_rows
+        self.scored_generation[indices_cpu] = generations
 
     def issue_ring_copy(self, *, stream, publish_ready) -> None:
         if not self.initialized or stream is None or publish_ready is None:
@@ -275,7 +287,7 @@ class ConfidenceRelay(msgspec.Struct):
         with torch.get_device_module(self.device).stream(stream):
             self.conf_ring[slot].copy_(self.confidence_buf, non_blocking=True)
             self.copy_done[slot].record()
-        self.gen_ring[slot].copy_(self.pool.req_generation)
+        self.gen_ring[slot].copy_(self.scored_generation)
         self.ring_pos += 1
 
     def resolve(
@@ -295,7 +307,7 @@ class ConfidenceRelay(msgspec.Struct):
             idx_cpu = batch.req_pool_indices_cpu
             return ResolvedConfidence(
                 confidence=self.confidence_buf[idx].cpu(),
-                generation=self.pool.req_generation[idx_cpu].clone(),
+                generation=self.scored_generation[idx_cpu],
             )
 
         if self.ring_pos < CONFIDENCE_RELAY_RING_LAG:
@@ -759,11 +771,22 @@ class FutureMap:
             # mirror is not poisoned.
             _assert_nonneg_and_invalidate(batch.seq_lens, self.new_seq_lens_buf, fi)
 
+    def bind_publish(self, batch: ScheduleBatch):
+        """Bind the score's owner before the worker starts the forward."""
+        indices = batch.req_pool_indices
+        if not self.needs_confidence_relay or not batch.forward_mode.is_decode():
+            return partial(self.publish, indices)
+        indices_cpu = batch.req_pool_indices_cpu.clone()
+        generations = self.confidence_relay.pool.req_generation[indices_cpu]
+        return partial(self.publish, indices, scored_rows=(indices_cpu, generations))
+
     def publish(
         self,
         future_indices: torch.Tensor,
         new_seq_lens: torch.Tensor,
         confidence: Optional[torch.Tensor] = None,
+        *,
+        scored_rows: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> None:
         indices = future_indices
         if indices.shape[0] == 0:
@@ -777,7 +800,8 @@ class FutureMap:
             )
         publish_confidence = self.needs_confidence_relay and confidence is not None
         if publish_confidence:
-            self.confidence_relay.scatter(indices, confidence)
+            assert scored_rows is not None, "confidence publication needs bound owners"
+            self.confidence_relay.scatter(indices, confidence, scored_rows)
         # Only spec_v2 needs the event; it gates the seq_lens D2H on the private stream.
         if self.spec_algo.is_some():
             if self.publish_ready is None:

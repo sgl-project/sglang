@@ -228,6 +228,35 @@ def _check_mm_routing_labels(labels, field_name: str, input_count: int) -> None:
             )
 
 
+# MetadataBuffers keeps bootstrap_room in a uint64 tensor (int64 on NPU), and
+# torch converts a Python int through int64 on the way in.
+_MAX_BOOTSTRAP_ROOM = 2**63 - 1
+
+
+def bootstrap_params_error(
+    *, bootstrap_room: Any = None, bootstrap_port: Any = None
+) -> Optional[str]:
+    """Why a PD bootstrap room or port is unusable, or None if it is usable."""
+    if bootstrap_room is not None and not (
+        _is_plain_int(bootstrap_room) and 0 <= bootstrap_room <= _MAX_BOOTSTRAP_ROOM
+    ):
+        return (
+            "bootstrap_room must be an integer in [0, 2**63 - 1], "
+            f"got {bootstrap_room!r}."
+        )
+    if bootstrap_port is not None and not (
+        _is_plain_int(bootstrap_port) and 1 <= bootstrap_port <= 65535
+    ):
+        return (
+            f"bootstrap_port must be an integer in [1, 65535], got {bootstrap_port!r}."
+        )
+    return None
+
+
+def _is_plain_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 @dataclass
 class GenerateReqInput:
     # Request ID(s). If omitted, generated during normalization. For batch
@@ -417,7 +446,15 @@ class GenerateReqInput:
 
     # For EPD-disaggregated inference
     need_wait_for_mm_inputs: Optional[bool] = None
+    # (Internal) Text-only prefill of an image request's leading text, run while
+    # its images encode; see disaggregation/encoder/prefix_prewarm.py.
+    epd_prefix_prewarm: bool = False
+    # The encode dispatch's wire identity, independent of the reusable rid.
+    encoder_req_id: Optional[str] = None
     num_items_assigned: Optional[Dict[Modality, List[int]]] = None
+    # Per-part [encoder_idx, item_count] when it is not ``num_items_assigned``'s
+    # contiguous chunks.
+    mm_encoder_spans: Optional[Dict[Modality, List[List[int]]]] = None
     # Snapshot of encoder URLs at the time tokenizer-side computed
     # ``num_items_assigned``.
     encoder_urls: Optional[List[str]] = None
@@ -528,9 +565,24 @@ class GenerateReqInput:
             self._normalize_batch_inputs()
 
         self._validate_rid_uniqueness()
+        # Again after the batch expansion, which offsets each sample's room.
+        self._validate_bootstrap_params()
+
+    def _validate_bootstrap_params(self):
+        """An out-of-range room fails the PD prefill scheduler on every rank
+        when it reaches the metadata buffer, not just this request."""
+        rooms = self.bootstrap_room
+        ports = self.bootstrap_port
+        for room in rooms if isinstance(rooms, list) else [rooms]:
+            if (error := bootstrap_params_error(bootstrap_room=room)) is not None:
+                raise ValueError(error)
+        for port in ports if isinstance(ports, list) else [ports]:
+            if (error := bootstrap_params_error(bootstrap_port=port)) is not None:
+                raise ValueError(error)
 
     def _validate_inputs(self):
         """Validate that the input configuration is valid."""
+        self._validate_bootstrap_params()
         if self.encoder_handoff is not None:
             raise ValueError(
                 "encoder_handoff requires the private SGLANG_RUST_SERVER listener"
@@ -1251,6 +1303,7 @@ class GenerateReqInput:
                 if self.token_indices_to_pool is not None
                 else None
             ),
+            encoder_urls=self.encoder_urls,
         )
         cache[i] = sub
         return sub
@@ -1388,6 +1441,14 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Internal PP handoff: where the part of that boundary PP0 found in the
     # external store starts; None when the boundary lies on device.
     external_cache_store_start: Optional[int] = None
+    # Append fields to preserve positional IPC compatibility with the Rust frontend.
+    mm_encoder_spans: Optional[Dict[Modality, List[List[int]]]] = None
+    # The encode dispatch's wire identity, independent of the reusable rid.
+    encoder_req_id: Optional[str] = None
+    # EPD prefix prewarm: set on the prewarm request itself, and on its image
+    # request the rid of the prewarm that holds it.
+    epd_prefix_prewarm: bool = False
+    epd_prewarm_rid: Optional[str] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
@@ -2341,6 +2402,26 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
     is_pause: bool
 
 
+class EncoderRegistryUpdateReq(BaseReq, kw_only=True):
+    """Versioned encoder discovery snapshot from the router to tokenizer workers."""
+
+    version: int
+    urls: List[str]
+
+
+class TokenizerAbortReq(BaseReq, kw_only=True):
+    """An abort to resolve on the worker that owns the request."""
+
+    abort: AbortReq
+
+
+class EPDRoomAbortBroadcastReq(BaseReq, kw_only=True):
+    """Broadcast from router to all workers to abort by bootstrap room."""
+
+    bootstrap_room: Union[int, str]
+    finished_reason: Optional[FinishReasonDict] = None
+
+
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
     # The model path with the new weights
     model_path: str
@@ -2726,6 +2807,7 @@ class EncoderDispatchErrorReq(BaseReq, kw_only=True):
 
     error_msg: str
     error_code: int
+    encoder_req_id: Optional[str] = None
 
 
 class ActiveRanksOutput(BaseReq, kw_only=True):

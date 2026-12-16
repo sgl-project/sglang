@@ -1,5 +1,12 @@
 from typing import Optional
 
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+
+# Measured on 8x H20-3e (TP8 + prefill CP8): a 4K/1K request decodes ~240 rounds, and
+# at 64 running requests 4 slots free up every ~8-15 rounds. Any bound of 4-16 keeps
+# staggered arrivals batched; 8 ended the longest waits of a burst without losing them.
+_MAX_FIT_HOLD_PASSES = 8
+
 
 def resolve_min_free_slots(
     user_value: Optional[int],
@@ -40,6 +47,31 @@ class MinFreeSlotsDelayer:
 
     def __init__(self, min_free_slots: int):
         self._min_free_slots = min_free_slots
+        # DeepSeek-V4.1 SM90 runtime: a hold whose waiting requests all fit the free
+        # slots ends after _MAX_FIT_HOLD_PASSES rounds. It grows only if requests
+        # arrive meanwhile: on a saturated server they follow the finishing ones,
+        # while the last 3 of a burst (3 free, threshold 4) waited a whole decode
+        # round (~240 rounds) for them.
+        self._bound_fit_holds = dsv41_sm90_on("runtime")
+        self._fit_hold_passes = 0
 
-    def should_delay(self, *, running_bs: int, num_allocatable_reqs: int) -> bool:
-        return running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+    def should_delay(
+        self,
+        *,
+        running_bs: int,
+        num_allocatable_reqs: int,
+        num_waiting_reqs: Optional[int] = None,
+    ) -> bool:
+        delay = running_bs > 0 and num_allocatable_reqs < self._min_free_slots
+        if not self._bound_fit_holds:
+            return delay
+        assert num_waiting_reqs is not None
+        if not delay or num_waiting_reqs > num_allocatable_reqs:
+            self._fit_hold_passes = 0
+            return delay
+        # Rounds are counted, not timed: every TP rank's scheduler must decide alike.
+        self._fit_hold_passes += 1
+        if self._fit_hold_passes > _MAX_FIT_HOLD_PASSES:
+            self._fit_hold_passes = 0
+            return False
+        return True

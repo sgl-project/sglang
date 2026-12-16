@@ -84,6 +84,9 @@ class MatchPrefixParams:
     req: Optional[Req] = None
     # Whether a match with a req also probes the external KV store (linker).
     probe_external: bool = True
+    # Admission only: the request's extend end before page alignment and logprob
+    # caps; internal rematches leave it unset.
+    swa_replay_end: Optional[int] = None
 
 
 @dataclasses.dataclass
@@ -121,6 +124,8 @@ class InsertParams:
     # SWA specific
     prev_prefix_len: int = 0
     swa_branching_seqlen: Optional[int] = None
+    # Absolute interval whose late-layer SWA rows bounded replay computed.
+    swa_replay_range: Optional[tuple[int, int]] = None
 
     # General
     component_evicted_seqlens: dict[ComponentType, int] = dataclasses.field(
@@ -605,6 +610,10 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         """A context in which checkpointing the unfinished ``reqs`` takes the
         state slots it needs from one take made ahead; nothing here."""
         return nullcontext()
+
+    def advance_barred_req(self, req: Req) -> None:
+        """A running request barred from the tree reached a checkpoint; free what
+        it no longer reads. By default nothing: its row waits for release."""
 
     def free_kv_row(
         self,

@@ -61,6 +61,9 @@ class SchedulerLoadInquirer:
     get_total_prefill_uncached_tokens: Callable
     get_total_prefill_busy_us: Callable
     get_decode_moment_totals: Callable
+    get_num_received_reqs: Callable[[], int] = lambda: 0
+    get_pd_queue_slots: Callable[[], int | None] | None = None
+    report_decode_kv_headroom: bool = False
     get_waiting_storage_span: (
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
@@ -201,6 +204,7 @@ class SchedulerLoadInquirer:
         decode_prealloc_ready = 0
         num_prealloc_ready_tokens = 0
         decode_host_pool_blocked = decode_host_staged_landed = 0
+        pd_queue_slots = decode_kv_headroom = None
         mode = current_disaggregation_mode()
         if mode == DisaggregationMode.PREFILL:
             mode_str = "prefill"
@@ -214,6 +218,11 @@ class SchedulerLoadInquirer:
             decode_transfer = len(lists[ListKind.PD_RECEIVING])
             decode_retracted = len(lists[ListKind.PD_RETRACTED])
             prealloc_queue = self.get_disagg_decode_prealloc_queue()
+            # Role switches recreate the decode queues under the same inquirer.
+            if self.get_pd_queue_slots is not None:
+                pd_queue_slots = self.get_pd_queue_slots()
+            if self.report_decode_kv_headroom:
+                decode_kv_headroom = prealloc_queue.dispatch_kv_headroom()
             ready_reqs = [
                 decode_req.req
                 for decode_req in prealloc_queue.queue.items()
@@ -283,6 +292,9 @@ class SchedulerLoadInquirer:
             num_prealloc_ready_tokens=num_prealloc_ready_tokens,
             max_total_num_tokens=self.max_total_num_tokens,
             max_running_requests=self.max_running_requests,
+            num_received_reqs=self.get_num_received_reqs(),
+            pd_queue_slots=pd_queue_slots,
+            decode_kv_headroom=decode_kv_headroom,
             token_usage=round(kv_token_usage, 4),
             gen_throughput=round(stats.gen_throughput, 2),
             cache_hit_rate=round(stats.cache_hit_rate, 4),

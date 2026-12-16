@@ -88,12 +88,14 @@ from sglang.srt.kv_canary.canary_info.tokenizer_manager_hook import (
     CanaryInfoTokenizerManagerHook,
     ReqStateCanaryInfo,
 )
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, dsv41_sm90_role
 from sglang.srt.layers.joint_schema_head import (
     max_joint_prompt_tokens,
     parse_decision_layout,
 )
 from sglang.srt.lora.lora_registry import LoRARef, LoRARegistry
 from sglang.srt.managers.async_dynamic_batch_tokenizer import AsyncDynamicbatchTokenizer
+from sglang.srt.managers.long_prompt_tokenizer import LongPromptTokenizer
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.embed_types import (
     PositionalEmbeds,
@@ -677,6 +679,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     # both left None under elastic EP (see ``PushedToRanks``).
     pushed_to_ranks: Optional[PushedToRanks] = None
     all_pushed_to_ranks: Optional[PushedToRanks] = None
+    # Set by maybe_init_long_prompt_tokenizer on a P or D under the SM90 switch.
+    long_prompt_tokenizer: Optional[LongPromptTokenizer] = None
 
     def set_server_stop_hook(self, hook: Callable[[], None]) -> None:
         self._server_stop_hook = hook
@@ -874,10 +878,22 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
         else:
             self.async_dynamic_batch_tokenizer = None
+        self.maybe_init_long_prompt_tokenizer()
 
         self._embedding_preserve_last_token_id = get_preserve_last_token_id(
             tokenizer=self.tokenizer, is_generation=self.is_generation
         )
+
+    def maybe_init_long_prompt_tokenizer(self):
+        """Encode long single text prompts off the event loop, split when exact."""
+        if (
+            dsv41_sm90_on("runtime")
+            and self.tokenizer is not None
+            and (role := dsv41_sm90_role()) in ("prefill", "decode", "mix")
+        ):
+            self.long_prompt_tokenizer = LongPromptTokenizer.for_role(
+                self.tokenizer, role
+            )
 
     def _validate_cuda_vmm_feature_transport_support(self) -> None:
         if get_mm().mm_feature_transport != "cuda_vmm":
@@ -1373,8 +1389,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self.async_dynamic_batch_tokenizer is not None
             and input_format == InputFormat.SINGLE_STRING
         )
+        use_long_prompt_tokenizer = (
+            self.long_prompt_tokenizer is not None
+            and input_format == InputFormat.SINGLE_STRING
+            and not is_cross_encoder
+            and not tokenizer_kwargs
+            and self.long_prompt_tokenizer.applies(tokenizer_input[0])
+        )
 
-        if use_async_tokenizer:
+        if use_long_prompt_tokenizer:
+            input_ids = [await self.long_prompt_tokenizer.encode(tokenizer_input[0])]
+            token_type_ids = None
+        elif use_async_tokenizer:
             logger.debug("Using async dynamic batch tokenizer for single text")
             result = await self.async_dynamic_batch_tokenizer.encode(
                 tokenizer_input[0], **tokenizer_kwargs

@@ -148,6 +148,7 @@ from sglang.srt.hf_transformers import (
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import from_cp_sharded
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_mlp_sync
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
@@ -238,8 +239,12 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightVersionReqInput,
     UpdateWeightVersionReqOutput,
+    bootstrap_params_error,
 )
-from sglang.srt.managers.load_snapshot import create_load_snapshot_writer
+from sglang.srt.managers.load_snapshot import (
+    create_load_snapshot_writer,
+    sparse_cost_balance_requested,
+)
 from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
@@ -272,7 +277,9 @@ from sglang.srt.managers.schedule_batch import (
     schedule_batch_field_values,
 )
 from sglang.srt.managers.schedule_policy import (
+    WAITING_QUEUE_PREFIX_MATCH_MAX,
     AddReqResult,
+    CacheAwarePolicy,
     PrefillAdder,
     SchedulePolicy,
     mamba_prefill_chunk_grid,
@@ -316,6 +323,7 @@ from sglang.srt.managers.scheduler_components.kv_events_publisher import (
 from sglang.srt.managers.scheduler_components.load_inquirer import SchedulerLoadInquirer
 from sglang.srt.managers.scheduler_components.load_publisher import (
     SchedulerLoadPublisher,
+    load_snapshot_publish_interval,
 )
 from sglang.srt.managers.scheduler_components.logprob_result_processor import (
     SchedulerLogprobResultProcessor,
@@ -482,6 +490,27 @@ logger = logging.getLogger(__name__)
 
 # Cap on rids printed per --log-schedule-decisions line.
 _MAX_LOGGED_RIDS = 16
+# Cap consecutive non-chunked bypass batches admitted while a chunked prefill
+# continuation stays parked, preventing starvation of the parked chunk.
+PARKED_CHUNK_BYPASS_MAX_CONSECUTIVE = 4
+# Cap waiting-queue candidates skipped per pass while searching for a fitting
+# 1-chunk bypass request, bounding prefix-match overhead on deep queues.
+PARKED_CHUNK_BYPASS_SCAN_LIMIT = 16
+
+
+def _env_flag(name: str) -> bool:
+    raw = os.environ.get(name)
+    if not raw:
+        return False
+    return raw.strip().lower() in ("1", "true", "yes", "y", "on")
+
+
+def _prefill_fast_spf_reuse_enabled() -> bool:
+    return _env_flag("SGLANG_OPT_DSV41_PREFILL_FAST_SPF_REUSE")
+
+
+def _defer_prefix_send_after_h2d_enabled() -> bool:
+    return _env_flag("SGLANG_OPT_DSV41_DEFER_PREFIX_SEND_AFTER_H2D")
 
 
 def _prewarm_hccl_group(device, group, device_module):
@@ -511,6 +540,16 @@ class _MultimodalInputBroadcast:
 
 class _MultimodalInputProcessingError(RuntimeError):
     pass
+
+
+def _pd_queue_slots(limit: int, pending_requests) -> int:
+    # _pd_pending_requests deduplicates phase queues. Optional prefix prewarms
+    # do not consume a slot in the worker's admission check.
+    return max(
+        0,
+        limit
+        - sum(not getattr(req, "epd_prefix_prewarm", False) for req, _ in pending_requests),
+    )
 
 
 def _accumulate_decode_moment(
@@ -558,6 +597,11 @@ class Scheduler(
     _last_stall_publish_ts: float = float("-inf")
     # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
+    _parked_chunk_bypass_count: int = 0
+    _parked_chunk_bypass_req: Optional[Req] = None
+    # Class-level defaults for instances built without running init_disaggregation.
+    pd_phase_limits: bool = False
+    _pd_timed_out_rids: frozenset = frozenset()
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
@@ -644,6 +688,10 @@ class Scheduler(
             dist_port=self.nccl_port,
         )
         bootstrap.init_layer_runtime(model_config=self.model_config)
+        if dsv41_sm90_on("startup"):
+            from sglang.srt.utils import jit_manifest
+
+            jit_manifest.maybe_install_recorder()
 
         # Init metrics stats
         self.init_metrics_collector()
@@ -971,7 +1019,7 @@ class Scheduler(
                 port_args,
                 get_parallel().num_dp_ranks,
                 dp_rank,
-                publish_interval=get_observability().load_snapshot_publish_interval,
+                publish_interval=load_snapshot_publish_interval(),
             )
         except Exception as e:
             logger.warning("load snapshot writer init failed: %s", e)
@@ -1279,6 +1327,13 @@ class Scheduler(
     @torch.no_grad()
     def init_all_cuda_graphs(self):
         """Capture cuda graphs for all workers."""
+        if (
+            self.spec_algorithm.is_dspark()
+            and get_parallel().pp_size == 1
+            and (planner := getattr(self.draft_worker, "_verify_planner", None))
+            is not None
+        ):
+            planner.validate_dp_tier_config()
         self.tp_worker.init_cuda_graphs()
         if model_execution_config(ModelRole.DRAFT) is not None:
             # The target's graphs took memory: every rank, including stages
@@ -1549,6 +1604,9 @@ class Scheduler(
         self.result_queue: deque[
             tuple[ScheduleBatch, GenerationBatchResult | EmbeddingBatchResult]
         ] = deque()
+        self._waiting_bootstrap_poll_step = 0
+        self._parked_chunk_bypass_count = 0
+        self._parked_chunk_bypass_req: Optional[Req] = None
         self.enable_continuous_input_polling = False
         self.enable_skip_finishing_decode = False
         self.forward_ct = 0
@@ -1804,6 +1862,11 @@ class Scheduler(
         self.disagg_decode_prealloc_queue = None
         self.disagg_decode_transfer_queue = None
 
+        # --max-queued-requests and SGLANG_REQ_WAITING_TIMEOUT cover every phase
+        # a PD request waits in, not only waiting_queue.
+        self.pd_phase_limits = (
+            self.disaggregation_mode != DisaggregationMode.NULL and dsv41_sm90_on("pd")
+        )
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
         )
@@ -1987,6 +2050,13 @@ class Scheduler(
 
     def init_overlap(self):
         self.device_module = torch.get_device_module(self.device)
+        if self.spec_algorithm.is_dspark() and (
+            observers := getattr(self.draft_worker, "_observers", None)
+        ) is not None:
+            observers.bind_verify_execution(
+                self.draft_worker._verify_executor,
+                self.draft_worker._sampling_accept_graph,
+            )
 
         # FutureMap is always-on: input_ids relay used in both modes.
         # Workers without the spec_v2_attn_backends override fall back to
@@ -2601,12 +2671,17 @@ class Scheduler(
         """
         return False
 
-    def ingest_requests(self, stop_at_pause: bool = False) -> List:
+    def ingest_requests(
+        self, stop_at_pause: bool = False, stop_at_control: bool = False
+    ) -> List:
         """Receive and broadcast input, then dispatch queued requests in order.
 
         With stop_at_pause, retain the first pause and all following inputs
-        until the caller reaches a scheduling boundary. Receiving and broadcasting
-        continue each pass; all ranks retain the same suffix.
+        until the caller reaches a scheduling boundary. With stop_at_control,
+        retain the first non-data (control) request and all following inputs,
+        and defer control-plane maintenance until the pending WAR fence closes.
+        Receiving and broadcasting continue each pass; all ranks retain the
+        same suffix.
 
         The one place a new per-iteration input source belongs; the return
         value, held requests included, exists for the pipeline stages that
@@ -2628,14 +2703,29 @@ class Scheduler(
             local_reqs = self._poll_timeout_aborts()
         recv_start_ns = time.monotonic_ns()
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
-        recv_reqs = self.pause_state.take_inputs(
-            received_reqs, stop_at_pause=stop_at_pause
-        )
+        if stop_at_control:
+            recv_reqs = self.pause_state.take_inputs(
+                received_reqs,
+                stop_at_pause=stop_at_pause,
+                stop_at_control=True,
+            )
+        else:
+            recv_reqs = self.pause_state.take_inputs(
+                received_reqs, stop_at_pause=stop_at_pause
+            )
 
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
-        self.process_input_requests(recv_reqs)
+        if stop_at_control:
+            prev_defer = getattr(self, "_defer_control_maintenance", False)
+            self._defer_control_maintenance = True
+            try:
+                self.process_input_requests(recv_reqs)
+            finally:
+                self._defer_control_maintenance = prev_defer
+        else:
+            self.process_input_requests(recv_reqs)
         return received_reqs
 
     def _process_input_request(self, recv_req) -> None:
@@ -2687,8 +2777,10 @@ class Scheduler(
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
     def process_input_requests(self, recv_reqs: List):
-        now = time.monotonic()
-        self.session_controller.maybe_reap(now)
+        defer_maintenance = getattr(self, "_defer_control_maintenance", False)
+        if not defer_maintenance:
+            now = time.monotonic()
+            self.session_controller.maybe_reap(now)
 
         linker = (
             self.tree_cache.linker
@@ -2705,10 +2797,11 @@ class Scheduler(
         finally:
             self._linker_ingress_pending = None
 
-        self.flush_wrapper.check_pending()
-        self.checkpoint_manager.check_pending()
-        if self.external_corpus_manager is not None:
-            self.external_corpus_manager.check_pending_load()
+        if not defer_maintenance:
+            self.flush_wrapper.check_pending()
+            self.checkpoint_manager.check_pending()
+            if self.external_corpus_manager is not None:
+                self.external_corpus_manager.check_pending_load()
 
         # A runtime PD role switch rebuilt the disaggregation structures for a new
         # role. The response has already been sent above; now break out of the
@@ -3068,6 +3161,8 @@ class Scheduler(
         self.resolve_forward_inputs = self.uocr_runtime.resolve_forward_inputs
 
     def init_request_receiver(self) -> None:
+        # Arrivals the DP controller weighs against what it sent (DeepSeek-V4.1 decode).
+        self.num_received_reqs = 0
         receiver_factory = SchedulerRequestReceiver
         if self.uocr_runtime is not None:
             receiver_factory = partial(
@@ -3086,10 +3181,21 @@ class Scheduler(
             request_retirer=self.request_retirer,
             get_last_batch=lambda: self.last_batch,
             rust_server_mode=envs.SGLANG_RUST_SERVER.get(),
+            fail_before_handoff=(
+                self.disagg_prefill_bootstrap_queue.fail_before_handoff
+                if self.disaggregation_mode == DisaggregationMode.PREFILL
+                else None
+            ),
             scripted_scheduler_hook=self.scripted_scheduler_hook,
             scheduler_stage_metrics=self.scheduler_stage_metrics,
             mm_input_validator=resolve_mm_input_validator(self.model_config),
+            count_received_reqs=(
+                self._count_received_reqs if dsv41_sm90_on("runtime") else None
+            ),
         )
+
+    def _count_received_reqs(self, num_reqs: int) -> None:
+        self.num_received_reqs += num_reqs
 
     def init_dp_attn_adapter(self) -> None:
         self.dp_attn_adapter = SchedulerDPAttnAdapter(
@@ -3229,7 +3335,7 @@ class Scheduler(
         self.load_publisher = SchedulerLoadPublisher(
             kv_events_config=get_observability().kv_events_config,
             load_publish_endpoint=get_observability().load_publish_endpoint,
-            publish_interval=get_observability().load_snapshot_publish_interval,
+            publish_interval=load_snapshot_publish_interval(),
         )
 
     def init_load_inquirer(self) -> None:
@@ -3242,6 +3348,21 @@ class Scheduler(
         global_tokens = self.max_total_num_tokens * self.kv_shard_widening
         if is_cp_sharded_padded():
             global_tokens = from_cp_sharded(global_tokens)
+        report_sparse_decode = (
+            sparse_cost_balance_requested()
+            and dsv41_sm90_on("runtime")
+            and get_parallel().num_dp_ranks > 1
+            and get_parallel().load_balance_method in ("total_requests", "total_tokens")
+            and get_exec().moe.elastic_ep_backend is None
+        )
+
+        def pd_queue_slots():
+            if self.pd_phase_limits and self.max_queued_requests is not None:
+                return _pd_queue_slots(
+                    self.max_queued_requests, self._pd_pending_requests()
+                )
+            return None
+
         self.load_inquirer = SchedulerLoadInquirer(
             # The worker reports logical DCP capacity; add KV shard widening.
             max_total_num_tokens=global_tokens,
@@ -3273,6 +3394,14 @@ class Scheduler(
             ),
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
+            get_num_received_reqs=lambda: self.num_received_reqs,
+            get_pd_queue_slots=pd_queue_slots if report_sparse_decode else None,
+            report_decode_kv_headroom=(
+                report_sparse_decode
+                and self.kv_shard_widening == 1
+                and not is_cp_sharded_padded()
+                and get_parallel().pp_size == 1
+            ),
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             # The embedded Rust listener counts its generations as it drains
             # them; the receiver counts a TokenizerManager's.
@@ -3341,12 +3470,19 @@ class Scheduler(
         self.request_retirer = RequestRetirer(
             tree_cache=self.tree_cache,
             beam_coordinator=self.beam_coordinator,
-            hisparse_coordinator=self.hisparse_coordinator,
-            uocr_runtime=self.uocr_runtime,
-            sampling_params_pool=self.sampling_params_pool,
+            hisparse_coordinator=getattr(self, "hisparse_coordinator", None),
+            uocr_runtime=getattr(self, "uocr_runtime", None),
+            sampling_params_pool=getattr(self, "sampling_params_pool", None),
             send_abort_output=self.send_abort_output,
-            stream_output=self.output_streamer.stream_output,
+            stream_output=(
+                self.output_streamer.stream_output
+                if getattr(self, "output_streamer", None) is not None
+                else lambda *args, **kwargs: None
+            ),
         )
+
+    def release_aborted_request(self, req: Req) -> None:
+        self.request_retirer.release_aborted_request(req)
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:
         # gamma-Ada records the latency of every request that ends.
@@ -4008,6 +4144,18 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
+        if self.disaggregation_mode != DisaggregationMode.NULL:
+            # Requests that bypass the tokenizer's validation get it here.
+            error_msg = bootstrap_params_error(
+                bootstrap_room=recv_req.bootstrap_room,
+                bootstrap_port=recv_req.bootstrap_port,
+            )
+            if error_msg is not None:
+                req.set_finish_with_abort(error_msg)
+                self.init_req_max_new_tokens(req)
+                self._add_request_to_queue(req)
+                return
+
         if self._lacks_decode_peer(req) and req.sampling_params.max_new_tokens not in (
             0,
             1,
@@ -4477,6 +4625,60 @@ class Scheduler(
         self._retry_storage_prefetch(req)
         return True
 
+    def retire_unadmitted_request(self, req: Req) -> None:
+        """Finish a request the disaggregation queues rejected at their door."""
+        reason = req.finished_reason or req.to_finish
+        self.request_retirer.retire_unadmitted(req)
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self.disagg_prefill_bootstrap_queue.fail_before_handoff(req, reason.message)
+
+    def _pd_pending_requests(self):
+        """Distinct non-running requests of a PD server, with the time each
+        entered its current phase."""
+        entries = [(r, r.time_stats.wait_queue_entry_time) for r in self.waiting_queue]
+        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            entries.extend(
+                (r, r.time_stats.prefill_bootstrap_queue_entry_time)
+                for r in self.disagg_prefill_bootstrap_queue.queue
+            )
+            entries.extend(
+                (r, r.time_stats.prefill_transfer_queue_entry_time)
+                for r in self.disagg_prefill_transfer_queue
+            )
+        elif self.disaggregation_mode == DisaggregationMode.DECODE:
+            entries.extend(
+                (r, r.time_stats.decode_prealloc_queue_entry_time)
+                for r in self.disagg_decode_prealloc_queue.queue
+            )
+            entries.extend(
+                (r, r.time_stats.decode_transfer_queue_entry_time)
+                for r in self.disagg_decode_transfer_queue.queue
+            )
+            entries.extend(
+                (r, r.time_stats.retraction_queue_entry_time)
+                for r in self.disagg_decode_prealloc_queue.retracted_queue
+            )
+        seen = set()
+        for req, entered in entries:
+            if id(req) not in seen:
+                seen.add(id(req))
+                yield req, entered
+
+    def _abort_on_pd_queued_limit(self, req: Req, is_retracted: bool) -> bool:
+        # Existing work already owns resources; its resume must never be
+        # rejected as a fresh arrival. Let the owning queue retire it.
+        if is_retracted or req.is_retracted or self.max_queued_requests is None:
+            return False
+        if _pd_queue_slots(self.max_queued_requests, self._pd_pending_requests()) > 0:
+            return False
+        prepare_abort(
+            req,
+            "PD pending request limit reached.",
+            status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+        )
+        self.retire_unadmitted_request(req)
+        return True
+
     def _add_request_to_queue(
         self,
         req: Req,
@@ -4493,6 +4695,8 @@ class Scheduler(
         # at intake without being queued sends it in the call that built it.
         self.invariant_checker.expect_output(req)
         if not self._set_or_validate_priority(req):
+            return
+        if self.pd_phase_limits and self._abort_on_pd_queued_limit(req, is_retracted):
             return
         if is_retracted:
             req.storage_prefetch_retry_attempts = 0
@@ -4622,6 +4826,24 @@ class Scheduler(
         self._abort_unavailable(recv_req, message="The request queue is full.")
         return True
 
+    def _waiting_timeout_rids(self, deadline: float) -> List[str]:
+        if not self.pd_phase_limits:
+            return [
+                req.rid
+                for req in self.waiting_queue
+                if 0 < req.time_stats.wait_queue_entry_time < deadline
+            ]
+        timed_out = [
+            req.rid
+            for req, entered in self._pd_pending_requests()
+            if 0 < entered < deadline
+        ]
+        # An abort can leave a request in its PD queue until its peer answers,
+        # and this polls every iteration: emit each rid once per phase.
+        fresh = [rid for rid in timed_out if rid not in self._pd_timed_out_rids]
+        self._pd_timed_out_rids = frozenset(timed_out)
+        return fresh
+
     def _poll_timeout_aborts(self) -> List[AbortReq]:
         """Emit aborts only; every rank must drop the same requests in the
         same iteration, or the extend-vs-decode decision splits and the
@@ -4631,20 +4853,18 @@ class Scheduler(
 
         if (timeout_s := envs.SGLANG_REQ_WAITING_TIMEOUT.get()) > 0:
             deadline = time.perf_counter() - timeout_s
-            for req in self.waiting_queue:
-                entry_time = req.time_stats.wait_queue_entry_time
-                if 0 < entry_time < deadline:
-                    aborts.append(
-                        AbortReq(
-                            rid=req.rid,
-                            abort_message="Request waiting timeout reached.",
-                            finished_reason={
-                                "type": "abort",
-                                "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
-                                "message": "Request waiting timeout reached.",
-                            },
-                        )
+            for rid in self._waiting_timeout_rids(deadline):
+                aborts.append(
+                    AbortReq(
+                        rid=rid,
+                        abort_message="Request waiting timeout reached.",
+                        finished_reason={
+                            "type": "abort",
+                            "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                            "message": "Request waiting timeout reached.",
+                        },
                     )
+                )
 
         if (timeout_s := envs.SGLANG_REQ_RUNNING_TIMEOUT.get()) > 0:
             deadline = time.perf_counter() - timeout_s
@@ -5225,6 +5445,67 @@ class Scheduler(
             pending += self.policy._shortest_prefill_work(req)
         return min(pending, budget)
 
+    def _can_defer_priority_for_chunked_req(
+        self,
+        *,
+        chunked_prefill_size: Optional[int],
+        num_mixed_decode_tokens: int,
+        bypass_cap_reached: bool,
+    ) -> bool:
+        """Whether waiting-queue priority/prefix matching can be deferred past
+        `add_chunked_req` (and skipped completely if the chunk fills or closes
+        this pass). Only returns True when `shortest_prefill_chunk_limit` and
+        `prefill_token_budget` are mathematically guaranteed independent of the
+        waiting queue's sort/match pass."""
+        resumed_req = self.chunked_req
+        if (
+            resumed_req is None
+            or self.dllm_config is not None
+            or TEST_RETRACT
+            or getattr(self.policy, "_bounded_active", False)
+        ):
+            return False
+        policy = getattr(self.policy, "policy", None)
+        if (
+            getattr(self.policy, "_bounded_lpm_enabled", False)
+            and policy == CacheAwarePolicy.LPM
+            and len(self.waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
+        ):
+            return False
+        if not self.waiting_queue or bypass_cap_reached:
+            return True
+        if policy not in (
+            CacheAwarePolicy.SHORTEST_PREFILL_FIRST,
+            CacheAwarePolicy.UNIBOOST,
+        ):
+            return True
+        budget = (
+            (chunked_prefill_size - num_mixed_decode_tokens)
+            if chunked_prefill_size is not None
+            else 0
+        )
+        if budget < 2 * self.page_size:
+            return True
+        resumed_req.refresh_fill_ids()
+        remaining = len(resumed_req.full_untruncated_fill_ids) - resumed_req.prefix_len
+        processed_tokens = self.processed_tokens_counter
+        chunked_rank = self.policy._prefill_rank(
+            resumed_req, remaining, processed_tokens
+        )
+        if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+            aging = self.policy.shortest_prefill_aging_factor
+            return all(
+                (1 - aging * max(0, processed_tokens - req.arrival_processed_tokens))
+                >= chunked_rank
+                for req in self.waiting_queue
+            )
+        if policy == CacheAwarePolicy.UNIBOOST:
+            return all(
+                self.policy._uniboost_phi(req, 1) >= chunked_rank
+                for req in self.waiting_queue
+            )
+        return False
+
     def _get_new_batch_prefill_raw(
         self,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
@@ -5266,6 +5547,7 @@ class Scheduler(
                 num_allocatable_reqs=self.get_num_allocatable_reqs(
                     running_bs, running_batch=running_batch
                 ),
+                num_waiting_reqs=len(self.waiting_queue),
             )
         ):
             return None, running_batch
@@ -5294,20 +5576,54 @@ class Scheduler(
 
         # After the early returns, so a full-batch pass does not scan the queue.
         self._ack_waiting_health_checks()
-        # Get priority queue
-        self.policy.poll_storage_prefetches(self.waiting_queue)
-        self.waiting_queue.reorder(
-            self.policy.calc_priority(
-                self.waiting_queue,
-                running_batch,
-                processed_tokens=self.processed_tokens_counter,
-                bootstrap_queue=(
-                    self.disagg_prefill_bootstrap_queue.queue
-                    if self.disagg_prefill_bootstrap_queue is not None
-                    else []
-                ),
-            )
+        fast_spf_reuse_enabled = _prefill_fast_spf_reuse_enabled()
+        parked_chunk_bypass_enabled = envs.SGLANG_OPT_DSV41_PARKED_CHUNK_BYPASS.get()
+        num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
+        precomputed_chunked_prefill_size = None
+        defer_priority = False
+        coalesce_needs_ranking = (
+            prefill_delayer_single_pass is not None
+            and self.prefill_delayer.coalesce
         )
+        if (
+            fast_spf_reuse_enabled
+            and self.chunked_req is not None
+            and not TEST_RETRACT
+            and not coalesce_needs_ranking
+        ):
+            precomputed_chunked_prefill_size = self.chunked_prefill_size
+            if self.dynamic_chunk_sizer is not None:
+                history_len = self.chunked_req.prefix_len
+                dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
+                if dynamic_size is not None:
+                    precomputed_chunked_prefill_size = dynamic_size
+            pre_bypass_cap_reached = (
+                parked_chunk_bypass_enabled
+                and self.disaggregation_mode == DisaggregationMode.PREFILL
+                and self._parked_chunk_bypass_req is self.chunked_req
+                and self._parked_chunk_bypass_count
+                >= PARKED_CHUNK_BYPASS_MAX_CONSECUTIVE
+            )
+            defer_priority = self._can_defer_priority_for_chunked_req(
+                chunked_prefill_size=precomputed_chunked_prefill_size,
+                num_mixed_decode_tokens=num_mixed_decode_tokens,
+                bypass_cap_reached=pre_bypass_cap_reached,
+            )
+        if not defer_priority:
+            # Get priority queue
+            self.policy.poll_storage_prefetches(self.waiting_queue)
+            self.waiting_queue.reorder(
+                self.policy.calc_priority(
+                    self.waiting_queue,
+                    running_batch,
+                    processed_tokens=self.processed_tokens_counter,
+                    bootstrap_queue=(
+                        self.disagg_prefill_bootstrap_queue.queue
+                        if self.disagg_prefill_bootstrap_queue is not None
+                        else []
+                    ),
+                )
+            )
 
         if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
@@ -5326,14 +5642,16 @@ class Scheduler(
             prefill_delayer_single_pass = None
 
         # Determine chunked_prefill_size for this batch
-        chunked_prefill_size = self.chunked_prefill_size
-        if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
-            history_len = self.chunked_req.prefix_len
-            dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
-            if dynamic_size is not None:
-                chunked_prefill_size = dynamic_size
+        if precomputed_chunked_prefill_size is not None:
+            chunked_prefill_size = precomputed_chunked_prefill_size
+        else:
+            chunked_prefill_size = self.chunked_prefill_size
+            if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
+                history_len = self.chunked_req.prefix_len
+                dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
+                if dynamic_size is not None:
+                    chunked_prefill_size = dynamic_size
         max_prefill_tokens = self.max_prefill_tokens
-        num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -5365,18 +5683,41 @@ class Scheduler(
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
-        if resumed_req is not None:
+        pre_chunk_rem_chunk_tokens = adder.rem_chunk_tokens
+        if resumed_req is None:
+            if parked_chunk_bypass_enabled:
+                self._parked_chunk_bypass_count = 0
+                self._parked_chunk_bypass_req = None
+        else:
             resumed_req.init_next_round_input()
-            adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
-                resumed_req,
-                self.waiting_queue,
-                adder.rem_chunk_tokens or 0,
-                self.page_size,
-                processed_tokens=self.processed_tokens_counter,
+            bypass_cap_reached = False
+            if parked_chunk_bypass_enabled:
+                if self._parked_chunk_bypass_req is not resumed_req:
+                    self._parked_chunk_bypass_count = 0
+                    self._parked_chunk_bypass_req = resumed_req
+                bypass_cap_reached = (
+                    self.disaggregation_mode == DisaggregationMode.PREFILL
+                    and self._parked_chunk_bypass_count
+                    >= PARKED_CHUNK_BYPASS_MAX_CONSECUTIVE
+                )
+            adder.chunked_req_limit = (
+                None
+                if (bypass_cap_reached or defer_priority)
+                else self.policy.shortest_prefill_chunk_limit(
+                    resumed_req,
+                    self.waiting_queue,
+                    adder.rem_chunk_tokens or 0,
+                    self.page_size,
+                    processed_tokens=self.processed_tokens_counter,
+                    exact_chunk_fill=adder.exact_chunk_fill,
+                )
             )
             if adder.add_chunked_req(resumed_req) is None:
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
+                if parked_chunk_bypass_enabled:
+                    self._parked_chunk_bypass_count = 0
+                    self._parked_chunk_bypass_req = None
 
         if self.enable_lora:
             running_reqs = running_batch.reqs
@@ -5417,8 +5758,8 @@ class Scheduler(
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
-        # A parked chunk found no budget in this pass: admit no one ahead of it,
-        # so no batch carries a chunked request it does not run.
+        # A parked chunk found no budget in this pass: by default admit no one
+        # ahead of it, so no batch carries a chunked request it does not run.
         chunk_parked = (
             self.chunked_req is not None and self.chunked_req not in adder.can_run_list
         )
@@ -5429,8 +5770,46 @@ class Scheduler(
         ):
             # No KV for the next chunk of a bootstrapped request: refused as well.
             self.prefill_admission_no_token = True
+        bypassing_parked_chunk = (
+            chunk_parked
+            and parked_chunk_bypass_enabled
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+            and self.dllm_config is None
+            and not self.is_mixed_chunk
+            and get_parallel().pp_size == 1
+            and bool(self.waiting_queue)
+            and self._parked_chunk_bypass_count < PARKED_CHUNK_BYPASS_MAX_CONSECUTIVE
+            and adder.enable_parked_chunk_bypass(pre_chunk_rem_chunk_tokens)
+        )
+        bypass_skipped = 0
+        bypass_require_bootstrapped = (
+            bypassing_parked_chunk
+            and get_disagg().disaggregation_decode_allocation_policy
+            != "prefill_complete"
+        )
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        if (
+            defer_priority
+            and self.waiting_queue
+            and not (
+                (chunk_parked and not bypassing_parked_chunk)
+                or adder.budget_state() == AddReqResult.OTHER
+            )
+        ):
+            self.policy.poll_storage_prefetches(self.waiting_queue)
+            self.waiting_queue.reorder(
+                self.policy.calc_priority(
+                    self.waiting_queue,
+                    running_batch,
+                    processed_tokens=self.processed_tokens_counter,
+                    bootstrap_queue=(
+                        self.disagg_prefill_bootstrap_queue.queue
+                        if self.disagg_prefill_bootstrap_queue is not None
+                        else []
+                    ),
+                )
+            )
         # Get requests from the waiting queue to a new prefill batch
         bounded_active = self.policy._bounded_active
         candidates = (
@@ -5445,8 +5824,18 @@ class Scheduler(
                 break
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
-            if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+            if (
+                (chunk_parked and not bypassing_parked_chunk)
+                or adder.budget_state() == AddReqResult.OTHER
+            ):
                 break
+            if bypass_require_bootstrapped and req.pending_bootstrap:
+                if bounded_active:
+                    self.policy.mark_admission_skipped(req)
+                bypass_skipped += 1
+                if bypass_skipped >= PARKED_CHUNK_BYPASS_SCAN_LIMIT:
+                    break
+                continue
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:
                     self.policy.mark_admission_skipped(req)
@@ -5486,6 +5875,17 @@ class Scheduler(
                 ):
                     break
 
+            if bypassing_parked_chunk and (
+                req.host_hit_length > 0 or req.needs_host_load_back()
+            ):
+                if bounded_active:
+                    self.policy.mark_admission_skipped(req)
+                bypass_skipped += 1
+                if bypass_skipped >= PARKED_CHUNK_BYPASS_SCAN_LIMIT:
+                    break
+                continue
+
+            loaded_tokens = 0
             if (
                 self.enable_hicache_storage
                 or self.enable_lmcache
@@ -5518,11 +5918,117 @@ class Scheduler(
             defer_cow_slot = state_aware_admission or shares_memory(
                 self.token_to_kv_pool_allocator
             )
-            req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            tree_version = getattr(self.tree_cache, "tree_version", None)
+            window_host_hits = getattr(req, "matched_window_host_hit_lengths", None)
+            if fast_spf_reuse_enabled:
+                has_positive_window_host_hit = bool(window_host_hits) and any(
+                    v > 0 for v in window_host_hits.values()
+                )
+                has_swa_branch = getattr(req, "swa_branching_seqlen", None) is not None
+                device_full_host_swa_only = (
+                    getattr(req, "best_match_node", None) != req.last_node
+                    and getattr(req, "host_hit_length", 0) <= 0
+                )
+                needs_full_kv_hit_bound = (
+                    has_positive_window_host_hit
+                    or has_swa_branch
+                    or device_full_host_swa_only
+                )
+                can_reuse_spf_match = (
+                    tree_version is not None
+                    and getattr(req, "_spf_matched_tree_version", None) == tree_version
+                    and getattr(req, "_spf_matched_prefix_len", None) == req.prefix_len
+                    and req.last_node is not None
+                    and not req.output_ids
+                    and not req.is_retracted
+                    and not req.is_dllm()
+                    and req.session is None
+                    and req.positional_embed_overrides is None
+                    and not state_aware_admission
+                    and not self.tree_cache.supports_mamba()
+                    and not self.tree_cache.probes_external_store()
+                    and not self.enable_unified_cache_external_linker
+                    and not getattr(self, "enable_lmcache", False)
+                    and not envs.SGLANG_RADIX_FORCE_MISS.get()
+                    and loaded_tokens == 0
+                    and getattr(self.tree_cache, "buffer_pipeline", None) is None
+                    and (
+                        not needs_full_kv_hit_bound
+                        or (
+                            getattr(
+                                req, "_spf_matched_full_kv_hit_tree_version", None
+                            )
+                            == tree_version
+                            and getattr(req, "_spf_matched_full_kv_hit_length", None)
+                            is not None
+                        )
+                    )
+                )
+            else:
+                needs_full_kv_hit_bound = False
+                can_reuse_spf_match = (
+                    tree_version is not None
+                    and getattr(req, "_spf_matched_tree_version", None) == tree_version
+                    and getattr(req, "_spf_matched_prefix_len", None) == req.prefix_len
+                    and req.last_node is not None
+                    and not req.output_ids
+                    and not req.is_retracted
+                    and not req.is_dllm()
+                    and req.session is None
+                    and req.positional_embed_overrides is None
+                    and not state_aware_admission
+                    and not self.tree_cache.supports_mamba()
+                    and not self.tree_cache.probes_external_store()
+                    and not self.enable_unified_cache_external_linker
+                    and not getattr(self, "enable_lmcache", False)
+                    and not envs.SGLANG_RADIX_FORCE_MISS.get()
+                    and loaded_tokens == 0
+                    and getattr(self.tree_cache, "buffer_pipeline", None) is None
+                    and not window_host_hits
+                    and getattr(req, "swa_branching_seqlen", None) is None
+                    and (
+                        getattr(req, "best_match_node", None) == req.last_node
+                        or getattr(req, "host_hit_length", 0) > 0
+                    )
+                )
+            if can_reuse_spf_match:
+                req.refresh_fill_ids()
+                input_len = len(req.full_untruncated_fill_ids)
+                key_limit = req._compute_max_prefix_len(input_len)
+                if (
+                    getattr(req, "_spf_matched_token_len", -1) == input_len
+                    and req.prefix_len <= key_limit
+                    and (req.prefix_len + req.host_hit_length) <= key_limit
+                    and (
+                        not needs_full_kv_hit_bound
+                        or req._spf_matched_full_kv_hit_length <= key_limit
+                    )
+                ):
+                    if getattr(req, "_spf_matched_cache_protected_len", None) is None:
+                        req.kv.protect_prefix(req.prefix_len)
+                else:
+                    can_reuse_spf_match = False
+            if not can_reuse_spf_match:
+                req.init_next_round_input(
+                    self.tree_cache, defer_cow_slot=defer_cow_slot
+                )
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
                 break
+            if bypassing_parked_chunk and (
+                loaded_tokens > 0
+                or req.host_hit_length > 0
+                or req.needs_host_load_back()
+            ):
+                if defer_cow_slot:
+                    self._drop_unadmitted_match(req)
+                if bounded_active:
+                    self.policy.mark_admission_skipped(req)
+                bypass_skipped += 1
+                if bypass_skipped >= PARKED_CHUNK_BYPASS_SCAN_LIMIT:
+                    break
+                continue
             if self.enable_hicache_storage and (
                 self._prefetch_after_device_hit_loss(req)
             ):
@@ -5540,35 +6046,53 @@ class Scheduler(
                     if bounded_active:
                         self.policy.mark_admission_skipped(req)
                     continue
+            prev_host_loaded = (
+                req.host_loaded_length if bypassing_parked_chunk else 0
+            )
             prev_can_run_len = len(adder.can_run_list)
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
-            if len(adder.can_run_list) > prev_can_run_len:
+            added = len(adder.can_run_list) > prev_can_run_len
+            if added:
                 if req.bidir_prefix_len >= 0:
                     batch_has_bidir = True
                 if req.input_embeds is not None:
                     batch_has_embeds = True
 
-            if self.enable_lora:
+            if self.enable_lora and (res == AddReqResult.CONTINUE or added):
                 running_loras.add(req.lora_id)
 
             if res != AddReqResult.CONTINUE:
-                if res == AddReqResult.NO_TOKEN:
-                    running_batch.batch_is_full = adder.batch_is_full_after_rejection(
-                        req
-                    )
                 # revert matched mamba idx to avoid memory leak, if req is not added.
                 # Only free if the slot was freshly allocated in this batch (not
                 # pre-existing from a session). Session-held slots have their own
                 # lifecycle and freeing them here causes double-free.
-                added = len(adder.can_run_list) > 0 and req is adder.can_run_list[-1]
                 if not added:
                     self._drop_unadmitted_match(req)
-                    if res == AddReqResult.NO_TOKEN:
+                    if res == AddReqResult.NO_TOKEN and not bypassing_parked_chunk:
                         self.prefill_admission_no_token = True
+                if bypassing_parked_chunk and not added:
+                    # A candidate that needs chunking or exceeds current headroom
+                    # should not block smaller fitting 1-chunk candidates behind
+                    # it, nor be aborted as permanently unschedulable while the
+                    # parked chunk and safety margin temporarily occupy KV.
+                    if bounded_active:
+                        self.policy.mark_admission_skipped(req)
+                    bypass_skipped += 1
+                    if (
+                        req.host_loaded_length == prev_host_loaded
+                        and bypass_skipped < PARKED_CHUNK_BYPASS_SCAN_LIMIT
+                        and adder.budget_state() == AddReqResult.CONTINUE
+                    ):
+                        continue
+                    break
+                if res == AddReqResult.NO_TOKEN:
+                    running_batch.batch_is_full = adder.batch_is_full_after_rejection(
+                        req
+                    )
                 if res == AddReqResult.UNSCHEDULABLE and not added:
                     # Nothing holding memory will give it back: waiting would
                     # keep the request queued forever.
@@ -5592,6 +6116,19 @@ class Scheduler(
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_end()
 
+        if (
+            resumed_req is not None
+            and adder.chunked_req_limit is not None
+            and resumed_req is self.chunked_req
+            and resumed_req in adder.can_run_list
+            and adder.reclaim_chunked_req(resumed_req)
+        ):
+            # Reclaimed chunk budget finished the prompt in this pass.
+            move([resumed_req], self.prefill_launched_reqs)
+            if parked_chunk_bypass_enabled:
+                self._parked_chunk_bypass_count = 0
+                self._parked_chunk_bypass_req = None
+
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
         if len(can_run_list) == 0:
@@ -5604,6 +6141,13 @@ class Scheduler(
                 can_run_list=can_run_list, running_batch=running_batch, adder=adder
             )
             return None, running_batch
+
+        if bypassing_parked_chunk:
+            # Bypass built a batch for a non-memory park; do not leave NO_TOKEN
+            # set to trigger optimistic_release_and_requeue on finished prefills.
+            self.prefill_admission_no_token = False
+            self._parked_chunk_bypass_count += 1
+            self._parked_chunk_bypass_req = resumed_req
 
         can_run_set = set(can_run_list)
         retries = self.tree_cache.storage_prefetch_retries
@@ -5633,6 +6177,9 @@ class Scheduler(
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
+        batch_chunked_req = (
+            self.chunked_req if self.chunked_req in can_run_set else None
+        )
         # Create a new batch
         new_batch = ScheduleBatch.init_new(
             can_run_list,
@@ -5641,13 +6188,13 @@ class Scheduler(
             self.tree_cache,
             self.model_config,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            chunked_req=batch_chunked_req,
             has_bidir_reqs=batch_has_bidir,
         )
 
         # A parked chunked request runs no chunk in this batch.
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
-            self.chunked_req in can_run_set
+            batch_chunked_req is not None
         )
         new_batch.hisparse_coordinator = self.hisparse_coordinator
 
@@ -5671,7 +6218,9 @@ class Scheduler(
             self.enable_priority_scheduling,
             num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
                 chunk_deduct=(
-                    self.chunked_req.extend_len if self.chunked_req is not None else 0
+                    batch_chunked_req.extend_len
+                    if batch_chunked_req is not None
+                    else 0
                 ),
             ),
         )
@@ -6123,12 +6672,47 @@ class Scheduler(
             return ret
 
         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
+        deferred_early_send_reqs = None
+        deferred_early_send_allow = False
+        deferred_early_send_wait_event = None
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             # A load-back submitted in this build may still be writing pages that a
             # later request matched as device prefix; don't early-send them (#44070).
             load_pending = batch.hicache_consumer_index >= 0 or batch.pp_linker_load
-            for req in batch.reqs:
-                self.maybe_send_cached_prefix(req, allow_send=not load_pending)
+            if (
+                _defer_prefix_send_after_h2d_enabled()
+                and get_schedule().launches_before_result
+                and self.is_generation
+            ):
+                deferred_early_send_reqs = list(batch.reqs)
+                deferred_early_send_allow = not load_pending
+                page_size = self.token_to_kv_pool_allocator.page_size
+                if (
+                    deferred_early_send_allow
+                    and envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
+                    and any(
+                        not req.pending_bootstrap
+                        and (
+                            cached_end := (
+                                req.early_send_prefix_end
+                                if self.enable_staging
+                                and req.early_send_prefix_end is not None
+                                else req.prefix_len - req.host_hit_length
+                            )
+                        )
+                        > req.start_send_idx
+                        and cached_end % page_size == 0
+                        for req in deferred_early_send_reqs
+                    )
+                ):
+                    # Record on forward_stream BEFORE this step's forward is enqueued,
+                    # so RDMA waits only for the prior step's writes and still overlaps
+                    # this step's suffix forward while keeping early-send off pre-Layer0.
+                    deferred_early_send_wait_event = self.device_module.Event()
+                    deferred_early_send_wait_event.record(self.forward_stream)
+            else:
+                for req in batch.reqs:
+                    self.maybe_send_cached_prefix(req, allow_send=not load_pending)
 
         # Run forward
         if self.is_generation:
@@ -6168,8 +6752,8 @@ class Scheduler(
                         # Non-spec has no later work — scheduler publishes after return.
                         fwd_kwargs = {}
                         if not batch.spec_algorithm.is_none():
-                            fwd_kwargs["on_publish"] = partial(
-                                self.future_map.publish, future_indices
+                            fwd_kwargs["on_publish"] = self.future_map.bind_publish(
+                                batch
                             )
 
                         if input_ids_from_graph:
@@ -6220,6 +6804,19 @@ class Scheduler(
                         batch.spec_info.dsa_topk_indices is not None
                     )
                     batch.spec_info.future_indices = future_indices
+
+                if deferred_early_send_reqs is not None:
+                    for req in deferred_early_send_reqs:
+                        if deferred_early_send_wait_event is not None:
+                            self.maybe_send_cached_prefix(
+                                req,
+                                allow_send=deferred_early_send_allow,
+                                wait_event=deferred_early_send_wait_event,
+                            )
+                        else:
+                            self.maybe_send_cached_prefix(
+                                req, allow_send=deferred_early_send_allow
+                            )
             elif not batch.spec_algorithm.is_none():
                 is_verify_round = get_parallel().pp_size > 1 and not (
                     batch.forward_mode.is_extend() or batch.is_extend_in_batch
@@ -6578,16 +7175,23 @@ class Scheduler(
         # to the publish interval. An idle batch exists only to join
         # attention-DP collectives while other ranks have work, and on_idle
         # never runs then, so a throttled idle rank's snapshot would lag its
-        # queues by many group steps.
-        force_publish = batch.forward_mode.is_extend() or batch.forward_mode.is_idle()
-        snapshot = self.publish_load_snapshot(force=force_publish)
-        # Router-facing gauge on the dedicated PUB socket, reusing the
-        # snapshot above rather than walking the queues again.
-        self.load_publisher.publish_load_stat(
-            self.load_inquirer.get_loads,
-            force=force_publish,
-            snapshot=snapshot,
-        )
+        # queues by many group steps. Skip entirely on non-publishing ranks
+        # (non-rank-0 TP/CP ranks have neither writer nor load PUB socket).
+        if (
+            getattr(self, "load_snapshot_writer", None) is not None
+            or getattr(getattr(self, "load_publisher", None), "enable", False)
+        ):
+            force_publish = (
+                batch.forward_mode.is_extend() or batch.forward_mode.is_idle()
+            )
+            snapshot = self.publish_load_snapshot(force=force_publish)
+            # Router-facing gauge on the dedicated PUB socket, reusing the
+            # snapshot above rather than walking the queues again.
+            self.load_publisher.publish_load_stat(
+                self.load_inquirer.get_loads,
+                force=force_publish,
+                snapshot=snapshot,
+            )
 
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
@@ -6950,6 +7554,12 @@ class Scheduler(
             if self.uocr_runtime is not None:
                 idle &= not self.uocr_runtime.blocks_flush(
                     ignore_waiting=ignore_waiting
+                )
+            if self.disaggregation_mode == DisaggregationMode.DECODE:
+                # A quarantined hold keeps its KV out of reuse while sitting in
+                # no request list, so request_lists() above cannot see it.
+                idle &= (
+                    not self.disagg_decode_transfer_queue.has_pending_deferred_releases()
                 )
             if (
                 self.disaggregation_mode == DisaggregationMode.DECODE
@@ -7386,7 +7996,16 @@ class Scheduler(
                 # still runs one decode forward pass.
                 # Then we reuse all existing code to clean up the KV cache allocation.
                 logger.debug(f"Abort running request. {req.rid=}")
-                if recv_req.abort_message:
+                if recv_req.finished_reason:
+                    reason = recv_req.finished_reason
+                    req.request_finish(
+                        FINISH_ABORT(
+                            reason.get("message"),
+                            reason.get("status_code"),
+                            reason.get("err_type"),
+                        )
+                    )
+                elif recv_req.abort_message:
                     # Timeout aborts carry an SLA message + 503 for the client.
                     req.request_finish(
                         FINISH_ABORT(

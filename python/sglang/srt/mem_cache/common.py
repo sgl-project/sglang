@@ -75,7 +75,7 @@ def suffix_page_indices(
 ) -> np.ndarray:
     """Pages of a request's tokens [prefix_len, seq_len).
 
-    PD prefill and decode both call this with the same page-aligned prefix
+    PD prefill and decode use the same page-aligned prefix
     (decode_prefix_len), so their lists pair up page by page even though their
     rows point at different physical pages.
     """
@@ -233,6 +233,7 @@ def match_kv_cache(
             defer_cow_slot=defer_cow_slot,
             req=req,
             probe_external=probe_external,
+            swa_replay_end=len(token_ids),
         )
     )
     if envs.SGLANG_RADIX_FORCE_MISS.get():
@@ -293,7 +294,9 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
         # retracted or rebootstrapped request resumes with its decode-computed
         # output KV committed; inserting it would protect slots the finish frees.
         up_to = min(up_to, len(req.origin_input_ids))
-    if not req.skip_radix_cache_insert:
+    if req.skip_radix_cache_insert:
+        tree_cache.advance_barred_req(req)
+    else:
         tree_cache.checkpoint(req, up_to=up_to)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end

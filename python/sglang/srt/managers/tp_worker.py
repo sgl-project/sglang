@@ -49,6 +49,7 @@ from sglang.srt.managers.utils import (
     compute_num_reserved_tokens,
     get_request_length_limits,
 )
+from sglang.srt.mem_cache.allocation_sizing import get_speculative_context_headroom
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -88,6 +89,13 @@ logger = logging.getLogger(__name__)
 
 
 class BaseTpWorker(ABC):
+    hicache_layer_transfer_counter: Optional[LayerDoneCounter] = None
+
+    def set_hicache_consumer(self, consumer_index: int):
+        if self.hicache_layer_transfer_counter is not None:
+            return self.hicache_layer_transfer_counter.set_consumer(consumer_index)
+        return None
+
     @abstractmethod
     def forward_batch_generation(self, forward_batch: ForwardBatch):
         pass
@@ -284,12 +292,15 @@ class BaseTpWorker(ABC):
         return result
 
     def forward_batch_embedding(self, batch: ScheduleBatch):
+        load = self.set_hicache_consumer(batch.hicache_consumer_index)
         forward_batch = ForwardBatch.init_new(
             batch,
             self.model_runner,
             return_hidden_states_before_norm=False,
         )
         output = self.model_runner.forward(forward_batch)
+        if load is not None:
+            load.finish_submission().wait()
         return output.logits_output, output.can_run_graph
 
 
@@ -448,7 +459,7 @@ class TpModelWorker(BaseTpWorker):
         assert self.model_runner.max_running_requests > 0, "max_running_request is zero"
         assert (
             min(
-                self.model_config.context_len,
+                self.model_config.context_len - get_speculative_context_headroom(),
                 self.model_runner.effective_logical_max_total_num_tokens,
             )
             > 1
@@ -570,10 +581,6 @@ class TpModelWorker(BaseTpWorker):
     def register_hicache_layer_transfer_counter(self, counter: LayerDoneCounter):
         self.hicache_layer_transfer_counter = counter
 
-    def set_hicache_consumer(self, consumer_index: int):
-        if self.hicache_layer_transfer_counter is not None:
-            self.hicache_layer_transfer_counter.set_consumer(consumer_index)
-
     def get_worker_info(self):
         # The runner already reports logical DCP capacity.
         kv_capacity = (
@@ -594,8 +601,10 @@ class TpModelWorker(BaseTpWorker):
                 kv_capacity,
                 self.model_config.context_len,
             )
+        # Enforce the same DSPARK position headroom after MM expansion and when
+        # max_new_tokens is unset, even if frontend total-token checks are skipped.
         max_req_len, max_req_input_len = get_request_length_limits(
-            self.model_config.context_len,
+            self.model_config.context_len - get_speculative_context_headroom(),
             kv_capacity,
             dllm_block_size=(
                 self.dllm_algorithm.block_size if self.dllm_algorithm is not None else 0
@@ -685,9 +694,10 @@ class TpModelWorker(BaseTpWorker):
     ) -> GenerationBatchResult:
         # Get forward batch from schedule batch
         folded = None
+        load = None
         if batch is not None:
             # update the consumer index of hicache to the running batch
-            self.set_hicache_consumer(batch.hicache_consumer_index)
+            load = self.set_hicache_consumer(batch.hicache_consumer_index)
 
             if get_exec().features.enable_encoder_swa_bounded_replay:
                 from sglang.srt.model_executor.encoder_swa_replay import (
@@ -724,7 +734,10 @@ class TpModelWorker(BaseTpWorker):
         forward_batch.apply_deprecated_skip_attn_backend_init(skip_attn_backend_init)
 
         if self.is_dllm():
-            return self._forward_batch_generation_dllm(forward_batch, batch)
+            result = self._forward_batch_generation_dllm(forward_batch, batch)
+            if load is not None:
+                load.finish_submission().wait()
+            return result
 
         # Taken out before the forward: the model and its CUDA graphs only
         # handle the proxy keys they allocate buffers for.
@@ -734,11 +747,15 @@ class TpModelWorker(BaseTpWorker):
             else pp_proxy_tensors.tensors.pop(PP_ROUTED_EXPERTS_KEY, None)
         )
 
+        out = self.model_runner.forward(
+            forward_batch,
+            pp_proxy_tensors=pp_proxy_tensors,
+        )
+        if load is not None:
+            # CP middle chunks can skip late layers. Order subsequent forwards
+            # and PD sends after their copies without blocking the host.
+            load.finish_submission().wait()
         if self.pp_group.is_last_rank:
-            out = self.model_runner.forward(
-                forward_batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-            )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (
@@ -835,10 +852,6 @@ class TpModelWorker(BaseTpWorker):
             self._maybe_finalize_elastic_cuda_graph_scale()
             return batch_result
         else:
-            out = self.model_runner.forward(
-                forward_batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-            )
             pp_proxy_tensors, can_run_cuda_graph = out.logits_output, out.can_run_graph
             routed_experts_output = merge_relayed_routed_experts(
                 output=out.routed_experts_output, relayed=relayed_routed_experts

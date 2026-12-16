@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import logging
+import os
 import threading
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -46,7 +47,28 @@ _is_hip = is_hip()
 # Host RAM to leave free when sizing HiCache pools (OS, other processes).
 HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
 
-_WRITE_BACK_STAGING_PAGE_CHUNK = 64
+def _resolve_write_back_staging_page_chunk() -> int:
+    raw = os.environ.get("SGLANG_HICACHE_WRITE_BACK_STAGING_PAGES", "").strip()
+    if not raw:
+        return 64
+    val = int(raw)
+    if val <= 0:
+        raise ValueError(
+            f"SGLANG_HICACHE_WRITE_BACK_STAGING_PAGES must be positive, got {val}"
+        )
+    return val
+
+
+def _host_pool_asserts_enabled() -> bool:
+    return os.environ.get("SGLANG_HOST_POOL_ASSERTS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+_WRITE_BACK_STAGING_PAGE_CHUNK = _resolve_write_back_staging_page_chunk()
 
 
 def fixed_host_token_capacity(host_size: float, size_per_token: int) -> int:
@@ -875,10 +897,24 @@ class HostKVCache(abc.ABC):
             return
 
         if len(self.free_slots) == 0 and len(self.release_slots) == 1:
-            self.free_slots = self.release_slots[0]
+            merged = self.release_slots[0]
         else:
-            self.free_slots = torch.cat([self.free_slots, *self.release_slots])
+            merged = torch.cat([self.free_slots, *self.release_slots])
 
+        # Keep freed slots sorted at page granularity so alloc() hands out
+        # contiguous page runs for for_each_contiguous_page_run without the
+        # 64x overhead of sorting every individual token slot.
+        align = getattr(self, "slot_page_size", None)
+        if align is None:
+            align = self.logical_page_size
+        if align > 1 and merged.numel() % align == 0 and merged.numel() > align:
+            pages = merged.view(-1, align)
+            order = torch.argsort(pages[:, 0])
+            merged = pages.index_select(0, order).reshape(-1)
+        elif merged.numel() > 1:
+            merged, _ = torch.sort(merged)
+
+        self.free_slots = merged
         self.release_slots = []
         self.num_release_slots = 0
 
@@ -920,11 +956,12 @@ class HostKVCache(abc.ABC):
         select_index = self.free_slots[:need_size]
         self.free_slots = self.free_slots[need_size:]
 
-        assert not self.slot_used[select_index].any(), (
-            f"Double-alloc detected: slots already allocated: "
-            f"{select_index[self.slot_used[select_index]].tolist()}."
-        )
-        self.slot_used[select_index] = True
+        if _host_pool_asserts_enabled():
+            assert not self.slot_used[select_index].any(), (
+                f"Double-alloc detected: slots already allocated: "
+                f"{select_index[self.slot_used[select_index]].tolist()}."
+            )
+            self.slot_used[select_index] = True
 
         return select_index
 
@@ -934,11 +971,12 @@ class HostKVCache(abc.ABC):
         if indices_cpu.numel() == 0:
             return 0
 
-        assert self.slot_used[indices_cpu].all(), (
-            f"Double-free detected: slots not currently allocated: "
-            f"{indices_cpu[~self.slot_used[indices_cpu]].tolist()}."
-        )
-        self.slot_used[indices_cpu] = False
+        if _host_pool_asserts_enabled():
+            assert self.slot_used[indices_cpu].all(), (
+                f"Double-free detected: slots not currently allocated: "
+                f"{indices_cpu[~self.slot_used[indices_cpu]].tolist()}."
+            )
+            self.slot_used[indices_cpu] = False
         self.release_slots.append(indices_cpu)
         self.num_release_slots += len(indices_cpu)
         return len(indices)

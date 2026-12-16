@@ -55,7 +55,7 @@ class Schedule(msgspec.Struct):
     ] = None
     max_queued_requests: A[
         Optional[int],
-        "The maximum number of queued requests. This option is ignored when using disaggregation-mode.",
+        "The maximum number of queued requests per scheduler. Ignored in disaggregation mode unless SGLANG_OPT_DSV41_SM90 turns `pd` on; it then counts waiting, bootstrap/prealloc, transfer and retracted requests and rejects new arrivals with 503 when full.",
     ] = None
     max_total_tokens: A[
         Optional[int],

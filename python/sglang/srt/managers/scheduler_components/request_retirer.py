@@ -97,7 +97,8 @@ class RequestRetirer:
         record_exit(req, "release")
         if self.release_observer is not None:
             self.release_observer(req)
-        self.sampling_params_pool.release(req)
+        if self.sampling_params_pool is not None:
+            self.sampling_params_pool.release(req)
         if isinstance(req.finished_reason, FINISH_ABORT):
             self._detach(req)
             # A checkpoint hands the KV to the cache, whose store settles the attempt.
@@ -144,14 +145,22 @@ class RequestRetirer:
         _leave_owner_list(req)
         record_exit(req, "abort_retracted")
         # retract kept the penalty index for the re-admission.
-        self.sampling_params_pool.release(req)
+        if self.sampling_params_pool is not None:
+            self.sampling_params_pool.release(req)
         self._detach(req)
+        discard_kv_cache_backup(req, self.tree_cache)
         # retract released the KV without a checkpoint.
         self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
         self.beam_coordinator.retire_group(req)
         self.send_abort_output(
             make_abort_req(req, finished_reason=reason.to_json()), req
         )
+
+    def release_aborted_request(self, req: Req) -> None:
+        """Drop the cache-side state an aborted request left behind."""
+        self._detach(req)
+        self.tree_cache.finish(req.cache_request_handle, CacheRequestOutcome.ABORT)
+        self.beam_coordinator.retire_group(req)
 
     def abandon(self, req: Req, error: Exception) -> None:
         """Take out a request whose release raised `error`, freeing nothing.
@@ -178,7 +187,8 @@ class RequestRetirer:
         media, but no KV or rows. `release` runs it before the KV goes: uOCR's
         drop tells unadmitted prefix slots from row-owned ones by `holds_kv`."""
         # Counted before the media goes: the output sent after still reports it.
-        req.get_mm_token_counts()
+        if hasattr(req, "get_mm_token_counts"):
+            req.get_mm_token_counts()
         req.release_mm_inputs_on_abort()
         if req.session is not None:
             if req.session.streaming:

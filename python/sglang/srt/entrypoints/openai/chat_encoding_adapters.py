@@ -427,6 +427,8 @@ class ChatEncodingAdapterContext(msgspec.Struct, frozen=True, kw_only=True):
         (deepseek-recipe validates the default effort at startup).
       inkling2_tool_call_author_name_mode: --inkling2-tool-call-author-name-mode
         (the tool-call header Inkling prompts render); None defers to the checkpoint.
+      long_prompt_tokenizer: the tokenizer manager's, None when it has none
+        (DeepSeek-V4 / V4.1 long prompts).
       backend: selects the builder; every spec has a "builtin" one.
     """
 
@@ -440,6 +442,7 @@ class ChatEncodingAdapterContext(msgspec.Struct, frozen=True, kw_only=True):
     revision: Optional[str]
     default_chat_template_kwargs: Optional[dict[str, Any]] = None
     inkling2_tool_call_author_name_mode: Optional[str] = None
+    long_prompt_tokenizer: Any = None
     backend: EncodingBackend = "builtin"
 
     def require(self, field: str) -> Any:
@@ -510,6 +513,7 @@ def _build_deepseek_recipe(
         tool_call_parser=ctx.tool_call_parser,
         chat_hooks=ctx.chat_hooks,
         default_chat_template_kwargs=ctx.default_chat_template_kwargs,
+        long_prompt_tokenizer=ctx.long_prompt_tokenizer,
     )
 
 

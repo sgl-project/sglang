@@ -73,6 +73,15 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+def sparse_cost_balance_requested() -> bool:
+    return os.environ.get("SGLANG_OPT_DP_SPARSE_COST_BALANCE", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
 def should_use_zmq() -> bool:
     """Whether to use zmq PUSH/PULL instead of shared memory for load snapshots.
 
@@ -148,6 +157,32 @@ def zmq_reader_owner(caller: str) -> bool:
 # ---------------------------------------------------------------------------
 # LoadSnapshot data class
 # ---------------------------------------------------------------------------
+
+
+class DecodeKVHeadroom(msgspec.Struct, array_like=True, frozen=True):
+    """Full-pool admission budget for cold prompts with independent KV pools."""
+
+    available_tokens: int
+    page_size: int
+    reserved_tokens: int
+    available_requests: Optional[int] = None
+
+    def prompt_cost(self, tokens: int) -> int:
+        return -(-tokens // self.page_size) * self.page_size + self.reserved_tokens
+
+    def covers(self, tokens: int, in_flight) -> bool:
+        if (
+            self.available_requests is not None
+            and len(in_flight) >= self.available_requests
+        ):
+            return False
+        if tokens <= 0:
+            return True
+        return (
+            self.prompt_cost(tokens)
+            + sum(self.prompt_cost(n) for n in in_flight if n > 0)
+            <= self.available_tokens
+        )
 
 
 class MemoryMetrics(msgspec.Struct, array_like=True):
@@ -235,6 +270,9 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     num_prealloc_ready_tokens: int = 0
     max_total_num_tokens: int = 0
     max_running_requests: int = 0
+    # Generate / embedding requests this rank has received, cumulative; the DP
+    # controller subtracts it from what it sent to count the ones in flight.
+    num_received_reqs: int = 0
     token_usage: float = 0.0
     gen_throughput: float = 0.0
     cache_hit_rate: float = 0.0
@@ -266,6 +304,9 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
     lora: Optional[LoRAMetrics] = None
     disaggregation: Optional[DisaggregationMetrics] = None
     queues: Optional[QueueMetrics] = None
+    # Fresh arrivals the PD pending-request limit can accept at this snapshot.
+    pd_queue_slots: Optional[int] = None
+    decode_kv_headroom: Optional[DecodeKVHeadroom] = None
 
     VALID_SECTIONS = frozenset(
         {"core", "memory", "spec", "lora", "disagg", "queues", "all"}
@@ -300,9 +341,14 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
         return load
 
 
+# DP controller bookkeeping on the wire, not a load metric: /v1/loads leaves it out.
+_CONTROLLER_FIELDS = frozenset({"num_received_reqs", "pd_queue_slots", "decode_kv_headroom"})
+
 # Flat scalar fields returned under "core": every struct field but the sections.
 _CORE_KEYS = tuple(
-    f for f in LoadSnapshot.__struct_fields__ if f not in _SECTION_FIELDS
+    f
+    for f in LoadSnapshot.__struct_fields__
+    if f not in _SECTION_FIELDS | _CONTROLLER_FIELDS
 )
 
 

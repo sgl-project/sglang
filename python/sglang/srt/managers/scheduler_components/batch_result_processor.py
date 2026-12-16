@@ -479,6 +479,9 @@ class SchedulerBatchResultProcessor:
 
             # Check finish conditions
             logprob_pt = 0
+            decoding_req_ids = (
+                {id(r) for r in batch.decoding_reqs} if batch.decoding_reqs else set()
+            )
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
                 is_middle_chunk = req is batch.chunked_req
@@ -558,10 +561,10 @@ class SchedulerBatchResultProcessor:
                         req.update_finish_state()
                     # A mixed spec tail committed its pending bonus token; advance
                     # so the next spec prepare_for_decode reserves from the right base.
+                    is_decoding_req = id(req) in decoding_req_ids
                     if (
                         not req.finished()
-                        and batch.decoding_reqs
-                        and req in batch.decoding_reqs
+                        and is_decoding_req
                         and not batch.spec_algorithm.is_none()
                     ):
                         req.kv.commit_decode(1)
@@ -569,7 +572,7 @@ class SchedulerBatchResultProcessor:
                         if discard_finish_reason is None:
                             self._maybe_collect_routed_experts(req)
                             self._maybe_collect_indexer_topk(req)
-                        if batch.decoding_reqs and req in batch.decoding_reqs:
+                        if is_decoding_req:
                             kv_ops.append(partial(self._prepare_kv_cache_release, req))
                         kv_ops.append(
                             partial(

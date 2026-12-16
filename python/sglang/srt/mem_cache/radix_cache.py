@@ -204,8 +204,17 @@ class RadixKey:
     def page_aligned(self, page_size: int) -> RadixKey:
         if page_size == 1:
             return self
-        aligned_len = len(self) // page_size * page_size
+        length = len(self)
+        aligned_len = length // page_size * page_size
+        if aligned_len == length:
+            return self
         return self[:aligned_len]
+
+    def trimmed(self) -> RadixKey:
+        """Drop any hidden suffix beyond ``limit`` before persisting a key."""
+        if self.limit is None or self.limit >= len(self.token_ids):
+            return self
+        return self[: len(self)]
 
     def maybe_to_bigram_view(
         self,
@@ -521,7 +530,7 @@ class RadixCache(BasePrefixCache):
         inserted_len = params.inserted_len
 
         key, value = key.maybe_to_bigram_view(self.is_eagle, value)
-        key = key.page_aligned(self.page_size)
+        key = key.page_aligned(self.page_size).trimmed()
         if value is not None:
             value = value[: len(key)]
         else:

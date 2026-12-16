@@ -34,11 +34,16 @@ from sglang.srt.configs.model_config import get_dsa_mtp_topk_width, is_deepseek_
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.distributed.communication_tags import P2PTag
+from sglang.srt.distributed.dsv41_shm_ipc import (
+    shm_collectives_enabled,
+    try_shm_all_reduce_flags,
+)
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_parallel,
     get_spec,
 )
 from sglang.srt.utils import is_npu
@@ -660,6 +665,11 @@ def all_reduce_flags(
     if not flags or dist.get_world_size(group) == 1:
         return flags
 
+    if shm_collectives_enabled():
+        reduced = try_shm_all_reduce_flags(flags, group=group, op=op)
+        if reduced is not None:
+            return reduced
+
     tensor_to_reduce = torch.tensor(flags, dtype=torch.int32, device="cpu")
     dist.all_reduce(tensor_to_reduce, op=op, group=group)
     return tensor_to_reduce.tolist()
@@ -689,7 +699,16 @@ def poll_and_all_reduce_attn_cp_tp_group(
     pollers,
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
+    *,
+    batch_worker_health: bool = False,
 ):
+    if batch_worker_health and envs.SGLANG_OPT_DSV41_PREFILL_BATCH_POLL_HEALTH.get():
+        manager = _batched_worker_health_manager(pollers)
+        if manager is not None:
+            return _poll_batched_worker_health(
+                pollers, manager, attn_cp_cpu_group, attn_tp_cpu_group
+            )
+
     # First sync across attn-tp ranks so all TP participants for a given (dp, cp)
     # shard observe the same status transitions.
     polls = poll_and_all_reduce(pollers, attn_tp_cpu_group)
@@ -703,9 +722,22 @@ def poll_and_all_reduce_transfer_release(
     pollers,
     attn_cp_cpu_group: dist.ProcessGroup,
     attn_tp_cpu_group: dist.ProcessGroup,
+    *,
+    batch_worker_health: bool = False,
 ) -> Tuple[List[int], FrozenSet[int]]:
     """Reduced polls, plus the indices of the failed transfers that every attn
     TP/CP rank saw as a requested abort."""
+    if batch_worker_health and envs.SGLANG_OPT_DSV41_PREFILL_BATCH_POLL_HEALTH.get():
+        manager = _batched_worker_health_manager(pollers)
+        if manager is not None:
+            manager.check_transfer_health()
+            local_polls = [
+                int(poller.poll(skip_worker_health_check=True)) for poller in pollers
+            ]
+            manager.check_transfer_health()
+            return _agree_transfer_release(
+                local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
+            )
     local_polls = _poll_with_failure_injection(pollers)
     return _agree_transfer_release(
         local_polls, pollers, attn_cp_cpu_group, attn_tp_cpu_group
@@ -740,6 +772,71 @@ def all_reduce_attn_tp_cp(
     """MIN over attn TP, then attn CP, so every rank of one DP shard agrees."""
     flags = _all_reduce_polls(flags, attn_tp_cpu_group)
     return _all_reduce_polls(flags, attn_cp_cpu_group)
+
+
+# Resolved once: the mooncake sender class, or None where mooncake is absent.
+_mooncake_sender_class: List[Optional[type]] = []
+
+
+def _get_mooncake_sender_class() -> Optional[type]:
+    if not _mooncake_sender_class:
+        try:
+            from sglang.srt.disaggregation.mooncake.conn import MooncakeKVSender
+
+            _mooncake_sender_class.append(MooncakeKVSender)
+        except ImportError:
+            _mooncake_sender_class.append(None)
+    return _mooncake_sender_class[0]
+
+
+def _batched_worker_health_manager(pollers) -> Optional[CommonKVManager]:
+    """The one mooncake manager whose transfer workers can be scanned once for
+    the whole batch, or None when any poller would need its own scan.
+
+    Requires at least two senders of exactly that class sharing one manager: a
+    single sender would pay two scans instead of one. Failure injection and PP
+    keep their per-sender reads, whose interleaving the batch form changes.
+    """
+    if len(pollers) < 2:
+        return None
+    if envs.SGLANG_TEST_DISAGG_FAILURE_PROB.get() > 0:
+        return None
+    if get_parallel().pp_size > 1:
+        return None
+    sender_class = _get_mooncake_sender_class()
+    if sender_class is None:
+        return None
+    manager = None
+    for poller in pollers:
+        if type(poller) is not sender_class:
+            return None
+        if manager is None:
+            manager = poller.kv_mgr
+        elif poller.kv_mgr is not manager:
+            return None
+    if manager.transfer_health is None:
+        return None
+    return manager
+
+
+def _poll_batched_worker_health(
+    pollers,
+    manager: CommonKVManager,
+    attn_cp_cpu_group: dist.ProcessGroup,
+    attn_tp_cpu_group: dist.ProcessGroup,
+) -> List[int]:
+    """Scan the transfer workers once before and once after reading the batch's
+    statuses, instead of once inside every sender's poll.
+
+    A worker that dies while the batch is being read is caught by the trailing
+    scan, which raises before the MIN all-reduce, so no rank retires a request
+    on a status taken from a shard whose writes are unknown.
+    """
+    manager.check_transfer_health()
+    polls = [int(poller.poll(skip_worker_health_check=True)) for poller in pollers]
+    manager.check_transfer_health()
+    polls = _all_reduce_polls(polls, attn_tp_cpu_group)
+    return _all_reduce_polls(polls, attn_cp_cpu_group)
 
 
 def poll_and_all_reduce_with_staging(
@@ -969,6 +1066,19 @@ class MetadataBuffers:
                     device=self.bootstrap_room.device,
                 )
 
+        # NumPy views alias the buffers RDMA is registered against, so they are
+        # taken once here and never re-taken: a fresh view per write would be
+        # cheap but a fresh *buffer* would move the registered address.
+        self._counters_np: Optional[np.ndarray] = None
+        self._output_ids_np: Optional[np.ndarray] = None
+        if (
+            envs.SGLANG_OPT_DSV41_PREFILL_HOST_METADATA_WRITE.get()
+            and self.cached_tokens.device.type == "cpu"
+            and self.output_ids.device.type == "cpu"
+        ):
+            self._counters_np = self.cached_tokens.numpy()
+            self._output_ids_np = self.output_ids.numpy()
+
     def set_kv_checksum(self, req: Req, digest: int, signature: int) -> None:
         # Slot 0 the digest, slot 1 the layout signature it was taken under;
         # the row is 8 wide for the 64 B RDMA minimum anyway.
@@ -987,6 +1097,32 @@ class MetadataBuffers:
         self.bootstrap_room[idx] = 0
         if self.kv_checksum is not None:
             self.kv_checksum[idx] = 0
+
+    def reset_for_fake_transfer(self, idx: int) -> None:
+        """Initialize a slot that no prefill sender will write. A recycled slot
+        still holds the previous owner's cache stats, logprobs, hidden states
+        and DSA top-k positions, which can lie beyond the new request's KV."""
+        for buf in (
+            self.output_ids,
+            self.cached_tokens,
+            self.output_token_logprobs_val,
+            self.output_token_logprobs_idx,
+            self.output_top_logprobs_val,
+            self.output_top_logprobs_idx,
+            self.output_token_sampling_mask_len,
+            self.output_token_sampling_mask_idx,
+            self.output_token_sampling_logprobs,
+            self.output_topk_p,
+            self.output_topk_index,
+            self.output_hidden_states,
+            self.bootstrap_room,
+            self.kv_checksum,
+        ):
+            if buf is not None:
+                buf[idx].zero_()
+        if self.output_dsa_topk_indices is not None:
+            # Zero is a valid position; -1 is the "not written" fill.
+            self.output_dsa_topk_indices[idx].fill_(-1)
 
     def get_buf_infos(self):
         bufs = [
@@ -1102,28 +1238,45 @@ class MetadataBuffers:
             )
         self.output_customized_info_len[idx, 0] = len(payload)
 
-    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
-        # first_output_id: the sampled first token, for a send made before the
-        # request's result appends it to output_ids.
-        self._set_customized_info(req)
-        self.output_ids[req.metadata_buffer_index][0] = (
-            req.output_ids[0] if first_output_id is None else first_output_id
-        )
+    def _set_counters(self, req: Req, first_output_id: Optional[int] = None):
         # The cached_tokens buffer is (size, 16); slots 0-3 hold cached token
         # counts and slots 4-6 are reused for multimodal prompt token counts
         # (slots 7-15 remain spare). This avoids adding new RDMA buffers.
         # Slot map: 0=cached 1=device 2=host 3=storage 4=image 5=audio 6=video.
-        self.cached_tokens[req.metadata_buffer_index][0] = req.cached_tokens
-        self.cached_tokens[req.metadata_buffer_index][1] = req.cached_tokens_device
-        self.cached_tokens[req.metadata_buffer_index][2] = req.cached_tokens_host
-        self.cached_tokens[req.metadata_buffer_index][3] = req.cached_tokens_storage
+        idx = req.metadata_buffer_index
+        output_id = req.output_ids[0] if first_output_id is None else first_output_id
+        counters = self._counters_np
+        if counters is None:
+            self.output_ids[idx][0] = output_id
+            self.cached_tokens[idx][0] = req.cached_tokens
+            self.cached_tokens[idx][1] = req.cached_tokens_device
+            self.cached_tokens[idx][2] = req.cached_tokens_host
+            self.cached_tokens[idx][3] = req.cached_tokens_storage
 
-        # Compute multimodal prompt token counts on the prefill node so decode
-        # can report them in usage.
+            # Compute multimodal prompt token counts on the prefill node so
+            # decode can report them in usage.
+            image_t, audio_t, video_t = req.get_mm_token_counts()
+            self.cached_tokens[idx][4] = image_t
+            self.cached_tokens[idx][5] = audio_t
+            self.cached_tokens[idx][6] = video_t
+            return
+        self._output_ids_np[idx, 0] = output_id
         image_t, audio_t, video_t = req.get_mm_token_counts()
-        self.cached_tokens[req.metadata_buffer_index][4] = image_t
-        self.cached_tokens[req.metadata_buffer_index][5] = audio_t
-        self.cached_tokens[req.metadata_buffer_index][6] = video_t
+        counters[idx, :7] = (
+            req.cached_tokens,
+            req.cached_tokens_device,
+            req.cached_tokens_host,
+            req.cached_tokens_storage,
+            image_t,
+            audio_t,
+            video_t,
+        )
+
+    def set_buf(self, req: Req, first_output_id: Optional[int] = None):
+        # first_output_id: the sampled first token, for a send made before the
+        # request's result appends it to output_ids.
+        self._set_customized_info(req)
+        self._set_counters(req, first_output_id=first_output_id)
         if req.return_logprob:
             if req.logprob.output_token_logprobs_val:  # not none or empty list
                 self.output_token_logprobs_val[req.metadata_buffer_index][0] = (

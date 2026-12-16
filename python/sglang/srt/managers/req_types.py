@@ -175,10 +175,28 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     def set(self, key: str, value: MultimodalDataValue) -> None:
         self.__setitem__(key, value)
 
-    def set_hash(self, hash_value: int) -> None:
-        self.hash = hash_value
-        # Preserve the full incoming value before the legacy field masks it.
-        self.set_identity(self._input_identity(hash_value))
+    def set_hash(
+        self,
+        hash_value: int,
+        *,
+        verified_identity: Optional[bytes] = None,
+    ) -> None:
+        # When an authoritative server-side producer (e.g. EPD encoder metadata)
+        # supplies a verified 32-byte digest for precomputed GPU embeddings,
+        # adopt it directly without launching gpu_tensors_blake3().cpu() on the
+        # scheduler stream. All other callers (including untrusted caller hashes
+        # or items carrying raw features) fall through to _input_identity().
+        if (
+            verified_identity is not None
+            and len(verified_identity) == _MM_IDENTITY_BYTES
+            and self.feature is None
+            and not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
+        ):
+            self.set_identity(verified_identity)
+        else:
+            self.hash = hash_value
+            # Preserve the full incoming value before the legacy field masks it.
+            self.set_identity(self._input_identity(hash_value))
         self.hash = hash_value
 
     def set_identity(self, identity: bytes) -> None:

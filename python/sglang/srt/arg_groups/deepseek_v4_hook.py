@@ -69,6 +69,19 @@ def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
     return "flashmla_mega"
 
 
+def _engram_host_table_default(cfg, model_config) -> bool:
+    """The SM90 switch keeps the engram table on the host, on every serving role."""
+    from sglang.srt.layers.dsv41_sm90 import resolve_dsv41_sm90_from_env
+
+    selection = resolve_dsv41_sm90_from_env(
+        model_config=model_config,
+        disaggregation_mode=cfg.disaggregation_mode,
+        encoder_only=cfg.encoder_only,
+        attn_dp_size=cfg.attn_dp_size,
+    )
+    return "runtime" in selection.subsystems and selection.role != "encoder"
+
+
 def _resolve_engram_config(server_args: ServerArgs) -> None:
     """Validate --engram-config and declare it. A `lookup` of `auto` stays as is:
     the layers resolve it at model construction (`resolve_engram_config`), once the
@@ -79,7 +92,17 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         if raw is not None:
             raise ValueError("--engram-config applies to DeepSeek-V4.1 only.")
         return
-    config = EngramConfig() if raw is None else EngramConfig.from_dict(raw)
+    if raw is None:
+        config = (
+            EngramConfig(
+                placement=EngramPlacement.CPU,
+                replication=EngramReplication.NONE,
+            )
+            if _engram_host_table_default(cfg, model_config_of(server_args))
+            else EngramConfig()
+        )
+    else:
+        config = EngramConfig.from_dict(raw)
     if config.pool is not None and not is_npu():
         raise ValueError("--engram-config: pool requires an NPU server")
     if config.placement == EngramPlacement.CPU and is_npu():
@@ -420,9 +443,32 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             and cfg.enable_prefill_cp
             and cfg.cp_strategy == "interleave"
         )
+        decode_dp = (
+            cfg.disaggregation_mode == "decode"
+            and attn_dp_enabled_of(cfg)
+            and cfg.attn_dp_size == cfg.tp_size
+            and cfg.attn_dp_size > 1
+        )
+        mode = read_ragged_verify_mode()
+        if mode is not RaggedVerifyMode.STATIC and not (
+            mode in (RaggedVerifyMode.COMPACT, RaggedVerifyMode.CAP_ACCEPT)
+            and decode_dp
+            and get_platform().is_cuda
+            and cfg.device.startswith("cuda")
+            and cfg.disaggregation_transfer_backend == "mooncake"
+            and not cfg.enable_prefill_cp
+            and cfg.attn_cp_size == cfg.dcp_size == cfg.pp_size == 1
+            and not cfg.disable_overlap_schedule
+            and cfg.enable_dp_lm_head
+            and cfg.moe_a2a_backend == "none"
+        ):
+            raise ValueError(
+                "DeepSeek-V4.1 DSpark PD ragged verify requires CUDA Mooncake "
+                "decode with attention DP, attention TP=CP=DCP=PP=1, overlap, "
+                "--enable-dp-lm-head and MoE A2A none. Prefill requires static verify."
+            )
         if (
-            read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
-            or cfg.disaggregation_transfer_backend
+            cfg.disaggregation_transfer_backend
             not in ("mooncake", "nixl", "mori", "ascend")
             or (
                 (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)

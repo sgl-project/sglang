@@ -42,7 +42,8 @@ from sglang.srt.disaggregation.kv_events import (
     resolve_load_pub_range,
     select_kv_publisher_dp_rank,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, dsv41_sm90_role
+from sglang.srt.runtime_context import get_observability, get_parallel
 from sglang.srt.utils.network import NetworkAddress, is_zmq_endpoint_ipv6
 
 if TYPE_CHECKING:
@@ -116,6 +117,16 @@ def _open_pub_socket(endpoint: str) -> zmq.Socket:
         sock.close()  # don't leak the handle on the shared context
         raise
     return sock
+
+
+def load_snapshot_publish_interval() -> int:
+    """Decode iterations between load snapshots, shared by both sinks."""
+    # Dispatch fills the lightest rank the snapshot shows and every attention-DP
+    # rank pads to the busiest, so an unseen departure stacks a request on a full
+    # rank and slows all of them; at 15 steps and 7 req/s about 3 are unseen.
+    if dsv41_sm90_on("runtime") and dsv41_sm90_role() in ("decode", "mix"):
+        return 1
+    return get_observability().load_snapshot_publish_interval
 
 
 class SchedulerLoadPublisher:

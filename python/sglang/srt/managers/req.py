@@ -770,6 +770,9 @@ class Req(ReqDllmMixin):
         # At-rest device-resident prefix end, snapshotted on the request's
         # first prefill batch; the cached-prefix early-send never goes past it.
         self.early_send_prefix_end: Optional[int] = None
+        # Event recorded after this request's own prefill forward, used to fence
+        # PD KV sends without waiting behind a subsequent overlapped batch.
+        self._pd_last_forward_event: Optional[Any] = None
         self.metadata_buffer_index: int = -1
         self.expected_kv_checksum: int = 0
         # Used in overlap sequence to signal that an optimistic request should

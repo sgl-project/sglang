@@ -69,6 +69,7 @@ from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     NodeId,
 )
 from sglang.srt.multimodal.cache.prefix_identity import MediaPrefixIdentity
+from sglang.srt.runtime_context import get_memory
 from sglang.srt.utils.device import async_d2h
 
 if TYPE_CHECKING:
@@ -1634,6 +1635,29 @@ class BufferModePipeline:
             )
             self._refetch_staged(f)
             return False
+        span_end = f.matched_len + f.num_tokens
+        capped_end = self._swa_replay_capped_end(req, key, matched_len, span_end)
+        if capped_end is not None:
+            if capped_end <= joint_len:
+                self._resolve_device_covered(req)
+                return True
+            max_retries = get_memory().hicache_storage_prefetch_retry_max_attempts
+            if (
+                capped_end - joint_len >= self._cache.prefetch_threshold
+                and getattr(req, "storage_prefetch_retry_attempts", 0) < max_retries
+            ):
+                logger.warning(
+                    "HiCache staged prefetch deferred req=%s reason=swa_replay_proof "
+                    "span_end=%d capped_end=%d replay_end=%s",
+                    req.rid,
+                    span_end,
+                    capped_end,
+                    self._swa_replay_end(req),
+                )
+                self._refetch_staged(f, storage_hit_end=capped_end)
+                return False
+            self._drop_staged_hold(req, reason="dropped")
+            return True
         head_end = self._window_head_end(f)
         if joint_len < head_end:
             # Only the joint match vouches that the head is still resident: the
@@ -1772,12 +1796,58 @@ class BufferModePipeline:
             },
         )
 
-    def _resolve_device_covered(self, req: Req) -> None:
+    @staticmethod
+    def _swa_replay_end(req: Req) -> Optional[int]:
+        fill_ids = getattr(req, "full_untruncated_fill_ids", None)
+        if fill_ids is not None:
+            return len(fill_ids)
+        total = len(req.origin_input_ids) + len(req.output_ids)
+        return total if total > 0 else None
+
+    def _swa_replay_capped_end(
+        self, req: Req, key: RadixKey, matched_len: int, span_end: int
+    ) -> Optional[int]:
+        """Under decoder SWA bounded replay proof checking, return the page-aligned
+        prefix cap when L3-staged FULL/SWA in [floor, span_end) lacks a replay proof,
+        or None when the staged span needs no cap."""
+        cache = self._cache
+        if not cache._checks_swa_replay_proof():
+            return None
+        replay_end = self._swa_replay_end(req)
+        if replay_end is None:
+            return None
+        swa = cache.components[ComponentType.SWA]
+        floor = max(0, replay_end - swa.sliding_window_size)
+        if span_end <= floor:
+            return None
+        if (
+            matched_len >= span_end
+            and not cache.tree_core.swa_tombstone_ranges(
+                key, floor, span_end, component_type=ComponentType.SWA
+            )
+            and not cache._lacks_swa_replay_proof(key, replay_end)
+        ):
+            return None
+        capped_key = RadixKey(
+            key.token_ids,
+            key.extra_key,
+            is_bigram=key.is_bigram,
+            limit=min(key._raw_len(), floor),
+            cache_salt=key.cache_salt,
+            media_identity=key.media_identity,
+            request_cache_salt=key.request_cache_salt,
+        ).page_aligned(cache.page_size)
+        return len(capped_key)
+
+    def _drop_staged_hold(self, req: Req, *, reason: str) -> None:
         req.host_hit_length = 0
         req.matched_window_host_hit_lengths = {}
         req.mamba_host_hit_length = 0
         self._clear_storage_hit(req)
-        self.release_staged_hold(req.cache_request_handle, reason="device_covered")
+        self.release_staged_hold(req.cache_request_handle, reason=reason)
+
+    def _resolve_device_covered(self, req: Req) -> None:
+        self._drop_staged_hold(req, reason="device_covered")
 
     @staticmethod
     def _clear_storage_hit(req: Req) -> None:
@@ -1785,10 +1855,15 @@ class BufferModePipeline:
         req.storage_hit_start = None
         req.host_hit_is_storage = False
 
-    def _refetch_staged(self, f: _StagedPrefetch) -> None:
+    def _refetch_staged(
+        self, f: _StagedPrefetch, *, storage_hit_end: Optional[int] = None
+    ) -> None:
         self.release_staged_hold(f.request, reason="shrunk")
         self._cache.storage_prefetch_retries.refetch(
-            f.request.rid, f.matched_len + f.num_tokens
+            f.request.rid,
+            f.matched_len + f.num_tokens
+            if storage_hit_end is None
+            else storage_hit_end,
         )
 
     def stage_completed_prefetch(
@@ -2062,7 +2137,9 @@ class BufferModePipeline:
             state, req, plan, prefix_indices=prefix_indices, **shard_kwargs
         )
         self.ongoing_buffer_load_back[load_back_id] = state
-        match = cache.match_prefix(MatchPrefixParams(key=key))
+        match = cache.match_prefix(
+            MatchPrefixParams(key=key, swa_replay_end=self._swa_replay_end(req))
+        )
         canonical = cache.path_device_indices(match.last_device_node)[
             splice_base:span_end
         ]

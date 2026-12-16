@@ -46,6 +46,10 @@ from sglang.srt.utils import (
     support_triton,
 )
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.pinned_staging import (
+    stage_and_h2d_1d,
+    staged_h2d_1d,
+)
 
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -69,6 +73,18 @@ _EMPTY_PREFIX = torch.empty((0,), dtype=torch.int64)
 # Held prefixes up to this many read their tails one by one; above it they are
 # read in one batched gather, which costs a pinned host tensor and an H2D copy.
 _HELD_LAST_LOC_MAX_PER_ROW = 4
+_MINUS_ONE_BY_DEVICE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_minus_one_tensor(device: torch.device | str) -> torch.Tensor:
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    t = _MINUS_ONE_BY_DEVICE.get(dev)
+    if t is None:
+        t = torch.tensor([-1], dtype=torch.int64, device=dev)
+        _MINUS_ONE_BY_DEVICE[dev] = t
+    return t
 
 
 def write_cache_indices(
@@ -109,11 +125,21 @@ def write_cache_indices(
                     f"write_cache_indices: a prefix to copy must be int64, got {t.dtype}"
                 )
             pointers.append(t.data_ptr())
-        prefix_pointers = torch.tensor(
-            pointers,
-            dtype=torch.uint64,
-            pin_memory=is_pin_memory_available(req_to_token_pool.device),
-        ).to(req_to_token_pool.device, non_blocking=True)
+        pin_memory = is_pin_memory_available(req_to_token_pool.device)
+        if envs.SGLANG_OPT_DSV41_REUSE_PINNED_EXTEND_META.get():
+            prefix_pointers = staged_h2d_1d(
+                "write_prefix_pointers",
+                pointers,
+                dtype=torch.uint64,
+                device=req_to_token_pool.device,
+                pin=pin_memory,
+            )
+        else:
+            prefix_pointers = torch.tensor(
+                pointers,
+                dtype=torch.uint64,
+                pin_memory=pin_memory,
+            ).to(req_to_token_pool.device, non_blocking=True)
         # TODO: some tensors can be reused for ForwardBatchInfo (e.g., extend_lens, cumsum_start)
         write_req_to_token_pool_triton[(req_pool_indices_tensor.shape[0],)](
             req_to_token_pool.req_to_token,
@@ -431,7 +457,10 @@ def _prefix_last_locs(
     for i, (t, in_place) in enumerate(zip(prefix_tensors, prefix_in_place)):
         if len(t) == 0:
             if no_prefix is None:
-                no_prefix = torch.full((1,), -1, dtype=torch.int64, device=device)
+                if envs.SGLANG_OPT_DSV41_PREALLOC_KV_ALLOC_EXTEND.get():
+                    no_prefix = _get_minus_one_tensor(device)
+                else:
+                    no_prefix = torch.full((1,), -1, dtype=torch.int64, device=device)
             last_locs.append(no_prefix)
         elif not in_place:
             last_locs.append(t[-1:])
@@ -468,14 +497,33 @@ def alloc_for_extend(
 
     # Create tensors for allocation
     pin_memory = is_pin_memory_available(batch.device)
-    prefix_lens_cpu = torch.tensor(
-        batch.prefix_lens, dtype=torch.int64, pin_memory=pin_memory
-    )
-    extend_lens_cpu = torch.tensor(
-        batch.extend_lens, dtype=torch.int64, pin_memory=pin_memory
-    )
-    prefix_lens_device = prefix_lens_cpu.to(batch.device, non_blocking=True)
-    extend_lens_device = extend_lens_cpu.to(batch.device, non_blocking=True)
+    reuse_pinned = envs.SGLANG_OPT_DSV41_REUSE_PINNED_EXTEND_META.get()
+    if reuse_pinned:
+        # prefix_lens_cpu and extend_lens_cpu are strictly ephemeral within
+        # alloc_for_extend (never returned or stored on batch).
+        prefix_lens_cpu, prefix_lens_device = stage_and_h2d_1d(
+            "alloc_prefix_lens",
+            batch.prefix_lens,
+            dtype=torch.int64,
+            device=batch.device,
+            pin=pin_memory,
+        )
+        extend_lens_cpu, extend_lens_device = stage_and_h2d_1d(
+            "alloc_extend_lens",
+            batch.extend_lens,
+            dtype=torch.int64,
+            device=batch.device,
+            pin=pin_memory,
+        )
+    else:
+        prefix_lens_cpu = torch.tensor(
+            batch.prefix_lens, dtype=torch.int64, pin_memory=pin_memory
+        )
+        extend_lens_cpu = torch.tensor(
+            batch.extend_lens, dtype=torch.int64, pin_memory=pin_memory
+        )
+        prefix_lens_device = prefix_lens_cpu.to(batch.device, non_blocking=True)
+        extend_lens_device = extend_lens_cpu.to(batch.device, non_blocking=True)
 
     storage = kv_storage_of(batch.req_to_token_pool, batch.token_to_kv_pool_allocator)
     # Allocate req slots (raises RuntimeError if the pool is exhausted)
@@ -485,10 +533,25 @@ def alloc_for_extend(
         batch.reqs,
         batch.tree_cache,
     )
-    req_pool_indices_cpu = torch.tensor(
-        req_pool_indices, dtype=torch.int64, pin_memory=pin_memory
-    )
-    req_pool_indices_device = req_pool_indices_cpu.to(batch.device, non_blocking=True)
+    if reuse_pinned:
+        # req_pool_indices_cpu is returned and retained on batch across decode
+        # steps: NEVER alias it to the staging ring; keep an owned unpinned CPU
+        # tensor and stage only the ephemeral H2D transfer through the ring.
+        req_pool_indices_cpu = torch.tensor(req_pool_indices, dtype=torch.int64)
+        req_pool_indices_device = staged_h2d_1d(
+            "alloc_req_pool_indices",
+            req_pool_indices_cpu,
+            dtype=torch.int64,
+            device=batch.device,
+            pin=pin_memory,
+        )
+    else:
+        req_pool_indices_cpu = torch.tensor(
+            req_pool_indices, dtype=torch.int64, pin_memory=pin_memory
+        )
+        req_pool_indices_device = req_pool_indices_cpu.to(
+            batch.device, non_blocking=True
+        )
 
     # Admission already charged HiSparse scratch; allocate it with the request
     # slot so subsequent scheduling sees the remaining physical capacity.

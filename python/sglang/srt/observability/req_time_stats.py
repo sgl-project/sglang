@@ -704,6 +704,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     decode_prealloc_queue_entry_time: float = 0.0
     decode_transfer_queue_entry_time: float = 0.0
     decode_prebuilt_finish_time: float = 0.0
+    retraction_queue_entry_time: float = 0.0
 
     # bootstrap sub-phase tracking (PD disagg)
     bootstrap_done_time: float = 0.0
@@ -781,6 +782,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
 
     def set_retract_time(self, ts=None):
         ts = ts or time.perf_counter()
+        self.retraction_queue_entry_time = ts
         # retract
         self.last_forward_entry_time = 0.0
         self.last_prefill_finished_time = 0.0

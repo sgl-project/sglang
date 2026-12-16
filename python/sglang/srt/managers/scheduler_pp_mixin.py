@@ -515,6 +515,7 @@ class SchedulerPPMixin:
             )
 
         while True:
+            self.disagg_prefill_bootstrap_queue.kv_manager.note_scheduler_tick()
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
                 self.increment_scheduler_iterations()
@@ -1635,6 +1636,7 @@ class SchedulerPPMixin:
             next_draft_input = make_next_draft_input(
                 bonus_tokens=next_token_ids,
                 new_seq_lens=batch.seq_lens,
+                vocab_size=self.model_config.vocab_size,
             )
             batch.spec_info = next_draft_input
         elif batch.spec_algorithm.is_dflash():

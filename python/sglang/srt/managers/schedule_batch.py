@@ -12,6 +12,10 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
+from sglang.srt.utils.pinned_staging import (
+    stage_arrays_to_pinned_cpu,
+    staged_h2d_1d,
+)
 
 # Copyright 2023-2024 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -333,17 +337,48 @@ def compute_extend_logprob_start_len(
     prefix_len: int,
     extend_len: int,
     full_untruncated_fill_len: int,
+    output_only_prompt_len: Optional[int] = None,
 ) -> int:
     # Key variables:
     # - logprob_start_len: Absolute position in full sequence where logprob computation begins
     # - extend_logprob_start_len: Relative position within current extend batch where logprob computation begins
     # - extend_input_len: Number of tokens that need to be processed in this extend batch
+    # - output_only_prompt_len: set only under decoder SWA bounded replay (see
+    #   req_extend_logprob_start_len); the prompt length of a request whose
+    #   logprob_start_len asks for output logprobs only.
+    if (
+        output_only_prompt_len is not None
+        and logprob_start_len >= output_only_prompt_len
+        and full_untruncated_fill_len > output_only_prompt_len
+    ):
+        # The fill already holds generated tokens (re-prefill after retract).
+        # Positions at or past the prompt end are output positions whose
+        # logprobs were returned while decoding, so no input logprob row is
+        # wanted; same as a fresh request, where start == extend_len.
+        logprob_start_len = -1
     if logprob_start_len == -1:
         resolved_start = full_untruncated_fill_len
     else:
         # logprob_start_len should be at least the length of the prefix indices
         resolved_start = max(logprob_start_len, prefix_len)
     return min(resolved_start - prefix_len, extend_len)
+
+
+def req_extend_logprob_start_len(req: Req, *, prefix_len: int, extend_len: int) -> int:
+    # Decoder SWA bounded replay runs a request's whole extend through the late
+    # layers when it asks for logprob rows (late_layer_whole_extend). A retracted
+    # request is re-prefilled over prompt + generated tokens while its
+    # logprob_start_len stays at the prompt length, which would put the generated
+    # tokens' rows in range and send its whole re-prefill through the late layers
+    # for rows that are dropped anyway.
+    replay = get_exec().features.enable_decoder_swa_bounded_replay
+    return compute_extend_logprob_start_len(
+        logprob_start_len=req.logprob_start_len,
+        prefix_len=prefix_len,
+        extend_len=extend_len,
+        full_untruncated_fill_len=len(req.full_untruncated_fill_ids),
+        output_only_prompt_len=len(req.origin_input_ids) if replay else None,
+    )
 
 
 def _compute_chunked_req_next_prompt_token(
@@ -605,6 +640,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # Full DP token vector retained for Aiter MegaMoE even when the normal MLP
     # TP gather path stores only this rank's token count.
     global_spec_verify_tier_num_tokens: Optional[List[int]] = None
+    # Compact verify prefix bounds in DP rank order. A -1 vote means unknown.
+    global_spec_verify_live_rows: Optional[List[int]] = None
 
     # Member rows riding one forward; None whenever reqs and rows are 1:1.
     beam_tail: Optional[BeamTail] = None
@@ -734,9 +771,19 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.encoder_lens_cpu = encoder_lens_cpu
         self.encoder_cached = encoder_cached
 
-        self.encoder_lens = torch.tensor(
-            self.encoder_lens_cpu, dtype=torch.int64, pin_memory=_pin
-        ).to(self.device, non_blocking=True)
+        reuse_pinned = envs.SGLANG_OPT_DSV41_REUSE_PINNED_EXTEND_META.get()
+        if reuse_pinned:
+            self.encoder_lens = staged_h2d_1d(
+                "extend_encoder_lens",
+                self.encoder_lens_cpu,
+                dtype=torch.int64,
+                device=self.device,
+                pin=_pin,
+            )
+        else:
+            self.encoder_lens = torch.tensor(
+                self.encoder_lens_cpu, dtype=torch.int64, pin_memory=_pin
+            ).to(self.device, non_blocking=True)
 
         # Strip encoder infos
         pt = 0
@@ -768,14 +815,25 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.extend_lens = extend_lens
         self.prefix_lens = prefix_lens
 
-        # Reassign: ED stripping rebuilds prefill_input_ids_cpu (CPU pinned);
-        # resolve_forward_inputs will H2D this on forward stream. self.input_ids
-        # stays None.
-        self.prefill_input_ids_cpu = flatten_arrays_to_pinned_cpu(input_ids, _pin)
-        self.seq_lens = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
-            self.device, non_blocking=True
-        )
+        # ED stripping rebuilds batch-owned input IDs. resolve_forward_inputs
+        # consumes them later on the forward stream.
         self.seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
+        if reuse_pinned:
+            self.prefill_input_ids_cpu = stage_arrays_to_pinned_cpu(
+                "extend_ed_input_ids", input_ids, pin=_pin
+            )
+            self.seq_lens = staged_h2d_1d(
+                "extend_ed_seq_lens",
+                self.seq_lens_cpu,
+                dtype=torch.int64,
+                device=self.device,
+                pin=_pin,
+            )
+        else:
+            self.prefill_input_ids_cpu = flatten_arrays_to_pinned_cpu(input_ids, _pin)
+            self.seq_lens = torch.tensor(
+                seq_lens, dtype=torch.int64, pin_memory=_pin
+            ).to(self.device, non_blocking=True)
 
         if not decoder_out_cache_loc:
             self.out_cache_loc = torch.zeros(0, dtype=torch.int64).to(
@@ -849,26 +907,43 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         prefix_lens = [r.prefix_len for r in reqs]
         extend_lens = [r.extend_len for r in reqs]
         extend_logprob_start_lens = [
-            compute_extend_logprob_start_len(
-                logprob_start_len=r.logprob_start_len,
-                prefix_len=prefix_lens[i],
-                extend_len=extend_lens[i],
-                full_untruncated_fill_len=len(r.full_untruncated_fill_ids),
+            req_extend_logprob_start_len(
+                r, prefix_len=prefix_lens[i], extend_len=extend_lens[i]
             )
             for i, r in enumerate(reqs)
         ]
 
         _pin = is_pin_memory_available(self.device)
-        # Stay on pinned CPU; H2D is deferred to forward stream via
-        # resolve_forward_inputs.
-        pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
-        seq_lens_tensor = torch.tensor(seq_lens, dtype=torch.int64, pin_memory=_pin).to(
-            self.device, non_blocking=True
-        )
+        reuse_pinned = envs.SGLANG_OPT_DSV41_REUSE_PINNED_EXTEND_META.get()
+        # Input IDs need batch-owned CPU storage until resolve_forward_inputs
+        # enqueues their H2D on the forward stream.
         seq_lens_cpu = torch.tensor(seq_lens, dtype=torch.int64)
-        orig_seq_lens_tensor = torch.tensor(
-            orig_seq_lens, dtype=torch.int32, pin_memory=_pin
-        ).to(self.device, non_blocking=True)
+        if reuse_pinned:
+            pinned_input_ids = stage_arrays_to_pinned_cpu(
+                "extend_input_ids", input_ids, pin=_pin
+            )
+            seq_lens_tensor = staged_h2d_1d(
+                "extend_seq_lens",
+                seq_lens_cpu,
+                dtype=torch.int64,
+                device=self.device,
+                pin=_pin,
+            )
+            orig_seq_lens_tensor = staged_h2d_1d(
+                "extend_orig_seq_lens",
+                orig_seq_lens,
+                dtype=torch.int32,
+                device=self.device,
+                pin=_pin,
+            )
+        else:
+            pinned_input_ids = flatten_arrays_to_pinned_cpu(input_ids, _pin)
+            seq_lens_tensor = torch.tensor(
+                seq_lens, dtype=torch.int64, pin_memory=_pin
+            ).to(self.device, non_blocking=True)
+            orig_seq_lens_tensor = torch.tensor(
+                orig_seq_lens, dtype=torch.int32, pin_memory=_pin
+            ).to(self.device, non_blocking=True)
 
         # Set batch fields needed by alloc_for_extend
         self.prefix_lens = prefix_lens
@@ -1107,20 +1182,45 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             self.mamba_prefill_track_mask_cpu = mamba_track_mask_cpu
             self.mamba_track_seqlens_cpu = mamba_track_seqlens_cpu
             # Ping-pong slot ids live on the device; gather them there.
-            track_positions = torch.tensor(
-                mamba_track_positions_cpu, dtype=torch.int64, pin_memory=_pin
-            ).to(self.device, non_blocking=True)
+            if reuse_pinned:
+                track_positions = staged_h2d_1d(
+                    "extend_mamba_track_positions",
+                    mamba_track_positions_cpu,
+                    dtype=torch.int64,
+                    device=self.device,
+                    pin=_pin,
+                )
+            else:
+                track_positions = torch.tensor(
+                    mamba_track_positions_cpu, dtype=torch.int64, pin_memory=_pin
+                ).to(self.device, non_blocking=True)
             self.mamba_track_indices = _gather_mamba_track_indices(
                 self.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping,
                 self.req_pool_indices,
                 track_positions,
             )
-            self.mamba_track_mask = torch.tensor(
-                mamba_track_mask_cpu, dtype=torch.bool, pin_memory=_pin
-            ).to(self.device, non_blocking=True)
-            self.mamba_track_seqlens = torch.tensor(
-                mamba_track_seqlens_cpu, dtype=torch.int64, pin_memory=_pin
-            ).to(self.device, non_blocking=True)
+            if reuse_pinned:
+                self.mamba_track_mask = staged_h2d_1d(
+                    "extend_mamba_track_mask",
+                    mamba_track_mask_cpu,
+                    dtype=torch.bool,
+                    device=self.device,
+                    pin=_pin,
+                )
+                self.mamba_track_seqlens = staged_h2d_1d(
+                    "extend_mamba_track_seqlens",
+                    mamba_track_seqlens_cpu,
+                    dtype=torch.int64,
+                    device=self.device,
+                    pin=_pin,
+                )
+            else:
+                self.mamba_track_mask = torch.tensor(
+                    mamba_track_mask_cpu, dtype=torch.bool, pin_memory=_pin
+                ).to(self.device, non_blocking=True)
+                self.mamba_track_seqlens = torch.tensor(
+                    mamba_track_seqlens_cpu, dtype=torch.int64, pin_memory=_pin
+                ).to(self.device, non_blocking=True)
 
         # Collect mamba init info for deferred ops on forward stream
         if any(req.kv.holds_mamba for req in reqs):
@@ -1871,15 +1971,15 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         strip_beam_tail(self)
         if keep_indices is None:
             if isinstance(reqs_to_exclude, Req):
-                reqs_to_exclude = [reqs_to_exclude]
-            elif reqs_to_exclude is None:
-                reqs_to_exclude = []
+                excluded_ids = {id(reqs_to_exclude)}
+            else:
+                excluded_ids = {id(req) for req in reqs_to_exclude or ()}
             keep_indices = [
                 i
-                for i in range(len(self.reqs))
-                if not self.reqs[i].finished()
-                and not beam_launch_complete(self.reqs[i])
-                and self.reqs[i] not in reqs_to_exclude
+                for i, req in enumerate(self.reqs)
+                if not req.finished()
+                and not beam_launch_complete(req)
+                and id(req) not in excluded_ids
             ]
 
         if keep_indices is None or len(keep_indices) == 0:
@@ -2214,10 +2314,9 @@ def schedule_batch_field_values(batch: ScheduleBatch) -> tuple:
     try:
         return _schedule_batch_field_getter(type(batch))(batch.__dict__)
     except KeyError:
-        # A field never assigned on this instance reads as None.
-        fields = batch.__dict__
+        # Preserve class-level dataclass defaults when a sparse instance omitted a field.
         names = schedule_batch_field_names(type(batch))
-        return tuple(fields.get(name) for name in names)
+        return tuple(getattr(batch, name, None) for name in names)
 
 
 class NextBatchPlan(msgspec.Struct):

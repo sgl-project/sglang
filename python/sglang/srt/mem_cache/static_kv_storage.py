@@ -430,6 +430,7 @@ class StaticKVStorage:
         retain_floor: Optional[int] = None,
         shares_prefixes: bool = False,
         eviction_interval: int = 1,
+        retain_key_end: Optional[int] = None,
         tracking: Optional[TrackingAdvance] = None,
         window_sub_pool: Optional[str] = None,
         reprefill_tail_tokens: int = 0,
@@ -441,18 +442,32 @@ class StaticKVStorage:
         if frontier is None:
             raise ValueError("window retirement needs a token frontier")
 
+        sub_pool = window_sub_pool or _WINDOW
+        page_size = self._allocator.page_size
+        if retain_key_end is not None and shares_prefixes:
+            if not req.kv.holds_kv:
+                return
+            if (
+                frontier - window
+                < req.kv.get_evicted_seqlen(sub_pool) + eviction_interval
+            ):
+                return
+            # The insert ends at page_floor(retain_key_end); keep exactly the whole
+            # pages that cover one window below it via retire_window_rows.
+            frontier = (retain_key_end // page_size) * page_size
+            eviction_interval = min(eviction_interval, 1)
         retire_window_rows(
             req,
             frontier,
             sliding_window_size=window,
-            page_size=self._allocator.page_size,
+            page_size=page_size,
             req_to_token_pool=self.requests,
             token_to_kv_pool_allocator=self._allocator,
             supports_prefix_sharing=shares_prefixes,
             retain_floor=retain_floor,
             eviction_interval=eviction_interval,
             reprefill_tail_tokens=reprefill_tail_tokens,
-            window_sub_pool=window_sub_pool or _WINDOW,
+            window_sub_pool=sub_pool,
         )
 
     def record_forward(

@@ -24,11 +24,12 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import platform
 import socket
 import time
 from array import array
 from multiprocessing import shared_memory
-from typing import Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from unittest.mock import patch
 
 import torch
@@ -309,6 +310,133 @@ def get_shm_exchange(
             else:
                 _EXCHANGES[key] = None
     return _EXCHANGES[key]
+
+
+# Arbitrary: one poll of about 130 prompts of 60K int32 tokens fits a slot;
+# a larger payload takes the gloo broadcast.
+SHM_PAYLOAD_SLOT_BYTES = 32 << 20
+
+# Machines whose stores and loads stay in program order across cores (TSO).
+_TSO_MACHINES = ("x86_64", "AMD64")
+
+
+class ShmPayloadSlots:
+    """Two single-writer payload slots beside one ShmTagExchange.
+
+    Every rank calls next_slot() once per exchange call k; the writer fills slot
+    k % 2 before its allgather for call k, and readers read it after theirs.
+    The writer reaches call k + 2 only after its allgather for call k + 1
+    returned, which needs every reader to have published call k + 1, which a
+    reader does only after its read of call k. So a slot is never rewritten
+    while a reader is in it. The payload store precedes the tag store and
+    readers load the tag first; only TSO machines keep both orders.
+    """
+
+    def __init__(self, shm: shared_memory.SharedMemory, slot_bytes: int):
+        self.shm = shm
+        self.slot_bytes = slot_bytes
+        self._calls = 0
+
+    @classmethod
+    def open(
+        cls, group: dist.ProcessGroup, kind: str, slot_bytes: int
+    ) -> Optional[ShmPayloadSlots]:
+        """Collective over group; every rank gets slots, or every rank gets None."""
+        from sglang.srt.utils.stale_shm_cleanup import make_shm_name
+
+        creator = dist.get_rank(group) == 0
+        shm = None
+        name: List[Optional[str]] = [None]
+        if creator:
+            try:
+                need_bytes = 2 * slot_bytes
+                has_space = True
+                if os.path.isdir("/dev/shm") and hasattr(os, "statvfs"):
+                    st = os.statvfs("/dev/shm")
+                    if st.f_bavail * st.f_frsize < need_bytes:
+                        logger.warning(
+                            "Insufficient /dev/shm headroom (%d < %d bytes) for request payload slots; falling back to gloo",
+                            st.f_bavail * st.f_frsize,
+                            need_bytes,
+                        )
+                        has_space = False
+                if has_space:
+                    shm = shared_memory.SharedMemory(
+                        create=True, size=need_bytes, name=make_shm_name(f"p{kind}")
+                    )
+                    # ftruncate alone can succeed on a full tmpfs and SIGBUS on write.
+                    if hasattr(os, "posix_fallocate") and getattr(shm, "_fd", -1) >= 0:
+                        os.posix_fallocate(shm._fd, 0, need_bytes)
+                    name[0] = shm.name
+            except OSError:
+                if shm is not None:
+                    shm.unlink()
+                    shm.close()
+                    shm = None
+                logger.warning(
+                    "Cannot allocate the request payload segment; falling back to gloo",
+                    exc_info=True,
+                )
+        dist.broadcast_object_list(
+            name, src=dist.get_process_group_ranks(group)[0], group=group
+        )
+        if not creator and name[0] is not None:
+            try:
+                # The creator owns unlinking; do not let this process's tracker unlink it.
+                with patch(
+                    "multiprocessing.resource_tracker.register", lambda *a, **k: None
+                ):
+                    shm = shared_memory.SharedMemory(name=name[0])
+            except OSError:
+                logger.warning("Cannot attach the request payload segment", exc_info=True)
+        attached = torch.tensor([int(shm is not None)], dtype=torch.int32)
+        dist.all_reduce(attached, op=dist.ReduceOp.MIN, group=group)
+        if creator and shm is not None:
+            # Every rank has mapped it, so the name is no longer needed and a
+            # crash cannot leak the segment.
+            shm.unlink()
+        if not attached.item():
+            if shm is not None:
+                shm.close()
+            return None
+        return cls(shm, slot_bytes)
+
+    def next_slot(self) -> int:
+        slot = self._calls & 1
+        self._calls += 1
+        return slot
+
+    def write(self, slot: int, payload: bytes) -> None:
+        start = slot * self.slot_bytes
+        self.shm.buf[start : start + len(payload)] = payload
+
+    def read(self, slot: int, size: int, loads: Callable[[memoryview], Any]) -> Any:
+        """loads must not keep a reference into the view, as pickle.loads does not."""
+        start = slot * self.slot_bytes
+        with self.shm.buf[start : start + size] as view:
+            return loads(view)
+
+    def close(self) -> None:
+        self.shm.close()
+
+
+_PAYLOAD_SLOTS: Dict[tuple, Optional[ShmPayloadSlots]] = {}
+
+
+def get_shm_payload_slots(exchange, kind: str) -> Optional[ShmPayloadSlots]:
+    """Collective on first call per (exchange group, kind), like get_shm_exchange.
+    None unless the exchange is a single-host ShmTagExchange on a TSO machine."""
+    if not isinstance(exchange, ShmTagExchange):
+        return None
+    key = (id(exchange.group), kind)
+    if key not in _PAYLOAD_SLOTS:
+        if platform.machine() in _TSO_MACHINES:
+            _PAYLOAD_SLOTS[key] = ShmPayloadSlots.open(
+                exchange.group, kind=kind, slot_bytes=SHM_PAYLOAD_SLOT_BYTES
+            )
+        else:
+            _PAYLOAD_SLOTS[key] = None
+    return _PAYLOAD_SLOTS[key]
 
 
 def fold_u64(x: int) -> List[int]:

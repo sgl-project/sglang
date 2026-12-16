@@ -78,10 +78,11 @@ class DeepSeekRecipeChatEncodingAdapter:
         tool_call_parser: Optional[str],
         chat_hooks: ChatOutputHooks,
         default_chat_template_kwargs: Optional[dict[str, Any]],
+        long_prompt_tokenizer: Any = None,
     ):
         self._spec = chat_encoding_spec
         self.deepseek_recipe = DeepSeekRecipe.from_hf_tokenizer(
-            chat_encoding_spec, tokenizer
+            chat_encoding_spec, tokenizer, long_prompt_tokenizer=long_prompt_tokenizer
         )
         raw = (DEFAULT_EFFORT_ENVS[chat_encoding_spec].get() or "").strip()
         self._default_effort = _numeric_effort(raw) if raw else None

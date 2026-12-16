@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import logging
 import sys
 from array import array
 from typing import TYPE_CHECKING, Callable, Mapping, Optional, Sequence
+
+logger = logging.getLogger(__name__)
 
 import msgspec
 import torch
@@ -618,6 +621,21 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
             get_exec().mamba.mamba_path_state_cap if has_mamba else -1
         )
 
+        # Older native wheels keep their existing constructor when the option is off,
+        # and fall back to standard Rust SWA eviction with a warning when enabled.
+        swa_options = {}
+        if window is not None and envs.SGLANG_OPT_SWA_WINDOW_EVICTION.get():
+            if hasattr(
+                self._bindings.TreeCoreInitParamsBinding, "swa_spare_branch_tails"
+            ):
+                swa_options["swa_spare_branch_tails"] = True
+            else:
+                logger.warning(
+                    "SGLANG_OPT_SWA_WINDOW_EVICTION requested, but the installed "
+                    "Rust TreeCore wheel predates swa_spare_branch_tails; falling "
+                    "back to standard Rust SWA eviction (rebuild sglang-radix-tree "
+                    "to enable branch-tail sparing)."
+                )
         self._binding = self._binding_class()(
             self._bindings.TreeCoreInitParamsBinding(
                 eviction_policy=params.eviction_policy,
@@ -657,6 +675,7 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
                 ),
                 # The joint Full/SWA LRU, kept only where uses_joint_lru holds.
                 joint_lru=uses_joint_lru(params, self.tree_components),
+                **swa_options,
             ),
             # Each slot's id and family: the native core picks a slot's driver
             # by its family.

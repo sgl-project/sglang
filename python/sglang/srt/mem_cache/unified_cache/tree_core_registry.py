@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.mem_cache.kv.plan import (
     TREE_STATE,
     TREE_TOKEN,
@@ -67,6 +68,12 @@ def non_native_slots(tree_slots) -> list:
 
 
 def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
+    if (
+        params.decoder_swa_bounded_replay
+        and dsv41_sm90_on("runtime")
+        and not envs.SGLANG_OPT_DSV41_RUST_TREECORE_BOUNDED_REPLAY.get()
+    ):
+        return "the DeepSeek-V4.1 SWA replay proof lives on Python tree nodes"
     if params.enable_session_radix_cache:
         return "session-aware caching requires the Python TreeCore"
     if params.tree_slots is not None and several_window_slots(params.tree_slots):

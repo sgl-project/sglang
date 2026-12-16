@@ -12,6 +12,12 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
     MatchResult,
 )
+from sglang.srt.mem_cache.evict_policy import (
+    FIFOStrategy,
+    LFUStrategy,
+    LRUStrategy,
+    PriorityStrategy,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -60,8 +66,10 @@ class FullComponent(TreeComponent):
             if cache.enable_session_radix_cache
             else None
         )
-        # Kept across one eviction walk; without session refs no priority changes mid-walk.
+        # Persistent min-heap across evictions when priorities are monotonic;
+        # tied to root_node identity so tree_core.reset() invalidates it automatically.
         self._host_eviction_heap: Optional[list] = None
+        self._host_eviction_heap_root: Optional[UnifiedTreeNode] = None
 
     def _ensure_eviction_strategy(self) -> None:
         if self.session_ref_eviction_strategy is None:
@@ -222,13 +230,29 @@ class FullComponent(TreeComponent):
             return x.id
         return None
 
+    def _can_persist_host_eviction_heap(self) -> bool:
+        return not self.tree_core.enable_session_radix_cache and isinstance(
+            self.tree_core.eviction_strategy,
+            (LRUStrategy, LFUStrategy, FIFOStrategy, PriorityStrategy),
+        )
+
     def _evict_device_end(self) -> None:
         self._evict_device_heap = []
         self._evict_device_last_node = None
+        if not self._can_persist_host_eviction_heap():
+            self._host_eviction_heap = None
+            self._host_eviction_heap_root = None
+
+    def on_tree_reset(self) -> None:
         self._host_eviction_heap = None
+        self._host_eviction_heap_root = None
 
     def on_host_leaf_added(self, node: UnifiedTreeNode) -> None:
-        if self._host_eviction_heap is not None:
+        if (
+            self._host_eviction_heap is not None
+            and self._host_eviction_heap_root is self.tree_core.root_node
+        ):
+            self._ensure_eviction_strategy()
             heapq.heappush(
                 self._host_eviction_heap,
                 (self.session_ref_eviction_strategy(node), node),
@@ -246,28 +270,46 @@ class FullComponent(TreeComponent):
         self._ensure_eviction_strategy()
         if tracker[self.component_type] >= num_tokens:
             return
-        if self._host_eviction_heap is None:
+        persist = self._can_persist_host_eviction_heap()
+        leaves = self.tree_core.evictable_host_leaves
+        if (
+            self._host_eviction_heap is None
+            or self._host_eviction_heap_root is not self.tree_core.root_node
+            or (
+                persist
+                and len(self._host_eviction_heap) > 4 * max(len(leaves), 1024)
+            )
+        ):
             self._host_eviction_heap = [
-                (self.session_ref_eviction_strategy(n), n)
-                for n in self.tree_core.evictable_host_leaves
+                (self.session_ref_eviction_strategy(n), n) for n in leaves
             ]
             heapq.heapify(self._host_eviction_heap)
+            self._host_eviction_heap_root = self.tree_core.root_node
         heap = self._host_eviction_heap
         ct = self.component_type
         try:
             while tracker[ct] < num_tokens and heap:
-                _, x = heapq.heappop(heap)
-                if x not in self.tree_core.evictable_host_leaves:
+                k_pushed, x = heapq.heappop(heap)
+                if x not in leaves:
                     continue
+                if persist:
+                    k_live = self.session_ref_eviction_strategy(x)
+                    if k_live != k_pushed:
+                        heapq.heappush(heap, (k_live, x))
+                        continue
                 self.tree_core._evict_host_leaf(
                     x, tracker, device_frees, host_frees, cache_actions=cache_actions
                 )
         finally:
             if not (
-                self.is_evict_device_ongoing
-                and not self.tree_core.enable_session_radix_cache
+                persist
+                or (
+                    self.is_evict_device_ongoing
+                    and not self.tree_core.enable_session_radix_cache
+                )
             ):
                 self._host_eviction_heap = None
+                self._host_eviction_heap_root = None
 
     def acquire_component_lock(
         self,

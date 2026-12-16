@@ -8,6 +8,7 @@ from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
 )
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on, dsv41_sm90_role
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.runtime_context import (
     get_context,
@@ -58,7 +59,6 @@ from typing import (
     Union,
 )
 
-import torch
 
 from sglang.srt.beam_search.batch_tail import beam_decode_budget
 from sglang.srt.dllm.config import DllmConfig
@@ -74,16 +74,14 @@ from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
     InitLoadBackParams,
-    InsertParams,
-    MatchPrefixParams,
-    zero_match_result,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
 from sglang.srt.mem_cache.common import (
     match_kv_cache,
     touch_waiting_prefix,
 )
-from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
+from sglang.srt.mem_cache.kv.alloc.demand import chunk_granule, largest_fitting_chunk
+from sglang.srt.mem_cache.radix_cache import RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.utils.common import ceil_align
@@ -103,14 +101,20 @@ CLIP_MAX_NEW_TOKENS = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
 
 @lru_cache(maxsize=1)
 def _use_exact_chunk_fill() -> bool:
-    """Whether to charge the chunked-prefill compute budget in tokens (gfx95 only).
+    """Whether to charge the chunked-prefill compute budget in tokens.
 
-    Gated on gfx95 because that is where the win is: the aiter absorb bmm picks
-    its EVEN_MN specialization from M % BLOCK_SIZE_M, so a short batch costs 2x
-    on that kernel, against 1% for the hipBLASLt GEMMs that just run one extra
-    partial tile.
+    On gfx95 the aiter absorb bmm picks its EVEN_MN specialization from
+    M % BLOCK_SIZE_M, so a short batch costs 2x on that kernel, against 1% for the
+    hipBLASLt GEMMs that just run one extra partial tile.
+
+    On a DeepSeek-V4.1 SM90 prefill server page-ceiled billing leaves a batch of
+    several requests up to a page per request short of a full chunk, and only a
+    full chunk reaches the symmetric-memory CP MoE: on 8x H20 a 16320-token forward
+    took 239 ms, a 16384-token one 213 ms.
     """
-    return is_gfx95_supported()
+    return is_gfx95_supported() or (
+        dsv41_sm90_on("runtime") and dsv41_sm90_role() in ("prefill", "mix")
+    )
 
 
 # Threshold for in-batch prefix cache.
@@ -148,9 +152,38 @@ WAITING_QUEUE_PREFIX_MATCH_MAX = 128
 # Bound the walk cost using scheduling passes, which agree across TP ranks.
 WAITING_PREFIX_REFRESH_INTERVAL = 32
 
+# Default bounded re-match window for shortest-prefill-first under DSV4.1 SM90.
+SPF_DEFAULT_MATCH_WINDOW_SIZE = 64
+
+
+def _spf_match_window_size() -> int:
+    raw = os.environ.get("SGLANG_OPT_DSV41_SPF_MATCH_WINDOW")
+    if raw is not None and raw.strip() != "":
+        return max(0, int(raw))
+    return SPF_DEFAULT_MATCH_WINDOW_SIZE if dsv41_sm90_on("runtime") else 0
+
+
+def _spf_raw_reserve_enabled() -> bool:
+    raw = os.environ.get("SGLANG_OPT_DSV41_SPF_RAW_RESERVE")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    return dsv41_sm90_on("runtime")
+
 
 def _ceil_div(value: int, divisor: int) -> int:
     return -(-value // divisor)
+
+
+def late_tail_safe_chunk_len(*, remaining: int, budget: int, window: int) -> int:
+    """Largest continuation chunk, up to budget, that keeps a decoder SWA bounded
+    replay prefill readable when CP prefill chunks leaving at least a window of
+    the request's `remaining` fill tokens skip their late layers
+    (DeepseekV4AttnBackend._late_layer_tail_unread). The first chunk leaving less
+    must hold a whole window, so its late layers read nothing written before it.
+    0 means wait for more budget."""
+    if remaining < window or budget >= window or remaining - budget >= window:
+        return budget
+    return remaining - window
 
 
 def estimate_prefill_extend_tile_metrics(
@@ -265,9 +298,7 @@ class SchedulePolicy:
         self.shortest_prefill_aging_factor = shortest_prefill_aging_factor
         self._shortest_prefill_calls = 0
         self._waiting_prefix_refresh_calls = 0
-
-        # It is used to find the matching prefix for in-batch prefix caching.
-        self.waiting_queue_radix_tree = RadixCache.create_simulated()
+        self._spf_rr_offset = 0
 
         # UniBoost state; inert unless the schedule policy is "uniboost".
         self.uniboost_gamma = uniboost_gamma
@@ -466,6 +497,7 @@ class SchedulePolicy:
             RECHECK_PASSES,
             competition_opportunity,
         )
+        from sglang.srt.mem_cache.radix_cache import RadixCache
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         # Ranks sharing a queue execute the same eligible scheduling passes.
@@ -561,10 +593,17 @@ class SchedulePolicy:
         # already touch while matching (UniBoost only its head window), and other
         # eviction strategies ignore recency.
         bootstrap_max = envs.SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX.get()
+        spf_window = (
+            _spf_match_window_size()
+            if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            else 0
+        )
+        spf_windowed = spf_window > 0 and len(waiting_queue) > spf_window
         if (
             (
                 isinstance(policy, CacheAwarePolicy)
                 and policy != CacheAwarePolicy.UNIBOOST
+                and not spf_windowed
             )
             or not (waiting_queue or (bootstrap_queue and bootstrap_max > 0))
             or not envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get()
@@ -635,25 +674,96 @@ class SchedulePolicy:
             except ValueError:
                 raise ValueError(f"Unknown schedule_policy: {policy=}")
 
+    def _select_spf_rematch_indices(
+        self, waiting_queue: List[Req], window: int
+    ) -> Optional[Set[int]]:
+        """Select a deterministic, rank-identical subset of waiting_queue indices
+        to re-match under shortest-prefill-first when ``len(waiting_queue) > window``.
+
+        Requests never matched in their current retraction epoch always match;
+        already-matched requests re-match the top ``window // 2`` shortest-work
+        entries (tie-broken by queue position) plus a contiguous round-robin slice
+        of ``window - window // 2`` entries driven solely by queue-length arithmetic.
+        """
+        if window <= 0 or len(waiting_queue) <= window:
+            return None
+        rematch: Set[int] = set()
+        matched_indices: List[int] = []
+        for idx, r in enumerate(waiting_queue):
+            retraction_ct = getattr(r, "retraction_count", 0)
+            if (
+                not getattr(r, "_spf_matched_once", False)
+                or getattr(r, "_spf_matched_retraction_count", -1) != retraction_ct
+            ):
+                rematch.add(idx)
+            else:
+                matched_indices.append(idx)
+        if len(matched_indices) <= window:
+            rematch.update(matched_indices)
+            return rematch
+        head_quota = window // 2
+        rr_quota = window - head_quota
+        ranked = sorted(
+            matched_indices,
+            key=lambda idx: (self._shortest_prefill_work(waiting_queue[idx]), idx),
+        )
+        head_set = set(ranked[:head_quota])
+        rematch.update(head_set)
+        if rr_quota > 0:
+            rest = [idx for idx in matched_indices if idx not in head_set]
+            if rest:
+                n_rest = len(rest)
+                start = self._spf_rr_offset % n_rest
+                for k in range(min(rr_quota, n_rest)):
+                    rematch.add(rest[(start + k) % n_rest])
+                self._spf_rr_offset = (start + rr_quota) % n_rest
+        return rematch
+
     def _compute_prefix_matches(
         self, waiting_queue: List[Req], policy: CacheAwarePolicy
     ) -> Set[int]:
-        temporary_deprioritized: Set[int] = set()
-        self.waiting_queue_radix_tree.reset()
+        spf_policy = policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+        spf_window = _spf_match_window_size() if spf_policy else 0
+        rematch_indices = (
+            self._select_spf_rematch_indices(waiting_queue, spf_window)
+            if spf_window > 0
+            else None
+        )
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
-        for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
-            self._match_for_ranking(r, prefix_ids)
+        for idx, r in enumerate(waiting_queue):
+            prefix_ids = (
+                r.origin_input_ids
+                if not r.output_ids
+                else (r.origin_input_ids + r.output_ids)
+            )
+            if rematch_indices is None or idx in rematch_indices:
+                match_result = self._match_for_ranking(r, prefix_ids)
+                tree_version = getattr(self.tree_cache, "tree_version", None)
+                if tree_version is not None:
+                    r._spf_matched_tree_version = tree_version
+                    r._spf_matched_prefix_len = r.prefix_len
+                    r._spf_matched_token_len = len(prefix_ids)
+                    r._spf_matched_cache_protected_len = (
+                        match_result.cache_protected_len
+                    )
+                if spf_policy:
+                    r._spf_matched_once = True
+                    r._spf_matched_retraction_count = getattr(
+                        r, "retraction_count", 0
+                    )
             if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
-                    # the temporary tree compares single tokens, so require an
-                    # entire cache page before counting a media match
+                    # Require an entire cache page before counting a media match.
                     threshold = ceil_align(threshold, self.tree_cache.page_size)
-                candidates.append((r, prefix_ids[:threshold], threshold))
+                if len(prefix_ids) >= threshold:
+                    candidates.append((r, prefix_ids[: max(0, threshold)], threshold))
+
+        if envs.SGLANG_RADIX_FORCE_MISS.get():
+            return {r.rid for r, _, threshold in candidates if threshold <= 0}
 
         if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
             # The first of a shared-prefix group runs: make it the shortest, or a
@@ -667,40 +777,49 @@ class SchedulePolicy:
                 )
             )
 
+        # Only equality over the first threshold tokens matters. A shorter
+        # partial match can never cause another request to be deferred.
+        seen = set()
+        temporary_deprioritized: Set[int] = set()
         for r, key_ids, threshold in candidates:
-            key = RadixKey.from_req(r, key_ids)
-            match_result = self.waiting_queue_radix_tree.match_prefix(
-                MatchPrefixParams(key=key)
+            if threshold <= 0:
+                temporary_deprioritized.add(r.rid)
+                continue
+            rk = RadixKey.from_req(r, key_ids)
+            media_bounds = (
+                rk.media_identity.slice(0, len(rk)).boundaries
+                if rk.media_identity.boundaries
+                else ()
             )
-            if envs.SGLANG_RADIX_FORCE_MISS.get():
-                match_result = zero_match_result(
-                    self.waiting_queue_radix_tree, match_result, extra_key=r.extra_key
-                )
-            if match_result.device_prefix_len >= threshold:
+            key = (
+                threshold,
+                rk.extra_key,
+                rk.cache_salt or None,
+                media_bounds,
+                tuple(rk),
+            )
+            if key in seen:
                 temporary_deprioritized.add(r.rid)
             else:
-                # Insert with a dummy key
-                self.waiting_queue_radix_tree.insert(
-                    InsertParams(
-                        key=key,
-                        value=torch.empty(len(key_ids), dtype=torch.bool),
-                    )
-                )
+                seen.add(key)
         return temporary_deprioritized
 
-    def _match_for_ranking(self, r: Req, token_ids=None) -> None:
+    def _match_for_ranking(self, r: Req, token_ids=None):
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None
-        match_kv_cache(r, self.tree_cache, token_ids, probe_external=probe)
+        match_result = match_kv_cache(
+            r, self.tree_cache, token_ids, probe_external=probe
+        )
         if not self.tree_cache.probes_external_store():
-            return
+            return match_result
         if probe:
             r.external_hit_end = r.num_matched_prefix_tokens
         else:
             r.num_matched_prefix_tokens = max(
                 r.num_matched_prefix_tokens, r.external_hit_end
             )
+        return match_result
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
         """Observe finished storage prefetches before ranking. Completion is
@@ -748,6 +867,18 @@ class SchedulePolicy:
             )
         )
 
+    def _uses_exact_chunk_fill(self) -> bool:
+        server_args = getattr(get_context(), "server_args", None)
+        return (
+            _use_exact_chunk_fill()
+            and getattr(server_args, "dllm_algorithm", None) is None
+            and not (
+                self.tree_cache.supports_mamba()
+                and self.tree_cache.supports_prefix_sharing()
+            )
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
+
     def shortest_prefill_chunk_limit(
         self,
         chunked_req: Req,
@@ -756,6 +887,7 @@ class SchedulePolicy:
         page_size: int,
         *,
         processed_tokens: int,
+        exact_chunk_fill: Optional[bool] = None,
     ) -> Optional[int]:
         """Cap the active prefill chunk to reserve tokens for waiting requests
         that rank ahead of it under shortest-prefill-first or UniBoost."""
@@ -765,12 +897,21 @@ class SchedulePolicy:
             or budget < 2 * page_size
         ):
             return None
+        use_raw_reserve = _spf_raw_reserve_enabled() and (
+            self._uses_exact_chunk_fill()
+            if exact_chunk_fill is None
+            else exact_chunk_fill
+        )
         remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
         chunked_rank = self._prefill_rank(chunked_req, remaining, processed_tokens)
         reserved = 0
         for req in waiting_queue:
             work = self._shortest_prefill_work(req)
-            charge = _ceil_div(work, page_size) * page_size
+            # Under exact_chunk_fill, PrefillAdder bills raw extend lengths to the
+            # compute chunk budget while memory_budget still enforces page-ceiled KV
+            # safety; reserving raw work avoids losing up to a page per joined short
+            # request while keeping the continuation cut below page-aligned.
+            charge = work if use_raw_reserve else _ceil_div(work, page_size) * page_size
             # Admission also charges the chunk a hit's encoder replay rows. It
             # re-matches the prefix, but a longer page-aligned match adds at most
             # as many replay rows as it drops extend tokens, so this still fits.
@@ -1121,6 +1262,7 @@ class PrefillAdder:
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.chunked_req_limit: Optional[int] = None
+        self._chunked_req_uncapped_limit: Optional[int] = None
         self.dllm_config = dllm_config
         # Mamba checkpoints only land on page-aligned chunk ends.
         # Exact fill ends a chunk off the page grid; deterministic mode keeps chunk
@@ -1152,6 +1294,11 @@ class PrefillAdder:
         # The unfinished chunked request could not run this pass; only one is
         # tracked, and others would take its room, so none is admitted.
         self.chunked_req_waits = False
+        # Reason a parked continuation waited: "memory" vs "non_memory" (None if not parked).
+        self.chunked_req_park_reason: Optional[str] = None
+        # Active only when the scheduler opts into bypassing a parked continuation
+        # with fitting 1-chunk waiting requests.
+        self.parked_chunk_bypass = False
         self.log_hit_tokens = 0
         self.reprocessed_log_hit_tokens = 0
         self.log_device_hit_tokens = 0
@@ -1198,6 +1345,17 @@ class PrefillAdder:
             else self.logical_page_size
         )
         self.prefill_max_requests = prefill_max_requests
+        # Window of late_tail_safe_chunk_len; 0 when no prefill chunk skips its
+        # late layers.
+        self.late_tail_window = 0
+        if (
+            dsv41_sm90_on("cp")
+            and get_exec().features.enable_decoder_swa_bounded_replay
+            and get_parallel().attn_cp_size > 1
+        ):
+            from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW
+
+            self.late_tail_window = SWA_WINDOW
         self.prefill_delayer_single_pass = prefill_delayer_single_pass
         self.max_prefill_bs = max_prefill_bs
         # Snapshot of scheduler waiting_queue length at the start of this
@@ -1762,19 +1920,67 @@ class PrefillAdder:
     def add_chunked_req(self, req: Req):
         """Add the unfinished chunked request's next chunk; returns it while it is
         unfinished. Returned but not added, it waits and closes this pass."""
+        self.chunked_req_park_reason = None
         result = self._add_chunked_req(req)
         if result is req and not any(r is req for r in self.can_run_list):
             self.chunked_req_waits = True
+            if self.chunked_req_park_reason is None:
+                self.chunked_req_park_reason = "memory"
         return result
 
+    @capacity_decision
+    def enable_parked_chunk_bypass(
+        self, saved_rem_chunk_tokens: Optional[int]
+    ) -> bool:
+        """Open this pass to non-chunked waiting requests while a continuation stays parked.
+
+        Only bypasses non-memory parks (e.g. ``late_tail_window`` or SPF limit)
+        so bypass admissions never steal KV memory from a memory-parked chunk.
+        Clears ``chunked_req_waits``, restores ``rem_chunk_tokens`` if
+        ``late_tail_window`` zeroed it, and reserves a KV/SWA safety margin so
+        bypass admissions never drain the final headroom. Rolls back all state
+        if no budget remains.
+        """
+        if self.chunked_req_park_reason != "non_memory":
+            return False
+        orig_waits = self.chunked_req_waits
+        orig_bypass = self.parked_chunk_bypass
+        orig_rem_chunk = self.rem_chunk_tokens
+        restored_rem_chunk = orig_rem_chunk
+        if (
+            restored_rem_chunk == 0
+            and saved_rem_chunk_tokens is not None
+            and saved_rem_chunk_tokens > 0
+        ):
+            restored_rem_chunk = saved_rem_chunk_tokens
+        self.chunked_req_waits = False
+        self.parked_chunk_bypass = True
+        self.rem_chunk_tokens = restored_rem_chunk
+        margin = self.per_req_token_overhead
+        if margin > 0:
+            self.memory_budget.reserve_safety_margin(margin)
+        if self.budget_state() != AddReqResult.CONTINUE:
+            if margin > 0:
+                self.memory_budget.release_safety_margin(margin)
+            self.chunked_req_waits = orig_waits
+            self.parked_chunk_bypass = orig_bypass
+            self.rem_chunk_tokens = orig_rem_chunk
+            return False
+        return True
+
     def _add_chunked_req(self, req: Req):
+        compute_limit: Optional[int] = None
         if self.dllm_config is not None:
             _rem_tokens = self._get_dllm_remain_tokens(req)
         else:
+            compute_limit = self.rem_chunk_tokens
             _rem_tokens = self.memory_budget.available_chunk_tokens(
                 self.rem_chunk_tokens
+                if self.rem_chunk_tokens is not None
+                else len(req.full_untruncated_fill_ids) - req.prefix_len
             )
             if _rem_tokens is None:
+                self.chunked_req_park_reason = "memory"
                 return req
             if self.kv_shard_granule:
                 # Align the absolute boundary to keep pages within one scratch region.
@@ -1786,6 +1992,7 @@ class PrefillAdder:
                     _rem_tokens = floored
                 elif _rem_tokens < self.rem_chunk_tokens:
                     # Memory holds less than one aligned step: wait for it.
+                    self.chunked_req_park_reason = "memory"
                     return req
                 # Otherwise the chunk itself is shorter than one aligned step;
                 # take it unaligned to make progress.
@@ -1801,6 +2008,7 @@ class PrefillAdder:
                 waiting_queue_len=self.waiting_queue_len,
             )
 
+        uncapped_limit = _rem_tokens
         if self.chunked_req_limit is not None:
             assert self.chunked_req_limit > 0
             limit = self.chunked_req_limit
@@ -1809,9 +2017,15 @@ class PrefillAdder:
                 # requests must leave the continuation one grid unit.
                 limit = max(limit, self.mamba_chunk_grid)
             _rem_tokens = min(_rem_tokens, limit)
+            if compute_limit is not None:
+                compute_limit = min(compute_limit, limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
         _rem_tokens = self.grid_continuation_limit(_rem_tokens, cand_extend_input_len)
+        if compute_limit is not None:
+            compute_limit = self.grid_continuation_limit(
+                compute_limit, cand_extend_input_len
+            )
         prefix_tokens = 0
         if is_cp_sharded_padded():
             # Existing prefix padding can supply part of this chunk's KV rows.
@@ -1826,13 +2040,46 @@ class PrefillAdder:
             chunk_align=self.mamba_chunk_grid if self.mamba_chunk_grid > 1 else None,
         )
         if _rem_tokens is None:
+            self.chunked_req_park_reason = "memory"
             return req
+        if self.late_tail_window:
+            _rem_tokens = late_tail_safe_chunk_len(
+                remaining=cand_extend_input_len,
+                budget=_rem_tokens,
+                window=self.late_tail_window,
+            )
+            if _rem_tokens <= 0:
+                compute_blocked = (
+                    compute_limit is not None
+                    and late_tail_safe_chunk_len(
+                        remaining=cand_extend_input_len,
+                        budget=compute_limit,
+                        window=self.late_tail_window,
+                    )
+                    <= 0
+                )
+                self.chunked_req_park_reason = (
+                    "non_memory" if compute_blocked else "memory"
+                )
+                # Parked, admitting no one else into the budget it waits for.
+                self.rem_chunk_tokens = 0
+                return req
         truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
+            compute_blocked = (
+                compute_limit is not None
+                and self.floor_chunked_tokens(
+                    min(cand_extend_input_len, compute_limit), cand_extend_input_len
+                )
+                <= 0
+            )
+            self.chunked_req_park_reason = (
+                "non_memory" if compute_blocked else "memory"
+            )
             return req
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
@@ -1853,6 +2100,7 @@ class PrefillAdder:
             admitted_chunk_limit=_rem_tokens,
             cached_tokens=req.prefix_len,
         ):
+            self.chunked_req_park_reason = "memory"
             return req
         # The continuing chunk must fit. Keep reservation outside assert for -O.
         reserved = self._kv_shard_reserve_scratch(
@@ -1860,6 +2108,35 @@ class PrefillAdder:
         )
         if not reserved:
             raise RuntimeError("chunked request exceeds the sharded assembly scratch")
+        if (
+            truncated
+            and self.chunked_req_limit is not None
+            and self.chunked_req_limit < uncapped_limit
+            and self.dllm_config is None
+            and self.memory_budget.can_reclaim_chunk
+            and not self.kv_shard_granule
+            and not is_cp_sharded_padded()
+            and not request_slot_reserve
+            and not (
+                get_exec().features.enable_encoder_swa_bounded_replay
+                and encoder_swa_replay.resets_swa_window(req)
+            )
+            and envs.SGLANG_OPT_SPF_RECLAIM_CHUNK_BUDGET.get()
+        ):
+            # Fit against the pre-admission budget. After the waiting requests
+            # have run admission, only this continuation's committed tail can move.
+            self._chunked_req_uncapped_limit = self.memory_budget.fit_chunk(
+                req,
+                state_slots=self._state_slots_for_req(req),
+                extend_input_len=cand_extend_input_len,
+                max_new_tokens=self._swa_new_tokens(req),
+                chunk_limit=self.grid_continuation_limit(
+                    uncapped_limit, cand_extend_input_len
+                ),
+                chunk_align=(
+                    self.mamba_chunk_grid if self.mamba_chunk_grid > 1 else None
+                ),
+            )
         req.extend_end = req.prefix_len + new_len
         self.can_run_list.append(req)
         self._update_prefill_budget(
@@ -1896,6 +2173,69 @@ class PrefillAdder:
 
         # Return if chunked prefill not finished
         return req if truncated else None
+
+    @capacity_decision
+    def reclaim_chunked_req(self, req: Req) -> bool:
+        """Grow the resumed chunk into unused shortest-prefill reservations.
+
+        The unfinished prompt and decode already count against total KV. Charge
+        only the new immediate pages and compute. Return whether the prompt ends.
+        """
+        limit = self._chunked_req_uncapped_limit
+        if limit is None or self.rem_chunk_tokens is None:
+            return False
+        old_len = req.extend_len
+        remaining = len(req.full_untruncated_fill_ids) - req.prefix_len
+        unused = min(self.rem_chunk_tokens, self.rem_input_tokens)
+        target = min(remaining, limit, old_len + unused)
+        if target <= old_len:
+            return False
+
+        old_paged = self.ceil_paged_tokens(old_len)
+        paged_extra = self.ceil_paged_tokens(target) - old_paged
+        kv_capacity = self.memory_budget.reclaim_chunk_capacity(paged_extra)
+        if kv_capacity <= 0:
+            return False
+        if not self.exact_chunk_fill:
+            kv_capacity = min(kv_capacity, unused)
+        target = min(target, old_paged + kv_capacity // self.page_size * self.page_size)
+        align = chunk_granule(self.page_size, self.mamba_chunk_grid)
+        if target < remaining:
+            target = target // align * align
+        if _IS_HIP and PREFILL_TILE_BUDGET > 0 and len(self.can_run_list) > 1:
+            other_lens = [r.extend_len for r in self.can_run_list if r is not req]
+            metric = self._tile_admission_metric_key()
+
+            def fits_tiles(length):
+                metrics = estimate_prefill_extend_tile_metrics(
+                    [*other_lens, length], block_m=self.prefill_tile_block_m
+                )
+                return metrics[metric] <= PREFILL_TILE_BUDGET
+
+            if not fits_tiles(target):
+                target = largest_fitting_chunk(fits_tiles, target, align)
+        if self.late_tail_window:
+            # Alignment and tile limits can shorten a formerly safe chunk.
+            # Apply the CP read boundary to the actual proposed cut.
+            safe = late_tail_safe_chunk_len(
+                remaining=remaining, budget=target, window=self.late_tail_window
+            )
+            if safe < target:
+                target = safe // align * align
+        if target <= old_len:
+            return False
+
+        extra = target - old_len
+        delta_paged = self.ceil_paged_tokens(target) - old_paged
+        compute_charge = extra if self.exact_chunk_fill else delta_paged
+        req.extend_end = req.prefix_len + target
+        self.memory_budget.commit_reclaim(delta_paged)
+        self.rem_chunk_tokens -= compute_charge
+        self.rem_input_tokens -= compute_charge
+        self.log_input_tokens += extra
+        if req.retracted_stain:
+            self.reprocessed_log_input_tokens += extra
+        return target == remaining
 
     @contextmanager
     def _lock_node(self, last_node: TreeNode, *, lock_host: bool = False):
@@ -2201,6 +2541,7 @@ class PrefillAdder:
 
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
+            scratch_mark = None
             if self.kv_shard_scratch_spec is not None:
                 scratch_mark = (
                     self.kv_shard_block_bound_pages,
@@ -2211,6 +2552,12 @@ class PrefillAdder:
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
                     return AddReqResult.OTHER
+
+            def _restore_kv_shard_scratch() -> None:
+                if scratch_mark is not None:
+                    self.kv_shard_block_bound_pages, self.kv_shard_chunk_pages = (
+                        scratch_mark
+                    )
 
             if req.needs_host_load_back():
                 load_max_new = min(max_new, admission.max_new_tokens)
@@ -2252,6 +2599,7 @@ class PrefillAdder:
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )
+                        _restore_kv_shard_scratch()
                         return AddReqResult.NO_TOKEN
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
@@ -2263,6 +2611,7 @@ class PrefillAdder:
                             )
                         )
                 if loaded is None:
+                    _restore_kv_shard_scratch()
                     return AddReqResult.OTHER
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)
@@ -2309,6 +2658,7 @@ class PrefillAdder:
                         has_chunked_req=has_chunked_req,
                     )
                     if isinstance(admission, AddReqResult):
+                        _restore_kv_shard_scratch()
                         return admission
                 req.prefix_len += req.host_loaded_length
                 if self.tree_cache.load_back_is_cache_owned():
@@ -2320,9 +2670,7 @@ class PrefillAdder:
             ):
                 # No FULL was loaded (sharded trees have no aux components),
                 # so deferring here leaves no H2D without its consumer.
-                self.kv_shard_block_bound_pages, self.kv_shard_chunk_pages = (
-                    scratch_mark
-                )
+                _restore_kv_shard_scratch()
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
@@ -2523,7 +2871,7 @@ class PrefillAdder:
         Preempt running requests to serve the new request if the priority threshold is met and token count sum is verified.
         Returns True if preemption was committed, and the new request can be scheduled.
         """
-        if self.chunked_req_waits:
+        if self.chunked_req_waits or self.parked_chunk_bypass:
             # The pass admits no one while the unfinished chunked request
             # waits, so a preempted request would gain the new one nothing.
             return False

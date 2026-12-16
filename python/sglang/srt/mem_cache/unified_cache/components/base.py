@@ -275,6 +275,10 @@ class TreeComponent(ABC):
     def reset_session_state(self) -> None:
         self._session_leaves = defaultdict(set)
 
+    def on_tree_reset(self) -> None:
+        """Drop any component-private caches holding references to old tree nodes."""
+        return None
+
     def session_ref(self, node: UnifiedTreeNode) -> int:
         return node.component_data[self.component_type].session_ref
 

@@ -100,6 +100,9 @@ class PrefillBudget:
     # the slot count. State capability is independent of this conversion.
     state_slot_cost = 0
     has_state_slots = False
+    # Reclaim requires an explicit budget-specific guarantee that only immediate
+    # FULL pages change; generic allocators do not promise this.
+    can_reclaim_chunk = False
     # Request rows the admitted requests bind (`ChainPrefillBudget`); none here.
     has_request_rows = False
     pending_request_rows = 0
@@ -359,6 +362,32 @@ class PrefillBudget:
         as they decode ``max_new_tokens`` more each; pools of their own commit
         only their token rows, which `total_offset` charges."""
 
+    def reclaim_chunk_capacity(self, max_extra: int) -> int:
+        """Additional immediate tokens a committed chunked continuation may absorb now."""
+        if not self.can_reclaim_chunk:
+            return 0
+        return max(0, min(max_extra, int(self.remaining_current)))
+
+    def commit_reclaim(self, extra_paged: int) -> None:
+        """Record immediate KV pages shifted from a committed tail into this pass."""
+        self.current_offset += extra_paged
+
+    def reserve_safety_margin(self, margin_tokens: int) -> None:
+        """Reserve temporary headroom for this pass without admitting a request."""
+        if margin_tokens <= 0:
+            return
+        margin = self.ceil_paged_tokens(margin_tokens)
+        self.total_offset += margin
+        self.current_offset += margin
+
+    def release_safety_margin(self, margin_tokens: int) -> None:
+        """Roll back a margin reserved by ``reserve_safety_margin``."""
+        if margin_tokens <= 0:
+            return
+        margin = self.ceil_paged_tokens(margin_tokens)
+        self.total_offset -= margin
+        self.current_offset -= margin
+
 
 class SWAPrefillBudget(PrefillBudget):
     """Separate FULL/SWA partitions, including per-request SWA rings."""
@@ -367,6 +396,8 @@ class SWAPrefillBudget(PrefillBudget):
         super().__init__(*args, **kwargs)
         self.all_swa = all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
+        # With a fixed ring only the committed FULL tail grows this pass.
+        self.can_reclaim_chunk = self.req_ring and not self.all_swa
 
     def _window_evictable(self) -> int:
         """Evictable tokens of the static pools' one window."""
@@ -605,6 +636,20 @@ class SWAPrefillBudget(PrefillBudget):
             if self.all_swa:
                 self.total_offset += window_rest
 
+    def reserve_safety_margin(self, margin_tokens: int) -> None:
+        if margin_tokens <= 0:
+            return
+        super().reserve_safety_margin(margin_tokens)
+        if not self.req_ring:
+            self.swa_offset += self.ceil_paged_tokens(margin_tokens)
+
+    def release_safety_margin(self, margin_tokens: int) -> None:
+        if margin_tokens <= 0:
+            return
+        super().release_safety_margin(margin_tokens)
+        if not self.req_ring:
+            self.swa_offset -= self.ceil_paged_tokens(margin_tokens)
+
 
 class ChainPrefillBudget(PrefillBudget):
     """The prefill budget of every unified chain: one admission rule.
@@ -640,6 +685,7 @@ class ChainPrefillBudget(PrefillBudget):
             (name, tree_cache.window_retain_size(name))
             for name in allocator.window_pool_names()
         )
+        self.can_reclaim_chunk = not self.windows
         # When the scheduler retires window rows (`window_retirement`).
         self.retirement = window_retirement(
             shares_prefixes=tree_cache.supports_prefix_sharing()
@@ -1328,6 +1374,39 @@ class ChainPrefillBudget(PrefillBudget):
             )
             for name, _ in self.windows
         }
+
+    def reserve_safety_margin(self, margin_tokens: int) -> None:
+        if margin_tokens <= 0:
+            return
+        margin = self.ceil_paged_tokens(margin_tokens)
+        self.total_offset += margin
+        self.current_offset += margin
+        for name, _ in self.windows:
+            self.window_offsets[name] += margin
+            self.window_current_offsets[name] += margin
+
+    def release_safety_margin(self, margin_tokens: int) -> None:
+        if margin_tokens <= 0:
+            return
+        margin = self.ceil_paged_tokens(margin_tokens)
+        self.total_offset -= margin
+        self.current_offset -= margin
+        for name, _ in self.windows:
+            self.window_offsets[name] -= margin
+            self.window_current_offsets[name] -= margin
+
+    def reclaim_chunk_capacity(self, max_extra: int) -> int:
+        if not self.can_reclaim_chunk or max_extra <= 0:
+            return 0
+        # Only the additional FULL pages move into this pass. Its existing
+        # reservation already accounts for the continuation's rounding page.
+        return self._one_memory_state(
+            self.largest_block_tokens,
+            max_extra,
+            prefix_tokens=0,
+            granule=self.page_size,
+            now=True,
+        )
 
     def _load_back_demand(
         self,

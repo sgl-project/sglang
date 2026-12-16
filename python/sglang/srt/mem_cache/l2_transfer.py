@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from contextlib import contextmanager
 from functools import cache
 from typing import Any, Callable, NamedTuple, Optional
@@ -183,14 +184,9 @@ class L2TransferEngine:
             (id(self), transfer_key) if own_stream else (id(self), transfer_key, stream)
         )
         try:
-            with device_module.stream(index_stream):
-                # Index preparation can read producer-owned device indices. On its
-                # own stream, a host read of them waits only for their producer,
-                # never for copies queued earlier on the transfer stream.
-                start_event.wait(index_stream)
-                prepared = self._prepare_transfers(transfers)
-                prepared_event = device_module.Event()
-                prepared_event.record()
+            prepared, prepared_event = self._prepare_on_stream(
+                transfers, index_stream, start_event
+            )
             with device_module.stream(stream):
                 prepared_event.wait(stream)
                 ack_start.record()
@@ -207,6 +203,16 @@ class L2TransferEngine:
                 domain.release_layout(
                     ack_finish if finish_recorded else None, layout_key
                 )
+
+    def _prepare_on_stream(self, transfers, index_stream, start_event):
+        # Resolve producer-owned indices before any layer copy. Keep a host read
+        # of device indices off the transfer stream's already queued copies.
+        with device_module.stream(index_stream):
+            start_event.wait(index_stream)
+            prepared = self._prepare_transfers(transfers)
+            prepared_event = device_module.Event()
+            prepared_event.record()
+        return prepared, prepared_event
 
     def submit_device_to_host(
         self, transfers: list[L2Transfer], after_stream=None
@@ -249,34 +255,56 @@ class L2TransferEngine:
             transfers,
             completion,
         ):
-            primary = transfers[0] if transfers else None
-            delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
-            for layer_id in range(transfer_layer_id_max):
-                if delay_cycles:
-                    torch.cuda._sleep(delay_cycles)
-                for transfer in transfers:
-                    local_layer_id = (
-                        transfer.layer_mapper(layer_id)
-                        if transfer.layer_mapper is not None
-                        else layer_id
-                    )
-                    if local_layer_id is None or (
-                        transfer is not primary
-                        and transfer.layer_mapper is None
-                        and layer_id >= transfer.host_pool.layer_num
-                    ):
-                        continue
-                    transfer.host_pool.load_to_device_per_layer_physical(
-                        transfer.device_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        local_layer_id,
-                        self.io_backend,
-                        is_draft=transfer.is_draft,
-                    )
-                if on_layer_done is not None:
-                    on_layer_done(layer_id)
+            self._load_layers(
+                transfers,
+                range(transfer_layer_id_max),
+                on_layer_done,
+                envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get(),
+            )
         return completion
+
+    def begin_host_to_device(
+        self,
+        transfers: list[L2Transfer],
+        *,
+        transfer_layer_id_max: int,
+        start_event=None,
+        on_layer_done=None,
+    ) -> LayerwiseHostToDevice:
+        """Prepare a load on the H2D stream. Finish it before using its ack."""
+        if shared_host_layout_domains(t.host_pool for t in transfers):
+            raise ValueError("A shared host layout requires eager transfer submission")
+        return LayerwiseHostToDevice(
+            self, transfers, transfer_layer_id_max, start_event, on_layer_done
+        )
+
+    def _load_layers(self, transfers, layer_ids, on_layer_done, delay_cycles):
+        primary = transfers[0] if transfers else None
+        for layer_id in layer_ids:
+            if delay_cycles:
+                torch.cuda._sleep(delay_cycles)
+            for transfer in transfers:
+                local_layer_id = (
+                    transfer.layer_mapper(layer_id)
+                    if transfer.layer_mapper is not None
+                    else layer_id
+                )
+                if local_layer_id is None or (
+                    transfer is not primary
+                    and transfer.layer_mapper is None
+                    and layer_id >= transfer.host_pool.layer_num
+                ):
+                    continue
+                transfer.host_pool.load_to_device_per_layer_physical(
+                    transfer.device_pool,
+                    transfer.host_indices,
+                    transfer.device_indices,
+                    local_layer_id,
+                    self.io_backend,
+                    is_draft=transfer.is_draft,
+                )
+            if on_layer_done is not None:
+                on_layer_done(layer_id)
 
     @staticmethod
     def _start_event(start_event):
@@ -297,3 +325,77 @@ class L2TransferEngine:
                 indices.is_cuda or indices.device.type == "xpu"
             ):
                 indices.record_stream(stream)
+
+
+class LayerwiseHostToDevice:
+    """An H2D load whose forward and scheduler can enqueue successive layers."""
+
+    def __init__(self, engine, transfers, num_layers, start_event, on_layer_done):
+        self._engine = engine
+        self._transfers = transfers
+        self._num_layers = num_layers
+        self._on_layer_done = on_layer_done
+        self._next_layer = 0
+        self._lock = threading.Lock()
+        self._failure = None
+        self._delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
+        self._stream = (
+            device_module.current_stream()
+            if engine._h2d_on_current_stream
+            else engine.host_to_device_stream
+        )
+        self._index_stream = (
+            self._stream if engine._h2d_on_current_stream else engine.index_stream
+        )
+        self.start_event, self._finish_event, self.timing_enabled = (
+            make_timing_event_pair()
+        )
+        try:
+            self._prepared, prepared_event = engine._prepare_on_stream(
+                transfers, self._index_stream, engine._start_event(start_event)
+            )
+            with device_module.stream(self._stream):
+                prepared_event.wait(self._stream)
+                self.start_event.record()
+        except Exception:
+            self._index_stream.synchronize()
+            self._stream.synchronize()
+            raise
+
+    @property
+    def finished(self) -> bool:
+        return self._transfers is None
+
+    def advance(self, num_layers: int) -> None:
+        """Enqueue all layers below the exclusive bound, at most once."""
+        with self._lock:
+            if self._failure is not None:
+                raise RuntimeError("HiCache load submission failed") from self._failure
+            stop = min(num_layers, self._num_layers)
+            if self.finished or (stop <= self._next_layer and stop < self._num_layers):
+                return
+            try:
+                with device_module.stream(self._stream):
+                    self._engine._load_layers(
+                        self._prepared,
+                        range(self._next_layer, stop),
+                        self._on_layer_done,
+                        self._delay_cycles,
+                    )
+                    self._next_layer = stop
+                    if stop == self._num_layers:
+                        self._finish_event.record()
+                        self._engine._record_stream(
+                            self._transfers + self._prepared, self._stream
+                        )
+                        self._transfers = self._prepared = None
+            except Exception as exc:
+                # An unrecorded finish event cannot acknowledge a failed copy.
+                self._failure = exc
+                self._stream.synchronize()
+                raise
+
+    def finish_submission(self):
+        """Enqueue the remaining layers and return the recorded completion event."""
+        self.advance(self._num_layers)
+        return self._finish_event

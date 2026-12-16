@@ -2410,6 +2410,23 @@ class Envs:
     SGLANG_OPT_DSV41_INDEPENDENT_SMALL_K_PARTITION = EnvBool(False)
     SGLANG_OPT_DSV41_CHAIN_RENORM_GRAPH_MAX_BS = EnvInt(16)
     SGLANG_OPT_DSV41_MIXED_SPARSE_ACCEPT_GRAPH = EnvBool(False)
+    SGLANG_OPT_DSV41_DECODE_ASYNC_PREALLOC_META = EnvBool(False)
+    SGLANG_OPT_DSV41_DECODE_ASYNC_PREP = EnvBool(False)
+    SGLANG_OPT_DSV41_FAST_REQ_BROADCAST = EnvBool(False)
+    SGLANG_OPT_DSV41_PARKED_CHUNK_BYPASS = EnvBool(False)
+    SGLANG_OPT_DSV41_PREALLOC_KV_ALLOC_EXTEND = EnvBool(False)
+    SGLANG_OPT_DSV41_PREFILL_ASYNC_PREP = EnvBool(False)
+    SGLANG_OPT_DSV41_PREFILL_BATCH_POLL_HEALTH = EnvBool(False)
+    SGLANG_OPT_DSV41_PREFILL_DEFER_WAR_BARRIER = EnvBool(False)
+    SGLANG_OPT_DSV41_PREFILL_DEPTH2_INTAKE = EnvBool(False)
+    SGLANG_OPT_DSV41_PREFILL_DEPTH2_INTAKE_SAFE = EnvBool(False)
+    SGLANG_OPT_DSV41_PREFILL_FAST_FAKE_SEND = EnvBool(False)
+    SGLANG_OPT_DSV41_PREFILL_HOST_METADATA_WRITE = EnvBool(False)
+    SGLANG_OPT_DSV41_RUST_TREECORE_BOUNDED_REPLAY = EnvBool(False)
+    SGLANG_OPT_DSV41_SCOPED_WAITING_BOOTSTRAP_POLL = EnvBool(False)
+    SGLANG_OPT_HICACHE_ON_DEMAND_LOAD = EnvBool(False)
+    SGLANG_OPT_SPF_RECLAIM_CHUNK_BUDGET = EnvBool(False)
+    SGLANG_OPT_SWA_WINDOW_EVICTION = EnvBool(False)
 
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
@@ -3033,6 +3050,9 @@ class Envs:
     SGLANG_OPT_DSV41_DECODE_MICRO_HYGIENE = EnvBool(False)
     # Humming SM90 SASS-scheduled MoE kernel overlay (bitwise exact on H20 / H20-3e)
     SGLANG_OPT_DSV41_H20_HUMMING_SURGEON_V25 = EnvBool(False)
+
+    # DeepSeek-V4.1 decode DP/SPS/live-row optimizations (default OFF)
+    SGLANG_OPT_DP_SPARSE_TIGHT_BALANCE = EnvBool(False)
     # Skip completely padded LM-head swap-AB tiles (t0 >= live_num_tokens) inside
     # captured decode CUDA graphs using the runner-staged GPU scalar. Requires
     # SGLANG_OPT_DSV41_SWAPAB_SKIP_EMPTY_TILES=1 to stage the scalar.

@@ -28,6 +28,25 @@ def get_alloc_page_size() -> int:
     return get_schedule().page_size * get_parallel().attn_dcp_size
 
 
+def get_speculative_context_headroom() -> int:
+    """Position-table headroom for DSPARK's fixed-width verify and overlap.
+
+    The next verify can run before the CPU processes the previous step's
+    length stop. Reserve both windows even when overlap/graphs are disabled,
+    so request admission has the same bound in every process and execution mode.
+    Other algorithms retain their existing context limits.
+    """
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    if not SpeculativeAlgorithm.from_string(
+        get_spec().speculative_algorithm
+    ).is_dspark():
+        return 0
+    verify_width = max_speculative_num_draft_tokens()
+    assert verify_width is not None and verify_width >= 2
+    return 2 * verify_width
+
+
 def get_decode_ahead() -> int:
     """Tokens a decode allocation runs ahead of kv_committed_len, before page
     rounding: one for a non-speculative step, twice one step's write for a

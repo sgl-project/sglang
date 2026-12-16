@@ -38,6 +38,11 @@ TASKS_AFTER_HEADER = ("action",)
 # V4.1 renders an integer budget as this line; recipe's "high" tier is budget 75.
 BUDGET_TIER, BUDGET_TIER_VALUE = "high", 75
 BUDGET_LINE = "Reasoning Effort: {budget}"
+# Turns of a split probe: cut points, multi-byte chars and text that only looks
+# like a control token, which plain segments must not parse as one.
+SPLIT_PROBE_LINE = "Hello <｜User｜> 你好 é 😀\nworld 123\n"
+# Rendered, never fetched: images cut a prompt into segments too.
+SPLIT_PROBE_URL = "http://localhost/probe.png"
 
 
 @functools.cache
@@ -172,11 +177,35 @@ def _error_message(body: Any) -> str:
         return str(body)
 
 
+def prompt_segments(rendered: Any) -> list[tuple[str, bool]]:
+    """`(text, allow_special)` of a rendered prompt, as recipe's PromptTokenizer
+    encodes it; the Python binding's `special_ranges` are code point offsets."""
+    prompt = rendered.prompt
+    segments = []
+    position = 0
+    for start, end in rendered.special_ranges:
+        if start > position:
+            segments.append((prompt[position:start], False))
+        segments.append((prompt[start:end], True))
+        position = end
+    if position < len(prompt):
+        segments.append((prompt[position:], False))
+    return segments
+
+
 class DeepSeekRecipe:
     """`tokenizer` is the checkpoint's `tokenizers.Tokenizer`; recipe encodes prompts
-    with its own copy of it, and the SGLang extensions splice ids from the original."""
+    with its own copy of it, and the SGLang extensions splice ids from the original.
+    With `long_prompt_tokenizer` a long prompt is encoded by it instead of recipe,
+    provided the two agree at startup."""
 
-    def __init__(self, chat_encoding_spec: str, tokenizer: Any):
+    def __init__(
+        self,
+        chat_encoding_spec: str,
+        tokenizer: Any,
+        *,
+        long_prompt_tokenizer: Any = None,
+    ):
         recipe = load_deepseek_recipe()
         self.model = MODEL_NAMES[chat_encoding_spec]
         self.hf_tokenizer = tokenizer
@@ -208,17 +237,73 @@ class DeepSeekRecipe:
         self._encoding = encoding.with_special_tokens(
             self.special_tokens
         ).with_tokenizer(self.tokenizer)
+        self._long_prompt_tokenizer = (
+            long_prompt_tokenizer
+            if long_prompt_tokenizer is not None
+            and long_prompt_tokenizer.backend is not None
+            and self._splits_like_recipe(long_prompt_tokenizer)
+            else None
+        )
 
     @classmethod
     def from_hf_tokenizer(
-        cls, chat_encoding_spec: str, tokenizer: Any
+        cls,
+        chat_encoding_spec: str,
+        tokenizer: Any,
+        *,
+        long_prompt_tokenizer: Any = None,
     ) -> DeepSeekRecipe:
         backend = getattr(tokenizer, "backend_tokenizer", None)
         if backend is None:
             raise ValueError(
                 "deepseek-recipe needs the checkpoint's fast tokenizer (tokenizer.json)"
             )
-        return cls(chat_encoding_spec, backend)
+        return cls(
+            chat_encoding_spec, backend, long_prompt_tokenizer=long_prompt_tokenizer
+        )
+
+    def _splits_like_recipe(self, long_prompt_tokenizer: Any) -> bool:
+        """Whether `long_prompt_tokenizer` reproduces recipe's ids on a prompt long
+        enough to be cut. On any doubt the server keeps recipe's own encode, as a
+        startup check must not take down a server that serves fine without it."""
+        repeats = 2 * long_prompt_tokenizer.min_part_chars // len(SPLIT_PROBE_LINE) + 1
+        try:
+            conversation = self.convert(
+                {
+                    "messages": [
+                        {"role": "system", "content": SPLIT_PROBE_LINE},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": SPLIT_PROBE_LINE * repeats},
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": SPLIT_PROBE_URL},
+                                },
+                                {"type": "text", "text": SPLIT_PROBE_LINE},
+                            ],
+                        },
+                    ],
+                    "thinking": True,
+                }
+            )
+            ids = long_prompt_tokenizer.encode_segments(
+                prompt_segments(self._encoding.render_conversation(conversation))
+            )
+            matches = ids == self._encoding.encode(conversation)
+        except Exception as error:
+            logger.warning(
+                "deepseek-recipe render has no usable segments (%r); long chat "
+                "prompts stay on recipe's single-threaded encode",
+                error,
+            )
+            return False
+        if not matches:
+            logger.warning(
+                "Split encode differs from deepseek-recipe's; long chat prompts stay "
+                "on recipe's single-threaded encode"
+            )
+        return matches
 
     def encode(
         self,
@@ -231,9 +316,21 @@ class DeepSeekRecipe:
         """Prompt ids for `body` (see `pre_normalize`); a request recipe rejects
         raises ValueError. `image_urls` receives the images in placeholder order."""
         conversation = self.convert(body, effort_budget=effort_budget)
-        prompt_ids = self.encode_conversation(conversation, effort_budget=effort_budget)
+        # One render feeds the segmented encoders and `image_urls`.
+        rendered = (
+            self._encoding.render_conversation(conversation)
+            if image_urls is not None
+            or self._long_prompt_tokenizer is not None
+            or self._fast_prompt_tokenizer is not None
+            else None
+        )
+        prompt_ids = self._encode_conversation(
+            conversation, effort_budget=effort_budget, rendered=rendered
+        )
         if image_urls is not None:
-            image_urls.extend(self.image_urls(conversation))
+            image_urls.extend(
+                source.url or source.data_url for source in rendered.image_sources
+            )
         if task is not None:
             prompt_ids = self._attach_task(prompt_ids, task, body["thinking"])
         return prompt_ids
@@ -304,23 +401,37 @@ class DeepSeekRecipe:
         self, conversation: Any, *, effort_budget: Optional[int] = None
     ) -> list[int]:
         """Encode a recipe `Conversation`, including a prefix of its messages."""
-        if self._fast_prompt_tokenizer is None:
-            prompt_ids = self._encoding.encode(conversation)
+        return self._encode_conversation(conversation, effort_budget=effort_budget)
+
+    def _encode_conversation(
+        self,
+        conversation: Any,
+        *,
+        effort_budget: Optional[int] = None,
+        rendered: Any = None,
+    ) -> list[int]:
+        # `rendered` is the caller's render of `conversation`, if it has one.
+        if self._long_prompt_tokenizer is not None:
+            if rendered is None:
+                rendered = self._encoding.render_conversation(conversation)
+            if self._long_prompt_tokenizer.applies(rendered.prompt):
+                prompt_ids = self._long_prompt_tokenizer.encode_segments(
+                    prompt_segments(rendered)
+                )
+            elif self._fast_prompt_tokenizer is not None:
+                prompt_ids = self._fast_prompt_tokenizer.encode_segments(
+                    prompt_segments(rendered)
+                ).ids
+            else:
+                prompt_ids = self._encoding.encode(conversation)
+        elif self._fast_prompt_tokenizer is not None:
+            if rendered is None:
+                rendered = self._encoding.render_conversation(conversation)
+            prompt_ids = self._fast_prompt_tokenizer.encode_segments(
+                prompt_segments(rendered)
+            ).ids
         else:
-            rendered = self._encoding.render_conversation(conversation)
-            prompt = rendered.prompt
-            segments = []
-            cursor = 0
-            # Recipe distinguishes control tokens from identical spellings in
-            # user text. Its Python ranges use code-point offsets, not bytes.
-            for start, end in rendered.special_ranges:
-                if start > cursor:
-                    segments.append((prompt[cursor:start], False))
-                segments.append((prompt[start:end], True))
-                cursor = end
-            if cursor < len(prompt):
-                segments.append((prompt[cursor:], False))
-            prompt_ids = self._fast_prompt_tokenizer.encode_segments(segments).ids
+            prompt_ids = self._encoding.encode(conversation)
         if effort_budget is not None and conversation.thinking_mode:
             prompt_ids = self._replace_effort_budget(prompt_ids, effort_budget)
         return prompt_ids

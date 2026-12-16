@@ -91,6 +91,12 @@ inline void copy_page_first_pages_fallback(
     cudaStream_t stream) {
   using namespace host;
 
+#ifdef USE_ROCM
+  constexpr auto kInvalidValue = hipErrorInvalidValue;
+#else
+  constexpr auto kInvalidValue = cudaErrorInvalidValue;
+#endif
+
   RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
   for (const auto tensor_id : irange(src_ptrs.size())) {
     RuntimeCheck(
@@ -107,8 +113,20 @@ inline void copy_page_first_pages_fallback(
                             static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
-      RuntimeDeviceCheck(cudaMemcpyAsync(
-          dst_ptr, src_ptr, src_page_bytes * static_cast<size_t>(run_pages), cudaMemcpyDeviceToHost, stream));
+      const auto err = cudaMemcpyAsync(
+          dst_ptr, src_ptr, src_page_bytes * static_cast<size_t>(run_pages), cudaMemcpyDeviceToHost, stream);
+      if (err == kInvalidValue && run_pages > 1) {
+        // Adjacent pages can belong to separate host registrations. The allocator
+        // aligns registration boundaries to individual pages, so each page is safe.
+        (void)cudaGetLastError();
+        for (const auto page : irange(run_pages)) {
+          const size_t offset = page * src_page_bytes;
+          RuntimeDeviceCheck(
+              cudaMemcpyAsync(dst_ptr + offset, src_ptr + offset, src_page_bytes, cudaMemcpyDeviceToHost, stream));
+        }
+      } else {
+        RuntimeDeviceCheck(err);
+      }
     });
   }
 }
@@ -121,6 +139,9 @@ inline bool try_copy_page_first_pages_batch(
     int64_t page_size,
     int device_id,
     cudaStream_t stream) {
+  if (num_pages <= 0) {
+    return true;
+  }
 #if defined(USE_ROCM) && defined(HIP_VERSION) && HIP_VERSION >= 70100000
   host::RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
   auto copy_fn = get_hip_memcpy_batch_async();
@@ -178,6 +199,17 @@ inline bool try_copy_page_first_pages_batch(
     (void)hipGetLastError();
     return false;
   }
+  if (err == hipErrorInvalidValue && fail_idx < batch_sizes.size()) {
+    // All tensors use the same page runs. Retry only when the rejected copy
+    // merged pages. Previously submitted copies read the same staging on this stream.
+    const size_t runs_per_tensor = batch_sizes.size() / src_ptrs.size();
+    const auto& src = src_ptrs[fail_idx / runs_per_tensor];
+    const size_t page_bytes = page_size * src.stride(0) * host::dtype_bytes(src.dtype());
+    if (batch_sizes[fail_idx] > page_bytes) {
+      (void)hipGetLastError();
+      return false;
+    }
+  }
   host::RuntimeCheck(
       err == hipSuccess, "hipMemcpyBatchAsync failed. failIdx=", fail_idx, " error=", hipGetErrorString(err));
   return true;
@@ -209,7 +241,7 @@ inline bool try_copy_page_first_pages_batch(
   batch_dsts.reserve(num_copies);
   batch_sizes.reserve(num_copies);
 
-  size_t first_page_bytes = 0;
+  size_t max_run_bytes = 0;
   for (const auto tensor_id : host::irange(src_ptrs.size())) {
     host::RuntimeCheck(
         src_ptrs[tensor_id].dtype() == dst_ptrs[tensor_id].dtype(),
@@ -220,24 +252,25 @@ inline bool try_copy_page_first_pages_batch(
     const size_t src_page_bytes = static_cast<size_t>(page_size * src_stride0 * elem_size);
     const size_t dst_page_bytes = static_cast<size_t>(page_size * dst_stride0 * elem_size);
     host::RuntimeCheck(src_page_bytes == dst_page_bytes, "Source and destination page spans must match");
-    if (tensor_id == 0) {
-      first_page_bytes = src_page_bytes;
-    }
     for_each_contiguous_page_run(dst_indices_ptr, num_pages, page_size, [&](int64_t page_offset, int64_t run_pages) {
       char* src_ptr = static_cast<char*>(src_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(page_offset * page_size * src_stride0 * elem_size);
       char* dst_ptr = static_cast<char*>(dst_ptrs[tensor_id].data_ptr()) +
                       static_cast<size_t>(dst_indices_ptr[page_offset * page_size] * dst_stride0 * elem_size);
+      const size_t run_bytes = src_page_bytes * static_cast<size_t>(run_pages);
+      if (run_bytes > max_run_bytes) {
+        max_run_bytes = run_bytes;
+      }
       batch_srcs.push_back(src_ptr);
       batch_dsts.push_back(dst_ptr);
-      batch_sizes.push_back(src_page_bytes * static_cast<size_t>(run_pages));
+      batch_sizes.push_back(run_bytes);
     });
   }
-  if (first_page_bytes < kLargeCopyThresholdBytes) {
+  if (batch_sizes.size() <= 1 || max_run_bytes < kLargeCopyThresholdBytes) {
     return false;
   }
 
-  std::vector<size_t> attrs_idxs(1, 0);
+  size_t attrs_idx = 0;
   cudaMemcpyAttributes attrs{};
   attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
   attrs.srcLocHint.type = cudaMemLocationTypeDevice;
@@ -253,7 +286,7 @@ inline bool try_copy_page_first_pages_batch(
       batch_sizes.data(),
       batch_sizes.size(),
       &attrs,
-      attrs_idxs.data(),
+      &attrs_idx,
       1,
       stream);
   if (err == cudaErrorNotSupported || err == cudaErrorCallRequiresNewerDriver || err == cudaErrorInvalidValue) {
@@ -347,6 +380,9 @@ struct HiCacheStagedWriteBackKernel {
         .page_size = static_cast<uint32_t>(page_size),
     };
     const auto device = device_.unwrap();
+    if (P.unwrap() == 0) {
+      return;
+    }
     const auto use_int32 = indices_dtype.unwrap().bits == 32;
     launch_hicache_relayout_kernel<kElementSize, kIsMLA>(params, P.unwrap(), N.unwrap(), page_size, use_int32, device);
 

@@ -3763,10 +3763,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             return True
         room_to_be_aborted = notification.room
 
-        room_active = (
-            room_to_be_aborted in self.request_status
-            and self.check_status(room_to_be_aborted) != KVPoll.Success
-        )
+        # One read: the scheduler thread may pop the room at any moment.
+        room_status = self.request_status.get(room_to_be_aborted)
+        room_active = room_status is not None and room_status != KVPoll.Success
         if room_active:
             self._mark_aborted_by_decode(room_to_be_aborted)
             logger.debug(
@@ -3844,19 +3843,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     logger.debug(f"Register KVArgs from {agent_name} successfully")
                     continue
-                room = int(room)
-                if room not in self.transfer_infos:
-                    self.transfer_infos[room] = {}
-                self.transfer_infos[room][agent_name] = TransferInfo.from_zmq(
-                    waiting_req_bytes
+                self._accept_decode_registration(
+                    peer_key=agent_name,
+                    transfer_info=TransferInfo.from_zmq(waiting_req_bytes),
                 )
-                required_dst_info_num = self.transfer_infos[room][
-                    agent_name
-                ].required_dst_info_num
-                logger.debug(f"got info {room=} {agent_name=} {required_dst_info_num=}")
-                if len(self.transfer_infos[room]) == required_dst_info_num:
-                    logger.debug(f"{room=} is bootstrapped")
-                    self._on_transfer_info_ready(room)
 
         def bootstrap_thread_guarded():
             try:

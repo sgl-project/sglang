@@ -307,11 +307,37 @@ def restrict_zmq_peers(context: zmq.Context, socket: zmq.Socket) -> None:
     socket.zap_domain = b"sglang"
 
 
+ZMQ_TCP_KEEPALIVE_IDLE_S = 30
+ZMQ_TCP_KEEPALIVE_INTVL_S = 5
+ZMQ_TCP_KEEPALIVE_CNT = 3
+
+
+def configure_zmq_tcp_keepalive(
+    sock: zmq.Socket,
+    *,
+    idle: int = ZMQ_TCP_KEEPALIVE_IDLE_S,
+    intvl: int = ZMQ_TCP_KEEPALIVE_INTVL_S,
+    cnt: int = ZMQ_TCP_KEEPALIVE_CNT,
+) -> None:
+    """Enable TCP keepalive on a ZMQ TCP socket before connect()/bind().
+
+    Prevents middleboxes (conntrack/SLB/firewalls) from silently evicting
+    idle persistent ZMQ connections and detects dead peers within
+    ``idle + intvl * cnt`` seconds.
+    """
+    sock.setsockopt(zmq.TCP_KEEPALIVE, 1)
+    sock.setsockopt(zmq.TCP_KEEPALIVE_IDLE, idle)
+    sock.setsockopt(zmq.TCP_KEEPALIVE_INTVL, intvl)
+    sock.setsockopt(zmq.TCP_KEEPALIVE_CNT, cnt)
+
+
 def get_zmq_socket_on_host(
     context: zmq.Context,
     socket_type: zmq.SocketType,
     host: Optional[str] = None,
     restrict_peers: bool = False,
+    *,
+    tcp_keepalive: bool = False,
 ) -> Tuple[int, zmq.Socket]:
     """Create and configure a ZeroMQ socket.
 
@@ -324,12 +350,16 @@ def get_zmq_socket_on_host(
             cross-machine reachability must pass an explicit host.
         restrict_peers: Apply `restrict_zmq_peers`. Off by default because
             disaggregation sockets accept peers from other jobs.
+        tcp_keepalive: Enable TCP keepalive before ``bind()`` so accepted
+            persistent connections stay alive across idle middlebox timeouts.
 
     Returns:
         Tuple of (port, socket) where port is the randomly assigned TCP port.
     """
     socket = context.socket(socket_type)
     config_socket(socket, socket_type)
+    if tcp_keepalive:
+        configure_zmq_tcp_keepalive(socket)
     if restrict_peers:
         restrict_zmq_peers(context, socket)
     if host is None:

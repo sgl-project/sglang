@@ -16,10 +16,12 @@
 import faulthandler
 import logging
 import multiprocessing as mp
+import os
 import signal
 import threading
 import time
 import traceback
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -29,6 +31,7 @@ import psutil
 import setproctitle
 import zmq
 
+from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.elastic_ep.topology import (
     attn_replica_size,
     physical_ep_rank_to_dp_rank,
@@ -37,6 +40,11 @@ from sglang.srt.elastic_ep.topology import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
+from sglang.srt.layers.dsv41_sm90 import (
+    dsv41_sm90_on,
+    dsv41_sm90_role,
+    initialize_dsv41_sm90,
+)
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
@@ -54,7 +62,10 @@ from sglang.srt.managers.io_struct import (
     unwrap_from_pickle,
     wrap_as_pickle,
 )
-from sglang.srt.managers.load_snapshot import create_load_snapshot_reader
+from sglang.srt.managers.load_snapshot import (
+    create_load_snapshot_reader,
+    sparse_cost_balance_requested,
+)
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import run_scheduler_process
 from sglang.srt.managers.utils import is_health_check_generate_req
@@ -65,6 +76,7 @@ from sglang.srt.observability.startup_time import aggregate_scheduler_startup_ti
 from sglang.srt.observability.trace import process_tracing_init, trace_set_thread_info
 from sglang.srt.plugins import load_plugins
 from sglang.srt.runtime_context import (
+    get_context,
     get_device,
     get_disagg,
     get_exec,
@@ -126,12 +138,338 @@ class LoadBalanceMethod(Enum):
             raise ValueError(f"Invalid load balance method: {method}") from exc
 
 
+def dsv41_counts_in_flight(
+    *, load_balance_method: LoadBalanceMethod, elastic_dp: bool
+) -> bool:
+    """DeepSeek-V4.1 decode: a burst outruns the 20 ms snapshot refresh and stacks
+    onto the ranks a stale snapshot shows lightest, past their cap."""
+    return (
+        dsv41_sm90_on("runtime")
+        and dsv41_sm90_role() in ("decode", "mix")
+        # Only these methods refresh from snapshots, which retire the counted sends.
+        and load_balance_method
+        in (LoadBalanceMethod.TOTAL_REQUESTS, LoadBalanceMethod.TOTAL_TOKENS)
+        # The budget covers fixed launch ranks only; elastic EP can also drain
+        # and redirect slots after DPBudget.dispatch() has counted the send.
+        and not elastic_dp
+        and (
+            not get_context().is_config_namespace_published("exec")
+            or get_exec().moe.elastic_ep_backend is None
+        )
+    )
+
+
+def _estimated_tokens(req: Req) -> int:
+    if req.input_ids is not None:
+        return len(req.input_ids)
+    embeds = getattr(req, "input_embeds", None)
+    return len(embeds) if embeds is not None else 0
+
+
 class DPBudget:
-    def __init__(self, num_dp_ranks: int):
+    # One extra padded request slot costs every rank its dense projections and
+    # shared expert for that row; the busiest rank's KV tokens drive FlashMLA and
+    # the indexer. Priced off the H20 decode trace: ~3.65 ms/cycle of attention at
+    # ~650K KV tokens/rank is ~5.6 ns/token, against ~0.09 ms/cycle for a dense
+    # row. Rough, and the only knob that trades the two off -- re-tune per rig.
+    KV_SLOT_TOKENS_DEFAULT = 16384
+    # KV tokens that cost one request slot under sparse MLA, whose kernel reads a
+    # fixed 512 compressed positions plus a 128 window per request, so only the FP4
+    # indexer scales with KV. Picked from the H20 DP8 decode trace; re-tune per rig.
+    SPARSE_KV_EQUIV_TOKENS_DEFAULT = 262144
+    # Tighter DP8 sparse-MLA balance (SGLANG_OPT_DP_SPARSE_TIGHT_BALANCE): raise KV
+    # equivalence to 1M tokens and weight waiting conservatively so KV skew cannot
+    # widen active (running + in-flight) spread across DP ranks.
+    SPARSE_TIGHT_KV_EQUIV_TOKENS_DEFAULT = 1_048_576
+    SPARSE_TIGHT_WAITING_WEIGHT_DEFAULT = 0.35
+
+    @staticmethod
+    def _env_flag(name: str) -> bool:
+        return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+    @staticmethod
+    def _env_int(name: str, default: int, *, minimum: int) -> int:
+        raw = os.environ.get(name, "").strip()
+        try:
+            value = int(raw) if raw else default
+        except ValueError:
+            value = default
+        return max(minimum, value)
+
+    @staticmethod
+    def _env_float(name: str, default: float, *, minimum: float) -> float:
+        raw = os.environ.get(name, "").strip()
+        try:
+            value = float(raw) if raw else default
+        except ValueError:
+            value = default
+        # NaN fails both comparisons.
+        if not (float("-inf") < value < float("inf")):
+            value = default
+        return max(minimum, value)
+
+    @staticmethod
+    def select_sparse_cost_rank(
+        *,
+        ranks,
+        running,
+        waiting,
+        in_flight_counts,
+        total_tokens,
+        estimated_tokens: int,
+        req_slack: int,
+        kv_equiv_tokens: int,
+        slot_penalty: float = 2.5,
+        waiting_weight: float = 0.75,
+        tight_balance: bool = False,
+    ) -> int:
+        """The rank whose marginal decode-step cost is lowest, priced in request slots.
+
+        Sparse MLA costs a step per request slot whatever the context length, so the
+        count leads and KV tokens only add ``1 / kv_equiv_tokens`` of a slot each.
+        A waiting request (prealloc, transfer) counts in full toward admission and
+        the committed ceiling, and at ``waiting_weight`` toward the step cost.
+
+        When ``tight_balance`` is enabled, admission filters on active requests
+        (``running + in_flight``) within ``req_slack`` of ``min_active`` and augments
+        ``raises_active_bucket`` with a continuous ``active - min_active`` anti-straggler
+        penalty so DP spread shrinks monotonically whenever KV headroom allows.
+
+        ``running``, ``waiting``, ``in_flight_counts`` and ``total_tokens`` cover
+        every rank (the ceilings are global); ``ranks`` holds the ranks that may
+        receive the request.
+        """
+        num_ranks = len(running)
+        active = [running[i] + in_flight_counts[i] for i in range(num_ranks)]
+        committed = [active[i] + waiting[i] for i in range(num_ranks)]
+        eff = [active[i] + waiting_weight * waiting[i] for i in range(num_ranks)]
+        score = [eff[i] + total_tokens[i] / kv_equiv_tokens for i in range(num_ranks)]
+        candidates = list(ranks)
+        min_committed = min(committed[i] for i in candidates)
+        if tight_balance:
+            min_active = min(active[i] for i in candidates)
+            # Keep a committed cap alongside active admission so a rank with a long
+            # PD waiting/prealloc queue never accumulates positive-feedback pile-ups.
+            admitted = [
+                i
+                for i in candidates
+                if active[i] <= min_active + req_slack
+                and committed[i] <= min_committed + req_slack
+            ]
+            if not admitted:
+                admitted = [
+                    i for i in candidates if committed[i] <= min_committed + req_slack
+                ]
+        else:
+            min_active = 0
+            # A rank whose waiting queue is long runs them all once its Prefill catches
+            # up, however small its running batch looks now.
+            admitted = [
+                i for i in candidates if committed[i] <= min_committed + req_slack
+            ]
+        active_ceiling = max(active)
+        committed_ceiling = max(committed)
+        score_ceiling = max(score)
+
+        def marginal_cost(rank: int):
+            raises_active_bucket = 1.0 if active[rank] + 1 > active_ceiling else 0.0
+            raises_committed_bucket = (
+                0.5 if committed[rank] + 1 > committed_ceiling else 0.0
+            )
+            new_score = (
+                eff[rank]
+                + 1.0
+                + (total_tokens[rank] + estimated_tokens) / kv_equiv_tokens
+            )
+            score_growth = max(0.0, new_score - score_ceiling)
+            if tight_balance:
+                active_above_min = float(active[rank] - min_active)
+                committed_above_min = float(committed[rank] - min_committed)
+                marginal = (
+                    slot_penalty
+                    * (
+                        raises_active_bucket
+                        + max(active_above_min, committed_above_min)
+                        + raises_committed_bucket
+                    )
+                    + score_growth
+                )
+                return (
+                    round(marginal, 6),
+                    active[rank],
+                    committed[rank],
+                    round(new_score, 6),
+                    total_tokens[rank],
+                    rank,
+                )
+            marginal = (
+                slot_penalty * (raises_active_bucket + raises_committed_bucket)
+                + score_growth
+            )
+            # Rounded so float noise cannot order two ranks in the same state.
+            return (
+                round(marginal, 6),
+                round(new_score, 6),
+                committed[rank],
+                active[rank],
+                total_tokens[rank],
+                rank,
+            )
+
+        return min(admitted, key=marginal_cost)
+
+    @staticmethod
+    def select_kv_balanced_rank(
+        *,
+        ranks,
+        active,
+        total_reqs,
+        total_tokens,
+        estimated_tokens: int,
+        req_slack: int,
+        slot_tokens: int,
+    ) -> int:
+        """The rank whose marginal decode-step cost is lowest, priced in KV tokens.
+
+        A decode step splits in two: FlashMLA and the indexer scale with the busiest
+        rank's KV tokens, while the dense projections and the shared expert scale
+        with the request-slot ceiling every attention-DP rank pads up to.
+        ``slot_tokens`` is the exchange rate between the two, so one number orders
+        both effects.
+
+        ``active`` and ``total_tokens`` cover every rank (both ceilings are global);
+        ``ranks`` holds the ranks that may receive the request.
+        """
+        candidates = list(ranks)
+        min_reqs = min(total_reqs[i] for i in candidates)
+        # A rank far behind on queue length only queues the request while another
+        # rank runs it, however cheap its KV footprint looks.
+        admitted = [i for i in candidates if total_reqs[i] <= min_reqs + req_slack]
+        slot_ceiling = max(active)
+        kv_ceiling = max(total_tokens)
+
+        def marginal_cost(rank: int):
+            # The decode grid of a dsv41_sm90 decode role captures every bs in
+            # 1..max_bs (generate_decode_cuda_graph_batch_sizes), so one more
+            # active request is one more padded slot, on every rank.
+            extra_slots = max(0, active[rank] + 1 - slot_ceiling)
+            # Hiding under the current straggler costs no attention time at all.
+            kv_growth = max(0, total_tokens[rank] + estimated_tokens - kv_ceiling)
+            return (
+                extra_slots * slot_tokens + kv_growth,
+                total_tokens[rank],
+                total_reqs[rank],
+                rank,
+            )
+
+        return min(admitted, key=marginal_cost)
+
+    def __init__(self, num_dp_ranks: int, *, count_in_flight: bool = False):
         self.num_dp_ranks = num_dp_ranks
+        self.running_requests = [0] * num_dp_ranks
+        self.waiting_requests = [0] * num_dp_ranks
         self.total_requests = [0] * num_dp_ranks
         self.total_tokens = [0] * num_dp_ranks
         self.last_timestamp = [0.0] * num_dp_ranks
+        # Count the requests sent to a rank that its last snapshot does not include
+        # yet (sent minus the rank's received counter) instead of letting a refresh
+        # erase them, and skip ranks at their request cap.
+        self.count_in_flight = count_in_flight
+        self.bucket_aware = (
+            count_in_flight
+            and os.environ.get("SGLANG_OPT_DP_DECODE_BUCKET_AWARE", "1") != "0"
+        )
+        # SGLANG_OPT_DP_KV_BUCKET_BALANCE: rank by marginal step cost (KV tokens of
+        # the busiest rank plus the padded request-slot ceiling) instead of by queue
+        # length, which long-context decode skews.
+        self.kv_bucket_balance = count_in_flight and self._env_flag(
+            "SGLANG_OPT_DP_KV_BUCKET_BALANCE"
+        )
+        self.kv_req_slack = self._env_int("SGLANG_OPT_DP_KV_REQ_SLACK", 4, minimum=0)
+        self.kv_slot_tokens = self._env_int(
+            "SGLANG_OPT_DP_KV_SLOT_TOKENS", self.KV_SLOT_TOKENS_DEFAULT, minimum=0
+        )
+        # SGLANG_OPT_DP_SPARSE_COST_BALANCE: rank by committed request count first
+        # (running + waiting + in flight), for sparse MLA whose step cost does not
+        # follow KV length. Wins over SGLANG_OPT_DP_KV_BUCKET_BALANCE when both are set.
+        want_sparse_balance = sparse_cost_balance_requested()
+        if want_sparse_balance and not count_in_flight:
+            logger.warning(
+                "SGLANG_OPT_DP_SPARSE_COST_BALANCE=1 ignored because count_in_flight is "
+                "disabled (pass --load-balance-method total_tokens or total_requests)."
+            )
+        self.sparse_cost_balance = count_in_flight and want_sparse_balance
+        self.sparse_tight_balance = (
+            self.sparse_cost_balance and envs.SGLANG_OPT_DP_SPARSE_TIGHT_BALANCE.get()
+        )
+        self.sparse_req_slack = self._env_int(
+            "SGLANG_OPT_DP_SPARSE_REQ_SLACK",
+            0 if self.sparse_tight_balance else 1,
+            minimum=0,
+        )
+        self.sparse_kv_equiv_tokens = self._env_int(
+            "SGLANG_OPT_DP_SPARSE_KV_EQUIV_TOKENS",
+            (
+                self.SPARSE_TIGHT_KV_EQUIV_TOKENS_DEFAULT
+                if self.sparse_tight_balance
+                else self.SPARSE_KV_EQUIV_TOKENS_DEFAULT
+            ),
+            minimum=1024,
+        )
+        # Both arbitrary: no sweep behind 2.5 slots per raised ceiling or 0.75.
+        self.sparse_slot_penalty = self._env_float(
+            "SGLANG_OPT_DP_SPARSE_SLOT_PENALTY", 2.5, minimum=0.0
+        )
+        self.sparse_waiting_weight = self._env_float(
+            "SGLANG_OPT_DP_SPARSE_WAITING_WEIGHT",
+            (
+                self.SPARSE_TIGHT_WAITING_WEIGHT_DEFAULT
+                if self.sparse_tight_balance
+                else 0.75
+            ),
+            minimum=0.0,
+        )
+        # Every policy here spends the request's estimated tokens, so
+        # TOTAL_REQUESTS dispatch has to carry them too.
+        self.tracks_estimated_tokens = (
+            self.bucket_aware or self.kv_bucket_balance or self.sparse_cost_balance
+        )
+        if self.sparse_cost_balance:
+            logger.info(
+                "DP dispatch: sparse-MLA count-first%s (req slack %d, %d KV tokens per "
+                "request slot, slot penalty %.2f, waiting weight %.2f)%s.",
+                " [tight]" if self.sparse_tight_balance else "",
+                self.sparse_req_slack,
+                self.sparse_kv_equiv_tokens,
+                self.sparse_slot_penalty,
+                self.sparse_waiting_weight,
+                (
+                    "; SGLANG_OPT_DP_KV_BUCKET_BALANCE is overridden"
+                    if self.kv_bucket_balance
+                    else ""
+                ),
+            )
+        elif self.kv_bucket_balance:
+            logger.info(
+                "DP dispatch: KV-skew-aware (req slack %d, %d KV tokens per padded "
+                "request slot).",
+                self.kv_req_slack,
+                self.kv_slot_tokens,
+            )
+        self.num_sent = [0] * num_dp_ranks if count_in_flight else None
+        self.num_received = [0] * num_dp_ranks if count_in_flight else None
+        # Estimated tokens of each in-flight request, oldest first: a socket keeps
+        # order, so the oldest sends are the ones a newer snapshot has received.
+        self.in_flight_tokens: list[deque[int]] | None = (
+            [deque() for _ in range(num_dp_ranks)] if count_in_flight else None
+        )
+        self.max_running_requests = [0] * num_dp_ranks if count_in_flight else None
+        self.pd_queue_slots = (
+            [None] * num_dp_ranks if self.sparse_cost_balance else None
+        )
+        self.decode_kv_headroom = (
+            [None] * num_dp_ranks if self.sparse_cost_balance else None
+        )
 
     def update_budget(self, loads):
         """Update budget from shm snapshots, skipping stale reads."""
@@ -139,12 +477,43 @@ class DPBudget:
             if load.timestamp == self.last_timestamp[load.dp_rank]:
                 continue
             self.last_timestamp[load.dp_rank] = load.timestamp
+            self.running_requests[load.dp_rank] = load.num_running_reqs
+            self.waiting_requests[load.dp_rank] = load.num_waiting_reqs
             self.total_requests[load.dp_rank] = (
                 load.num_running_reqs + load.num_waiting_reqs
             )
             self.total_tokens[load.dp_rank] = load.num_total_tokens
+            if self.sparse_cost_balance:
+                self.pd_queue_slots[load.dp_rank] = getattr(
+                    load, "pd_queue_slots", None
+                )
+                self.decode_kv_headroom[load.dp_rank] = getattr(
+                    load, "decode_kv_headroom", None
+                )
+            if self.count_in_flight:
+                self._retire_received(load)
+
+    def _retire_received(self, load) -> None:
+        rank = load.dp_rank
+        self.max_running_requests[rank] = load.max_running_requests
+        self.num_received[rank] = max(self.num_received[rank], load.num_received_reqs)
+        in_flight = self.in_flight_tokens[rank]
+        num_in_flight = max(0, self.num_sent[rank] - self.num_received[rank])
+        while len(in_flight) > num_in_flight:
+            in_flight.popleft()
+
+    def note_sent(self, rank: int, estimated_tokens: int) -> None:
+        """Count a request sent to ``rank`` outside ``dispatch`` (routed, health check)."""
+        if self.count_in_flight:
+            self.num_sent[rank] += 1
+            self.in_flight_tokens[rank].append(estimated_tokens)
 
     def dispatch(self, method: LoadBalanceMethod, estimated_tokens: int = 0):
+        if self.count_in_flight and method in (
+            LoadBalanceMethod.TOTAL_REQUESTS,
+            LoadBalanceMethod.TOTAL_TOKENS,
+        ):
+            return self._dispatch_counting_in_flight(estimated_tokens)
         if method == LoadBalanceMethod.TOTAL_REQUESTS:
             target_rank = self.total_requests.index(min(self.total_requests))
         elif method == LoadBalanceMethod.TOTAL_TOKENS:
@@ -159,6 +528,99 @@ class DPBudget:
         # Increment the load of that worker by one as a heuristic
         self.total_requests[target_rank] += 1
         self.total_tokens[target_rank] += estimated_tokens
+        return target_rank
+
+    def _dispatch_counting_in_flight(self, estimated_tokens: int) -> int:
+        total_reqs_with_inflight = [
+            self.total_requests[i] + len(self.in_flight_tokens[i])
+            for i in range(self.num_dp_ranks)
+        ]
+        total_tokens_with_inflight = [
+            self.total_tokens[i] + sum(self.in_flight_tokens[i])
+            for i in range(self.num_dp_ranks)
+        ]
+        ranks = range(self.num_dp_ranks)
+        if self.sparse_cost_balance:
+            # A full PD queue rejects a fresh request. A rank at its running
+            # cap can still queue it; consider PD room before the running cap.
+            ranks = [
+                i
+                for i in ranks
+                if self.pd_queue_slots[i] is None
+                or self.pd_queue_slots[i] > len(self.in_flight_tokens[i])
+            ] or ranks
+            # Prefer a peer with room to a rank whose prealloc queue would stall.
+            ranks = [
+                i
+                for i in ranks
+                if self.decode_kv_headroom[i] is None
+                or self.decode_kv_headroom[i].covers(
+                    estimated_tokens, self.in_flight_tokens[i]
+                )
+            ] or ranks
+        # A rank at its cap would only queue the request while another has room.
+        ranks = [
+            i
+            for i in ranks
+            if not self.max_running_requests[i]
+            or total_reqs_with_inflight[i] < self.max_running_requests[i]
+        ] or ranks
+        if self.sparse_cost_balance:
+            target_rank = self.select_sparse_cost_rank(
+                ranks=ranks,
+                running=self.running_requests,
+                waiting=self.waiting_requests,
+                in_flight_counts=[len(q) for q in self.in_flight_tokens],
+                total_tokens=total_tokens_with_inflight,
+                estimated_tokens=estimated_tokens,
+                req_slack=self.sparse_req_slack,
+                kv_equiv_tokens=self.sparse_kv_equiv_tokens,
+                slot_penalty=self.sparse_slot_penalty,
+                waiting_weight=self.sparse_waiting_weight,
+                tight_balance=self.sparse_tight_balance,
+            )
+            self.note_sent(target_rank, estimated_tokens)
+            return target_rank
+        if self.kv_bucket_balance:
+            target_rank = self.select_kv_balanced_rank(
+                ranks=ranks,
+                active=[
+                    self.running_requests[i] + len(self.in_flight_tokens[i])
+                    for i in range(self.num_dp_ranks)
+                ],
+                total_reqs=total_reqs_with_inflight,
+                total_tokens=total_tokens_with_inflight,
+                estimated_tokens=estimated_tokens,
+                req_slack=self.kv_req_slack,
+                slot_tokens=self.kv_slot_tokens,
+            )
+            self.note_sent(target_rank, estimated_tokens)
+            return target_rank
+        if self.bucket_aware:
+            # Every attention-DP rank pads to the global maximum. Spend at most
+            # one request of queue imbalance to avoid increasing that ceiling.
+            active = [
+                self.running_requests[i] + len(self.in_flight_tokens[i])
+                for i in range(self.num_dp_ranks)
+            ]
+            max_active = max(active)
+            min_reqs = min(total_reqs_with_inflight[i] for i in ranks)
+            ranks = [i for i in ranks if total_reqs_with_inflight[i] <= min_reqs + 1]
+            loads = [
+                (
+                    active[i] + 1 > max_active,
+                    total_reqs_with_inflight[i],
+                    total_tokens_with_inflight[i],
+                )
+                for i in range(self.num_dp_ranks)
+            ]
+        else:
+            loads = [
+                (total_reqs_with_inflight[i], total_tokens_with_inflight[i])
+                for i in range(self.num_dp_ranks)
+            ]
+        target_rank = min(ranks, key=lambda i: loads[i])
+        self.note_sent(target_rank, estimated_tokens)
         return target_rank
 
 
@@ -233,7 +695,17 @@ class DataParallelController:
             self.max_dp_size - self.launch_dp_size
         )
 
-        self.dp_budget = DPBudget(get_parallel().num_dp_ranks)
+        self.dp_budget = DPBudget(
+            get_parallel().num_dp_ranks,
+            count_in_flight=dsv41_counts_in_flight(
+                load_balance_method=self.load_balance_method,
+                elastic_dp=(
+                    self.max_dp_size > self.launch_dp_size
+                    or getattr(server_args, "elastic_ep_backend", None) is not None
+                    or get_exec().moe.elastic_ep_backend is not None
+                ),
+            ),
+        )
         self.load_snapshot_reader = create_load_snapshot_reader(
             port_args,
             caller="DataParallelController",
@@ -937,6 +1409,9 @@ class DataParallelController:
             active
         )
         logger.debug(f"Choose worker {slot} for health check")
+        # The scheduler counts health checks among the requests it received.
+        if self.dp_budget.count_in_flight:
+            self.dp_budget.note_sent(slot, _estimated_tokens(req))
         sock_send(self.workers[slot], req)
 
     def maybe_external_dp_rank_routing(self, req: Req):
@@ -951,6 +1426,8 @@ class DataParallelController:
             ):
                 raise DPRoutingUnavailable(f"DP rank {rank} is not active.")
             logger.debug(f"Direct routing to DP rank {rank}")
+            if self.dp_budget.count_in_flight:
+                self.dp_budget.note_sent(rank, _estimated_tokens(req))
             sock_send(self.workers[rank], req)
             return True
         return False
@@ -985,18 +1462,19 @@ class DataParallelController:
     def total_requests_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
-        target_worker = self.dp_budget.dispatch(LoadBalanceMethod.TOTAL_REQUESTS)
+        estimated_tokens = (
+            _estimated_tokens(req) if self.dp_budget.tracks_estimated_tokens else 0
+        )
+        target_worker = self.dp_budget.dispatch(
+            LoadBalanceMethod.TOTAL_REQUESTS, estimated_tokens=estimated_tokens
+        )
         sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
 
     def total_tokens_scheduler(self, req: Req):
         if self.maybe_external_dp_rank_routing(req):
             return
-        # input_embeds requests carry input_ids=None.
-        estimated_tokens = (
-            len(req.input_ids) if req.input_ids is not None else len(req.input_embeds)
-        )
         target_worker = self.dp_budget.dispatch(
-            LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=estimated_tokens
+            LoadBalanceMethod.TOTAL_TOKENS, estimated_tokens=_estimated_tokens(req)
         )
         sock_send(self.workers[self._redirect_if_draining(target_worker)], req)
 
@@ -1076,6 +1554,9 @@ def run_data_parallel_controller_process(
     # This process reads the config namespaces before spawning schedulers.
     publish(server_args, role="dp_controller")
     configure_logger(server_args)
+    if envs.SGLANG_OPT_DSV41_SM90.get():
+        # This process asks the switch too: the dispatch policy.
+        initialize_dsv41_sm90(model_config=model_config_of(server_args))
     if get_observability().enable_trace:
         process_tracing_init(
             get_observability().otlp_traces_endpoint,
