@@ -360,6 +360,15 @@ def try_cached_model(model_repo: str):
     return model_dir if model_dir else model_repo
 
 
+def resolve_test_model_snapshot(model: str) -> str:
+    if not envs.SGLANG_TEST_OFFLINE_CACHED_MODELS.get() or os.path.isdir(model):
+        return model
+
+    from sglang.srt.utils import find_local_repo_dir
+
+    return find_local_repo_dir(model) or model
+
+
 def popen_with_error_check(command: list[str]):
     process = subprocess.Popen(command, stdout=None, stderr=None)
 
@@ -789,7 +798,7 @@ def popen_launch_server(
     try:
         from sglang.utils import is_in_ci
 
-        if is_in_ci() or os.getenv("SGLANG_TEST_OFFLINE_CACHED_MODELS") == "1":
+        if is_in_ci() or envs.SGLANG_TEST_OFFLINE_CACHED_MODELS.get():
             per_run_marker_path = _try_enable_offline_mode_if_cache_complete(
                 model, env, other_args
             )
@@ -1544,7 +1553,7 @@ def run_bench_model_batch(model, other_args, env=None):
         command += ["--model-path", model]
 
     marker = None
-    if model and os.getenv("SGLANG_TEST_OFFLINE_CACHED_MODELS") == "1":
+    if model and envs.SGLANG_TEST_OFFLINE_CACHED_MODELS.get():
         env = dict(os.environ if env is None else env)
         try:
             marker = _try_enable_offline_mode_if_cache_complete(model, env, other_args)
@@ -1573,10 +1582,8 @@ def run_bench_model_batch(model, other_args, env=None):
             pass
         env.pop("HF_HUB_OFFLINE", None)
         returncode, output = run_once()
-        if returncode:
-            raise RuntimeError(
-                f"Online benchmark retry failed with exit code {returncode}"
-            )
+    if returncode:
+        raise RuntimeError(f"Model batch benchmark failed with exit code {returncode}")
 
     prefill_latency = None
     decode_throughput = None
