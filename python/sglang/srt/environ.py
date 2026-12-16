@@ -1864,6 +1864,9 @@ class Envs:
     # (the DSV4.1 decode indexer at mixed contexts) and loses on uniform long ones.
     # Same values as off; on ties it may pick other columns.
     SGLANG_DEEP_SELECT_MULTIWAVE = EnvBool(False)
+    # Fast (non-deterministic) top-p renorm on CUDA fp32 rows: the JIT radix
+    # kernel instead of FlashInfer's. Same rule; partial sums may round differently.
+    SGLANG_OPT_TOP_P_RENORM_RADIX = EnvBool(False)
 
     # ===================================================================
     # Kernel selection and fused backends
