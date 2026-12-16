@@ -127,7 +127,8 @@ is below its cap and has free KV for the prompt. When no rank has free KV, the
 request goes to the rank with the most. When every rank is at its cap, requests
 wait at the controller in arrival order and go to whichever rank frees a slot
 first; prefill keeps their KV meanwhile. The placed rank reserves at once
-without a second registration, and prefill sends the KV there.
+without a second registration, and prefill sends the KV there. Requests
+with multimodal inputs stay on the rank that admitted them.
 
 The flag requires `--disaggregation-mode decode`, a `prefill_complete` or
 `just_in_time` policy, Mooncake, DP attention with more than one DP rank,
