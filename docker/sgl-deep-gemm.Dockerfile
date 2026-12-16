@@ -29,6 +29,7 @@ RUN set -eux; \
 RUN --mount=type=cache,id=sgl-deep-gemm-pip,target=/root/.cache/pip \
     set -eux; \
     case "${CUDA_VERSION}" in \
+      13.2) CU_TAG=cu132 ;; \
       13.4) CU_TAG=cu134 ;; \
       *) echo "Unsupported CUDA version: ${CUDA_VERSION}" && exit 1 ;; \
     esac; \

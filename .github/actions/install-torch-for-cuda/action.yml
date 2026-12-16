@@ -1,0 +1,49 @@
+name: 'Install torch for a kernel wheel flavor'
+description: >
+  Install the torch build a kernel wheel flavor is published against, into the
+  active venv, and check that the right build landed. cu132 is the flavor
+  published to PyPI, so it takes torch from PyPI exactly as `pip install` does
+  (PyPI's default torch 2.15 Linux wheel is the CUDA 13.2 build). cu134 is the
+  flavor published to the sglang wheel index and takes torch from the PyTorch
+  cu134 index.
+
+inputs:
+  cu-tag:
+    description: 'Wheel flavor: cu132 or cu134.'
+    required: true
+  torch-version:
+    description: 'torch version, e.g. 2.15.0.'
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install torch (${{ inputs.cu-tag }})
+      shell: bash
+      env:
+        CU_TAG: ${{ inputs.cu-tag }}
+        TORCH_VER: ${{ inputs.torch-version }}
+      run: |
+        set -euxo pipefail
+        python3 -m pip install --upgrade pip
+        case "${CU_TAG}" in
+          cu132)
+            python3 -m pip install "torch==${TORCH_VER}" --index-url https://pypi.org/simple --force-reinstall
+            expected_version="${TORCH_VER}"
+            expected_cuda=13.2
+            ;;
+          cu134)
+            python3 -m pip install "torch==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cu134 --force-reinstall
+            expected_version="${TORCH_VER}+cu134"
+            expected_cuda=13.4
+            ;;
+          *) echo "Unsupported cu-tag: ${CU_TAG}" >&2; exit 1 ;;
+        esac
+        EXPECTED_VERSION="${expected_version}" EXPECTED_CUDA="${expected_cuda}" python3 - <<'PY'
+        import os
+        import torch
+
+        print("torch:", torch.__version__, "CUDA:", torch.version.cuda)
+        assert torch.__version__ == os.environ["EXPECTED_VERSION"], torch.__version__
+        assert torch.version.cuda == os.environ["EXPECTED_CUDA"], torch.version.cuda
+        PY

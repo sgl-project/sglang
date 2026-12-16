@@ -125,10 +125,24 @@ name = "pytorch-cu134"
 url = "https://download.pytorch.org/whl/cu134"
 explicit = true
 
+# PyPI carries the CUDA 13.2 builds of SGLang's kernel packages, matching PyPI's
+# default torch; their +cu134 builds, matching the torch above, are on the sglang
+# wheel index. pip ignores this table, so pass
+# --extra-index-url https://docs.sglang.ai/whl/cu134/ there.
+[[tool.uv.index]]
+name = "sglang-cu134"
+url = "https://docs.sglang.ai/whl/cu134/"
+explicit = true
+
 [tool.uv.sources]
 torch = [{ index = "pytorch-cu134", marker = "sys_platform == 'linux'" }]
 torchaudio = [{ index = "pytorch-cu134", marker = "sys_platform == 'linux'" }]
 torchvision = [{ index = "pytorch-cu134", marker = "sys_platform == 'linux'" }]
+sglang-kernel = [{ index = "sglang-cu134", marker = "sys_platform == 'linux'" }]
+sgl-deep-gemm = [{ index = "sglang-cu134", marker = "sys_platform == 'linux'" }]
+sgl-deep-ep = [{ index = "sglang-cu134", marker = "sys_platform == 'linux'" }]
+sgl-flash-mla = [{ index = "sglang-cu134", marker = "sys_platform == 'linux'" }]
+sgl-fa3 = [{ index = "sglang-cu134", marker = "sys_platform == 'linux'" }]
 
 [project.optional-dependencies]
 checkpoint-engine = ["checkpoint-engine==0.1.2"]

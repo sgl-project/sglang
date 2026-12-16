@@ -17,6 +17,15 @@ on:
         type: string
         required: false
         default: 'sgl-kernel'
+      target:
+        type: choice
+        description: "Wheel flavor to build (default: all)"
+        required: false
+        default: 'all'
+        options:
+          - 'all'
+          - 'cu132'
+          - 'cu134'
       validation_only:
         description: "Build and test without publishing wheels"
         type: boolean
@@ -44,6 +53,11 @@ jobs:
     # One wheel: x86_64 only (FA3 targets sm_80/sm_86/sm_90a), and abi3
     # (cp310-abi3, set by wheel.py-api in sgl_fa3/pyproject.toml). Built with
     # CPython 3.12: torch 2.15 has no wheels for 3.10, and the build installs it.
+    # Two flavors: 13.2 for PyPI, matching PyPI's default torch 2.15 Linux build;
+    # 13.4 (+cu134) for the sglang wheel index.
+    strategy:
+      matrix:
+        cuda-version: ${{ fromJson(inputs.target == 'cu132' && '["13.2"]' || inputs.target == 'cu134' && '["13.4"]' || '["13.2", "13.4"]') }}
     runs-on: x64-kernel-build-node
     steps:
       - name: Clean workspace (remove root-owned files from prior runs)
@@ -76,24 +90,29 @@ jobs:
           # Parallel compile units (CMAKE_BUILD_PARALLEL_LEVEL). Overrides the build
           # node's BUILD_JOBS=16, which overloads the node on the FA3 kernels.
           BUILD_JOBS: "8"
-        run: bash sgl-flash-attn/sgl_fa3/scripts/build.sh 3.12 13.4 "${{ github.workspace }}"
+        run: bash sgl-flash-attn/sgl_fa3/scripts/build.sh 3.12 "${{ matrix.cuda-version }}" "${{ github.workspace }}"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: fa3-wheel-x86_64
+          name: fa3-wheel-cuda${{ matrix.cuda-version }}-x86_64
           path: sgl-flash-attn/sgl_fa3/dist/*.whl
 
       - name: Upload PyPI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: fa3-pypi-x86_64
+          name: fa3-pypi-cuda${{ matrix.cuda-version }}-x86_64
           path: sgl-flash-attn/sgl_fa3/dist-pypi/*.whl
 
   test:
     needs: build
     if: ${{ !inputs.skip_tests }}
     # The sm_80/sm_86 kernels are compiled but there is no Ampere runner to run them on.
+    # Each flavor is tested against the torch it is published with.
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda-version: ${{ fromJson(inputs.target == 'cu132' && '["13.2"]' || inputs.target == 'cu134' && '["13.4"]' || '["13.2", "13.4"]') }}
     runs-on: 8-gpu-h200
     timeout-minutes: 90
     steps:
@@ -117,22 +136,26 @@ jobs:
         with:
           path: dist/
           merge-multiple: true
-          pattern: fa3-wheel-x86_64
+          pattern: fa3-wheel-cuda${{ matrix.cuda-version }}-x86_64
 
       - name: Set up Python 3.12 venv
         uses: ./.github/actions/setup-test-venv
 
+      - name: Install torch
+        uses: ./.github/actions/install-torch-for-cuda
+        with:
+          cu-tag: ${{ matrix.cuda-version == '13.2' && 'cu132' || 'cu134' }}
+          torch-version: ${{ env.TORCH_VER }}
+
       - name: Install wheel and deps
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install "torch==${TORCH_VER}" --index-url https://download.pytorch.org/whl/cu134 --force-reinstall
           python3 -m pip install numpy einops pytest
           # --force-reinstall: a base image may already carry this version, in
           # which case pip skips the wheel and the job tests a stale extension.
           python3 -m pip install dist/*.whl --force-reinstall --no-deps
           # The ops register at import time, so a missing symbol surfaces here
           # rather than at the first launch.
-          python3 -c "
+          LD_BIND_NOW=1 python3 -c "
           import os
           import torch
           import sgl_fa3
@@ -146,9 +169,38 @@ jobs:
       - name: Run tests
         run: python3 -m pytest sgl-flash-attn/sgl_fa3/tests -q
 
+  release-pypi:
+    if: |
+      !cancelled() && !inputs.validation_only &&
+      (inputs.target == 'all' || inputs.target == 'cu132') &&
+      needs.build.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped')
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download PyPI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-pypi/
+          merge-multiple: true
+          pattern: fa3-pypi-cuda13.2-*
+
+      - name: Record that the GPU test suite was skipped
+        if: ${{ inputs.skip_tests }}
+        run: |
+          echo "Releasing v${{ inputs.version }} with the GPU test suite skipped." \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload to PyPI
+        run: |
+          ls -lh dist-pypi/
+          pip install --upgrade twine "packaging>=24.2"
+          python3 -m twine upload --skip-existing dist-pypi/* -u __token__ -p ${{ secrets.SGL_FA3_PYPI_TOKEN }}
+
   release:
     if: |
       !cancelled() && !inputs.validation_only &&
+      (inputs.target == 'all' || inputs.target == 'cu134') &&
       needs.build.result == 'success' &&
       (needs.test.result == 'success' || needs.test.result == 'skipped')
     needs: [build, test]
@@ -161,25 +213,7 @@ jobs:
         with:
           path: dist/
           merge-multiple: true
-          pattern: fa3-wheel-*
-
-      - name: Download PyPI artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist-pypi/
-          merge-multiple: true
-          pattern: fa3-pypi-*
-
-      - name: Record that the GPU test suite was skipped
-        if: ${{ inputs.skip_tests }}
-        run: |
-          echo "Releasing v${{ inputs.version }} with the GPU test suite skipped." \
-            >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload to PyPI
-        run: |
-          pip install --upgrade twine "packaging>=24.2"
-          python3 -m twine upload --skip-existing dist-pypi/* -u __token__ -p ${{ secrets.SGL_FA3_PYPI_TOKEN }}
+          pattern: fa3-wheel-cuda13.4-*
 
       - name: Release
         uses: softprops/action-gh-release@v2

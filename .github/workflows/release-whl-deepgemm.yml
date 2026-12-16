@@ -14,6 +14,7 @@ on:
         default: 'all'
         options:
           - 'all'
+          - 'cu132'
           - 'cu134'
       branch:
         description: "DeepGEMM branch to build from (default: dev)"
@@ -37,19 +38,23 @@ concurrency:
 
 env:
   NCCL_NVLS_ENABLE: "0"
-  # The wheel's pre-compiled _C.so links against this torch ABI
-  # (https://download.pytorch.org/whl/cu134); build_sgl_deep_gemm.sh reads it.
+  # The wheel's pre-compiled _C.so links against this torch ABI (PyPI's CUDA 13.2
+  # build for the PyPI wheel, the PyTorch cu134 build for the sglang wheel index);
+  # build_sgl_deep_gemm.sh reads it.
   TORCH_VER: "2.15.0"
 
 jobs:
-  build-cu134-matrix:
+  # Two flavors of each version: 13.2 is published to PyPI, matching PyPI's default
+  # torch 2.15 Linux build; 13.4 (+cu134) to the sglang wheel index.
+  build-cuda-matrix:
     if: |
       github.repository == 'sgl-project/sglang' &&
-      (github.event.inputs.target == 'all' || github.event.inputs.target == 'cu134')
+      (github.event.inputs.target == 'all' || github.event.inputs.target == 'cu132' ||
+       github.event.inputs.target == 'cu134')
     strategy:
       matrix:
         python-version: ["3.12"]
-        cuda-version: ["13.4"]
+        cuda-version: ${{ fromJson(inputs.target == 'cu132' && '["13.2"]' || inputs.target == 'cu134' && '["13.4"]' || '["13.2", "13.4"]') }}
         arch: [x86_64, aarch64]
         include:
           - arch: x86_64
@@ -88,7 +93,7 @@ jobs:
           chmod +x ./scripts/build_sgl_deep_gemm.sh ./scripts/rename_sgl_deep_gemm_whl.sh
           ./scripts/build_sgl_deep_gemm.sh "${{ matrix.python-version }}" "${{ matrix.cuda-version }}" "${{ github.workspace }}/DeepGEMM" "${{ matrix.arch }}"
 
-      # PyPI upload happens in release-cu134 so it is gated on test-cu134.
+      # Uploads happen in release-pypi / release-cu134, gated on the GPU tests.
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -101,12 +106,16 @@ jobs:
           name: deepgemm-pypi-cuda${{ matrix.cuda-version }}-${{ matrix.arch }}
           path: DeepGEMM/dist-pypi/*.whl
 
-  test-cu134:
-    needs: build-cu134-matrix
+  # Each flavor is tested against the torch it is published with: cu132 against
+  # PyPI's torch, cu134 against the PyTorch cu134 build.
+  test-cuda-matrix:
+    needs: build-cuda-matrix
     if: ${{ !inputs.skip_tests }}
     strategy:
       fail-fast: false
       matrix:
+        cuda-version: ${{ fromJson(inputs.target == 'cu132' && '["13.2"]' || inputs.target == 'cu134' && '["13.4"]' || '["13.2", "13.4"]') }}
+        arch_label: [sm90, sm100, sm100-aarch64]
         include:
           - arch_label: sm90
             runner: 8-gpu-h200
@@ -142,22 +151,31 @@ jobs:
         with:
           path: dist/
           merge-multiple: true
-          pattern: deepgemm-wheel-cuda13.4-${{ matrix.wheel_arch }}
+          pattern: deepgemm-wheel-cuda${{ matrix.cuda-version }}-${{ matrix.wheel_arch }}
 
       - name: Set up Python 3.12 venv
         uses: ./.github/actions/setup-test-venv
 
+      # deep_gemm imports torch before loading _C.so, so torch must preload the
+      # libcudart the wheel links. Pin the torch the wheel was built against.
+      - name: Install torch
+        uses: ./.github/actions/install-torch-for-cuda
+        with:
+          cu-tag: ${{ matrix.cuda-version == '13.2' && 'cu132' || 'cu134' }}
+          torch-version: ${{ env.TORCH_VER }}
+
       - name: Install wheel and deps
         env:
-          CU_TAG: cu134
+          CU_TAG: ${{ matrix.cuda-version == '13.2' && 'cu132' || 'cu134' }}
         run: |
-          python3 -m pip install --upgrade pip
-          # deep_gemm imports torch before loading _C.so, so torch must preload the
-          # libcudart the cu134 wheel links. Pin the torch the wheel was built against.
-          python3 -m pip install "torch==${TORCH_VER}" --index-url "https://download.pytorch.org/whl/${CU_TAG}" --force-reinstall
           # sgl-deep-ep's own torch pin must match TORCH_VER (0.1.3.post2 pins torch==2.15.0),
-          # or pip replaces the cu134 torch above.
-          python3 -m pip install numpy "tilelang==0.1.9" "apache-tvm-ffi==0.1.11" "tile-kernels==1.0.0" "sgl-deep-ep==0.1.3.post2"
+          # or pip replaces the torch above. The cu134 flavor takes its +cu134 build
+          # from the sglang wheel index; the cu132 flavor takes PyPI's.
+          deepep_index=()
+          if [ "${CU_TAG}" = cu134 ]; then
+            deepep_index=(--extra-index-url https://docs.sglang.ai/whl/cu134/)
+          fi
+          python3 -m pip install "${deepep_index[@]}" numpy "tilelang==0.1.9" "apache-tvm-ffi==0.1.11" "tile-kernels==1.0.0" "sgl-deep-ep==0.1.3.post2"
           # --force-reinstall: a base image may already carry this exact version,
           # in which case pip skips the wheel and the job tests a stale _C.so.
           python3 -m pip install dist/*.whl --force-reinstall --no-deps
@@ -178,7 +196,6 @@ jobs:
           import deep_gemm
           from tile_kernels.moe import top2_sum_gate
 
-          assert torch.__version__ == os.environ["TORCH_VER"] + "+cu134", torch.__version__
           # torch.cuda.nccl.version() reports Torch's compiled version, not the loaded library.
           nccl_version = ctypes.c_int()
           assert ctypes.CDLL("libnccl.so.2").ncclGetVersion(ctypes.byref(nccl_version)) == 0
@@ -226,12 +243,41 @@ jobs:
           chmod +x "${{ github.workspace }}/DeepGEMM/sgl_deep_gemm/run_tests.sh"
           "${{ github.workspace }}/DeepGEMM/sgl_deep_gemm/run_tests.sh" --release
 
+  release-pypi:
+    if: |
+      !cancelled() && !inputs.validation_only &&
+      (inputs.target == 'all' || inputs.target == 'cu132') &&
+      needs.build-cuda-matrix.result == 'success' &&
+      (needs.test-cuda-matrix.result == 'success' || needs.test-cuda-matrix.result == 'skipped')
+    needs: [build-cuda-matrix, test-cuda-matrix]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download PyPI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-pypi/
+          merge-multiple: true
+          pattern: deepgemm-pypi-cuda13.2-*
+
+      - name: Record that the GPU test suite was skipped
+        if: ${{ inputs.skip_tests }}
+        run: |
+          echo "Releasing v${{ inputs.version }} with the GPU test suite skipped." \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload to PyPI
+        run: |
+          ls -lh dist-pypi/
+          pip install --upgrade twine "packaging>=24.2"
+          python3 -m twine upload --skip-existing dist-pypi/* -u __token__ -p ${{ secrets.SGL_DEEP_GEMM_PYPI_TOKEN }}
+
   release-cu134:
     if: |
       !cancelled() && !inputs.validation_only &&
-      needs.build-cu134-matrix.result == 'success' &&
-      (needs.test-cu134.result == 'success' || needs.test-cu134.result == 'skipped')
-    needs: [build-cu134-matrix, test-cu134]
+      (inputs.target == 'all' || inputs.target == 'cu134') &&
+      needs.build-cuda-matrix.result == 'success' &&
+      (needs.test-cuda-matrix.result == 'success' || needs.test-cuda-matrix.result == 'skipped')
+    needs: [build-cuda-matrix, test-cuda-matrix]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -242,24 +288,6 @@ jobs:
           path: dist/
           merge-multiple: true
           pattern: deepgemm-wheel-cuda13.4-*
-
-      - name: Download PyPI artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist-pypi/
-          merge-multiple: true
-          pattern: deepgemm-pypi-cuda13.4-*
-
-      - name: Record that the GPU test suite was skipped
-        if: ${{ inputs.skip_tests }}
-        run: |
-          echo "Releasing v${{ inputs.version }} with the GPU test suite skipped." \
-            >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload to PyPI
-        run: |
-          pip install --upgrade twine "packaging>=24.2"
-          python3 -m twine upload --skip-existing dist-pypi/* -u __token__ -p ${{ secrets.SGL_DEEP_GEMM_PYPI_TOKEN }}
 
       - name: Release
         uses: softprops/action-gh-release@v2

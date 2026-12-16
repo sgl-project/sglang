@@ -12,6 +12,15 @@ on:
         type: string
         required: false
         default: 'sgl'
+      target:
+        type: choice
+        description: "Wheel flavor to build (default: all)"
+        required: false
+        default: 'all'
+        options:
+          - 'all'
+          - 'cu132'
+          - 'cu134'
       validation_only:
         description: "Build and test without publishing wheels"
         type: boolean
@@ -32,8 +41,6 @@ env:
   # The extensions use PyTorch's stable C++ ABI and would load against any 2.10+,
   # but a release is tested against one version.
   TORCH_VER: "2.15.0"
-  # PyTorch CUDA channel the wheel is built against, tested on and indexed under.
-  CU_TAG: cu134
 
 jobs:
   build:
@@ -43,7 +50,10 @@ jobs:
         # One wheel per architecture. No Python matrix: the wheel is abi3
         # (cp310-abi3) and serves CPython 3.10+, so 3.12 only drives the build.
         python-version: ["3.12"]
-        cuda-version: ["13.4"]
+        # The CUDA runtime each flavor is published for (the kernels are always compiled
+        # by CUDA 13.4): 13.2 for PyPI, matching PyPI's default torch 2.15 Linux build;
+        # 13.4 (+cu134) for the sglang wheel index.
+        cuda-version: ${{ fromJson(inputs.target == 'cu132' && '["13.2"]' || inputs.target == 'cu134' && '["13.4"]' || '["13.2", "13.4"]') }}
         arch: [x86_64, aarch64]
         include:
           - arch: x86_64
@@ -85,13 +95,13 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: flashmla-wheel-${{ matrix.arch }}
+          name: flashmla-wheel-cuda${{ matrix.cuda-version }}-${{ matrix.arch }}
           path: FlashMLA/dist/*.whl
 
       - name: Upload PyPI artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: flashmla-pypi-${{ matrix.arch }}
+          name: flashmla-pypi-cuda${{ matrix.cuda-version }}-${{ matrix.arch }}
           path: FlashMLA/dist-pypi/*.whl
 
   test:
@@ -100,6 +110,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        cuda-version: ${{ fromJson(inputs.target == 'cu132' && '["13.2"]' || inputs.target == 'cu134' && '["13.4"]' || '["13.2", "13.4"]') }}
+        arch_label: [sm90, sm100, sm103-aarch64]
         include:
           # SM90 runs only the frozen kernels: the current ones are sm_100a/sm_103a.
           # The frozen ones are built for sm_90a/sm_100a/sm_103a, so SM100 runs both.
@@ -141,22 +153,27 @@ jobs:
         with:
           path: dist/
           merge-multiple: true
-          pattern: flashmla-wheel-${{ matrix.wheel_arch }}
+          pattern: flashmla-wheel-cuda${{ matrix.cuda-version }}-${{ matrix.wheel_arch }}
 
       - name: Set up Python 3.12 venv
         uses: ./.github/actions/setup-test-venv
 
+      # cu132 is tested against PyPI's torch, cu134 against the PyTorch cu134 build.
+      - name: Install torch
+        uses: ./.github/actions/install-torch-for-cuda
+        with:
+          cu-tag: ${{ matrix.cuda-version == '13.2' && 'cu132' || 'cu134' }}
+          torch-version: ${{ env.TORCH_VER }}
+
       - name: Install wheel and deps
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install "torch==${TORCH_VER}" --index-url "https://download.pytorch.org/whl/${CU_TAG}" --force-reinstall
           python3 -m pip install numpy einops rich pytest
           # --force-reinstall: a base image may already carry this version, in
           # which case pip skips the wheel and the job tests a stale extension.
           python3 -m pip install dist/*.whl --force-reinstall --no-deps
           # Both extensions register through STABLE_TORCH_LIBRARY at dlopen time,
           # so a missing symbol surfaces here rather than at the first launch.
-          python3 -c "
+          LD_BIND_NOW=1 python3 -c "
           import flash_mla
           from flash_mla._loader import get_ops
           print('flash_mla:', flash_mla.__file__)
@@ -195,9 +212,38 @@ jobs:
           python3 tests/legacy/test_flash_mla_sparse_decoding.py
           python3 tests/legacy/test_flash_mla_sparse_decoding_v32_bit_equal.py
 
+  release-pypi:
+    if: |
+      !cancelled() && !inputs.validation_only &&
+      (inputs.target == 'all' || inputs.target == 'cu132') &&
+      needs.build.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped')
+    needs: [build, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download PyPI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-pypi/
+          merge-multiple: true
+          pattern: flashmla-pypi-cuda13.2-*
+
+      - name: Record that the GPU test suite was skipped
+        if: ${{ inputs.skip_tests }}
+        run: |
+          echo "Releasing v${{ inputs.version }} with the GPU test suite skipped." \
+            >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload to PyPI
+        run: |
+          ls -lh dist-pypi/
+          pip install --upgrade twine "packaging>=24.2"
+          python3 -m twine upload --skip-existing dist-pypi/* -u __token__ -p ${{ secrets.SGL_FLASH_MLA_PYPI_TOKEN }}
+
   release:
     if: |
       !cancelled() && !inputs.validation_only &&
+      (inputs.target == 'all' || inputs.target == 'cu134') &&
       needs.build.result == 'success' &&
       (needs.test.result == 'success' || needs.test.result == 'skipped')
     needs: [build, test]
@@ -210,25 +256,7 @@ jobs:
         with:
           path: dist/
           merge-multiple: true
-          pattern: flashmla-wheel-*
-
-      - name: Download PyPI artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist-pypi/
-          merge-multiple: true
-          pattern: flashmla-pypi-*
-
-      - name: Record that the GPU test suite was skipped
-        if: ${{ inputs.skip_tests }}
-        run: |
-          echo "Releasing v${{ inputs.version }} with the GPU test suite skipped." \
-            >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload to PyPI
-        run: |
-          pip install --upgrade twine "packaging>=24.2"
-          python3 -m twine upload --skip-existing dist-pypi/* -u __token__ -p ${{ secrets.SGL_FLASH_MLA_PYPI_TOKEN }}
+          pattern: flashmla-wheel-cuda13.4-*
 
       - name: Release
         uses: softprops/action-gh-release@v2

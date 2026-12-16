@@ -97,6 +97,9 @@ RUN set -eux; \
 RUN --mount=type=cache,id=sgl-kernel-pip,target=/root/.cache/pip \
     set -eux; \
     case "${CUDA_VERSION}" in \
+      # 13.2 is published to PyPI (matching PyPI's default torch 2.15 build);
+      # 13.4 to the sglang wheel index (docs.sglang.ai/whl/cu134).
+      13.2) TORCH_VER=2.15.0; CU_TAG=cu132 ;; \
       13.4) TORCH_VER=2.15.0; CU_TAG=cu134 ;; \
       *) echo "Unsupported CUDA version: ${CUDA_VERSION}" && exit 1 ;; \
     esac; \

@@ -14,7 +14,7 @@ usage() {
 Usage: build_sgl_deepep.sh <python-version> <cuda-version> <deepep-source> [architecture]
 
   python-version:     3.11, 3.12, or 3.13
-  cuda-version:       13.4
+  cuda-version:       13.2 (published to PyPI) or 13.4 (published to the sglang wheel index)
   deepep-source:      DeepEP checkout containing the sgl_deep_ep package
   architecture:       x86_64 or aarch64 (defaults to the current machine)
 
@@ -49,6 +49,10 @@ case "${PYTHON_VERSION}" in
 esac
 
 case "${CUDA_VERSION}" in
+    13.2)
+        CUDA_TAG=cu132
+        DEFAULT_TORCH_VERSION=2.15.0
+        ;;
     13.4)
         CUDA_TAG=cu134
         DEFAULT_TORCH_VERSION=2.15.0
