@@ -106,6 +106,7 @@ from sglang.srt.speculative.dflash_utils import (
     get_dflash_attention_sliding_window_size,
     is_dense_head_weight,
     is_dflash_sampling_verify_available,
+    is_dmtp_draft_config,
     parse_dflash_draft_config,
 )
 from sglang.srt.speculative.dflash_verify_epilogue import DFlashVerifyEpilogue
@@ -967,7 +968,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         target_runner = self.target_worker.model_runner
         decode_graph = get_exec().graph.cuda_graph_config.decode
         if not (
-            is_cuda()
+            envs.SGLANG_OPT_DFLASH_VERIFY_EPILOGUE.get()
+            and is_cuda()
+            and not is_dmtp_draft_config(self.draft_model_runner.model_config.hf_config)
             and decode_graph.backend != Backend.DISABLED
             and self._use_triton_accept_bonus
             and self._megakernel_dflash_runtime is None
@@ -4079,7 +4082,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._verify_planner.should_run_compact(layout=layout)
         )
         if run_compact:
-            self._arm_verify_epilogue(armed=False)
             target_out = self._run_compact_verify(
                 batch=batch,
                 layout=layout,
@@ -4121,9 +4123,6 @@ class DFlashWorkerV2(BaseSpecWorker):
 
             if not (_is_npu or get_parallel().attn_dp_enabled):
                 verify_forward_batch.mark_forward_metadata_ready()
-            self._arm_verify_epilogue(
-                armed=layout is None and self._accept_is_target_argmax(verify)
-            )
             target_out = self.target_worker.forward_batch_generation(
                 batch=None,
                 forward_batch=verify_forward_batch,
@@ -4134,24 +4133,85 @@ class DFlashWorkerV2(BaseSpecWorker):
             kv_weight_version_record = target_out.kv_weight_version_record
         logits_output = target_out.logits_output
         can_run_cuda_graph = target_out.can_run_cuda_graph
-        folded_accept = self._verify_epilogue is not None and (
-            self._verify_epilogue.serves(bs=bs, ran_graph=can_run_cuda_graph)
-        )
-        if folded_accept:
-            accept = self._read_folded_accept(
-                bs=bs, verify=verify, logits_output=logits_output
+        target_lp = self._target_logits_processor
+        # Deferred vocab shard: the accept reads its argmax only, or its top-k
+        # support (sparse verify), or the gather finishes.
+        argmax_on_shard = False
+        sparse_on_shard = False
+        logits_layout = logits_output.next_token_logits_layout
+        if (
+            target_lp is not None
+            and logits_layout is not None
+            and logits_layout.kind == "vocab"
+        ):
+            argmax_on_shard = self._can_skip_verify_logits(verify)
+            # A staged selector sample implies a sampled (not all-greedy) batch.
+            sparse_on_shard = (
+                not argmax_on_shard
+                and self._sparse_verify is not None
+                and layout is None
+                and self._selector_sample is not None
+                and self._sparse_verify.eligible(
+                    verify=verify,
+                    max_top_k=draft_input.max_top_k,
+                    shard_width=logits_output.next_token_logits.shape[1],
+                )
             )
+            if not (argmax_on_shard or sparse_on_shard):
+                target_lp.materialize_deferred_logits(logits_output)
+
+        logits, info = verify.adjust(
+            logits_output,
+            host_tree=host_tree,
+            barrier=self.target_worker.sampling_barrier,
+        )
+        epilogue = self._verify_epilogue
+        if (
+            epilogue is not None
+            and can_run_cuda_graph
+            and layout is None
+            and info.facts.all_greedy
+            and self._can_skip_verify_logits(verify)
+            and epilogue.captured(self.model_runner.decode_cuda_graph_runner.bs)
+        ):
+            accept = epilogue.read_accept(bs, self._next_accept_bonus_buffers(bs))
         else:
-            accept = self._eager_verify_accept(
-                bs=bs,
-                verify=verify,
-                logits_output=logits_output,
-                host_tree=host_tree,
-                draft_tokens=draft_tokens,
+            target_predict = None
+            sparse_support = None
+            if argmax_on_shard:
+                target_predict = target_lp.deferred_argmax(logits)
+            elif sparse_on_shard:
+                # Eligible batches edit no logits, so `logits` is the model's shard.
+                sparse_support = self._sparse_verify.support(
+                    tp_group=get_parallel().tp_group,
+                    logits_shard=logits,
+                    max_top_k=draft_input.max_top_k,
+                )
+                if (
+                    SIMULATE_ACC_LEN > 0
+                    and SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
+                ):
+                    target_predict = target_lp.deferred_argmax(logits).view(
+                        bs, int(self.block_size)
+                    )
+            accept = self._accept_block(
+                candidates=draft_tokens,
+                next_token_logits=None
+                if argmax_on_shard or sparse_on_shard
+                else logits,
+                sampling_info=info,
                 draft_input=draft_input,
                 prefix_lens=prefix_lens,
-                layout=layout,
+                bs=bs,
+                target_predict=target_predict,
+                cutoff_verify_lens=None if layout is None else layout.verify_lens,
+                sparse_support=sparse_support,
             )
+        accept = verify.commit(accept, logits_output=logits_output)
+        if argmax_on_shard or sparse_on_shard:
+            # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
+            # `DFlashSparseVerify.eligible`).
+            logits_output.replace_next_token_logits(None)
         if self._acceptance_estimator is not None and SIMULATE_ACC_LEN <= 0:
             self._observe_acceptance(
                 accept=accept, layout=layout if run_compact else None
@@ -4162,6 +4222,19 @@ class DFlashWorkerV2(BaseSpecWorker):
                 accept_indices=dflash_chain_accept_indices(
                     num_accept_tokens=accept.accept_lens, block_size=block_size
                 ),
+            )
+
+        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
+            info,
+            next_token_logits=logits,
+            draft_input=draft_input,
+            draft_token_num=int(self.block_size),
+            bs=bs,
+        )
+        if sampling_mask_capture is not None:
+            logits_output.sampling_mask_output = sampling_mask_capture.build_output(
+                accept_tokens=accept.tokens,
+                accept_lens=accept.accept_lens,
             )
 
         if self._need_mamba_verify_commit:
@@ -4287,121 +4360,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         self, batch, extra_hidden, out_tokens, commit_lens, new_seq_lens, iteration_ids
     ) -> None:
         pass
-
-    def _accept_is_target_argmax(self, verify: VerifyStep) -> bool:
-        return (
-            self._verify_epilogue is not None
-            and self._selector_sample is None
-            and verify.batch.sampling_info.facts.all_greedy
-            and self._can_skip_verify_logits(verify)
-        )
-
-    def _arm_verify_epilogue(self, *, armed: bool) -> None:
-        if self._verify_epilogue is not None:
-            self._verify_epilogue.begin_step(armed=armed)
-
-    def _read_folded_accept(
-        self, *, bs: int, verify: VerifyStep, logits_output
-    ) -> BlockAccept:
-        accept = self._verify_epilogue.read_accept(
-            bs, self._next_accept_bonus_buffers(bs)
-        )
-        accept = verify.commit(accept, logits_output=logits_output)
-        layout = logits_output.next_token_logits_layout
-        if layout is not None and layout.kind == "vocab":
-            # Nothing after the accept reads the shard (`_can_skip_verify_logits`).
-            logits_output.replace_next_token_logits(None)
-        return accept
-
-    def _eager_verify_accept(
-        self,
-        *,
-        bs: int,
-        verify: VerifyStep,
-        logits_output,
-        host_tree,
-        draft_tokens: torch.Tensor,
-        draft_input,
-        prefix_lens: torch.Tensor,
-        layout,
-    ) -> BlockAccept:
-        target_lp = self._target_logits_processor
-        # Deferred vocab shard: the accept reads its argmax only, or its top-k
-        # support (sparse verify), or the gather finishes.
-        argmax_on_shard = False
-        sparse_on_shard = False
-        logits_layout = logits_output.next_token_logits_layout
-        if (
-            target_lp is not None
-            and logits_layout is not None
-            and logits_layout.kind == "vocab"
-        ):
-            argmax_on_shard = self._can_skip_verify_logits(verify)
-            # A staged selector sample implies a sampled (not all-greedy) batch.
-            sparse_on_shard = (
-                not argmax_on_shard
-                and self._sparse_verify is not None
-                and layout is None
-                and self._selector_sample is not None
-                and self._sparse_verify.eligible(
-                    verify=verify,
-                    max_top_k=draft_input.max_top_k,
-                    shard_width=logits_output.next_token_logits.shape[1],
-                )
-            )
-            if not (argmax_on_shard or sparse_on_shard):
-                target_lp.materialize_deferred_logits(logits_output)
-
-        logits, info = verify.adjust(
-            logits_output,
-            host_tree=host_tree,
-            barrier=self.target_worker.sampling_barrier,
-        )
-        target_predict = None
-        sparse_support = None
-        if argmax_on_shard:
-            target_predict = target_lp.deferred_argmax(logits)
-        elif sparse_on_shard:
-            # Eligible batches edit no logits, so `logits` is the model's shard.
-            sparse_support = self._sparse_verify.support(
-                tp_group=get_parallel().tp_group,
-                logits_shard=logits,
-                max_top_k=draft_input.max_top_k,
-            )
-            if SIMULATE_ACC_LEN > 0 and SIMULATE_ACC_TOKEN_MODE == "real-draft-token":
-                target_predict = target_lp.deferred_argmax(logits).view(
-                    bs, int(self.block_size)
-                )
-        accept = self._accept_block(
-            candidates=draft_tokens,
-            next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
-            sampling_info=info,
-            draft_input=draft_input,
-            prefix_lens=prefix_lens,
-            bs=bs,
-            target_predict=target_predict,
-            cutoff_verify_lens=None if layout is None else layout.verify_lens,
-            sparse_support=sparse_support,
-        )
-        accept = verify.commit(accept, logits_output=logits_output)
-        if argmax_on_shard or sparse_on_shard:
-            # Nothing after the accept reads the shard (`_can_skip_verify_logits`,
-            # `DFlashSparseVerify.eligible`).
-            logits_output.replace_next_token_logits(None)
-
-        sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
-            info,
-            next_token_logits=logits,
-            draft_input=draft_input,
-            draft_token_num=int(self.block_size),
-            bs=bs,
-        )
-        if sampling_mask_capture is not None:
-            logits_output.sampling_mask_output = sampling_mask_capture.build_output(
-                accept_tokens=accept.tokens,
-                accept_lens=accept.accept_lens,
-            )
-        return accept
 
     def _note_non_decode_step(self) -> None:
         self._info_dumper.note_non_decode_step()

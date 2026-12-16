@@ -343,6 +343,65 @@ def _legacy_chain_accept_indices(num_accept_tokens, block_size):
     return torch.where(steps < num_accept_tokens[:, None], flat, -1)
 
 
+def test_dflash_verify_epilogue_padded_replay():
+    """Replay different accept lengths in one bucket, ignoring its padding row."""
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.speculative.dflash import (
+        compute_dflash_correct_drafts_and_bonus,
+    )
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.speculative.dflash_utils import block_accept_tokens
+    from sglang.srt.speculative.dflash_verify_epilogue import DFlashVerifyEpilogue
+
+    bs, bucket, width = 3, 4, 6
+    epilogue = DFlashVerifyEpilogue(
+        max_bs=bucket, block_size=width, device="cuda", logits_processor=None
+    )
+    runner = SimpleNamespace(
+        model_runner=SimpleNamespace(is_draft_worker=False), ragged_verify_mode=False
+    )
+    candidates = torch.arange(bucket * width, device="cuda").view(bucket, width)
+    prefix = torch.arange(bucket, device="cuda", dtype=torch.int32) + 100
+    batch = SimpleNamespace(
+        batch_size=bucket,
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        input_ids=candidates.flatten(),
+        seq_lens=prefix,
+    )
+    logits = torch.zeros(bucket * width, 32, device="cuda")
+    out = LogitsProcessorOutput(next_token_logits=logits)
+    epilogue.capture_hook(runner, out, batch, bucket * width)
+    assert not epilogue.captured(bucket)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        epilogue.capture_hook(runner, out, batch, bucket * width)
+    assert epilogue.captured(bucket)
+    for offset in (0, 1, 2):
+        prefix.add_(1)
+        target = candidates.roll(-1, dims=1)
+        target[offset, 0] = 30
+        target[(offset + 1) % bs, 2] = 31
+        logits.zero_().scatter_(1, target.reshape(-1, 1), 1.0)
+        graph.replay()
+        correct, bonus = compute_dflash_correct_drafts_and_bonus(
+            candidates=candidates[:bs], target_predict=target[:bs]
+        )
+        tokens, lens = block_accept_tokens(candidates[:bs], correct, bonus)
+        expected = (correct, lens, bonus, tokens, prefix[:bs].long() + lens)
+        result = epilogue.read_accept(bs, tuple(torch.empty_like(t) for t in expected))
+        actual = (
+            result.num_correct_drafts,
+            result.accept_lens,
+            result.bonus_tokens,
+            result.tokens,
+            result.new_seq_lens,
+        )
+        for a, e in zip(actual, expected):
+            torch.testing.assert_close(a, e, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("block_size", [2, 3, 5, 8, 16])
 @pytest.mark.parametrize("bs", [1, 7, 64])
 @pytest.mark.parametrize("accept", ["greedy", "sampled", "reject_all", "accept_all"])

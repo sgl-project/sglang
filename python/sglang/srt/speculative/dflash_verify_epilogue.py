@@ -36,7 +36,6 @@ class DFlashVerifyEpilogue:
         self.accept_tokens = ints(max_bs, block_size, dtype=torch.int64)
         self.new_seq_lens = ints(max_bs, dtype=torch.int64)
         self.captured_bs: set[int] = set()
-        self._armed = False
         self._logged_first_serve = False
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
@@ -72,18 +71,14 @@ class DFlashVerifyEpilogue:
             new_seq_lens_out=self.new_seq_lens[:bs],
         )
 
-    def begin_step(self, *, armed: bool) -> None:
-        # A graph restored from an archive ran no capture hook, so it fills no accept here.
-        self._armed = armed and bool(self.captured_bs)
-
-    def serves(self, *, bs: int, ran_graph: bool) -> bool:
-        served = self._armed and ran_graph and any(b >= bs for b in self.captured_bs)
-        if served and not self._logged_first_serve:
-            logger.info("DFLASH verify epilogue serves its first round: bs=%d", bs)
-            self._logged_first_serve = True
-        return served
+    def captured(self, padded_bs: int) -> bool:
+        # Restored graphs did not run our hook. Only trust the actual replay bucket.
+        return padded_bs in self.captured_bs
 
     def read_accept(self, bs: int, dsts: tuple) -> BlockAccept:
+        if not self._logged_first_serve:
+            logger.info("DFLASH verify epilogue serves its first round: bs=%d", bs)
+            self._logged_first_serve = True
         srcs = (
             self.num_correct_drafts[:bs],
             self.accept_lens[:bs],

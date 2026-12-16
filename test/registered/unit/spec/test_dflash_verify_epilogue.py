@@ -40,15 +40,14 @@ class TestDFlashVerifyEpilogue(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_graph_never_captured_never_arms(self):
-        """A graph restored from a persisted archive ran no capture hook, so its
-        replays fill no accept the worker could read."""
-        self.epilogue.begin_step(armed=True)
-        self.assertFalse(self.epilogue.serves(bs=2, ran_graph=True))
+    def test_only_locally_captured_bucket_can_serve(self):
+        """A restored graph cannot borrow another bucket's capture status."""
+        self.assertFalse(self.epilogue.captured(2))
+        self.epilogue.captured_bs.add(_BUCKET)
+        self.assertFalse(self.epilogue.captured(2))
+        self.assertTrue(self.epilogue.captured(_BUCKET))
 
     def test_read_accept_survives_next_replay(self):
-        self.epilogue.captured_bs.add(_BUCKET)
-        self.epilogue.begin_step(armed=True)
         out = LogitsProcessorOutput(next_token_logits=torch.zeros(_BUCKET * _BLOCK, 5))
         self.epilogue._record(out, _verify_batch())
         dsts = (
