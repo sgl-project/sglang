@@ -135,6 +135,148 @@ class _FakeGroup:
             output.copy_(input_tensor)
 
 
+class TestNpuDcpReplicatedQ(CustomTestCase):
+    def setUp(self):
+        from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimW8A8Int8
+
+        super().setUp()
+
+        def all_gather(x, dim):
+            shards = [x + 32, x] if self.group.rank_in_group else [x, x + 32]
+            return torch.cat(shards, dim)
+
+        self.group = MagicMock(world_size=2, rank_in_group=0)
+        self.group.all_gather.side_effect = all_gather
+        self.proj = SimpleNamespace(
+            scheme=ModelSlimW8A8Int8(
+                {"q.weight": "W8A8_DYNAMIC", "q.weight_scale": "W8A8_DYNAMIC"}, "q"
+            ),
+            quant_method=object(),
+            input_size=4,
+            output_size_per_partition=6,
+            weight=torch.arange(24, dtype=torch.int8).view(4, 6),
+            weight_scale=torch.arange(6, dtype=torch.bfloat16) + 1,
+        )
+        self.layer = SimpleNamespace(
+            supports_dcp_replicated_q_proj=True,
+            use_dsa=False,
+            num_local_heads=2,
+            has_q_b_proj=True,
+            q_b_proj=self.proj,
+            w_kc=torch.arange(12, dtype=torch.bfloat16).view(2, 3, 2).transpose(1, 2),
+            w_scale=1.0,
+            w_kc_qrep=None,
+        )
+
+    def _prepare(self, draft=False, mlapo=False):
+        from sglang.srt.model_executor import model_runner as mr
+
+        model = SimpleNamespace(modules=lambda: [self.layer])
+        runner = SimpleNamespace(model=model, is_draft_worker=draft)
+        parallel = SimpleNamespace(dcp_group=self.group)
+        with (
+            patch.object(mr, "_is_npu", True),
+            patch.object(mr, "get_parallel", return_value=parallel),
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.mla_preprocess.is_mla_preprocess_enabled",
+                return_value=mlapo,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.npu_format_cast",
+                side_effect=lambda x, *args: x,
+            ),
+        ):
+            mr.ModelRunner._prepare_replicated_q_proj(runner)
+
+    def test_modelslim_q_and_absorb_weights(self):
+        self.group.rank_in_group = 1
+        weight = self.proj.weight.clone()
+        scale = self.proj.weight_scale.clone()
+        kc = self.layer.w_kc.detach()
+        self._prepare()
+        replica = self.layer.q_b_proj_qrep
+        self.assertIs(replica.quant_method, self.proj.quant_method)
+        self.assertIs(replica.scheme, self.proj.scheme)
+        torch.testing.assert_close(replica.weight, torch.cat([weight + 32, weight], 1))
+        self.assertNotEqual(
+            self.proj.weight.untyped_storage().data_ptr(),
+            replica.weight.untyped_storage().data_ptr(),
+        )
+        torch.testing.assert_close(replica.weight_scale, torch.cat([scale + 32, scale]))
+        self.assertEqual(
+            self.proj.weight_scale.data_ptr(),
+            replica.weight_scale.chunk(2)[1].data_ptr(),
+        )
+        self.assertEqual(self.layer.w_kc.data_ptr(), kc.data_ptr())
+        torch.testing.assert_close(self.layer.w_kc_qrep, torch.cat([kc + 32, kc]))
+        self.assertTrue(self.layer.w_kc_qrep.is_contiguous())
+
+    def test_mla_preprocess_dynamic_int8_requires_matching_projections(self):
+        self.layer.use_dsa = True
+        self.layer.fused_qkv_a_proj_with_mqa = SimpleNamespace(scheme=None)
+        self._prepare(mlapo=True)
+        self.layer.fused_qkv_a_proj_with_mqa.scheme = self.proj.scheme
+        self._prepare(mlapo=True, draft=True)
+        self.group.all_gather.assert_not_called()
+
+        self._prepare(mlapo=True)
+        replica = self.layer.q_b_proj_qrep
+        self.assertEqual(replica.input_size, self.proj.input_size)
+        self.assertEqual(replica.weight.shape, (4, 12))
+        self.assertEqual(replica.weight_scale.shape, (12,))
+        self.assertEqual(self.layer.w_kc_qrep.shape, (4, 2, 3))
+
+    def test_unquantized_projection_storage(self):
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        for rank, name, dtype, mlapo, prolog in (
+            (0, "q_b_proj", torch.bfloat16, False, False),
+            (1, "q_proj", torch.float16, False, False),
+            (0, "q_b_proj", torch.bfloat16, True, False),
+            (1, "q_b_proj", torch.float16, True, False),
+            (1, "q_b_proj", torch.bfloat16, True, True),
+        ):
+            with self.subTest(rank=rank, name=name, mlapo=mlapo, prolog=prolog):
+                self.group.rank_in_group = rank
+                self.layer.has_q_b_proj = name == "q_b_proj"
+                self.layer.use_dsa = mlapo
+                self.layer.rotary_emb = object()
+                self.layer.quant_config = None
+                self.layer.fused_qkv_a_proj_with_mqa = torch.nn.Linear(
+                    4, 8, dtype=dtype
+                )
+                proj = torch.nn.Linear(4, 6, bias=False, dtype=dtype)
+                proj.quant_method = UnquantizedLinearMethod()
+                setattr(self.layer, name, proj)
+                local = proj.weight.detach()
+                self.layer.q_b_proj_qrep_weight = None
+                with patch(
+                    "sglang.srt.hardware_backend.npu.attention.mla_preprocess.is_npu_arch35",
+                    return_value=prolog,
+                ):
+                    self._prepare(mlapo=mlapo)
+                shards = self.layer.q_b_proj_qrep_weight.chunk(2)
+                torch.testing.assert_close(shards[rank], local)
+                torch.testing.assert_close(shards[1 - rank], local + 32)
+                expected = local if prolog else shards[rank]
+                self.assertEqual(proj.weight.data_ptr(), expected.data_ptr())
+                self.assertTrue(self.layer.q_b_proj_qrep_weight.is_contiguous())
+
+    def test_unsupported_layers_skip_collectives(self):
+        self._prepare(draft=True)
+        self._prepare(mlapo=True)
+        for obj, field, value in (
+            (self.layer, "w_kc", self.layer.w_kc.to(torch.int8)),
+            (self.layer, "w_kc", self.layer.w_kc.to(torch.float8_e4m3fn)),
+            (self.proj, "scheme", None),
+            (self.proj.scheme, "is_dynamic", False),
+        ):
+            with self.subTest(field=field), patch.object(obj, field, value):
+                self._prepare()
+                self.assertIsNone(self.layer.w_kc_qrep)
+        self.group.all_gather.assert_not_called()
+
+
 class TestNpuDcpLengths(CustomTestCase):
     PAGE_SIZE = 4
 
