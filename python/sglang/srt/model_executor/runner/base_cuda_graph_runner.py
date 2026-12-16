@@ -23,7 +23,6 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence, Tuple
 
 from sglang.srt.configs.model_config import is_deepseek_dsa
-from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
 from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
@@ -87,9 +86,8 @@ def get_batch_sizes_to_capture(
 
     capture_bs = list(get_exec().graph.cuda_graph_config.decode.bs)
     num_max_requests = model_runner.req_to_token_pool.size
-    dllm_config = DllmConfig.from_server_args(model_runner.server_args)
-    if dllm_config is not None and dllm_config.requires_separate_context_encoding:
-        num_max_requests = min(num_max_requests, dllm_config.max_running_requests)
+    if get_exec().dllm.dllm_algorithm is not None:
+        num_max_requests = min(num_max_requests, model_runner.max_running_requests)
 
     # These are decode/verify/draft buckets, not CP-prefill buckets. On the
     # full-TP DSA dispatch path their rows are replicated across CP ranks, so

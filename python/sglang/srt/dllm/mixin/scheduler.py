@@ -37,7 +37,9 @@ if TYPE_CHECKING:
 class SchedulerDllmMixin:
     def init_diffusion_llm(self: Scheduler):
         self.dllm_config = (
-            DllmConfig.from_server_args(self.server_args)
+            DllmConfig.from_server_args(
+                self.server_args, default_max_running_requests=self.max_running_requests
+            )
             if get_exec().dllm.dllm_algorithm is not None
             else None
         )
