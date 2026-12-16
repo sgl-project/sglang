@@ -34,7 +34,9 @@ def _exec(deterministic):
 class TestTailGraphDeterministic(CustomTestCase):
     def _create(self, deterministic, max_rows=2048):
         with (
-            patch.object(replay_tail, "is_cuda", return_value=True),
+            # maybe_create reads the import-time flags, so patch those.
+            patch.object(replay_tail, "_is_cuda", True),
+            patch.object(replay_tail, "_is_hip", False),
             patch.object(replay_tail, "get_exec", return_value=_exec(deterministic)),
             envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.override(max_rows),
             envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False),
