@@ -136,6 +136,11 @@ class Ernie5_5MlaAttnBackend(DeepseekSparseAttnBackend):
             ks, ke = k_range
             lengths = lengths.masked_fill(~keep, 0)
             k_range = (ks, torch.where(keep, ke, ks))
+        if k_range is not None:
+            # The key range ends where the lengths do: append_window_to_topk adds the
+            # window, so a window key the indexer picked would be attended twice.
+            ks, ke = k_range
+            k_range = (ks, ks + _topk_lengths(ke - ks, self.window))
         return dataclasses.replace(
             metadata,
             attn_metadata=dataclasses.replace(
@@ -168,6 +173,7 @@ class Ernie5_5MlaAttnBackend(DeepseekSparseAttnBackend):
         sm_scale: float,
         topk_length: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
+        allow_small_heads: bool = False,
     ) -> torch.Tensor:
         """Attention reads ``top-k plus the last window``; a bf16 cache here is
         a bf16 pool or prefill's dequantized copy, and takes the parent's kernel."""
@@ -212,10 +218,13 @@ class Ernie5_5MlaAttnBackend(DeepseekSparseAttnBackend):
                 sm_scale=sm_scale,
                 topk_length=topk_length,
                 attn_sink=attn_sink,
+                allow_small_heads=allow_small_heads,
             )
         # The sched-meta API is the only FlashMLA entry that reads the packed fp8
         # cache and takes a sink; it runs flashmla_kv_num_q_heads heads.
-        from sgl_kernel.flash_mla import flash_mla_with_kvcache
+        from sglang.kernels.ops.attention.flash_mla_interface import (
+            flash_mla_with_kvcache,
+        )
 
         if attn_sink is None:
             raise RuntimeError("ERNIE 5.5 Flash MLA layers always carry a sink")
@@ -252,7 +261,7 @@ class Ernie5_5MlaAttnBackend(DeepseekSparseAttnBackend):
         The kernel builds only into an empty metadata from per-row lengths,
         so it is reset every step; a captured graph keeps its own objects.
         """
-        from sgl_kernel.flash_mla import get_mla_metadata
+        from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
         key = (num_rows, width)
         if torch.cuda.is_current_stream_capturing():

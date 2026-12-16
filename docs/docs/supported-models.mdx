@@ -32,7 +32,7 @@ SGLang supports model families across text generation, retrieval, and reward wor
     title="Diffusion language models"
     mode="card"
     className="max-w-sm mx-auto"
-    href="./sglang-diffusion/index"
+    href="./supported-models/diffusion_language_models"
     img="/cards/dLLM-card.png"
   >
     Score-based and diffusion backbones for structured text generation

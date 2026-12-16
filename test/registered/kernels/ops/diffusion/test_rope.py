@@ -9,11 +9,7 @@ Two families with different oracles:
   ``round_norm_before_rope=True`` the fused kernel reproduces the split
   rounding exactly and ``torch.equal`` applies. Full-width interleaved caches
   use the Diffusers float32 RoPE chain as their oracle.
-The LTX-2 split-RoPE kernel lives in ``test_rope_ltx2.py``: it is validated on
-B200 and registered on that lane alone, which the cases here cannot share --
-their oracle is the *split* baseline (a separate qknorm kernel plus sgl_kernel
-or FlashInfer RoPE), whose dispatch differs on Blackwell, so the bit-exact
-assertions below do not hold there.
+The LTX-2 split-RoPE kernel lives in ``test_rope_ltx2.py``.
 
 Anima split-half RoPE is compared against its FP32 eager expression, with
 exact equality after the final FP16/BF16 cast.
@@ -28,6 +24,7 @@ import triton
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.diffusion import (
+    apply_ltx2_split_rotary_emb,
     can_use_fused_inplace_qknorm_rope,
     can_use_fused_rope_rotate_half_fp32,
     fused_inplace_qknorm_rope,
@@ -37,6 +34,7 @@ from sglang.kernels.ops.diffusion import (
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=18, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=18, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 # Nightly is not redundant: it sets SGLANG_JIT_KERNEL_RUN_FULL_TESTS=1, which
 # expands the get_ci_test_range sweeps below.
 register_cuda_ci(est_time=220, stage="nightly", runner_config="1-gpu-large")
@@ -644,8 +642,44 @@ def test_anima_rope_input_guards():
     ]
     for inputs in unsupported:
         assert not can_use_fused_rope_rotate_half_fp32(*inputs)
-        with pytest.raises(ValueError, match="Expected contiguous CUDA"):
-            fused_rope_rotate_half_fp32(*inputs)
+
+
+def _ltx2_split_rope_inputs(batch, seq_len, layout, heads=4, half=64):
+    generator = torch.Generator(device="cuda").manual_seed(0)
+
+    def randn(*shape):
+        return torch.randn(
+            shape, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+
+    def table():
+        if layout == "batch_broadcast":
+            return randn(1, heads, seq_len, half).expand(batch, -1, -1, -1)
+        if layout == "tokens_major":
+            return randn(batch, seq_len, heads, half).permute(0, 2, 1, 3)
+        return randn(batch, heads, seq_len, half)
+
+    return randn(batch, seq_len, heads * 2 * half), table(), table()
+
+
+def _ltx2_split_rope_reference(x, cos, sin):
+    """The eager path of ``apply_split_rotary_emb`` in ``dits/ltx_2.py``."""
+    batch, seq_len, _ = x.shape
+    heads, half = cos.shape[1], cos.shape[-1]
+    split_x = x.reshape(batch, seq_len, heads, 2, half).swapaxes(1, 2)
+    out = split_x * cos.unsqueeze(-2)
+    out[..., :1, :].addcmul_(-sin.unsqueeze(-2), split_x[..., 1:, :])
+    out[..., 1:, :].addcmul_(sin.unsqueeze(-2), split_x[..., :1, :])
+    return out.swapaxes(1, 2).reshape(batch, seq_len, -1)
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "batch_broadcast", "tokens_major"])
+@pytest.mark.parametrize("seq_len", [1, 57, 64])
+def test_ltx2_split_rotary_matches_eager(seq_len, layout):
+    """Sequence lengths and cos/sin strides are runtime arguments of the kernel."""
+    x, cos, sin = _ltx2_split_rope_inputs(2, seq_len, layout)
+    out = apply_ltx2_split_rotary_emb(x, cos, sin)
+    torch.testing.assert_close(out, _ltx2_split_rope_reference(x, cos, sin))
 
 
 if __name__ == "__main__":

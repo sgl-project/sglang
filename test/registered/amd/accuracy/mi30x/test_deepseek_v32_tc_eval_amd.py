@@ -3,31 +3,28 @@
 Tests DeepSeek-V3.2 with Torch Compile configuration using few-shot
 completion benchmark on MI325/MI300X.
 
-Registry: nightly-amd-accuracy-8-gpu-deepseek-v32-tc suite
+Registry: nightly-accuracy-test-8-gpu-amd-deepseek-v32-tc suite
 """
 
 import os
 import unittest
-from types import SimpleNamespace
 
 from sglang.srt.utils import kill_process_tree
+from sglang.test.amd.few_shot import check_decode_speed, check_gsm8k
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
-from sglang.test.send_one import BenchArgs, send_one_prompt
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    is_in_ci,
     popen_launch_server,
-    write_github_step_summary,
 )
 
 # Register for AMD CI - DeepSeek-V3.2 TC accuracy test
 register_amd_ci(
     est_time=7200,
-    suite="nightly-amd-accuracy-8-gpu-deepseek-v32-tc",
+    suite="nightly-accuracy-test-8-gpu-amd-deepseek-v32-tc",
     nightly=True,
+    disabled="Older model generation; AMD nightly keeps the latest two per family",
 )
 
 DEEPSEEK_V32_MODEL_PATH = "deepseek-ai/DeepSeek-V3.2"
@@ -59,7 +56,8 @@ class TestDeepseekV32TC(CustomTestCase):
             "--cuda-graph-max-bs-decode",
             "8",
             "--enable-torch-compile",
-            "--disable-cuda-graph",
+            "--disable-decode-cuda-graph",
+            "--disable-prefill-cuda-graph",
             "--model-loader-extra-config",
             '{"enable_multithread_load": true}',
             "--watchdog-timeout",
@@ -85,36 +83,17 @@ class TestDeepseekV32TC(CustomTestCase):
 
         Named with 'a' prefix to run first (alphabetically) to warm up the server.
         """
-        args = SimpleNamespace(
+        check_gsm8k(
+            self,
+            "deepseek-v32 TC MI325",
             num_shots=20,
-            data_path=None,
             num_questions=1400,
-            parallel=1400,
-            max_new_tokens=512,
-            host="127.0.0.1",
-            port=int(self.base_url.split(":")[-1]),
+            min_accuracy=GSM8K_ACCURACY_THRESHOLD,
         )
-        metrics = run_eval_few_shot_gsm8k(args)
-        print(f"{metrics=}")
-
-        if is_in_ci():
-            write_github_step_summary(
-                f'### test_gsm8k (deepseek-v32 TC MI325)\n{metrics["accuracy"]=:.3f}\n'
-            )
-            self.assertGreater(metrics["accuracy"], GSM8K_ACCURACY_THRESHOLD)
 
     def test_bs_1_speed(self):
         """Single batch speed test for TC configuration."""
-        args = BenchArgs(port=int(self.base_url.split(":")[-1]), max_new_tokens=2048)
-        acc_length, speed = send_one_prompt(args)
-
-        print(f"{speed=:.2f}")
-
-        if is_in_ci():
-            write_github_step_summary(
-                f"### test_bs_1_speed (deepseek-v32 TC MI325)\n{speed=:.2f} token/s\n"
-            )
-            self.assertGreater(speed, 10)
+        check_decode_speed(self, "deepseek-v32 TC MI325", min_speed=10)
 
 
 if __name__ == "__main__":

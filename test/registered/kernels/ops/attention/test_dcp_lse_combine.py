@@ -13,10 +13,11 @@ from unittest.mock import MagicMock
 
 import torch
 
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=18, stage="base-b", runner_config="1-gpu-large")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-large-amd")
 
 
 class TestLSECombineTritonVsCPU(CustomTestCase):
@@ -90,6 +91,41 @@ class TestLSECombineTritonVsCPU(CustomTestCase):
 
     def test_n4_large_head_dim(self):
         self._run_combine_test(N=4, B=8, H_local=8, D=512, is_base_e=True)
+
+    def test_non_contiguous_recv_lse_return_lse(self):
+        """out_lse uses its own strides rather than non-contiguous recv_lse strides."""
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_lse_combine_triton
+        from sglang.test.kernels.dcp import lse_weighted_combine_cpu
+
+        torch.manual_seed(42)
+        N, B, H_local, D = 2, 4, 8, 64
+        partial_outputs = torch.randn(
+            N, B, H_local, D, device=self.device, dtype=torch.bfloat16
+        )
+        # Transposed/non-contiguous recv_lse so recv_lse.stride(1) != out_lse.stride(0).
+        raw_lse = torch.randn(N, H_local, B, device=self.device, dtype=torch.float32)
+        recv_lse = raw_lse.transpose(1, 2)
+        assert not recv_lse.is_contiguous()
+
+        cpu_out = lse_weighted_combine_cpu(
+            partial_outputs.cpu(),
+            recv_lse.cpu(),
+            is_lse_base_on_e=True,
+        )
+        cpu_lse = torch.logsumexp(recv_lse.cpu().float(), dim=0)
+        triton_out, triton_lse = dcp_lse_combine_triton(
+            partial_outputs,
+            recv_lse,
+            is_lse_base_on_e=True,
+            return_lse=True,
+        )
+
+        torch.testing.assert_close(
+            triton_out.float().cpu(), cpu_out.float(), atol=1e-2, rtol=1e-2
+        )
+        torch.testing.assert_close(
+            triton_lse.float().cpu(), cpu_lse.float(), atol=1e-5, rtol=1e-4
+        )
 
     def test_flashmla_natural_log_lse_correction(self):
         """Natural-log LSEs log(2), log(8) give an 8/10 local weight."""
@@ -249,12 +285,11 @@ class TestLSEBaseByBackend(CustomTestCase):
     """Which attention backends report LSE in natural log."""
 
     def test_natural_log_lse_backends(self):
-        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
-            is_mla_dcp_lse_base_on_e,
-        )
+        from sglang.srt.layers.dcp.layout import is_mla_dcp_lse_base_on_e
 
         self.assertTrue(is_mla_dcp_lse_base_on_e("flashmla"))
         self.assertTrue(is_mla_dcp_lse_base_on_e("cutedsl_mla"))
+        self.assertTrue(is_mla_dcp_lse_base_on_e("fa3"))
         self.assertFalse(is_mla_dcp_lse_base_on_e("flashinfer_mla"))
         self.assertFalse(is_mla_dcp_lse_base_on_e("trtllm_mla"))
         self.assertFalse(is_mla_dcp_lse_base_on_e(None))
@@ -402,6 +437,32 @@ class TestDCPA2AReduceWithCUDAGraphBuffers(CustomTestCase):
                 self.assertTrue(
                     torch.equal(lane, lse.view(B, N, H_per_rank).permute(1, 0, 2))
                 )
+
+    def test_pack_strided_partials(self):
+        """Partials sliced out of a head-padded kernel output pack without a
+        contiguous copy."""
+        from sglang.kernels.ops.attention.dcp_kernels import dcp_pack_a2a_send
+
+        N, B, H_per_rank, D, H_pad = 8, 3, 12, 512, 128
+        H = H_per_rank * N
+        out_pad = torch.randn(B, 1, H_pad, D, device=self.device, dtype=torch.bfloat16)
+        lse_pad = torch.randn(B, H_pad, 1, device=self.device, dtype=torch.float32)
+        out = out_pad[:, :, :H].view(B, H, D)
+        lse = lse_pad.view(B, H_pad)[:, :H]
+        self.assertFalse(out.is_contiguous() or lse.is_contiguous())
+
+        partial_o = torch.empty(
+            B, H_per_rank, N, D, dtype=torch.bfloat16, device=self.device
+        )
+        stats = torch.empty(B, H_per_rank, N, device=self.device, dtype=torch.float32)
+        dcp_pack_a2a_send(
+            out, lse, partial_o.permute(2, 0, 1, 3), stats.permute(2, 0, 1)
+        )
+
+        self.assertTrue(
+            torch.equal(partial_o, out.view(B, N, H_per_rank, D).permute(0, 2, 1, 3))
+        )
+        self.assertTrue(torch.equal(stats, lse.view(B, N, H_per_rank).permute(0, 2, 1)))
 
     def test_pack_serves_the_split_peer_inside_layout(self):
         from sglang.kernels.ops.attention.dcp_kernels import dcp_pack_a2a_send

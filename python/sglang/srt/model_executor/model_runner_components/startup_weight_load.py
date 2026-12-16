@@ -45,22 +45,6 @@ _SUPPORTED_ARCHITECTURES = frozenset(
 _SUPPORTED_DTYPES = frozenset({torch.float16, torch.bfloat16})
 
 
-def _get_canonical_model_class(architecture: str):
-    if architecture == "LlamaForCausalLM":
-        from sglang.srt.models.llama import LlamaForCausalLM
-
-        return LlamaForCausalLM
-    if architecture == "Qwen2ForCausalLM":
-        from sglang.srt.models.qwen2 import Qwen2ForCausalLM
-
-        return Qwen2ForCausalLM
-    if architecture == "Qwen3ForCausalLM":
-        from sglang.srt.models.qwen3 import Qwen3ForCausalLM
-
-        return Qwen3ForCausalLM
-    raise ValueError(f"Unsupported startup-overlap architecture: {architecture}")
-
-
 class StartupWeightLoadState(str, enum.Enum):
     CREATED = "created"
     PREPARING = "preparing"
@@ -74,6 +58,7 @@ class StartupWeightLoadState(str, enum.Enum):
 class StartupWeightLoadOptions:
     device: str
     is_cuda_platform: bool
+    is_npu: bool
     cuda_graph_enabled: bool
     prefill_cuda_graph_backend: Backend
     is_draft_worker: bool
@@ -115,6 +100,7 @@ class StartupWeightLoadOptions:
         return cls(
             device=get_device().device,
             is_cuda_platform=current_platform.is_cuda(),
+            is_npu=current_platform.is_npu(),
             cuda_graph_enabled=cuda_graph_enabled,
             prefill_cuda_graph_backend=cuda_graph_config.prefill.backend,
             is_draft_worker=is_draft_worker,
@@ -338,7 +324,11 @@ class StartupWeightLoadManager:
         # Keep these checks here because they depend on resolved loader and model
         # state; ServerArgs owns only the mode selection.
         basic_rules = (
-            (not options.is_cuda_platform or options.device != "cuda", "CUDA only"),
+            (
+                not (options.is_cuda_platform or options.is_npu)
+                or options.device not in ("cuda", "npu"),
+                "CUDA or NPU only",
+            ),
             (not options.cuda_graph_enabled, "CUDA graph capture is disabled"),
             (
                 options.prefill_cuda_graph_backend == Backend.TC_PIECEWISE,
@@ -434,7 +424,10 @@ class StartupWeightLoadManager:
         )
         if (
             resolved_architecture != architecture
-            or resolved_model_class is not _get_canonical_model_class(architecture)
+            # Read from the class itself: a subclass does not inherit support.
+            or not resolved_model_class.__dict__.get(
+                "supports_startup_weight_overlap", False
+            )
         ):
             return "the native SGLang model implementation is required"
         return None
