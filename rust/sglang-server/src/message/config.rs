@@ -79,6 +79,8 @@ pub struct RuntimeConfig {
     pub server_args: Arc<ServerArgs>,
     /// A model package's keys for native `/generate` frames.
     pub generate_hook: Option<Arc<dyn crate::GenerateHook>>,
+    /// A model package's check or edit of native `/generate` bodies.
+    pub generate_body_hook: Option<Arc<dyn crate::GenerateBodyHook>>,
     /// A model package's admission check on every client generation.
     pub generate_validator: Option<Arc<dyn crate::GenerateValidator>>,
     /// A model package's hook on every abort that names live requests.
@@ -96,6 +98,7 @@ impl Default for RuntimeConfig {
             rust_server_args: RustServerServerArgs::default(),
             server_args: Arc::new(ServerArgs::default()),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -183,6 +186,8 @@ pub struct ServerArgs {
     /// Pinned tokenizer threads / detok shards (Python asserts both ≥ 1).
     pub tokenizer_worker_num: usize,
     pub detokenizer_worker_num: usize,
+    /// `--tokenizer-backend`: `huggingface` or `fastokens`.
+    pub tokenizer_backend: String,
     /// Token-ids-in / token-ids-out mode: no tokenizer load, raw `output_ids`
     /// frames.
     pub skip_tokenizer_init: bool,
@@ -327,6 +332,7 @@ impl ServerArgs {
         enable_cache_report,
         tokenizer_worker_num,
         detokenizer_worker_num,
+        tokenizer_backend,
         skip_tokenizer_init,
         skip_server_warmup,
         vlm_warmup_image_base64,
@@ -400,6 +406,7 @@ impl ServerArgs {
         enable_cache_report: bool,
         tokenizer_worker_num: usize,
         detokenizer_worker_num: usize,
+        tokenizer_backend: String,
         skip_tokenizer_init: bool,
         skip_server_warmup: bool,
         vlm_warmup_image_base64: Option<String>,
@@ -475,6 +482,7 @@ impl ServerArgs {
             enable_cache_report,
             tokenizer_worker_num,
             detokenizer_worker_num,
+            tokenizer_backend,
             skip_tokenizer_init,
             skip_server_warmup,
             vlm_warmup_image_base64,
@@ -562,6 +570,7 @@ impl Default for ServerArgs {
             enable_cache_report: false,
             tokenizer_worker_num: 1,
             detokenizer_worker_num: 1,
+            tokenizer_backend: "huggingface".into(),
             skip_tokenizer_init: false,
             skip_server_warmup: false,
             vlm_warmup_image_base64: None,
@@ -607,12 +616,27 @@ impl Default for ServerArgs {
     }
 }
 
+/// A route's auth level, Python's `AuthLevel` (`sglang.srt.utils.auth`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthLevel {
+    Normal,
+    AdminOptional,
+    AdminForce,
+}
+
 /// The server's API keys. An empty key is no key, as in Python, whose checks
 /// test the keys' truthiness. `Debug` does not print them.
+///
+/// `declared_levels` are an embedding package's own declarations of a route's
+/// auth level (`Server::start_with_extensions`), by the route's path. A
+/// declared level wins over the route's entry in `auth_levels.json`, as a
+/// level that a package writes to Python's `AUTH_LEVELS` at install does.
 #[derive(Clone, Default)]
 pub struct ApiKeys {
     pub api_key: Option<String>,
     pub admin_api_key: Option<String>,
+    pub declared_levels: HashMap<String, AuthLevel>,
 }
 
 impl ApiKeys {
@@ -621,6 +645,7 @@ impl ApiKeys {
         Self {
             api_key: non_empty(api_key),
             admin_api_key: non_empty(admin_api_key),
+            declared_levels: HashMap::new(),
         }
     }
 }
@@ -633,6 +658,7 @@ impl std::fmt::Debug for ApiKeys {
                 "admin_api_key",
                 &self.admin_api_key.as_ref().map(|_| "<redacted>"),
             )
+            .field("declared_levels", &self.declared_levels)
             .finish()
     }
 }
@@ -675,6 +701,11 @@ pub struct DeploymentInfo {
     pub hicache_write_policy: Option<String>,
     pub hicache_host_total_tokens: Option<u64>,
     pub kv_event_sources: Vec<KvEventSource>,
+    /// The scheduler publisher's private PUB socket this listener relays as
+    /// `sglang.api.v1.KvEvents`; set only when it publishes and gRPC is on. Reported
+    /// only as gRPC's `grpc_kv_events_block_size`.
+    #[serde(skip_serializing)]
+    pub kv_event_relay: Option<KvEventRelaySource>,
     pub rust_server_endpoints: Vec<RustServerEndpoint>,
     /// Every Rust listener of this launch on this node; the same table on each.
     pub node_listeners: Vec<NodeRustListener>,
@@ -722,6 +753,14 @@ pub struct KvEventSource {
     pub dp_rank: u32,
     pub endpoint: String,
     pub topic: String,
+    pub block_size: u32,
+}
+
+/// The private socket the listener relays, and its events' block size, which
+/// Python computes as for `kv_event_sources`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct KvEventRelaySource {
+    pub endpoint: String,
     pub block_size: u32,
 }
 

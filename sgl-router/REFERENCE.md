@@ -307,7 +307,8 @@ prefill completes. Every closed connection logs a warning and counts in
 `sgl_router_worker_closed_connections_total{worker_url,action}` with `action`
 `resent`, `redispatched` or `failed`. All of this is HTTP/1.1 only: on h2c one
 connection carries many requests, so a closed one is an ordinary failure. Idle
-connections leave the pool after 3 s, under SGLang's default 5 s keep-alive.
+connections leave the pool after 3 s, under the engine's keep-alive
+(`SGLANG_TIMEOUT_KEEP_ALIVE`, 75 s by default).
 
 
 ### Circuit breaker
@@ -725,10 +726,12 @@ supporting it, and a request that ends with a system turn is never a prefill.
 template, without calling an engine. Image tokens are not counted, and a model
 without a chat template answers 500 rather than a raw-text estimate.
 
-`thinking` sets the `thinking` / `enable_thinking` chat template kwargs. The
-engine's own `/v1/messages` also adapts it per reasoning parser (for example
-`reasoning_effort` for Hunyuan), which the router cannot see; on such models
-use `output_config.effort` or `chat_template_kwargs` directly.
+`thinking` sets the `thinking` / `enable_thinking` chat template kwargs. When
+every worker for the model reports `supports_mistral_common_thinking` in
+`/server_info`, the router also maps `enabled` and `adaptive` to
+`reasoning_effort: high` and `disabled` to `none`, unless `output_config.effort`
+or `chat_template_kwargs.reasoning_effort` is non-null. For other parsers that
+need an effort, such as Hunyuan, set it explicitly.
 
 ## DeepSeek V4 and V4.1
 
