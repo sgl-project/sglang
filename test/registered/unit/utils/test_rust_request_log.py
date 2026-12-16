@@ -73,7 +73,7 @@ _GENERATE_FIELDS = (
     "bootstrap_port",
     "bootstrap_room",
     "routed_dp_rank",
-    "routing_key",  # neither per item nor shared: an item keeps the default
+    "routing_key",  # shared by a batch's items
     "priority",
     "extra_key",
     "custom_labels",
@@ -220,8 +220,9 @@ _CASES = [
     },
     {
         # A batch item's `Finish` object is Python's `obj[i]`: its own entry
-        # of the per-item fields, the shared ones, defaults for the rest
-        # (`routing_key`). The batch's `Receive` is best effort, not compared.
+        # of the per-item fields, the shared ones (including `routing_key`),
+        # and defaults for the rest. The batch's `Receive` is best effort, not
+        # compared.
         "name": "batch_item",
         "batch_item": 1,
         "body": {
