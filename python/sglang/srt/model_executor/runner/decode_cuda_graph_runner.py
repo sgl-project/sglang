@@ -147,6 +147,9 @@ except ImportError:
     KTRANSFORMERS_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
+# SGLANG_Q35MF_MKH_N3B, read per call so q38_ab can toggle it (EAGER1); self._restage_skip marks the runners whose
+# __init__ ran (the class default keeps the others off)
+_N3B = envs.SGLANG_Q35MF_MKH_N3B.get()
 
 
 @contextlib.contextmanager
@@ -587,7 +590,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         # SGLANG_Q35MF_MKH_N3B: a pre-planned replay skips copying input_ids and
         # positions again when the full load_batch copied them (_restage_is_redundant)
-        self._restage_skip = envs.SGLANG_Q35MF_MKH_N3B.get()
+        self._restage_skip = True
         self._staged_inputs: Optional[tuple] = None
         # The DSpark draft runner's prep has no host-fed plan, so the guard above does
         # not apply where its backend says so.
@@ -1690,7 +1693,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             pp_proxy_tensors=pp_proxy_tensors,
             skip_slots=STAGED_SLOTS if early_staged else frozenset(),
         )
-        if self._restage_skip and not early_staged:
+        if _N3B and self._restage_skip and not early_staged:
             self._staged_inputs = self._staged_signature(forward_batch)
         if self._skips_prefilled_inputs:
             self._prefilled_inputs = (forward_batch.input_ids, forward_batch.positions)
@@ -1981,9 +1984,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _copy_replay_inputs(self, forward_batch: ForwardBatch) -> None:
         prefilled = self._prefilled_inputs
         self._prefilled_inputs = None
-        staged = None
-        if self._restage_skip:
-            staged, self._staged_inputs = self._staged_inputs, None
+        staged, self._staged_inputs = self._staged_inputs, None
+        if not (_N3B and self._restage_skip):
+            staged = None
         if self._restage_is_redundant(staged, forward_batch):
             return
         # The plan-time load (or the early stage it took) filled these from the very
