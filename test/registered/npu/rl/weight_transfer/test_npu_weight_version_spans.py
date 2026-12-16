@@ -127,6 +127,11 @@ class TestNpuPrefillWeightVersions(CustomTestCase):
             f"'default' up to the cache-hit boundary, got {spans2}",
         )
         self.assertEqual(
+            spans2[1]["start"],
+            meta2["cached_tokens"],
+            f"S2: new-version span must start at the cache-hit boundary, got {spans2}",
+        )
+        self.assertEqual(
             spans2[-1]["end"],
             meta2["prompt_tokens"],
             f"S2: spans must cover the full prompt, got {spans2}",
