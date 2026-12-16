@@ -2644,6 +2644,7 @@ class DeepseekV4AttnBackend(
             and self.token_to_kv_pool.request_window is None
             and forward_batch.out_cache_loc is not None
             and forward_batch.batch_size in self._dspark_draft_full_metadata
+            and _is_cuda
             and torch.cuda.is_current_stream_capturing()
         )
 
@@ -2669,12 +2670,16 @@ class DeepseekV4AttnBackend(
         self._init_forward_metadata_in_graph(forward_batch)
         if (
             self.is_dspark_draft
+            and _is_cuda
             and forward_batch.forward_mode.is_target_verify()
             and isinstance(self.forward_metadata, DSV4Metadata)
+            and forward_batch.batch_size not in self._dspark_draft_swa_only_bs
             and not torch.cuda.is_current_stream_capturing()
         ):
             # The warmup's full metadata (static tensors) the capture right after it
-            # reuses; the latest one, whose FlashMLA schedules the warmup reset.
+            # reuses; the latest one, whose FlashMLA schedules the warmup reset. Once
+            # that batch size's graph is captured, an eager draft forward at it keeps
+            # the capture's metadata, which its replays install.
             self._dspark_draft_full_metadata[forward_batch.batch_size] = (
                 self.forward_metadata
             )
@@ -2724,7 +2729,7 @@ class DeepseekV4AttnBackend(
                 out_cache_loc=out_cache_loc,
                 req_to_token=self.req_to_token,
                 full_to_swa_mapping=pool.full_to_swa_index_mapping,
-                valid_from=getattr(pool, "swa_valid_from", None),
+                valid_from=pool.swa_valid_from,
                 ring_size=pool.swa_req_ring_size,
                 block_size=block_size,
                 swa_window=SWA_WINDOW,
@@ -3663,6 +3668,10 @@ class DeepseekV4AttnBackend(
         return held
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
+        # A (re)capture starts over: its warmups record the metadata its draft
+        # captures reuse.
+        self._dspark_draft_full_metadata.clear()
+        self._dspark_draft_swa_only_bs.clear()
         self.cuda_graph_metadata_of_bucket_and_bs: Dict[
             _GraphBucket,
             Dict[
