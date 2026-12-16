@@ -56,7 +56,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
     is_flashinfer_autotune_replay_only,
     maybe_flashinfer_autotune_extend,
     run_flashinfer_autotune_forward,
-    should_run_flashinfer_autotune,
+    should_run_flashinfer_tuning_pass,
 )
 from sglang.srt.multimodal.vision_warmup import warmup_vision_encoder
 from sglang.srt.runtime_context import (
@@ -293,7 +293,7 @@ class BaseRunner(ABC):
 
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
 
-        if should_run_flashinfer_autotune(self.model_runner):
+        if should_run_flashinfer_tuning_pass(self.model_runner):
             if is_flashinfer_autotune_replay_only():
                 log_info_on_rank0(
                     logger,
