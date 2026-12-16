@@ -30,6 +30,7 @@ from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
+    DeferredKVEventBatch,
     StorageMedium,
     _is_bidir_extra_key,
     kv_event_namespace_seed,
@@ -323,6 +324,287 @@ def event_namespace_seed(
     )
 
 
+class _DeferredHashChain:
+    """Immutable link in a lazy SHA-256 event hash chain.
+
+    Created in O(1) on the scheduler main thread without hashing; resolved
+    iteratively (once) on the publisher background thread or on sync take().
+    """
+
+    __slots__ = ("parent_slice", "key", "page_size", "hashes")
+
+    def __init__(
+        self,
+        *,
+        parent_slice: Optional[_DeferredHashSlice] = None,
+        key: Any = None,
+        page_size: int = 1,
+        hashes: Optional[list[str]] = None,
+    ) -> None:
+        self.parent_slice = parent_slice
+        self.key = key
+        self.page_size = page_size
+        self.hashes = hashes
+
+    def resolve_all(self) -> list[str]:
+        hashes = self.hashes
+        if hashes is not None:
+            return hashes
+        missing: list[_DeferredHashChain] = []
+        cur: Optional[_DeferredHashChain] = self
+        while cur is not None and cur.hashes is None:
+            missing.append(cur)
+            ps = cur.parent_slice
+            cur = ps.chain if ps is not None else None
+        for chain in reversed(missing):
+            # Read parent_slice before key; writers publish `hashes` first, then
+            # clear `key`, then clear `parent_slice`.
+            ps = chain.parent_slice
+            key = chain.key
+            if chain.hashes is not None or key is None:
+                continue
+            parent_hash = ps.last_hash() if ps is not None else None
+            computed = get_event_hash_str(key, parent_hash, page_size=chain.page_size)
+            assert isinstance(computed, list)
+            chain.hashes = computed
+            chain.key = None
+            chain.parent_slice = None
+        hashes = self.hashes
+        assert hashes is not None
+        return hashes
+
+
+class _DeferredHashSlice:
+    """Immutable page slice [start, end) of a _DeferredHashChain."""
+
+    __slots__ = ("chain", "start", "end")
+
+    def __init__(self, chain: _DeferredHashChain, start: int, end: int) -> None:
+        self.chain = chain
+        self.start = start
+        self.end = end
+
+    def resolve(self) -> list[str]:
+        all_hashes = self.chain.resolve_all()
+        if self.start == 0 and self.end == len(all_hashes):
+            return all_hashes
+        return all_hashes[self.start : self.end]
+
+    def last_hash(self) -> Optional[str]:
+        if self.end <= self.start:
+            return None
+        return self.chain.resolve_all()[self.end - 1]
+
+
+def split_deferred_event_hash(
+    child: Any, new_node: Any, split_len: int, page_size: int
+) -> None:
+    """Keep deferred KV event hash slices aligned across a radix node split."""
+    ref = getattr(child, "_kv_event_hash_slice", None)
+    if ref is None:
+        return
+    if page_size == 1 or split_len % page_size == 0:
+        split_pages = split_len if page_size == 1 else (split_len // page_size)
+        mid = ref.start + split_pages
+        new_node._kv_event_hash_slice = _DeferredHashSlice(ref.chain, ref.start, mid)
+        child._kv_event_hash_slice = _DeferredHashSlice(ref.chain, mid, ref.end)
+    else:
+        new_node._kv_event_hash_slice = None
+        child._kv_event_hash_slice = None
+
+
+class _DeferredStoreOp:
+    __slots__ = (
+        "hash_slice",
+        "parent_hash_slice",
+        "key",
+        "medium",
+        "session_id",
+        "lora_name",
+        "namespace_seed",
+        "request_cache_salt",
+        "full_routing_spans",
+        "rem_routing_spans",
+    )
+
+    def __init__(
+        self,
+        hash_slice: _DeferredHashSlice,
+        parent_hash_slice: Optional[_DeferredHashSlice],
+        key: Any,
+        medium: StorageMedium,
+        session_id: Optional[str],
+        lora_name: Optional[str],
+        namespace_seed: Optional[bytes],
+        request_cache_salt: Any,
+        full_routing_spans: Any = None,
+        rem_routing_spans: Any = None,
+    ) -> None:
+        self.hash_slice = hash_slice
+        self.parent_hash_slice = parent_hash_slice
+        self.key = key
+        self.medium = medium
+        self.session_id = session_id
+        self.lora_name = lora_name
+        self.namespace_seed = namespace_seed
+        self.request_cache_salt = request_cache_salt
+        self.full_routing_spans = full_routing_spans
+        self.rem_routing_spans = rem_routing_spans
+
+
+class _DeferredRemoveOp:
+    __slots__ = ("hash_slice", "logical_len", "medium", "namespace_seed")
+
+    def __init__(
+        self,
+        hash_slice: _DeferredHashSlice,
+        logical_len: int,
+        medium: StorageMedium,
+        namespace_seed: Optional[bytes],
+    ) -> None:
+        self.hash_slice = hash_slice
+        self.logical_len = logical_len
+        self.medium = medium
+        self.namespace_seed = namespace_seed
+
+
+def _enqueue_coalesced(queue: list, event) -> None:
+    """Append an event into ``queue``, coalescing compatible adjacent events."""
+    if queue:
+        tail = queue[-1]
+
+        if isinstance(tail, BlockRemoved) and isinstance(event, BlockRemoved):
+            if tail.medium == event.medium and tail.ownership == event.ownership:
+                tail.block_hashes.extend(event.block_hashes)
+                return
+
+        elif isinstance(tail, BlockStored) and isinstance(event, BlockStored):
+            if (
+                tail.medium == event.medium
+                and tail.ownership == event.ownership
+                and tail.lora_id == event.lora_id
+                and tail.block_size == event.block_size
+                and tail.cache_salt == event.cache_salt
+                and tail.request_cache_salt == event.request_cache_salt
+                and tail.session_id == event.session_id
+                and tail.lora_name == event.lora_name
+                and tail.block_hashes
+                and event.parent_block_hash == tail.block_hashes[-1]
+            ):
+                if tail.mm_routing_spans or event.mm_routing_spans:
+                    if not tail.mm_routing_spans:
+                        tail.mm_routing_spans = [[] for _ in tail.block_hashes]
+                    tail.mm_routing_spans.extend(
+                        event.mm_routing_spans or [[] for _ in event.block_hashes]
+                    )
+                tail.block_hashes.extend(event.block_hashes)
+                tail.token_ids.extend(event.token_ids)
+                return
+
+    queue.append(event)
+
+
+def _materialize_deferred_ops(raw_ops: list, page_size: int) -> list:
+    """Resolve deferred hash chains and pack coalesced KV events off-thread."""
+    out: list = []
+    for op in raw_ops:
+        if isinstance(op, _DeferredStoreOp):
+            event_hash_values = op.hash_slice.resolve()
+            parent_h = (
+                op.parent_hash_slice.last_hash()
+                if op.parent_hash_slice is not None
+                else None
+            )
+            parent_block_hash = (
+                namespaced_block_hash(
+                    hash_str_to_int64(parent_h),
+                    namespace_seed=op.namespace_seed,
+                )
+                if parent_h is not None
+                else None
+            )
+            key = op.key
+            logical_len = len(key)
+            is_bigram = key.is_bigram
+            raw = key.token_ids
+            full_pages = logical_len // page_size
+            full_end = full_pages * page_size
+            if full_pages > 0:
+                block_hashes = [
+                    namespaced_block_hash(
+                        hash_str_to_int64(event_hash_values[i]),
+                        namespace_seed=op.namespace_seed,
+                    )
+                    for i in range(full_pages)
+                ]
+                full_tokens = (
+                    [(raw[j], raw[j + 1]) for j in range(full_end)]
+                    if is_bigram
+                    else list(raw[:full_end])
+                )
+                _enqueue_coalesced(
+                    out,
+                    BlockStored(
+                        block_hashes=block_hashes,
+                        parent_block_hash=parent_block_hash,
+                        token_ids=full_tokens,
+                        block_size=page_size,
+                        lora_id=None,
+                        medium=op.medium,
+                        cache_salt=key.cache_salt,
+                        request_cache_salt=op.request_cache_salt,
+                        session_id=op.session_id,
+                        lora_name=op.lora_name,
+                        mm_routing_spans=op.full_routing_spans,
+                    ),
+                )
+                parent_block_hash = block_hashes[-1]
+            if full_end < logical_len:
+                rem = logical_len - full_end
+                rem_tokens = (
+                    [(raw[j], raw[j + 1]) for j in range(full_end, logical_len)]
+                    if is_bigram
+                    else list(raw[full_end:logical_len])
+                )
+                rem_hash = namespaced_block_hash(
+                    hash_str_to_int64(event_hash_values[full_pages]),
+                    namespace_seed=op.namespace_seed,
+                )
+                _enqueue_coalesced(
+                    out,
+                    BlockStored(
+                        block_hashes=[rem_hash],
+                        parent_block_hash=parent_block_hash,
+                        token_ids=rem_tokens,
+                        block_size=rem,
+                        lora_id=None,
+                        medium=op.medium,
+                        cache_salt=key.cache_salt,
+                        request_cache_salt=op.request_cache_salt,
+                        session_id=op.session_id,
+                        lora_name=op.lora_name,
+                        mm_routing_spans=op.rem_routing_spans,
+                    ),
+                )
+        elif isinstance(op, _DeferredRemoveOp):
+            event_hash_values = op.hash_slice.resolve()
+            num_pages = (op.logical_len + page_size - 1) // page_size
+            block_hashes = [
+                namespaced_block_hash(
+                    hash_str_to_int64(event_hash_values[i]),
+                    namespace_seed=op.namespace_seed,
+                )
+                for i in range(min(num_pages, len(event_hash_values)))
+            ]
+            if block_hashes:
+                _enqueue_coalesced(
+                    out, BlockRemoved(block_hashes=block_hashes, medium=op.medium)
+                )
+        else:
+            _enqueue_coalesced(out, op)
+    return out
+
+
 class KVCacheEventRecorder:
     """Collects KV placement events for one cache.
 
@@ -337,6 +619,7 @@ class KVCacheEventRecorder:
         page_size: int,
         dynamo_format: bool = False,
         lora_names: Optional[KvEventLoraNames] = None,
+        async_hashing: bool = False,
     ):
         self.enabled = enabled
         if enabled and dynamo_format:
@@ -344,7 +627,12 @@ class KVCacheEventRecorder:
         self.page_size = page_size
         self.dynamo_format = dynamo_format
         self.lora_names = lora_names if lora_names is not None else KvEventLoraNames()
+        self.async_hashing = async_hashing
         self._queue: list = []
+
+    def enable_async_hashing(self) -> None:
+        """Defer SHA-256 block hashing and packing onto the publisher thread."""
+        self.async_hashing = True
 
     def enqueue(self, event) -> None:
         """Append an event, coalescing it with a compatible queue tail.
@@ -353,40 +641,66 @@ class KVCacheEventRecorder:
         here avoids emitting one event per page while preserving ordering and
         the parent-linked store chains consumers use to rebuild the cache tree.
         """
-        if self._queue:
-            tail = self._queue[-1]
+        if self.async_hashing:
+            self._queue.append(event)
+            return
+        _enqueue_coalesced(self._queue, event)
 
-            if isinstance(tail, BlockRemoved) and isinstance(event, BlockRemoved):
-                if tail.medium == event.medium and tail.ownership == event.ownership:
-                    tail.block_hashes.extend(event.block_hashes)
-                    return
+    def _capture_hash_slice(self, node: Any) -> _DeferredHashSlice:
+        """O(1) capture of an immutable lazy hash slice without computing SHA-256."""
+        existing_ref = getattr(node, "_kv_event_hash_slice", None)
+        if existing_ref is not None:
+            return existing_ref
 
-            elif isinstance(tail, BlockStored) and isinstance(event, BlockStored):
-                if (
-                    tail.medium == event.medium
-                    and tail.ownership == event.ownership
-                    and tail.lora_id == event.lora_id
-                    and tail.block_size == event.block_size
-                    and tail.cache_salt == event.cache_salt
-                    and tail.request_cache_salt == event.request_cache_salt
-                    and tail.session_id == event.session_id
-                    and tail.lora_name == event.lora_name
-                    and tail.block_hashes
-                    and event.parent_block_hash == tail.block_hashes[-1]
-                ):
-                    if tail.mm_routing_spans or event.mm_routing_spans:
-                        # Extend in place: a chain coalesces one page at a time,
-                        # so rebuilding the list would be quadratic in its length.
-                        if not tail.mm_routing_spans:
-                            tail.mm_routing_spans = [[] for _ in tail.block_hashes]
-                        tail.mm_routing_spans.extend(
-                            event.mm_routing_spans or [[] for _ in event.block_hashes]
-                        )
-                    tail.block_hashes.extend(event.block_hashes)
-                    tail.token_ids.extend(event.token_ids)
-                    return
+        missing: list[Any] = []
+        cur = node
+        anchor_slice: Optional[_DeferredHashSlice] = None
+        while (
+            cur is not None
+            and cur.parent is not None
+            and cur.key is not None
+            and len(cur.key) > 0
+        ):
+            ref = getattr(cur, "_kv_event_hash_slice", None)
+            if ref is not None:
+                anchor_slice = ref
+                break
+            has_ns = cur.key.extra_key is not None or cur.key.cache_salt is not None
+            precomputed = cur.event_hash_value if has_ns else cur.hash_value
+            if precomputed is not None:
+                chain = _DeferredHashChain(hashes=list(precomputed))
+                anchor_slice = _DeferredHashSlice(chain, 0, len(precomputed))
+                cur._kv_event_hash_slice = anchor_slice
+                break
+            missing.append(cur)
+            cur = cur.parent
 
-        self._queue.append(event)
+        parent_slice = anchor_slice
+        for m in reversed(missing):
+            key = m.key
+            num_pages = (len(key) + self.page_size - 1) // self.page_size
+            chain = _DeferredHashChain(
+                parent_slice=parent_slice,
+                key=key,
+                page_size=self.page_size,
+            )
+            ref = _DeferredHashSlice(chain, 0, num_pages)
+            m._kv_event_hash_slice = ref
+            parent_slice = ref
+
+        assert parent_slice is not None
+        return parent_slice
+
+    def _capture_parent_hash_slice(self, node: Any) -> Optional[_DeferredHashSlice]:
+        parent = node.parent
+        if (
+            parent is None
+            or parent.parent is None
+            or parent.key is None
+            or len(parent.key) == 0
+        ):
+            return None
+        return self._capture_hash_slice(parent)
 
     def _node_event_hash_values(self, node: Any) -> list:
         """Hash values to publish for ``node``, computing them if not yet set."""
@@ -432,9 +746,54 @@ class KVCacheEventRecorder:
         # for lower-tier insertions (e.g. StorageMedium.CPU for host/L2 cache).
         if not self.enabled:
             return
+        resolved_medium = StorageMedium.GPU if medium is None else medium
+        if self.async_hashing:
+            logical_len = len(node.key)
+            if logical_len <= 0:
+                return
+            lora_name = (
+                self.lora_names.resolve(node.key.extra_key)
+                if self.dynamo_format
+                else self.lora_names.get(node.key.extra_key)
+            )
+            request_cache_salt = (
+                node.key.request_cache_salt
+                if self.dynamo_format
+                and node.key.request_cache_salt != node.key.cache_salt
+                else msgspec.UNSET
+            )
+            full_spans = None
+            rem_spans = None
+            if self.dynamo_format and MM_ROUTING_LABELS and not node.key.is_bigram:
+                raw = node.key.token_ids
+                full_pages = logical_len // self.page_size
+                full_end = full_pages * self.page_size
+                if full_pages > 0:
+                    full_spans = mm_routing_spans(
+                        raw[:full_end], self.page_size, full_pages
+                    )
+                if full_end < logical_len:
+                    rem_spans = mm_routing_spans(
+                        raw[full_end:logical_len], logical_len - full_end, 1
+                    )
+            self._queue.append(
+                _DeferredStoreOp(
+                    hash_slice=self._capture_hash_slice(node),
+                    parent_hash_slice=self._capture_parent_hash_slice(node),
+                    key=node.key,
+                    medium=resolved_medium,
+                    session_id=session_id,
+                    lora_name=lora_name,
+                    namespace_seed=self._namespace_seed(node),
+                    request_cache_salt=request_cache_salt,
+                    full_routing_spans=full_spans,
+                    rem_routing_spans=rem_spans,
+                )
+            )
+            return
         for event in self._page_stores(
             node,
-            medium=StorageMedium.GPU if medium is None else medium,
+            medium=resolved_medium,
             session_id=session_id,
             routing_spans=self.dynamo_format,
         ):
@@ -516,9 +875,23 @@ class KVCacheEventRecorder:
         if medium is None:
             medium = StorageMedium.GPU
 
+        namespace_seed = self._namespace_seed(node)
+        if self.async_hashing:
+            logical_len = len(node.key)
+            if logical_len <= 0:
+                return
+            self._queue.append(
+                _DeferredRemoveOp(
+                    hash_slice=self._capture_hash_slice(node),
+                    logical_len=logical_len,
+                    medium=medium,
+                    namespace_seed=namespace_seed,
+                )
+            )
+            return
+
         # Hash values must match what was stored.
         event_hash_values = self._node_event_hash_values(node)
-        namespace_seed = self._namespace_seed(node)
 
         block_hashes = []
         logical_len = len(node.key)
@@ -611,6 +984,17 @@ class KVCacheEventRecorder:
             return
         self.enqueue(AllBlocksCleared())
 
+    def take_deferred(self) -> Optional[DeferredKVEventBatch]:
+        """Atomically detach raw events for background hashing/packing."""
+        if not self.enabled or not self._queue:
+            return None
+        raw_ops = self._queue
+        self._queue = []
+        page_size = self.page_size
+        return DeferredKVEventBatch(
+            lambda: _materialize_deferred_ops(raw_ops, page_size)
+        )
+
     def take(self) -> list:
         """Atomically takes all events and clears the queue.
 
@@ -619,6 +1003,10 @@ class KVCacheEventRecorder:
         """
         if not self.enabled:
             return []
-        events = self._queue
+        raw_ops = self._queue
         self._queue = []
-        return events
+        if not raw_ops:
+            return []
+        if self.async_hashing:
+            return _materialize_deferred_ops(raw_ops, self.page_size)
+        return raw_ops
