@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from transformers import Qwen3Config
 
 from sglang.srt.models.dspark import (
     DSparkDraftModel,
@@ -292,15 +293,18 @@ class TestDraftParamsBySlot(CustomTestCase):
 
 class TestDSparkDraftModelVocabParallelHip(CustomTestCase):
     def _make_stub_draft(self, *, vocab_size=16, markov_rank=4):
-        draft = DSparkDraftModel.__new__(DSparkDraftModel)
-        torch.nn.Module.__init__(draft)
-        draft.layers = torch.nn.ModuleList()
-        draft.is_nemotron_35_draft = False
-        draft._base_logits_gatherer = None
-        draft.markov_head = VanillaMarkov(
-            vocab_size=vocab_size, markov_rank=markov_rank
-        ).to(torch.bfloat16)
-        return draft
+        config = Qwen3Config(
+            hidden_size=4,
+            num_hidden_layers=1,
+            vocab_size=vocab_size,
+            markov_rank=markov_rank,
+            markov_head_type="vanilla",
+            dflash_config={"target_layer_ids": [0]},
+        )
+        with patch.object(DSparkDraftModel, "decoder_layer_cls") as layer_cls:
+            layer_cls.return_value = torch.nn.Module()
+            layer_cls.return_value.self_attn = torch.nn.Identity()
+            return DSparkDraftModel(config).to(torch.bfloat16)
 
     def _make_stub_lm_head(
         self,
