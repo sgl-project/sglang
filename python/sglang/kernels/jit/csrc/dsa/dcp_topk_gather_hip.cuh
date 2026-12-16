@@ -484,8 +484,8 @@ struct DcpTopkGatherHip {
     CHECK_HOST(cus >= 1 && occ >= 1) << "kernel cannot reside on device: cus=" << cus << " occ=" << occ;
     int active_cus = 1;
     const char* hsa_mask = std::getenv("HSA_CU_MASK");
-    const bool has_hsa_mask = (hsa_mask != nullptr && hsa_mask[0] != '\0');
-    if (!has_hsa_mask) {
+    const char* global_mask = std::getenv("ROC_GLOBAL_CU_MASK");
+    if ((hsa_mask == nullptr || hsa_mask[0] == '\0') && (global_mask == nullptr || global_mask[0] == '\0')) {
       const auto stream = static_cast<hipStream_t>(::TVMFFIEnvGetStream(dev.device_type, dev.device_id));
       const uint32_t mask_words = static_cast<uint32_t>((cus + 31) / 32);
       if (mask_words <= 32) {
