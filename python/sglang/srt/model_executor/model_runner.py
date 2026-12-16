@@ -139,8 +139,9 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
 from sglang.srt.layers.offloader import (
+    OffloaderContext,
     create_offloader,
-    get_offloader,
+    finalize_weight_placement,
     set_offloader,
 )
 from sglang.srt.layers.sampler import create_sampler
@@ -571,8 +572,7 @@ class ModelRunner:
         # Set by the scheduler when every KV offload copy waits for forward_stream.
         self.kv_offload_fenced_on_forward_stream = False
 
-        # CPU offload
-        set_offloader(create_offloader())
+        self.init_offloader()
 
         self._weight_checker = WeightChecker(get_model=lambda: self.model)
 
@@ -724,6 +724,18 @@ class ModelRunner:
 
     def init_msprobe(self):
         self.msprobe_debugger = misc_utils.create_msprobe_debugger()
+
+    def init_offloader(self) -> None:
+        self.offloader = create_offloader(
+            OffloaderContext(
+                device=self.device,
+                gpu_id=self.gpu_id,
+                tp_rank=get_parallel().tp_rank,
+                model_config=self.model_config,
+                is_draft_worker=self.is_draft_worker,
+            )
+        )
+        set_offloader(self.offloader)
 
     def init_weight_updater(self):
         self.weight_updater = WeightUpdater(
@@ -1372,14 +1384,24 @@ class ModelRunner:
             return None
 
         if self.fused_sparse_kv_manager is None:
-            from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager import (
-                FusedSparseKVCacheManager,
-            )
+            pool = self.token_to_kv_pool
+            if pool.sparse_kv_budget_plan.uses_fp8_kv:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
+                    FP8SparseKVCacheManager,
+                )
 
-            self.fused_sparse_kv_manager = FusedSparseKVCacheManager(
-                self.req_to_token_pool, sparse_topk, index_k_pool=self.token_to_kv_pool
+                manager_type = FP8SparseKVCacheManager
+            else:
+                from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_manager import (
+                    FusedSparseKVCacheManager,
+                )
+
+                manager_type = FusedSparseKVCacheManager
+            manager = manager_type(
+                self.req_to_token_pool, sparse_topk, index_k_pool=pool
             )
-            self.token_to_kv_pool.pd_host_pool = self.fused_sparse_kv_manager.host_pool
+            pool.pd_host_pool = manager.host_pool
+            self.fused_sparse_kv_manager = manager
         return self.fused_sparse_kv_manager
 
     @_in_model_scope
@@ -1680,16 +1702,21 @@ class ModelRunner:
         self.loader = loaded.loader
         self.model = loaded.model
         current_platform.post_load_model(self.model)
-        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.startup_weight_load = loaded.startup_weight_load
         if loaded.remote_instance_weight_info is not None:
             self.remote_instance_weight_transporter.weight_info = (
                 loaded.remote_instance_weight_info
             )
+        # A placement provider may replace the model. Do not retain the old
+        # model through the load result while measuring the final placement.
+        del loaded
 
         if not self.is_draft_worker:
-            get_offloader().post_init()
+            self.model = finalize_weight_placement(
+                offloader=self.offloader, model=self.model
+            )
 
+        self.moe_skips_dp_pad_rows = resolve_moe_skips_dp_pad_rows(self.model)
         self.maybe_precompile_model_kernels_after_loading()
         install_monokernel_forward(
             model=self.model,
@@ -1816,7 +1843,7 @@ class ModelRunner:
         self.lora_manager = LoRAManager(
             base_model=self.model,
             base_hf_config=self.model_config.hf_config,
-            max_loras_per_batch=get_lora().max_loras_per_batch,
+            max_device_loras=get_lora().max_device_loras,
             load_config=self.load_config,
             dtype=self.dtype,
             server_args=self.server_args,
