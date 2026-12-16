@@ -22,7 +22,7 @@ from sglang.srt.disaggregation.common.conn import (
     CommonKVBootstrapServer,
     CommonKVManager,
     CommonKVReceiver,
-    DeferredPrefixKVSender,
+    CommonKVSender,
 )
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
@@ -2596,16 +2596,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         prefill_state_indices: List,
         executor: concurrent.futures.ThreadPoolExecutor,
         target_rank_registration_info: Optional[KVArgsRegisterInfo] = None,
-        *,
-        full_prompt=False,
     ):
         rc = 0
         state_types = getattr(self.kv_args, "state_types", [])
         prefill_state_indices = align_window_tails(
-            self.kv_args,
-            prefill_state_indices,
-            req.dst_state_indices,
-            include_static=full_prompt,
+            self.kv_args, prefill_state_indices, req.dst_state_indices
         )
         for i, st in enumerate(state_types):
             indices = (
@@ -3570,7 +3565,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     kv_chunk.state_indices,
                                     executor,
                                     target_rank_registration_info,
-                                    full_prompt=kv_chunk.full_prompt_states,
                                 )
                                 # Before the Failed check: an ABORT during the
                                 # send also marks the room Failed.
@@ -3689,9 +3683,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     or (kv_chunk.is_last_chunk and status == KVPoll.Failed)
                 ):
                     self.transfer_infos.pop(kv_chunk.room, None)
-                    # A parked sender's scheduler still needs the prefix until clear().
-                    if not kv_chunk.full_prompt_states:
-                        self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
+                    self.req_to_decode_prefix_len.pop(kv_chunk.room, None)
                     if self.enable_staging:
                         # Purge prefetch bookkeeping for the finished room.
                         # Snapshot first: the scheduler thread adds concurrently.
@@ -4235,7 +4227,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
 
-class MooncakeKVSender(DeferredPrefixKVSender):
+class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
