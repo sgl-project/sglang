@@ -201,8 +201,19 @@ class _LazyTilelang:
                             real_tilelang = _load_tilelang()
                             real_kwargs = _resolve_lazy_tilelang_value(jit_kwargs)
                             compiled = real_tilelang.jit(**real_kwargs)(fn)
-                return compiled(*args, **kwargs)
+                return compiled
 
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                if dsv41_sm90_on("startup"):
+                    from sglang.srt.utils import jit_manifest
+
+                    if jit_manifest.is_recording():
+                        jit_manifest.record_tilelang(wrapper, args, kwargs)
+                return get_jit()(*args, **kwargs)
+
+            # The startup JIT manifest compiles recorded calls through this handle.
+            wrapper.get_jit = get_jit
             return wrapper
 
         if callable(func):

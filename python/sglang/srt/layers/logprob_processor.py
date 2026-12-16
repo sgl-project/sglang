@@ -500,8 +500,10 @@ def compute_spec_logprobs(
         )
     gathered_logprobs.clamp_(min=torch.finfo(gathered_logprobs.dtype).min)
 
+    # A NaN row can yield an out-of-vocab id; its request finishes as "NaN happened".
     logits_output.next_token_logprobs = gathered_logprobs.gather(
-        1, accept_tokens.long().view(-1, 1)
+        1,
+        accept_tokens.long().clamp(0, gathered_logprobs.shape[1] - 1).view(-1, 1),
     ).view(bs, width)
 
     top_k = batch.top_logprobs_nums[0] if batch.top_logprobs_nums else 0

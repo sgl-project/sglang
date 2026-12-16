@@ -208,9 +208,20 @@ def speculative_sampling_classic_kernel(
 
             norm_sum += tl.sum(val)
 
-    # Pass 2: CDF. Degenerate residual (norm_sum == 0, i.e. p == q everywhere on
-    # rejection) leaves the cumsum at 0 <= target_u, so final_token falls back to
-    # VOCAB_SIZE - 1; acceptable since this case is numerically near-impossible.
+    # FP32 can erase the whole positive residual on rejection (a narrow grammar,
+    # near-identical p and q): sample the target p, a valid distribution, instead.
+    use_target = norm_sum <= 0.0
+    if use_target:
+        for v_start in range(0, VOCAB_SIZE, BLOCK_V):
+            v_offsets = v_start + tl.arange(0, BLOCK_V)
+            p_val = tl.load(
+                tp_base_ptr + v_offsets * stride_tp_v,
+                mask=v_offsets < VOCAB_SIZE,
+                other=0.0,
+            )
+            norm_sum += tl.sum(p_val)
+
+    # Pass 2: CDF.
     target_u = coin_final * norm_sum
     cum_sum = 0.0
     final_token = VOCAB_SIZE - 1
@@ -224,7 +235,7 @@ def speculative_sampling_classic_kernel(
             p_ptr = tp_base_ptr + v_offsets * stride_tp_v
             p_val = tl.load(p_ptr, mask=mask, other=0.0)
 
-            if all_drafts_accepted:
+            if all_drafts_accepted | use_target:
                 val = p_val
             else:
                 q_ptr = dp_base_ptr_safe + v_offsets * stride_dp_v
@@ -237,7 +248,9 @@ def speculative_sampling_classic_kernel(
             block_cumsum = tl.cumsum(val, axis=0)
             total_cumsum = cum_sum + block_cumsum
 
-            candidates_mask = total_cumsum > target_u
+            # A zero-mass token is never sampled, also where a block's cumsum and
+            # the running sum round differently past the CDF's upper edge.
+            candidates_mask = mask & (val > 0.0) & (total_cumsum > target_u)
             has_match = tl.max(candidates_mask, axis=0)
 
             if has_match:
@@ -246,6 +259,28 @@ def speculative_sampling_classic_kernel(
                 found = 1
 
             cum_sum += tl.sum(val)
+
+    if found == 0:
+        # The CDF missed its upper edge in FP32: take the last token in the support.
+        # A row with no support (NaN target) keeps VOCAB_SIZE - 1.
+        last_supported = -1
+        for v_start in range(0, VOCAB_SIZE, BLOCK_V):
+            v_offsets = v_start + tl.arange(0, BLOCK_V)
+            mask = v_offsets < VOCAB_SIZE
+            p_val = tl.load(tp_base_ptr + v_offsets * stride_tp_v, mask=mask, other=0.0)
+            if all_drafts_accepted | use_target:
+                val = p_val
+            else:
+                q_val = tl.load(
+                    dp_base_ptr_safe + v_offsets * stride_dp_v, mask=mask, other=0.0
+                )
+                q_val = tl.where((q_val >= 0.0) & (q_val <= 1.0), q_val, 0.0)
+                val = tl.maximum(residual_scale * p_val - q_val, 0.0)
+            last_supported = tl.maximum(
+                last_supported, tl.max(tl.where(mask & (val > 0.0), v_offsets, -1))
+            )
+        if last_supported >= 0:
+            final_token = last_supported
 
     tl.store(Predicts + last_accepted_global_idx, final_token)
 
@@ -419,8 +454,8 @@ def _split_sum_kernel(
     )
     if tile == 0:
         tl.store(AcceptTokenNum + pid, num_accept)
-        # The stock fallback when no tile matches (degenerate residual).
-        tl.store(Result + pid, VOCAB_SIZE - 1)
+        # Sentinel past every valid token id when no tile matches.
+        tl.store(Result + pid, VOCAB_SIZE)
     all_drafts_accepted = num_accept == NUM_SLOTS - 1
     val = _split_residual_tile(
         TargetProbs,
@@ -512,14 +547,32 @@ def _split_cdf_kernel(
             cum_sum = norm_sum
         norm_sum += tl.load(TileSums + pid * NUM_TILES + t)
 
-    target_u = tl.load(UniformSamplesFinal + pid) * norm_sum
     v_start = tile * BLOCK_V
+    use_target = norm_sum <= 0.0
+    if use_target:
+        tp_base_ptr = TargetProbs + (pid * stride_tp_b) + (cur_prob_row * stride_tp_s)
+        run_sum = 0.0
+        for v_start_t in range(0, VOCAB_SIZE, BLOCK_V):
+            if v_start_t == v_start:
+                cum_sum = run_sum
+            v_offsets_t = v_start_t + tl.arange(0, BLOCK_V)
+            p_val_t = tl.load(
+                tp_base_ptr + v_offsets_t * stride_tp_v,
+                mask=v_offsets_t < VOCAB_SIZE,
+                other=0.0,
+            )
+            tile_sum = tl.sum(p_val_t)
+            norm_sum += tile_sum
+            run_sum += tile_sum
+
+    target_u = tl.load(UniformSamplesFinal + pid) * norm_sum
+    mask = (v_start + tl.arange(0, BLOCK_V)) < VOCAB_SIZE
     val = _split_residual_tile(
         TargetProbs,
         DraftProbs,
         pid,
         cur_prob_row,
-        all_drafts_accepted,
+        all_drafts_accepted | use_target,
         1.0,
         v_start,
         stride_tp_b,
@@ -532,7 +585,7 @@ def _split_cdf_kernel(
         BLOCK_V,
     )
     total_cumsum = cum_sum + tl.cumsum(val, axis=0)
-    candidates_mask = total_cumsum > target_u
+    candidates_mask = mask & (val > 0.0) & (total_cumsum > target_u)
     if tl.max(candidates_mask, axis=0):
         match_idx = tl.argmax(candidates_mask.to(tl.int32), axis=0)
         tl.atomic_min(Result + pid, v_start + match_idx, sem="relaxed", scope="gpu")
@@ -546,6 +599,35 @@ def _split_cdf_kernel(
     arrived = tl.atomic_add(Arrived + pid, 1, sem="acq_rel", scope="gpu")
     if arrived == NUM_TILES - 1:
         final_token = tl.atomic_add(Result + pid, 0, sem="relaxed", scope="gpu")
+        if final_token == VOCAB_SIZE:
+            final_token = VOCAB_SIZE - 1
+            last_supported = -1
+            for v_start_fb in range(0, VOCAB_SIZE, BLOCK_V):
+                v_offsets_fb = v_start_fb + tl.arange(0, BLOCK_V)
+                mask_fb = v_offsets_fb < VOCAB_SIZE
+                val_fb = _split_residual_tile(
+                    TargetProbs,
+                    DraftProbs,
+                    pid,
+                    cur_prob_row,
+                    all_drafts_accepted | use_target,
+                    1.0,
+                    v_start_fb,
+                    stride_tp_b,
+                    stride_tp_s,
+                    stride_tp_v,
+                    stride_dp_b,
+                    stride_dp_s,
+                    stride_dp_v,
+                    VOCAB_SIZE,
+                    BLOCK_V,
+                )
+                last_supported = tl.maximum(
+                    last_supported,
+                    tl.max(tl.where(mask_fb & (val_fb > 0.0), v_offsets_fb, -1)),
+                )
+            if last_supported >= 0:
+                final_token = last_supported
         tl.store(Predicts + last_idx, final_token)
         tl.atomic_xchg(Arrived + pid, 0, sem="relaxed", scope="gpu")
 
@@ -897,6 +979,8 @@ def _block_split_tile_kernel(
         NUM_SLOTS,
         MASS_TILES,
     )
+    v_start = tile * BLOCK_V
+    mask = (v_start + tl.arange(0, BLOCK_V)) < VOCAB_SIZE
     val = _split_residual_tile(
         TargetProbs,
         DraftProbs,
@@ -904,7 +988,7 @@ def _block_split_tile_kernel(
         num_accept,
         num_accept == NUM_SLOTS - 1,
         residual_scale,
-        tile * BLOCK_V,
+        v_start,
         stride_tp_b,
         stride_tp_s,
         stride_tp_v,
@@ -917,8 +1001,14 @@ def _block_split_tile_kernel(
     stats = TileStats + (pid * NUM_TILES + tile) * 2
     tl.store(stats, tl.sum(val))
     # The scan's last element need not round like tl.sum; and since fp32 addition is
-    # monotonic, base + max(scan) > u exactly when some base + scan element is.
-    tl.store(stats + 1, tl.max(tl.cumsum(val, axis=0), axis=0))
+    # monotonic, base + max(scan) > u on supported lanes exactly when some supported
+    # base + scan element is.
+    block_cumsum = tl.cumsum(val, axis=0)
+    pos_mask = mask & (val > 0.0) & (block_cumsum == block_cumsum)
+    tl.store(
+        stats + 1,
+        tl.max(tl.where(pos_mask, block_cumsum, -float("inf")), axis=0),
+    )
 
 
 @triton.jit
@@ -988,34 +1078,68 @@ def _block_split_final_kernel(
         )
     tl.store(AcceptTokenNum + pid, num_accept)
 
+    all_drafts_accepted = num_accept == NUM_SLOTS - 1
+    tp_base_ptr = TargetProbs + (pid * stride_tp_b) + (num_accept * stride_tp_s)
     stats = TileStats + pid * NUM_TILES * 2
     # Tile sums from 0.0 in tile order, as the classic passes 1 and 2 add them.
     if norm_sum < 0.0:
         norm_sum = 0.0
         for t in range(NUM_TILES):
             norm_sum += tl.load(stats + t * 2)
+
+    use_target = norm_sum <= 0.0
+    if use_target:
+        for v_start in range(0, VOCAB_SIZE, BLOCK_V):
+            v_offsets = v_start + tl.arange(0, BLOCK_V)
+            p_val = tl.load(
+                tp_base_ptr + v_offsets * stride_tp_v,
+                mask=v_offsets < VOCAB_SIZE,
+                other=0.0,
+            )
+            norm_sum += tl.sum(p_val)
+
     target_u = tl.load(UniformSamplesFinal + pid) * norm_sum
     cum_sum = 0.0
     match_tile = -1
     match_base = 0.0
-    for t in range(NUM_TILES):
-        if match_tile < 0:
-            if cum_sum + tl.load(stats + t * 2 + 1) > target_u:
-                match_tile = t
-                match_base = cum_sum
-            cum_sum += tl.load(stats + t * 2)
+    if use_target:
+        for t in range(NUM_TILES):
+            if match_tile < 0:
+                v_offsets = t * BLOCK_V + tl.arange(0, BLOCK_V)
+                mask = v_offsets < VOCAB_SIZE
+                p_val = tl.load(
+                    tp_base_ptr + v_offsets * stride_tp_v,
+                    mask=mask,
+                    other=0.0,
+                )
+                block_cumsum = tl.cumsum(p_val, axis=0)
+                candidates_mask = (
+                    mask & (p_val > 0.0) & (cum_sum + block_cumsum > target_u)
+                )
+                if tl.max(candidates_mask, axis=0):
+                    match_tile = t
+                    match_base = cum_sum
+                cum_sum += tl.sum(p_val)
+    else:
+        for t in range(NUM_TILES):
+            if match_tile < 0:
+                if cum_sum + tl.load(stats + t * 2 + 1) > target_u:
+                    match_tile = t
+                    match_base = cum_sum
+                cum_sum += tl.load(stats + t * 2)
 
-    # The classic fallback when no tile matches (degenerate residual).
     final_token = VOCAB_SIZE - 1
     if match_tile >= 0:
+        v_start = match_tile * BLOCK_V
+        mask = (v_start + tl.arange(0, BLOCK_V)) < VOCAB_SIZE
         val = _split_residual_tile(
             TargetProbs,
             DraftProbs,
             pid,
             num_accept,
-            num_accept == NUM_SLOTS - 1,
+            all_drafts_accepted | use_target,
             residual_scale,
-            match_tile * BLOCK_V,
+            v_start,
             stride_tp_b,
             stride_tp_s,
             stride_tp_v,
@@ -1025,10 +1149,39 @@ def _block_split_final_kernel(
             VOCAB_SIZE,
             BLOCK_V,
         )
-        candidates_mask = match_base + tl.cumsum(val, axis=0) > target_u
-        final_token = match_tile * BLOCK_V + tl.argmax(
+        candidates_mask = (
+            mask & (val > 0.0) & (match_base + tl.cumsum(val, axis=0) > target_u)
+        )
+        final_token = v_start + tl.argmax(
             candidates_mask.to(tl.int32), axis=0
         )
+    else:
+        last_supported = -1
+        for v_start in range(0, VOCAB_SIZE, BLOCK_V):
+            v_offsets = v_start + tl.arange(0, BLOCK_V)
+            mask = v_offsets < VOCAB_SIZE
+            val = _split_residual_tile(
+                TargetProbs,
+                DraftProbs,
+                pid,
+                num_accept,
+                all_drafts_accepted | use_target,
+                residual_scale,
+                v_start,
+                stride_tp_b,
+                stride_tp_s,
+                stride_tp_v,
+                stride_dp_b,
+                stride_dp_s,
+                stride_dp_v,
+                VOCAB_SIZE,
+                BLOCK_V,
+            )
+            last_supported = tl.maximum(
+                last_supported, tl.max(tl.where(mask & (val > 0.0), v_offsets, -1))
+            )
+        if last_supported >= 0:
+            final_token = last_supported
     tl.store(Predicts + last_accepted_global_idx, final_token)
 
 

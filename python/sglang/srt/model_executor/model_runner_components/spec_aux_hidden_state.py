@@ -5,7 +5,11 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 
-from sglang.srt.configs.model_config import ModelConfig, uses_compressed_kv_attention
+from sglang.srt.configs.model_config import (
+    ModelConfig,
+    is_deepseek_v4,
+    uses_compressed_kv_attention,
+)
 from sglang.srt.runtime_context import get_exec, get_spec
 
 if TYPE_CHECKING:
@@ -284,6 +288,16 @@ def _resolve_dflash_aux_hidden_state(
                 # Dense DSpark drafts build num_hidden_layers stages instead.
                 if uses_compressed_kv_attention(draft_model_config.hf_config):
                     config.dspark_num_stages = len(target_layer_ids)
+            if is_deepseek_v4(draft_model_config.hf_config):
+                from sglang.srt.speculative.dspark_components.dspark_config import (
+                    resolve_dsv4_dspark_num_stages,
+                )
+
+                # Physical KV depth differs from the target features captured
+                # above. Do not change feature selection to fix the KV budget.
+                draft_num_layers = resolve_dsv4_dspark_num_stages(
+                    draft_model_config.hf_config
+                )
 
         config.dflash_use_aux_hidden_state = True
         config.dflash_draft_num_layers = int(draft_num_layers)

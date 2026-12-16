@@ -678,9 +678,11 @@ CLUSTER_TOPK_KERNEL void topk_persistent_cluster_kernel(const __grid_constant__ 
   using Cluster = impl::TopKCluster<kClusterSize>;
   __shared__ impl::MaxSmem<typename Cluster::Smem> smem;
   const auto bx = blockIdx.x;
-  const auto num_cluster_items = params.global().num_cluster_items;
   Cluster::init(&smem);  // touches no input: overlaps the producer's tail
   device::PDLWaitPrimary<kPDL>();
+  // The plan may come from the preceding kernel, and a PDL primary's stores are
+  // visible only after the dependency wait.
+  const auto num_cluster_items = params.global().num_cluster_items;
   if (bx >= params.batch_size) return;
   device::PDLTriggerSecondary<kPDL>();
   // Last plan item first: the producer wrote the highest rows last, so they are the likeliest still in L2.

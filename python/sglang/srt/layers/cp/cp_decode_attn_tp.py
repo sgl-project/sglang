@@ -90,6 +90,13 @@ def configure_cp_decode_attn_tp(linear, *, defer_all_reduce: bool = False) -> No
         )
 
 
+@torch.compiler.assume_constant_result
+def _same_weight_view(current: torch.Tensor, cached: torch.Tensor) -> bool:
+    # Storage is fixed for the lifetime of a captured graph. Check the actual
+    # weights at trace time; Dynamo cannot emit the bool returned by is_set_to.
+    return current.dtype == cached.dtype and current.is_set_to(cached)
+
+
 class CpDecodeAttnTpContext:
     """Slices replicated attention weights across CP ranks during decode."""
 
@@ -181,7 +188,9 @@ class CpDecodeAttnTpContext:
 
         cache_key = (id(obj), attr_name)
         cache = self._slice_cache.get(cache_key)
-        if cache is None:
+        # Full storage can change between forwards (e.g. a post-load merge or
+        # scale replacement). Restoring a shard's old owner would undo the update.
+        if cache is None or is_param != cache[2] or not _same_weight_view(raw, cache[0]):
             if (
                 attr_name == "weight"
                 and dim == 1
@@ -200,6 +209,14 @@ class CpDecodeAttnTpContext:
             tensor.data = cache[1]
         else:
             setattr(obj, attr_name, cache[1])
+
+    def unsliced(self, obj, attr_name: str) -> Optional[torch.Tensor]:
+        """The replicated tensor behind ``obj.attr_name`` while decode attention TP
+        has it sliced, else None."""
+        cache = self._slice_cache.get((id(obj), attr_name))
+        if cache is None or not self.use_decode_attn_tp:
+            return None
+        return cache[0]
 
     def _restore(self, obj, attr_name: str):
         cache = self._slice_cache.get((id(obj), attr_name))
@@ -238,6 +255,10 @@ class CpDecodeAttnTpContext:
                             "contain a multiple of 512 weight columns"
                         )
                 attrs.append((linear_instance, scale_name, dim))
+        # The SM90 block32 FP8 linear runs large-M GEMMs on this BF16 expansion of
+        # the weight (Fp8LinearMethod.process_weights_after_loading_block_quant).
+        if getattr(linear_instance, "_block_fp8_bf16_weight", None) is not None:
+            attrs.append((linear_instance, "_block_fp8_bf16_weight", dim))
         return attrs
 
     # ==================== Context manager ====================
@@ -317,3 +338,4 @@ class CpDecodeAttnTpContext:
                 setattr(linear, size_attr, orig_size)
             for obj, attr_name in reversed(all_attrs):
                 self._restore(obj, attr_name)
+            self.use_decode_attn_tp = False

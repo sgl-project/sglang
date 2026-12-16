@@ -666,10 +666,14 @@ def use_bf16_indexer_logits() -> bool:
 def fp8_mqa_logits_bf16(q_fp8, kv_fp8, weights, ks, ke):
     import deep_gemm
 
-    schedule_meta = deep_gemm.get_mqa_logits_metadata_legacy(
-        ks, ke, kv_fp8[0].shape[0], q_fp8.shape[1]
+    get_meta = getattr(
+        deep_gemm, "get_mqa_logits_metadata_legacy", deep_gemm.get_mqa_logits_metadata
     )
-    return deep_gemm.fp8_fp4_mqa_logits_legacy(
+    mqa_logits = getattr(
+        deep_gemm, "fp8_fp4_mqa_logits_legacy", deep_gemm.fp8_fp4_mqa_logits
+    )
+    schedule_meta = get_meta(ks, ke, kv_fp8[0].shape[0], q_fp8.shape[1])
+    return mqa_logits(
         q_fp8,
         kv_fp8,
         weights.to(torch.bfloat16),

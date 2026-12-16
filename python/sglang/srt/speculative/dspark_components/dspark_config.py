@@ -360,3 +360,21 @@ def parse_dspark_draft_config(*, draft_hf_config: Any) -> DSparkDraftConfig:
         markov_head_type=markov_head_type,
         is_mla=base.is_mla,
     )
+
+
+def resolve_dsv4_dspark_num_stages(draft_hf_config: Any) -> int:
+    """Physical V4 draft attention layers, not the bundled target's depth.
+
+    Explicit stage feature IDs determine the stages when present. Otherwise
+    the self-draft head uses num_nextn_predict_layers (legacy default: one).
+    Keep model construction and pre-allocation KV budgeting on this same rule.
+    """
+    draft = parse_dspark_draft_config(draft_hf_config=draft_hf_config)
+    stages = (
+        len(draft.target_layer_ids)
+        if draft.target_layer_ids is not None
+        else int(_cfg_get(draft_hf_config, "num_nextn_predict_layers", 1) or 1)
+    )
+    if stages < 1:
+        raise ValueError(f"DSpark V4 draft requires positive stages, got {stages}.")
+    return stages

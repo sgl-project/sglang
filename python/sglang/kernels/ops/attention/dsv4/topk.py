@@ -140,6 +140,14 @@ def topk_transform_paged(
         )
 
 
+# A deterministic top-k packs a row position into kDeterministicIdxBits = 20 of the
+# tie key (topk_impl.cuh), so transform_paged and transform_kpool reject a score
+# tensor whose ROW WIDTH exceeds this -- the check is on the static shape, not on the
+# live seq_lens, because reading the lengths would cost a host sync. A caller whose
+# buffer is padded past the model's context has to clamp the width itself.
+TOPK_V2_DETERMINISTIC_MAX_ROW = 1 << 20
+
+
 # metadata is (batch+1, 2) int32: row 0 = {cluster_threshold, num_cluster_items};
 # rows 1..N = {batch_id, seq_len} of items routed to the persistent cluster pool.
 _PLAN_METADATA_INTS_PER_BATCH = 2
@@ -382,7 +390,10 @@ def topk_transform_paged_v2(
             metadata,
         )
         return
-    module = _jit_topk_v2_module(deterministic)
+    module = _jit_topk_v2_module(
+        deterministic,
+        scores.dtype == torch.bfloat16,
+    )
     module.topk_transform_paged(
         scores,
         seq_lens,
