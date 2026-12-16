@@ -1,6 +1,11 @@
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=400, suite="nightly-test-1-gpu-amd-mi35x", nightly=True)
+register_amd_ci(
+    est_time=400,
+    suite="nightly-test-1-gpu-amd-mi35x",
+    nightly=True,
+    disabled="gpt-oss is batch-invariant on ROCm only with #50080 and #55945",
+)
 
 import unittest
 
@@ -18,12 +23,21 @@ class TestServerUpdateWeightsFromDiskAiterMXFP4(
     UpdateWeightsFromDiskBase, CustomTestCase
 ):
     """A same-checkpoint reload of MXFP4 MoE weights served by aiter must succeed
-    and leave the decode logprobs unchanged."""
+    and leave the decode logprobs unchanged. Deterministic inference, because in
+    normal mode the same greedy request does not repeat its logprobs on ROCm."""
 
     model = "openai/gpt-oss-20b"
     backend_test_suites = (
         # gpt-oss on ROCm disables prefill CUDA graphs by default.
-        {"name": "aiter_mxfp4", "prefill_cuda_graph": False},
+        {
+            "name": "aiter_mxfp4",
+            "prefill_cuda_graph": False,
+            "other_args": (
+                "--enable-deterministic-inference",
+                "--attention-backend",
+                "triton",
+            ),
+        },
     )
 
     # torch_memory_saver is not available on ROCm: reload without offloading.
