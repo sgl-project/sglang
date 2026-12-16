@@ -47,6 +47,9 @@ def draft():
     nn.Module.__init__(model)
     model.config = bridge_config()
     model.block_size = 4
+    model.use_hc = False
+    model.own_lm_head = None
+    model.corrector = None
     layers = []
     for _ in range(3):
         layer = DSpineDecoderLayer.__new__(DSpineDecoderLayer)

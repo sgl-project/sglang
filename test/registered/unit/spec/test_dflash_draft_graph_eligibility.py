@@ -34,6 +34,8 @@ class TestDSpineDraftGraphEligibility(unittest.TestCase):
         worker.draft_parallel_layout = None
         worker.draft_model = SimpleNamespace(requires_draft_sampler_for_graph=True)
         worker.corrector = None
+        worker._megakernel_dflash_runtime = None
+        worker._use_aux_graph = False
         worker._draft_worker = Mock()
         worker.draft_model_runner = SimpleNamespace(capture_tail_hooks=[])
         with (
