@@ -244,7 +244,9 @@ class EncoderPreprocessor:
                 if "return_attention_mask" not in self.vision_config["audio"]:
                     self.vision_config["audio"]["return_attention_mask"] = True
                 if "padding" not in self.vision_config["audio"]:
-                    if self.model_type == "qwen2_audio":
+                    # Pad to the 30s Whisper window, as the aggregated
+                    # processors do, so both modes extract the same features.
+                    if self.model_type in ("qwen2_audio", "qwen3_asr"):
                         self.vision_config["audio"]["padding"] = "max_length"
                     else:
                         self.vision_config["audio"]["padding"] = True

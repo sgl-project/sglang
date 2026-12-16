@@ -286,6 +286,13 @@ class TestEncoderPreprocessorAudioWindow(CustomTestCase):
         self.assertIs(config["truncation"], True)
         self.assertEqual(config["padding"], "max_length")
 
+    def test_qwen3_asr_pads_to_the_whisper_window(self):
+        # Without it a clip shorter than the STFT window, such as the 10ms
+        # health-check sample, cannot be reflect-padded and /health fails.
+        config = self._audio_config("qwen3_asr", "Qwen3ASRProcessor")
+        self.assertEqual(config["padding"], "max_length")
+        self.assertNotIn("truncation", config)
+
     def test_chunking_encoders_keep_long_audio(self):
         config = self._audio_config("qwen3_omni_moe", "Qwen3OmniMoeProcessor")
         self.assertIs(config["truncation"], False)
