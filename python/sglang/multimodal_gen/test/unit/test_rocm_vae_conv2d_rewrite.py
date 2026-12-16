@@ -7,10 +7,14 @@ twice, a causal cache stitched at the wrong offset, or ``skip_bias`` /
 ``residual`` contracts silently dropped. Each case below pins one of those.
 """
 
+import os
+from unittest import mock
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.multimodal_gen.runtime.platforms import rocm as rocm_module
 from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
 
 
@@ -119,10 +123,50 @@ def test_rewrite_leaves_non_3d_kernels_and_grouped_convs_alone():
     assert RocmPlatform._replace_conv3d_with_conv2d(model) == 0
 
 
+def test_optimize_vae_only_defaults_find_mode_for_the_conv2d_unfold():
+    cases = (
+        ("disabled", False, False, None, None, None),
+        ("conv2d", True, False, None, None, "FAST"),
+        ("bf16 implies conv2d", False, True, None, None, "FAST"),
+        ("explicit find mode wins", True, False, None, "NORMAL", "NORMAL"),
+        ("native conv3d is unchanged", True, False, "1", None, None),
+    )
+    for name, conv2d, bf16, native, initial, expected in cases:
+        with (
+            mock.patch.dict(os.environ, {}, clear=False),
+            mock.patch.object(rocm_module, "is_gfx1250_supported", return_value=False),
+            mock.patch(
+                "sglang.multimodal_gen.runtime.models.vaes."
+                "minimax_h3_vae_cuda_opt.maybe_optimize_minimax_h3_vae",
+                side_effect=lambda vae, **kwargs: vae,
+            ),
+            mock.patch.object(
+                RocmPlatform, "_replace_conv3d_with_conv2d", return_value=0
+            ) as replace,
+        ):
+            os.environ["SGLANG_USE_ROCM_CUDNN_BENCHMARK"] = "0"
+            os.environ["SGLANG_USE_ROCM_VAE"] = "0"
+            os.environ["SGLANG_USE_ROCM_VAE_CONV2D"] = "1" if conv2d else "0"
+            os.environ["SGLANG_USE_ROCM_VAE_CONV2D_BF16"] = "1" if bf16 else "0"
+            os.environ.pop("SGLANG_ROCM_VAE_NATIVE_CONV3D", None)
+            if native is not None:
+                os.environ["SGLANG_ROCM_VAE_NATIVE_CONV3D"] = native
+            if initial is None:
+                os.environ.pop("MIOPEN_FIND_MODE", None)
+            else:
+                os.environ["MIOPEN_FIND_MODE"] = initial
+
+            RocmPlatform.optimize_vae(object())
+
+            assert os.environ.get("MIOPEN_FIND_MODE") == expected, name
+            assert replace.call_count == int(conv2d or bf16), name
+
+
 if __name__ == "__main__":
     test_batched_conv2d_matches_conv3d_without_padding()
     test_batched_conv2d_matches_conv3d_with_bias_and_temporal_stride()
     test_rewrite_matches_conv3d_and_keeps_the_wrapper_contract()
     test_rewrite_stitches_the_causal_cache_at_the_right_offset()
     test_rewrite_leaves_non_3d_kernels_and_grouped_convs_alone()
+    test_optimize_vae_only_defaults_find_mode_for_the_conv2d_unfold()
     print("ok")
