@@ -9,7 +9,11 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
 from sglang.srt.speculative.eagle_utils import _apply_joint_top_k_top_p
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cuda_ci,
+    register_xpu_ci,
+)
 
 if torch.version.cuda is not None:
     from flashinfer.sampling import top_k_renorm_probs, top_p_renorm_probs
@@ -19,24 +23,37 @@ if torch.version.cuda is not None:
     )
     from sglang.srt.speculative.uno_utils import _build_sparse_target_support_tensors
 else:
-    if torch.version.hip is not None:
-        # the Triton port of the CUDA kernel, which gfx950 resolves the name to
+    if torch.version.hip is not None or torch.xpu.is_available():
+        # the Triton port of the CUDA kernel, which gfx950 and XPU resolve the name to
         from sglang.kernels.ops.speculative.target_only_sampling import (
             tree_speculative_sampling_target_only_triton as tree_speculative_sampling_target_only,
         )
     else:
         from sgl_kernel import tree_speculative_sampling_target_only
 
-    from sglang.kernels.ops.sampling.renorm_triton import (
-        top_k_renorm_probs_triton as top_k_renorm_probs,
-    )
-    from sglang.kernels.ops.sampling.renorm_triton import (
-        top_p_renorm_probs_triton as top_p_renorm_probs,
-    )
+    if torch.xpu.is_available():
+        # the platform renorm table, as XPU verify uses it
+        from sglang.kernels.ops.sampling.renorm import (
+            top_k_renorm_prob as top_k_renorm_probs,
+        )
+        from sglang.kernels.ops.sampling.renorm import (
+            top_p_renorm_prob as top_p_renorm_probs,
+        )
+    else:
+        from sglang.kernels.ops.sampling.renorm_triton import (
+            top_k_renorm_probs_triton as top_k_renorm_probs,
+        )
+        from sglang.kernels.ops.sampling.renorm_triton import (
+            top_p_renorm_probs_triton as top_p_renorm_probs,
+        )
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 # backend-specific: gfx950 serves this kernel with its Triton port
 register_amd_ci(est_time=16, stage="base-a-jit-kernel-unit", runner_config="amd")
+# backend-specific: XPU serves this kernel with the same Triton port
+register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
+
+DEVICE = "xpu" if torch.xpu.is_available() else "cuda"
 
 test_cases = [
     (
@@ -70,7 +87,7 @@ def test_tree_speculative_sampling_target_only(
     """
     Tests the tree_speculative_sampling_target_only function using Pytest parameterization.
     """
-    device = "cuda"
+    device = DEVICE
 
     candidates = torch.tensor(
         [
@@ -187,34 +204,34 @@ def test_target_only_sampling_cdf_boundaries(
 ):
     num_candidates = len(candidate_tokens)
     candidates = torch.tensor(
-        [[0, *candidate_tokens]], dtype=torch.int64, device="cuda"
+        [[0, *candidate_tokens]], dtype=torch.int64, device=DEVICE
     )
     num_draft_tokens = candidates.shape[1]
     retrive_index = torch.arange(
-        num_draft_tokens, dtype=torch.int64, device="cuda"
+        num_draft_tokens, dtype=torch.int64, device=DEVICE
     ).unsqueeze(0)
     retrive_next_token = torch.full_like(retrive_index, -1)
     retrive_next_token[0, 0] = 1
     retrive_next_sibling = torch.full_like(retrive_index, -1)
     if num_candidates > 1:
         retrive_next_sibling[0, 1:num_candidates] = torch.arange(
-            2, num_candidates + 1, dtype=torch.int64, device="cuda"
+            2, num_candidates + 1, dtype=torch.int64, device=DEVICE
         )
 
     target_probs = torch.zeros(
         (1, num_draft_tokens, len(target_probabilities)),
         dtype=torch.float32,
-        device="cuda",
+        device=DEVICE,
     )
     target_probs[0, 0] = torch.tensor(
-        target_probabilities, dtype=torch.float32, device="cuda"
+        target_probabilities, dtype=torch.float32, device=DEVICE
     )
     target_probs[0, 1:, 0] = 1.0
     draft_probs = torch.zeros_like(target_probs)
-    predicts = torch.full((num_draft_tokens,), -1, dtype=torch.int32, device="cuda")
-    accept_index = torch.full((1, 2), -1, dtype=torch.int32, device="cuda")
-    accept_token_num = torch.zeros((1,), dtype=torch.int32, device="cuda")
-    coins = torch.zeros((1, num_draft_tokens), dtype=torch.float32, device="cuda")
+    predicts = torch.full((num_draft_tokens,), -1, dtype=torch.int32, device=DEVICE)
+    accept_index = torch.full((1, 2), -1, dtype=torch.int32, device=DEVICE)
+    accept_token_num = torch.zeros((1,), dtype=torch.int32, device=DEVICE)
+    coins = torch.zeros((1, num_draft_tokens), dtype=torch.float32, device=DEVICE)
     coins[0, 0] = coin
 
     tree_speculative_sampling_target_only(
@@ -227,7 +244,7 @@ def test_target_only_sampling_cdf_boundaries(
         retrive_next_sibling=retrive_next_sibling,
         uniform_samples=coins,
         uniform_samples_for_final_sampling=torch.zeros(
-            (1,), dtype=torch.float32, device="cuda"
+            (1,), dtype=torch.float32, device=DEVICE
         ),
         target_probs=target_probs,
         draft_probs=draft_probs,
@@ -247,13 +264,13 @@ def joint_top_k_top_p_case(request):
     request.addfinalizer(override.restore)
     original_probs = torch.tensor(
         [[0.35, 0.25, 0.20, 0.05, 0.03, 0.03, 0.03, 0.03, 0.03]],
-        device="cuda",
+        device=DEVICE,
     )
     sampling_info = SimpleNamespace(
-        temperatures=torch.ones((1, 1), device="cuda"),
+        temperatures=torch.ones((1, 1), device=DEVICE),
         facts=SamplingFacts(need_top_k=True, need_top_p=True),
-        top_ks=torch.tensor([4], dtype=torch.int32, device="cuda"),
-        top_ps=torch.tensor([0.82], device="cuda"),
+        top_ks=torch.tensor([4], dtype=torch.int32, device=DEVICE),
+        top_ps=torch.tensor([0.82], device=DEVICE),
         sampling_seeds=None,
     )
     expected_probs = torch.zeros_like(original_probs)
@@ -310,7 +327,7 @@ def test_uno_compact_preserves_original_top_p_nucleus(joint_top_k_top_p_case):
     )
     torch.testing.assert_close(
         support_ids,
-        torch.tensor([[[0, 1, 2, 3]]], dtype=support_ids.dtype, device="cuda"),
+        torch.tensor([[[0, 1, 2, 3]]], dtype=support_ids.dtype, device=DEVICE),
     )
     torch.testing.assert_close(support_probs, expected_probs[:, :4].view(1, 1, 4))
 
@@ -347,7 +364,10 @@ def _reference(candidates, coins, final_coins, target_probs, draft_probs):
     return predicts, accept_index, accept_token_num, draft_probs
 
 
-@pytest.mark.skipif(torch.version.hip is None, reason="ROCm Triton port")
+@pytest.mark.skipif(
+    torch.version.hip is None and not torch.xpu.is_available(),
+    reason="Triton port (ROCm, XPU)",
+)
 def test_target_only_triton_matches_reference():
     """Two 3-node chains over a vocabulary past two 4096-wide blocks. Request 0
     fills every slot and draws its bonus token from the second block; request 1
@@ -364,14 +384,14 @@ def test_target_only_triton_matches_reference():
         "draft_probs": torch.zeros_like(target_probs),
     }
     expected = _reference(*operands.values())
-    actual = {name: t.cuda() for name, t in operands.items()}
+    actual = {name: t.to(DEVICE) for name, t in operands.items()}
     actual.update(
-        retrive_index=torch.arange(bs * num_nodes, device="cuda").view(bs, num_nodes),
-        retrive_next_token=torch.tensor([[1, 2, -1]] * bs, device="cuda"),
-        retrive_next_sibling=torch.full((bs, num_nodes), -1, device="cuda"),
-        predicts=torch.full((bs * num_nodes,), -1, dtype=torch.int32, device="cuda"),
-        accept_index=torch.full((bs, num_nodes), -1, dtype=torch.int32, device="cuda"),
-        accept_token_num=torch.zeros(bs, dtype=torch.int32, device="cuda"),
+        retrive_index=torch.arange(bs * num_nodes, device=DEVICE).view(bs, num_nodes),
+        retrive_next_token=torch.tensor([[1, 2, -1]] * bs, device=DEVICE),
+        retrive_next_sibling=torch.full((bs, num_nodes), -1, device=DEVICE),
+        predicts=torch.full((bs * num_nodes,), -1, dtype=torch.int32, device=DEVICE),
+        accept_index=torch.full((bs, num_nodes), -1, dtype=torch.int32, device=DEVICE),
+        accept_token_num=torch.zeros(bs, dtype=torch.int32, device=DEVICE),
     )
     tree_speculative_sampling_target_only(**actual, deterministic=True)
     for name, want in zip(
