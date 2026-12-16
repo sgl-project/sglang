@@ -1,7 +1,3 @@
-# SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Cambricon Technologies Co., Ltd. All Rights Reserved.
-# Ported from Cambricon's SGLang-MLU DSA implementation.
-
 """DSA indexer metadata and sparse attention preparation for MLU."""
 
 from __future__ import annotations
