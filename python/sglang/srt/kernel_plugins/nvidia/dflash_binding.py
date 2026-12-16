@@ -250,7 +250,7 @@ class DFlashBinding:
 
     def round_view(self) -> Optional[DFlashRoundView]:
         """The current round's shape; None before the worker's first round."""
-        return object.__getattribute__(self._worker, "_round_view")
+        return self._worker._round_view
 
     @staticmethod
     def round_sampling(batch: ScheduleBatch) -> RoundSampling:

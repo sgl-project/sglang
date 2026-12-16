@@ -9,11 +9,11 @@ import torch
 from torch import nn
 
 from sglang.kernels.ops.speculative import fused_kv_materialize as fkm
+from sglang.srt.kernel_plugins.nvidia.dflash_binding import DFlashBinding
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.models import dflash as dm
 from sglang.srt.speculative import dflash_worker_v2 as w2
 from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
-from sglang.srt.speculative.dflash_binding import DFlashBinding
 from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -90,6 +90,7 @@ def test_round_view_is_none_before_the_first_round():
 
 
 def test_the_kimi_binding_module_still_exports_the_moved_names():
+    from sglang.srt.kernel_plugins.nvidia import dflash_binding
     from sglang.srt.kernel_plugins.nvidia import kimi_k31_dflash_binding as kimi
     from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
         BINDINGS,
@@ -102,7 +103,6 @@ def test_the_kimi_binding_module_still_exports_the_moved_names():
         SamplingParams,
         WorkerMember,
     )
-    from sglang.srt.speculative import dflash_binding
 
     assert BINDINGS is dflash_binding.BINDINGS
     assert CORRECTOR_BINDINGS is dflash_binding.CORRECTOR_BINDINGS

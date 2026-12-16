@@ -27,6 +27,7 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.kernel_plugins.nvidia.dflash_binding import DFlashRoundView
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
 )
@@ -80,7 +81,6 @@ from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker, HiCacheDraftPlan
 from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
-from sglang.srt.speculative.dflash_binding import DFlashRoundView
 from sglang.srt.speculative.dflash_dp import gather_draft_embedding
 from sglang.srt.speculative.dflash_draft_l2_prefetch import (
     DraftL2Prefetch,
@@ -600,7 +600,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _hosts_draft: bool = True
     # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
     _megakernel_dflash_runtime = None
-    # The current round's shape (speculative/dflash_binding.py), set each round.
+    # The current round's shape (kernel_plugins/nvidia/dflash_binding.py), set each round.
     _round_view: Optional[DFlashRoundView] = None
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False

@@ -5,7 +5,7 @@ class by "module:attribute" (``spec.SupportsDFlashRuntime``). The DFLASH worker 
 that class three whole phases (``DFlashRuntime``) and keeps everything else.
 
 The class declares two things, each checked against a table in
-``sglang.srt.speculative.dflash_binding``:
+``sglang.srt.kernel_plugins.nvidia.dflash_binding``:
 
 * ``bindings``, the worker state it reads, from ``BINDINGS``. It reads them on demand
   through ``DFlashBinding.pull``, and each round through its round methods.
@@ -32,8 +32,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_agree,
     megakernel_enabled,
 )
-from sglang.srt.runtime_context import get_parallel
-from sglang.srt.speculative.dflash_binding import (
+from sglang.srt.kernel_plugins.nvidia.dflash_binding import (
     BINDINGS,
     CORRECTOR_BINDINGS,
     GUARDS,
@@ -45,6 +44,7 @@ from sglang.srt.speculative.dflash_binding import (
     SamplingParams,
     WorkerMember,
 )
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
