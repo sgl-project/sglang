@@ -524,13 +524,12 @@ class TestPrefillAdder(CustomTestCase):
         # Compressed QSA asserts that every extend's prefix is a whole number of
         # compress groups. Exact chunk fill bills raw lengths, so a cut's budget
         # can be off that grid; the cut still lands on it.
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.truncation_align_size = None
         kv_pool = SimpleNamespace(qsa_compress_ratio=4)
-        scheduler.token_to_kv_pool_allocator = SimpleNamespace(
-            get_kvcache=lambda: kv_pool
+        scheduler = SimpleNamespace(
+            truncation_align_size=None,
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: kv_pool),
         )
-        scheduler.init_qsa_truncation_align()
+        Scheduler.init_qsa_truncation_align(scheduler)
         align = scheduler.truncation_align_size
         self.assertEqual(align, 4)
         # Radix cache off: no prefix sharing, so exact chunk fill stays on.
