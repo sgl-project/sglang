@@ -306,7 +306,9 @@ class MellumAttention(Qwen3MoeAttention):
                         layer=self.attn,
                         forward_batch=forward_batch,
                     )
-                    if enable_fused_set_kv_buffer(forward_batch)
+                    if enable_fused_set_kv_buffer(
+                        forward_batch, rotary_emb=self.rotary_emb
+                    )
                     and self.compatible_with_fused_kv_buffer
                     else None
                 ),
