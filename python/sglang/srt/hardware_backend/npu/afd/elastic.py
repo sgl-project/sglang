@@ -22,6 +22,7 @@ from .cam import CAM
 from .config import AFDConfig, Shape
 
 logger = logging.getLogger(__name__)
+_IDLE_CHECK_SECONDS = 120
 
 
 def directory(cfg):
@@ -149,21 +150,43 @@ class ElasticCAM:
     def _watch(self, device):
         torch.npu.set_device(device)
         path = self.root / "requested.json"
+        deadline = time.monotonic() + _IDLE_CHECK_SECONDS
+        previous = 0
         while not self._stop.wait(0.05):
-            if not path.exists():
-                continue
             try:
-                cfg = AFDConfig.parse(path.read_text())
-                with torch.npu.stream(torch.npu.Stream()):
-                    self.resize(replace(cfg, offset=self.link.cfg.offset))
+                if path.exists():
+                    cfg = AFDConfig.parse(path.read_text())
+                    with torch.npu.stream(torch.npu.Stream()):
+                        self.resize(replace(cfg, offset=self.link.cfg.offset))
+                    previous = 0
+                    deadline = time.monotonic() + _IDLE_CHECK_SECONDS
+                elif self.link.rank == 0 and time.monotonic() >= deadline:
+                    previous = self._keepalive(previous)
+                    deadline = time.monotonic() + _IDLE_CHECK_SECONDS
             except Exception as exc:
                 self._failure = exc
                 publish(
                     self.root / "failed.json",
                     {"rank": self.link.rank, "error": str(exc)},
                 )
-                logger.exception("AFD pool switch failed on source %d", self.link.rank)
+                logger.exception("AFD pool watcher failed on source %d", self.link.rank)
                 return
+
+    def _keepalive(self, previous):
+        # An idle F already has DispatchRecv spinning on the device. Bound
+        # that wait without adding a clock read to each model layer. One
+        # source reaches every shard, including shards with zero tokens.
+        with self._lock:
+            if previous == self._submitted and not self._stop.is_set():
+                torch.npu.synchronize()
+                stream = torch.npu.Stream()
+                with torch.npu.stream(stream):
+                    self.link.send_probe(0)
+                stream.synchronize()
+                # The probe consumes a graph replay slot just like a request.
+                self._submitted += 1
+                logger.info("AFD idle probe completed on EP %d", self.link.cfg.ffn)
+            return self._submitted
 
     def commit(self):
         cfg = self.link.cfg

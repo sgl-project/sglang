@@ -28,6 +28,7 @@ def main():
     parser.add_argument("--sources", type=int, choices=(1, 2), default=1)
     parser.add_argument("--graph", action="store_true", help="Replay FFN graphs")
     parser.add_argument("--submit-batch-size", type=int, default=1)
+    parser.add_argument("--idle-seconds", type=float, default=0)
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     if int(os.environ["WORLD_SIZE"]) != args.sources + 4:
@@ -78,6 +79,11 @@ def main():
             assert y.isfinite().all() and y.norm() > 0
             if ref is None:
                 ref = y.clone()
+            torch.testing.assert_close(y, ref, atol=0.01, rtol=0.02)
+        if args.idle_seconds and i == 1:
+            link.link.source_fence("idle")
+            time.sleep(args.idle_seconds)
+            y = link.combine(link.dispatch(0, x, ids, weights))
             torch.testing.assert_close(y, ref, atol=0.01, rtol=0.02)
         link.link.source_fence("test_generation")
         assert link.link.cfg.ffn == pool.ffn

@@ -101,7 +101,7 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_V4_ROUTE_ON_FFN` | 0 | Move V4 hash and learned routing to each CAMP2P FFN shard. Requires non-speculative V4. |
 | `AFD_EXECUTOR` | layered | Use `grouped` for eager W8A8 or `mega` for the experimental packed W4A8 Pull path. |
 | `AFD_FFN_GRAPH` | 1 async, 0 CAMP2P | Replay FFN graphs. CAMP2P uses the ordered sequences sent by attention graphs. |
-| `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require static layered Async CAM. |
+| `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require layered Async CAM graphs. |
 | `AFD_FUSED_ACTIVATION` | 0 | Opt in to the A3 Triton clipped SwiGLU and per-token requantization for W8A8. |
 | `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. |
 | `AFD_FULL_GRAPH` | 0 | V4 TP1 CAMP2P preset for single-segment prefill, decode and FFN graph replay. |
@@ -416,7 +416,9 @@ After the initial service is ready, use the same environment to start
 the controller below with `ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5` and
 `--pool 0,1,2,3,4,5`. Request `new_data_parallel_size=6` with
 `drain_timeout=450`. Loading is concurrent with the active service.
-The switch pauses dispatch until all sources have joined the new group.
+Each source joins the replacement group on a separate stream while the
+old group continues serving. The controller's switch time includes that
+join. The attention logs report the shorter dispatch pause separately.
 Check both attention logs and wait for the old job to exit before using
 its devices again.
 
@@ -439,11 +441,19 @@ python -m sglang.srt.hardware_backend.npu.afd.elastic --config "$NEW_CFG" --wait
 ```
 
 The controller checks the registered contracts and queues the change.
-Each source finishes its current combine and joins the new group. A watcher
-lets idle sources join without waiting for traffic. After warmup, rank
-0 drains the old workers, then publishes `current.json` after all sources
+After the new CAM windows warm up, each source finishes its current
+combine and pauses dispatch. With K replays per stream wait, workers only
+inspect the last header. Rank 0 adds up to K−1 alignment probes so every
+worker sees the drain at the end of a replay group. It then publishes
+`current.json` after all sources
 have retired the old group. KV remains on the attention workers. A wait
 timeout leaves the switch pending. A failed switch needs a group restart.
+
+The elastic watcher samples source 0's submission counter every 120 seconds.
+If the counter is unchanged, source 0 sends a one-row layer-0 transaction to
+bound the time spent waiting in the device receive kernel. This transaction
+uses one replay slot and counts toward worker progress. It creates no user
+tokens or KV entries. Static services do not have an elastic watcher.
 Automatic scaling decisions and rollback are outside this protocol.
 
 ### On-demand local FFN workers
@@ -479,7 +489,10 @@ includes loading. A successful reply reports weight loading and switching
 separately. Requests continue on the old pool during loading. Read
 `ffn-<port>.log` for worker status ports. If standby loading fails before
 publication, retry after the standby launcher exits. The active pool keeps
-serving. After publication, the controller only reuses a pool after its
+serving. If the controller's active launcher exits, the status endpoint
+reports `degraded=true` and the controller rejects further scaling with
+HTTP 503. The original externally launched pool still needs its own
+supervisor. After publication, the controller only reuses a pool after its
 launcher exits cleanly. A post-publication timeout leaves
 the switch pending and blocks further changes. Restart the whole deployment
 on failure. Supervise the controller, original processes and child jobs
