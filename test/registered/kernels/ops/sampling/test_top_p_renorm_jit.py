@@ -109,6 +109,29 @@ def test_same_input_gives_same_bits(threads):
         assert torch.equal(out, ref)
 
 
+def test_histogram_capacity():
+    probs = torch.empty((1, 2**20 + 1), device="cuda")
+    top_p = torch.tensor([0.95], device="cuda")
+    assert top_p_renorm_jit.can_top_p_renorm(probs[:, :-1], top_p)
+    assert not top_p_renorm_jit.can_top_p_renorm(probs, top_p)
+
+
+def test_deterministic_fallback_skips_radix(monkeypatch):
+    from sglang.srt.layers import sampling_renorm
+
+    monkeypatch.setattr(sampling_renorm, "_TOP_P_RENORM_RADIX", True)
+    monkeypatch.setattr(sampling_renorm, "_FI_TOP_P_DETERMINISTIC", False)
+    probs = torch.tensor([[0.25, 0.75]], device="cuda")
+    top_p = torch.tensor([0.6], device="cuda")
+    expected = torch.tensor([[0.0, 1.0]], device="cuda")
+    monkeypatch.setattr(
+        sampling_renorm._platform, "top_p_renorm_prob", lambda *_: expected
+    )
+    assert (
+        sampling_renorm._top_p_renorm_prob(probs, top_p, deterministic=True) is expected
+    )
+
+
 def test_unaligned_rows_take_the_scalar_path():
     torch.manual_seed(0)
     base = _zipf(8, 4097, 1.3)

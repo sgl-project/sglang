@@ -100,7 +100,7 @@ def _top_p_renorm_prob(
         return _flashinfer_sampling.top_p_renorm_probs(
             probs, top_p, is_deterministic=True
         )
-    if _TOP_P_RENORM_RADIX and isinstance(top_p, torch.Tensor):
+    if _TOP_P_RENORM_RADIX and not deterministic and isinstance(top_p, torch.Tensor):
         from sglang.kernels.ops.sampling import top_p_renorm_jit
 
         if top_p_renorm_jit.can_top_p_renorm(probs, top_p):

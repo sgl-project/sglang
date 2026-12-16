@@ -43,12 +43,14 @@ def _jit_top_p_renorm_module(threads: int) -> Module:
 
 def can_top_p_renorm(probs: torch.Tensor, top_p: torch.Tensor) -> bool:
     return (
-        probs.is_cuda
+        torch.version.cuda is not None
+        and probs.is_cuda
         and probs.dtype == torch.float32
         and probs.ndim == 2
         and probs.stride(1) == 1
-        and 0 < probs.shape[1] < 2**31
-        and top_p.is_cuda
+        # Each histogram lane sums at most 4095 per entry in uint32.
+        and 0 < probs.shape[1] <= 2**20
+        and top_p.device == probs.device
         and top_p.ndim == 1
         and top_p.numel() == probs.shape[0]
     )

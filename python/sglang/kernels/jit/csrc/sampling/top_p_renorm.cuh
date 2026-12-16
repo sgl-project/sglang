@@ -66,7 +66,7 @@ struct Cta {
   static constexpr uint32_t kCandPerThread = kMaxCand / kThreads;
 
   struct Smem {
-    uint32_t mant_hi[kBins];  // per bin: sum of (24-bit mantissa >> 12); < 2^31 for any row below 2^19 entries
+    uint32_t mant_hi[kBins];  // each half contributes at most 4095 per entry, so 2^20 entries fit in uint32
     uint32_t mant_lo[kBins];  // per bin: sum of (mantissa & 0xfff)
     float cand[kMaxCand];
     float warp_buf[kWarps];
@@ -454,7 +454,7 @@ struct TopPRenormKernel {
     const auto num_rows = static_cast<uint32_t>(N.unwrap());
     const auto vocab_size = V.unwrap();
     if (num_rows == 0) return;
-    CHECK_HOST(vocab_size > 0 && vocab_size < (int64_t{1} << 31)) << "top_p_renorm: vocab_size " << vocab_size;
+    CHECK_HOST(vocab_size > 0 && vocab_size <= (int64_t{1} << 20)) << "top_p_renorm: vocab_size " << vocab_size;
     const auto params = top_p_renorm::Params{
         .probs = static_cast<const float*>(probs.data_ptr()),
         .top_p = static_cast<const float*>(top_p.data_ptr()),
