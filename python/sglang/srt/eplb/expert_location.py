@@ -257,11 +257,10 @@ class ExpertLocationMetadata:
                 logical_count,
                 context=get_context(),
                 num_nodes=1 if use_flat_topology else None,
-                # The initial placement loads before the state manager exists, so
-                # every rank of the placement's EP topology counts as healthy,
-                # as the native path does.
+                # The mask can reserve space for future ranks. Before Elastic EP
+                # initializes, all ranks in this placement are healthy.
                 active_ranks=(
-                    elastic_state.active_ranks
+                    elastic_state.active_ranks[: common["ep_size"]]
                     if elastic_state is not None
                     else ElasticEPStateManager.healthy_rank_state(
                         ep_size=common["ep_size"], device=get_device().device

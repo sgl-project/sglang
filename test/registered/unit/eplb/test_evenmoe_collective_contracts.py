@@ -18,6 +18,7 @@ requires_evenmoe = pytest.mark.skipif(
 
 from sglang.srt.eplb.expert_location import (
     ExpertLocationMetadata,
+    ModelConfigForExpertLocation,
     _compute_logical_to_all_physical_map,
     append_trivial_expert_slots,
     compute_replica_tables,
@@ -224,7 +225,7 @@ def test_one_layer_refresh_publishes_tables_under_the_model_layer_id():
 
 
 # ---------------------------------------------------------------------------
-# 2. Recorded placement loads before Elastic EP state exists
+# 2. Elastic EP placement uses the current EP width
 # ---------------------------------------------------------------------------
 
 
@@ -269,6 +270,51 @@ def test_initial_placement_treats_every_rank_as_healthy_before_elastic_state():
         )
     # Sized for the placement's EP topology, not the process group's world size.
     assert plan_kwargs["active_ranks"].tolist() == [1, 1]
+
+
+@pytest.mark.parametrize("algorithm", [None, "static"])
+def test_fault_placement_excludes_reserved_ranks(algorithm):
+    from sglang.srt.elastic_ep.elastic_ep import ElasticEPStateManager
+
+    balancer = None
+    if algorithm:
+        balancer = pytest.importorskip("evenmoe").MoELoadBalancer.from_algorithm(
+            algorithm, ep_size=2, source_rank=1, experts_per_rank=4
+        )
+    # Rank 0 failed, rank 1 is live, and ranks 2 and 3 have not joined.
+    state = ElasticEPStateManager._build_state(ep_size=4, device=torch.device("cpu"))
+    state.original_ep_size = state.effective_ep_size = 2
+    state.deactivate_ranks([0, 2, 3])
+    ctx = get_context()
+    with (
+        ctx.override_server_args(
+            device="cpu",
+            tp_size=2,
+            ep_size=2,
+            attn_dp_size=2,
+            elastic_ep_initial_size=2,
+            max_ep_size=4,
+            ep_num_redundant_experts=4,
+            eplb_algorithm="elasticity_aware",
+            moe_load_balancer_algorithm=algorithm,
+        ),
+        ctx.resources.override(
+            mlb_model_info={"num_logical_experts": 4, "num_groups": None}
+        ),
+        patch.object(ElasticEPStateManager, "_instance", state),
+        patch.object(
+            ModelConfigForExpertLocation,
+            "from_model_config",
+            return_value=ModelConfigForExpertLocation(1, 4, None),
+        ),
+        patch("torch.distributed.get_rank", return_value=1),
+    ):
+        metadata = ExpertLocationMetadata.init_by_eplb(
+            object(), torch.tensor([[7, 1, 6, 4]]), moe_load_balancer=balancer
+        )
+    assert metadata.num_physical_experts == 8
+    slots = metadata.logical_to_all_physical_map
+    assert sorted(slots[slots >= 0].tolist()) == [4, 5, 6, 7]
 
 
 # ---------------------------------------------------------------------------
