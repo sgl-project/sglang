@@ -36,7 +36,7 @@ register_kernel(
         op="gemm.low_latency_mxfp8_linear",
         backend=KernelBackend.PLUGIN,
         target="sglang.kernels.plugin_kernels.nvidia.deepseek_v41.mxfp8:low_latency_mxfp8_linear",
-        capabilities=_SM10X,
+        capabilities=CUDA_SM10X,
     )
 )
 
