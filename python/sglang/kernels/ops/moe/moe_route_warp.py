@@ -14,6 +14,7 @@ maximum counted twice (DeepSeek reference and flashinfer ``fused_topk_deepseek``
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import functools
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -59,7 +60,9 @@ def _jit_route_warp_module(
     has_bias: bool,
     muse_spark: bool,
     token_bias: bool,
+    trigger_after_wait: bool = False,
 ) -> Module:
+    # trigger_after_wait is appended only when set, so the default build keeps its JIT name.
     args = make_cpp_args(
         num_experts,
         topk,
@@ -72,6 +75,7 @@ def _jit_route_warp_module(
         is_arch_support_pdl(),
         muse_spark,
         token_bias,
+        *((True,) if trigger_after_wait else ()),
     )
     return load_jit(
         "moe_route_warp",
@@ -79,6 +83,25 @@ def _jit_route_warp_module(
         cuda_files=["moe/route_warp.cuh"],
         cuda_wrappers=[("run", f"moe::route_warp::RouteWarpKernel<{args}>::run")],
     )
+
+
+# Set by trigger_dependents_after_wait(): route_warp launches made inside it trigger their
+# PDL dependent right after their own griddepcontrol.wait instead of at their end.
+_TRIGGER_AFTER_WAIT = [False]
+
+
+@contextlib.contextmanager
+def trigger_dependents_after_wait():
+    """route_warp launches made in this block let their PDL dependent launch right after
+    their own wait (SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP), so a dependent that
+    waits before reading the routes (``mega_moe_pre_dispatch(late_wait=True)``) runs its
+    other work beside the top-k. Same routes; only launch timing changes."""
+    previous = _TRIGGER_AFTER_WAIT[0]
+    _TRIGGER_AFTER_WAIT[0] = True
+    try:
+        yield
+    finally:
+        _TRIGGER_AFTER_WAIT[0] = previous
 
 
 def _device_ok() -> bool:
@@ -174,6 +197,7 @@ def moe_route_warp(
         has_bias=bias is not None,
         muse_spark=False,
         token_bias=input_ids is not None,
+        trigger_after_wait=_TRIGGER_AFTER_WAIT[0],
     )
     out_w = torch.empty((num_tokens, topk), dtype=torch.float32, device=scores.device)
     out_i = torch.empty((num_tokens, topk), dtype=torch.int32, device=scores.device)

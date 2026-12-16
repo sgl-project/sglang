@@ -2138,6 +2138,13 @@ class Envs:
     # up GEMM's CTAs retire. Captured into the CUDA graph's kernel nodes. Same kernels
     # and inputs: bit-identical routes and outputs.
     SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_PRIORITY = EnvInt(0)
+    # Opt-in: overlap the MegaMoE pre-dispatch with the router top-k. The top-k
+    # (route_warp) triggers its PDL dependent right after its own wait, and the
+    # pre-dispatch quantizes x (written before the router) and fills the padding
+    # rows before its wait; only its topk copy waits for the top-k. Same stores and
+    # values (bit-identical buffer); the routing front's chain is ~1.5-2 us a layer
+    # shorter where it, not the shared expert, sets the MegaMoE start (GB300 TP8 B1-B4).
+    SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP = EnvBool(False)
 
     # ===================================================================
     # Top-k kernels

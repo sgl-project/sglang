@@ -55,6 +55,7 @@ _SMALL_M_FLAGS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M.get() | _GCMOE_FLAGS
 _GCMOE_LL = bool(_SMALL_M_FLAGS & 128) and _GCMOE_FENCE_MODE == 2
 _SMALL_M_MAX_ROWS = envs.SGLANG_OPT_ERGO_MEGA_MOE_SMALL_M_MAX_ROWS.get()
 _ROUTE_SIDE_PRIORITY = envs.SGLANG_OPT_ERGO_MEGA_MOE_ROUTE_SIDE_PRIORITY.get()
+_PRE_DISPATCH_OVERLAP = envs.SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP.get()
 _small_m_configured = False
 # DeepGEMM patch 0003 (small-M bit 16, "mailbox_dispatch"): each rank pushes its
 # rows into the other ranks' mailboxes and builds its expert lists locally (no
@@ -446,7 +447,17 @@ def _route_into_buffer(
     # The router of ErgoMoEFeedForward._run_routed_experts (bf16 x bf16 -> fp32
     # GEMM, or the JIT GEMV at decode sizes with SGLANG_OPT_ERGO_ROUTER_GEMV).
     logits = module.compute_router_logits(rows)
-    topk_output = module.topk_router(rows, logits)
+    if _PRE_DISPATCH_OVERLAP:
+        # SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP: the pre-dispatch's x
+        # quantization runs beside the top-k (rows were written before the router).
+        from sglang.kernels.ops.moe.moe_route_warp import (
+            trigger_dependents_after_wait,
+        )
+
+        with trigger_dependents_after_wait():
+            topk_output = module.topk_router(rows, logits)
+    else:
+        topk_output = module.topk_router(rows, logits)
     mega_moe_pre_dispatch(
         rows,
         topk_output.topk_ids.to(torch.int32),
@@ -456,4 +467,5 @@ def _route_into_buffer(
         buf.topk_idx,
         buf.topk_weights,
         quant_group_size=32,
+        late_wait=_PRE_DISPATCH_OVERLAP,
     )

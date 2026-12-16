@@ -50,13 +50,16 @@ def _jit_mega_moe_pre_dispatch_module(
     write_shared_sf: bool,
     copy_topk: bool = True,
     mask_padding: bool = False,
+    late_wait: bool = False,
 ):
+    # late_wait is appended only when set, so the default build keeps its JIT name.
     args = make_cpp_args(
         quant_group_size,
         is_arch_support_pdl(),
         write_shared_sf,
         copy_topk,
         mask_padding,
+        *((True,) if late_wait else ()),
     )
     return load_jit(
         make_name("mega_moe_pre_dispatch"),
@@ -161,7 +164,12 @@ def mega_moe_pre_dispatch(
     copy_topk: bool = True,
     topk_weight_scale: float = 1.0,
     num_token_non_padded: Optional[torch.Tensor] = None,
+    late_wait: bool = False,
 ) -> None:
+    """``late_wait``: the kernel quantizes ``x`` and fills the padding rows before its
+    PDL wait and waits only before copying ``topk_idx`` / ``topk_weights``. Only for a
+    ``x`` written before the PDL predecessor (the router top-k) started; the buffer
+    contents are the same."""
     if x.shape[0] == 0 and x.stride(0) != x.shape[1]:
         x = x.new_empty(x.shape)
     # shared_block_m must match the consuming MoE's paged scale layout
@@ -170,6 +178,7 @@ def mega_moe_pre_dispatch(
         shared_x_sf is not None,
         copy_topk,
         num_token_non_padded is not None,
+        late_wait,
     )
     module.run(
         x,

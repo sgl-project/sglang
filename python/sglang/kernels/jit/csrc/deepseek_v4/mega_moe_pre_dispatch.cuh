@@ -52,6 +52,10 @@ struct MegaMoEPreDispatchParams {
 // kMultiChunk covers rows too wide for one chunk per thread. It is a template
 // parameter rather than a runtime check because this kernel is issue-bound: the
 // loop bookkeeping alone costs ~10% on the rows that fit a single chunk.
+// kLateWait (SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP): the PDL predecessor is the
+// router top-k and x was written before it, so the x quantization and the padding rows
+// run before griddepcontrol.wait and only the topk copy waits for the predecessor's
+// completion. Same stores, same values; only their order against the predecessor moves.
 template <
     uint32_t kGroupSize,
     bool kUsePDL,
@@ -59,7 +63,8 @@ template <
     uint32_t kChunksPerThread,
     bool kWriteSharedSF,
     bool kCopyTopk,
-    bool kMaskPadding>
+    bool kMaskPadding,
+    bool kLateWait = false>
 __global__ __launch_bounds__(kMaxBlockThreads, 2) void  //
     mega_moe_pre_dispatch_kernel(const MegaMoEPreDispatchParams __grid_constant__ params) {
   using namespace device;
@@ -74,7 +79,7 @@ __global__ __launch_bounds__(kMaxBlockThreads, 2) void  //
   const uint32_t bid = blockIdx.x;
   const uint32_t tid = threadIdx.x;
 
-  PDLWaitPrimary<kUsePDL>();
+  if constexpr (!kLateWait) PDLWaitPrimary<kUsePDL>();
   if (bid < params.num_tokens) {
     // ---- Quantize path: one CTA per valid token ----
 
@@ -167,6 +172,7 @@ __global__ __launch_bounds__(kMaxBlockThreads, 2) void  //
       }
     }
 
+    if constexpr (kLateWait) PDLWaitPrimary<kUsePDL>();
     // Copy this token's topk row (no alignment assumptions; top_k is small).
     if (kCopyTopk && tid < params.top_k) {
       const uint32_t off = token_id * params.top_k + tid;
@@ -193,7 +199,13 @@ __global__ __launch_bounds__(kMaxBlockThreads, 2) void  //
 // ---- Host wrapper
 // ------------------------------------------------------------------------------------------------------------------------
 
-template <int64_t kGroupSize, bool kUsePDL, bool kWriteSharedSF, bool kCopyTopk, bool kMaskPadding>
+template <
+    int64_t kGroupSize,
+    bool kUsePDL,
+    bool kWriteSharedSF,
+    bool kCopyTopk,
+    bool kMaskPadding,
+    bool kLateWait = false>
 struct MegaMoEPreDispatchKernel {
   static_assert(kGroupSize == 32 || kGroupSize == 64 || kGroupSize == 128, "unsupported group_size");
   static constexpr auto kernel_one_chunk = mega_moe_pre_dispatch_kernel<
@@ -203,7 +215,8 @@ struct MegaMoEPreDispatchKernel {
       1,
       kWriteSharedSF,
       kCopyTopk,
-      kMaskPadding>;
+      kMaskPadding,
+      kLateWait>;
   static constexpr auto kernel_two_chunks = mega_moe_pre_dispatch_kernel<
       static_cast<uint32_t>(kGroupSize),
       kUsePDL,
@@ -211,7 +224,8 @@ struct MegaMoEPreDispatchKernel {
       2,
       kWriteSharedSF,
       kCopyTopk,
-      kMaskPadding>;
+      kMaskPadding,
+      kLateWait>;
   static constexpr auto kernel_four_chunks = mega_moe_pre_dispatch_kernel<
       static_cast<uint32_t>(kGroupSize),
       kUsePDL,
@@ -219,7 +233,8 @@ struct MegaMoEPreDispatchKernel {
       4,
       kWriteSharedSF,
       kCopyTopk,
-      kMaskPadding>;
+      kMaskPadding,
+      kLateWait>;
   static constexpr auto kernel_multi_chunk = mega_moe_pre_dispatch_kernel<
       static_cast<uint32_t>(kGroupSize),
       kUsePDL,
@@ -227,7 +242,8 @@ struct MegaMoEPreDispatchKernel {
       1,
       kWriteSharedSF,
       kCopyTopk,
-      kMaskPadding>;
+      kMaskPadding,
+      kLateWait>;
 
   static int max_threads_per_sm(int device_id) {
     return host::init_once(device_id, [device_id] {

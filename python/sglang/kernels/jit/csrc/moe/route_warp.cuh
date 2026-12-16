@@ -126,7 +126,8 @@ template <
     bool kUsePDL,
     bool kMuseSpark,
     bool kTokenBias,
-    uint32_t kNumWarps>
+    uint32_t kNumWarps,
+    bool kTriggerAfterWait = false>
 __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid_constant__ Params p) {
   using namespace device;
   constexpr bool kSoftmax = kScoring == Scoring::SOFTMAX;
@@ -159,6 +160,13 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
     }
   }
   PDLWaitPrimary<kUsePDL>();
+  if constexpr (kTriggerAfterWait) {
+    // Opt-in (SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP): the dependent launches now and does its work that
+    // does not read the routes (the pre-dispatch quantization of x) beside this kernel; its griddepcontrol.wait
+    // still waits for this grid's completion before it reads the routes. Triggering after this kernel's own wait
+    // keeps the dependent behind everything this kernel's predecessor waited for.
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   const auto out_w = p.out_w + static_cast<int64_t>(token) * k_total;
   const auto out_i = p.out_i + static_cast<int64_t>(token) * k_total;
@@ -337,7 +345,7 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
       p.out_packed[static_cast<int64_t>(token) * k_total + lane_id] = static_cast<int32_t>((expert << 16) | w_bits);
     }
   }
-  // No launch_dependents: an explicit trigger let the expert GEMMs overlap the
+  // No launch_dependents by default: an explicit trigger let the expert GEMMs overlap the
   // shared-expert stream and run slower (Moonlight bs1 decode on H200).
 }
 
@@ -352,7 +360,8 @@ template <
     bool kBias,
     bool kUsePDL,
     bool kMuseSpark,
-    bool kTokenBias>
+    bool kTokenBias,
+    bool kTriggerAfterWait = false>
 struct RouteWarpKernel {
   static void
   run(const tvm::ffi::TensorView logits,
@@ -479,8 +488,10 @@ struct RouteWarpKernel {
     }
     if (p.num_tokens == 0) return;
     const auto device = device_sym.unwrap();
-    const auto kernel_1 = route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 1>;
-    const auto kernel_4 = route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 4>;
+    const auto kernel_1 =
+        route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 1, kTriggerAfterWait>;
+    const auto kernel_4 =
+        route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 4, kTriggerAfterWait>;
     // One warp per CTA (64 registers under a 32-thread bound, vs 40) while all tokens
     // fit in one wave; past that, four warps per CTA (B200 sweep, 256..16384 tokens).
     static const uint32_t s_single_warp_occupancy = runtime::get_blocks_per_sm(kernel_1, 32);
