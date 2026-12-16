@@ -1250,13 +1250,12 @@ class SchedulerMetricsReporter:
             return
 
         try:
-            # Get LoRA memory pool stats
             lora_manager = self.scheduler.tp_worker.model_runner.lora_manager
             if lora_manager is None or lora_manager.memory_pool is None:
                 return
 
             mem_pool = lora_manager.memory_pool
-            slots_total = mem_pool.max_loras_per_batch
+            slots_total = mem_pool.max_device_loras
 
             # Count active adapters, not idle adapters cached in the pool.
             active_lora_ids = set()
@@ -1275,11 +1274,9 @@ class SchedulerMetricsReporter:
                         if hasattr(req, "lora_id") and req.lora_id is not None:
                             active_lora_ids.add(req.lora_id)
 
-            # Count active adapters (excluding None for base model)
             slots_used = len(active_lora_ids)
             utilization = slots_used / slots_total if slots_total > 0 else 0.0
 
-            # Update stats
             self.stats.lora_pool_slots_used = slots_used
             self.stats.lora_pool_slots_total = slots_total
             self.stats.lora_pool_utilization = utilization
@@ -1288,18 +1285,15 @@ class SchedulerMetricsReporter:
             logger.warning(f"Failed to update LoRA metrics: {e}")
 
     def _calculate_utilization(self):
+        max_running_requests = self.scheduler.get_max_running_requests()
+        self.stats.max_running_requests = max_running_requests
         if self.scheduler.disaggregation_mode == DisaggregationMode.PREFILL:
             self.stats.utilization = -1
         else:
-            # TODO: max_running_requests_under_SLO has no setter — sglang:utilization stuck at 0 (regressed #22713).
-            max_under_slo = getattr(
-                self.scheduler, "max_running_requests_under_SLO", None
+            self.stats.utilization = max(
+                self.stats.num_running_reqs.total / max_running_requests,
+                self.stats.token_usage / 0.9,
             )
-            if max_under_slo is not None and max_under_slo > 0:
-                self.stats.utilization = max(
-                    self.stats.num_running_reqs.total / max_under_slo,
-                    self.stats.token_usage / 0.9,
-                )
 
     def forward_occupancy_log_string(self) -> str:
         now_ns = time.monotonic_ns()
@@ -1553,6 +1547,8 @@ class SchedulerMetricsReporter:
             self.scheduler.running_batch.reqs, priority_enabled
         )
         self.stats.gen_throughput = 0
+        # The cap can change while idle, through /set_internal_state.
+        self._calculate_utilization()
         self._update_queue_stats(priority_enabled)
         if self.scheduler.disaggregation_mode == DisaggregationMode.DECODE:
             self._update_decode_queue_stats(priority_enabled)
