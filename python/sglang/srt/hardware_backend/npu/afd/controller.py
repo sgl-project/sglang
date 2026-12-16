@@ -35,6 +35,7 @@ class Controller:
         self.model = Path(model)
         self.pools = pools
         self.jobs = {}
+        self.active_job = None
         self.lock = threading.Lock()
         self.degraded = False
         self.ports = set()
@@ -62,10 +63,17 @@ class Controller:
         return AFDConfig.parse((self.root / "current.json").read_text())
 
     def state(self):
+        active = self.current()
+        # A launcher is expected to exit only after its pool is retired.
+        # Check the generation, since a later pool may reuse the same width.
+        job = self.active_job
+        exited = (
+            job is not None and job[0] == active.address and job[1].poll() is not None
+        )
         return {
-            "ffn": self.current().ffn,
+            "ffn": active.ffn,
             "is_scaling": self.lock.locked() or (self.root / "requested.json").exists(),
-            "degraded": self.degraded or (self.root / "failed.json").exists(),
+            "degraded": exited or self.degraded or (self.root / "failed.json").exists(),
         }
 
     def reserve(self, size):
@@ -147,6 +155,8 @@ class Controller:
                 loaded = time.monotonic()
                 if loaded - start >= timeout or job.poll() is not None:
                     raise RuntimeError("Standby job unavailable")
+                if self.state()["degraded"]:
+                    raise RuntimeError("Active pool failed during standby load")
                 request_resize(target)
             except BaseException:
                 # The active deployment has not been asked to switch yet.
@@ -156,6 +166,9 @@ class Controller:
             self.jobs[pool] = (job, True)
             try:
                 wait_for_pool(target, timeout - (loaded - start))
+                self.active_job = (target.address, job)
+                if job.poll() is not None:
+                    raise RuntimeError("Published FFN job exited during switch")
             except BaseException:
                 # After publication a peer might already be using the new
                 # group. Never destroy either pool or enqueue another change.

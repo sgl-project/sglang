@@ -73,6 +73,30 @@ class TestController(unittest.TestCase):
         child.poll.return_value = -15
         self.assertEqual(self.ctl.reserve(4), (2, 3, 4, 5))
 
+    def test_active_exit_blocks_next_scale(self):
+        child = Mock()
+        child.poll.return_value = None
+
+        def standby(pool, cfg, port):
+            for i in range(len(pool)):
+                register(cfg, self.shape, i)
+            return child
+
+        def commit(cfg, timeout):
+            publish(self.root / "current.json", asdict(cfg))
+            (self.root / "requested.json").unlink()
+
+        with (
+            patch.object(self.ctl, "load", side_effect=standby) as load,
+            patch.object(controller, "wait_for_pool", side_effect=commit),
+        ):
+            self.assertEqual(self.post().status_code, 200)
+            self.assertFalse(self.ctl.state()["degraded"])
+            child.poll.return_value = 1
+            self.assertTrue(self.ctl.state()["degraded"])
+            self.assertEqual(self.post(new_data_parallel_size=2).status_code, 503)
+            load.assert_called_once()
+
     def test_late_timeout(self):
         child = Mock()
         child.poll.return_value = None
