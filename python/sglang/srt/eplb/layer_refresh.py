@@ -105,10 +105,11 @@ class LayerPlacementRefresher:
         if forward_batch is None or torch.cuda.is_current_stream_capturing():
             return False
         mode = forward_batch.global_forward_mode or forward_batch.forward_mode
-        # Decode-only passes (idle DP ranks included) do not count as batches.
-        if (
-            mode.is_decode() or mode.is_idle()
-        ) and not forward_batch.is_extend_in_batch:
+        # EAGLE changes decode to TARGET_VERIFY only on busy ranks. Keep its
+        # refresh counter in sync with idle peers unless the DP batch has prefill.
+        if not forward_batch.is_extend_in_batch and (
+            mode.is_decode_or_idle() or mode.is_target_verify()
+        ):
             return False
         if not self._refresh_gate.is_due(layer_id):
             return False
@@ -120,7 +121,7 @@ class LayerPlacementRefresher:
         num_tokens = (
             sum(counts)
             if counts is not None
-            else forward_batch.global_num_token_non_padded_cpu
+            else (forward_batch.global_num_token_non_padded_cpu or 0)
         )
         return self._refresh_gate.should_refresh(
             layer_id, representative=num_tokens >= _MIN_REPRESENTATIVE_TOKENS

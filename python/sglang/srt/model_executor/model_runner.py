@@ -48,6 +48,7 @@ from sglang.srt.configs.model_execution import (
     model_execution_config,
 )
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
+from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.debug_utils.dumper import dumper
 from sglang.srt.distributed import bootstrap
 from sglang.srt.dllm.config import DllmConfig
@@ -921,6 +922,12 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
+        if self.layer_placement_refresher is not None:
+            # Release scratch with the weights during sleep. Its contents need no backup.
+            with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_WEIGHTS):
+                self.expert_location_updater.prepare_layer_buffers(
+                    self.model.routed_experts_weights_of_layer
+                )
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
