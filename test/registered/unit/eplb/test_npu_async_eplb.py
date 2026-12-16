@@ -283,28 +283,33 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
         from sglang.srt.hardware_backend.npu.eplb import manager
 
         tp, migration = object(), object()
-        counts = torch.arange(8, dtype=torch.int32).reshape(2, 1, 4)
-        expected = counts.clone()
         accumulator = object.__new__(manager._AsyncStatAccumulator)
         accumulator._communication_group = tp
         accumulator._enable = False
         accumulator._previous_layouts = {}
-        accumulator._global_physical_count_of_buffered_step = SimpleNamespace(
-            get_all=lambda: counts
-        )
-        accumulator.reset = counts.zero_
+        accumulator.window_samples = 3
+        buffer = manager._CircularBuffer((1, 4), 2, torch.int32, "cpu")
+        for index in range(3):
+            buffer.append(torch.full((1, 4), index + 1, dtype=torch.int32))
+        accumulator._global_physical_count_of_buffered_step = buffer
+        counts = buffer.get_all()
+        expected = counts.clone()
+        vote = Mock(return_value=(True, False))
         spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek, "static")
-        with patch.multiple(
-            manager.dist,
-            get_rank=Mock(return_value=0),
-            get_world_size=Mock(return_value=2),
-            all_reduce=Mock(),
-            reduce=Mock(),
+        with (
+            torch.inference_mode(),
+            patch.multiple(
+                manager.dist,
+                get_rank=Mock(return_value=0),
+                get_world_size=Mock(return_value=2),
+                all_reduce=Mock(),
+                reduce=Mock(),
+            ),
         ):
             snapshot = accumulator.take_rebalance_snapshot(
                 spec,
                 lambda _: True,
-                lambda _, ready, error: (ready, error),
+                vote,
                 migration,
                 enough_samples=True,
             )
@@ -313,8 +318,55 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                 snapshot.source_totals, dst=0, group=migration
             )
         self.assertIs(accumulator._communication_group, tp)
+        vote.assert_called_once_with(
+            coordinator.ControlPoint.SNAPSHOT_PREPARE, True, False
+        )
+        self.assertIs(snapshot.slot_counts, counts)
+        fresh = accumulator._global_physical_count_of_buffered_step
+        self.assertEqual(accumulator.window_samples, 0)
+        self.assertEqual(fresh._curr_index, 1)
+        self.assertFalse(fresh.get_all().any())
+        fresh.append(torch.ones(1, 4, dtype=torch.int32))
         self.assertTrue(torch.equal(snapshot.slot_counts, expected))
-        self.assertFalse(counts.any())
+
+    def test_nonroot_rotates_utilization_history_only_after_global_admission(self):
+        from sglang.srt.hardware_backend.npu.eplb import manager
+
+        accumulator = object.__new__(manager._AsyncStatAccumulator)
+        accumulator._enable = True
+        accumulator.window_sizes = (2,)
+        accumulator._history = manager._DequeCollection(accumulator.window_sizes)
+        accumulator._history.append(0.5)
+        accumulator._reset_server_log_history = False
+        accumulator._previous_layouts = {}
+        accumulator.window_samples = 1
+        buffer = manager._CircularBuffer((1, 4), 1, torch.int32, "cpu")
+        buffer.append(torch.ones(1, 4, dtype=torch.int32))
+        accumulator._global_physical_count_of_buffered_step = buffer
+        spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
+        vote = Mock(side_effect=[(False, False), (True, False)])
+        args = (spec, lambda _: True, vote, object())
+        with (
+            patch.object(manager, "get_exec") as config,
+            patch.multiple(
+                manager.dist, get_rank=Mock(return_value=1), all_reduce=Mock()
+            ),
+        ):
+            config.return_value.moe.eplb_min_rebalancing_utilization_threshold = 1.0
+            take = accumulator.take_rebalance_snapshot
+            self.assertIsNone(take(*args, enough_samples=True))
+            self.assertEqual(accumulator._history.mean(), {2: 0.5})
+            self.assertFalse(accumulator._reset_server_log_history)
+            self.assertIs(accumulator._global_physical_count_of_buffered_step, buffer)
+            self.assertEqual(accumulator.window_samples, 1)
+            snapshot = take(*args, enough_samples=True)
+            manager.dist.all_reduce.assert_called_once()
+
+        self.assertIsNone(snapshot.slot_counts)
+        self.assertEqual(accumulator._history.mean(), {})
+        self.assertTrue(accumulator._reset_server_log_history)
+        self.assertEqual(accumulator.window_samples, 0)
+        self.assertIsNot(accumulator._global_physical_count_of_buffered_step, buffer)
 
     def test_incomplete_snapshot_keeps_all_recorders_and_skips_device_collectives(self):
         from sglang.srt.hardware_backend.npu.eplb import manager
@@ -327,7 +379,9 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                     accumulator._previous_layouts = {}
                     counts = torch.ones(2, 1, 4, dtype=torch.int32)
                     accumulator._global_physical_count_of_buffered_step = (
-                        SimpleNamespace(get_all=lambda: counts)
+                        SimpleNamespace(
+                            get_all=Mock(return_value=counts), _curr_index=0
+                        )
                     )
                     accumulator.reset = Mock()
                     vote = Mock(return_value=(False, False))
@@ -362,36 +416,33 @@ class TestAsyncEplbSnapshot(unittest.TestCase):
                     accumulator.reset.assert_not_called()
                     self.assertTrue((counts == 1).all())
 
-    def test_peer_preparation_or_copy_failure_discards_the_window(self):
+    def test_rejected_snapshot_discards_the_window_or_fails_closed(self):
         from sglang.srt.hardware_backend.npu.eplb import manager
 
         point = coordinator.ControlPoint
-        for failed_at in (point.SNAPSHOT_PREPARE, point.SNAPSHOT_COMPLETE):
-            with self.subTest(failed_at=failed_at):
-                counts = torch.ones(2, 1, 4, dtype=torch.int32)
+        for reset_failed in (False, True):
+            with self.subTest(reset_failed=reset_failed):
                 accumulator = object.__new__(manager._AsyncStatAccumulator)
                 accumulator._enable = False
-                accumulator._communication_group = object()
                 accumulator._previous_layouts = {}
-                accumulator._global_physical_count_of_buffered_step = SimpleNamespace(
-                    get_all=lambda: counts
-                )
-                accumulator.reset = counts.zero_
-                vote = Mock(side_effect=lambda p, ready, error: (ready, p == failed_at))
+                buffer = manager._CircularBuffer((1, 4), 2, torch.int32, "cpu")
+                buffer.append(torch.ones(1, 4, dtype=torch.int32))
+                accumulator._global_physical_count_of_buffered_step = buffer
+                # Peer preparation failed. All ranks must agree on the reset.
+                vote = Mock(side_effect=[(False, True), (not reset_failed, False)])
                 spec = PlanningSpec(4, 2, None, 1, EplbAlgorithm.deepseek)
                 with patch.multiple(
                     manager.dist, get_rank=Mock(return_value=1), all_reduce=Mock()
                 ):
-                    self.assertIsNone(
-                        accumulator.take_rebalance_snapshot(
-                            spec, lambda _: True, vote, object(), enough_samples=True
-                        )
-                    )
-                    self.assertEqual(
-                        manager.dist.all_reduce.call_count,
-                        int(failed_at == point.SNAPSHOT_COMPLETE),
-                    )
-                self.assertFalse(counts.any().item())
+                    args = (spec, lambda _: True, vote, object())
+                    take = accumulator.take_rebalance_snapshot
+                    if reset_failed:
+                        with self.assertRaises(coordinator.UnsafeRebalanceFailure):
+                            take(*args, enough_samples=True)
+                    else:
+                        self.assertIsNone(take(*args, enough_samples=True))
+                    manager.dist.all_reduce.assert_not_called()
+                self.assertFalse(buffer.get_all().any())
                 self.assertEqual(
                     [call.args[0] for call in vote.call_args_list],
                     [point.SNAPSHOT_PREPARE, point.SNAPSHOT_COMPLETE],

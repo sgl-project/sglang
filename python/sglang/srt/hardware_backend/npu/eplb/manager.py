@@ -11,7 +11,9 @@ from torch.profiler import record_function
 
 from sglang.srt.eplb.eplb_manager import EPLBManager
 from sglang.srt.eplb.expert_distribution import (
+    _CircularBuffer,
     _convert_global_physical_count_to_logical_count,
+    _DequeCollection,
     _ExpertDistributionRecorderReal,
     _SelectExpertsSinglePassGatherer,
     _StatAccumulator,
@@ -55,22 +57,19 @@ class _AsyncStatAccumulator(_StatAccumulator):
         self.window_samples = 0
         self._previous_layouts.clear()
 
-    def _finish_snapshot(self, vote: SnapshotVote, *, snapshot_failed: bool) -> bool:
-        """Clear the window everywhere and report whether planning can start."""
+    def _discard_snapshot(self, vote: SnapshotVote) -> None:
+        """A rejected window must be cleared on all ranks before resuming."""
         local_cleared = True
         try:
             self.reset()
         except Exception:
             logger.exception("Async EPLB could not reset its recorder window")
             local_cleared = False
-        all_cleared, any_failed = vote(
-            ControlPoint.SNAPSHOT_COMPLETE, local_cleared, snapshot_failed
-        )
+        all_cleared, _ = vote(ControlPoint.SNAPSHOT_COMPLETE, local_cleared, False)
         if not all_cleared:
             raise UnsafeRebalanceFailure(
                 "Async EPLB could not clear the recorder on all ranks"
             )
-        return not any_failed
 
     def _vote_on_utilization(
         self, rebalance_needed: Callable[[float], bool], vote: SnapshotVote
@@ -93,7 +92,7 @@ class _AsyncStatAccumulator(_StatAccumulator):
         rank: int,
         group: dist.ProcessGroup,
     ) -> RecordedWindow:
-        slot_counts = torch.empty_like(counts) if rank == 0 else None
+        slot_counts = counts if rank == 0 else None
         source_totals = active_sources = None
         if source_groups := spec.source_groups:
             ranks_per_group = dist.get_world_size(group) // source_groups
@@ -127,7 +126,7 @@ class _AsyncStatAccumulator(_StatAccumulator):
                 return None
             needed, admission_failed = self._vote_on_utilization(rebalance_needed, vote)
             if admission_failed or not needed:
-                self._finish_snapshot(vote, snapshot_failed=admission_failed)
+                self._discard_snapshot(vote)
                 return None
 
         rank = dist.get_rank(group)
@@ -137,7 +136,17 @@ class _AsyncStatAccumulator(_StatAccumulator):
             # A completed migration resets the window before the next epoch.
             assert not self._previous_layouts
             if enough_samples:
-                counts = self._global_physical_count_of_buffered_step.get_all()
+                # Allocate the next window before the vote. A short peer must
+                # leave the original samples, cursor and history untouched.
+                current = self._global_physical_count_of_buffered_step
+                counts = current.get_all()
+                with torch.inference_mode(False):
+                    fresh = _CircularBuffer(
+                        counts.shape[1:], len(counts), counts.dtype, counts.device
+                    )
+                fresh._curr_index = current._curr_index
+                if self._enable:
+                    history = _DequeCollection(maxlens=self.window_sizes)
                 window = self._prepare_snapshot(counts, spec, rank, group)
         except Exception:
             logger.exception("Async EPLB could not prepare a recorder snapshot")
@@ -148,7 +157,7 @@ class _AsyncStatAccumulator(_StatAccumulator):
             ControlPoint.SNAPSHOT_PREPARE, window is not None, prepare_failed
         )
         if any_prepare_failed:
-            self._finish_snapshot(vote, snapshot_failed=True)
+            self._discard_snapshot(vote)
             return None
 
         if not ready:
@@ -161,16 +170,14 @@ class _AsyncStatAccumulator(_StatAccumulator):
             dist.reduce(window.active_sources, dst=0, group=group)
         dist.all_reduce(counts, group=group)
 
-        copy_failed = False
-        try:
-            if window.slot_counts is not None:
-                window.slot_counts.copy_(counts)
-        except Exception:
-            logger.exception("Async EPLB could not copy the reduced recorder window")
-            copy_failed = True
-        # Counts now contain the group total. No rank may reuse this window.
-        if not self._finish_snapshot(vote, snapshot_failed=copy_failed):
-            return None
+        # The planner owns the old buffer until its host copy finishes.
+        # Publication only swaps ready objects. No fallible copy or device
+        # reset remains after the collectives, so no completion vote is needed.
+        self._global_physical_count_of_buffered_step = fresh
+        self.window_samples = 0
+        if self._enable:
+            self._history = history
+            self._reset_server_log_history = True
         return window if rank == 0 else RecordedWindow()
 
     def _logical_counts(self, physical_counts):
