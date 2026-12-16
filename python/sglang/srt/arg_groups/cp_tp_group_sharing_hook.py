@@ -49,8 +49,14 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             )
         return
     is_kimi_linear = arch in _KIMI_LINEAR_MODELS
-    # Attention DP or attention TP would leave the CP group narrower than TP.
-    if view.attn_cp_size != cfg.tp_size:
+    if arch == "Glm5NextForConditionalGeneration":
+        if view.attn_cp_size * view.attn_dp_size != cfg.tp_size:
+            raise ValueError(
+                "CP-TP group sharing requires --attn-cp-size * --attn-dp-size == --tp-size, got "
+                f"attn_cp_size={view.attn_cp_size}, attn_dp_size={view.attn_dp_size}, tp_size={cfg.tp_size}."
+            )
+    elif view.attn_cp_size != cfg.tp_size:
+        # Attention DP or attention TP would leave the CP group narrower than TP.
         raise ValueError(
             "CP-TP group sharing requires --attn-cp-size == --tp-size, got "
             f"attn_cp_size={view.attn_cp_size}, tp_size={cfg.tp_size}."
@@ -163,12 +169,18 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
         }
     else:
         heads = {"num_heads": linear_config.linear_attn_config["num_heads"]}
-    # Linear attention keeps its TP head partition over the whole TP group.
+    # Linear attention keeps its TP head partition over each DP replica's CP/TP group.
+    head_parallel_size = (
+        view.attn_cp_size if arch == "Glm5NextForConditionalGeneration" else cfg.tp_size
+    )
+    head_flag = (
+        f"--attn-cp-size={head_parallel_size}"
+        if arch == "Glm5NextForConditionalGeneration"
+        else f"--tp-size={head_parallel_size}"
+    )
     for name, count in heads.items():
-        if count % cfg.tp_size:
-            raise ValueError(
-                f"{name}={count} must be divisible by --tp-size={cfg.tp_size}."
-            )
+        if count % head_parallel_size:
+            raise ValueError(f"{name}={count} must be divisible by {head_flag}.")
 
     fields = {"enable_cp_tp_group_sharing": True}
     if arch == "Qwen4ExpForConditionalGeneration" or is_kimi_linear:

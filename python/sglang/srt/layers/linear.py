@@ -62,18 +62,18 @@ logger = logging.getLogger(__name__)
 class ReplicatedParallelGroup(msgspec.Struct, frozen=True):
     """Share weight partitions across consecutive ranks; collectives stay separate."""
 
-    group: Literal["tp", "attn_tp"]
+    group: Literal["tp", "attn_tp", "attn_cp"]
     replica_size: int
 
     def __post_init__(self):
-        if self.group not in ("tp", "attn_tp"):
+        if self.group not in ("tp", "attn_tp", "attn_cp"):
             raise ValueError(f"Unknown replicated base group: {self.group!r}")
         if type(self.replica_size) is not int or self.replica_size < 1:
             raise ValueError("replica_size must be a positive integer")
 
 
 LinearParallelGroup = (
-    Literal["tp", "attn_tp", "replicated", "shared_experts_tp"]
+    Literal["tp", "attn_tp", "attn_cp", "replicated", "shared_experts_tp"]
     | ReplicatedParallelGroup
 )
 
@@ -121,7 +121,7 @@ def _resolve_linear_group(
     if parallel_group == "replicated":
         return None
     name = "tp" if parallel_group is None else parallel_group
-    if name not in ("tp", "attn_tp", "shared_experts_tp"):
+    if name not in ("tp", "attn_tp", "attn_cp", "shared_experts_tp"):
         raise ValueError(f"Unknown linear parallel_group: {parallel_group!r}")
     parallel = get_parallel()
     try:
@@ -627,6 +627,8 @@ class ColumnParallelLinear(LinearBase):
                 output = output_parallel
             elif self.parallel_group == "attn_tp":
                 output = get_parallel().attn_tp_group.all_gather(output_parallel, -1)
+            elif self.parallel_group == "attn_cp":
+                output = get_parallel().attn_cp_group.all_gather(output_parallel, -1)
             elif self.parallel_group == "tp":
                 output = get_parallel().tp_group.all_gather(output_parallel, -1)
             else:
@@ -1823,6 +1825,8 @@ class RowParallelLinear(LinearBase):
                 )
                 if quantize_communications:
                     output = tensor_model_parallel_quant_all_reduce(output_parallel)
+                elif self.parallel_group == "attn_cp":
+                    output = get_parallel().attn_cp_group.all_reduce(output_parallel)
                 elif self.parallel_group == "tp":
                     output = get_parallel().tp_group.all_reduce(output_parallel)
                 else:

@@ -870,6 +870,7 @@ class ModelRunner:
         prepare_moe_topk(model=self.model, model_config=self.model_config)
         self.maybe_warmup_bf16_gemms()
         self.maybe_warmup_cp_interleave()
+        self.maybe_warmup_npu_triton_kernels()
 
         self.maybe_init_dwdp()
 
@@ -1576,6 +1577,96 @@ class ModelRunner:
         from sglang.srt.layers.cp.interleave import warmup_interleave_rows
 
         warmup_interleave_rows(self.model_config, self.device, cp_size)
+
+    def maybe_warmup_npu_triton_kernels(self):
+        """Pre-compile hot NPU Triton kernels at startup instead of first request."""
+        if not _is_npu or torch.device(self.device).type == "cpu":
+            return
+
+        max_bs = 8
+        page_size = self.page_size or 1
+        if (
+            page_size >= 1
+            and (page_size & (page_size - 1)) == 0
+            and current_platform.capabilities.supports_triton
+        ):
+            from sglang.kernels.ops.memory.allocator import alloc_extend_kernel
+
+            pre_lens = torch.zeros(max_bs, dtype=torch.int32, device=self.device)
+            seq_lens = torch.ones(max_bs, dtype=torch.int32, device=self.device)
+            last_loc = torch.full((max_bs,), -1, dtype=torch.int32, device=self.device)
+            free_pages = torch.arange(
+                1, max_bs + 1, dtype=torch.int64, device=self.device
+            )
+            out_i64 = torch.empty(max_bs, dtype=torch.int64, device=self.device)
+            for bs in range(1, max_bs + 1):
+                alloc_extend_kernel[(bs,)](
+                    pre_lens[:bs],
+                    seq_lens[:bs],
+                    last_loc[:bs],
+                    free_pages,
+                    out_i64[:bs],
+                    page_size,
+                )
+
+            try:
+                from sgl_kernel_npu.operators.mem_cache import alloc_extend_indices
+
+                from sglang.srt.hardware_backend.npu.allocator_npu import (
+                    _accepts_num_new_pages,
+                )
+
+                out_i32 = torch.empty(max_bs, dtype=torch.int32, device=self.device)
+                accepts_nnp = _accepts_num_new_pages(alloc_extend_indices)
+                for bs in range(1, max_bs + 1):
+                    if accepts_nnp:
+                        alloc_extend_indices(
+                            pre_lens[:bs],
+                            seq_lens[:bs],
+                            last_loc[:bs],
+                            free_pages,
+                            page_size,
+                            out_i32[:bs],
+                            bs,
+                            num_new_pages=1,
+                        )
+                        alloc_extend_indices(
+                            pre_lens[:bs],
+                            seq_lens[:bs],
+                            last_loc[:bs],
+                            free_pages,
+                            page_size,
+                            out_i32[:bs],
+                            bs,
+                            num_new_pages=200,
+                        )
+                    else:
+                        from sglang.srt.utils.triton_utils import next_power_of_2
+
+                        alloc_extend_indices(
+                            pre_lens[:bs],
+                            seq_lens[:bs],
+                            last_loc[:bs],
+                            free_pages,
+                            page_size,
+                            out_i32[:bs],
+                            next_power_of_2(bs),
+                        )
+            except ImportError:
+                pass
+
+        vocab_size = getattr(self.model_config, "vocab_size", 0) or 0
+        if vocab_size >= 4096:
+            try:
+                from sgl_kernel_npu.operators.sample import row_argmax
+
+                dummy_logits = torch.empty(
+                    (max_bs, vocab_size), dtype=torch.float32, device=self.device
+                )
+                for bs in range(1, max_bs + 1):
+                    row_argmax(dummy_logits[:bs])
+            except ImportError:
+                pass
 
     def load_model(self):
         tic_total = time.perf_counter()

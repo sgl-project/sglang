@@ -958,13 +958,24 @@ class HiCacheController:
 
         parallel = get_parallel()
         if is_dp_attention_enabled():
-            tp_rank = parallel.attn_tp_rank
-            tp_size = parallel.attn_tp_size
+            if getattr(parallel, "enable_cp_tp_group_sharing", False):
+                # Under CP-TP group sharing with attention DP, each DP replica
+                # partitions linear/sharded cache across its DP-local CP group.
+                tp_rank = (
+                    parallel.attn_tp_rank * parallel.attn_cp_size
+                    + parallel.attn_cp_rank
+                )
+                tp_size = parallel.attn_tp_size * parallel.attn_cp_size
+            else:
+                tp_rank = parallel.attn_tp_rank
+                tp_size = parallel.attn_tp_size
             dp_rank = parallel.attn_dp_rank
+            dp_size = getattr(parallel, "attn_dp_size", 1)
         else:
             tp_rank = parallel.tp_rank
             tp_size = parallel.tp_size
             dp_rank = 0
+            dp_size = 1
 
         # DeepSeekV4TokenToKVPool has compressed MLA-style rank-replicated cache
         # data. storage only needs rank 0 to write it back.
@@ -1067,6 +1078,7 @@ class HiCacheController:
             tp_lcm_size=tp_lcm_size,
             should_split_heads=should_split_heads,
             dp_rank=dp_rank,
+            dp_size=dp_size,
             extra_config=storage_backend_extra_config,
             unified_suffixes=(unified_plan.suffixes if unified_plan else None),
             unified_chunk_spans=unified_chunk_spans,

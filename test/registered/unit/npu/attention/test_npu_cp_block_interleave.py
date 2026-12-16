@@ -41,6 +41,7 @@ from sglang.srt.layers.cp import base as cp_base  # noqa: E402
 from sglang.srt.layers.cp.interleave import (  # noqa: E402
     InterleaveCPStrategy,
     cp_interleave_to_sequence_order,
+    cp_interleave_to_sequence_order_and_split,
     cp_sequence_to_interleave_order,
     get_cp_interleave_block_size,
     interleave_contiguous_runs,
@@ -785,6 +786,8 @@ class TestDirection1Optimizations(CustomTestCase):
         cases = [
             # Production KDA shape: [32768, 1796] -> [1536, 4, 256]
             (32768, 16, 64, (1536, 4, 256), 0, False),
+            # Production KDA padded W8A8 slice: stride(0)=1808, width=1796
+            (256, 4, 64, (1536, 4, 256), 12, True),
             # Unaligned + padded + strided input (simulating FP8 output slice)
             (131, 2, 64, (96, 4, 32), 16, True),
             (17, 4, 1, (12, 3, 8), 0, False),
@@ -1114,6 +1117,153 @@ class TestDirection1Optimizations(CustomTestCase):
                         backend.forward_metadata.cp_read_metadata.pool_page_table,
                         pool_table.index_select(0, expected_batch_ids),
                     )
+
+    def test_cp_interleave_to_sequence_order_and_split_accepts_strided_kda_slice(self):
+        # Simulate padded KDA [rows, 1808][:, :1796] view (stride=(1808, 1), non-contiguous)
+        tokens, cp_size, block_size = 256, 4, 64
+        widths = (1536, 4, 256)
+        total_w = sum(widths)  # 1796
+        col_pad = 12  # -> 1808
+        strategy = InterleaveCPStrategy(cp_size=cp_size, block_size=block_size)
+        with (
+            get_parallel().override(attn_cp_size=cp_size, attn_cp_rank=0),
+            patch.object(cp_base, "_STRATEGY", strategy),
+        ):
+            cp_meta = strategy.build_metadata(tokens, None, [tokens])
+            pad_logical_token_to_physical(cp_meta)
+            batch = _make_batch([tokens], [0], cp_meta)
+            seq = torch.arange(tokens * total_w, dtype=torch.bfloat16).view(
+                tokens, total_w
+            )
+            rank_major = cp_sequence_to_interleave_order(seq, batch, tokens)
+            padded = torch.zeros((tokens, total_w + col_pad), dtype=torch.bfloat16)
+            padded[:, :total_w] = rank_major
+            strided_view = _as_fake_npu(padded[:, :total_w])
+            self.assertEqual(strided_view.stride(), (1808, 1))
+            self.assertFalse(strided_view.is_contiguous())
+
+            launches, sim_ctx = _patch_triton_interleave_sim()
+            with sim_ctx:
+                outs = cp_interleave_to_sequence_order_and_split(
+                    strided_view, batch, widths
+                )
+            self.assertEqual(
+                [name for name, _, _ in launches], ["interleave_rows_split3"]
+            )
+            self.assertEqual(launches[0][2].get("ROWS_PER_PROG"), 4)
+            refs = torch.split(seq, list(widths), dim=-1)
+            for got_t, ref_t in zip(outs, refs):
+                raw = torch.Tensor.as_subclass(got_t, torch.Tensor)
+                self.assertTrue(raw.is_contiguous())
+                torch.testing.assert_close(raw, ref_t, rtol=0, atol=0)
+
+    def test_maybe_warmup_npu_triton_kernels(self):
+        from sglang.srt.model_executor import model_runner as mr_mod
+        from sglang.srt.model_executor.model_runner import ModelRunner
+        from sglang.srt.platforms import current_platform
+
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.device = "cpu"
+        runner.page_size = 128
+        runner.model_config = SimpleNamespace(vocab_size=154880)
+
+        # No-op on CPU or non-NPU
+        with patch.object(mr_mod, "_is_npu", False):
+            runner.maybe_warmup_npu_triton_kernels()
+
+        runner.device = "npu:0"
+        alloc_kernel_launches = []
+        alloc_indices_calls = []
+        row_argmax_calls = []
+
+        class _FakeAllocKernel:
+            def __getitem__(self, grid):
+                def _launch(*args):
+                    alloc_kernel_launches.append(tuple(grid))
+
+                return _launch
+
+        def _fake_alloc_indices(
+            pre_lens,
+            seq_lens,
+            last_loc,
+            free_pages,
+            page_size,
+            out_indices,
+            max_tok,
+            num_new_pages=None,
+        ):
+            alloc_indices_calls.append((pre_lens.numel(), page_size, num_new_pages))
+
+        def _fake_row_argmax(x):
+            row_argmax_calls.append(tuple(x.shape))
+            return torch.empty(x.shape[0], dtype=torch.int64)
+
+        fake_mem_cache_mod = types.ModuleType("sgl_kernel_npu.operators.mem_cache")
+        fake_mem_cache_mod.alloc_extend_indices = _fake_alloc_indices
+        fake_sample_mod = types.ModuleType("sgl_kernel_npu.operators.sample")
+        fake_sample_mod.row_argmax = _fake_row_argmax
+        fake_alloc_mod = types.ModuleType("sglang.kernels.ops.memory.allocator")
+        fake_alloc_mod.alloc_extend_kernel = _FakeAllocKernel()
+
+        orig_empty = torch.empty
+        orig_zeros = torch.zeros
+        orig_ones = torch.ones
+        orig_full = torch.full
+        orig_arange = torch.arange
+
+        with (
+            patch.object(mr_mod, "_is_npu", True),
+            patch.object(
+                type(current_platform.capabilities),
+                "supports_triton",
+                new_callable=unittest.mock.PropertyMock,
+                return_value=True,
+            ),
+            patch("torch.device", return_value=SimpleNamespace(type="npu")),
+            patch(
+                "torch.zeros",
+                side_effect=lambda *a, **kw: orig_zeros(a[0], dtype=kw.get("dtype")),
+            ),
+            patch(
+                "torch.ones",
+                side_effect=lambda *a, **kw: orig_ones(a[0], dtype=kw.get("dtype")),
+            ),
+            patch(
+                "torch.full",
+                side_effect=lambda shape, fill, **kw: orig_full(
+                    shape, fill, dtype=kw.get("dtype")
+                ),
+            ),
+            patch(
+                "torch.arange",
+                side_effect=lambda *a, **kw: orig_arange(
+                    a[0], a[1], dtype=kw.get("dtype")
+                ),
+            ),
+            patch(
+                "torch.empty",
+                side_effect=lambda shape, **kw: orig_empty(
+                    shape, dtype=kw.get("dtype")
+                ),
+            ),
+            patch.dict(
+                sys.modules,
+                {
+                    "sglang.kernels.ops.memory.allocator": fake_alloc_mod,
+                    "sgl_kernel_npu.operators.mem_cache": fake_mem_cache_mod,
+                    "sgl_kernel_npu.operators.sample": fake_sample_mod,
+                },
+            ),
+        ):
+            runner.maybe_warmup_npu_triton_kernels()
+
+        self.assertEqual(alloc_kernel_launches, [(bs,) for bs in range(1, 9)])
+        self.assertEqual(
+            alloc_indices_calls,
+            [(bs, 128, nnp) for bs in range(1, 9) for nnp in (1, 200)],
+        )
+        self.assertEqual(row_argmax_calls, [(bs, 154880) for bs in range(1, 9)])
 
 
 if __name__ == "__main__":

@@ -2522,10 +2522,19 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         if not self.is_hybrid_mla_backend:
             return skip_kv, skip_state
 
-        if info is not None and self.attn_tp_size > info.dst_attn_tp_size:
-            sub_rank = (self.kv_args.engine_rank % self.attn_tp_size) % (
-                self.attn_tp_size // info.dst_attn_tp_size
-            )
+        parallel = get_parallel()
+        if (
+            parallel.enable_cp_tp_group_sharing
+            and self.kv_shard_size <= 1
+            and not parallel.enable_dsa_cache_layer_split
+        ):
+            (effective_tp_size, effective_tp_rank), _ = self._registered_attn_tp_cp()
+        else:
+            effective_tp_size = self.attn_tp_size
+            effective_tp_rank = self.kv_args.engine_rank % self.attn_tp_size
+
+        if info is not None and effective_tp_size > info.dst_attn_tp_size:
+            sub_rank = effective_tp_rank % (effective_tp_size // info.dst_attn_tp_size)
             if sub_rank != 0:
                 skip_kv = True
                 # Hybrid-MLA KV is replicated across these source ranks, but

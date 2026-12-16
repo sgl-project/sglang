@@ -805,14 +805,25 @@ def _resolve_stage(
             if parallel.attn_cp_size == parallel.tp_size and parallel.attn_cp_size > 1
             else SumGroup.TP
         )
+    elif tp_group is SumGroup.ATTN_CP:
+        parallel = get_parallel()
+        if parallel.attn_tp_size != 1 or sp or scattered:
+            raise NotImplementedError(
+                "ATTN_CP attention requires attn_tp_size == 1 without SP or scattered input"
+            )
+        compute_rows = Layout(attention.sharded - {TokenAxis.ATTN_CP})
+        owes = parallel.attn_cp_size > 1
+        group = SumGroup.ATTN_CP
     elif tp_group is not SumGroup.ATTN_TP:
-        raise ValueError("attention heads must be partitioned over ATTN_TP or TP")
-    # On a CP extend a token-order stage takes the whole sequence.
+        raise ValueError(
+            "attention heads must be partitioned over ATTN_TP, ATTN_CP, or TP"
+        )
+    # On a CP extend a token-order stage takes the DP-local whole sequence.
     in_token_order = stage.in_token_order and variant is BatchVariant.CONTEXT_PARALLEL
     if in_token_order:
-        if get_parallel().attn_dp_size > 1:
+        if tp_group is SumGroup.ATTN_TP and get_parallel().attn_dp_size > 1:
             raise NotImplementedError("a token-order attention under attention DP")
-        compute_rows = full
+        compute_rows = Layout(attention.sharded - {TokenAxis.ATTN_CP})
     declaration = StageContract(
         InputContract(
             compute_rows,

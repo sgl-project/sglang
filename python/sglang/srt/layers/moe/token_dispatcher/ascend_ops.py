@@ -313,10 +313,14 @@ class AscendOpsDispatcher(BaseDispatcher):
         num_tokens = hidden_states.shape[0]
         dp_rows = get_dp_global_num_tokens() if is_dp_attention_enabled() else None
         max_dp_rows = max(dp_rows or (), default=0)
-        if max_dp_rows and forward.moe_input_attn_tp_sliced:
-            attn_tp_size = get_parallel().attn_tp_size
-            if attn_tp_size > 1:
-                max_dp_rows = (max_dp_rows + attn_tp_size - 1) // attn_tp_size
+        if max_dp_rows:
+            parallel = get_parallel()
+            shard = parallel.attn_tp_size if forward.moe_input_attn_tp_sliced else 1
+            attn_cp_size = getattr(parallel, "attn_cp_size", 1)
+            if is_prefill and attn_cp_size > 1 and max_dp_rows >= attn_cp_size:
+                shard *= attn_cp_size
+            if shard > 1:
+                max_dp_rows = (max_dp_rows + shard - 1) // shard
         max_rows = max(num_tokens, max_dp_rows)
         if max_rows > capacity:
             phase = "prefill" if is_prefill else "decode"

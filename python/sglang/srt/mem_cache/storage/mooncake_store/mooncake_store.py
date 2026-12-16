@@ -709,7 +709,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                     "Mooncake package does not support ReplicateConfig.group_ids. "
                     "Falling back to the existing batch_put_from path."
                 )
-            rank_scale_factor = storage_config.tp_size * storage_config.pp_size
+            rank_scale_factor = (
+                storage_config.tp_size
+                * getattr(storage_config, "dp_size", 1)
+                * storage_config.pp_size
+            )
 
             per_rank_global_segment_size = (
                 self.config.global_segment_size // rank_scale_factor
