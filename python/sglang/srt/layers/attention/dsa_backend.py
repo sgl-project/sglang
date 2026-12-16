@@ -5486,6 +5486,9 @@ class DeepseekSparseAttnBackend(
             is not None
         ):
             return {}
+        total_rows = sum(extend_lens)
+        if total_rows < shard_q_min_rows:
+            return {}
         group, rank = self._shard_q_group()
         # The indexer reads the bounds by attention-TP rank and then skips its
         # top-k gather, so every attention-TP rank must take them or none.
@@ -5494,9 +5497,6 @@ class DeepseekSparseAttnBackend(
             or rank != get_parallel().attn_tp_rank
             or get_shard_q_exchange(group) is None
         ):
-            return {}
-        total_rows = sum(extend_lens)
-        if total_rows < shard_q_min_rows:
             return {}
         bounds = kv_balanced_row_bounds(
             forward_batch.seq_lens_cpu,
