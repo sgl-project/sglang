@@ -7,7 +7,8 @@ from collections.abc import Sequence
 import msgspec
 from xgrammar import GrammarMatcher
 
-# XGrammar 0.1.33 on Intel XPU can fork matchers but lacks token-level jumps.
+# docker/xpu.Dockerfile pins XGrammar 0.1.33, which lacks token-level jumps.
+# Drop this guard once all supported builds provide find_jump_forward_tokens().
 _XGRAMMAR_SUPPORTS_TOKEN_JUMPS = hasattr(GrammarMatcher, "find_jump_forward_tokens")
 
 
@@ -21,15 +22,19 @@ class GrammarDraft(msgspec.Struct, frozen=True):
 def plan_grammar_draft(
     *,
     matcher: GrammarMatcher,
-    vocab_size: int,
+    target_vocab_size: int,
     max_draft_tokens: int,
     remaining_tokens: int,
     draft_tokens: Sequence[int] = (),
 ) -> GrammarDraft:
     """Keep the grammar-valid model prefix, then extend it with an XGrammar jump.
 
-    The matcher must reflect the committed prefix. Both the draft and its
-    budget exclude the verified root. Reserve one output slot for the bonus token.
+    The matcher must reflect the committed prefix. Map draft_tokens to target
+    token IDs before calling. target_vocab_size bounds both sources because
+    XGrammar can propose tokens outside a pruned drafter's vocabulary.
+
+    max_draft_tokens is the current verification width minus the root slot.
+    remaining_tokens includes the slot reserved for the bonus token.
     """
     limit = min(max_draft_tokens, remaining_tokens - 1)
     cursor = matcher
@@ -39,7 +44,7 @@ def plan_grammar_draft(
     # token boundaries so its later predictions remain valid.
     for pos in range(min(limit, len(draft_tokens))):
         token = draft_tokens[pos]
-        if not 0 <= token < vocab_size or cursor.is_terminated():
+        if not 0 <= token < target_vocab_size or cursor.is_terminated():
             break
         if cursor is matcher:
             cursor = matcher.fork()
@@ -53,8 +58,8 @@ def plan_grammar_draft(
     if _XGRAMMAR_SUPPORTS_TOKEN_JUMPS and budget > 0 and not cursor.is_terminated():
         jump = cursor.find_jump_forward_tokens()
         for token in jump[:budget]:
-            if not 0 <= token < vocab_size:
+            if not 0 <= token < target_vocab_size:
                 break
             tokens.append(token)
 
-    return GrammarDraft(tuple(tokens), num_model_tokens)
+    return GrammarDraft(tokens=tuple(tokens), num_model_tokens=num_model_tokens)

@@ -24,11 +24,11 @@ requires_token_jumps = unittest.skipUnless(
 )
 
 
-def plan(matcher, draft=(), *, width=16, remaining=32, vocab_size=len(VOCAB)):
+def plan(matcher, draft=(), *, width=16, remaining=32, target_vocab_size=len(VOCAB)):
     return gaad_planner.plan_grammar_draft(
         matcher=matcher,
         draft_tokens=draft,
-        vocab_size=vocab_size,
+        target_vocab_size=target_vocab_size,
         max_draft_tokens=width,
         remaining_tokens=remaining,
     )
@@ -105,16 +105,17 @@ class TestGrammarDraft(CustomTestCase):
             {"type": "const_string", "value": "city"},
         ]
         matcher = self.structural_matcher({"type": "sequence", "elements": elements})
-        # XGrammar 0.2.9 cannot jump over a TokenFormat.
+        # XGrammar 0.2.9 stops at TokenFormat. Update the standalone expectation
+        # when XGrammar can jump over explicit tokens.
         self.assertEqual(plan(matcher).tokens, ())
         draft = plan(matcher, [TOOL_CALL], remaining=4)
         self.assertEqual(draft, GrammarDraft((TOOL_CALL, *b"ci"), 1))
 
     @requires_token_jumps
     def test_model_split_preserves_the_following_choice(self):
+        """Retokenizing tools/call used to discard the model's next prediction."""
         matcher = self.matcher("tools/call[xy]")
         self.assertTrue(matcher.accept_string("tools"))
-        # Both "/cal" + "l" and "/c" + "all" are legal.
         self.assertEqual(plan(matcher).tokens, (SLASH_CAL, ord("l")))
         model = (SLASH_C, ALL, ord("x"))
         self.assertEqual(plan(matcher, model), GrammarDraft(model, 3))
@@ -122,7 +123,8 @@ class TestGrammarDraft(CustomTestCase):
     @requires_token_jumps
     def test_pruned_drafter_keeps_valid_prefix(self):
         matcher = self.matcher(r'\{"[xy]')
-        # Simulate a drafter that can only propose the opening brace.
+        # A pruned drafter may fall back to '{'. Verification rejects that
+        # valid prefix when the target predicts '{"' as a single token.
         self.assertEqual(plan(matcher).tokens, (MERGED_OPEN,))
         self.assertEqual(plan(matcher, b"{"), GrammarDraft(tuple(b'{"'), 1))
 
@@ -146,11 +148,12 @@ class TestGrammarDraft(CustomTestCase):
     def test_target_vocabulary_bounds_both_sources(self):
         matcher = self.matcher("cpqxd[xy]")
         # The matcher knows "pqx", but the target vocabulary ends before it.
-        self.assertEqual(plan(matcher, vocab_size=PQX), GrammarDraft((ord("c"),), 0))
+        draft = plan(matcher, target_vocab_size=PQX)
+        self.assertEqual(draft, GrammarDraft((ord("c"),), 0))
         model = [ord("c"), PQX, ord("d")]
-        draft = plan(matcher, model, vocab_size=PQX)
+        draft = plan(matcher, model, target_vocab_size=PQX)
         self.assertEqual(draft, GrammarDraft((ord("c"),), 1))
-        draft = plan(matcher, b"cp", vocab_size=PQX)
+        draft = plan(matcher, b"cp", target_vocab_size=PQX)
         self.assertEqual(draft, GrammarDraft(tuple(b"cpqxd"), 2))
 
     def test_budget_reserves_bonus_token(self):
