@@ -397,6 +397,10 @@ class Model(msgspec.Struct):
         bool,
         "Disable mmap while loading weight using safetensors.",
     ] = False
+    weight_loader_cooperative: A[
+        bool,
+        "Read each safetensors shard on one rank of the TP group, which spans all ranks under TP, TP x EP and DP attention with EP (DEP): the rank reads it into pinned host memory, copies it to its GPU and shares it with the other ranks over the GPU interconnect, so disk and host memory see each shard once per group instead of once per rank. Weight loaders then slice on the GPU. Used for the startup load of models whose load_weights streams the weights (the DeepSeek-V3 and DeepSeek-V4 families, GLM-5, and their NextN drafts); other models and runtime weight updates use the default loader. Each rank reads ahead at most num_threads + 1 of its shards, and no more bytes than max_inflight_bytes in --model-loader-extra-config (default: a quarter of the allocatable host memory, container limit included, split over the node's ranks). Applies to the multi-threaded safetensors loader when the TP group has more than one rank; separate --dp-size replicas each read the checkpoint.",
+    ] = False
     weight_loader_prefetch_checkpoints: A[
         bool,
         "Prefetch checkpoint files into OS page cache before loading. Each rank prefetches a fraction of the shards, reducing total network I/O on shared filesystems (NFS/Lustre) from N*checkpoint to 1*checkpoint. Recommended for models on network storage. When enabled, multi-threaded safetensors loading is disabled by default to avoid I/O oversubscription with the prefetch threads; set enable_multithread_load=true in --model-loader-extra-config to keep multi-threaded loading (e.g. on local NVMe where prefetch is a no-op).",

@@ -86,7 +86,13 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_loader.auto_loader import WeightsMapper
-from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.model_loader.weight_utils import (
+    default_weight_loader,
+    streams_checkpoint_weights,
+)
+from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    collects_weights_to_requantize,
+)
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.deepseek_v2 import DeepseekV2ForCausalLM
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
@@ -1360,6 +1366,7 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
 
         return _cast()
 
+    @streams_checkpoint_weights(unless=collects_weights_to_requantize)
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         weights = self._maybe_quant_glm_nextn_moe_to_ptpc(weights)
         return super().load_weights(weights)

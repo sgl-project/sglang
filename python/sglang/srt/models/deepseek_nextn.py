@@ -46,8 +46,12 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.auto_loader import WeightsMapper
+from sglang.srt.model_loader.weight_utils import streams_checkpoint_weights
 from sglang.srt.models.deepseek_common.attention_forward_methods import (
     DeepseekMLAForwardMixin,
+)
+from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
+    collects_weights_to_requantize,
 )
 from sglang.srt.models.deepseek_common.utils import enable_nextn_moe_bf16_cast_to_fp8
 from sglang.srt.models.deepseek_v2 import DeepseekV2DecoderLayer, DeepseekV3ForCausalLM
@@ -396,8 +400,19 @@ class DeepseekV3ForCausalLMNextN(DeepseekV3ForCausalLM):
         )
         return LogitsProcessorOutput(next_token_logits=None)
 
+    @streams_checkpoint_weights(unless=collects_weights_to_requantize)
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        # Lets the loader skip shards without the draft's layer; loaders that read
+        # whole shards (no mmap, cooperative load) would read the full checkpoint.
+        return not name.startswith(self._nextn_checkpoint_prefixes())
+
+    def _nextn_checkpoint_prefixes(self) -> Tuple[str, ...]:
+        # The layer DeepseekV2WeightLoaderMixin._initialize_nextn_conf loads.
+        n = self.config.num_hidden_layers
+        return (f"model.layers.{0 if n == 1 else n}.",)
 
     def post_load_weights(self, is_nextn=True, weight_names=None):
         # `is_nextn` is pinned to True for the NextN subclass; the parameter is kept

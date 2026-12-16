@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import tempfile
@@ -230,6 +231,23 @@ class TestDefaultModelLoader(CustomTestCase):
                         )
                         self.assertEqual(sorted(weight_files), expected)
 
+    def test_every_get_all_weights_override_accepts_allow_cooperative(self):
+        """The startup load calls _get_all_weights(..., allow_cooperative=True), so
+        a loader that overrides it without the keyword fails at startup."""
+
+        def subclasses(cls):
+            for sub in cls.__subclasses__():
+                yield sub
+                yield from subclasses(sub)
+
+        for cls in subclasses(DefaultModelLoader):
+            if "_get_all_weights" in vars(cls):
+                with self.subTest(loader=cls.__name__):
+                    self.assertIn(
+                        "allow_cooperative",
+                        inspect.signature(cls._get_all_weights).parameters,
+                    )
+
     def test_boot_paths_preserve_load_order_and_custom_override(self):
         class CustomModelLoader(DefaultModelLoader):
             def load_weights_and_postprocess(self, model, weights, target_device):
@@ -302,7 +320,43 @@ class TestDefaultModelLoader(CustomTestCase):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=True,
+                    allow_cooperative=True,
                 )
+
+
+class TestCooperativeReadAhead(CustomTestCase):
+    def test_explicit_limit_does_not_need_the_host_memory_limit(self):
+        """A host whose cgroup cannot be read must still start when the user
+        sets max_inflight_bytes; without it, the error names that setting."""
+
+        def unreadable_cgroup():
+            raise RuntimeError("Cannot locate the process memory cgroup")
+
+        with patch.object(loader_mod, "host_memory_headroom_bytes", unreadable_cgroup):
+            self.assertEqual(
+                loader_mod._cooperative_inflight_bytes({"max_inflight_bytes": 7}), 7
+            )
+            with self.assertRaisesRegex(RuntimeError, "max_inflight_bytes"):
+                loader_mod._cooperative_inflight_bytes({})
+
+    def test_default_splits_host_memory_over_dp_replicas_too(self):
+        """Each --dp-size replica is its own world of TP ranks that all pin
+        read-ahead on the same host: TP2 x DP4 on one node is 8 ranks, not 2."""
+        headroom = 64 << 30
+        with (
+            patch.object(
+                loader_mod, "host_memory_headroom_bytes", return_value=headroom
+            ),
+            patch.object(
+                loader_mod,
+                "get_parallel",
+                return_value=SimpleNamespace(dp_size=4, nnodes=1),
+            ),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+        ):
+            self.assertEqual(
+                loader_mod._cooperative_inflight_bytes({}), headroom // (4 * 8)
+            )
 
 
 class TestModelOptLoaderSelection(CustomTestCase):
