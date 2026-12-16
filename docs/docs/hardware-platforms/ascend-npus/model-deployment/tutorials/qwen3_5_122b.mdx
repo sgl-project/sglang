@@ -88,7 +88,7 @@ The command requires
 [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name
