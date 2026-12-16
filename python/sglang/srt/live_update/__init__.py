@@ -6,7 +6,7 @@ the state built from them; a warm restart starts the rank and detokenizer
 processes again from the edited tree while the HTTP process keeps the port.
 
     recorder.py     which startup stages each function ran in, per process
-    table_check.py  static CI check that STAGE_MARKERS match the source tree
+    stage_checks.py static CI checks for stage markers and startup boundaries
     source_tree.py  the engine-owned copy of the source tree and digests
     differ.py       diff by definition: changed/added bodies, imports, refusals
     plan.py         the level and artifact invalidation flags of an edit

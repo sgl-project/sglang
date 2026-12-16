@@ -23,7 +23,7 @@ from sglang.srt.live_update.recorder import (
     Stage,
     StageRecord,
 )
-from sglang.srt.live_update.table_check import check_stage_markers
+from sglang.srt.live_update.stage_checks import check_stage_markers
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -132,7 +132,7 @@ class TestLiveUpdateInterface(CustomTestCase):
         """STAGE_MARKERS and Scheduler.init_model_worker post-capture calls stay in sync."""
         self.assertEqual(check_stage_markers(), ())
 
-    def test_table_check_detects_order_duplicate_indirect_and_nested_scope_drift(self):
+    def test_stage_checks_detect_order_duplicate_indirect_and_nested_scope_drift(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sched_path = root / SCHED
