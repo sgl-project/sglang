@@ -3,6 +3,11 @@ name: Release sgl-flash-mla
 on:
   workflow_dispatch:
     inputs:
+      publish_from_branch:
+        description: "Publish from a branch other than main (otherwise a branch run builds and tests only)"
+        type: boolean
+        required: false
+        default: false
       version:
         description: "Wheel version (e.g. 1.0.0, 1.0.1rc0)"
         type: string
@@ -197,6 +202,7 @@ jobs:
 
   release:
     if: |
+      (github.ref == 'refs/heads/main' || inputs.publish_from_branch) &&
       !cancelled() && !inputs.validation_only &&
       needs.build.result == 'success' &&
       (needs.test.result == 'success' || needs.test.result == 'skipped')

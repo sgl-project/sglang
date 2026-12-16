@@ -3,6 +3,11 @@ name: Release sgl-deep-ep-v25
 on:
   workflow_dispatch:
     inputs:
+      publish_from_branch:
+        description: "Publish from a branch other than main (otherwise a branch run builds and tests only)"
+        type: boolean
+        required: false
+        default: false
       version:
         description: "Public wheel version (for example, 0.1.0 or 0.1.1rc0)"
         type: string
@@ -81,6 +86,7 @@ jobs:
   release-whl:
     needs: build-cu134-matrix
     if: |
+      (github.ref == 'refs/heads/main' || inputs.publish_from_branch) &&
       github.repository == 'sgl-project/sglang' &&
       needs.build-cu134-matrix.result == 'success'
     runs-on: ubuntu-latest
@@ -136,6 +142,7 @@ jobs:
   release-pypi:
     needs: build-cu134-matrix
     if: |
+      (github.ref == 'refs/heads/main' || inputs.publish_from_branch) &&
       github.repository == 'sgl-project/sglang' &&
       needs.build-cu134-matrix.result == 'success'
     runs-on: ubuntu-latest

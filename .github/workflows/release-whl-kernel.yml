@@ -8,6 +8,11 @@ on:
       - python/sglang/kernels/aot/python/sgl_kernel/version.py
   workflow_dispatch:
     inputs:
+      publish_from_branch:
+        description: "Publish from a branch other than main (otherwise a branch run builds and tests only)"
+        type: boolean
+        required: false
+        default: false
       target:
         type: choice
         description: 'Build target'
@@ -116,6 +121,7 @@ jobs:
           ls -lh dist-pypi/
 
       - name: Upload to PyPI
+        if: ${{ (github.ref == 'refs/heads/main' || inputs.publish_from_branch) }}
         working-directory: python/sglang/kernels/aot
         run: |
           pip install twine
@@ -129,6 +135,7 @@ jobs:
 
   release-cu134:
     needs: build-cu134-matrix
+    if: ${{ (github.ref == 'refs/heads/main' || inputs.publish_from_branch) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -233,7 +240,7 @@ jobs:
 
   release-rocm720:
     needs: build-rocm-matrix
-    if: ${{ github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'rocm720' }}
+    if: ${{ (github.ref == 'refs/heads/main' || inputs.publish_from_branch) && (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'rocm720') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -287,7 +294,7 @@ jobs:
 
   release-rocm1000:
     needs: build-rocm-matrix
-    if: ${{ github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'rocm1000' }}
+    if: ${{ (github.ref == 'refs/heads/main' || inputs.publish_from_branch) && (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'rocm1000') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -405,6 +412,7 @@ jobs:
 
   release-musa43:
     needs: build-musa43
+    if: ${{ (github.ref == 'refs/heads/main' || inputs.publish_from_branch) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

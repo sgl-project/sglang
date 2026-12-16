@@ -3,6 +3,11 @@ name: Release sgl-deep-gemm
 on:
   workflow_dispatch:
     inputs:
+      publish_from_branch:
+        description: "Publish from a branch other than main (otherwise a branch run builds and tests only)"
+        type: boolean
+        required: false
+        default: false
       version:
         description: "Wheel version (e.g. 0.1.0, 0.1.1rc0)"
         type: string
@@ -228,6 +233,7 @@ jobs:
 
   release-cu134:
     if: |
+      (github.ref == 'refs/heads/main' || inputs.publish_from_branch) &&
       !cancelled() && !inputs.validation_only &&
       needs.build-cu134-matrix.result == 'success' &&
       (needs.test-cu134.result == 'success' || needs.test-cu134.result == 'skipped')
