@@ -1000,6 +1000,32 @@ def _use_prefill_fp8_h64(
     )
 
 
+def _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices):
+    """The Gluon prefill kernel when it is enabled, importable and takes these shapes."""
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_GLUON_SPARSE_MLA_PREFILL.get() or not _gluon_prefill_importable():
+        return None
+    from sglang.kernels.ops.attention.dsa.gluon_sparse_mla_prefill import (
+        gluon_sparse_mla_prefill,
+        supports_gluon_sparse_mla_prefill,
+    )
+
+    if not supports_gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices):
+        return None
+    return gluon_sparse_mla_prefill
+
+
+@functools.cache
+def _gluon_prefill_importable() -> bool:
+    try:
+        import sglang.kernels.ops.attention.dsa.gluon_sparse_mla_prefill  # noqa: F401
+    except Exception as e:  # Triton without Gluon's cdna4 async copies
+        print_info_once(f"Gluon sparse MLA prefill unavailable, using Triton: {e}")
+        return False
+    return True
+
+
 def _triton_sparse_mla_fwd_prefill_fp8_h64(
     q_nope: torch.Tensor,
     q_rope: torch.Tensor,
@@ -2254,6 +2280,14 @@ def triton_sparse_mla_fwd(
     if not kv_mxfp4 and _use_prefill_fp8_h64(
         q_nope, q_rope, kv, indices, d_v, bf16_dot
     ):
+        gluon_prefill = _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices)
+        if gluon_prefill is not None:
+            res = gluon_prefill(
+                q_nope, q_rope, kv, indices, sm_scale, return_lse=return_lse
+            )
+            if return_lse:
+                return res[0].unsqueeze(0), res[1]
+            return res.unsqueeze(0)
         return _triton_sparse_mla_fwd_prefill_fp8_h64(
             q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
         )
