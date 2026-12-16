@@ -2876,6 +2876,13 @@ class TestPrefetchCommitOrdering(CustomTestCase):
             with self.subTest(component=component):
                 cache = mock.MagicMock()
                 cache.host_memory_mode = "cache"
+                cache.prefetch_window = None
+                cache._try_alloc_storage_hit = (
+                    UnifiedRadixCache._try_alloc_storage_hit.__get__(cache)
+                )
+                cache.revoke_pending_prefetch.side_effect = (
+                    UnifiedRadixCache.revoke_pending_prefetch.__get__(cache)
+                )
                 cache.page_size = 4
                 cache.prefetch_threshold = 4
                 cache._prefetch_rotation_base.return_value = None
@@ -2935,7 +2942,9 @@ class TestPrefetchCommitOrdering(CustomTestCase):
                 cache._finish_storage_prefetch.assert_called_once_with(
                     operation.handle, fulfilled_tokens=0, reason="host_capacity"
                 )
-                cache.revoke_pending_prefetch.assert_called_once_with(operation.handle)
+                cache.revoke_pending_prefetch.assert_called_once_with(
+                    operation.handle, reason="host_capacity"
+                )
                 cache.storage_prefetch_retries.poll_miss.assert_called_once_with(
                     operation.handle.rid, 12
                 )

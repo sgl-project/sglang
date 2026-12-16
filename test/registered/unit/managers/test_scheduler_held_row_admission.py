@@ -3,6 +3,7 @@ a parked chunked request lets no one be admitted ahead of it, and one prefill ba
 bidirectional and input-embeds requests."""
 
 import unittest
+from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -13,6 +14,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefetch_window import PrefetchWindow
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
@@ -152,6 +154,51 @@ class TestHeldRowAdmission(CustomTestCase):
         s.running_reqs = KeyedReqList(ListKind.DECODING)
         s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         return s
+
+    def test_ready_requests_can_run_while_head_waits_for_storage(self):
+        """A storage wait must not block completed reads or GPU hits behind it."""
+        for wait, windowed in product(
+            ("prefetch", "refetch", "staging"), (False, True)
+        ):
+            with self.subTest(wait=wait, windowed=windowed):
+                head = _Req(False, rid="waiting", input_len=1025)
+                prefetched = _Req(False, rid="prefetched", input_len=1025)
+                resident = _Req(False, rid="resident", input_len=1025, prefix_len=1024)
+                for req in (head, prefetched, resident):
+                    req.cache_request_handle = req.rid
+                    req.time_stats = Mock()
+                s = self._scheduler([], head, [prefetched, resident])
+                move([head], s.waiting_queue, at=0)
+                s.enable_hicache_storage = True
+                if windowed:
+                    s.prefetch_window = PrefetchWindow(
+                        s.tree_cache, s.waiting_queue, s._prefetch_kvcache
+                    )
+                s.tree_cache.pop_prefetch_loaded_span = lambda handle: (
+                    (1024, 0) if handle == prefetched.rid else (0, None)
+                )
+                s.tree_cache.check_prefetch_progress = lambda handle: (
+                    handle != head.rid or wait != "prefetch"
+                )
+                s._prefetch_after_device_hit_loss = lambda req: (
+                    req is head and wait == "refetch"
+                )
+                s.tree_cache.buffer_pipeline = SimpleNamespace(
+                    prepare_staged_prefetch=lambda req: (
+                        req is not head or wait != "staging"
+                    )
+                )
+                with (
+                    get_context().override_server_args(
+                        pp_max_micro_batch_size=NUM_ROWS
+                    ),
+                    patch.object(ScheduleBatch, "init_new", side_effect=_BatchBuilt),
+                    patch("sglang.srt.managers.scheduler.set_time_batch"),
+                ):
+                    with self.assertRaises(_BatchBuilt):
+                        s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+                self.assertEqual(list(s.prefill_launched_reqs), [prefetched, resident])
+                self.assertEqual(list(s.waiting_queue), [head])
 
     def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
         for first_embeds in (True, False):

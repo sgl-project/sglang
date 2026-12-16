@@ -12,16 +12,18 @@ from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.schedule_batch import split_cached_prefix_by_tier
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
+    IncLockRefResult,
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _StagedPrefetch,
 )
+from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -39,8 +41,8 @@ from sglang.srt.multimodal.cache.prefix_identity import (
     MediaPrefixIdentity,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import fork_ranks
-from sglang.test.tree_slots import index_slots
+from sglang.test.test_utils import CustomTestCase, fork_ranks
+from sglang.test.tree_slots import index_slots, tree_slots_of
 
 
 def _window_hit(req):
@@ -181,9 +183,11 @@ def _hit_drain_fixture():
     cache._backup_write_specs = {}
     cache._storage_prefetch_hit_remaining_by_reqid = {}
     cache._record_storage_prefetch_hit = Mock()
-    cache.revoke_pending_prefetch = Mock()
+    cache.revoke_pending_prefetch = Mock(wraps=cache.revoke_pending_prefetch)
+    cache._retire_ongoing_prefetch = Mock()
     cache.buffer_pipeline = SimpleNamespace(pending_hit_allocs=deque())
     cache.cache_controller = SimpleNamespace(
+        _finish_op_trace=Mock(),
         dead_storage_workers=lambda: [],
         prefetch_hit_queue=Queue(),
         ack_prefetch_queue=Queue(),
@@ -212,7 +216,7 @@ def _terminated_query(cache, rid, hit_tokens):
     cache.cache_controller.prefetch_hit_queue.put(operation)
 
 
-def _timeout_fixture(mode="buffer_only", policy="timeout"):
+def _prefetch_fixture(mode, policy="timeout"):
     cache, pipeline, req = _staged_fixture()
     pipeline.staged_prefetches.clear()
     cache.host_memory_mode = mode
@@ -226,6 +230,11 @@ def _timeout_fixture(mode="buffer_only", policy="timeout"):
     cache.inc_host_lock_ref = Mock()
     cache.dec_host_lock_ref = Mock()
     cache.cache_controller.pp_prefetch_decisions = {}
+    return cache, req
+
+
+def _timeout_fixture(mode="buffer_only", policy="timeout"):
+    cache, _ = _prefetch_fixture(mode, policy)
     cache.cache_controller.prefetch_tokens_occupied = 0
     cache.prefetch_from_storage(_REQ, 0, list(range(8)))
     return cache, cache.ongoing_prefetch[_REQ].operation
@@ -425,6 +434,156 @@ class TestWaitingStorageSpan(unittest.TestCase):
         pipeline.release_staged_hold(_REQ)
 
         self.assertIsNone(cache.waiting_storage_span(_REQ))
+
+
+class TestWindowedPrefetch(CustomTestCase):
+    def _offer(self, mode="cache", *, poll_lookup=False):
+        cache, req = _prefetch_fixture(mode)
+        cache.prefetch_window = Mock()
+        cc = cache.cache_controller
+        cc.prefetch_rate_limited = Mock(return_value=False)
+        cc.allocate_storage_hit = Mock(return_value=(torch.arange(4), 4))
+        cc.prefetch_buffer = Queue()
+        cc.prefetch_hit_queue = Queue()
+        cc.ack_prefetch_queue = Queue()
+        cc.ack_backup_queue = Queue()
+        cc.host_mem_release_queue = Queue()
+        # Existing reads own these slots. A queued lookup must not touch them.
+        cc.prefetch_tokens_occupied = 6
+        cache.prefetch_from_storage(
+            _REQ, 1, list(range(2, 10)), matched_prefix_tokens=[0, 1]
+        )
+        op = cc.prefetch_queue.get_nowait()
+        if poll_lookup:
+            self.assertFalse(cache.check_prefetch_progress(_REQ))
+        op.storage_hit_count = 4
+        op.hash_value = ["a", "b"]
+        op.all_hash_values = None
+        cc.prefetch_hit_queue.put(op)
+        cache._drain_storage_control_queues_impl(1, 0, 0, 0, {}, False)
+        request, end, start = cache.prefetch_window.offer.call_args.args
+        self.assertEqual((request, end), (_REQ, 6))
+        cc.prefetch_rate_limited.assert_not_called()
+        cc.allocate_storage_hit.assert_not_called()
+        cache.inc_host_lock_ref.assert_not_called()
+        self.assertEqual(cc.prefetch_tokens_occupied, 6)
+        return cache, req, start
+
+    def test_window_wait_does_not_spend_read_timeout(self):
+        """Polling a slow lookup must not expire a hit waiting for a window slot."""
+        for mode in ("cache", "buffer_only"):
+            with self.subTest(mode=mode), patch("time.perf_counter") as clock:
+                clock.return_value = 100.0
+                cache, req, start = self._offer(mode, poll_lookup=True)
+                op = cache.ongoing_prefetch[_REQ].operation
+                clock.return_value = 110.0  # Longer than the two-second budget.
+                cache._vote_prefetch_deadlines()
+                self.assertFalse(op.is_terminated())
+
+                if mode == "cache":
+                    req.last_host_node = 1
+                    cache.tree_core.is_root = lambda node: True
+                else:
+                    # Admission polls the blocked head while a write ACK frees pages.
+                    self.assertFalse(cache.check_prefetch_progress(_REQ))
+                    cache.buffer_pipeline.anchor_lock_cap_tokens = 100
+                    cache.buffer_pipeline.staged_span_covered = Mock(return_value=False)
+                    cache.cache_controller.can_fit_prefetch_host_buffers = Mock(
+                        return_value=True
+                    )
+                clock.return_value = 111.0
+                start(req)
+                self.assertIs(cache.cache_controller.prefetch_buffer.get_nowait(), op)
+
+                # The ACK wait would have expired, but the read still has time.
+                clock.return_value = 112.25
+                cache._vote_prefetch_deadlines()
+                self.assertFalse(op.is_terminated())
+                # A stalled read must expire even without another admission poll.
+                clock.return_value = 114.0
+                cache._vote_prefetch_deadlines()
+                self.assertTrue(op.is_terminated())
+                self.assertTrue(op.deadline_expired)
+
+    def test_cache_charges_actual_read_and_pins_published_host_node(self):
+        cache, req, start = self._offer()
+        cc = cache.cache_controller
+        req.last_host_node = 2  # Same length, different live node after lookup.
+        cache.tree_core.is_root = lambda node: False
+        cache.tree_core.is_backuped = lambda node: True
+        start(req)
+        cache.inc_host_lock_ref.assert_called_once_with(2)
+        cache.prefetch_window.protect_device.assert_called_once_with(
+            _REQ, req.last_node
+        )
+        self.assertEqual(cc.prefetch_tokens_occupied, 10)
+        op = cc.prefetch_buffer.get_nowait()
+        op.completed_tokens = 4
+        cache.tree_core.insert_host = Mock(
+            return_value=SimpleNamespace(
+                inserted_host_node=3,
+                prefix_len=0,
+                host_insert_dropped=False,
+                cache_actions=[],
+            )
+        )
+        cache.tree_core.commit_hicache_transfers = Mock()
+        cache._handle_prefetch_result(op)
+        self.assertEqual(cc.prefetch_tokens_occupied, 6)
+        cache.prefetch_window.protect_host.assert_called_once_with(_REQ, 3)
+        cache.prefetch_window.release.assert_not_called()
+        cache.dec_host_lock_ref.assert_called_once()
+        cache._abandon_attempt(_REQ)
+        cache.prefetch_window.release.assert_called_once_with(_REQ)
+
+    def test_cancel_before_start_does_not_debit_another_read(self):
+        cache, req, start = self._offer()
+        cache._abandon_attempt(_REQ)
+        start(req)
+        cache.prefetch_window.release.assert_called_once_with(_REQ)
+        cache.cache_controller.allocate_storage_hit.assert_not_called()
+        cache.dec_host_lock_ref.assert_not_called()
+        self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 6)
+
+    def test_shrunk_prefix_replans_without_charging_or_reading(self):
+        cache, req, start = self._offer()
+        # The prefix can disappear while the head waits for a write ACK.
+        with patch("time.perf_counter", return_value=100.0):
+            self.assertFalse(cache.check_prefetch_progress(_REQ))
+        req.prefix_len = 0
+        req.last_host_node = 0
+        start(req)
+        self.assertEqual(cache.ongoing_prefetch, {})
+        cache.prefetch_window.release.assert_called_once_with(_REQ)
+        cache.cache_controller.allocate_storage_hit.assert_not_called()
+        self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 6)
+        self.assertEqual(
+            cache.storage_prefetch_retries.pop_ready([req], 0, 8), [(req, 6)]
+        )
+        # The replacement query shares the handle, but has not been polled.
+        cache.prefetch_from_storage(_REQ, 0, list(range(8)), storage_hit_end=6)
+        with patch("time.perf_counter", return_value=110.0):
+            cache._vote_prefetch_deadlines()
+        self.assertFalse(cache.ongoing_prefetch[_REQ].operation.is_terminated())
+
+    def test_buffer_declines_unprotected_read_above_anchor_cap(self):
+        cache, req, start = self._offer("buffer_only")
+        pipeline = cache.buffer_pipeline
+        pipeline.try_lock_anchor = Mock(return_value=("cap_skip", 2))
+        pipeline.allocate_and_queue_prefetch = Mock()
+        start(req)
+        pipeline.allocate_and_queue_prefetch.assert_not_called()
+        cache.prefetch_window.release.assert_called_once_with(_REQ)
+        self.assertFalse(cache.ongoing_prefetch)
+
+    def test_buffer_pressure_cannot_bypass_window_via_parked_hits(self):
+        cache, req, start = self._offer("buffer_only")
+        cache.cache_controller.prefetch_rate_limited.return_value = True
+        start(req)
+        self.assertFalse(cache.buffer_pipeline.pending_hit_allocs)
+        self.assertFalse(cache.ongoing_prefetch)
+        cache.prefetch_window.release.assert_called_once_with(_REQ)
+        self.assertEqual(cache.cache_controller.prefetch_tokens_occupied, 6)
 
 
 class TestStoragePrefetchTimeout(unittest.TestCase):
@@ -887,11 +1046,431 @@ class TestStagedPrefetchLifecycle(unittest.TestCase):
             (1, 0),
         )
         self.assertEqual(list(cache.buffer_pipeline.pending_hit_allocs), [])
-        cache.revoke_pending_prefetch.assert_called_once_with(handle)
+        cache.revoke_pending_prefetch.assert_called_once_with(
+            handle, reason="unservable_prefix"
+        )
         collector = cache.storage_metrics_collector
         collector.log_storage_prefetch_unfulfilled_tokens.assert_called_once_with(
             6, "unservable_prefix"
         )
+
+
+class TestPrefetchWindowAdvance(CustomTestCase):
+    def _new_cache(self):
+        return UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=self.gpu,
+                page_size=1,
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+            )
+        )
+
+    def setUp(self):
+        from sglang.srt.managers.scheduler_components.prefetch_window import (
+            PrefetchWindow,
+        )
+        from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+
+        self.started, self.abandoned, self.pins = [], [], []
+        self.gpu = TokenToKVPoolAllocator(64, torch.float16, "cpu", None, False)
+        self.gpu.alloc(4)  # All requests share one initially evictable prefix.
+        self.cache = cache = self._new_cache()
+        cache.prefetch_stop_policy = "timeout"
+        cache.cache_controller = SimpleNamespace(prefetch_capacity_limit=10)
+        cache.evictable_size = lambda: 0 if self.pins else 4
+        cache.inc_lock_ref = self._pin
+        cache.dec_lock_ref = lambda node, receipt, skip_swa: self.pins.remove(node)
+        cache.finish = self._finish
+        self.waiting = []
+        self.window = PrefetchWindow(cache, self.waiting, self._offer)
+
+    def _pin(self, node, skip_components):
+        self.pins.append(node)
+        return IncLockRefResult()
+
+    def _finish(self, handle, outcome):
+        from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+
+        self.assertEqual(outcome, CacheRequestOutcome.ABORT)
+        self.abandoned.append(handle)
+        self.window.release(handle)
+
+    def _req(self, rid, read=4, host=0):
+        end = 4 + host + read
+        req = SimpleNamespace(
+            cache_request_handle=CacheRequestHandle(rid, 0),
+            owner_list=None,
+            origin_input_ids=range(end + 1),
+            output_ids=[],
+            beam_group=None,
+            sampling_params=SimpleNamespace(max_new_tokens=0, ignore_eos=True),
+            last_node=1,
+            prefix_len=4,
+            host_hit_length=host,
+            init_next_round_input=lambda cache, cow_mamba: None,
+        )
+        req.advance_cache_request_handle = lambda: Req.advance_cache_request_handle(req)
+        return req
+
+    def _offer(self, req):
+        def start(r):
+            self.started.append(r)
+            self.window.protect_device(r.cache_request_handle, r.last_node)
+
+        self.window.offer(
+            req.cache_request_handle, len(req.origin_input_ids) - 1, start
+        )
+
+    def _advance(self, *reqs, limit=4, reserve=0, tokens=64):
+        self.waiting[:] = reqs
+        running = self._req("running")
+        running.sampling_params.max_new_tokens = reserve
+        self.window.advance(
+            iter(reqs), limit=limit, tokens=tokens, running=[running], ratio=1.0
+        )
+
+    def _scheduler(self, *reqs):
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.managers.scheduler_components.request_list import (
+            IndexedReqList,
+            ListKind,
+            move,
+        )
+
+        class WindowScheduler:
+            chunked_req = None
+            _advance_prefetch_window = Scheduler._advance_prefetch_window
+            _get_new_batch_prefill_raw = Scheduler._get_new_batch_prefill_raw
+
+        scheduler = WindowScheduler()
+        scheduler.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+        scheduler.enable_priority_preemption = False
+        scheduler.is_hybrid_swa = False
+        scheduler.schedule_planner = Mock(admission_candidates=iter)
+        scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        move(reqs, scheduler.waiting_queue)
+        self.window.waiting_queue = scheduler.waiting_queue
+        scheduler.prefetch_window = self.window
+        scheduler.min_free_slots_delayer = None
+        scheduler.get_num_allocatable_reqs = Mock(return_value=0)
+        scheduler.get_admission_cap = lambda: 2
+        scheduler.max_prefill_tokens = 64
+        scheduler.chunked_prefill_size = None
+        scheduler.new_token_ratio_tracker = SimpleNamespace(current=1.0)
+        scheduler._ack_waiting_health_checks = Mock()
+        scheduler.processed_tokens_counter = 0
+        scheduler.disagg_prefill_bootstrap_queue = None
+        scheduler.prefill_delayer = SimpleNamespace(coalesce=True)
+        scheduler._coalesce_pending_tokens = lambda: 0
+        return scheduler
+
+    def test_scheduler_prefetch_window_is_opt_in(self):
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.runtime_context import get_context
+
+        for mode in ("cache", "buffer_only", "prefetch", "layer_wise"):
+            with self.subTest(mode=mode):
+                cache = self._new_cache()
+                scheduler = SimpleNamespace(
+                    tree_cache=cache,
+                    waiting_queue=[],
+                    dllm_config=None,
+                    enable_hicache_storage=mode in ("cache", "buffer_only"),
+                    prefetch_window=None,
+                    _prefetch_kvcache=self._offer,
+                )
+                if scheduler.enable_hicache_storage:
+                    cache.host_memory_mode = mode
+                else:
+                    cache.linker = SimpleNamespace(load_mode=mode)
+
+                with get_context().override_server_args():
+                    Scheduler.init_prefetch_window(scheduler)
+                self.assertIsNone(scheduler.prefetch_window)
+                self.assertIsNone(cache.prefetch_window)
+
+                with get_context().override_server_args(enable_l3_prefetch_window=True):
+                    Scheduler.init_prefetch_window(scheduler)
+                if mode == "layer_wise":
+                    self.assertIsNone(scheduler.prefetch_window)
+                else:
+                    self.assertIsNotNone(scheduler.prefetch_window)
+                self.assertIs(cache.prefetch_window, scheduler.prefetch_window)
+
+    def test_prefetch_tracks_the_scheduler_admission_cap(self):
+        from sglang.srt.runtime_context import get_context
+
+        reqs = [self._req(rid, read=2) for rid in ("a", "b", "c")]
+        for req in reqs:
+            self._offer(req)
+        scheduler = self._scheduler(*reqs)
+        batch = SimpleNamespace(reqs=[])
+        with get_context().override_server_args(enable_l3_prefetch_window=True):
+            scheduler._advance_prefetch_window(batch)
+            self.assertEqual(self.started, reqs[:2])
+
+            scheduler.get_admission_cap = lambda: 3
+            scheduler._advance_prefetch_window(batch)
+            self.assertEqual(self.started, reqs)
+
+    def test_prefetch_follows_the_latest_admission_order(self):
+        from sglang.srt.runtime_context import get_context
+
+        a, b = self._req("a"), self._req("b")
+        self._offer(a)
+        self._offer(b)
+        scheduler = self._scheduler(a, b)
+        batch = SimpleNamespace(
+            reqs=[self._req("running")], batch_is_full=False, is_empty=lambda: False
+        )
+        # End each pass before batch construction so both requests stay queued.
+        delay = Mock()
+        delay.negotiate_coalesce.return_value = False
+        with get_context().override_server_args(
+            enable_l3_prefetch_window=True, prefill_max_requests=1
+        ):
+            scheduler._get_new_batch_prefill_raw(delay, batch)
+            self.assertTrue(batch.batch_is_full)
+            scheduler._get_new_batch_prefill_raw(delay, batch)
+            self.assertFalse(self.started)
+            self.assertFalse(self.pins)
+
+            # A prefetch that cannot fit must not suppress the next ranking pass.
+            batch.batch_is_full = False
+            scheduler.get_num_allocatable_reqs.return_value = 1
+            pages = self.gpu.alloc(60)
+            scheduler.schedule_planner.calc_priority.return_value = [a, b]
+            scheduler._get_new_batch_prefill_raw(delay, batch)
+            scheduler.schedule_planner.calc_priority.return_value = [b, a]
+            scheduler._get_new_batch_prefill_raw(delay, batch)
+            self.assertEqual(list(scheduler.waiting_queue), [b, a])
+            self.assertFalse(self.started)
+            self.assertFalse(self.pins)
+
+            self.gpu.free(pages)
+            scheduler._get_new_batch_prefill_raw(delay, batch)
+            self.assertEqual(self.started, [b])
+
+    def test_device_pressure_never_skips_to_a_smaller_read(self):
+        for mode in ("cache", "buffer_only", "direct"):
+            with self.subTest(mode=mode):
+                self.cache.linker = (
+                    SimpleNamespace(prefetches={}) if mode == "direct" else None
+                )
+                self.cache.host_memory_mode = mode
+                a, b = self._req("a", read=10), self._req("b", read=2)
+                self._offer(a)
+                self._offer(b)
+                # Only b fits. It may start once the scheduler puts it first.
+                pages = self.gpu.alloc(52)
+                self._advance(a, b)
+                self.assertFalse(self.started)
+                self.assertFalse(self.pins)
+                self._advance(b, a)
+                self.assertEqual(self.started, [b])
+                self.gpu.free(pages)
+                self.window.reset()
+                self.started.clear()
+
+    def test_direct_read_requires_capacity_on_every_rank(self):
+        self.cache.linker = SimpleNamespace(prefetches={})
+        req = self._req("a")
+        self._offer(req)
+        votes = []
+
+        def reject(value, op):
+            self.assertEqual(op, torch.distributed.ReduceOp.MIN)
+            votes.append(value.item())
+            value.zero_()
+
+        with patch.object(self.cache, "_all_reduce_attn_groups", reject):
+            self._advance(req)  # Only the peer is out of space.
+            self._advance(req, reserve=60)  # This rank must still vote.
+        self.assertEqual(votes, [1, 0])
+        self.assertFalse(self.started)
+        self.assertFalse(self.pins)
+        self._advance(req)
+        self.assertEqual(self.started, [req])
+
+    def test_later_lookup_cannot_overtake_unresolved_head(self):
+        a, b = self._req("a"), self._req("b")
+        self.cache.ongoing_prefetch[a.cache_request_handle] = object()
+        self._offer(b)
+        self.assertTrue(self.window.deferred(b.cache_request_handle))
+        self.assertFalse(self.window.deferred(a.cache_request_handle))
+        self._advance(a, b)
+        self.assertFalse(self.started)
+        self._offer(a)
+        self._advance(a, b, limit=1)
+        self.assertEqual(self.started, [a])
+        self._advance(a, b, tokens=1)
+        self.assertEqual(self.started, [a])
+        # Each read fits in ten rows alone, but both need twelve.
+        self._advance(a, b, reserve=50)
+        self.assertEqual(self.started, [a])
+        self._advance(a, b, reserve=46)
+        self.assertEqual(self.started, [a, b])
+        self.window.reset()
+        self.assertFalse(self.pins)
+
+    def test_ready_local_prefix_precedes_later_reads(self):
+        a, b = self._req("a"), self._req("b")
+        self._offer(b)
+        self._advance(a, b)
+        self.assertFalse(self.started)
+        self._advance(b)
+        self.assertEqual(self.started, [b])
+
+    def test_finished_decode_offload_still_owns_device_pages(self):
+        self.cache.linker = SimpleNamespace(prefetches={}, pending_offloads=[1])
+        self._check_read_after_write_ack(self.cache.linker.pending_offloads)
+
+    def test_cache_write_through_keeps_head_read_pending(self):
+        self.cache.ongoing_write_through[1] = object()
+        self._check_read_after_write_ack(self.cache.ongoing_write_through)
+
+    def test_queued_backup_keeps_head_read_pending(self):
+        """A queued backup pins device pages even before the D2H batch starts."""
+        self.cache.queued_backups[1] = None
+        self._check_read_after_write_ack(self.cache.queued_backups)
+
+    def test_buffer_only_write_through_keeps_head_read_pending(self):
+        """The last decode can finish before its D2H copy releases the GPU prefix."""
+        writes = {1: object()}
+        self.cache.buffer_pipeline = SimpleNamespace(ongoing_write_through=writes)
+        self._check_read_after_write_ack(writes)
+
+    def _check_read_after_write_ack(self, writes):
+        req = self._req("a")
+        self._offer(req)
+        pages = self.gpu.alloc(56)
+        self.window.advance([req], limit=1, tokens=8, running=[], ratio=1.0)
+        self.assertFalse(self.started)
+        self.assertFalse(self.abandoned)
+        self.assertFalse(self.window.deferred(req.cache_request_handle))
+        writes.clear()
+        self.gpu.free(pages)
+        self.window.advance([req], limit=1, tokens=8, running=[], ratio=1.0)
+        self.assertEqual(self.started, [req])
+
+    def test_reoffer_during_start_keeps_new_plan_and_stops_lookahead(self):
+        a, b = self._req("a"), self._req("b")
+        handle = a.cache_request_handle
+
+        def replan(req):
+            self.assertIn(handle, self.window.active)
+            self.assertNotIn(handle, self.window.pending)
+            self.assertEqual(self.pins, [req.last_node])
+            self.window.release(handle)
+            self._offer(req)
+
+        self.window.offer(handle, len(a.origin_input_ids) - 1, replan)
+        self._offer(b)
+        self._advance(a, b)
+        self.assertFalse(self.started)
+        self.assertFalse(self.pins)
+        self.assertFalse(self.window.active)
+        self._advance(a, b)
+        self.assertEqual(self.started, [a, b])
+
+    def test_new_priority_head_reclaims_a_full_window(self):
+        a, b = self._req("a"), self._req("b")
+        old = a.cache_request_handle
+        self._offer(a)
+        self._offer(b)
+        self._advance(a, b, limit=1)
+        self._advance(b, a, limit=1)
+        self.assertEqual(self.abandoned, [old])
+        self._advance(b, a, limit=1)
+        self.assertEqual(self.started, [a, b])
+        self.assertEqual(self.pins, [1])
+
+    def test_host_pressure_never_skips_to_smaller_read(self):
+        a, b, c = self._req("a", 6), self._req("b", 6), self._req("c", 4)
+        for req in (a, b, c):
+            self._offer(req)
+        self._advance(a, b, c)
+        self._advance(a, b, c)
+        self.assertEqual(self.started, [a])
+        self.window.release(a.cache_request_handle)
+        self._advance(b, c)
+        self.assertEqual(self.started, [a, b, c])
+        self.assertEqual(self.pins, [1, 1])
+        old_b, old_c = b.cache_request_handle, c.cache_request_handle
+        self.assertTrue(self.window.yield_capacity())
+        self.assertEqual(self.abandoned, [old_c])
+        self.assertEqual(self.pins, [1])
+        self.assertTrue(self.window.yield_capacity())
+        self.assertEqual(self.abandoned, [old_c, old_b])
+        self.assertFalse(self.window.yield_capacity())
+        self.assertFalse(self.window.active)
+        self.assertFalse(self.pins)
+
+    def test_busy_head_reclaims_only_the_current_queue_tail_and_retries_in_window(self):
+        head, a, b = self._req("head", 6), self._req("a"), self._req("b")
+        for req in (a, b, head):
+            self._offer(req)
+        self._advance(a, b)
+        old = a.cache_request_handle
+        # The last issued read is b, but a is now last in the queue.
+        self._advance(head, b, a)
+        self.assertEqual(self.abandoned, [old])
+        self.assertEqual(list(self.window.active), [b.cache_request_handle])
+        self.assertTrue(self.window.deferred(a.cache_request_handle))
+        self._advance(head, b, a)
+        self.assertEqual(self.started, [a, b, head])
+        self.assertFalse(self.window.yield_capacity(blocked=b))
+
+        # Once the head leaves, a can look up and read again behind b.
+        # Neither operation needs b to reach prefill.
+        self.window.release(head.cache_request_handle)
+        self._advance(b, a, limit=1)
+        self.assertEqual(self.started, [a, b, head])
+        self._advance(b, a)
+        self.assertEqual(self.started, [a, b, head, a])
+        self.assertEqual(self.abandoned, [old])
+        self.window.reset()
+        self.assertFalse(self.pins)
+
+    def test_rejected_head_uses_reclaimed_capacity_before_tail_can_repin(self):
+        head, middle, tail = [self._req(rid, read=2) for rid in ("h", "m", "t")]
+        for req in (head, middle, tail):
+            self._offer(req)
+        self._advance(head, middle, tail)
+        old = tail.cache_request_handle
+        self.assertTrue(self.window.retry_admission(head))
+        self._advance(head, middle, tail)
+        self.assertEqual(self.abandoned, [old])
+        self.assertEqual(self.pins, [1, 1])
+        self.assertEqual(self.started, [head, middle, tail])
+        self.window.release(head.cache_request_handle)
+        self._advance(middle, tail)
+        self.assertEqual(self.started, [head, middle, tail, tail])
+        self.assertEqual(self.pins, [1, 1])
+
+    def test_oversized_read_falls_back_even_while_busy(self):
+        req = self._req("oversized", 11)
+        self._offer(req)
+        self._advance(req)
+        self.assertEqual(self.abandoned, [req.cache_request_handle])
+        self.assertFalse(self.window.pending)
+        self.assertFalse(self.started)
+        self.assertFalse(self.pins)
+
+    def test_host_hit_needs_device_space_and_pinned_prefix_is_not_evictable(self):
+        req = self._req("a", read=8, host=8)
+        self._offer(req)
+        # 16 free rows cannot hold both hits plus the uncached token.
+        self._advance(req, reserve=44)
+        self.assertFalse(self.started)
+        self.assertFalse(self.pins)
+        self._advance(req, reserve=40)
+        self.assertEqual(self.started, [req])
+        self.assertEqual(self.gpu.available_size(), 60)
+        self.window.release(req.cache_request_handle)
+        self.assertFalse(self.pins)
 
 
 if __name__ == "__main__":

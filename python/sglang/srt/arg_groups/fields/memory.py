@@ -187,6 +187,11 @@ class Memory(msgspec.Struct):
             ],
         ),
     ] = None
+    enable_l3_prefetch_window: A[
+        bool,
+        "Prefetch L3 KV for HiCache and the direct linker in prefill admission "
+        "order, subject to the scheduler's request limits and available KV capacity.",
+    ] = False
     hicache_storage_prefetch_policy: A[
         str,
         Arg(
