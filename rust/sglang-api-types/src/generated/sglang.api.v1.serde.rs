@@ -9060,6 +9060,39 @@ impl<'de> ::serde::Deserialize<'de> for GenerateStreamError {
     }
 }
 
+impl ::serde::Serialize for PrefillStarted {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let map = serializer.serialize_map(None)?;
+        ::serde::ser::SerializeMap::end(map)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for PrefillStarted {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> ::serde::de::Visitor<'de> for V {
+            type Value = PrefillStarted;
+            fn expecting(&self, f: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                f.write_str("struct PrefillStarted")
+            }
+            fn visit_map<A: ::serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
+                    match key.as_ref() {
+                        _ => {
+                            map.next_value::<::serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(PrefillStarted {})
+            }
+        }
+        deserializer.deserialize_map(V)
+    }
+}
+
 impl ::serde::Serialize for MediaRef {
     fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
@@ -24849,6 +24882,13 @@ impl ::serde::Serialize for DeploymentInfo {
                 &self.node_listeners,
             )?;
         }
+        if let Some(v) = &self.disaggregation_decode_allocation_policy {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "disaggregation_decode_allocation_policy",
+                v,
+            )?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24885,6 +24925,7 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                 let mut f_hicache_host_total_tokens = None;
                 let mut f_kv_event_sources = None;
                 let mut f_node_listeners = None;
+                let mut f_disaggregation_decode_allocation_policy = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "disaggregation_bootstrap_port" => {
@@ -25035,6 +25076,15 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                                     .unwrap_or_default(),
                             );
                         }
+                        "disaggregation_decode_allocation_policy" => {
+                            if f_disaggregation_decode_allocation_policy.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "disaggregation_decode_allocation_policy",
+                                ));
+                            }
+                            f_disaggregation_decode_allocation_policy =
+                                Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -25061,6 +25111,8 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                     hicache_host_total_tokens: f_hicache_host_total_tokens.flatten(),
                     kv_event_sources: f_kv_event_sources.unwrap_or_default(),
                     node_listeners: f_node_listeners.unwrap_or_default(),
+                    disaggregation_decode_allocation_policy:
+                        f_disaggregation_decode_allocation_policy.flatten(),
                 })
             }
         }

@@ -311,6 +311,10 @@ message DeploymentInfo {
   // Every Rust listener this launch runs on this node, in port-offset order.
   // Each of them reports the same list, so one connection finds the rest.
   repeated NodeRustListener node_listeners = 20;
+
+  // PD disaggregation decode KV allocation policy (`early`, `prefill_start`,
+  // `prefill_complete`).
+  optional string disaggregation_decode_allocation_policy = 21;
 }
 
 // One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group

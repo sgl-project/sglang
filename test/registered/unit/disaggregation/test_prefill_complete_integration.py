@@ -1788,11 +1788,11 @@ class TestAllocationIntegration(CustomTestCase):
             self.flush()
             self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
 
-            sender.signal_decode_readiness()
+            self.assertTrue(sender.signal_decode_readiness())
             self.flush()
             self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
 
-            sender.signal_decode_readiness()
+            self.assertFalse(sender.signal_decode_readiness())
             self.assertEqual(len(self.wire), 0)
 
     def test_speculative_zero_prefix_rebuilds_only_on_nonzero_decode_prefix(self):
@@ -1866,6 +1866,13 @@ class TestAllocationIntegration(CustomTestCase):
             disaggregation_decode_enable_radix_cache=True,
         )
         _validate_deferred_decode_allocation(ServerArgs(**base))
+        with patch.dict("os.environ", {"SGLANG_RUST_SERVER": "1"}):
+            for policy in ("prefill_start", "prefill_complete"):
+                _validate_deferred_decode_allocation(
+                    ServerArgs(
+                        **{**base, "disaggregation_decode_allocation_policy": policy}
+                    )
+                )
         with self.assertRaises(ValueError):
             _validate_deferred_decode_allocation(
                 ServerArgs(**{**base, "enable_hierarchical_cache": True})

@@ -48,8 +48,9 @@ KV until decode admits the completed request, so chunked prefill and KV transfer
 do not overlap. With `prefill_start`, KV transfer can overlap with the remaining
 prefill chunks once decode admits the request. Compare the policies on your workload.
 
-This initial implementation requires Mooncake (RDMA or `mooncake_tcp`) or NIXL, the
-Python bootstrap registry, an attention CP size of one, and a decode pipeline size of one;
+This initial implementation requires Mooncake (RDMA or `mooncake_tcp`) or NIXL,
+the Python or Rust (`SGLANG_RUST_SERVER=1`) bootstrap registry, an attention CP
+size of one, and a decode pipeline size of one;
 prefill may use pipeline parallelism with Mooncake. Attention TP, attention DP, and decode context
 parallelism (`--dcp-size`) are supported; for MLA models, decode attention TP must be at
 least prefill attention TP. Prefill automatically

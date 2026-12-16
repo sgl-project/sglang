@@ -918,6 +918,7 @@ impl RequestRecord {
     pub(crate) fn observe(&mut self, item: &ResponseItem) {
         match item {
             ResponseItem::Frame(chunk) => lock(&self.output).append_chunk(chunk, self.log.dp_rank),
+            ResponseItem::PrefillStarted => {}
             ResponseItem::Done(chunk) => {
                 let output = {
                     let mut output = lock(&self.output);

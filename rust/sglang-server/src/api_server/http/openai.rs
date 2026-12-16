@@ -155,6 +155,7 @@ pub(super) async fn collect_output(mut call: CoreCall) -> Result<CoreOutput, (St
     let output = loop {
         match call.recv().await {
             Some(CoreEvent::Delta(output)) => accumulated.append_delta(&output),
+            Some(CoreEvent::PrefillStarted) => {}
             Some(CoreEvent::Finished(output)) => {
                 accumulated.append_delta(&output);
                 break accumulated;

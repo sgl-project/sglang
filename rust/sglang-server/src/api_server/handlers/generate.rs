@@ -613,7 +613,7 @@ impl CoreCall {
             CoreEvent::Delta(output) | CoreEvent::Finished(output) => Some(output),
             // A status abort's output ends a native stream as a normal frame.
             CoreEvent::Failed(CoreError::RuntimeRejected { output, .. }) => Some(&mut **output),
-            CoreEvent::Failed(_) => None,
+            CoreEvent::PrefillStarted | CoreEvent::Failed(_) => None,
         };
         if let Some(output) = output {
             output.weight_version = self.weight_version.clone();
@@ -655,6 +655,7 @@ pub(crate) async fn recv_indexed(
 fn generation_event(item: ResponseItem) -> CoreEvent {
     match item {
         ResponseItem::Frame(output) => CoreEvent::Delta(output.into()),
+        ResponseItem::PrefillStarted => CoreEvent::PrefillStarted,
         ResponseItem::Done(output) => {
             if let Some((legacy_http_status, message)) = output
                 .finish_reason
