@@ -158,6 +158,7 @@ def make_model_runner(
     mr.use_mla_backend = use_mla_backend
     mr.modelslim_cache_layout = None
     mr.is_draft_worker = False
+    mr.token_metadata_bytes = 0
     mr.sparse_kv_budget_plan = None
     mr.draft_runners = ()
     mr.kv_cache_dtype_str = "auto"

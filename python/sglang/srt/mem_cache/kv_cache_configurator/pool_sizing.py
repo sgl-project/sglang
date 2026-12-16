@@ -397,6 +397,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             is_draft_worker=kvc.is_draft_worker,
         )
 
+        fused_full_entry = None
         if kvc.draft_runners:
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:
@@ -410,6 +411,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         target_cell_size=target_cell_size,
                         dcp_size=dcp_size,
                     )
+
+        if fused_full_entry is None:
+            self._cell_size += kvc.token_metadata_bytes
 
         if num_layers and (sparse := ling_sparse_config_of(kvc.model_config)):
             index_bytes = (sparse.index_head_dim + 4) * num_layers
@@ -1074,6 +1078,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
 
     def __init__(self, kvc: KVCacheConfigurator):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
+        self._token_metadata_bytes = kvc.token_metadata_bytes
         self._attn_dp_size = getattr(kvc, "attn_dp_size", 1) or 1
         model_config = kvc.model_config
         kv_cache_dtype = kvc.kv_cache_dtype
@@ -1284,6 +1289,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._full_per_token * self._full_layers_num
             + self._draft_full_cell_bytes
             + self._full_dequant_per_token
+            + self._token_metadata_bytes
         )
 
     def _swa_cell_bytes(self) -> int:
@@ -1304,6 +1310,7 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 + self._swa_dequant_per_token
                 + self._draft_full_cell_bytes
                 + self._draft_swa_cell_bytes
+                + self._token_metadata_bytes
             )
         else:
             self._cell_size = (

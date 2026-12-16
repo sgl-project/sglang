@@ -54,6 +54,7 @@ class PageEnvelopeHostLayout(msgspec.Struct, frozen=True, kw_only=True):
             allocator_type=options.allocator_type,
             pin_memory=options.pin_memory,
             pool_label=options.pool_label,
+            exact_pages=options.exact_pages,
             _buffer_info=PageEnvelopeBufferInfo(
                 allocation=self.allocation,
                 registration_bytes=self.registration_bytes,
