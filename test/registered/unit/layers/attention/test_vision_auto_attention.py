@@ -664,9 +664,8 @@ def test_a_failed_cudnn_probe_releases_its_workspace(monkeypatch):
         "prepare_flashinfer_cudnn_vision_attention_metadata",
         lambda *args, **kwargs: None,
     )
-    cudnn = vision_auto._DenseFlashInferCudnn.__new__(vision_auto._DenseFlashInferCudnn)
-    torch.nn.Module.__init__(cudnn)
-    cudnn._inner = Raising()
+    monkeypatch.setattr(vision_auto, "VisionFlashInferAttention", Raising)
+    cudnn = vision_auto._DenseFlashInferCudnn()
     call = _call([64])
     with pytest.raises(RuntimeError):
         cudnn.forward(**call)
