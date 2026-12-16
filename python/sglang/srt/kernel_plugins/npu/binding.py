@@ -41,7 +41,7 @@ def install_megakernels(runner):
                 signature = (
                     architecture,
                     npu_binding.role,
-                    npu_binding.mode,
+                    npu_binding.draft_mode,
                     getattr(cfg, "speculative_num_steps", None),
                     getattr(cfg, "speculative_num_draft_tokens", None),
                 )

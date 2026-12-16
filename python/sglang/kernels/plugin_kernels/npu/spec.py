@@ -22,7 +22,7 @@ class Decline:
 
 class NpuBinding(Protocol):
     role: str
-    mode: str
+    draft_mode: str
 
     def build(self, model: Any) -> None: ...
     def graph_backend(self, runner: Any, enable_memory_saver: bool) -> Any: ...

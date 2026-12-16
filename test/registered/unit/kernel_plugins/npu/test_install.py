@@ -55,7 +55,7 @@ class TestInstallMegakernels(unittest.TestCase):
 
     def test_agreed_binding_is_built(self):
         built = Mock()
-        npu_binding = NS(role="target", mode="decode_loop", build=built)
+        npu_binding = NS(role="target", draft_mode="fused", build=built)
         runner = self._runner()
         result = self._install(runner, lambda resources, cfg: npu_binding)
         self.assertIs(result, npu_binding)
@@ -130,7 +130,7 @@ class TestInstallMegakernels(unittest.TestCase):
             self._install(self._runner(), prepare)
 
     def test_peer_disagreement_fails_preflight(self):
-        npu_binding = NS(role="target", mode="decode_loop", build=Mock())
+        npu_binding = NS(role="target", draft_mode="fused", build=Mock())
 
         def peers(signature):
             identity, error, decline = signature
@@ -146,7 +146,7 @@ class TestInstallMegakernels(unittest.TestCase):
             )
 
     def test_peer_error_fails_preflight(self):
-        npu_binding = NS(role="target", mode="decode_loop", build=Mock())
+        npu_binding = NS(role="target", draft_mode="fused", build=Mock())
 
         def peers(signature):
             bad = (None, "RuntimeError: boom", None)
