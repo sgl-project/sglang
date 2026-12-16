@@ -30,8 +30,9 @@ SGLang supports the following quantized KV cache formats:
 FP4 quantization is currently experimental.
 </Warning>
 
-[OCP (Open Compute Project)](https://www.opencompute.org) specifies MXFP4 (Microscaling FP4), a 4-bit floating-point format. SGLang exposes two experimental E2M1 KV-cache recipes:
+[OCP (Open Compute Project)](https://www.opencompute.org) specifies MXFP4 (Microscaling FP4), a 4-bit floating-point format. SGLang exposes three experimental E2M1 KV-cache recipes:
 
+- **`mxfp4_ds_mla`**: OCP MXFP4 for GLM-5.3 DSA on AMD gfx950 (MI350X / MI355X): E2M1 values with one E8M0 scale per 32 elements, stored with BF16 RoPE in a 400-byte row. See [GLM-5.3 MXFP4 KV cache](#glm-53-mxfp4-kv-cache-on-gfx950).
 - **`nvfp4`**: NVIDIA FP4 with 16-value blocks, E4M3 block scales, and a per-tensor global scale.
 - **`fp4_mx_block16`**: An E2M1 block-size-16 compatibility recipe. It is distinct from the standard OCP MXFP4 block-size-32 format.
 
@@ -97,6 +98,30 @@ python3 -m sglang.launch_server \
 python3 -m sglang.launch_server \
     --model-path zai-org/GLM-5.2 \
     --kv-cache-dtype int8 \
+```
+
+### GLM-5.3 MXFP4 KV cache on gfx950
+
+`--kv-cache-dtype mxfp4_ds_mla` stores each token as one 400-byte row per layer: bytes `[0, 256)` hold the 512-wide NoPE latent as packed E2M1, bytes `[256, 272)` hold one E8M0 scale per 32 elements, and bytes `[272, 400)` keep the 64-wide RoPE part in BF16. This is the same row that `set_mla_kv_buffer_mxfp4` writes for other DSA models. FP8 needs 656 bytes per token, so the same memory holds about 1.4x more KV tokens. The `mxfp4_ds_mla` DSA backend reads the packed rows directly in its HIP kernels; there is no dequantized copy of the cache.
+
+Requirements:
+
+- GLM-5.3 (`GlmMoeDsaForCausalLM`) on gfx950, with `--dsa-prefill-backend mxfp4_ds_mla --dsa-decode-backend mxfp4_ds_mla`.
+- TP4 (16 local heads) or TP2 (32 local heads), page size 64 (page size 1 only without EAGLE or hierarchical cache), full decode CUDA graphs and two-batch overlap off.
+- EAGLE speculative decoding (the NextN draft uses the same format; do not set `--speculative-draft-kv-cache-dtype`) and hierarchical cache are supported.
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model-path zai-org/GLM-5.3-FP8 \
+    --tp 4 \
+    --kv-cache-dtype mxfp4_ds_mla \
+    --dsa-prefill-backend mxfp4_ds_mla \
+    --dsa-decode-backend mxfp4_ds_mla \
+    --page-size 64 \
+    --speculative-algorithm EAGLE \
+    --speculative-num-steps 3 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 4
 ```
 
 ### SM100 native NVFP4 recipes
@@ -321,7 +346,7 @@ Evaluate FP4 accuracy on your specific model and workload. Large models on simpl
 ## Best Practices
 
 - **Use pre-quantized models**: Prefer models quantized offline with scaling factors included in the checkpoint.
-- **Choose the right format**: Use `fp8_e4m3` for better accuracy (recommended), `fp8_e5m2` for larger dynamic range, or `nvfp4` / `fp4_mx_block16` for maximum memory savings (experimental)
+- **Choose the right format**: Use `fp8_e4m3` for better accuracy (recommended), `fp8_e5m2` for larger dynamic range, or `nvfp4` / `fp4_mx_block16` / `mxfp4_ds_mla` for maximum memory savings (experimental)
 - **Check backend compatibility**: Verify that your chosen attention backend supports quantized KV cache
 
 <Note>

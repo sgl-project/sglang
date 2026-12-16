@@ -58,8 +58,13 @@ class DSATopKBackend(Enum):
         lengths: torch.Tensor,
         topk: int,
         row_starts: Optional[torch.Tensor] = None,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.is_sgl_kernel():
+            if out is not None:
+                _check_topk_out(out, score.shape[0], topk, score)
+                torch.ops.sgl_kernel.fast_topk(score, out, lengths, row_starts)
+                return out
             from sgl_kernel import fast_topk_v2
 
             return fast_topk_v2(score, lengths, topk, row_starts=row_starts)
@@ -71,6 +76,7 @@ class DSATopKBackend(Enum):
                 row_starts=row_starts,
                 topk_op=torch.topk,
                 topk_op_kwargs={"dim": -1},
+                out=out,
             )
         if self.is_flashinfer():
             import flashinfer
@@ -87,6 +93,7 @@ class DSATopKBackend(Enum):
                     "tie_break": _flashinfer_tie_break_value(),
                     "dsa_graph_safe": True,
                 },
+                out=out,
             )
         raise RuntimeError(f"Unsupported {self = }.")
 
@@ -103,9 +110,10 @@ class DSATopKBackend(Enum):
         batch_idx_list: Optional[List[int]] = None,
         force_unfused_topk: bool = False,
         packed_extend_topk: bool = False,
+        out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if not envs.SGLANG_DSA_FUSE_TOPK.get() or force_unfused_topk:
-            return self.topk_func(logits, lengths, topk, row_starts=row_starts)
+            return self.topk_func(logits, lengths, topk, row_starts=row_starts, out=out)
 
         # Decode-shaped PAGED top-k for the SGL backend (plain decode AND spec
         # verify / draft-extend, whose expanded rows match the same shape) routes
@@ -128,7 +136,9 @@ class DSATopKBackend(Enum):
             == logits.shape[0]
             == attn_metadata.real_page_table.shape[0]
         ):
-            return _topk_transform_v2_paged(logits, lengths, topk, attn_metadata)
+            return _topk_transform_v2_paged(
+                logits, lengths, topk, attn_metadata, out=out
+            )
 
         # Extend-shaped RAGGED top-k for the SGL backend routes to the same v2
         # kernel through its ragged entry point: no page table (the columns are
@@ -146,7 +156,7 @@ class DSATopKBackend(Enum):
             and lengths.shape[0] == logits.shape[0] == topk_indices_offset.shape[0]
         ):
             return _topk_transform_v2_ragged(
-                logits, lengths, topk, topk_indices_offset, row_starts
+                logits, lengths, topk, topk_indices_offset, row_starts, out=out
             )
 
         # Packed PAGED extend (DSA prefill with a paged-KV prefill backend, e.g.
@@ -185,6 +195,7 @@ class DSATopKBackend(Enum):
                 attn_metadata,
                 row_starts=row_starts,
                 row_to_batch=row_to_batch,
+                out=out,
             )
 
         # The legacy transforms below read attn_metadata.page_table_1 (page_size=1),
@@ -198,12 +209,25 @@ class DSATopKBackend(Enum):
                 fast_topk_transform_ragged_fused,
             )
 
+            if out is not None:
+                assert topk == 2048, "legacy fused DSA top-k only supports topk=2048"
+                _check_topk_out(out, logits.shape[0], topk, logits)
             if topk_transform_method == TopkTransformMethod.PAGED:
                 page_table_size_1 = (
                     attn_metadata.page_table_1[batch_idx_list]
                     if batch_idx_list is not None
                     else attn_metadata.page_table_1
                 )
+                if out is not None:
+                    torch.ops.sgl_kernel.fast_topk_transform_fused(
+                        logits,
+                        lengths,
+                        out,
+                        page_table_size_1,
+                        cu_seqlens_q_topk,
+                        row_starts,
+                    )
+                    return out
                 return fast_topk_transform_fused(
                     score=logits,
                     lengths=lengths,
@@ -218,6 +242,11 @@ class DSATopKBackend(Enum):
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
                     )
+                if out is not None:
+                    torch.ops.sgl_kernel.fast_topk_transform_ragged_fused(
+                        logits, lengths, out, topk_indices_offset, row_starts
+                    )
+                    return out
                 return fast_topk_transform_ragged_fused(
                     score=logits,
                     lengths=lengths,
@@ -230,6 +259,23 @@ class DSATopKBackend(Enum):
         if self.is_flashinfer():
             import flashinfer
 
+            if out is not None:
+                # FlashInfer allocates its result; copy it into the caller's
+                # graph buffer so callers that read `out` see the indices.
+                _check_topk_out(out, logits.shape[0], topk, logits)
+                result = self.topk_transform(
+                    logits,
+                    lengths,
+                    topk,
+                    topk_transform_method,
+                    attn_metadata,
+                    cu_seqlens_q_topk=cu_seqlens_q_topk,
+                    topk_indices_offset=topk_indices_offset,
+                    batch_idx_list=batch_idx_list,
+                    row_starts=row_starts,
+                )
+                out.copy_(result)
+                return out
             if topk_transform_method == TopkTransformMethod.PAGED:
                 row_to_batch, page_table_row_starts = _build_flashinfer_paged_args(
                     attn_metadata=attn_metadata,
@@ -272,6 +318,25 @@ class DSATopKBackend(Enum):
         raise RuntimeError(f"Unsupported {self = } for SGLANG_DSA_FUSE_TOPK.")
 
 
+def _check_topk_out(out: torch.Tensor, rows: int, topk: int, ref: torch.Tensor) -> None:
+    if (
+        out.shape != (rows, topk)
+        or out.dtype != torch.int32
+        or not out.is_contiguous()
+        or out.device != ref.device
+    ):
+        raise ValueError(
+            "top-k out buffer must be a contiguous int32 [rows, topk] tensor on the score device"
+        )
+
+
+def _topk_out_or_new(out, logits: torch.Tensor, rows: int, topk: int) -> torch.Tensor:
+    if out is None:
+        return logits.new_empty((rows, topk), dtype=torch.int32)
+    _check_topk_out(out, rows, topk, logits)
+    return out
+
+
 def _topk_unfused(
     score: torch.Tensor,
     lengths: torch.Tensor,
@@ -279,9 +344,14 @@ def _topk_unfused(
     row_starts: Optional[torch.Tensor] = None,
     topk_op: Callable[..., Tuple[torch.Tensor, torch.Tensor]] = torch.topk,
     topk_op_kwargs: Optional[Dict[str, object]] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     batch_size, max_score_len = score.shape
-    topk_indices = score.new_full((batch_size, topk), -1, dtype=torch.int32)
+    if out is not None:
+        _check_topk_out(out, batch_size, topk, score)
+        topk_indices = out.fill_(-1)
+    else:
+        topk_indices = score.new_full((batch_size, topk), -1, dtype=torch.int32)
     if batch_size == 0 or topk == 0 or max_score_len == 0:
         return topk_indices
 
@@ -317,6 +387,7 @@ def _topk_transform_v2_paged(
     lengths: torch.Tensor,
     topk: int,
     attn_metadata,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fused top-k + page-table transform via the DeepSeek-V4 v2 JIT kernel.
 
@@ -378,7 +449,7 @@ def _topk_transform_v2_paged(
     )
 
     page_size = attn_metadata.page_size
-    out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    out = _topk_out_or_new(out, logits, num_rows, topk)
     topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
     return out
 
@@ -390,6 +461,7 @@ def _topk_transform_v2_packed(
     attn_metadata,
     row_starts: torch.Tensor,
     row_to_batch: Optional[torch.Tensor] = None,
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fused packed-row top-k + page-table transform (DSA extend prefill).
 
@@ -418,7 +490,7 @@ def _topk_transform_v2_packed(
     )
     assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
 
-    out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    out = _topk_out_or_new(out, logits, num_rows, topk)
     topk_transform_packed_v2(
         logits,
         lengths,
@@ -437,6 +509,7 @@ def _topk_transform_v2_ragged(
     topk: int,
     topk_indices_offset: torch.Tensor,
     row_starts: Optional[torch.Tensor],
+    out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Fused ragged top-k via the DeepSeek-V4 v2 JIT kernel.
 
@@ -451,7 +524,7 @@ def _topk_transform_v2_ragged(
     """
     from sglang.kernels.ops.attention.dsv4.topk import topk_transform_ragged_v2
 
-    out = logits.new_empty((logits.shape[0], topk), dtype=torch.int32)
+    out = _topk_out_or_new(out, logits, logits.shape[0], topk)
     topk_transform_ragged_v2(
         logits,
         lengths,
