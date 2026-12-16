@@ -89,6 +89,7 @@ class TestMLUMHABackend(CustomTestCase):
             req_pool_indices=torch.arange(2, device="mlu"),
             seq_lens=torch.tensor(kv_lens, device="mlu"),
             seq_lens_cpu=torch.tensor(kv_lens),
+            seq_lens_sum=sum(kv_lens),
             extend_seq_lens=torch.tensor(query_lens, device="mlu"),
             extend_seq_lens_cpu=query_lens,
             extend_prefix_lens_cpu=[
