@@ -130,6 +130,100 @@ class TestPPOutputExchangeOrder(CustomTestCase):
                     self.assertNotIn(("wait", "own-forward"), ops)
 
 
+class TestLMCachePPOutputOrder(CustomTestCase):
+    def test_stages_retire_the_same_output_before_cache_sync(self):
+        # A ring send can wait for a recv in the next iteration. LMCache's
+        # readiness and STORE reductions prevent either stage getting there.
+        for depth in (0, 1):
+            for rank in (0, 1):
+                with (
+                    self.subTest(depth=depth, rank=rank),
+                    published_topology(
+                        role="scheduler",
+                        ranks={"world_rank": rank},
+                        pp_size=2,
+                        pp_async_batch_depth=depth,
+                        enable_lmcache=True,
+                    ),
+                ):
+                    self._run_stage(rank, depth)
+
+    def _run_stage(self, rank, depth):
+        stage = SchedulerPPMixin()
+        stage.device = "cpu"
+        stage.token_to_kv_pool_allocator = None
+        stage.spec_algorithm = mock.Mock()
+        stage.spec_algorithm.is_none.return_value = True
+        stage.pp_group = mock.Mock(is_first_rank=rank == 0, is_last_rank=rank == 1)
+        stage.device_module = mock.Mock()
+        stage.schedule_stream = mock.Mock()
+        stage.copy_stream = mock.Mock()
+        stage.copy_stream_ctx = nullcontext()
+        stage.pause_state = mock.Mock()
+        stage.invariant_checker = mock.Mock()
+        stage._pp_ingest_requests = mock.Mock(return_value=[])
+        stage._pp_send_reqs_to_next_stage = mock.Mock(return_value=[])
+        stage._pp_recv_proxy_tensors = mock.Mock()
+        stage._pp_apply_war_barrier = mock.Mock()
+        stage._pp_send_dict_to_next_stage = mock.Mock(
+            side_effect=AssertionError("ring send")
+        )
+        stage._pp_recv_dict_from_prev_stage = mock.Mock(
+            side_effect=AssertionError("ring recv")
+        )
+        events = []
+        target = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        # The second launch overlaps the first retirement. A pure prefill
+        # chunk skips communication but must still drain its queued result.
+        chunk = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            reqs=[object()],
+            pp_linker_load=False,
+            contains_last_prefill_chunk=False,
+            return_logprob=False,
+        )
+        batches = [target] + [None] * depth + [chunk] + [None] * (depth + 1)
+        stage.increment_scheduler_iterations = mock.Mock(
+            side_effect=[None] * len(batches) + [StopIteration]
+        )
+        stage.get_next_batch_to_run = mock.Mock(
+            side_effect=[
+                SimpleNamespace(running_batch=None, batch_to_run=batch)
+                for batch in batches
+            ]
+        )
+
+        def launch(mb_id, batch, proxy, metadata, queue):
+            events.append("forward")
+            if rank == 1:
+                queue.append((mock.Mock(), SimpleNamespace(tensors={"slot": mb_id})))
+            return mock.Mock(), mock.Mock()
+
+        def broadcast(payload, src):
+            self.assertEqual(src, 1)
+            self.assertEqual(payload, {"slot": 0} if rank == 1 else None)
+            events.append("broadcast")
+            return {"slot": 0}
+
+        stage._pp_launch_batch = launch
+        stage._pp_send_proxy_to_next_stage = lambda result: events.append("proxy")
+        stage.pp_group.broadcast_tensor_dict = broadcast
+        stage._pp_prep_batch_result = lambda *args: SimpleNamespace(logits_output=None)
+        stage._pp_process_batch_result = lambda *args: events.append("retire")
+        stage._pp_make_skip_output_result = mock.Mock(
+            return_value=(None, None, mock.Mock())
+        )
+        with (
+            envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.override(True),
+            self.assertRaises(StopIteration),
+        ):
+            SchedulerPPMixin.event_loop_pp.__wrapped__(stage)
+        forward = ["forward", "proxy"] if rank == 0 else ["forward"]
+        self.assertEqual(events, forward * 2 + ["broadcast", "retire", "retire"])
+        stage._pp_make_skip_output_result.assert_called_once_with(chunk, None)
+        self.assertFalse(stage.last_rank_comm_queue)
+
+
 class TestPPOutputSkipWhileCapturingRoutedExperts(CustomTestCase):
     def test_middle_prefill_chunks_keep_their_output_message(self):
         """The output message carries a chunk's routed experts to the first

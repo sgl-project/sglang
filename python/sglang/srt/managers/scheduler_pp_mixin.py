@@ -49,7 +49,13 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.observability.req_time_stats import set_time_batch
-from sglang.srt.runtime_context import get_disagg, get_exec, get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_memory,
+    get_parallel,
+    get_spec,
+)
 from sglang.srt.sampling.sampling_observer_pp import (
     add_auxiliary_output_to_pp_tensors,
     pop_auxiliary_output_from_pp_tensors,
@@ -198,6 +204,7 @@ class SchedulerPPMixin:
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
+    _pp_broadcast_outputs: bool = False
     _pp_layout_launch_seq: int = 0
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
@@ -273,11 +280,14 @@ class SchedulerPPMixin:
                 next_pp_outputs = None
                 next_batch_result = None
                 d2h_event = None
-                exchange_outputs_before_forward = _pp_exchange_outputs_before_forward(
-                    cur_batch=cur_batch,
-                    spec_relay=self._pp_spec_relay,
-                    is_last_rank=self.pp_group.is_last_rank,
-                    async_batch_depth=get_parallel().pp_async_batch_depth,
+                exchange_outputs_before_forward = (
+                    not self._pp_broadcast_outputs
+                    and _pp_exchange_outputs_before_forward(
+                        cur_batch=cur_batch,
+                        spec_relay=self._pp_spec_relay,
+                        is_last_rank=self.pp_group.is_last_rank,
+                        async_batch_depth=get_parallel().pp_async_batch_depth,
+                    )
                 )
                 if exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -295,6 +305,10 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    # The next stage needs the proxy to launch its forward before
+                    # it can join this iteration's output broadcast.
+                    if self._pp_broadcast_outputs and not self.pp_group.is_last_rank:
+                        self._pp_send_proxy_to_next_stage(result)
                 if not exchange_outputs_before_forward:
                     next_pp_outputs, next_batch_result, d2h_event = (
                         self._pp_commit_send_output_work_and_preprocess_output_tensors(
@@ -316,9 +330,12 @@ class SchedulerPPMixin:
                             next_batch_result,
                         )
                     self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
-                if not self.pp_group.is_last_rank:
-                    if cur_batch:
-                        self._pp_send_proxy_to_next_stage(result)
+                if (
+                    cur_batch
+                    and not self.pp_group.is_last_rank
+                    and not self._pp_broadcast_outputs
+                ):
+                    self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
                 self._pp_finish_checkpoint()
@@ -975,6 +992,10 @@ class SchedulerPPMixin:
             and not self.spec_algorithm.is_none()
         )
 
+        # LMCache checks transfer readiness and STORE lengths across PP ranks.
+        # The usual output ring lets stages retire a batch in different iterations,
+        # so a stage can enter a cache collective while its peer awaits the relay.
+        self._pp_broadcast_outputs = get_memory().enable_lmcache and not _is_npu
         self.send_req_work = []
         self.send_proxy_work = []
         self.send_output_work = []
@@ -2002,6 +2023,23 @@ class SchedulerPPMixin:
                     )
         return send_output_work
 
+    def _pp_broadcast_output(
+        self: Scheduler,
+        queued: Optional[Tuple[torch.Event, PPProxyTensors]],
+    ) -> Tuple[Dict[str, torch.Tensor], Optional[torch.Event]]:
+        """Share the result directly from the last stage before any stage retires it."""
+        with self.pp_comm_stream_ctx:
+            payload = None
+            if queued is not None:
+                ready, outputs = queued
+                pp_output_rows_to_lists(outputs.tensors, ready)
+                self.device_module.current_stream().wait_event(ready)
+                payload = outputs.tensors
+            tensors = self.pp_group.broadcast_tensor_dict(
+                payload, src=get_parallel().pp_size - 1
+            )
+            return tensors, self._pp_record_comm_event()
+
     def _pp_send_recv_and_preprocess_output_tensors(
         self: Scheduler,
         next_first_rank_mb_id: int,
@@ -2058,7 +2096,14 @@ class SchedulerPPMixin:
         def _do_recv():
             nonlocal next_pp_outputs, batch_result, d2h_event
             target = mbs[next_mb_id]
-            if target is None or target.forward_mode.is_prebuilt():
+            if target is None:
+                return
+            # Every launch enqueues one result, including chunks that skip
+            # communication. Retire the same slot on all stages.
+            queued = None
+            if self._pp_broadcast_outputs and self.pp_group.is_last_rank:
+                queued = last_rank_comm_queue.popleft()
+            if target.forward_mode.is_prebuilt():
                 return
             if _pp_can_skip_output_comm(target):
                 next_pp_outputs, batch_result, d2h_event = (
@@ -2079,7 +2124,12 @@ class SchedulerPPMixin:
                         self.device_module.current_stream().wait_event(
                             self.launch_event
                         )
-                tensor_dict, output_recv_event = self._pp_recv_dict_from_prev_stage()
+                if self._pp_broadcast_outputs:
+                    tensor_dict, output_recv_event = self._pp_broadcast_output(queued)
+                else:
+                    tensor_dict, output_recv_event = (
+                        self._pp_recv_dict_from_prev_stage()
+                    )
                 next_pp_outputs = PPProxyTensors(tensor_dict)
             with self.copy_stream_ctx:
                 self.copy_stream.wait_stream(self.schedule_stream)
@@ -2100,7 +2150,9 @@ class SchedulerPPMixin:
                         return_hidden_states=False,
                     )
 
-        if send_first:
+        if self._pp_broadcast_outputs:
+            _do_recv()
+        elif send_first:
             send_output_work = _do_send()
             _do_recv()
         else:
