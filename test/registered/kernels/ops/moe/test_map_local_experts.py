@@ -1,8 +1,15 @@
 import unittest
+from unittest.mock import patch
 
 import torch
+import triton
 
-from sglang.kernels.ops.moe.map_local_experts import map_topk_ids_to_local_experts
+from sglang.kernels.ops.moe.map_local_experts import (
+    _map_topk_ids_to_local_experts_kernel,
+    map_topk_ids_to_local_experts,
+)
+from sglang.srt.layers.moe.token_dispatcher import standard as standard_mod
+from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -112,6 +119,184 @@ class TestMapLocalExperts(CustomTestCase):
                 mapping[topk_ids.clamp(0, num_experts - 1)],
             )
             self.assertTrue(torch.equal(out_buf, expected))
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available(), "StandardDispatcher Triton remap test needs CUDA"
+)
+class TestStandardDispatcherMapLocalExperts(CustomTestCase):
+    def test_standard_dispatcher_triton_and_strided_fallback(self):
+        self.assertTrue(standard_mod._is_cuda)
+        self.assertIs(
+            standard_mod.map_topk_ids_to_local_experts, map_topk_ids_to_local_experts
+        )
+
+        # Distinct NUM_EXPERTS=96 (not used in TestMapLocalExperts) guarantees a
+        # real cold Triton specialization compile even when run in the full suite.
+        num_experts = 96
+        num_local_routed = 48
+        dispatcher = object.__new__(standard_mod.StandardDispatcher)
+        dispatcher.moe_ep_size = 2
+        dispatcher.moe_ep_rank = 1
+        dispatcher.num_experts = num_experts
+        dispatcher.num_local_shared_experts = 0
+        dispatcher.num_local_routed_experts = num_local_routed
+        dispatcher.num_local_experts = num_local_routed
+        dispatcher.skip_local_expert_mapping = False
+        dispatcher.use_aiter_moe_runner = False
+        dispatcher.fp4_allgather = False
+        dispatcher.local_expert_mapping = None
+        dispatcher.expert_mask_gpu = None
+        dispatcher.prebuild()
+
+        contig_map = dispatcher.local_expert_mapping
+        self.assertIsNotNone(contig_map)
+        self.assertTrue(contig_map.is_cuda and contig_map.is_contiguous())
+        self.assertEqual(contig_map.dtype, torch.int32)
+
+        # Same valid int64 inputs with -1 sentinels, nonlocal [0..47], and local [48..95].
+        topk_ids_cpu = torch.tensor(
+            [
+                [-1, 0, 1, 23, 47, 48, 49, 95],
+                [48, -1, 72, 12, 95, 47, 64, -1],
+                [0, 47, 48, 95, -1, -1, 50, 10],
+                [95, 80, 60, 48, 47, 30, 0, -1],
+            ],
+            dtype=torch.int64,
+        )
+        mapping_list = contig_map.cpu().tolist()
+        expected_cpu = torch.tensor(
+            [
+                [-1 if idx < 0 else mapping_list[idx] for idx in row]
+                for row in topk_ids_cpu.tolist()
+            ],
+            dtype=torch.int32,
+        )
+
+        contig_ids = topk_ids_cpu.to(device=_DEVICE)
+        self.assertTrue(contig_ids.is_cuda and contig_ids.is_contiguous())
+        self.assertEqual(contig_ids.dtype, torch.int64)
+
+        strided_ids_backing = torch.full(
+            (topk_ids_cpu.shape[0], topk_ids_cpu.shape[1] * 2),
+            7,
+            dtype=torch.int64,
+            device=_DEVICE,
+        )
+        strided_ids_backing[:, ::2] = contig_ids
+        strided_ids = strided_ids_backing[:, ::2]
+        self.assertTrue(strided_ids.is_cuda and not strided_ids.is_contiguous())
+        self.assertEqual(strided_ids.dtype, torch.int64)
+
+        strided_map_backing = torch.full(
+            (num_experts * 2,), 99, dtype=torch.int32, device=_DEVICE
+        )
+        strided_map_backing[::2] = contig_map
+        strided_map = strided_map_backing[::2]
+        self.assertTrue(strided_map.is_cuda and not strided_map.is_contiguous())
+        self.assertEqual(strided_map.dtype, torch.int32)
+
+        hidden_states = torch.zeros(
+            (topk_ids_cpu.shape[0], 16), dtype=torch.bfloat16, device=_DEVICE
+        )
+        topk_weights = torch.ones(
+            topk_ids_cpu.shape, dtype=torch.float32, device=_DEVICE
+        )
+        router_logits = torch.zeros(
+            (topk_ids_cpu.shape[0], num_experts), dtype=torch.float32, device=_DEVICE
+        )
+
+        launches: list[str] = []
+
+        def _on_launch(metadata):
+            launches.append(metadata.get("name"))
+
+        launch_hook = triton.knobs.runtime.launch_enter_hook
+        launch_hook.add(_on_launch)
+        try:
+            with patch.object(
+                standard_mod,
+                "map_topk_ids_to_local_experts",
+                wraps=standard_mod.map_topk_ids_to_local_experts,
+            ) as wrapped_triton:
+                # 1. Contiguous CUDA IDs + contiguous CUDA map -> real cold Triton compile & launch
+                device_idx = torch.cuda.current_device()
+                cache_before = len(
+                    _map_topk_ids_to_local_experts_kernel.device_caches[device_idx][0]
+                )
+                dispatcher.local_expert_mapping = contig_map
+                out_contig = dispatcher.dispatch(
+                    hidden_states,
+                    StandardTopKOutput(
+                        topk_weights=topk_weights,
+                        topk_ids=contig_ids,
+                        router_logits=router_logits,
+                    ),
+                )
+                torch.cuda.synchronize(_DEVICE)
+                cache_after = len(
+                    _map_topk_ids_to_local_experts_kernel.device_caches[device_idx][0]
+                )
+                self.assertEqual(wrapped_triton.call_count, 1)
+                self.assertEqual(launches, ["_map_topk_ids_to_local_experts_kernel"])
+                self.assertEqual(cache_after, cache_before + 1)
+                self.assertTrue(out_contig.topk_output.topk_ids.is_cuda)
+                self.assertEqual(out_contig.topk_output.topk_ids.dtype, torch.int32)
+                self.assertTrue(
+                    torch.equal(out_contig.topk_output.topk_ids.cpu(), expected_cpu)
+                )
+
+                # 2. Strided CUDA IDs + contiguous CUDA map -> real eager fallback (no Triton launch)
+                launches.clear()
+                wrapped_triton.reset_mock()
+                dispatcher.local_expert_mapping = contig_map
+                out_strided_ids = dispatcher.dispatch(
+                    hidden_states,
+                    StandardTopKOutput(
+                        topk_weights=topk_weights,
+                        topk_ids=strided_ids,
+                        router_logits=router_logits,
+                    ),
+                )
+                torch.cuda.synchronize(_DEVICE)
+                self.assertEqual(wrapped_triton.call_count, 0)
+                self.assertEqual(launches, [])
+                self.assertTrue(out_strided_ids.topk_output.topk_ids.is_cuda)
+                self.assertEqual(
+                    out_strided_ids.topk_output.topk_ids.dtype, torch.int32
+                )
+                self.assertTrue(
+                    torch.equal(
+                        out_strided_ids.topk_output.topk_ids.cpu(), expected_cpu
+                    )
+                )
+
+                # 3. Contiguous CUDA IDs + strided CUDA map -> real eager fallback (no Triton launch)
+                launches.clear()
+                wrapped_triton.reset_mock()
+                dispatcher.local_expert_mapping = strided_map
+                out_strided_map = dispatcher.dispatch(
+                    hidden_states,
+                    StandardTopKOutput(
+                        topk_weights=topk_weights,
+                        topk_ids=contig_ids,
+                        router_logits=router_logits,
+                    ),
+                )
+                torch.cuda.synchronize(_DEVICE)
+                self.assertEqual(wrapped_triton.call_count, 0)
+                self.assertEqual(launches, [])
+                self.assertTrue(out_strided_map.topk_output.topk_ids.is_cuda)
+                self.assertEqual(
+                    out_strided_map.topk_output.topk_ids.dtype, torch.int32
+                )
+                self.assertTrue(
+                    torch.equal(
+                        out_strided_map.topk_output.topk_ids.cpu(), expected_cpu
+                    )
+                )
+        finally:
+            launch_hook.remove(_on_launch)
 
 
 if __name__ == "__main__":
