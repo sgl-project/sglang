@@ -595,6 +595,8 @@ async def benchmark(
         "generated_texts": [output.generated_text for output in outputs],
         "errors": [output.error for output in outputs],
     }
+    if any(output.output_token_ids is not None for output in outputs):
+        result_details["output_token_ids"] = [o.output_token_ids for o in outputs]
 
     if args.cache_report:
         result_details["cached_tokens"] = [o.cached_tokens for o in outputs]

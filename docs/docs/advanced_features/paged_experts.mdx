@@ -402,3 +402,80 @@ Prompt and greedy decode logprobs are compared with the unpaged server under
   identical unpaged NVFP4 servers differ by up to about 1 nat). Accuracy is unchanged: on GSM8K
   (200 questions), gpt-oss-20b MXFP4 scores 0.96–0.97 paged (16 of 32 experts resident) and
   0.975 unpaged.
+
+## Ascend eager paging
+
+The Linux Atlas A2/A3 path targets a single NPU (`--tp 1`), BF16 safetensors
+checkpoints (per-expert or fused expert shards) and standard gated SwiGLU MoE
+layers. Expert weights are loaded directly into pinned host RAM, while each MoE
+layer keeps `K` demand slots under LRU plus 1–8 speculative staging slots on
+HBM.
+
+```bash
+export MODEL_PATH=/path/to/Qwen3-30B-A3B
+export SGLANG_NPU_PAGED_EXPERTS_MB=8640
+export SGLANG_NPU_PAGED_EXPERTS_STAGING_SLOTS=4
+export SGLANG_NPU_PAGED_EXPERTS_PREFETCH_MAX=4
+export SGLANG_NPU_PAGED_EXPERTS_PREFETCH=1  # 0 for pure on-demand baseline
+python -m sglang.launch_server --model-path "$MODEL_PATH" --device npu \
+  --tp 1 --dtype bfloat16 --load-format safetensors \
+  --enable-paged-experts --paged-experts-num-resident 16 \
+  --cuda-graph-backend-decode disabled --cuda-graph-backend-prefill disabled \
+  --disable-shared-experts-fusion --context-length 4096 --max-total-tokens 4096
+```
+
+Key design points:
+
+- **Zero-copy slot rotation:** Predicted experts are staged into dedicated HBM
+  staging slots on an asynchronous transfer stream. On a hit, the manager swaps
+  the logical-to-physical slot mapping with zero D2D traffic (optional D2D
+  promotion remains available via `SGLANG_NPU_PAGED_EXPERTS_PROMOTE_COPY=1`).
+- **Low-overhead next-layer prediction:** The default `inline` predictor applies
+  the next layer's router gate on-device and packs the candidate IDs into the
+  existing per-layer routing D2H sync (zero extra host syncs, zero hot-path
+  `event.query()` polling, pre-built weight and transpose views). Wrong or late
+  predictions are dropped without disturbing the demand LRU order.
+- **Hard HBM budget & multi-device hook:** `SGLANG_NPU_PAGED_EXPERTS_MB` caps
+  total expert HBM (demand + staging). The budget policy hook in
+  `paged_plan.fixed_layer_budget(device, total_bytes, num_layers, *, heat=None, load=None)`
+  provides the extension point for future multi-device heat/load-aware budget
+  allocation.
+
+### Validation on A2 or A3
+
+Run unit tests and the single-NPU end-to-end parity test:
+
+```bash
+python test/registered/unit/layers/moe/paged_experts/test_ascend_paging.py -v
+python test/registered/ascend/test_paged_moe.py -v
+```
+
+Run interleaved paired A/B benchmarks (checking greedy output token ID
+equality, hard HBM cap, host RSS peak, zero runtime disk reads/major faults,
+and reproducible decode improvement):
+
+```bash
+SGLANG_NPU_PAGED_EXPERTS_MB=8640 \
+SGLANG_NPU_PAGED_EXPERTS_STAGING_SLOTS=4 \
+SGLANG_NPU_PAGED_EXPERTS_PREFETCH_MAX=4 \
+python benchmark/paged_experts/bench_ascend.py \
+  --model "$MODEL_PATH" --results ./formal-c4 \
+  --slots 16 --concurrency 4 --prompts 8 \
+  --input-length 128 --output-length 64 \
+  --repeats 3 --require-performance
+```
+
+Measured on Atlas A3 (single 64 GiB Ascend910_9382, CANN 9.2.2, `torch_npu`
+2.13.0) with `Qwen3-30B-A3B` BF16 (16 demand + 4 staging slots, 8,640 MiB
+expert HBM budget, concurrency 4, 3 interleaved trials):
+
+- **Decode ITL P50:** 182.26–182.82 ms → **167.87–170.89 ms** (**-6.4% to -8.2%**)
+- **Output throughput:** 19.63–19.80 tok/s → **20.96–21.11 tok/s** (**+6.6% to +6.8%**)
+- **Prefetch accuracy / effective hit rate:** **89.97%** / 38.11% → **50.12%**
+- **Exposed wait time:** 17.25–17.31 s → **14.85–14.97 s** (**-13.5% to -13.9%**)
+- **D2D traffic / runtime disk reads / major faults:** **0 B / 0 B / 0**
+
+Metrics are exposed under `GET /server_info` at
+`internal_states[0].paged_experts` (`demand_hit_rate`, `prefetch_accuracy`,
+`h2d_bytes`, `d2d_bytes`, `useless_prefetches`, `exposed_wait_ms`,
+`expert_hbm_bytes`, `peak_allocated_bytes`, `peak_reserved_bytes`).

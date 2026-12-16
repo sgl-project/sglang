@@ -91,6 +91,7 @@ class RequestFuncInput:
 @dataclass
 class RequestFuncOutput:
     generated_text: str = ""
+    output_token_ids: Optional[List[int]] = None
     success: bool = False
     latency: float = 0.0
     ttft: float = 0.0  # Time to first token
@@ -724,6 +725,14 @@ async def async_request_sglang_generate(
                         data = meteorjson.loads(payload_bytes)
 
                         _meta_info = data.get("meta_info") or {}
+                        if args.output_details and "output_ids" in data:
+                            ids = data["output_ids"]
+                            if output.output_token_ids is None or len(
+                                ids
+                            ) == _meta_info.get("completion_tokens"):
+                                output.output_token_ids = ids
+                            else:
+                                output.output_token_ids.extend(ids)
                         if _meta_info.get("spec_accept_length") is not None:
                             output.spec_accept_length = _meta_info["spec_accept_length"]
 
