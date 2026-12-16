@@ -213,9 +213,12 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
 
 class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
     @staticmethod
-    def _backend(pool, is_draft_worker=False):
+    def _backend(pool, is_draft_worker=False, dflash=False):
         backend = GDNAttnBackend.__new__(GDNAttnBackend)
         backend.is_draft_worker = is_draft_worker
+        backend._model_runner = SimpleNamespace(
+            spec_algorithm=SimpleNamespace(is_dflash_family=lambda: dflash)
+        )
         backend.state_pool = pool
         backend.req_to_token_pool = SimpleNamespace(get_mamba_indices=lambda r: r + 100)
         backend._state_ids = SimpleNamespace(ids=lambda ids: ids + 1000)
@@ -231,7 +234,18 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
             _original_batch_size=real_bs,
         )
 
-    def _fold(self, pool, batch=None, *, leaves_history=True, is_draft_worker=False):
+    def _fold(
+        self,
+        pool,
+        batch=None,
+        *,
+        leaves_history=True,
+        is_draft_worker=False,
+        dflash=False,
+        speculative=True,
+    ):
+        state_type = MambaPool.SpeculativeState if speculative else MambaPool.State
+        pool.mamba_cache = state_type.__new__(state_type)
         state = SimpleNamespace(temporal=torch.zeros(1, dtype=torch.float32))
         pool.get_speculative_mamba2_params_all_layers = lambda: state
         with (
@@ -241,7 +255,7 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
             ),
             patch(f"{_KERNELS}.fold_gdn_replayssm_pending") as fold,
         ):
-            self._backend(pool, is_draft_worker)._fold_pending_spec_ring(
+            self._backend(pool, is_draft_worker, dflash)._fold_pending_spec_ring(
                 batch or self._batch()
             )
         return fold
@@ -273,6 +287,10 @@ class TestGDNReplaySSMPendingFoldRouting(CustomTestCase):
                 self._fold(_gdn_pool(), self._batch(mode)).assert_not_called()
         self._fold(_gdn_pool(), leaves_history=False).assert_not_called()
         self._fold(_gdn_pool(), is_draft_worker=True).assert_not_called()
+        # DFlash and DSpark fold every commit; the spec-ring flag without spec
+        # decoding has no ring state.
+        self._fold(_gdn_pool(), dflash=True).assert_not_called()
+        self._fold(_gdn_pool(), speculative=False).assert_not_called()
         # Fold-every-commit rings, KDA rings and pools without a compact ring
         # keep `temporal` current already.
         for name, value in (

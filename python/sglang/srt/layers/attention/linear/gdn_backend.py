@@ -1057,11 +1057,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def _fold_pending_spec_ring(self, forward_batch: ForwardBatch) -> None:
         """Fold the batch rows' committed spec-ring history into `temporal` before
         an extend, which reads `temporal` alone: a lazy verify commit leaves the
-        accepted tokens of a mixed step's decode tails in the ring. A mixed batch
-        can carry the EXTEND label here, so every row is folded; rows without
-        history, such as new prefills, are left unchanged."""
+        accepted tokens of a mixed step's decode tails, or of a streaming session's
+        last turn, in the ring. A mixed batch can carry the EXTEND label here, so
+        every row is folded; rows without history, such as new prefills, are left
+        unchanged."""
         mode = forward_batch.forward_mode
-        if self.is_draft_worker or not mode.is_extend() or mode.is_target_verify():
+        if not mode.is_extend() or mode.is_target_verify():
             return
         pool = self.state_pool
         if (
@@ -1069,7 +1070,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
             or pool.replayssm_cache_base is None
             or pool.replayssm_spec_fold
             or pool.replayssm_is_kda
+            # The cursors exist under the spec-ring flag even without spec decoding.
+            or not isinstance(pool.mamba_cache, MambaPool.SpeculativeState)
         ):
+            return
+        # DFlash and DSpark fold every commit.
+        if self.is_draft_worker or self._model_runner.spec_algorithm.is_dflash_family():
             return
         from sglang.srt.speculative.spec_utils import gdn_ring_commit_leaves_history
 
