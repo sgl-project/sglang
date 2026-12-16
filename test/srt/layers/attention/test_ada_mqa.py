@@ -4,9 +4,13 @@ import torch
 
 from sglang.srt.layers.attention.qsa.ada_mqa import decode as ada_decode
 from sglang.srt.layers.attention.qsa.ada_mqa import prefill as ada_prefill
+from sglang.srt.layers.attention.qsa.ada_mqa import (
+    prefill_relative as ada_prefill_relative,
+)
 from sglang.srt.layers.attention.qsa.mqa import (
     torch_qsa_mqa_decode,
     torch_qsa_mqa_prefill,
+    torch_qsa_mqa_prefill_relative,
 )
 
 
@@ -22,6 +26,23 @@ class TestAdaQSAMQA(unittest.TestCase):
 
         out_ada = ada_prefill(q, k, row_starts, row_ends)
         out_ref = torch_qsa_mqa_prefill(q, k, row_starts.to("cuda"), row_ends.to("cuda"))
+        torch.testing.assert_close(out_ada, out_ref, rtol=1e-3, atol=1e-3)
+
+    def test_prefill_relative_matches_torch_packed_multireq(self):
+        torch.manual_seed(2)
+        # 13 queries across 2 packed requests (straddles an 8-row tile boundary!)
+        q = torch.randn(13, 4, 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(96, 1, 128, device="cuda", dtype=torch.bfloat16)
+        row_starts = torch.tensor([0] * 5 + [40] * 8, dtype=torch.int64)
+        row_ends = torch.tensor(
+            [10, 15, 20, 25, 30, 50, 55, 60, 65, 70, 75, 80, 90], dtype=torch.int64
+        )
+        width = 64
+
+        out_ada = ada_prefill_relative(q, k, row_starts, row_ends, width)
+        out_ref = torch_qsa_mqa_prefill_relative(
+            q, k, row_starts.to("cuda"), row_ends.to("cuda"), width
+        )
         torch.testing.assert_close(out_ada, out_ref, rtol=1e-3, atol=1e-3)
 
     def test_decode_matches_torch(self):

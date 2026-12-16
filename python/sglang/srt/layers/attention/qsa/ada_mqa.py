@@ -46,3 +46,51 @@ def prefill(q,k,a,z,scale=None):
     y=torch.empty((m,n),device=q.device,dtype=torch.float32)
     _prefill[(triton.cdiv(m,32//h),triton.cdiv(n,64))](q,k,a,z,y,m,n,h,d,q.stride(0),q.stride(1),k.stride(0),1/(scale or math.sqrt(d)))
     return y
+
+
+@triton.jit
+def _prefill_relative(Q,K,A,Z,Y,M,N,W,H:tl.constexpr,D:tl.constexpr,qs0:tl.constexpr,qs1:tl.constexpr,ks:tl.constexpr,S:tl.constexpr):
+    BM:tl.constexpr=32//H
+    m=tl.program_id(0)*BM+tl.arange(0,BM)
+    j=tl.program_id(1)*64+tl.arange(0,64)
+    d=tl.arange(0,D)
+    a=tl.load(A+m,m<M,other=0)
+    z=tl.load(Z+m,m<M,other=0)
+    a0=tl.load(A+tl.program_id(0)*BM,tl.program_id(0)*BM<M,other=0)
+    same_start=tl.min(tl.where(m<M,a==a0,1))
+    if same_start!=0:
+        qh=tl.program_id(0)*32+tl.arange(0,32)
+        k_idx=a0+j
+        k_mask=(j<W)&(k_idx>=0)&(k_idx<N)
+        k=tl.load(K+k_idx[None,:]*ks+d[:,None],k_mask[None,:],other=0).to(tl.bfloat16)
+        q=tl.load(Q+(qh//H*qs0+qh%H*qs1)[:,None]+d[None,:],(qh<M*H)[:,None],other=0).to(tl.bfloat16)
+        scores=tl.dot(q,k)
+        scores=tl.sum(tl.maximum(scores,0.).reshape(BM,H,64),1)*S
+        in_range=(j[None,:]<(z[:,None]-a[:,None]))&((a[:,None]+j[None,:])<N)
+        tl.store(Y+m[:,None]*W+j[None,:],tl.where(in_range,scores,-float("inf")),(m<M)[:,None]&(j<W)[None,:])
+    else:
+        for r_off in tl.static_range(BM):
+            r=tl.program_id(0)*BM+r_off
+            if r<M:
+                ar=tl.load(A+r)
+                zr=tl.load(Z+r)
+                k_idx=ar+j
+                k_mask=(j<W)&(k_idx>=0)&(k_idx<N)
+                kr=tl.load(K+k_idx[:,None]*ks+d[None,:],k_mask[:,None],other=0).to(tl.float32)
+                score_r=tl.full((64,),0.,tl.float32)
+                for h in tl.static_range(H):
+                    qr=tl.load(Q+r*qs0+h*qs1+d).to(tl.float32)
+                    score_r+=tl.maximum(0.,tl.sum(kr*qr[None,:],axis=1))
+                in_range=(j<(zr-ar))&(k_idx<N)
+                tl.store(Y+r*W+j,tl.where(in_range,score_r*S,-float("inf")),j<W)
+
+
+def prefill_relative(q,k,a,z,width,scale=None):
+    m,h,d=q.shape
+    n=k.size(0)
+    a=a.to(device=q.device,dtype=torch.int32).contiguous()
+    z=z.to(device=q.device,dtype=torch.int32).contiguous()
+    y=torch.empty((m,width),device=q.device,dtype=torch.float32)
+    if m>0 and width>0:
+        _prefill_relative[(triton.cdiv(m,32//h),triton.cdiv(width,64))](q,k,a,z,y,m,n,width,h,d,q.stride(0),q.stride(1),k.stride(0),1/(scale or math.sqrt(d)))
+    return y

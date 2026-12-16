@@ -855,6 +855,21 @@ def qsa_mqa_prefill_relative(
     score_scale: Optional[float] = None,
 ) -> torch.Tensor:
     """Request-relative prefill scoring; see ``tilelang_qsa_mqa_prefill_relative``."""
+    import os
+
+    if (
+        os.getenv("QWEN4_ADA_MQA") == "1"
+        and q.is_cuda
+        and q.shape[1:] == (4, 128)
+        and q.dtype == torch.bfloat16
+        and q.stride(-1) == 1
+        and k.dtype == torch.bfloat16
+        and k.stride(-1) == 1
+        and k.size(0) > 0
+    ):
+        from .ada_mqa import prefill_relative
+
+        return prefill_relative(q, k, row_starts, row_ends, width, score_scale)
     if q.is_cuda and HAS_TILELANG:
         return tilelang_qsa_mqa_prefill_relative(
             q, k, row_starts, row_ends, width, score_scale
