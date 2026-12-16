@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import uuid
 from typing import TYPE_CHECKING, Any, Literal
@@ -64,17 +65,11 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
     fetch_blocked_domains: list[str] | None = None
     location: str | dict[str, Any] | None = None
     num_results: int | None = None
-    max_search_uses: int | None = None
-    max_fetch_uses: int | None = None
-    max_total_calls: int | None = None
     max_fetch_chars: int = DEFAULT_MAX_FETCH_CHARS
 
     @property
     def effective_max_calls(self) -> int:
-        env_cap = max(1, envs.SGLANG_WEB_SEARCH_MAX_CALLS.get())
-        if self.max_total_calls is not None and self.max_total_calls > 0:
-            return min(self.max_total_calls, env_cap)
-        return env_cap
+        return max(1, envs.SGLANG_WEB_SEARCH_MAX_CALLS.get())
 
     def kind_for_name(self, name: str | None) -> Literal["search", "fetch"] | None:
         if not name:
@@ -96,48 +91,22 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class WebToolBudget(msgspec.Struct):
-    """Per-request call counter enforcing total and per-kind web tool limits."""
+    """Per-request counter capping server-executed web tool calls."""
 
     total_used: int = 0
-    search_used: int = 0
-    fetch_used: int = 0
 
-    def limit_error(
-        self, kind: Literal["search", "fetch"], config: WebToolConfig
-    ) -> str | None:
-        if self.total_used >= config.effective_max_calls:
+    def limit_error(self, config: WebToolConfig) -> str | None:
+        if self.exhausted(config):
             return (
                 f"Maximum web tool call limit ({config.effective_max_calls}) exceeded."
             )
-        if (
-            kind == "search"
-            and config.max_search_uses is not None
-            and self.search_used >= config.max_search_uses
-        ):
-            return f"Maximum web_search uses ({config.max_search_uses}) exceeded."
-        if (
-            kind == "fetch"
-            and config.max_fetch_uses is not None
-            and self.fetch_used >= config.max_fetch_uses
-        ):
-            return f"Maximum web_fetch uses ({config.max_fetch_uses}) exceeded."
         return None
 
-    def consume(self, kind: Literal["search", "fetch"]) -> None:
+    def consume(self) -> None:
         self.total_used += 1
-        if kind == "search":
-            self.search_used += 1
-        else:
-            self.fetch_used += 1
 
     def exhausted(self, config: WebToolConfig) -> bool:
-        if self.total_used >= config.effective_max_calls:
-            return True
-        search_open = (
-            config.enable_search and self.limit_error("search", config) is None
-        )
-        fetch_open = config.enable_fetch and self.limit_error("fetch", config) is None
-        return not (search_open or fetch_open)
+        return self.total_used >= config.effective_max_calls
 
 
 class WebToolExecution(msgspec.Struct, frozen=True, kw_only=True):
@@ -165,6 +134,11 @@ class WebToolSession(msgspec.Struct, frozen=True, kw_only=True):
     # The caller's own stream_options.include_usage: internal turns always ask
     # for usage so the token budget can be tracked, the caller may not have.
     client_include_usage: bool
+    continuous_usage_stats: bool = False
+
+    @property
+    def client_tool_names(self) -> set[str]:
+        return {tool.function.name for tool in self.user_tools}
 
 
 def _pick_non_colliding_name(preferred: str, taken_names: set[str]) -> str:
@@ -196,6 +170,19 @@ def _allowlist_exhausted(
     )
 
 
+def _names_a_public_address(host: str) -> bool:
+    """Whether a host is safe to hand a fetch backend.
+
+    Only an IP literal can be judged here; a name resolves on the backend's
+    network, not ours, so a name is left to the backend.
+    """
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return address.is_global
+
+
 def _check_url_policy(
     url: str,
     allowed_domains: list[str] | None,
@@ -203,12 +190,19 @@ def _check_url_policy(
 ) -> str | None:
     try:
         parsed = urlparse(url)
-        # .hostname re-parses a bracketed host, so it raises on its own.
+        # .hostname and .port each re-parse the netloc, so each raises on its own.
         host = (parsed.hostname or "").lower()
+        port = parsed.port
     except ValueError:
         return f"URL {url!r} is not a parseable URL."
     if (parsed.scheme or "").lower() not in ("http", "https") or not host:
         return f"URL {url!r} must be a valid http(s) URL."
+    if port == 0:
+        return f"URL {url!r} has no reachable port."
+    if parsed.username is not None or parsed.password is not None:
+        return f"URL {url!r} must not carry credentials."
+    if not _names_a_public_address(host):
+        return f"URL {url!r} must name a public host."
     if allowed_domains and not any(_domain_matches(host, d) for d in allowed_domains):
         return f"URL {url!r} is not in allowed_domains."
     if blocked_domains and any(_domain_matches(host, d) for d in blocked_domains):
@@ -333,11 +327,15 @@ class WebToolCallStreamFilter:
     A tool name arrives in pieces, so a delta is held back until the name it
     accumulates can no longer grow into a built-in one (or its arguments start,
     which ends the name). Classifying on the first piece would leak ``"web_"``
-    into the client stream and still run the call server-side.
+    into the client stream and still run the call server-side. Frames are
+    released in source order, so a later call never overtakes an earlier one
+    whose name is still growing, and the caller sees its own calls numbered
+    from 0 with the built-in ones between them removed.
     """
 
-    def __init__(self, config: WebToolConfig):
+    def __init__(self, config: WebToolConfig, client_tool_names: set[str]):
         self._config = config
+        self._client_tool_names = client_tool_names
         self._calls: dict[int, dict[str, Any]] = {}
         self._held_frames: dict[int, list[dict[str, Any]]] = {}
         self._is_builtin: dict[int, bool] = {}
@@ -345,7 +343,6 @@ class WebToolCallStreamFilter:
 
     def feed(self, tool_call_deltas: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Accumulate one chunk's deltas, returning the client-visible frames."""
-        visible: list[dict[str, Any]] = []
         for delta in tool_call_deltas:
             index = delta.get("index", 0)
             call = self._calls.setdefault(
@@ -358,24 +355,31 @@ class WebToolCallStreamFilter:
                 call["name"] += function["name"]
             if function.get("arguments"):
                 call["arguments"] += function["arguments"]
-
-            if index in self._is_builtin:
-                if not self._is_builtin[index]:
-                    visible.append(self._renumber(index, delta))
-                continue
             self._held_frames.setdefault(index, []).append(delta)
-            if function.get("arguments") or not self._config.name_can_grow_into_builtin(
-                call["name"]
+            if index not in self._is_builtin and (
+                function.get("arguments")
+                or not self._config.name_can_grow_into_builtin(call["name"])
             ):
-                visible.extend(self._classify(index))
-        return visible
+                self._is_builtin[index] = (
+                    self._config.kind_for_name(call["name"]) is not None
+                )
+        return self._release()
 
     def flush(self) -> list[dict[str, Any]]:
-        """Release calls whose name no argument delta ever closed."""
-        visible: list[dict[str, Any]] = []
-        for index in sorted(self._held_frames):
-            visible.extend(self._classify(index))
-        return visible
+        """Release calls whose name no argument delta ever closed.
+
+        A name the caller never declared and that is still a prefix of a
+        built-in one is an unfinished internal call, not a client call: it is
+        dropped rather than streamed out truncated.
+        """
+        for index, call in self._calls.items():
+            if index in self._is_builtin:
+                continue
+            name = call["name"]
+            self._is_builtin[index] = name not in self._client_tool_names and (
+                not name or self._config.name_can_grow_into_builtin(name)
+            )
+        return self._release()
 
     def builtin_calls(self) -> list[tuple[str, str, str]]:
         """``(call_id, tool_name, raw_arguments)`` for every built-in call seen."""
@@ -386,24 +390,24 @@ class WebToolCallStreamFilter:
                 self._calls[index]["arguments"],
             )
             for index in sorted(self._calls)
-            if self._is_builtin[index]
+            if self._is_builtin.get(index)
         ]
 
     def has_client_calls(self) -> bool:
-        return not all(self._is_builtin.values())
+        return any(not builtin for builtin in self._is_builtin.values())
 
-    def _classify(self, index: int) -> list[dict[str, Any]]:
-        self._is_builtin[index] = (
-            self._config.kind_for_name(self._calls[index]["name"]) is not None
-        )
-        held = self._held_frames.pop(index, [])
-        if self._is_builtin[index]:
-            return []
-        return [self._renumber(index, delta) for delta in held]
+    def _release(self) -> list[dict[str, Any]]:
+        """Emit held frames up to the first call whose kind is still unknown."""
+        visible: list[dict[str, Any]] = []
+        for index in sorted(self._calls):
+            if index not in self._is_builtin:
+                break
+            held = self._held_frames.pop(index, [])
+            if not self._is_builtin[index]:
+                visible.extend(self._renumber(index, delta) for delta in held)
+        return visible
 
     def _renumber(self, index: int, delta: dict[str, Any]) -> dict[str, Any]:
-        # Client tool calls stay densely numbered from 0 once the built-in
-        # calls between them are dropped.
         if index not in self._client_indices:
             self._client_indices[index] = len(self._client_indices)
         visible = dict(delta)
@@ -511,6 +515,18 @@ def _exception_message(exc: BaseException) -> str:
     return str(exc) or type(exc).__name__
 
 
+def _failure_detail(exc: BaseException) -> str:
+    """The kind of failure, with no vendor text.
+
+    An error body quotes the request, and a page URL can carry credentials or
+    a signed query, so neither belongs in a log line.
+    """
+    detail = type(exc).__name__
+    if isinstance(exc, SearchClientError) and exc.status_code:
+        detail = f"{detail} (HTTP {exc.status_code})"
+    return detail
+
+
 def _classify_backend_error(
     kind: Literal["search", "fetch"], exc: Exception
 ) -> tuple[str, int | None]:
@@ -587,7 +603,7 @@ async def _execute_search(
     except Exception as exc:
         err = f"web_search failed: {_exception_message(exc)}"
         error_code, status_code = _classify_backend_error("search", exc)
-        logger.warning("Web search call %s failed: %r", call_id, exc)
+        logger.warning("Web search call %s failed: %s", call_id, _failure_detail(exc))
         return WebToolExecution(
             call_id=call_id,
             kind="search",
@@ -657,16 +673,18 @@ async def _execute_fetch(
                     error_code="url_not_allowed",
                 )
             # A page the backend could not read carries ``error`` and no text.
+            # The value may be an empty string, which is still a failure.
             page_error = page.get("error")
-            if page_error:
+            if page_error is not None:
+                message = str(page_error) or "Web fetch failed"
                 return WebToolExecution(
                     call_id=call_id,
                     kind="fetch",
                     tool_name=tool_name,
                     arguments={"url": url},
-                    formatted_output=f"web_fetch failed: {page_error}",
+                    formatted_output=f"web_fetch failed: {message}",
                     url=url,
-                    error=str(page_error),
+                    error=message,
                     error_code="url_not_accessible",
                 )
             if page.get("text"):
@@ -686,7 +704,7 @@ async def _execute_fetch(
     except Exception as exc:
         err = f"web_fetch failed: {_exception_message(exc)}"
         error_code, status_code = _classify_backend_error("fetch", exc)
-        logger.warning("Web fetch call %s failed: %r", call_id, exc)
+        logger.warning("Web fetch call %s failed: %s", call_id, _failure_detail(exc))
         return WebToolExecution(
             call_id=call_id,
             kind="fetch",
@@ -752,7 +770,7 @@ async def execute_web_tool_calls(
         if kind is None:
             raise ValueError(f"Tool {tool_name!r} is not an enabled built-in web tool")
         if budget is not None:
-            limit_err = budget.limit_error(kind, config)
+            limit_err = budget.limit_error(config)
             if limit_err is not None:
                 results[idx] = WebToolExecution(
                     call_id=call_id,
@@ -764,7 +782,7 @@ async def execute_web_tool_calls(
                     error_code="max_uses_exceeded",
                 )
                 continue
-            budget.consume(kind)
+            budget.consume()
         pending_slots.append((idx, call_id, tool_name, raw_args))
 
     if pending_slots:

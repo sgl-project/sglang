@@ -496,10 +496,13 @@ async def lifespan(fast_api_app: FastAPI):
         # Start the HTTP server
         yield
     finally:
-        if tool_server is not None and hasattr(tool_server, "aclose"):
-            await tool_server.aclose()
-        if web_search_backend is not None:
-            await web_search_backend.close()
+        try:
+            if tool_server is not None and hasattr(tool_server, "aclose"):
+                await tool_server.aclose()
+        finally:
+            # One client's close must not leave the other's socket open.
+            if web_search_backend is not None:
+                await web_search_backend.close()
         if warmup_thread is not None:
             warmup_thread.join()
         if metrics_renderer is not None:
