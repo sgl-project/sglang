@@ -31,6 +31,7 @@ class LowConfidence(DeviceStepAlgorithm):
         prompt_mask = forward_batch.dllm_prompt_mask
         if prompt_mask is not None:
             block_mask_index = torch.where(prompt_mask, False, block_mask_index)
+        done = block_mask_index.sum(dim=1) == 0
 
         x = torch.argmax(logits, dim=-1)
         probs = torch.nn.functional.softmax(logits, dim=-1)
@@ -40,8 +41,9 @@ class LowConfidence(DeviceStepAlgorithm):
         transfer_index = confidence > self.threshold
         has_transfer = transfer_index.sum(dim=1) > 0
         top1_indices = torch.argmax(confidence, dim=1)
-        top1_mask = torch.zeros_like(transfer_index, dtype=torch.bool)
-        top1_mask.scatter_(1, top1_indices.unsqueeze(1), True)
+        top1_mask = torch.arange(self.block_size, device=confidence.device) == (
+            top1_indices.unsqueeze(1)
+        )
         transfer_index = torch.where(
             has_transfer.unsqueeze(-1), transfer_index, top1_mask
         )
@@ -51,7 +53,7 @@ class LowConfidence(DeviceStepAlgorithm):
         # In-place to preserve the input_ids tensor identity (CUDA graph safe).
         forward_batch.input_ids.copy_(new_input_ids.view(-1))
 
-        return ~block_mask_index.any(dim=1)
+        return done
 
 
 Algorithm = LowConfidence

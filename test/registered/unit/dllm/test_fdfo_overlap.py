@@ -200,6 +200,48 @@ class TestFdfoOverlap(CustomTestCase):
         self.consume(self.launch([other]))
         self.assertEqual(list(other.output_ids), [7, 7, 7])
 
+    def test_fdfo_commits_only_after_forward_on_final_tokens(self):
+        algo = self.worker.dllm_algorithm
+        batch = SimpleNamespace(
+            batch_size=1, input_ids=torch.tensor([2, 15, 15, 15]), dllm_prompt_mask=None
+        )
+        runner = self.worker.model_runner
+        logits = torch.zeros(4, 16)
+        logits[:, 1] = 20
+        runner.forward.return_value = SimpleNamespace(
+            logits_output=SimpleNamespace(full_logits=logits),
+            can_run_graph=False,
+        )
+
+        _, rows, accepted, states, _ = algo.run(runner, batch)
+        self.assertEqual(rows, [[2, 1, 1, 1]])
+        self.assertEqual(accepted, [0])
+        _, rows, accepted, _, _ = algo.run(runner, batch, states)
+        self.assertEqual(rows, [[2, 1, 1, 1]])
+        self.assertEqual(accepted, [4])
+        self.assertEqual(runner.forward.call_count, 2)
+
+    def test_step_falls_back_to_highest_confidence_position(self):
+        algo = LowConfidence(
+            DllmConfig("LowConfidence", {"threshold": 0.5}, 4, 0, 2, True)
+        )
+        input_ids = torch.tensor([[0, 0, 3, 4], [1, 2, 3, 4]], dtype=torch.int64)
+        logits = torch.zeros((2, 4, 6))
+        # Both masked positions stay under the 0.5 threshold. Position 1 is higher.
+        logits[0, 0, 1] = 0.2
+        logits[0, 1, 2] = 0.4
+        batch = SimpleNamespace(
+            batch_size=2, input_ids=input_ids.clone().reshape(-1), dllm_prompt_mask=None
+        )
+
+        done = algo.step_device(batch, logits.reshape(-1, 6), {})
+
+        self.assertEqual(done.dtype, torch.bool)
+        self.assertEqual(done.tolist(), [False, True])
+        self.assertEqual(
+            batch.input_ids.view(2, 4).tolist(), [[0, 2, 3, 4], [1, 2, 3, 4]]
+        )
+
     def test_joint_device_step_also_runs_without_overlap(self):
         # With an edit budget of one, changing logits on the third forward
         # must leave the second forward's tokens intact in both host loops.
