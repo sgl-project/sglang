@@ -708,6 +708,8 @@ def test_failed_device_move_points_back_at_original_tensors(
     since readiness checks read one tensor and would take a split module for loaded."""
     device = _test_device(device_name)
     monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    # GB10 and Jetson take the shared-pool path, which marks instead of pointing back
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
     module = _partially_movable_module()
     refs = _tensor_refs(module)
     use = ComponentUse("TextEncodingStage", "text_encoder")
@@ -738,6 +740,7 @@ def test_warmup_preload_after_partial_device_oom_loads_the_whole_module(
     """After a partial OOM, the warmup preload and the next use must load every tensor."""
     device = torch.device("meta")
     monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
     module = _partially_movable_module()
     use = ComponentUse(
         "TextEncodingStage", "text_encoder", preferred_ready_after_request=True
@@ -976,12 +979,10 @@ def test_failed_cast_of_a_module_keeping_a_host_buffer_is_marked(monkeypatch):
     assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
 
 
-@pytest.mark.skipif(
-    torch.accelerator.current_accelerator() is None, reason="requires an accelerator"
-)
-def test_same_device_treats_a_missing_index_as_the_current_device():
+def test_same_device_treats_a_missing_index_as_the_current_device(monkeypatch):
     """The MPS platform names its device without an index while tensors on it report
     mps:0; telling them apart makes the rollback hold tensors cast on the device."""
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     same_device = residency_strategies._same_device
     assert same_device(torch.device("mps"), torch.device("mps", 0))
     assert same_device(torch.device("mps", 0), torch.device("mps"))
@@ -1035,6 +1036,7 @@ def test_failed_device_move_copies_swapped_parameters_back_to_the_host(monkeypat
     else:
         device = torch.device("mps", 0)
     monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
     from torch.testing._internal.two_tensor import TwoTensor
 
     module = _partially_movable_module()
@@ -1089,6 +1091,8 @@ def test_failed_prefetch_waits_for_its_stream_before_dropping_device_copies(
     )
     monkeypatch.setattr(torch, "get_device_module", lambda *args: device_module)
     strategy = ComponentOffloadStrategy()
+    # an event left by an earlier prefetch no longer describes this load
+    strategy._ready_events["text_encoder"] = Mock()
 
     with pytest.raises(torch.OutOfMemoryError):
         strategy.prefetch_for_use(
