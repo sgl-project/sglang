@@ -140,8 +140,9 @@ _NONBITWISE_KINDS = ("cl", "warp")
 _NONBITWISE_REL_L2_MAX = 1e-3
 # FlashInfer 0.7.2's dense_bf16_gemm_sm100_splitk.py with FlashInfer #7443's hand-off fix, vendored as
 # kernels/ops/gemm/dense_bf16_gemm_sm100_splitk.py (0.7.2's tiles, K slices and reduction order, so 0.7.2's bits): the
-# "cl" routes call into its compile path, so they are installed only against that exact source.
-_FI_SPLITK_SHA256 = "f00c89b75ade23d868f9fd11fef2bb5b7c8deee72e61fa27e78bd0c390fb75d3"
+# "cl" routes call into its compile path, so they are installed only against that exact source. SKEW1: + the
+# SGLANG_Q38_SPLITK_EARLY_TRIGGER option (off: same code as f00c89b7...; on: PDL trigger moved, same tiles and bits).
+_FI_SPLITK_SHA256 = "5a365b9db25cc7a33a584f54e3e53e2def644af8115cc0c6c7fa6a4148f03f46"
 
 _routes: Optional[dict] = None
 _fi = None  # (FlashInfer split-K module, CUstream constructor)
@@ -326,7 +327,8 @@ def _cluster_out(
     fi_splitk, stream_ctor = _fi
     mma_m, mma_n, split_k, stages, cta_k = tactic
     tensors = fi_splitk._to_cute_swap(x_2d, weight.T, out, None)
-    key = (x_2d.get_device(), x_2d.dtype, tactic, tensors[4])
+    early = fi_splitk.splitk_early_trigger()
+    key = (x_2d.get_device(), x_2d.dtype, tactic, tensors[4], early)
     compiled = _compiled.get(key)
     if compiled is None:
         fi_tactic = fi_splitk.SplitKTactic(mma_m, mma_n, split_k, stages)
@@ -338,11 +340,12 @@ def _cluster_out(
                 use_pdl=True,
                 has_bias=False,
                 leading_dims=tensors[4],
+                early_trigger=early,
             )
         else:
             # The kernel body reads only self.cta_k; FlashInfer's _CTA_K is host-side validation.
             kernel = fi_splitk.SplitKDenseGemmKernel(
-                tactic=fi_tactic, use_pdl=True, has_bias=False
+                tactic=fi_tactic, use_pdl=True, has_bias=False, early_trigger=early
             )
             kernel.cta_k = cta_k
             with torch.cuda.device(x_2d.device):

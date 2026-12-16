@@ -127,6 +127,9 @@ KEYS = {
     # LLGF1 HC real smem (llgf1/ovl dense_bf16_gemm_sm100_splitk_epilogue.py): _get_compiled_splitk_kernel reads it per
     # call; HC down/up launch with the smem they allocate instead of the whole SM (same code and bits)
     "SGLANG_Q38_HC_REAL_SMEM": [],
+    # SKEW1 split-K PDL trigger before the weight TMA loop (dense_bf16_gemm_sm100_splitk{,_epilogue}.py,
+    # sm107_bf16_smallm._cluster_out): read per call, part of every compile-cache key on those paths
+    "SGLANG_Q38_SPLITK_EARLY_TRIGGER": [],
     # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
     "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],
     "SGLANG_Q38_MTP_FC_ROUTE": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_FC_ROUTE", _b())],

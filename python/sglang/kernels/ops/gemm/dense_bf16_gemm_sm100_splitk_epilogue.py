@@ -365,8 +365,10 @@ class SplitKDenseGemmKernel:
         epilogue_mode: str = "none",
         epilogue_scale: float = 1.0,
         epilogue_group: int = 1,
+        early_trigger: bool = False,
     ) -> None:
         self.acc_dtype = cutlass.Float32
+        self.early_trigger = early_trigger
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
         self.cta_k = _CTA_K
@@ -669,6 +671,10 @@ class SplitKDenseGemmKernel:
         stages = self.num_ab_stage
         if cutlass.const_expr(not is_a and self.use_pdl):
             cute.arch.griddepcontrol_wait()
+        # SKEW1: release dependents before the weight loop, which blocks on bar_empty once k tiles exceed the stages
+        # (i.e. on the activations). Scheduling only: dependents still griddepcontrol.wait for this grid's completion.
+        if cutlass.const_expr(is_a and self.use_pdl and self.early_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
 
         empty_phase = cutlass.Int32(1)
         for k_tile in cutlass.range(k_tile_count, unroll=1):
@@ -693,7 +699,7 @@ class SplitKDenseGemmKernel:
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
 
-        if cutlass.const_expr(is_a and self.use_pdl):
+        if cutlass.const_expr(is_a and self.use_pdl and not self.early_trigger):
             cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(not is_a and self.has_bias):
             cute.arch.mbarrier_arrive(bar_tma_epilog)
@@ -1126,6 +1132,11 @@ def _to_cute_swap(a, b, out, bias):
 _SPLITK_COMPILE_CACHE: dict = {}
 
 
+def splitk_early_trigger() -> bool:
+    # SKEW1 SGLANG_Q38_SPLITK_EARLY_TRIGGER, read per call (q38_ab key); compile-cache key in both split-K files.
+    return os.environ.get("SGLANG_Q38_SPLITK_EARLY_TRIGGER", "0") == "1"
+
+
 def _get_compiled_splitk_kernel(
     dtype,
     tactic: SplitKTactic,
@@ -1139,8 +1150,10 @@ def _get_compiled_splitk_kernel(
     # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
     # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
     real_smem = os.environ.get("SGLANG_Q38_HC_REAL_SMEM", "0") == "1"
+    early_trigger = splitk_early_trigger()
     key = (
         real_smem,
+        early_trigger,
         dtype,
         tactic,
         use_pdl,
@@ -1166,6 +1179,7 @@ def _get_compiled_splitk_kernel(
         epilogue_mode=epilogue_mode,
         epilogue_scale=epilogue_scale,
         epilogue_group=epilogue_group,
+        early_trigger=early_trigger,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
