@@ -58,6 +58,29 @@ from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
 
 
+class TestDraftRingLayout(CustomTestCase):
+    def test_wrapped_rows_and_page_table_reuse(self):
+        from sglang.srt.hardware_backend.npu.dsv4.ring_layout import (
+            RingPageTableCache,
+            ring_req_positions,
+            ring_row_loc,
+        )
+
+        req = torch.tensor([2, 1])
+        slots, pos = ring_req_positions(req, torch.tensor([7, 8, 15, 16]))
+        self.assertEqual(ring_row_loc(slots, pos, 8).tolist(), [23, 16, 15, 8])
+
+        cache = RingPageTableCache()
+        table = cache.table(req_pool_indices=req, ring_pages=2, logical_pages=4)
+        self.assertEqual(table.tolist(), [[4, 5, 4, 5], [2, 3, 2, 3]])
+        # A smaller replay bucket must not expose stale columns or slot IDs.
+        smaller = cache.table(
+            req_pool_indices=req.flip(0), ring_pages=2, logical_pages=2
+        )
+        self.assertEqual(smaller.data_ptr(), table.data_ptr())
+        self.assertEqual(smaller.tolist(), [[2, 3], [4, 5]])
+
+
 class _Ds41Stub(ModuleType):
     """Stand-in for the entry points ``_ds41_ops`` returns.
 
@@ -94,15 +117,21 @@ class _Ds41Stub(ModuleType):
 DS41 = _Ds41Stub()
 # Keep the real resolver for routing tests; other tests use CPU metadata stubs.
 _real_ds41_ops = dsv4_backend._ds41_ops
-dsv4_backend._ds41_ops = lambda: DS41
 
 
 def setUpModule():
-    # DS41 mocks the packed A5 ABI, regardless of the machine collecting the suite.
+    # Only this module exercises the packed A5 ABI. Restore the original
+    # operators and architecture probes before collecting other NPU tests.
+    unittest.enterModuleContext(patch.object(dsv4_backend, "_ds41_ops", lambda: DS41))
     for module in (dsv4_backend, dsv4_memory_pool):
         unittest.enterModuleContext(
             patch.object(module, "is_npu_arch35", return_value=True)
         )
+
+
+def tearDownModule():
+    # pytest runs the module hooks without unittest's cleanup phase.
+    unittest.doModuleCleanups()
 
 
 def _low_ratio_backend(*, ratios=(1, 2), window=128):
