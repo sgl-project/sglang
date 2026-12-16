@@ -126,6 +126,9 @@ KEYS = {
     "SGLANG_Q38_FP8DD": [(_FD, "DD", _b())],
     "SGLANG_Q38_FP8DD_OPS": [(_FD, "DD_OPS", lambda v: frozenset(("gdn_in,qsa_in" if v is None else v).split(",")))],
     "Q38_GDN_INPROJ_CONV": [],
+    # LLK3 I1b extend-boundary fold: run_once reads _EXTEND_FOLD at each capture (0 native argmax, 1 fold, 2 + BF16 logits)
+    "SGLANG_Q38_EXTEND_FOLD": [("sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner", "_EXTEND_FOLD",
+                                lambda v: int(v or 0))],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

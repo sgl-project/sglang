@@ -75,6 +75,10 @@ if _SPEC_GLUE:
     from sglang.kernels.ops.memory import spec_glue
 logger = logging.getLogger(__name__)
 _Q38C_EXTEND_TOP1_GRAPH = os.environ.get("SGLANG_Q38C_EXTEND_TOP1_GRAPH", "0") == "1"
+# LLK3 I1b (q38_ab key, read at each capture): 1 = the full-input tail takes the split partial argmax and
+# _publish finalizes it (no torch argmax); 2 = also keep the head's BF16 logits (no FP32 widening copy).
+_EXTEND_FOLD = int(os.environ.get("SGLANG_Q38_EXTEND_FOLD", "0") or 0)
+_EXTEND_FOLD_LOGGED: set = set()
 _EH_STATS = [0, 0]  # SGLANG_Q38_EAGER_EH: rounds whose own hidden copy was skipped / still made
 # the inputs the post-verify graph writes in place (SGLANG_PERFLL_RS_D1) stay out of the shared pool
 _PRIVATE_INPUTS = frozenset({"select_index"}) | (
@@ -518,10 +522,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         full_frames = tuple(getattr(draft_graph, "_q38_full_frames", {}).values()) if bs == 1 and not served else ()
         forward_batch._q38_full_tail = bool(full_frames)
         full_topki = torch.empty((1, 1), dtype=torch.int64, device=input_ids.device) if full_frames else None
+        fold_partials = None
         if full_frames:
             key = self._make_graph_key(bs, attention_variant=attention_variant)
             self._q38_full_tails[key] = full_frames
             self._q38_full_tail_tokens[key] = full_topki
+            from sglang.kernels.ops.speculative.topk1 import _DRAFT_TOPK1_BLOCK
+
+            splits = -(-full_frames[0].weight.shape[0] // _DRAFT_TOPK1_BLOCK)
+            fold_partials = (
+                torch.empty((1, splits), dtype=torch.float32, device=input_ids.device),
+                torch.empty((1, splits), dtype=torch.int32, device=input_ids.device),
+            )
         graph_top1 = None
         if (
             _Q38C_EXTEND_TOP1_GRAPH
@@ -560,12 +572,15 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
             output_cache_loc_backup = forward_batch.out_cache_loc
             hidden_states_backup = forward_batch.spec_info.hidden_states
+            fold = _EXTEND_FOLD if full_frames else 0
+            forward_batch._q38_extend_bf16 = fold >= 2
 
             ret = self.model_runner.model.forward(
                 forward_batch.input_ids,
                 forward_batch.positions,
                 forward_batch,
             )
+            forward_batch._q38_extend_bf16 = False
 
             # SGLANG_Q38_HEAD_SHARD: the argmax is already reduced to ids
             head_shard_ids = ret.next_token_topk_ids
@@ -579,8 +594,20 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             if full_frames:
                 from sglang.kernels.ops.speculative.draft_full_inputs import publish
 
+                partials = None
                 if head_shard_ids is not None:
                     full_topki.copy_(head_shard_ids[:, :1])
+                elif fold:
+                    from sglang.kernels.ops.speculative.draft_full_inputs import (
+                        extend_partial_argmax,
+                    )
+
+                    partials = extend_partial_argmax(ret.next_token_logits, *fold_partials)
+                    tag = (fold, str(ret.next_token_logits.dtype))
+                    if tag not in _EXTEND_FOLD_LOGGED:
+                        _EXTEND_FOLD_LOGGED.add(tag)
+                        logger.info("LLK3_EXTEND_FOLD engaged mode=%d logits=%s splits=%d",
+                                    fold, tag[1], fold_partials[0].shape[1])
                 else:
                     torch.argmax(
                         ret.next_token_logits, dim=-1, keepdim=True, out=full_topki
@@ -590,7 +617,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                         frame, token=full_topki, hidden=ret.hidden_states,
                         seed=forward_batch.spec_info.dsa_seed_topk_capture,
                         source=draft_graph.buffers, select=forward_batch.spec_info.select_index,
-                        request_slots=forward_batch.req_pool_indices,
+                        request_slots=forward_batch.req_pool_indices, partials=partials,
                     )
                 ret.hidden_states = full_frames[0].buffers.hidden_states[:1]
             forward_batch.out_cache_loc = output_cache_loc_backup
