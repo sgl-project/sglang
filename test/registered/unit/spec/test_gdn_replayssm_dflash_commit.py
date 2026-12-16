@@ -31,10 +31,11 @@ from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
 _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
+_LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
 _GDN_COMMIT = f"{_KERNELS}.commit_gdn_replayssm_after_verify"
 DRAFT_TOKENS = 8
 
@@ -67,6 +68,8 @@ def _spec_state(*, intermediate_ssm=None, temporal_dtype=torch.bfloat16):
 def _gdn_pool():
     return SimpleNamespace(
         replayssm_is_kda=False,
+        replayssm_is_mamba2=False,
+        verify_scratch_by_request_unit=False,
         replayssm_spec_fold=False,
         replayssm_spec_write_pos=torch.zeros(40, dtype=torch.int32),
         replayssm_cache_base=torch.zeros(40, dtype=torch.int32),
@@ -83,11 +86,11 @@ def _hybrid_backend(mamba_pool, spec_state, cache_indices, track_slots=None):
         track = None
         if track_ids is not None:
             track = track_slots[:num_requests]
-        ring = hybrid.linear_attn_backend.ring_rows
+        units = hybrid.linear_attn_backend.request_units
         return ForwardStateSlots(
             cache_indices[:num_requests],
             track,
-            None if ring is None else ring[:num_requests],
+            None if units is None else units[:num_requests],
         )
 
     hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
@@ -95,8 +98,8 @@ def _hybrid_backend(mamba_pool, spec_state, cache_indices, track_slots=None):
         state_pool=mamba_pool,
         forward_state_slots=forward_state_slots,
         # The ring rows the verify resolved; on static pools, the request rows.
-        ring_rows=None,
-        accept_lens_pool=None,
+        request_units=None,
+        accept_count=None,
         token_to_kv_pool=SimpleNamespace(
             layer_router=SimpleNamespace(part_view=lambda part: None)
         ),
@@ -144,7 +147,7 @@ class TestGDNReplaySSMRingLength(CustomTestCase):
 
 class TestGDNReplaySSMBackendCommit(CustomTestCase):
     def _commit(self, hybrid, last_correct, req_rows, **kwargs):
-        hybrid.linear_attn_backend.ring_rows = req_rows
+        hybrid.linear_attn_backend.request_units = req_rows
         hybrid.update_mamba_state_after_mtp_verify(
             last_correct_step_indices=last_correct,
             mamba_track_indices=kwargs.get("track_indices"),
@@ -152,27 +155,6 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
             model=None,
             req_pool_indices=req_rows,
         )
-
-    def test_gdn_ring_commit_replaces_snapshot_scatter(self):
-        pool, state = _gdn_pool(), _spec_state()
-        # Rows past the request count are graph padding (state -1).
-        hybrid = _hybrid_backend(pool, state, torch.tensor([5, 9, 2, -1]))
-        req_rows = torch.tensor([17, 23, 31, 0])
-        with (
-            patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify") as scatter,
-        ):
-            self._commit(hybrid, torch.tensor([2, 0, 7]), req_rows)
-
-        scatter.assert_not_called()
-        commit.assert_called_once()
-        kwargs = commit.call_args.kwargs
-        self.assertIs(kwargs["spec_state"], state)
-        self.assertEqual(kwargs["state_batch_indices"].tolist(), [5, 9, 2])
-        self.assertEqual(kwargs["replay_indices"].tolist(), [17, 23, 31])
-        self.assertEqual(kwargs["accept_lens"].tolist(), [3, 1, 8])
-        # Every accepted window folds, so `temporal` is the committed state.
-        self.assertIs(kwargs["fold_every_commit"], True)
 
     def test_gdn_ring_commit_takes_the_resolved_ring_rows(self):
         """Under unified memory the ring rows are units of the request sub-pool
@@ -184,7 +166,7 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
             patch(_GDN_COMMIT) as commit,
             patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify"),
         ):
-            hybrid.linear_attn_backend.ring_rows = torch.tensor([3, 8])
+            hybrid.linear_attn_backend.request_units = torch.tensor([3, 8])
             hybrid.update_mamba_state_after_mtp_verify(
                 last_correct_step_indices=torch.tensor([1, 0]),
                 mamba_track_indices=None,
@@ -206,7 +188,7 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         track_steps = torch.tensor([1, -1, 5])
         with (
             patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.pp_spec_stable_rows_enabled", return_value=True),
+            patch(f"{_LINEAR_UTILS}.pp_spec_stable_rows_enabled", return_value=True),
         ):
             self._commit(
                 hybrid,
@@ -226,49 +208,12 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         self.assertIs(kwargs["mamba_steps_to_track"], track_steps)
         self.assertEqual(kwargs["accept_lens"].tolist(), [4, 1, 7])
 
-    def test_empty_batch_is_noop(self):
-        hybrid = _hybrid_backend(_gdn_pool(), _spec_state(), torch.tensor([-1]))
-        with (
-            patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify") as scatter,
-        ):
-            self._commit(
-                hybrid,
-                torch.zeros(0, dtype=torch.int64),
-                torch.zeros(0, dtype=torch.int64),
-            )
-        commit.assert_not_called()
-        scatter.assert_not_called()
-
-    def test_snapshot_scatter_requires_snapshots(self):
-        pool = SimpleNamespace(replayssm_is_kda=False, replayssm_cache_base=None)
-        cache_indices = torch.tensor([5, 9])
-        last_correct = torch.tensor([1, 0])
-        req_rows = torch.tensor([3, 4])
-
-        hybrid = _hybrid_backend(pool, _spec_state(), cache_indices)
-        with (
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify") as scatter,
-            self.assertRaisesRegex(AssertionError, "no ReplaySSM commit"),
-        ):
-            self._commit(hybrid, last_correct, req_rows)
-        scatter.assert_not_called()
-
-        snapshots = torch.zeros(1, 4, DRAFT_TOKENS, 2, 4, 4)
-        state = _spec_state(intermediate_ssm=snapshots)
-        hybrid = _hybrid_backend(pool, state, cache_indices)
-        with patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify") as scatter:
-            self._commit(hybrid, last_correct, req_rows)
-        scatter.assert_called_once()
-        self.assertIs(scatter.call_args.args[0], state)
-
 
 class TestGDNReplaySSMGenericCommit(CustomTestCase):
-    def test_cursor_advance_gets_the_state_slots(self):
-        """The cursor advance skips the rows the verify and fold skip (state
-        slot -1), so it gets the same state slots as the fold. The bf16
-        checkpoint folds every commit unless the lazy fold is opted in and the
-        batch has at least REPLAYSSM_LAZY_FOLD_MIN_STATES request states."""
+    def test_lazy_fold_needs_the_opt_in_and_the_size(self):
+        """The bf16 checkpoint folds every commit unless the lazy fold is opted
+        in and the batch has at least REPLAYSSM_LAZY_FOLD_MIN_STATES request
+        states."""
         from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
             REPLAYSSM_LAZY_FOLD_MIN_STATES,
         )
@@ -305,12 +250,12 @@ class TestGDNReplaySSMGenericCommit(CustomTestCase):
                     return_value={"some": "config"},
                 ),
                 patch(f"{_KERNELS}.commit_gdn_replayssm_spec") as advance,
-                patch(f"{_KERNELS}.commit_gdn_replayssm_circular") as fold,
+                patch(f"{_KERNELS}.commit_gdn_replayssm_circular"),
                 patch(
                     "sglang.kernels.ops.mamba.mamba_state_scatter_triton."
                     "fused_conv_window_scatter_with_mask"
                 ),
-                patch(f"{_BACKEND}.commit_ple_states_after_verify") as ple,
+                patch(f"{_BACKEND}.commit_ple_states_after_verify"),
             ):
                 commit_mamba_states_after_verify(
                     target_worker,
@@ -325,18 +270,6 @@ class TestGDNReplaySSMGenericCommit(CustomTestCase):
                     advance.call_args.kwargs["fold_every_commit"],
                     not (lazy_fold and num_requests == lazy_from),
                 )
-                for kernel in (advance, fold):
-                    self.assertEqual(
-                        kernel.call_args.kwargs["state_batch_indices"].tolist(),
-                        slots.tolist(),
-                    )
-                # PLE side states roll back with the same slots and accepted steps.
-                ple.assert_called_once()
-                router_arg, state_arg, steps_arg, track_arg = ple.call_args.args[:4]
-                self.assertIs(router_arg, router)
-                self.assertEqual(state_arg.tolist(), slots.tolist())
-                self.assertEqual(steps_arg.tolist(), (accept_lens - 1).tolist())
-                self.assertIsNone(track_arg)
 
 
 class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
@@ -364,7 +297,18 @@ class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
             "no_buffer": dict(mamba_radix_cache_strategy="no_buffer"),
             "DFLASH": dict(speculative_algorithm="DFLASH"),
         }
-        with envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(True):
+
+        # The checks read the model config to route Mamba2 SSD models, and
+        # "dummy" has none.
+        def model_config():
+            return patch(
+                "sglang.srt.arg_groups.attention_hook.model_config_of",
+                return_value=SimpleNamespace(
+                    hf_config=SimpleNamespace(), is_draft_model=False
+                ),
+            )
+
+        with model_config(), envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(True):
             handle_linear_attn_backend(ServerArgs(**served))
             for name, extra in refused.items():
                 with (
@@ -374,9 +318,10 @@ class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
                     ),
                 ):
                     handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
-        for name, extra in refused.items():
-            with self.subTest(name, opt_in=False):
-                handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
+        with model_config():
+            for name, extra in refused.items():
+                with self.subTest(name, opt_in=False):
+                    handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):

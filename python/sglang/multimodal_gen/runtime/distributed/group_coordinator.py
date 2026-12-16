@@ -30,7 +30,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import (
     init_logger,
     suppress_stdout,
 )
-from sglang.srt.utils import is_shm_available
+from sglang.srt.utils import is_gfx1250_supported, is_shm_available
 from sglang.srt.utils.custom_op import register_custom_op
 
 logger = init_logger(__name__)
@@ -43,6 +43,13 @@ TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 # the tuned CUDA kernel instead of falling back to NCCL at the default 16 MiB
 # workspace limit.
 _DIFFUSION_CUSTOM_AR_MAX_SIZE = 32 * 1024 * 1024
+
+
+def _requires_custom_all_reduce_v2() -> bool:
+    # The legacy ROCm custom all-reduce returns wrong sums on gfx1250 (MI450),
+    # which corrupts TP text-encoder outputs. v2 is the one tuned and validated
+    # there, so gfx1250 takes it without the ROCm opt-in.
+    return current_platform.is_rocm() and is_gfx1250_supported()
 
 
 _group_name_counter: dict[str, int] = {}
@@ -203,12 +210,16 @@ class GroupCoordinator:
         self.device_group = None
         self.cpu_group = None
 
+        global_world_size = torch.distributed.get_world_size()
         for ranks in group_ranks:
             device_group = new_device_group(ranks, torch_distributed_backend)
-            # a group with `gloo` backend, to allow direct coordination between
-            # processes through the CPU.
-            with suppress_stdout():
-                cpu_group = torch.distributed.new_group(ranks, backend="gloo")
+            # In a one-rank world the device group already uses Gloo and has no
+            # concurrent peer traffic to isolate from CPU collectives.
+            if global_world_size == 1:
+                cpu_group = device_group
+            else:
+                with suppress_stdout():
+                    cpu_group = torch.distributed.new_group(ranks, backend="gloo")
             if self.rank in ranks:
                 self.ranks = ranks
                 self.world_size = len(ranks)
@@ -221,7 +232,6 @@ class GroupCoordinator:
 
         self.device = get_local_torch_device()
         self.shm_handle = None
-        global_world_size = torch.distributed.get_world_size()
         local_size = int(os.environ.get("LOCAL_SIZE", "0"))
         self.is_single_node = local_size > 0 and global_world_size == local_size
         if (
@@ -282,6 +292,25 @@ class GroupCoordinator:
             )
             if custom_allreduce_cls is CustomAllReduceV2:
                 custom_allreduce_kwargs["max_size"] = _DIFFUSION_CUSTOM_AR_MAX_SIZE
+        elif _requires_custom_all_reduce_v2():
+            from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+                CustomAllReduceV2,
+                can_use_custom_all_reduce_v2,
+            )
+
+            if not can_use_custom_all_reduce_v2(
+                group=self.cpu_group, device=self.device
+            ):
+                # Never the legacy class here: the group reduces over RCCL.
+                logger.warning(
+                    "%s: CustomAllReduceV2 is unavailable on this gfx1250 group; "
+                    "reducing over RCCL",
+                    self.unique_name,
+                )
+                return
+            # No max_size: the gfx1250 table sizes its own workspaces and
+            # covers the large diffusion tensors with ring_simple.
+            custom_allreduce_cls = CustomAllReduceV2
         else:
             # Preserve the existing ROCm and MUSA implementation selection.
             from sglang.srt.distributed.device_communicators.custom_all_reduce import (
@@ -291,6 +320,11 @@ class GroupCoordinator:
             custom_allreduce_cls = CustomAllreduce
 
         self.srt_custom_allreduce = custom_allreduce_cls(**custom_allreduce_kwargs)
+        logger.info(
+            "%s: custom all-reduce %s",
+            self.unique_name,
+            type(self.srt_custom_allreduce).__name__,
+        )
 
     @property
     def first_rank(self):
@@ -849,7 +883,8 @@ class GroupCoordinator:
         secretly created GPU tensors. It is easy to mess up the current
         device. Use the CPU group instead.
         """
-        torch.distributed.barrier(group=self.cpu_group)
+        if self.world_size > 1:
+            torch.distributed.barrier(group=self.cpu_group)
 
     def send(self, tensor: torch.Tensor, dst: Optional[int] = None) -> None:
         """Send a tensor to the destination rank."""
@@ -882,10 +917,9 @@ class GroupCoordinator:
     def destroy(self) -> None:
         if self.device_group is not None:
             torch.distributed.destroy_process_group(self.device_group)
-            self.device_group = None
-        if self.cpu_group is not None:
+        if self.cpu_group is not None and self.cpu_group is not self.device_group:
             torch.distributed.destroy_process_group(self.cpu_group)
-            self.cpu_group = None
+        self.device_group = self.cpu_group = None
         if self.device_communicator is not None:
             self.device_communicator.destroy()
         if self.srt_custom_allreduce is not None:
