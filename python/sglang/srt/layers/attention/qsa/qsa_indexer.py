@@ -197,7 +197,9 @@ def _log_decode_path_once(path: str, rows: int) -> None:
         return
     _DECODE_PATH_LOGGED.add(path)
     name = {"mk_score": "SGLANG_Q38C_MK_QSA (score megakernel)",
-            "split_topk": "SGLANG_QSA_SPLIT_TOPK (split top-k)"}[path]
+            "split_topk": "SGLANG_QSA_SPLIT_TOPK (split top-k)",
+            "score_pdl_verify": "SGLANG_QSA_SCORE_PDL (score_pdl_verify)",
+            "score_pdl": "SGLANG_QSA_SCORE_PDL (score_pdl)"}[path]
     logger.info("QSA decode path engaged: %s, rows=%d", name, rows)
 
 
