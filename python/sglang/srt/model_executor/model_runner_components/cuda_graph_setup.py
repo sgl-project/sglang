@@ -96,6 +96,9 @@ def has_standard_gqa_for_all_local_layers(
     return attention_layer_count >= end_layer - start_layer
 
 
+# Matches models that list the layer indices with neither attention nor MoE
+# (dense MLP-only layers), so the hybrid prefill graph check does not treat
+# them as missing handlers.
 @runtime_checkable
 class _DeclaresDenseGraphLayers(Protocol):
     hybrid_prefill_graph_dense_layers: frozenset[int]
