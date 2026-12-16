@@ -22,6 +22,10 @@ tables, monotonic query offsets and cache writes. Long D64 queries with GQA
 ratio 8 load several pages per compute tile through indexed views of the same
 shared allocation; this requires `local_reinterpret` support.
 
+Batch sizes and page-table strides can vary within a compiled launch
+configuration. Triton compiles on first use of a new tile or split
+configuration, and a changed KV pool size creates a new specialization.
+
 ## SGLang integration
 
 Select `--attention-backend tlx` to run the AITER backend's unified-attention
@@ -30,12 +34,20 @@ implementation. The adapter inherits AITER's cache writes, metadata
 construction and graph lifecycle. Calls outside the kernel's contract, such as
 attention softcapping, delegate to AITER with a one-time warning.
 
-`SGLANG_TLX_PHASES` selects the attention phases that run on uTLX; AITER runs
-the rest. The phases are `decode` (decode and speculative verification),
+`SGLANG_TLX_PHASES` selects the phases eligible to run on uTLX. The phases
+are `decode` (decode and speculative verification),
 `prefill_window` (sliding-window prefill), `prefill_short` and `prefill_long`
 (full-attention prefill below and from 1024 query tokens). The default,
 `decode,prefill_window,prefill_short`, keeps long full-attention prefill on
-AITER, whose kernel is faster there on gfx1250.
+AITER, which was faster at the measured Muse Spark TP8 shapes on gfx1250.
+
+The adapter enables AITER's unified-attention path even on models without a
+sliding-window KV pool. Excluded phases and unsupported calls that reach
+unified dispatch run AITER's Triton unified kernel. Inherited AITER fast
+paths can also serve excluded phases. An empty `SGLANG_TLX_PHASES` disables
+uTLX dispatch while retaining unified-attention routing. Plain
+`--attention-backend aiter` can select CK batch prefill and paged-ragged
+decode on dense models.
 
 The backend needs `--page-size` 16, 64 or 128 (other values default to 16) and
 the AITER runtime. It does not support MLA, the vectorized 5D AITER KV layout

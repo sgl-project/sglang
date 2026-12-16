@@ -27,8 +27,8 @@ import triton.language as tl
 import utlx_plugin as tlx
 
 
-# Batch-dependent sizes stay runtime values: a serving batch changes them every step,
-# and each specialization would compile a new TDM kernel.
+# Tensor extents and page-table strides can vary within a launch configuration.
+# Tile and split choices and the KV pool row count specialize the TDM kernel.
 @triton.jit(do_not_specialize=["stride_pb", "total_q"])
 def _paged_gqa(
     Q,
@@ -170,8 +170,8 @@ def _paged_gqa(
         start = tl.full((), 0, tl.int64)
         end = kv_len
         if WINDOW_LEFT >= 0:
-            start = tl.maximum(kv_len - q_len + first_q - WINDOW_LEFT, 0)
-            start = start // BLOCK_N * BLOCK_N
+            window_start = tl.maximum(kv_len - q_len + first_q - WINDOW_LEFT, 0)
+            start = window_start // BLOCK_N * BLOCK_N
         if CAUSAL:
             end = tl.minimum(end, kv_len - q_len + first_q + BLOCK_Q)
         if SPLITS > 1:
@@ -238,6 +238,11 @@ def _paged_gqa(
                     )
             keys = keys.to(q.dtype)
             values = values.to(q.dtype)
+            if WINDOW_LEFT >= 0 and BLOCK_N > PAGE_SIZE:
+                if key_start < window_start:
+                    # The first tile can include a retired page mapped to the
+                    # padding page. A zero probability cannot mask a NaN value.
+                    values = tl.where(key_pos[:, None] >= window_start, values, 0.0)
             if next_start >= end:
                 # Unused cache tail elements may contain NaNs, which zero
                 # softmax probabilities cannot suppress in the PV dot product.

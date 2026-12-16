@@ -158,6 +158,15 @@ class TestPagedUTLX(CustomTestCase):
                 cache[physical, length % page :] = float("nan")
         self.check_output(args, ref)
 
+    def test_retired_window_page_does_not_poison_output(self):
+        # The first visible key is 19. The 32-token tile still loads the
+        # retired 16-token page to its left through the padding page.
+        args, ref = make_paged_case(fp8=True, qlens=(1024,), klens=(3089,), window=2046)
+        padding_page = args["v"].shape[0] - 1
+        args["block_table"][0, 0] = padding_page
+        args["v"][padding_page].fill_(float("nan"))
+        self.check_output(args, ref)
+
     def test_fp8_query_decode(self):
         for dim in (64, 128):
             args, _ = make_paged_case(dim, fp8=True, qlens=(1, 1, 1))
