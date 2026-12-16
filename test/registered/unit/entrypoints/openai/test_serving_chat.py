@@ -1928,6 +1928,7 @@ class ServingChatTestCase(CustomTestCase):
         )
 
         req.return_meta_info = True
+        self.assertIsNone(self.chat._validate_request(req))
         adapted, _ = self.chat._convert_to_internal_request(req, self.fastapi_request)
         self.assertTrue(adapted.return_indexer_topk)
 
