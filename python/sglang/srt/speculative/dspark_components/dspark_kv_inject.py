@@ -1,4 +1,4 @@
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Sequence, Union
 
 import torch
 
@@ -8,6 +8,7 @@ from sglang.kernels.ops.speculative.dspark.dspark_verify_window import (
     build_ring_commit_inject_layout,
 )
 from sglang.srt.configs.model_execution import in_draft_model_scope
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
@@ -174,7 +175,7 @@ class TargetHiddenKvInjector:
     def _inject(
         self,
         *,
-        target_hidden: torch.Tensor,
+        target_hidden: Union[torch.Tensor, Sequence[torch.Tensor]],
         cache_loc: torch.Tensor,
         positions: torch.Tensor,
         cache_loc_2d: Optional[torch.Tensor] = None,
@@ -185,15 +186,29 @@ class TargetHiddenKvInjector:
         iteration_ids: Optional[IterationIds] = None,
         swa_loc: Optional[torch.Tensor] = None,
     ) -> None:
-        if target_hidden is None or target_hidden.numel() == 0:
+        if target_hidden is None:
+            return
+        is_kv_list = isinstance(target_hidden, (list, tuple))
+        if is_kv_list:
+            if len(target_hidden) == 0 or any(kv.numel() == 0 for kv in target_hidden):
+                return
+        elif target_hidden.numel() == 0:
             return
         device = self.model_runner.device
         cache_loc = cache_loc.to(device=device, dtype=torch.int64, non_blocking=True)
         positions = positions.to(device=device, dtype=torch.int64, non_blocking=True)
-        target_hidden = target_hidden.to(device=device, non_blocking=True)
-        n_real = positions.shape[0]
-        if target_hidden.shape[0] > n_real:
-            target_hidden = target_hidden[:n_real]
+        n_real = positions.shape[-1]
+        if is_kv_list:
+            target_hidden = [
+                kv.to(device=device, non_blocking=True)[:n_real]
+                if kv.shape[0] > n_real
+                else kv.to(device=device, non_blocking=True)
+                for kv in target_hidden
+            ]
+        else:
+            target_hidden = target_hidden.to(device=device, non_blocking=True)
+            if target_hidden.shape[0] > n_real:
+                target_hidden = target_hidden[:n_real]
         if cache_loc_2d is not None:
             cache_loc_2d = cache_loc_2d.to(
                 device=device, dtype=torch.int64, non_blocking=True
@@ -215,10 +230,16 @@ class TargetHiddenKvInjector:
         pool = self.draft_model_runner.token_to_kv_pool
         if hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope"):
             if target_hidden_is_projected:
-                raise RuntimeError(
-                    "Pre-gather target-hidden projection is not supported by the "
-                    "DSpark MLA KV injection path."
-                )
+                if not envs.SGLANG_OPT_DSV41_DEDUP_COMMIT_KV_PROJ.get():
+                    raise RuntimeError(
+                        "Pre-gather target-hidden projection is not supported by the "
+                        "DSpark MLA KV injection path."
+                    )
+                if not is_kv_list or not hasattr(self.draft_model, "store_commit_kv"):
+                    raise RuntimeError(
+                        "DSpark MLA pre-projected KV injection requires per-stage "
+                        "kvs from project_commit_kv and draft_model.store_commit_kv."
+                    )
             self._inject_mla(
                 pool=pool,
                 target_hidden=target_hidden,
@@ -229,6 +250,7 @@ class TargetHiddenKvInjector:
                 state_slot=state_slot,
                 final_pos=final_pos,
                 swa_loc=swa_loc,
+                target_hidden_is_projected=target_hidden_is_projected,
             )
             return
 
@@ -255,7 +277,7 @@ class TargetHiddenKvInjector:
         self,
         *,
         pool,
-        target_hidden: torch.Tensor,
+        target_hidden: Union[torch.Tensor, Sequence[torch.Tensor]],
         cache_loc: torch.Tensor,
         positions: torch.Tensor,
         cache_loc_2d: Optional[torch.Tensor],
@@ -263,6 +285,7 @@ class TargetHiddenKvInjector:
         state_slot: Optional[torch.Tensor] = None,
         final_pos: Optional[torch.Tensor] = None,
         swa_loc: Optional[torch.Tensor] = None,
+        target_hidden_is_projected: bool = False,
     ) -> None:
         if swa_loc is None:
             swa_loc = self.committed_swa_loc(
@@ -275,12 +298,20 @@ class TargetHiddenKvInjector:
                 final_pos=final_pos,
             )
         with torch.inference_mode():
-            self.draft_model.write_target_hidden_kv(
-                main_hidden=target_hidden,
-                swa_loc=swa_loc,
-                positions=positions,
-                pool=pool,
-            )
+            if target_hidden_is_projected:
+                self.draft_model.store_commit_kv(
+                    kvs=list(target_hidden),
+                    swa_loc=swa_loc,
+                    positions=positions,
+                    pool=pool,
+                )
+            else:
+                self.draft_model.write_target_hidden_kv(
+                    main_hidden=target_hidden,
+                    swa_loc=swa_loc,
+                    positions=positions,
+                    pool=pool,
+                )
 
     def committed_swa_loc(
         self,
@@ -380,18 +411,34 @@ class TargetHiddenKvInjector:
         *,
         batch: ScheduleBatch,
         layout: RaggedVerifyLayout,
-        hidden_strided: torch.Tensor,
+        hidden_strided: Union[torch.Tensor, Sequence[torch.Tensor]],
         commit_lens: torch.Tensor,
         bs: int,
         iteration_ids: IterationIds,
+        target_hidden_is_projected: bool = False,
     ) -> None:
         stride = self.verify_num_draft_tokens
         prefix_lens = batch.seq_lens
-        hidden = hidden_strided.view(bs, stride, -1)
+        is_kv_list = isinstance(hidden_strided, (list, tuple))
 
         pool = self.draft_model_runner.token_to_kv_pool
         if hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope"):
-            if hidden_strided.numel() == 0:
+            if target_hidden_is_projected:
+                if not envs.SGLANG_OPT_DSV41_DEDUP_COMMIT_KV_PROJ.get():
+                    raise RuntimeError(
+                        "Pre-gather target-hidden projection is not supported by the "
+                        "DSpark MLA KV injection path."
+                    )
+                if not is_kv_list or not hasattr(self.draft_model, "store_commit_kv"):
+                    raise RuntimeError(
+                        "DSpark MLA pre-projected KV injection requires per-stage "
+                        "kvs from project_commit_kv and draft_model.store_commit_kv."
+                    )
+                if len(hidden_strided) == 0 or any(
+                    kv.numel() == 0 for kv in hidden_strided
+                ):
+                    return
+            elif hidden_strided.numel() == 0:
                 return
             if pool.swa_req_ring_size is not None:
                 inject_layout = build_ring_commit_inject_layout(
@@ -413,13 +460,25 @@ class TargetHiddenKvInjector:
                     stride=stride,
                 )
             with torch.inference_mode():
-                self.draft_model.write_target_hidden_kv(
-                    main_hidden=hidden.reshape(-1, hidden.shape[-1]),
-                    swa_loc=inject_layout.swa_loc,
-                    positions=inject_layout.positions,
-                    pool=pool,
-                )
+                if target_hidden_is_projected:
+                    n = bs * stride
+                    self.draft_model.store_commit_kv(
+                        kvs=[kv[:n] for kv in hidden_strided],
+                        swa_loc=inject_layout.swa_loc,
+                        positions=inject_layout.positions,
+                        pool=pool,
+                    )
+                else:
+                    hidden = hidden_strided.view(bs, stride, -1)
+                    self.draft_model.write_target_hidden_kv(
+                        main_hidden=hidden.reshape(-1, hidden.shape[-1]),
+                        swa_loc=inject_layout.swa_loc,
+                        positions=inject_layout.positions,
+                        pool=pool,
+                    )
             return
+
+        hidden = hidden_strided.view(bs, stride, -1)
 
         positions_2d = prefix_lens.unsqueeze(1) + self._block_pos_offsets
         verify_cache_loc = self.ids_for(iteration_ids)

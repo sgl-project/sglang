@@ -142,6 +142,23 @@ class SamplingBatchInfo:
     rids_int: Optional[torch.Tensor] = None
     bootstrap_room_ids_int: Optional[torch.Tensor] = None
 
+    # Optional per-step request references & precomputed row partitions for
+    # SGLANG_OPT_DSV41_FAST_MIXED_VERIFY; declared as dataclass fields so
+    # copy_for_forward() preserves them across forward copies.
+    reqs: Optional[List[Any]] = None
+    _greedy_row_indices: Optional[torch.Tensor] = None
+    _temp_only_row_indices: Optional[torch.Tensor] = None
+    _truncated_row_indices: Optional[torch.Tensor] = None
+    _trunc_need_top_p: bool = False
+    _trunc_need_top_k: bool = False
+    _trunc_need_min_p: bool = False
+    _trunc_max_top_k: Optional[int] = None
+    _trunc_active_top_p_row_indices: Optional[torch.Tensor] = None
+    _trunc_active_top_k_row_indices: Optional[torch.Tensor] = None
+    _active_top_p_row_indices: Optional[torch.Tensor] = None
+    _active_top_k_row_indices: Optional[torch.Tensor] = None
+    _active_row_stride: Optional[int] = None
+
     @classmethod
     def greedy(cls, bs: int, *, vocab_size: int, device) -> SamplingBatchInfo:
         """`bs` argmax rows at temperature 1 with no stage, built rather than gathered
@@ -229,6 +246,20 @@ class SamplingBatchInfo:
             else None
         )
 
+        self.reqs = reqs
+        self._greedy_row_indices = None
+        self._temp_only_row_indices = None
+        self._truncated_row_indices = None
+        self._trunc_need_top_p = False
+        self._trunc_need_top_k = False
+        self._trunc_need_min_p = False
+        self._trunc_max_top_k = None
+        self._trunc_active_top_p_row_indices = None
+        self._trunc_active_top_k_row_indices = None
+        self._active_top_p_row_indices = None
+        self._active_top_k_row_indices = None
+        self._active_row_stride = None
+
         self.facts = msgspec.structs.replace(
             self.facts,
             grammar=self.grammars is not None,
@@ -244,11 +275,14 @@ class SamplingBatchInfo:
         if type(self) is SamplingBatchInfo:
             # The same fields as dataclasses.replace (no __post_init__, no init=False
             # field), without a keyword __init__ call per forward.
+            try:
+                values = _FIELD_GETTER(self.__dict__)
+            except KeyError:
+                return dataclasses.replace(self)
             new = object.__new__(SamplingBatchInfo)
-            new.__dict__.update(zip(_FIELD_NAMES, _FIELD_GETTER(self.__dict__)))
-        else:
-            new = dataclasses.replace(self)
-        return new
+            new.__dict__.update(zip(_FIELD_NAMES, values))
+            return new
+        return dataclasses.replace(self)
 
 
 _FIELD_NAMES = tuple(f.name for f in dataclasses.fields(SamplingBatchInfo))

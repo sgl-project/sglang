@@ -27,6 +27,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     enable_num_token_non_padded,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.sampling.sampling_params import _SAMPLING_EPS
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
@@ -40,7 +41,7 @@ from sglang.srt.speculative.spec_info import (
 )
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import draft_tp_context
-from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.device import async_h2d_tensor, is_pin_memory_available
 from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 
 if TYPE_CHECKING:
@@ -110,8 +111,39 @@ def make_next_draft_input(
     *,
     bonus_tokens: torch.Tensor,
     new_seq_lens: torch.Tensor,
+    vocab_size: Optional[int] = None,
 ) -> DFlashDraftInputV2:
+    # A NaN target row can yield an out-of-vocab bonus (the fused split-vocab argmax
+    # does); the caller keeps the raw id so the request finishes as "NaN happened",
+    # but the next draft step embeds this anchor before the host sees it.
+    if vocab_size is not None:
+        bonus_tokens = bonus_tokens.clamp(0, vocab_size - 1)
     return make_draft_input_v2(bonus_tokens=bonus_tokens, new_seq_lens=new_seq_lens)
+
+
+def resolve_greedy_mask(
+    *,
+    bs: int,
+    sampling_info,
+    device: torch.device,
+) -> torch.Tensor:
+    if sampling_info is None:
+        return torch.ones(bs, dtype=torch.bool, device=device)
+    facts = getattr(sampling_info, "facts", None)
+    if facts is not None:
+        if facts.all_greedy:
+            return torch.ones(bs, dtype=torch.bool, device=device)
+        if not facts.any_greedy:
+            return torch.zeros(bs, dtype=torch.bool, device=device)
+    top_ks = getattr(sampling_info, "top_ks", None)
+    temps = getattr(sampling_info, "temperatures", None)
+    mask = torch.zeros(bs, dtype=torch.bool, device=device)
+    if top_ks is not None:
+        tk = top_ks.view(-1)[:bs].to(device=device)
+        mask |= (tk == 0) | (tk == 1)
+    if temps is not None:
+        mask |= temps.view(-1)[:bs].to(device=device, dtype=torch.float32) < _SAMPLING_EPS
+    return mask
 
 
 class DraftParams(NamedTuple):
@@ -119,6 +151,12 @@ class DraftParams(NamedTuple):
     greedy_mask: torch.Tensor
     # The temperature each step samples at: 0 on argmax rows.
     step_temperatures: torch.Tensor
+    top_ps: Optional[torch.Tensor] = None
+    top_ks: Optional[torch.Tensor] = None
+    min_ps: Optional[torch.Tensor] = None
+    # Unclamped target temperatures (1.0 on greedy/padded rows) so tiny valid
+    # sampled requests (e.g. 2e-6) are never distorted by the 1e-5 draft clamp.
+    target_temperatures: Optional[torch.Tensor] = None
 
 
 @functools.cache
@@ -126,23 +164,177 @@ def _zero(device: torch.device) -> torch.Tensor:
     return torch.zeros((), dtype=torch.float32, device=device)
 
 
+@functools.cache
+def _one(device: torch.device) -> torch.Tensor:
+    return torch.ones((), dtype=torch.float32, device=device)
+
+
 def resolve_draft_params(
     *,
     sampling_info,
     bs: int,
-    device: torch.device,
+    device: Optional[torch.device] = None,
+    out: Optional[DraftParams] = None,
+    reset_to_bs: Optional[int] = None,
 ) -> DraftParams:
-    temperatures = torch.empty(bs, dtype=torch.float32, device=device)
-    greedy_mask = torch.empty(bs, dtype=torch.bool, device=device)
-    step_temperatures = torch.empty(bs, dtype=torch.float32, device=device)
-    torch.clamp(
-        sampling_info.temperatures.view(-1)[:bs].to(torch.float32),
-        min=1e-5,
-        out=temperatures,
+    """Written into the ``[:bs]`` rows of ``out`` when given (the graph's
+    static buffers), else into fresh tensors on ``device``. Rows ``[bs:clean_end]``
+    are reset to neutral sampling defaults."""
+    if out is not None:
+        device = torch.device(out.temperatures.device)
+        cap_bs = int(out.temperatures.shape[0])
+        clean_end = cap_bs if reset_to_bs is None else min(int(reset_to_bs), cap_bs)
+    else:
+        device = torch.device(device)
+        out = DraftParams(
+            temperatures=torch.empty(bs, dtype=torch.float32, device=device),
+            greedy_mask=torch.empty(bs, dtype=torch.bool, device=device),
+            step_temperatures=torch.empty(bs, dtype=torch.float32, device=device),
+            top_ps=torch.empty(bs, dtype=torch.float32, device=device),
+            top_ks=torch.empty(bs, dtype=torch.int32, device=device),
+            min_ps=torch.empty(bs, dtype=torch.float32, device=device),
+            target_temperatures=torch.empty(bs, dtype=torch.float32, device=device),
+        )
+        cap_bs = clean_end = bs
+    temperatures = out.temperatures[:bs]
+    greedy_mask = out.greedy_mask[:bs]
+    step_temperatures = out.step_temperatures[:bs]
+    top_ps = None if out.top_ps is None else out.top_ps[:bs]
+    top_ks = None if out.top_ks is None else out.top_ks[:bs]
+    min_ps = None if out.min_ps is None else out.min_ps[:bs]
+    target_temps = (
+        None if out.target_temperatures is None else out.target_temperatures[:bs]
     )
-    torch.le(sampling_info.top_ks.view(-1)[:bs], 1, out=greedy_mask)
-    torch.where(greedy_mask, _zero(device), temperatures, out=step_temperatures)
-    return DraftParams(temperatures, greedy_mask, step_temperatures)
+
+    if sampling_info is None:
+        if bs > 0:
+            temperatures.fill_(1.0)
+            greedy_mask.fill_(True)
+            step_temperatures.zero_()
+            if top_ps is not None:
+                top_ps.fill_(1.0)
+            if top_ks is not None:
+                top_ks.fill_(-1)
+            if min_ps is not None:
+                min_ps.zero_()
+            if target_temps is not None:
+                target_temps.fill_(1.0)
+    elif bs > 0:
+        src_temps = sampling_info.temperatures.view(-1)[:bs]
+        src_top_ps = getattr(sampling_info, "top_ps", None)
+        src_top_ks = getattr(sampling_info, "top_ks", None)
+        src_min_ps = getattr(sampling_info, "min_ps", None)
+        if src_temps.is_cpu and device.type != "cpu":
+            # Coalesce host-resident sampling params into a single pinned H2D transfer.
+            packed_host = torch.empty(
+                (4, bs),
+                dtype=torch.int32,
+                pin_memory=is_pin_memory_available(device),
+            )
+            packed_f32 = packed_host.view(torch.float32)
+            packed_f32[0].copy_(src_temps.to(torch.float32))
+            if src_top_ps is not None:
+                packed_f32[1].copy_(src_top_ps.view(-1)[:bs].to(torch.float32))
+            else:
+                packed_f32[1].fill_(1.0)
+            if src_top_ks is not None:
+                packed_host[2].copy_(src_top_ks.view(-1)[:bs].to(torch.int32))
+            else:
+                packed_host[2].fill_(-1)
+            if src_min_ps is not None:
+                packed_f32[3].copy_(src_min_ps.view(-1)[:bs].to(torch.float32))
+            else:
+                packed_f32[3].zero_()
+            staged_dev = async_h2d_tensor(packed_host, device)
+            staged_f32 = staged_dev.view(torch.float32)
+            raw_temps = staged_f32[0]
+            dev_top_ps = staged_f32[1]
+            dev_top_ks = staged_dev[2]
+            dev_min_ps = staged_f32[3]
+        else:
+            raw_temps = src_temps.to(
+                device=device, dtype=torch.float32, non_blocking=True
+            )
+            dev_top_ps = (
+                None
+                if src_top_ps is None
+                else src_top_ps.view(-1)[:bs].to(
+                    device=device, dtype=torch.float32, non_blocking=True
+                )
+            )
+            dev_top_ks = (
+                None
+                if src_top_ks is None
+                else src_top_ks.view(-1)[:bs].to(
+                    device=device, dtype=torch.int32, non_blocking=True
+                )
+            )
+            dev_min_ps = (
+                None
+                if src_min_ps is None
+                else src_min_ps.view(-1)[:bs].to(
+                    device=device, dtype=torch.float32, non_blocking=True
+                )
+            )
+
+        torch.clamp(raw_temps, min=1e-5, out=temperatures)
+        facts = getattr(sampling_info, "facts", None)
+        if facts is not None and facts.all_greedy:
+            greedy_mask.fill_(True)
+        elif facts is not None and not facts.any_greedy:
+            greedy_mask.fill_(False)
+        elif dev_top_ks is not None:
+            greedy_mask.copy_(
+                (dev_top_ks == 0) | (dev_top_ks == 1) | (raw_temps < _SAMPLING_EPS)
+            )
+        else:
+            torch.lt(raw_temps, _SAMPLING_EPS, out=greedy_mask)
+        torch.where(greedy_mask, _zero(device), temperatures, out=step_temperatures)
+        if target_temps is not None:
+            torch.where(
+                greedy_mask,
+                _one(device),
+                raw_temps.clamp_min(1e-12),
+                out=target_temps,
+            )
+        if top_ps is not None:
+            if dev_top_ps is not None:
+                top_ps.copy_(dev_top_ps)
+            else:
+                top_ps.fill_(1.0)
+        if top_ks is not None:
+            if dev_top_ks is not None:
+                top_ks.copy_(dev_top_ks)
+            else:
+                top_ks.fill_(-1)
+        if min_ps is not None:
+            if dev_min_ps is not None:
+                min_ps.copy_(dev_min_ps)
+            else:
+                min_ps.zero_()
+
+    if bs < clean_end:
+        out.temperatures[bs:clean_end].fill_(1.0)
+        out.greedy_mask[bs:clean_end].fill_(False)
+        out.step_temperatures[bs:clean_end].zero_()
+        if out.top_ps is not None:
+            out.top_ps[bs:clean_end].fill_(1.0)
+        if out.top_ks is not None:
+            out.top_ks[bs:clean_end].fill_(-1)
+        if out.min_ps is not None:
+            out.min_ps[bs:clean_end].zero_()
+        if out.target_temperatures is not None:
+            out.target_temperatures[bs:clean_end].fill_(1.0)
+
+    return DraftParams(
+        temperatures,
+        greedy_mask,
+        step_temperatures,
+        top_ps,
+        top_ks,
+        min_ps,
+        target_temps,
+    )
 
 
 def resolve_greedy_rows_by_slot(
@@ -172,19 +364,38 @@ def resolve_draft_params_by_slot(
     out: DraftParams,
 ) -> None:
     """`resolve_draft_params` read from the batch's slots of the sampling table."""
-    temperatures, greedy_mask, step_temperatures = (
-        buf[: slots.shape[0]] for buf in out
-    )
-    resolve_greedy_rows_by_slot(
-        table,
-        slots,
-        force_greedy=force_greedy,
-        temperatures=temperatures,
-        greedy_mask=greedy_mask,
-    )
+    n = slots.shape[0]
+    temperatures = out.temperatures[:n]
+    greedy_mask = out.greedy_mask[:n]
+    step_temperatures = out.step_temperatures[:n]
+    raw_temps = table.temperatures(slots)
+    raw_top_ks = table.top_ks(slots)
+    torch.clamp(raw_temps, min=1e-5, out=temperatures)
+    temperatures.masked_fill_(force_greedy, 1.0)
+    torch.le(raw_top_ks, 1, out=greedy_mask)
+    greedy_mask.logical_or_(force_greedy)
     torch.where(
         greedy_mask, _zero(temperatures.device), temperatures, out=step_temperatures
     )
+    if out.target_temperatures is not None:
+        torch.where(
+            greedy_mask,
+            _one(temperatures.device),
+            raw_temps.clamp_min(1e-12),
+            out=out.target_temperatures[:n],
+        )
+    if out.top_ps is not None:
+        top_ps = out.top_ps[:n]
+        top_ps.copy_(table.values[table.TOP_P].view(torch.float32)[slots])
+        top_ps.masked_fill_(force_greedy, 1.0)
+    if out.top_ks is not None:
+        top_ks = out.top_ks[:n]
+        top_ks.copy_(raw_top_ks)
+        top_ks.masked_fill_(force_greedy, 1)
+    if out.min_ps is not None:
+        min_ps = out.min_ps[:n]
+        min_ps.copy_(table.values[table.MIN_P].view(torch.float32)[slots])
+        min_ps.masked_fill_(force_greedy, 0.0)
 
 
 class ForceGreedy:
@@ -240,6 +451,7 @@ def _draft_step(
     sharded_accept: bool,
     sm120_fold: Optional[tuple[torch.Tensor, torch.Tensor]],
     last_step: bool,
+    keep_local_logits: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     activation = markov_head.step_logits_activation
     # The fused kernel has no vocab mask, and softcap rounding can tie its argmax.
@@ -307,7 +519,9 @@ def _draft_step(
         else dict(
             vocab_start=shard.start,
             gather=shard.gather.gather_stacked,
-            gather_logits=None if sharded_accept else shard.gather,
+            gather_logits=(
+                None if sharded_accept or keep_local_logits else shard.gather
+            ),
         )
     )
     tokens = MarkovSampleStep.execute(
@@ -341,10 +555,13 @@ def draft_markov_block(
     logits_out: Optional[torch.Tensor] = None,
     greedy_draft: bool = False,
     sharded_accept: bool = False,
+    keep_local_logits: bool = False,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Returns the drafted tokens and the [bs, gamma, width] step logits, written
     to ``logits_out`` or allocated here; width is the vocab, or this rank's vocab
-    shard with ``sharded_accept``. A greedy draft keeps no logits."""
+    shard with ``sharded_accept``. A greedy draft keeps no logits.
+    ``keep_local_logits`` (a vocab-sharded head) writes this rank's
+    [bs, gamma, partition] slice to ``logits_out`` instead of gathering it."""
     bs, gamma = base_logits.shape[:2]
     if not greedy_draft and logits_out is None:
         width = step_logits_width(markov_head, base_logits.shape[-1], sharded_accept)
@@ -392,6 +609,7 @@ def draft_markov_block(
             sharded_accept=sharded_accept,
             sm120_fold=sm120_fold,
             last_step=step == gamma - 1,
+            keep_local_logits=keep_local_logits,
         )
         prev_tokens = tp_sync.sync(SpecTpSyncSite.DSPARK_DRAFT, prev_tokens)
         draft_tokens.append(prev_tokens)
@@ -560,6 +778,8 @@ class DraftBlockProposer:
             and fwd.can_run_graph
         ):
             folded = True
+            if sampling_info is not None and not sampling_info.facts.all_greedy:
+                draft_sampler.gather_step_logits(bs)
             draft_block = DraftBlockResult(
                 draft_tokens=draft_sampler.out[: bs * self.gamma].view(bs, self.gamma),
                 corrected_logits=(
@@ -818,7 +1038,6 @@ class DraftBlockProposer:
                 batch.global_num_tokens,
                 batch.global_num_tokens_for_logprob,
             )
-        forward_batch.original_global_num_tokens_cpu = batch.global_num_tokens
         num_tokens = forward_batch.input_ids.numel()
         forward_batch.global_num_token_non_padded_cpu = num_tokens
         forward_batch.global_num_tokens_cpu = gnt
@@ -829,6 +1048,16 @@ class DraftBlockProposer:
             forward_batch.global_num_tokens_gpu,
             forward_batch.global_num_tokens_for_logprob_gpu,
         ) = self._stage_dp_meta(gnt, gnt_logprob, device)
+        if (
+            envs.SGLANG_OPT_DSV41_DRAFT_DP_LOCAL_ROUTER.get()
+            and not batch.dp_spec_prefill_coordination_applied
+        ):
+            from sglang.srt.layers.dp_attention import dp_moe_pad_rows_enabled
+
+            if dp_moe_pad_rows_enabled():
+                forward_batch.dp_moe_live_rows = forward_batch.global_num_tokens_gpu.to(
+                    torch.int32
+                )
 
     def _stage_dp_meta(
         self, gnt: list, gnt_logprob: list, device

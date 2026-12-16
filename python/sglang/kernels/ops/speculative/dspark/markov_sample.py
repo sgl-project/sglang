@@ -77,6 +77,7 @@ def _markov_sample_partial_kernel(
     FB=None,
     FOLD: tl.constexpr = False,
     RANK: tl.constexpr = 1,
+    ROW_MAX=None,
 ):
     row, part = tl.program_id(0), tl.program_id(1)
     i = part * BLOCK + tl.arange(0, BLOCK)
@@ -103,6 +104,8 @@ def _markov_sample_partial_kernel(
     if STORE:
         tl.store(L + row * LS + i, value.to(L.dtype.element_ty), in_shard)
     if SELECT:
+        if ROW_MAX is not None:
+            value = value - tl.load(ROW_MAX + row)
         _select_block(
             value,
             T,
@@ -119,7 +122,27 @@ def _markov_sample_partial_kernel(
             BLOCK,
             SAMPLE,
             PHILOX_ROUNDS,
+            ROW_MAX is not None,
         )
+
+
+@triton.jit
+def _exponential_noise_from_word(bits):
+    # u=(word+.5)/2^32. Form 1-u from the complemented integer when u is
+    # large, so both endpoints remain strictly inside the interval in FP32.
+    word = bits.to(tl.uint32)
+    uniform = (word.to(tl.float32) + 0.5) * _UNIFORM_SCALE
+    complement = ((~word).to(tl.float32) + 0.5) * _UNIFORM_SCALE
+    return tl.where(word >= 0x80000000, -tl.log(complement), -libdevice.log1p(-uniform))
+
+
+def _exponential_noise_from_word_torch(bits):
+    word = bits.to(torch.int64) & 0xFFFFFFFF
+    uniform = (word.float() + 0.5) * _UNIFORM_SCALE.value
+    complement = ((0xFFFFFFFF - word).float() + 0.5) * _UNIFORM_SCALE.value
+    return torch.where(
+        word >= 0x80000000, -torch.log(complement), -torch.log1p(-uniform)
+    )
 
 
 @triton.jit
@@ -139,6 +162,7 @@ def _select_block(
     BLOCK: tl.constexpr,
     SAMPLE: tl.constexpr,
     PHILOX_ROUNDS: tl.constexpr,
+    OPEN_INTERVAL: tl.constexpr = False,
 ):
     key = value
     if SAMPLE:
@@ -159,8 +183,11 @@ def _select_block(
         )
         bits = tl.interleave(tl.interleave(w0, w2), tl.interleave(w1, w3))
         # Small words convert to FP32 exactly, so the winning small noise stays precise.
-        uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
-        exp_noise = -libdevice.log1p(-uniform)
+        if OPEN_INTERVAL:
+            exp_noise = _exponential_noise_from_word(bits)
+        else:
+            uniform = (bits.to(tl.float32) + 0.5) * _UNIFORM_SCALE
+            exp_noise = -libdevice.log1p(-uniform)
         key = value / temperature - tl.log(exp_noise)
     nan = valid & (key != key)
     has_nan = tl.sum(nan.to(tl.int32), 0) > 0
@@ -281,6 +308,7 @@ def _markov_fold_partial_kernel(
             BLOCK,
             SAMPLE,
             PHILOX_ROUNDS,
+            False,
         )
 
 
@@ -323,12 +351,15 @@ def _launch_partial(
     vocab_limit=None,
     parts_multiple=1,
     fold=None,
+    block=None,
+    row_max=None,
 ):
     # Returns the [rows, parts * 2] (value, index bits) candidates of each block.
     # fold=(fold weight, fold bias): bias holds the rows' latents and the kernel
     # computes the step bias, in narrower blocks that spread that GEMV's reads.
     rows, padded = base_logits.shape
-    block = _BLOCK if fold is None else _FOLD_BLOCK
+    if block is None:
+        block = _BLOCK if fold is None else _FOLD_BLOCK
     # The padded width fixes the transport shape on every rank; WIDTH masks padding.
     # Blocks past the shard (parts_multiple) write (-inf, no index) candidates.
     parts = triton.cdiv(triton.cdiv(padded, block), parts_multiple) * parts_multiple
@@ -369,10 +400,91 @@ def _launch_partial(
         _PHILOX_ROUNDS,
         softcap is not None,
         vocab_limit is not None,
+        ROW_MAX=row_max,
         **fold_args,
         num_warps=4,
     )
     return partial.view(rows, parts * 2)
+
+
+def _global_row_max(logits, gather, temperatures):
+    rows = logits.shape[0]
+    row_max = logits.amax(dim=1, keepdim=True).float()
+    if gather is not None:
+        row_max = gather(row_max).reshape(-1, rows).amax(dim=0)
+    row_max = row_max.reshape(rows)
+    # All TP peers see the same maximum. A sampled row must define q before
+    # the verifier can use it. Greedy rows include inactive graph padding.
+    torch._assert_async(
+        ((temperatures == 0) | torch.isfinite(row_max)).all(),
+        "DSpark sampled draft row has no finite normalization",
+    )
+    return torch.where(torch.isfinite(row_max), row_max, 0.0)
+
+
+def _launch_finish(gathered: torch.Tensor, rows: int) -> torch.Tensor:
+    # [world * rows, parts * 2] candidates, rank-major -> [rows] global token ids.
+    parts = gathered.shape[1] // 2
+    world = gathered.shape[0] // rows
+    result = torch.empty(rows, device=gathered.device, dtype=torch.int64)
+    _markov_sample_finish_kernel[(rows,)](
+        gathered,
+        result,
+        rows,
+        parts,
+        world,
+        triton.next_power_of_2(parts * world),
+        num_warps=4,
+    )
+    return result
+
+
+# Larger than _BLOCK to shrink the gathered packet (eight FP32 words per row at
+# TP8, vocab 129280); not re-tuned, greedy rows have no Philox work.
+_ARGMAX_BLOCK = 4096
+
+
+def argmax_packet_width(partition: int) -> int:
+    """FP32 words per row that ``sharded_row_argmax`` hands to its gather."""
+    return 2 * triton.cdiv(partition, _ARGMAX_BLOCK)
+
+
+def sharded_row_argmax(
+    logits: torch.Tensor,
+    *,
+    valid_width: int,
+    vocab_start: int,
+    gather: Callable[[torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """``all_gather(dim=-1)[:, :vocab].float().argmax(-1)`` of vocab-parallel
+    logits: the lowest index among equal maxima, the lowest NaN if a row has one.
+
+    ``logits`` is this rank's ``[rows, partition]`` slice; its first ``valid_width``
+    columns are the global ids from ``vocab_start``. ``gather`` stacks every rank's
+    ``[rows, argmax_packet_width(partition)]`` packet in group order."""
+    assert logits.ndim == 2 and logits.stride(1) == 1 and logits.is_cuda
+    assert logits.dtype in _ROUND_CODE, logits.dtype
+    rows, partition = logits.shape
+    assert 0 <= valid_width <= partition
+    assert 0 <= vocab_start < _NO_INDEX.value - partition
+    if rows == 0:
+        return torch.empty(0, device=logits.device, dtype=torch.int64)
+    partial = _launch_partial(
+        logits,
+        None,
+        width=valid_width,
+        store=None,
+        # Typed for the compiled noise branch, which greedy rows never run.
+        temperatures=torch.empty(1, device=logits.device, dtype=torch.float32),
+        key=0,
+        offset=torch.empty(1, device=logits.device, dtype=torch.int64),
+        step=0,
+        step_dtype=torch.float32,
+        has_sampled_rows=False,
+        vocab_start=vocab_start,
+        block=_ARGMAX_BLOCK,
+    )
+    return _launch_finish(gather(partial), rows)
 
 
 class MarkovFold(msgspec.Struct, frozen=True):
@@ -657,6 +769,7 @@ class MarkovSampleStep:
         softcap: Optional[float] = None,
         vocab_limit: Optional[int] = None,
         fold: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
+        center_sampling: bool = False,
     ) -> torch.Tensor:
         cls._check(
             base_logits,
@@ -680,7 +793,40 @@ class MarkovSampleStep:
             step_dtype=step_dtype,
             has_sampled_rows=has_sampled_rows,
         )
-        if gather_logits is not None and logits_out is not None:
+        if center_sampling:
+            # Sample from the rounded logits read by block verification. A common
+            # logit offset divided by a small temperature can erase Gumbel noise.
+            assert logits_out is not None
+            local = logits_out
+            if gather_logits is not None:
+                local = torch.empty_like(base_logits, dtype=step_dtype)
+            launch(
+                base_logits,
+                bias,
+                width=width,
+                store=local,
+                select=False,
+                vocab_start=vocab_start,
+                softcap=softcap,
+                vocab_limit=vocab_limit,
+                fold=fold,
+            )
+            if width < local.shape[1]:
+                local[:, width:].fill_(-torch.inf)
+            if gather_logits is not None:
+                logits_out.copy_(gather_logits(local)[:, : logits_out.shape[1]])
+                gather = None
+                width, vocab_start = logits_out.shape[1], 0
+            partial = launch(
+                logits_out,
+                None,
+                width=width,
+                store=None,
+                vocab_start=vocab_start,
+                row_max=_global_row_max(logits_out, gather, temperatures),
+            )
+            gathered = partial if gather is None else gather(partial)
+        elif gather_logits is not None and logits_out is not None:
             local = torch.empty(
                 base_logits.shape, device=base_logits.device, dtype=step_dtype
             )
@@ -712,19 +858,7 @@ class MarkovSampleStep:
                 fold=fold,
             )
             gathered = partial if gather is None else gather(partial)
-        parts = gathered.shape[1] // 2
-        world = gathered.shape[0] // rows
-        result = torch.empty(rows, device=base_logits.device, dtype=torch.int64)
-        _markov_sample_finish_kernel[(rows,)](
-            gathered,
-            result,
-            rows,
-            parts,
-            world,
-            triton.next_power_of_2(parts * world),
-            num_warps=4,
-        )
-        return result
+        return _launch_finish(gathered, rows)
 
     @classmethod
     def torch(
@@ -744,6 +878,7 @@ class MarkovSampleStep:
         has_sampled_rows: Optional[bool] = None,
         softcap: Optional[float] = None,
         vocab_limit: Optional[int] = None,
+        center_sampling: bool = False,
     ) -> torch.Tensor:
         # None draws the noise for every row: reading the temperatures on the
         # host would break a graph capture.
@@ -767,6 +902,8 @@ class MarkovSampleStep:
         if vocab_limit is not None:
             columns = vocab_start + torch.arange(value.shape[1], device=value.device)
             value[:, columns >= vocab_limit] = float("-inf")
+        if center_sampling:
+            value[:, width:] = -torch.inf
         if gather_logits is not None and logits_out is not None:
             full = gather_logits(value.to(step_dtype))[:, : logits_out.shape[1]]
             return cls.torch(
@@ -779,6 +916,7 @@ class MarkovSampleStep:
                 step_dtype=step_dtype,
                 logits_out=logits_out,
                 has_sampled_rows=has_sampled_rows,
+                center_sampling=center_sampling,
             )
         padded = base_logits.shape[1]
         device = base_logits.device
@@ -799,11 +937,19 @@ class MarkovSampleStep:
             )
             words = torch.broadcast_tensors(*words)
             bits = torch.stack(words, dim=-1).reshape(rows, -1)[:, :padded]
-            uniform = (bits.float() + 0.5) * _UNIFORM_SCALE.value
-            exp_noise = -torch.log1p(-uniform)
+            if center_sampling:
+                exp_noise = _exponential_noise_from_word_torch(bits)
+            else:
+                uniform = (bits.float() + 0.5) * _UNIFORM_SCALE.value
+                exp_noise = -torch.log1p(-uniform)
             sampled = temperatures != 0
             safe_temperatures = torch.where(sampled, temperatures, 1.0)[:, None]
-            noised = value / safe_temperatures - torch.log(exp_noise)
+            sampled_logits = value
+            if center_sampling:
+                sampled_logits = (
+                    value - _global_row_max(value, gather, temperatures)[:, None]
+                )
+            noised = sampled_logits / safe_temperatures - torch.log(exp_noise)
             keys = torch.where(sampled[:, None], noised, value)
         cols = torch.arange(padded, device=device)
         keys = torch.where(cols[None, :] < width, keys, -torch.inf)

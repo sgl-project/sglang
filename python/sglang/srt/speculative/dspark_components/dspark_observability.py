@@ -91,6 +91,25 @@ class ReqDetail(msgspec.Struct, omit_defaults=True):
     survival: Optional[list[float]] = None
 
 
+class VerifyExecution(msgspec.Struct):
+    # forward_ct also counts scheduler-only PREBUILT steps. This ordinal
+    # counts target verify forwards, including the inner participating idle.
+    collective_step_id: int
+    idle: bool
+    num_reqs_per_rank: Optional[list[int]]
+    local_vote: int
+    agreed_tier: Optional[int]  # common token floor, before capture-grid rounding
+    can_run_cuda_graph: bool
+    target_graph_key: object  # the runner's ShapeKey, or None for no decode replay
+    target_graph_num_tokens: Optional[int]
+    accept_source: str
+    accept_graph_key: object = None
+    accept_graph_num_reqs: Optional[int] = None
+    num_live_rows: Optional[int] = None  # local target rows, excluding padding
+    num_verify_rows: Optional[int] = None  # sum of per-request acceptance cutoffs
+    num_commit_tokens: Optional[int] = None
+
+
 class DecodeStepRecord(msgspec.Struct, omit_defaults=True):
     forward_ct: int
     bs: int = -1
@@ -109,6 +128,7 @@ class DecodeStepRecord(msgspec.Struct, omit_defaults=True):
     draft_gpu_ms: Optional[float] = None
     target_verify_gpu_ms: Optional[float] = None
     reqs: Optional[list[ReqDetail]] = None
+    execution: Optional[VerifyExecution] = None
 
 
 class DecodeStepObservation(msgspec.Struct):
@@ -133,6 +153,7 @@ class DecodeStepObservation(msgspec.Struct):
     cap_trim_lens: torch.Tensor
     accept_lens: torch.Tensor
     rids: Optional[list[str]]
+    execution: Optional[VerifyExecution] = None
 
 
 class _PendingStep(msgspec.Struct):
@@ -151,6 +172,8 @@ class _PendingStep(msgspec.Struct):
     rids: Optional[list[str]]
     future: Optional[FutureTensors]
     segment_events: dict[InfoSegment, tuple[torch.cuda.Event, torch.cuda.Event]]
+    execution: Optional[VerifyExecution] = None
+    count_slot: int | None = None
 
 
 class DsparkInfoDumper:
@@ -186,10 +209,17 @@ class DsparkInfoDumper:
         # DP-rank-local batch, so under dp-attention every DP rank must keep
         # dumping (the SPS profiler reads one payload per DP rank).
         self.enabled = bool(self._components) and self.attn_tp_rank == 0
+        self.records_execution = self.enabled and InfoComponent.CORE in self._components
         self._sps_window: list[tuple[float, float]] = []
         self._sps_mismatched = 0
 
-        self._records: deque[DecodeStepRecord] = deque(maxlen=max_records)
+        self._records: deque[tuple[DecodeStepRecord, int | None]] = deque(
+            maxlen=max_records
+        )
+        self._count_ring: Optional[torch.Tensor] = None
+        self._host_count_ring: torch.Tensor | None = None
+        self._next_count_slot = 0
+        self._count_events: dict[int, torch.cuda.Event] = {}
         self._pending: Optional[_PendingStep] = None
         self._prev_stamp: Optional[float] = None
 
@@ -237,6 +267,13 @@ class DsparkInfoDumper:
         step_cpu_ms = self._step_cpu_ms(now=now)
         self._drain_pending()
 
+        count_slot = None
+        if (
+            self.records_execution
+            and obs.execution is not None
+            and self._records.maxlen
+        ):
+            count_slot = self._stage_counts(obs)
         future = (
             self._stage_reqs(obs) if InfoComponent.REQS in self._components else None
         )
@@ -256,9 +293,80 @@ class DsparkInfoDumper:
             rids=obs.rids,
             future=future,
             segment_events=self._current_segments,
+            execution=obs.execution,
+            count_slot=count_slot,
         )
         self._current_segments = {}
         self._prev_stamp = now
+
+    def observe_idle_execution(
+        self, *, forward_ct: int, execution: VerifyExecution, num_verify_tokens: int
+    ) -> None:
+        # note_idle_decode_step already ended timing and drained the preceding
+        # active record. Dummy rows and unarmed epilogues commit nothing.
+        execution.num_live_rows = 0
+        execution.num_verify_rows = 0
+        execution.num_commit_tokens = 0
+        record = DecodeStepRecord(
+            forward_ct=forward_ct,
+            bs=0,
+            mode=self.mode_value,
+            num_running_reqs=0,
+            num_verify_tokens=num_verify_tokens,
+            verify_tokens_local=execution.local_vote,
+            verify_tokens_dp_synced=(
+                -1 if execution.agreed_tier is None else execution.agreed_tier
+            ),
+            verify_tokens_graph_key=(
+                -1
+                if execution.target_graph_num_tokens is None
+                else execution.target_graph_num_tokens
+            ),
+            execution=execution,
+        )
+        self._records.append((record, None))
+
+    def _stage_counts(self, obs: DecodeStepObservation) -> int:
+        # Reserve a slot per recorded active step, independent of skipped
+        # forwards and idle records. dump() flushes the pending record (and
+        # evicts its predecessor on wraparound) before reading any slots.
+        device = obs.accept_lens.device
+        if self._count_ring is None:
+            self._count_ring = torch.empty(
+                (self._records.maxlen, 2),
+                device=device,
+                dtype=torch.int64,
+            )
+            self._host_count_ring = (
+                self._count_ring
+                if device.type == "cpu"
+                else torch.empty_like(self._count_ring, device="cpu", pin_memory=True)
+            )
+        index = self._next_count_slot
+        self._next_count_slot = (index + 1) % self._records.maxlen
+        event = self._count_events.pop(index, None)
+        if event is not None:
+            # Order slot reuse on the producer stream even if it changed.
+            event.wait()
+        elif self._count_events:
+            # Recycle completed events so their number follows outstanding
+            # copies rather than the full record retention window.
+            oldest = next(iter(self._count_events))
+            if self._count_events[oldest].query():
+                event = self._count_events.pop(oldest)
+        slot = self._count_ring[index]
+        torch.sum(obs.accept_lens, dim=0, out=slot[0])
+        if obs.verify_lens is not None:
+            torch.sum(obs.verify_lens, dim=0, out=slot[1])
+        else:
+            slot[1].fill_(obs.bs * self.verify_num_draft_tokens)
+        if device.type != "cpu":
+            self._host_count_ring[index].copy_(slot, non_blocking=True)
+            if event is None:
+                event = self._device_module.Event()
+            event.record()
+            self._count_events[index] = event
+        return index
 
     def note_non_decode_step(self) -> None:
         if not self.enabled:
@@ -286,12 +394,24 @@ class DsparkInfoDumper:
         if not self.enabled:
             return None
         self.flush()
+        for record, slot in self._records:
+            execution = record.execution
+            if slot is None or execution.num_commit_tokens is not None:
+                continue
+            event = self._count_events.get(slot)
+            if event is not None and not event.query():
+                continue
+            execution.num_commit_tokens, execution.num_verify_rows = (
+                self._host_count_ring[slot].tolist()
+            )
+            if execution.num_live_rows is None:
+                execution.num_live_rows = execution.num_verify_rows
         return {
             "mode": self.mode_value,
             "gamma": self.gamma,
             "verify_num_draft_tokens": self.verify_num_draft_tokens,
             "components": sorted(component.value for component in self._components),
-            "records": [msgspec.to_builtins(record) for record in self._records],
+            "records": [msgspec.to_builtins(record) for record, _ in self._records],
         }
 
     def _segment_enabled(self, segment: InfoSegment) -> bool:
@@ -351,6 +471,7 @@ class DsparkInfoDumper:
             record.verify_tokens_graph_key = pending.verify_tokens_graph_key
             record.predicted_step_ms = pending.predicted_step_ms
             record.predicted_theta = pending.predicted_theta
+            record.execution = pending.execution
         if InfoComponent.STEP_CPU_TIME in self._components:
             record.step_cpu_ms = pending.step_cpu_ms
         if InfoComponent.STEP_GPU_TIME in self._components:
@@ -368,7 +489,7 @@ class DsparkInfoDumper:
         elif pending.future is not None:
             pending.future.wait()
 
-        self._records.append(record)
+        self._records.append((record, pending.count_slot))
         if self._sps_report_interval > 0:
             self._report_sps_prediction(pending=pending, step_gpu_ms=record.step_gpu_ms)
 
@@ -678,7 +799,7 @@ class ConfidenceMetricsProbe:
         is_compact_mode: bool,
         confidence_raw: Optional[torch.Tensor],
         verify_ids_2d: torch.Tensor,
-        target_logits: torch.Tensor,
+        target_logits: Optional[torch.Tensor],
         bs: int,
     ) -> None:
         if not envs.SGLANG_DSPARK_DEBUG_CONFIDENCE_METRICS.get():
@@ -696,7 +817,7 @@ class ConfidenceMetricsProbe:
                 )
                 self._compact_warned = True
             return
-        if confidence_raw is None:
+        if confidence_raw is None or target_logits is None:
             return
 
         target_predict = torch.argmax(target_logits, dim=-1).view(
@@ -721,6 +842,16 @@ class ConfidenceMetricsProbe:
 
 
 _STS_COLLECT_FLUSH_EVERY: int = 256
+
+
+class _ObservedAcceptGraphCache(dict):
+    """Remember the looked-up variant; num_replays distinguishes replay from warmup."""
+
+    last_key = None
+
+    def get(self, key, default=None):
+        self.last_key = key
+        return super().get(key, default)
 
 
 class DsparkStepObservers:
@@ -769,8 +900,78 @@ class DsparkStepObservers:
             )
         self._sts_collect_path = envs.SGLANG_DSPARK_STS_COLLECT_PATH.get()
         self._sts_recorder: Optional[StsDataRecorder] = None
+        self._collective_step_id = 0
+        self._execution: Optional[VerifyExecution] = None
+        self._sampling_accept_graph = None
+        self._sampling_replays_before = 0
+        self._target_graph_num_reqs = None
 
     # --- step lifecycle -------------------------------------------------
+
+    def bind_verify_execution(self, executor, sampling_accept_graph) -> None:
+        if self._info_dumper.records_execution:
+            executor.execution_observer = self
+            self._sampling_accept_graph = sampling_accept_graph
+            if sampling_accept_graph is not None and not isinstance(
+                sampling_accept_graph._graphs, _ObservedAcceptGraphCache
+            ):
+                # Distinct sampling or grammar variants can share a bucket.
+                # Observe the actual cache lookup only when core records are requested.
+                sampling_accept_graph._graphs = _ObservedAcceptGraphCache(
+                    sampling_accept_graph._graphs
+                )
+
+    def note_target_verify(self, *, batch, result, decode_runner, idle: bool) -> None:
+        self._collective_step_id += 1
+        counts = batch.global_num_tokens
+        votes = batch.global_spec_verify_tier_num_tokens
+        agreed_tier = None
+        if counts is not None:
+            agreed_tier = (
+                max(votes)
+                if votes and min(votes) >= 0
+                else self._verify_num_draft_tokens * max(counts, default=0)
+            )
+        key = result.replayed_graph_key
+        target_graph_num_tokens = None
+        self._target_graph_num_reqs = None
+        if key is not None:
+            target_graph_num_tokens = (
+                key.size
+                if decode_runner.ragged_verify_mode
+                else key.size * decode_runner.captured_req_width
+            )
+            self._target_graph_num_reqs = decode_runner.bs
+        execution = VerifyExecution(
+            collective_step_id=self._collective_step_id,
+            idle=idle,
+            num_reqs_per_rank=None if counts is None else list(counts),
+            local_vote=batch.spec_verify_tier_num_tokens,
+            agreed_tier=agreed_tier,
+            can_run_cuda_graph=bool(result.can_run_cuda_graph),
+            target_graph_key=key,
+            target_graph_num_tokens=target_graph_num_tokens,
+            accept_source="idle" if idle else "eager",
+        )
+        if idle:
+            self._info_dumper.observe_idle_execution(
+                forward_ct=int(batch.forward_iter),
+                execution=execution,
+                num_verify_tokens=(
+                    target_graph_num_tokens
+                    if key is not None
+                    else result.verify_forward_batch.input_ids.numel()
+                ),
+            )
+            return
+        self._execution = execution
+        if self._sampling_accept_graph is not None:
+            self._sampling_replays_before = self._sampling_accept_graph.num_replays
+
+    def note_folded_accept(self) -> None:
+        self._execution.accept_source = "target_graph"
+        self._execution.accept_graph_key = self._execution.target_graph_key
+        self._execution.accept_graph_num_reqs = self._target_graph_num_reqs
 
     def begin_step(self) -> None:
         self._info_dumper.begin_step()
@@ -855,7 +1056,11 @@ class DsparkStepObservers:
             target_logits=target_logits,
             bs=bs,
         )
-        if self._block_accept_recorder is not None and not proposal_folded:
+        if (
+            self._block_accept_recorder is not None
+            and not proposal_folded
+            and target_logits is not None
+        ):
             self._block_accept_recorder.observe_verify_step(
                 forward_ct=forward_ct,
                 rids=[req.rid for req in reqs],
@@ -893,11 +1098,32 @@ class DsparkStepObservers:
             predicted_theta = (
                 None if budget_decision is None else budget_decision.predicted_theta
             )
+            execution = self._execution
+            self._execution = None
+            compact = planner.is_compact_mode and layout is not None
             num_verify_tokens = (
-                layout.graph_num_tokens
-                if layout is not None
-                else int(verify_ids_2d.numel())
+                layout.graph_num_tokens if compact else int(verify_ids_2d.numel())
             )
+            graph_num_tokens = -1
+            if execution is not None:
+                if execution.target_graph_num_tokens is not None:
+                    graph_num_tokens = execution.target_graph_num_tokens
+                    num_verify_tokens = graph_num_tokens
+                if not compact:
+                    execution.num_live_rows = int(verify_ids_2d.numel())
+                if (
+                    self._sampling_accept_graph is not None
+                    and self._sampling_accept_graph.num_replays
+                    > self._sampling_replays_before
+                ):
+                    execution.accept_source = "sampling_graph"
+                    execution.accept_graph_key = (
+                        self._sampling_accept_graph._graphs.last_key
+                    )
+                    execution.accept_graph_num_reqs = (
+                        self._sampling_accept_graph.last_graph_bs
+                    )
+                dp_tier_num_tokens = execution.agreed_tier
             self._info_dumper.observe_decode_step(
                 DecodeStepObservation(
                     forward_ct=forward_ct,
@@ -910,7 +1136,7 @@ class DsparkStepObservers:
                     verify_tokens_dp_synced=(
                         -1 if dp_tier_num_tokens is None else int(dp_tier_num_tokens)
                     ),
-                    verify_tokens_graph_key=num_verify_tokens,
+                    verify_tokens_graph_key=graph_num_tokens,
                     predicted_step_ms=predicted_step_ms,
                     predicted_theta=predicted_theta,
                     verify_lens=layout.verify_lens if layout is not None else None,
@@ -923,6 +1149,7 @@ class DsparkStepObservers:
                     cap_trim_lens=cap_trim_lens,
                     accept_lens=accept_lens,
                     rids=[req.rid for req in reqs],
+                    execution=execution,
                 )
             )
 
@@ -936,7 +1163,7 @@ class DsparkStepObservers:
     ) -> None:
         if not self._sts_collect_path:
             return
-        if confidence_raw is None:
+        if confidence_raw is None or target_logits is None:
             return
         if self._sts_recorder is None:
             self._sts_recorder = StsDataRecorder(

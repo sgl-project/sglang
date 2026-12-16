@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import bisect
-from typing import Optional
+import math
+from typing import Optional, Union
 
 import msgspec
 
@@ -161,3 +162,13 @@ def is_uninitialized_sps_table(table: SpsCostTable | SpsAdditiveCostTable) -> bo
     if isinstance(table, SpsAdditiveCostTable):
         return False
     return len(table.sample_batch_tokens) <= 1
+
+
+def sps_table_step_seconds(
+    table: Union[SpsCostTable, SpsAdditiveCostTable], bs: int, tier: int
+) -> float:
+    """Predicted step time in seconds from a static 1D or 2D SPS table."""
+    if isinstance(table, SpsAdditiveCostTable):
+        return table.step_time(num_reqs=bs, budget=tier - bs)
+    sps = table.lookup(tier)
+    return 1.0 / sps if sps > 0 else math.inf

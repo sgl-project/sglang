@@ -1,5 +1,7 @@
 import logging
+import os
 from functools import partial
+from types import SimpleNamespace
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
@@ -24,11 +26,12 @@ from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
-from sglang.srt.sampling.sampling_params import TOP_K_ALL
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
+from sglang.srt.sampling.sampling_params import _SAMPLING_EPS, TOP_K_ALL
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import get_bool_env_var
 from sglang.srt.utils.device import (
+    async_h2d,
     is_cuda,
     is_gfx1250_supported,
     is_hip,
@@ -86,6 +89,132 @@ logger = logging.getLogger(__name__)
 SYNC_TOKEN_IDS_ACROSS_TP = envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP.get()
 SGLANG_RETURN_ORIGINAL_LOGPROB = get_bool_env_var("SGLANG_RETURN_ORIGINAL_LOGPROB")
 _CUSTOM_SAMPLER_FACTORIES: Dict[str, Callable[[], "Sampler"]] = {}
+
+_FAST_MIXED_VERIFY_ENV = "SGLANG_OPT_DSV41_FAST_MIXED_VERIFY"
+_fast_mixed_verify_cache: Optional[tuple[str, bool]] = None
+
+
+def _fast_mixed_verify_on() -> bool:
+    global _fast_mixed_verify_cache
+    raw = os.environ.get(_FAST_MIXED_VERIFY_ENV, "0")
+    if _fast_mixed_verify_cache is not None and _fast_mixed_verify_cache[0] == raw:
+        return _fast_mixed_verify_cache[1]
+    enabled = raw.strip().lower() in ("1", "true", "yes", "on")
+    _fast_mixed_verify_cache = (raw, enabled)
+    return enabled
+
+
+def _reset_fast_mixed_verify_cache() -> None:
+    global _fast_mixed_verify_cache
+    _fast_mixed_verify_cache = None
+
+
+def attach_fast_mixed_sampling_metadata(
+    sampling_info: SamplingBatchInfo,
+    reqs,
+    *,
+    vocab_size: Optional[int] = None,
+) -> None:
+    """Populate precomputed row-partition indices on ``sampling_info`` purely from CPU ``reqs``."""
+    bs = len(reqs)
+    if bs <= 0:
+        return
+    resolved_vocab = int(
+        vocab_size if vocab_size is not None else sampling_info.vocab_size
+    )
+    top_k_cap = min(TOP_K_ALL, resolved_vocab)
+
+    greedy_idx: list[int] = []
+    temp_only_idx: list[int] = []
+    trunc_idx: list[int] = []
+    trunc_top_ks: list[int] = []
+    trunc_active_top_p_sub: list[int] = []
+    trunc_active_top_k_sub: list[int] = []
+    trunc_active_min_p_sub: list[int] = []
+
+    for i, req in enumerate(reqs):
+        sp = getattr(req, "sampling_params", None)
+        if sp is None:
+            return
+        temp = float(sp.temperature)
+        raw_top_k = int(sp.top_k)
+        if temp <= 0.0 or temp < _SAMPLING_EPS or raw_top_k == 1:
+            greedy_idx.append(i)
+            continue
+        top_p = float(sp.top_p)
+        min_p = float(getattr(sp, "min_p", 0.0) or 0.0)
+        req_top_p = 0.0 < top_p < 1.0
+        req_top_k = 1 < raw_top_k < top_k_cap
+        req_min_p = min_p > 0.0
+        if req_top_p or req_top_k or req_min_p:
+            sub_pos = len(trunc_idx)
+            trunc_idx.append(i)
+            trunc_top_ks.append(
+                raw_top_k if 1 <= raw_top_k < resolved_vocab else resolved_vocab
+            )
+            if req_top_p:
+                trunc_active_top_p_sub.append(sub_pos)
+            if req_top_k:
+                trunc_active_top_k_sub.append(sub_pos)
+            if req_min_p:
+                trunc_active_min_p_sub.append(sub_pos)
+        else:
+            temp_only_idx.append(i)
+
+    k = len(trunc_idx)
+    need_partial_top_p = 0 < len(trunc_active_top_p_sub) < k
+    need_partial_top_k = 0 < len(trunc_active_top_k_sub) < k
+
+    packed: list[int] = []
+    g_end = len(greedy_idx)
+    packed.extend(greedy_idx)
+    t_end = g_end + len(temp_only_idx)
+    packed.extend(temp_only_idx)
+    r_end = t_end + k
+    packed.extend(trunc_idx)
+    p_end = r_end + (len(trunc_active_top_p_sub) if need_partial_top_p else 0)
+    if need_partial_top_p:
+        packed.extend(trunc_active_top_p_sub)
+    k_end = p_end + (len(trunc_active_top_k_sub) if need_partial_top_k else 0)
+    if need_partial_top_k:
+        packed.extend(trunc_active_top_k_sub)
+
+    device = torch.device(sampling_info.device)
+    staged = async_h2d(packed, dtype=torch.int64, device=device) if packed else None
+    empty = None
+    if staged is None:
+        empty = torch.empty(0, dtype=torch.int64, device=device)
+
+    def _slice(start: int, end: int) -> torch.Tensor:
+        if staged is None or start == end:
+            return (
+                empty
+                if empty is not None
+                else torch.empty(0, dtype=torch.int64, device=device)
+            )
+        return staged[start:end]
+
+    sampling_info._greedy_row_indices = _slice(0, g_end)
+    sampling_info._temp_only_row_indices = _slice(g_end, t_end)
+    sampling_info._truncated_row_indices = _slice(t_end, r_end)
+    sampling_info._trunc_need_top_p = len(trunc_active_top_p_sub) > 0
+    sampling_info._trunc_need_top_k = len(trunc_active_top_k_sub) > 0
+    sampling_info._trunc_need_min_p = len(trunc_active_min_p_sub) > 0
+    sampling_info._trunc_max_top_k = max(trunc_top_ks) if trunc_top_ks else None
+    sampling_info._trunc_active_top_p_row_indices = (
+        _slice(r_end, p_end) if need_partial_top_p else None
+    )
+    sampling_info._trunc_active_top_k_row_indices = (
+        _slice(p_end, k_end) if need_partial_top_k else None
+    )
+    if k == bs:
+        sampling_info._active_row_stride = 1
+        sampling_info._active_top_p_row_indices = (
+            sampling_info._trunc_active_top_p_row_indices
+        )
+        sampling_info._active_top_k_row_indices = (
+            sampling_info._trunc_active_top_k_row_indices
+        )
 
 
 def _trace_e2e_sampler(stage: str, **fields) -> None:
@@ -344,6 +473,241 @@ class Sampler(nn.Module):
         _trace_e2e_sampler("forward_returned")
         return batch_next_token_ids
 
+    def _apply_selective_min_p_renorms(
+        self,
+        probs: torch.Tensor,
+        sampling_info,
+    ) -> torch.Tensor:
+        """Apply top-p and top-k renorms before min-p, skipping inactive filters/rows.
+
+        Never mutates the caller's ``probs`` buffer in place (``Sampler.forward``
+        reads ``torch.log(probs)`` afterwards when ``return_logprob`` is set).
+        """
+        n_rows = int(probs.shape[0])
+        owns_buffer = False
+
+        if sampling_info.facts.need_top_p:
+            active_top_p = getattr(sampling_info, "_active_top_p_row_indices", None)
+            if active_top_p is not None and active_top_p.numel() < n_rows:
+                if active_top_p.numel() > 0:
+                    active_top_p = active_top_p.to(
+                        device=probs.device, dtype=torch.int64
+                    )
+                    sub_probs = top_p_renorm_prob(
+                        probs.index_select(0, active_top_p),
+                        sampling_info.top_ps.index_select(0, active_top_p),
+                    )
+                    if not owns_buffer:
+                        probs = probs.clone()
+                        owns_buffer = True
+                    probs.index_copy_(0, active_top_p, sub_probs.to(probs.dtype))
+            else:
+                probs = top_p_renorm_prob(probs, sampling_info.top_ps)
+                owns_buffer = True
+
+        if sampling_info.facts.need_top_k:
+            active_top_k = getattr(sampling_info, "_active_top_k_row_indices", None)
+            if active_top_k is not None and active_top_k.numel() < n_rows:
+                if active_top_k.numel() > 0:
+                    active_top_k = active_top_k.to(
+                        device=probs.device, dtype=torch.int64
+                    )
+                    sub_probs = top_k_renorm_prob(
+                        probs.index_select(0, active_top_k),
+                        sampling_info.top_ks.index_select(0, active_top_k),
+                    )
+                    if not owns_buffer:
+                        probs = probs.clone()
+                        owns_buffer = True
+                    probs.index_copy_(0, active_top_k, sub_probs.to(probs.dtype))
+            else:
+                probs = top_k_renorm_prob(probs, sampling_info.top_ks)
+                owns_buffer = True
+
+        return probs
+
+    def _sample_truncated_rows_unmasked(
+        self,
+        probs: torch.Tensor,
+        sampling_info,
+        positions: Optional[torch.Tensor],
+        backend: str,
+    ) -> torch.Tensor:
+        """Sample unmasked, unseeded truncated rows with row-selective top-p/top-k."""
+        n_rows = int(probs.shape[0])
+        active_top_p = getattr(sampling_info, "_active_top_p_row_indices", None)
+        if (
+            not sampling_info.facts.need_min_p
+            and not sampling_info.facts.need_top_k
+            and not sampling_info.facts.any_greedy
+            and sampling_info.facts.need_top_p
+            and active_top_p is not None
+            and active_top_p.numel() < n_rows
+        ):
+            if active_top_p.numel() == 0:
+                return sampling_from_probs_torch(
+                    probs, sampling_seeds=None, positions=positions
+                )
+            active_top_p = active_top_p.to(device=probs.device, dtype=torch.int64)
+            sub_probs_in = probs.index_select(0, active_top_p)
+            sub_top_ps = sampling_info.top_ps.index_select(0, active_top_p)
+            if (
+                backend in ("flashinfer", "intel_xpu")
+                and globals().get("top_p_renorm_prob") is not None
+            ):
+                renormed = top_p_renorm_prob(sub_probs_in, sub_top_ps)
+            else:
+                renormed = top_p_normalize_probs_torch(sub_probs_in, sub_top_ps)
+            work_probs = probs.clone()
+            work_probs.index_copy_(0, active_top_p, renormed.to(probs.dtype))
+            return sampling_from_probs_torch(
+                work_probs, sampling_seeds=None, positions=positions
+            )
+
+        if backend in ("flashinfer", "intel_xpu"):
+            if sampling_info.facts.need_min_p:
+                probs = self._apply_selective_min_p_renorms(probs, sampling_info)
+                return min_p_sampling_from_probs(probs, sampling_info.min_ps)
+            return top_k_top_p_sampling_from_probs(
+                probs.contiguous(),
+                sampling_info.top_ks,
+                sampling_info.top_ps,
+                filter_apply_order="joint",
+            )
+        if backend == "pytorch":
+            return top_k_top_p_min_p_sampling_from_probs_torch(
+                probs,
+                sampling_info.top_ks,
+                sampling_info.top_ps,
+                sampling_info.min_ps,
+                sampling_info.facts.need_min_p,
+                None,
+                positions,
+                return_filtered_probs=False,
+                max_top_k=sampling_info.facts.max_top_k,
+            )
+        raise ValueError(f"Invalid sampling backend: {backend}")
+
+    def _try_fast_mixed_sample_from_probs(
+        self,
+        probs: torch.Tensor,
+        sampling_info: SamplingBatchInfo,
+        positions: Optional[torch.Tensor],
+        backend: str,
+    ) -> Optional[torch.Tensor]:
+        """Partitioned/row-selective sampling using only CPU-precomputed indices (no sync)."""
+        bs = int(probs.shape[0])
+        if bs <= 0:
+            return None
+
+        trunc_rows = getattr(sampling_info, "_truncated_row_indices", None)
+        if trunc_rows is None and getattr(sampling_info, "reqs", None) is not None:
+            attach_fast_mixed_sampling_metadata(
+                sampling_info, sampling_info.reqs, vocab_size=int(probs.shape[-1])
+            )
+            trunc_rows = getattr(sampling_info, "_truncated_row_indices", None)
+
+        if trunc_rows is not None:
+            greedy_rows = getattr(sampling_info, "_greedy_row_indices", None)
+            temp_rows = getattr(sampling_info, "_temp_only_row_indices", None)
+            n_greedy = 0 if greedy_rows is None else int(greedy_rows.numel())
+            n_temp = 0 if temp_rows is None else int(temp_rows.numel())
+            n_trunc = int(trunc_rows.numel())
+            if n_greedy + n_temp + n_trunc == bs:
+                if n_trunc == 0:
+                    if n_greedy == 0:
+                        return sampling_from_probs_torch(
+                            probs, sampling_seeds=None, positions=positions
+                        )
+                    if n_temp == 0:
+                        return sampler_argmax(probs).to(torch.int32)
+                if n_trunc < bs:
+                    out = torch.empty(bs, dtype=torch.int32, device=probs.device)
+                    if n_greedy > 0:
+                        g_idx = greedy_rows.to(device=probs.device, dtype=torch.int64)
+                        g_tokens = sampler_argmax(probs.index_select(0, g_idx)).to(
+                            torch.int32
+                        )
+                        out.index_copy_(0, g_idx, g_tokens)
+                    if n_temp > 0:
+                        t_idx = temp_rows.to(device=probs.device, dtype=torch.int64)
+                        t_pos = (
+                            None
+                            if positions is None
+                            else positions.index_select(0, t_idx)
+                        )
+                        t_tokens = sampling_from_probs_torch(
+                            probs.index_select(0, t_idx),
+                            sampling_seeds=None,
+                            positions=t_pos,
+                        ).to(torch.int32)
+                        out.index_copy_(0, t_idx, t_tokens)
+                    if n_trunc > 0:
+                        r_idx = trunc_rows.to(device=probs.device, dtype=torch.int64)
+                        r_pos = (
+                            None
+                            if positions is None
+                            else positions.index_select(0, r_idx)
+                        )
+                        sub_facts = SamplingFacts(
+                            any_greedy=False,
+                            need_top_p=bool(
+                                getattr(
+                                    sampling_info,
+                                    "_trunc_need_top_p",
+                                    sampling_info.facts.need_top_p,
+                                )
+                            ),
+                            need_top_k=bool(
+                                getattr(
+                                    sampling_info,
+                                    "_trunc_need_top_k",
+                                    sampling_info.facts.need_top_k,
+                                )
+                            ),
+                            need_min_p=bool(
+                                getattr(
+                                    sampling_info,
+                                    "_trunc_need_min_p",
+                                    sampling_info.facts.need_min_p,
+                                )
+                            ),
+                            max_top_k=getattr(
+                                sampling_info,
+                                "_trunc_max_top_k",
+                                sampling_info.facts.max_top_k,
+                            ),
+                        )
+                        sub_info = SimpleNamespace(
+                            top_ks=sampling_info.top_ks.index_select(0, r_idx),
+                            top_ps=sampling_info.top_ps.index_select(0, r_idx),
+                            min_ps=(
+                                None
+                                if sampling_info.min_ps is None
+                                else sampling_info.min_ps.index_select(0, r_idx)
+                            ),
+                            facts=sub_facts,
+                            sampling_seeds=None,
+                            _active_top_p_row_indices=getattr(
+                                sampling_info, "_trunc_active_top_p_row_indices", None
+                            ),
+                            _active_top_k_row_indices=getattr(
+                                sampling_info, "_trunc_active_top_k_row_indices", None
+                            ),
+                        )
+                        r_tokens = self._sample_truncated_rows_unmasked(
+                            probs.index_select(0, r_idx),
+                            sub_info,
+                            r_pos,
+                            backend,
+                        ).to(torch.int32)
+                        out.index_copy_(0, r_idx, r_tokens)
+                    return out
+
+        return self._sample_truncated_rows_unmasked(
+            probs, sampling_info, positions, backend
+        )
+
     def _sample_from_probs(
         self,
         probs: torch.Tensor,
@@ -389,6 +753,17 @@ class Sampler(nn.Module):
                 # Seeded draws must not depend on the row's batch slot; FlashInfer's seeds do,
                 # the torch sampler's hash of (seed, position) does not.
                 backend = "pytorch"
+            if (
+                _fast_mixed_verify_on()
+                and not return_sampling_mask
+                and sampling_info.sampling_seeds is None
+                and backend in ("flashinfer", "intel_xpu", "pytorch")
+            ):
+                fast_out = self._try_fast_mixed_sample_from_probs(
+                    probs, sampling_info, positions, backend
+                )
+                if fast_out is not None:
+                    return fast_out, None
             if backend in ("flashinfer", "intel_xpu"):
                 if sampling_info.facts.need_min_p:
                     # Apply top-p before top-k renormalization to preserve the original

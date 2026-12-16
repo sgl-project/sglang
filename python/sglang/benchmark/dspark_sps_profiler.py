@@ -1,20 +1,25 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["msgspec", "requests", "plotly", "kaleido", "numpy"]
+# dependencies = ["aiohttp", "msgspec", "requests", "plotly", "kaleido", "numpy"]
 # ///
 from __future__ import annotations
 
 import argparse
+import asyncio
 import importlib.util
+import itertools
 import json
 import logging
 import math
 import random
+import secrets
 import statistics
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import msgspec
 import numpy as np
@@ -62,6 +67,8 @@ except ImportError as exc:
     should_skip_due_to_token_capacity = None
 
 DEFAULT_OUT = "dspark_sps.json"
+DEFAULT_MBIN_WIDTH = 64
+NVML_CLOCKS_THROTTLE_REASON_SW_POWER_CAP = 0x0000000000000004
 # Both plan their verify budget with the DSpark verify planner.
 PROFILED_ALGORITHMS = ("DSPARK", "DFLASH")
 DEFAULT_MAX_BATCH_SIZE = 256
@@ -76,12 +83,15 @@ STEP_TIME_FLOOR_SECONDS = 0.02
 WARMUP_ROUND_STEADY_STEPS = 16
 POLL_INTERVAL_SECONDS = 2.0
 LOAD_JOIN_TIMEOUT_SECONDS = 60.0
+FLUSH_DRAIN_TIMEOUT_SECONDS = 60.0
 MATCH_FRACTION_WARN = 0.9
 MATCH_FRACTION_ERROR = 0.5
 PROFILE_SEED = 42
 REQUIRED_SIMULATE_ACC_LEN = 1.0
 RANDOM_TOKEN_LOW = 1000
 RANDOM_TOKEN_HIGH_MARGIN = 1000
+# Randomize independent profiler processes and never reuse a room within a sweep.
+_BOOTSTRAP_ROOMS = itertools.count(secrets.randbits(63))
 
 STATIC_CONDITIONING_CAVEAT = (
     "Profiled with SGLANG_RAGGED_VERIFY_MODE=static: a verify step of B tokens "
@@ -102,6 +112,7 @@ class SpsRow(msgspec.Struct, frozen=True):
     num_running_reqs: int
     num_verify_tokens: int
     step_time: float
+    collective_step_id: int | None = None
 
 
 # Server-side per-step record feed: the DsparkInfoDumper 'core' +
@@ -125,6 +136,9 @@ class ServerContext(msgspec.Struct, frozen=True):
     skip_max_running_requests_threshold: float
     skip_token_capacity_threshold: float
     admin_api_key: Optional[str] = None
+    prefill_url: str | None = None
+    bootstrap_port: int | None = None
+    bootstrap_host: str | None = None
 
 
 class RoundSettings(msgspec.Struct, frozen=True):
@@ -154,6 +168,92 @@ class RoundOutcome(msgspec.Struct, frozen=True):
     rank_rows: list[list[SpsRow]]
     load_info: LoadInfo
     frac: Optional[float] = None
+    gpu_state_begin: Optional[dict] = None
+    gpu_state_end: Optional[dict] = None
+
+
+def _is_local_base_url(base_url: Optional[str]) -> bool:
+    if not base_url:
+        return False
+    from urllib.parse import urlparse
+
+    host = (urlparse(base_url).hostname or "").strip().lower()
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def sample_profiler_gpu_state(base_url: Optional[str] = None) -> Optional[dict]:
+    """Sample live local SM clock and NVML throttle reasons, or None when
+    targeting a remote worker URL or running without CUDA/NVML."""
+    if base_url is not None and not _is_local_base_url(base_url):
+        return None
+    try:
+        from sglang.kernels.jit.benchmark.marker.record import sample_gpu_state
+
+        state = sample_gpu_state()
+        reasons = int(state.throttle_reasons)
+        return {
+            "scope": "local_profiler_gpu",
+            "sm_clock_mhz": int(state.sm_clock_mhz),
+            "temperature_c": int(state.temperature_c),
+            "throttle_reasons": reasons,
+            "sw_power_cap": bool(reasons & NVML_CLOCKS_THROTTLE_REASON_SW_POWER_CAP),
+        }
+    except Exception:
+        pass
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        sm_clock_mhz = int(
+            pynvml.nvmlDeviceGetClockInfo(handle, pynvml.NVML_CLOCK_SM)
+        )
+        temperature_c = int(
+            pynvml.nvmlDeviceGetTemperature(handle, pynvml.NVML_TEMPERATURE_GPU)
+        )
+        reasons = int(pynvml.nvmlDeviceGetCurrentClocksThrottleReasons(handle))
+        sw_cap_mask = int(
+            getattr(
+                pynvml,
+                "nvmlClocksThrottleReasonSwPowerCap",
+                NVML_CLOCKS_THROTTLE_REASON_SW_POWER_CAP,
+            )
+        )
+        return {
+            "scope": "local_nvml_gpu0",
+            "sm_clock_mhz": sm_clock_mhz,
+            "temperature_c": temperature_c,
+            "throttle_reasons": reasons,
+            "sw_power_cap": bool(reasons & sw_cap_mask),
+        }
+    except Exception:
+        return None
+
+
+def extract_gpu_telemetry(
+    gpu_state_begin: Optional[dict], gpu_state_end: Optional[dict]
+) -> tuple[Optional[int], Optional[bool]]:
+    """Summarize ``(sm_clock_mhz, sw_power_cap)`` from begin/end GPU snapshots."""
+    states = [s for s in (gpu_state_begin, gpu_state_end) if isinstance(s, dict)]
+    if not states:
+        return None, None
+    sm_clock_mhz: Optional[int] = None
+    for state in (gpu_state_end, gpu_state_begin):
+        if isinstance(state, dict) and state.get("sm_clock_mhz") is not None:
+            sm_clock_mhz = int(state["sm_clock_mhz"])
+            break
+    sw_power_cap = False
+    for state in states:
+        if state.get("sw_power_cap"):
+            sw_power_cap = True
+            break
+        reasons = state.get("throttle_reasons")
+        if reasons is not None and (
+            int(reasons) & NVML_CLOCKS_THROTTLE_REASON_SW_POWER_CAP
+        ):
+            sw_power_cap = True
+            break
+    return sm_clock_mhz, sw_power_cap
 
 
 def out_paths(*, out: str) -> dict[str, Path]:
@@ -178,6 +278,8 @@ def run_profile(
     fracs: Optional[list[float]],
     admin_api_key: Optional[str] = None,
     load_url: Optional[str] = None,
+    prefill_url: str | None = None,
+    bootstrap_host: str | None = None,
 ) -> None:
     if get_tokenizer is None:
         raise RuntimeError(
@@ -210,6 +312,8 @@ def run_profile(
 
     context = fetch_server_context(
         base_url=base_url,
+        prefill_url=prefill_url,
+        bootstrap_host=bootstrap_host,
         local_tokenizer_path=local_tokenizer_path,
         allowed_modes=("compact", "cap-accept") if offdiag else ("static",),
         admin_api_key=admin_api_key,
@@ -262,6 +366,20 @@ def run_profile(
                     outcome.load_info.wall_seconds,
                     ["%.4f" % value for value in outcome.per_rank_median_step_time],
                 )
+                sm_clock_mhz, sw_power_cap = extract_gpu_telemetry(
+                    outcome.gpu_state_begin, outcome.gpu_state_end
+                )
+                if sw_power_cap:
+                    logger.warning(
+                        "SW_POWER_CAP tripped during round bs=%s (per-rank %s, "
+                        "frac=%s, batch_tokens=%s, sm_clock_mhz=%s); profiled "
+                        "step times reflect power-capped clocks.",
+                        outcome.batch_size,
+                        outcome.batch_size_per_rank,
+                        outcome.frac,
+                        outcome.batch_tokens,
+                        sm_clock_mhz,
+                    )
                 append_round_files(
                     records_path=paths["records"],
                     rounds_path=paths["rounds"],
@@ -303,6 +421,7 @@ def fit_profile(
     max_batch_tokens: Optional[int],
     self_check: bool,
     plot: bool,
+    mbin_width: int = DEFAULT_MBIN_WIDTH,
 ) -> None:
     paths = out_paths(out=out)
     if not paths["rounds"].exists():
@@ -317,7 +436,10 @@ def fit_profile(
     offdiag = any(summary.get("frac") is not None for summary in summaries)
 
     table = build_table_from_summaries(
-        summaries=summaries, max_batch_tokens=max_batch_tokens, offdiag=offdiag
+        summaries=summaries,
+        max_batch_tokens=max_batch_tokens,
+        offdiag=offdiag,
+        mbin_width=mbin_width,
     )
     paths["table"].write_text(table.to_json(), encoding="utf-8")
     if offdiag:
@@ -359,9 +481,14 @@ def profile_all(
     plot: bool,
     admin_api_key: Optional[str] = None,
     load_url: Optional[str] = None,
+    prefill_url: str | None = None,
+    bootstrap_host: str | None = None,
+    mbin_width: int = DEFAULT_MBIN_WIDTH,
 ) -> None:
     run_profile(
         base_url=base_url,
+        prefill_url=prefill_url,
+        bootstrap_host=bootstrap_host,
         batch_sizes=batch_sizes,
         settings=settings,
         out=out,
@@ -376,6 +503,7 @@ def profile_all(
         max_batch_tokens=max_batch_tokens,
         self_check=self_check,
         plot=plot,
+        mbin_width=mbin_width,
     )
 
 
@@ -400,11 +528,16 @@ def summaries_to_cells(*, summaries: list[dict]) -> list[dict]:
 
 
 def build_table_from_summaries(
-    *, summaries: list[dict], max_batch_tokens: Optional[int], offdiag: bool
+    *,
+    summaries: list[dict],
+    max_batch_tokens: Optional[int],
+    offdiag: bool,
+    mbin_width: int = DEFAULT_MBIN_WIDTH,
 ):
     if offdiag:
         return build_additive_table_from_cells(
-            cells=summaries_to_cells(summaries=summaries)
+            cells=summaries_to_cells(summaries=summaries),
+            mbin_width=mbin_width,
         )
 
     by_batch_tokens: dict[int, list[float]] = {}
@@ -419,6 +552,20 @@ def build_table_from_summaries(
     return profile_sps_table(probes=probes, max_batch_tokens=max_batch_tokens)
 
 
+def fetch_server_info(base_url: str) -> dict:
+    """Query ``/server_info``, falling back to deprecated ``/get_server_info``."""
+    try:
+        response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
+        response.raise_for_status()
+        return response.json()
+    except requests.HTTPError as exc:
+        if exc.response is None or exc.response.status_code not in (404, 405):
+            raise
+    response = requests.get(base_url + "/get_server_info", timeout=DEFAULT_TIMEOUT)
+    response.raise_for_status()
+    return response.json()
+
+
 def fetch_server_context(
     *,
     base_url: str,
@@ -426,10 +573,13 @@ def fetch_server_context(
     allowed_modes: tuple[str, ...] = ("static",),
     admin_api_key: Optional[str] = None,
     load_url: Optional[str] = None,
+    prefill_url: str | None = None,
+    bootstrap_host: str | None = None,
 ) -> ServerContext:
-    response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
-    response.raise_for_status()
-    info = response.json()
+    if bootstrap_host is not None and prefill_url is None:
+        raise ValueError("--bootstrap-host requires --prefill-url.")
+    base_url = base_url.rstrip("/")
+    info = fetch_server_info(base_url)
 
     speculative_algorithm = info.get("speculative_algorithm")
     if speculative_algorithm not in PROFILED_ALGORITHMS:
@@ -505,6 +655,26 @@ def fetch_server_context(
 
     internal_state = internal_states[0]
     dp_size = len(internal_states)
+    bootstrap_port = None
+    if prefill_url is not None:
+        prefill_url = prefill_url.rstrip("/")
+        if info.get("disaggregation_mode") != "decode":
+            raise ValueError(
+                f"--base-url {base_url} must point to a decode worker in PD mode."
+            )
+        bootstrap_host = bootstrap_host or urlsplit(prefill_url).hostname
+        if not bootstrap_host:
+            raise ValueError("PD load requires a prefill hostname or --bootstrap-host.")
+        prefill_info = fetch_server_info(prefill_url)
+        if prefill_info.get("disaggregation_mode") != "prefill":
+            raise ValueError(
+                f"--prefill-url {prefill_url} must point to a prefill worker."
+            )
+        bootstrap_port = prefill_info.get("disaggregation_bootstrap_port")
+        if type(bootstrap_port) is not int or not 1 <= bootstrap_port <= 65535:
+            raise ValueError(
+                f"{prefill_url} reported an invalid bootstrap port: {bootstrap_port!r}"
+            )
     cuda_graph_max_bs = resolve_cuda_graph_max_bs(internal_state=internal_state)
     max_running_per_dp = internal_state.get("effective_max_running_requests_per_dp", -1)
     if max_running_per_dp and max_running_per_dp > 0:
@@ -535,6 +705,9 @@ def fetch_server_context(
         skip_max_running_requests_threshold=skip_max_running,
         skip_token_capacity_threshold=skip_token_capacity,
         admin_api_key=admin_api_key,
+        prefill_url=prefill_url,
+        bootstrap_port=bootstrap_port,
+        bootstrap_host=bootstrap_host,
     )
 
 
@@ -637,6 +810,8 @@ def run_warmup_round(
             frac=frac,
         )
     except Exception:
+        if context.prefill_url is not None:
+            raise
         logger.warning("Warmup round failed; continuing.", exc_info=True)
 
 
@@ -661,19 +836,30 @@ def run_one_round(
     ):
         return None
 
+    worker_urls = [context.base_url]
+    if context.prefill_url is not None:
+        worker_urls.append(context.prefill_url)
+    for url in worker_urls:
+        flush_cache(
+            base_url=url,
+            admin_api_key=context.admin_api_key,
+            required=context.prefill_url is not None,
+        )
     if frac is not None:
         set_forced_budget_frac(
             base_url=context.base_url,
             frac=frac,
             admin_api_key=context.admin_api_key,
         )
-
-    flush_cache(base_url=context.base_url, admin_api_key=context.admin_api_key)
     watermarks = [
         max((row.forward_ct for row in rows), default=-1)
-        for rows in fetch_rank_rows(base_url=context.base_url)
+        for rows in fetch_rank_rows(
+            base_url=context.base_url, pd=context.prefill_url is not None
+        )
     ]
 
+    gpu_state_begin = sample_profiler_gpu_state(base_url=context.base_url)
+    gpu_state_end: Optional[dict] = None
     start_time = time.monotonic()
     load_thread = start_load(
         base_url=context.load_url,
@@ -683,18 +869,34 @@ def run_one_round(
         temperature=settings.temperature,
         vocab_size=vocab_size,
         rng=rng,
+        prefill_url=context.prefill_url,
+        bootstrap_port=context.bootstrap_port,
+        bootstrap_host=context.bootstrap_host,
+        dp_size=context.dp_size,
+        timeout_seconds=settings.round_timeout_seconds + LOAD_JOIN_TIMEOUT_SECONDS,
     )
-    reached_target = wait_for_aligned_steps(
-        context=context,
-        watermarks=watermarks,
-        batch_size_per_rank=batch_size_per_rank,
-        min_steady_steps=settings.min_steady_steps,
-        min_steady_seconds=settings.min_steady_seconds,
-        timeout_seconds=settings.round_timeout_seconds,
-    )
-    abort_all_requests(base_url=context.base_url, admin_api_key=context.admin_api_key)
-    load_thread.join(timeout=LOAD_JOIN_TIMEOUT_SECONDS)
+    with ExitStack() as cleanup:
+        cleanup.callback(load_thread.join, timeout=LOAD_JOIN_TIMEOUT_SECONDS)
+        for url in worker_urls:
+            cleanup.callback(
+                abort_all_requests, base_url=url, admin_api_key=context.admin_api_key
+            )
+        reached_target = wait_for_aligned_steps(
+            context=context,
+            watermarks=watermarks,
+            batch_size_per_rank=batch_size_per_rank,
+            min_steady_steps=settings.min_steady_steps,
+            min_steady_seconds=settings.min_steady_seconds,
+            timeout_seconds=settings.round_timeout_seconds,
+            load_thread=load_thread,
+        )
+        # Sample live GPU clock/power-cap state while steady load is still active.
+        gpu_state_end = sample_profiler_gpu_state(base_url=context.base_url)
     if load_thread.is_alive():
+        if context.prefill_url is not None:
+            raise RuntimeError(
+                f"PD load for bs={batch_size} failed to drain after abort."
+            )
         logger.warning(
             "Load batch for bs=%s did not return within %.0fs after abort; "
             "continuing with the collected records.",
@@ -712,7 +914,9 @@ def run_one_round(
             settings.min_steady_seconds,
         )
 
-    rank_rows = fetch_rank_rows(base_url=context.base_url)
+    rank_rows = fetch_rank_rows(
+        base_url=context.base_url, pd=context.prefill_url is not None
+    )
     if len(rank_rows) != len(watermarks):
         raise RuntimeError(
             f"DP rank count changed mid-profile: {len(watermarks)} -> {len(rank_rows)}."
@@ -734,7 +938,20 @@ def run_one_round(
             reached_target=reached_target,
         ),
         frac=frac,
+        gpu_state_begin=gpu_state_begin,
+        gpu_state_end=gpu_state_end,
     )
+
+
+class LoadThread(threading.Thread):
+    error: Exception | None = None
+
+    def run(self) -> None:
+        try:
+            super().run()
+        except Exception as exc:
+            self.error = exc
+            logger.debug("Load thread failed.", exc_info=True)
 
 
 def start_load(
@@ -746,7 +963,12 @@ def start_load(
     temperature: float,
     vocab_size: int,
     rng: random.Random,
-) -> threading.Thread:
+    prefill_url: str | None = None,
+    bootstrap_port: int | None = None,
+    bootstrap_host: str | None = None,
+    dp_size: int = 1,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+) -> LoadThread:
     token_high = vocab_size - RANDOM_TOKEN_HIGH_MARGIN
     if token_high <= RANDOM_TOKEN_LOW:
         raise ValueError(f"vocab_size={vocab_size} too small for random prompts.")
@@ -765,8 +987,21 @@ def start_load(
     }
 
     def _post() -> None:
+        if prefill_url is not None:
+            asyncio.run(
+                post_pd_load(
+                    prefill_url=prefill_url,
+                    decode_url=base_url,
+                    bootstrap_port=bootstrap_port,
+                    bootstrap_host=bootstrap_host,
+                    dp_size=dp_size,
+                    payload=payload,
+                    timeout_seconds=timeout_seconds,
+                )
+            )
+            return
         try:
-            requests.post(base_url + "/generate", json=payload, timeout=DEFAULT_TIMEOUT)
+            requests.post(base_url + "/generate", json=payload, timeout=timeout_seconds)
         except Exception:
             logger.warning(
                 "Load batch POST /generate failed (expected on abort for some "
@@ -774,9 +1009,55 @@ def start_load(
                 exc_info=True,
             )
 
-    thread = threading.Thread(target=_post, daemon=True)
+    thread = LoadThread(target=_post, daemon=True)
     thread.start()
     return thread
+
+
+async def post_pd_load(
+    *,
+    prefill_url: str,
+    decode_url: str,
+    bootstrap_port: int | None,
+    bootstrap_host: str | None = None,
+    dp_size: int,
+    payload: dict,
+    timeout_seconds: float = DEFAULT_TIMEOUT,
+) -> None:
+    import aiohttp
+
+    bootstrap_host = bootstrap_host or urlsplit(prefill_url).hostname
+    if not bootstrap_host or bootstrap_port is None:
+        raise ValueError("PD load requires a prefill hostname and bootstrap port.")
+    if dp_size < 1 or len(payload["input_ids"]) % dp_size != 0:
+        raise ValueError(
+            "The PD request count must be divisible by the decode DP size."
+        )
+
+    # Both halves must be in flight for KV transfer. A small connector limit
+    # would also prevent large batches from reaching steady state.
+    async with aiohttp.ClientSession(
+        connector=aiohttp.TCPConnector(limit=0),
+        timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+    ) as session:
+
+        async def post(url: str, body: dict) -> None:
+            async with session.post(url + "/generate", json=body) as response:
+                response.raise_for_status()
+                await response.read()
+
+        posts = []
+        for index, prompt in enumerate(payload["input_ids"]):
+            body = {
+                **payload,
+                "input_ids": prompt,
+                "bootstrap_host": bootstrap_host,
+                "bootstrap_port": bootstrap_port,
+                "bootstrap_room": next(_BOOTSTRAP_ROOMS) % (1 << 63),
+            }
+            posts.append(post(prefill_url, body))
+            posts.append(post(decode_url, {**body, "routed_dp_rank": index % dp_size}))
+        await asyncio.gather(*posts)
 
 
 def wait_for_aligned_steps(
@@ -787,13 +1068,20 @@ def wait_for_aligned_steps(
     min_steady_steps: int,
     min_steady_seconds: float,
     timeout_seconds: float,
+    load_thread: LoadThread | None = None,
 ) -> bool:
     deadline = time.monotonic() + timeout_seconds
     steady_start: Optional[float] = None
     while time.monotonic() < deadline:
         time.sleep(POLL_INTERVAL_SECONDS)
+        if load_thread is not None and load_thread.error is not None:
+            raise RuntimeError(
+                "Load POST /generate failed before abort."
+            ) from load_thread.error
         try:
-            rank_rows = fetch_rank_rows(base_url=context.base_url)
+            rank_rows = fetch_rank_rows(
+                base_url=context.base_url, pd=context.prefill_url is not None
+            )
         except Exception:
             logger.warning("Polling /server_info failed; retrying.", exc_info=True)
             continue
@@ -830,7 +1118,7 @@ def count_aligned_steps(
 ) -> int:
     if any(not rows for rows in rank_rows):
         return 0
-    by_ct_per_rank = [{row.forward_ct: row for row in rows} for rows in rank_rows]
+    by_ct_per_rank = index_steps_per_rank(rank_rows)
     common_cts = set(by_ct_per_rank[0])
     for by_ct in by_ct_per_rank[1:]:
         common_cts &= set(by_ct)
@@ -842,6 +1130,21 @@ def count_aligned_steps(
             for by_ct in by_ct_per_rank
         )
     )
+
+
+def index_steps_per_rank(rank_rows: list[list[SpsRow]]) -> list[dict[int, SpsRow]]:
+    # Local forward counters can diverge during PD admission. Older workers
+    # only export that counter; never join it to a peer's collective step ID.
+    if any(row.collective_step_id is not None for rows in rank_rows for row in rows):
+        return [
+            {
+                row.collective_step_id: row
+                for row in rows
+                if row.collective_step_id is not None
+            }
+            for rows in rank_rows
+        ]
+    return [{row.forward_ct: row for row in rows} for rows in rank_rows]
 
 
 # Local copy: sglang.srt.utils pulls in torch, which the torch-free fallback (fit) lacks.
@@ -862,15 +1165,39 @@ def abort_all_requests(*, base_url: str, admin_api_key: Optional[str] = None) ->
     response.raise_for_status()
 
 
-def flush_cache(*, base_url: str, admin_api_key: Optional[str] = None) -> None:
-    try:
-        requests.post(
-            base_url + "/flush_cache",
-            headers=_admin_headers(admin_api_key),
-            timeout=DEFAULT_TIMEOUT,
+def flush_cache(
+    *, base_url: str, admin_api_key: Optional[str] = None, required: bool = False
+) -> None:
+    url = base_url + "/flush_cache"
+    headers = _admin_headers(admin_api_key)
+    if not required:
+        try:
+            requests.post(
+                url, headers=headers, timeout=DEFAULT_TIMEOUT
+            ).raise_for_status()
+        except requests.RequestException:
+            logger.warning("POST %s failed; continuing.", url, exc_info=True)
+        return
+
+    # The scheduler waits on is_fully_idle(), including PD bootstrap, prealloc
+    # and transfer queues. Older workers can return a busy 400 immediately.
+    deadline = time.monotonic() + FLUSH_DRAIN_TIMEOUT_SECONDS
+    backoff = 0.25
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out waiting for {url} to drain and flush.")
+        response = requests.post(
+            url,
+            params={"timeout": min(5.0, remaining)},
+            headers=headers,
+            timeout=remaining,
         )
-    except Exception:
-        logger.warning("POST /flush_cache failed; continuing.", exc_info=True)
+        if response.status_code != 400:
+            response.raise_for_status()
+            return
+        time.sleep(min(backoff, max(0.0, deadline - time.monotonic())))
+        backoff = min(2 * backoff, POLL_INTERVAL_SECONDS)
 
 
 def set_forced_budget_frac(
@@ -895,10 +1222,8 @@ def set_forced_budget_frac(
         )
 
 
-def fetch_rank_rows(*, base_url: str) -> list[list[SpsRow]]:
-    response = requests.get(base_url + "/server_info", timeout=DEFAULT_TIMEOUT)
-    response.raise_for_status()
-    internal_states = response.json().get("internal_states") or []
+def fetch_rank_rows(*, base_url: str, pd: bool = False) -> list[list[SpsRow]]:
+    internal_states = fetch_server_info(base_url).get("internal_states") or []
     rank_rows: list[list[SpsRow]] = []
     for state in internal_states:
         payload = state.get(INFO_RECORD_PAYLOAD_KEY) or {}
@@ -907,12 +1232,14 @@ def fetch_rank_rows(*, base_url: str) -> list[list[SpsRow]]:
             step_cpu_ms = record.get("step_cpu_ms")
             if step_cpu_ms is None:
                 continue
+            execution = (record.get("execution") or {}) if pd else {}
             rows.append(
                 SpsRow(
                     forward_ct=int(record["forward_ct"]),
                     num_running_reqs=int(record["num_running_reqs"]),
                     num_verify_tokens=int(record["num_verify_tokens"]),
                     step_time=float(step_cpu_ms) / 1000.0,
+                    collective_step_id=execution.get("collective_step_id"),
                 )
             )
         rank_rows.append(rows)
@@ -928,6 +1255,8 @@ def postprocess_round(
     min_steady_steps: int,
     load_info: LoadInfo,
     frac: Optional[float] = None,
+    gpu_state_begin: Optional[dict] = None,
+    gpu_state_end: Optional[dict] = None,
 ) -> RoundOutcome:
     offdiag = frac is not None
     batch_size = batch_size_per_rank * dp_size
@@ -938,7 +1267,6 @@ def postprocess_round(
             f"Expected records from {dp_size} DP ranks, got {len(rank_rows)}."
         )
 
-    by_ct_per_rank: list[dict[int, SpsRow]] = []
     for rank_index, rows in enumerate(rank_rows):
         if not rows:
             raise RuntimeError(
@@ -946,14 +1274,14 @@ def postprocess_round(
                 "round; the load generator did not reach it (DP imbalance or "
                 "the round was too short)."
             )
-        by_ct_per_rank.append({row.forward_ct: row for row in rows})
 
+    by_ct_per_rank = index_steps_per_rank(rank_rows)
     common_cts = set(by_ct_per_rank[0])
     for by_ct in by_ct_per_rank[1:]:
         common_cts &= set(by_ct)
     if not common_cts:
         raise RuntimeError(
-            "DP ranks share no common forward_ct in this round; their step "
+            "DP ranks share no common step ID in this round; their step "
             "counters are misaligned, so per-step cross-rank checks are "
             "impossible. This breaks the uniformity assumption of the table."
         )
@@ -966,7 +1294,7 @@ def postprocess_round(
             for rank_index, row in enumerate(rows_at_ct):
                 if not offdiag and row.num_verify_tokens < expected_tokens:
                     raise RuntimeError(
-                        f"DP rank {rank_index} at forward_ct={ct} reports "
+                        f"DP rank {rank_index} at step {ct} reports "
                         f"num_verify_tokens={row.num_verify_tokens}, expected at "
                         f"least {expected_tokens} (= {batch_size_per_rank} reqs x "
                         f"{verify_num_draft_tokens}); ranks are not running the "
@@ -1051,6 +1379,8 @@ def postprocess_round(
         rank_rows=rank_rows,
         load_info=load_info,
         frac=frac,
+        gpu_state_begin=gpu_state_begin,
+        gpu_state_end=gpu_state_end,
     )
 
 
@@ -1188,12 +1518,36 @@ def plot_fit(*, cells: list[dict], table, plot_path: Path) -> None:
     logger.info("Wrote fit plot to %s", plot_path)
 
 
-def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTable:
+def build_additive_table_from_cells(
+    *, cells: list[dict], mbin_width: int = DEFAULT_MBIN_WIDTH
+) -> SpsAdditiveCostTable:
     if len(cells) < 4:
         raise RuntimeError(
             f"Off-diagonal fit needs at least 4 cells, got {len(cells)}."
         )
-    bias, alpha, theta, _rel, _stats = ols_resid_backfit(cells)
+    bias, alpha, theta, _rel, stats = ols_resid_backfit(cells, mbin_w=mbin_width)
+    alpha_se_ms = {
+        k: (round(v * 1e3, 4) if v is not None else None)
+        for k, v in stats["alpha_se"].items()
+    }
+    theta_se_ms = {
+        k: (round(v * 1e3, 4) if v is not None else None)
+        for k, v in stats["theta_se"].items()
+    }
+    logger.info(
+        "2D additive SPS fit (n=%d, num_cols=%d, rank=%d, mbin_w=%d): "
+        "r2=%.5f, rms_ms=%.3f, max_abs_err_ms=%.3f, "
+        "alpha_se_ms=%s, theta_se_ms=%s",
+        stats["n"],
+        stats["num_cols"],
+        stats["rank"],
+        stats["mbin_w"],
+        stats["r2"],
+        stats["rms_ms"],
+        stats["max_abs_err_ms"],
+        alpha_se_ms,
+        theta_se_ms,
+    )
     bs_probes = sorted(alpha)
     m_probes = sorted(theta)
     return SpsAdditiveCostTable(
@@ -1205,7 +1559,11 @@ def build_additive_table_from_cells(*, cells: list[dict]) -> SpsAdditiveCostTabl
     )
 
 
-def ols_resid_backfit(cells: list, mbin_w: int = 64):
+def ols_resid_backfit(cells: list, mbin_w: int = DEFAULT_MBIN_WIDTH):
+    mbin_w = int(mbin_w)
+    if mbin_w < 1:
+        raise ValueError(f"mbin_w must be >= 1, got {mbin_w}.")
+
     def mbin(m):
         return round(m / mbin_w) * mbin_w
 
@@ -1224,6 +1582,16 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
         if mbin(c["M"]) in m_col:
             design[row, 1 + len(bs_col) + m_col[mbin(c["M"])]] = 1.0
 
+    rank = int(np.linalg.matrix_rank(design))
+    if len(cells) < num_cols or rank < num_cols:
+        raise ValueError(
+            "Underdetermined or rank-deficient 2D additive SPS fit: "
+            f"n_cells={len(cells)}, num_cols={num_cols} "
+            f"(1 + {len(bs_col)} bs + {len(m_col)} m_bins at mbin_w={mbin_w}), "
+            f"rank={rank}. Increase --mbin-width, add more --fracs / --batch-size "
+            "cells with overlapping M bins across batch sizes, or increase --repeats."
+        )
+
     beta, _, _, _ = np.linalg.lstsq(design, target, rcond=None)
     bias = float(beta[0])
     alpha = {bslist[0]: 0.0}
@@ -1235,29 +1603,48 @@ def ols_resid_backfit(cells: list, mbin_w: int = 64):
 
     resid = [c["T"] - (bias + alpha[c["bs"]] + theta[mbin(c["M"])]) for c in cells]
     rel = [abs(r) / c["T"] * 100 for r, c in zip(resid, cells)]
-    rms = (sum(r * r for r in resid) / len(resid)) ** 0.5
+    ss_res = sum(r * r for r in resid)
+    rms = (ss_res / len(resid)) ** 0.5
+    max_abs_err_ms = max((abs(r) for r in resid), default=0.0) * 1e3
     tbar = statistics.fmean(c["T"] for c in cells)
     ss_tot = sum((c["T"] - tbar) ** 2 for c in cells)
-    r2 = 1.0 - sum(r * r for r in resid) / ss_tot if ss_tot > 0 else float("nan")
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else float("nan")
 
-    def probe_se(pred):
-        se = {}
-        for key in sorted({pred(c) for c in cells}):
-            rs = [r for r, c in zip(resid, cells) if pred(c) == key]
-            se[key] = (statistics.pstdev(rs) / (len(rs) ** 0.5)) if len(rs) > 1 else 0.0
-        return se
+    dof = len(cells) - num_cols
+    if dof > 0:
+        sigma2 = ss_res / dof
+        _, r_mat = np.linalg.qr(design, mode="reduced")
+        r_inv = np.linalg.pinv(r_mat)
+        cov_diag = np.maximum(np.sum(r_inv * r_inv, axis=1) * sigma2, 0.0)
+        beta_se = np.sqrt(cov_diag)
+        alpha_se: dict[int, Optional[float]] = {bslist[0]: 0.0}
+        for b in bslist[1:]:
+            alpha_se[b] = float(beta_se[1 + bs_col[b]])
+        theta_se: dict[int, Optional[float]] = {mbins[0]: 0.0}
+        for m in mbins[1:]:
+            theta_se[m] = float(beta_se[1 + len(bs_col) + m_col[m]])
+    else:
+        alpha_se = {b: (0.0 if b == bslist[0] else None) for b in bslist}
+        theta_se = {m: (0.0 if m == mbins[0] else None) for m in mbins}
 
     stats = {
         "rms_ms": rms * 1e3,
+        "max_abs_err_ms": max_abs_err_ms,
         "r2": r2,
         "n": len(cells),
-        "alpha_se": probe_se(lambda c: c["bs"]),
-        "theta_se": probe_se(lambda c: mbin(c["M"])),
+        "num_cols": num_cols,
+        "rank": rank,
+        "mbin_w": mbin_w,
+        "alpha_se": alpha_se,
+        "theta_se": theta_se,
     }
     return bias, alpha, theta, rel, stats
 
 
 def round_summary_dict(*, outcome: RoundOutcome, repeat: int) -> dict:
+    sm_clock_mhz, sw_power_cap = extract_gpu_telemetry(
+        outcome.gpu_state_begin, outcome.gpu_state_end
+    )
     return {
         "repeat": repeat,
         "batch_size": outcome.batch_size,
@@ -1269,6 +1656,10 @@ def round_summary_dict(*, outcome: RoundOutcome, repeat: int) -> dict:
         "match_fraction": outcome.match_fraction,
         "per_rank_median_step_time": outcome.per_rank_median_step_time,
         "load_info": msgspec.to_builtins(outcome.load_info),
+        "sm_clock_mhz": sm_clock_mhz,
+        "sw_power_cap": sw_power_cap,
+        "gpu_state_begin": outcome.gpu_state_begin,
+        "gpu_state_end": outcome.gpu_state_end,
     }
 
 
@@ -1282,21 +1673,19 @@ def append_round_files(
     with records_path.open("a", encoding="utf-8") as fout:
         for rank_index, rows in enumerate(outcome.rank_rows):
             for row in rows:
-                fout.write(
-                    json.dumps(
-                        {
-                            "repeat": repeat,
-                            "batch_size": outcome.batch_size,
-                            "batch_size_per_rank": outcome.batch_size_per_rank,
-                            "dp_rank": rank_index,
-                            "forward_ct": row.forward_ct,
-                            "num_running_reqs": row.num_running_reqs,
-                            "num_verify_tokens": row.num_verify_tokens,
-                            "step_time": row.step_time,
-                        }
-                    )
-                    + "\n"
-                )
+                record = {
+                    "repeat": repeat,
+                    "batch_size": outcome.batch_size,
+                    "batch_size_per_rank": outcome.batch_size_per_rank,
+                    "dp_rank": rank_index,
+                    "forward_ct": row.forward_ct,
+                    "num_running_reqs": row.num_running_reqs,
+                    "num_verify_tokens": row.num_verify_tokens,
+                    "step_time": row.step_time,
+                }
+                if row.collective_step_id is not None:
+                    record["collective_step_id"] = row.collective_step_id
+                fout.write(json.dumps(record) + "\n")
     with rounds_path.open("a", encoding="utf-8") as fout:
         fout.write(
             json.dumps(round_summary_dict(outcome=outcome, repeat=repeat)) + "\n"
@@ -1315,6 +1704,35 @@ def write_manifest(
     rounds: list[RoundOutcome],
     fracs: Optional[list[float]],
 ) -> None:
+    round_summaries = [
+        round_summary_dict(outcome=outcome, repeat=0) for outcome in rounds
+    ]
+    sw_power_cap_rounds = [
+        {
+            "batch_size_per_rank": summary["batch_size_per_rank"],
+            "frac": summary["frac"],
+            "batch_tokens": summary["batch_tokens"],
+            "sm_clock_mhz": summary["sm_clock_mhz"],
+        }
+        for summary in round_summaries
+        if summary.get("sw_power_cap")
+    ]
+    if sw_power_cap_rounds:
+        logger.warning(
+            "SW_POWER_CAP tripped on %d/%d profiled round(s): %s. "
+            "Profiled SPS table may be biased by power-capped silicon.",
+            len(sw_power_cap_rounds),
+            len(round_summaries),
+            sw_power_cap_rounds,
+        )
+    if sw_power_cap_rounds:
+        any_sw_power_cap: Optional[bool] = True
+    elif round_summaries and all(
+        summary.get("sw_power_cap") is False for summary in round_summaries
+    ):
+        any_sw_power_cap = False
+    else:
+        any_sw_power_cap = None
     manifest = {
         "base_url": context.base_url,
         "load_url": context.load_url,
@@ -1333,10 +1751,16 @@ def write_manifest(
         "static_conditioning_caveat": STATIC_CONDITIONING_CAVEAT,
         "records_jsonl": records_path.name,
         "rounds_jsonl": rounds_path.name,
-        "round_summaries": [
-            round_summary_dict(outcome=outcome, repeat=0) for outcome in rounds
-        ],
+        "any_sw_power_cap": any_sw_power_cap,
+        "sw_power_cap_rounds": sw_power_cap_rounds,
+        "round_summaries": round_summaries,
     }
+    if context.prefill_url is not None:
+        manifest.update(
+            prefill_url=context.prefill_url,
+            bootstrap_host=context.bootstrap_host,
+            bootstrap_port=context.bootstrap_port,
+        )
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
@@ -1433,6 +1857,17 @@ def add_run_args(parser: argparse.ArgumentParser) -> None:
         "to a router whose only decode worker is that server, so every load "
         "request is prefilled before it decodes. The decode server must spread "
         "requests evenly over its DP ranks (round_robin).",
+    )
+    parser.add_argument(
+        "--prefill-url",
+        help="Base URL of the prefill worker for PD profiling. "
+        "Pass the decode worker as --base-url. Each round flushes and aborts "
+        "requests on both workers.",
+    )
+    parser.add_argument(
+        "--bootstrap-host",
+        help="Prefill bootstrap hostname reachable from decode. "
+        "Defaults to the hostname in --prefill-url.",
     )
     parser.add_argument(
         "--admin-api-key",
@@ -1541,6 +1976,14 @@ def add_fit_args(parser: argparse.ArgumentParser) -> None:
         "to the largest probed batch_tokens). Ignored for off-diagonal fits.",
     )
     parser.add_argument(
+        "--mbin-width",
+        type=int,
+        default=DEFAULT_MBIN_WIDTH,
+        help="Token-bucket width for the M (total verify tokens) knots in the "
+        "2D off-diagonal SpsAdditiveCostTable fit (default: 64; use e.g. 8 "
+        "for fine-grained H20 calibration over M=14..144).",
+    )
+    parser.add_argument(
         "--no-self-check",
         dest="self_check",
         action="store_false",
@@ -1607,6 +2050,8 @@ def cli_main() -> None:
     if args.command == "run":
         run_profile(
             base_url=args.base_url,
+            prefill_url=args.prefill_url,
+            bootstrap_host=args.bootstrap_host,
             batch_sizes=run_batch_sizes(args=args),
             settings=run_settings(args=args),
             out=args.out,
@@ -1622,10 +2067,13 @@ def cli_main() -> None:
             max_batch_tokens=args.max_batch_tokens,
             self_check=args.self_check,
             plot=args.plot,
+            mbin_width=args.mbin_width,
         )
     else:
         profile_all(
             base_url=args.base_url,
+            prefill_url=args.prefill_url,
+            bootstrap_host=args.bootstrap_host,
             batch_sizes=run_batch_sizes(args=args),
             settings=run_settings(args=args),
             out=args.out,
@@ -1637,6 +2085,7 @@ def cli_main() -> None:
             admin_api_key=args.admin_api_key,
             plot=args.plot,
             load_url=args.load_url,
+            mbin_width=args.mbin_width,
         )
 
 

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
+import os
+from datetime import timedelta
+from pathlib import Path
 from typing import Optional, Union
 
 import msgspec
@@ -9,6 +14,10 @@ import torch
 from sglang.kernels.ops.speculative.dspark.dspark_schedule import (
     ScheduleVerifyLensTopk,
     compute_sort_survival,
+)
+from sglang.srt.distributed.dsv41_shm_ipc import (
+    get_or_create_shm_communicator,
+    shm_collectives_enabled,
 )
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import InvariantCheckLevel, envs
@@ -23,7 +32,14 @@ from sglang.srt.managers.overlap_utils import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
-from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_model,
+    get_parallel,
+    get_schedule,
+    get_spec,
+)
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dspark_components.dspark_sps import (
     SpsAdditiveCostTable,
@@ -32,6 +48,7 @@ from sglang.srt.speculative.dspark_components.dspark_sps import (
     build_uninitialized_sps_table,
     is_uninitialized_sps_table,
     load_sps_table_from_path,
+    sps_table_step_seconds,
 )
 from sglang.srt.speculative.dspark_components.dspark_sts import (
     load_sts_calibration_from_path,
@@ -77,6 +94,10 @@ class VerifyTierResolution(msgspec.Struct, frozen=True):
 
 
 class DSparkVerifyPlanner:
+    _pd_eager_step = False
+    _complex_dp_tier = False
+    _validate_captured_tiers = False
+
     def __init__(
         self,
         *,
@@ -146,6 +167,7 @@ class DSparkVerifyPlanner:
         self._budget_planner: Optional[HostConfidenceBudgetPlanner] = None
         self._dynamic_graph_tier = False
         self._dp_tier_gather_enabled = False
+        self._shm_tier_gather = False
         self._is_verify_all = True
         self._uniform_layout_cache: dict = {}
         if self._ragged_verify_mode is not RaggedVerifyMode.STATIC:
@@ -175,6 +197,14 @@ class DSparkVerifyPlanner:
                 relay_lag_steps=relay_lag_steps,
             )
             self._dynamic_graph_tier = not is_dp_attention_enabled()
+            self._pd_compact = (
+                self.is_compact_mode
+                and get_disagg().disaggregation_mode == "decode"
+                and is_dp_attention_enabled()
+                and self.model_runner.spec_algorithm.is_dspark()
+                and self.model_runner.model_config.hf_config.model_type
+                == "deepseek_v41"
+            )
             self._dp_tier_gather_enabled = (
                 self._ragged_verify_mode is RaggedVerifyMode.COMPACT
                 and is_dp_attention_enabled()
@@ -182,14 +212,29 @@ class DSparkVerifyPlanner:
                 and get_parallel().attn_cp_size == 1
                 and require_mlp_tp_gather()
                 and get_schedule().launches_before_result
-                and get_disagg().disaggregation_mode == "null"
+                and (
+                    get_disagg().disaggregation_mode == "null"
+                    or (self._pd_compact and envs.SGLANG_DSPARK_PD_DP_TIER_GATHER.get())
+                )
                 and get_parallel().pp_size == 1
                 and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
             )
+            # Rank-local; validate_dp_tier_config checks it equal on every rank.
+            self._shm_tier_gather = (
+                self._dp_tier_gather_enabled
+                and envs.SGLANG_OPT_DSV41_SHM_TIER_GATHER.get()
+                and shm_collectives_enabled()
+            )
+            policy = envs.SGLANG_DSPARK_DP_TIER_POLICY.get()
+            if policy not in ("max", "complex"):
+                raise ValueError("SGLANG_DSPARK_DP_TIER_POLICY must be max or complex")
+            self._complex_dp_tier = (
+                self._dp_tier_gather_enabled
+                and policy == "complex"
+                and self.model_runner.spec_algorithm.is_dspark()
+            )
             if tp_rank == 0:
-                sps_table_source = (
-                    get_spec().speculative_dspark_sps_table_path or "uninitialized"
-                )
+                _, sps_table_source = resolve_sps_cost_table_path()
                 logger.info(
                     "DSpark ragged-verify scheduler enabled (mode=%s, lag=%d, "
                     "relay_lag=%d, sps_table=%s, graph_tier=%s).",
@@ -213,6 +258,87 @@ class DSparkVerifyPlanner:
                         "budget degenerates to verify-all (zero scheduling gain). "
                         "Pass a profiled --speculative-dspark-sps-table-path."
                     )
+
+    def validate_dp_tier_config(self) -> None:
+        """Rendezvous before target capture, independent of forward collectives."""
+        if self._budget_planner is None or not is_dp_attention_enabled():
+            return
+        is_pd_decode = get_disagg().disaggregation_mode == "decode"
+        # Every gathering rank must agree on the gather's transport before the
+        # first step; a rank alone on SHM would leave its peers in Gloo.
+        if not is_pd_decode and not self._dp_tier_gather_enabled:
+            return
+        from sglang.srt.model_executor.cuda_graph_config import Backend
+        from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
+            get_batch_sizes_to_capture,
+        )
+
+        if is_pd_decode:
+            from sglang.srt.configs.model_config import is_deepseek_v4
+
+            if self.model_runner.model_config.hf_config.model_type != "deepseek_v41":
+                # The new PD path only admits DeepSeek-V4.1.
+                return
+            draft_config = self.model_runner.spec_aux_config.draft_model_config
+            if draft_config is None or not is_deepseek_v4(draft_config.hf_config):
+                raise ValueError(
+                    "DeepSeek-V4.1 DSpark PD ragged verify requires the V4 MoE draft"
+                )
+        decode_graph = get_exec().graph.cuda_graph_config.decode
+        width = self.verify_num_draft_tokens
+        sizes = []
+        if decode_graph.backend != Backend.DISABLED:
+            sizes, _ = get_batch_sizes_to_capture(self.model_runner, width)
+        grid = [size * width for size in sizes]
+        sig_payload = {
+            "mode": self.mode_value,
+            "pd_gather": envs.SGLANG_DSPARK_PD_DP_TIER_GATHER.get(),
+            "effective_gather": self._dp_tier_gather_enabled,
+            "shm_tier_gather": self._shm_tier_gather,
+            "policy": envs.SGLANG_DSPARK_DP_TIER_POLICY.get(),
+            "align_verify_tokens_to_graph_tier": self._align_verify_tokens_to_graph_tier,
+            "width": width,
+            "sps_sha256": hashlib.sha256(
+                msgspec.json.encode(self._budget_planner.sps_table)
+            ).hexdigest(),
+            "capture_grid": grid,
+        }
+        signature = msgspec.json.encode(sig_payload)
+        # Static ranks do not join a new collective. A missing participant
+        # (e.g. one static process) times out here instead of wedging capture.
+        group = get_parallel().tp_group.cpu_group
+        store = torch.distributed.distributed_c10d._get_process_group_store(group)
+        rank = torch.distributed.get_rank(group)
+        epoch = store.add(f"dspark-tier/epoch/{rank}", 1)
+        keys = [
+            f"dspark-tier/{epoch}/{i}"
+            for i in range(torch.distributed.get_world_size(group))
+        ]
+        store.set(keys[rank], signature)
+        try:
+            store.wait(keys, timedelta(seconds=600))
+        except RuntimeError as exc:
+            raise RuntimeError(
+                "DSpark tier configuration rendezvous timed out before graph "
+                "capture. Check ragged verify mode and tier settings on every DP rank."
+            ) from exc
+        signatures = store.multi_get(keys)
+        if any(other != signature for other in signatures):
+            raise ValueError(
+                f"Inconsistent DSpark tier configuration by DP rank: {signatures}"
+            )
+        if self._complex_dp_tier and sizes:
+            for bs in range(max(sizes) + 1):
+                for tier in grid:
+                    seconds = _complex_step_seconds(
+                        self._budget_planner.sps_table, bs, tier
+                    )
+                    if not math.isfinite(seconds) or seconds <= 0:
+                        raise ValueError(
+                            "DSpark complex DP tier requires finite positive SPS step "
+                            f"times, got {seconds} for bs={bs}, tier={tier}"
+                        )
+        self._validate_captured_tiers = is_pd_decode or self._complex_dp_tier
 
     @property
     def carries_confidence(self) -> bool:
@@ -259,55 +385,133 @@ class DSparkVerifyPlanner:
     def prepare_verify_budget(
         self, batch: ScheduleBatch, future_map: FutureMap
     ) -> None:
-        draft_input = batch.spec_info
         if self._budget_planner is None:
             return
-        if draft_input is None:
-            local_tier_num_tokens = 0 if batch.batch_size() == 0 else -1
-            self._maybe_gather_dp_verify_tier(
-                batch=batch, local_tier_num_tokens=local_tier_num_tokens
+        bs = batch.batch_size()
+        if self._pd_compact:
+            # The scheduler prepares and launches the same batch in order.
+            # Eager DP padding needs real local widths, including zero on idle.
+            runner = self.model_runner.decode_cuda_graph_runner
+            self._pd_eager_step = not (
+                batch.can_run_decode_cuda_graph
+                and runner is not None
+                and runner.ragged_verify_mode
+                and runner.attn_backend.supports_ragged_verify_graph
             )
-            return
-        if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
-            self._budget_planner.note_non_decode_step()
-            self._maybe_gather_dp_verify_tier(batch=batch, local_tier_num_tokens=0)
-            return
-        if not self.plans_verify_budget(num_reqs=batch.batch_size()):
-            self._budget_planner.note_non_decode_step()
-            draft_input.verify_token_budget = None
-            batch.spec_verify_tier_num_tokens = (
-                batch.batch_size() * self.verify_num_draft_tokens
+            if self._pd_eager_step:
+                batch.can_run_decode_cuda_graph = False
+        draft_input = batch.spec_info
+        budget = None
+        self._budget_planner.note_non_decode_step()
+        if not bs or batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+            vote = 0
+        elif self.is_verify_all or not self.plans_verify_budget(num_reqs=bs):
+            vote = bs * self.verify_num_draft_tokens
+        else:
+            if draft_input is not None:
+                budget = self._budget_from_resolved(
+                    resolved=future_map.resolve_confidence_cpu(batch),
+                    req_pool_indices_cpu=batch.req_pool_indices_cpu,
+                )
+            vote = local_verify_tier_num_tokens(
+                bs=bs,
+                verify_token_budget=budget,
+                verify_num_draft_tokens=self.verify_num_draft_tokens,
+                min_verify_len=self._schedule_cfg.min_verify_len,
             )
-            return
-        resolved = future_map.resolve_confidence_cpu(batch)
-        draft_input.verify_token_budget = self._budget_from_resolved(
-            resolved=resolved, req_pool_indices_cpu=batch.req_pool_indices_cpu
-        )
-        batch.spec_verify_tier_num_tokens = local_verify_tier_num_tokens(
-            bs=batch.batch_size(),
-            verify_token_budget=draft_input.verify_token_budget,
-            verify_num_draft_tokens=self.verify_num_draft_tokens,
-            min_verify_len=self._schedule_cfg.min_verify_len,
-        )
-        self._maybe_gather_dp_verify_tier(
-            batch=batch, local_tier_num_tokens=batch.spec_verify_tier_num_tokens
-        )
+        if draft_input is not None and not batch.forward_mode.is_extend():
+            draft_input.verify_token_budget = budget
+        batch.spec_verify_tier_num_tokens = vote
+        self._maybe_gather_dp_verify_tier(batch=batch, local_tier_num_tokens=vote)
 
     def _maybe_gather_dp_verify_tier(
         self, *, batch: ScheduleBatch, local_tier_num_tokens: int
     ) -> None:
+        batch.global_spec_verify_live_rows = None
         if not self._dp_tier_gather_enabled:
             return
         if batch.is_extend_in_batch:
             batch.global_spec_verify_tier_num_tokens = None
             return
         cpu_group = get_parallel().tp_group.cpu_group
-        local_tensor = torch.tensor([local_tier_num_tokens], dtype=torch.int64)
-        gathered = torch.empty(
-            (torch.distributed.get_world_size(group=cpu_group),), dtype=torch.int64
+        fields = [local_tier_num_tokens]
+        if self._complex_dp_tier:
+            grid = ragged_capture_num_tokens(model_runner=self.model_runner) or []
+            bs = batch.batch_size()
+            decision = self._budget_planner.last_decision
+            curve = decision.expected_tokens if decision is not None else None
+            fields.extend((bs, int(bs > 0 and curve is None)))
+            # Row layout: vote, bs, bypass, then (expected tokens, seconds)
+            # for every captured tier. Idle ranks contribute only step times.
+            # An empty curve has no last entry for clamp_(0, -1) to land on.
+            if curve is None or len(curve) == 0:
+                expected = [0.0] * len(grid)
+            else:
+                budgets = (torch.tensor(grid, dtype=torch.int64) - bs).clamp_(
+                    0, len(curve) - 1
+                )
+                expected = curve[budgets].tolist()
+            for tier, tokens in zip(grid, expected):
+                seconds = _complex_step_seconds(
+                    self._budget_planner.sps_table, bs, tier
+                )
+                fields.extend((tokens, seconds))
+        local_tensor = torch.tensor(
+            fields, dtype=torch.float64 if self._complex_dp_tier else torch.int64
         )
-        all_gather_single(gathered, local_tensor, group=cpu_group)
-        batch.global_spec_verify_tier_num_tokens = gathered.tolist()
+        gathered = local_tensor.new_empty(
+            torch.distributed.get_world_size(group=cpu_group) * len(fields)
+        )
+        _gather_tier_rows(
+            gathered=gathered,
+            local_tensor=local_tensor,
+            group=cpu_group,
+            use_shm=self._shm_tier_gather,
+        )
+        if self._pd_eager_step:
+            batch.global_spec_verify_tier_num_tokens = None
+            return
+        if self._complex_dp_tier:
+            rows = gathered.view(-1, len(fields)).tolist()
+            votes = [int(row[0]) for row in rows]
+        else:
+            votes = gathered.tolist()
+        batch.global_spec_verify_tier_num_tokens = votes
+        if not self._align_verify_tokens_to_graph_tier:
+            # A known vote bounds the unaligned top-k schedule. Replay treats
+            # a missing budget (-1) as full width on that rank.
+            batch.global_spec_verify_live_rows = list(votes)
+        if not self._complex_dp_tier:
+            return
+        if (
+            not grid
+            or any(row[2] for row in rows)
+            or dp_global_verify_tier_num_tokens(global_tier_num_tokens=votes) is None
+        ):
+            return
+        max_bs = int(max(row[1] for row in rows))
+        if max_bs > ragged_capture_max_slots(model_runner=self.model_runner):
+            return
+        tier = choose_complex_dp_tier(grid=grid, rows=rows, max_bs=max_bs)
+        if tier is None:
+            return
+        # The worker consumes this common floor through the same interface
+        # as max(votes). Raw rank-local votes remain on their own batches.
+        batch.global_spec_verify_tier_num_tokens = [
+            tier if row[1] else 0 for row in rows
+        ]
+        # The selected tier replaces each local budget, even with alignment on.
+        batch.global_spec_verify_live_rows = [
+            min(int(row[1]) * self.verify_num_draft_tokens, tier) for row in rows
+        ]
+        if bs and batch.spec_info is not None:
+            decision.budget = min(bs * self.verify_num_draft_tokens, tier) - bs
+            batch.spec_info.verify_token_budget = decision.budget
+            # Observability only: the step runs at the slowest rank's time.
+            decision.predicted_step_seconds = complex_dp_tier_step_seconds(
+                grid=grid, rows=rows, tier=tier
+            )
+            decision.predicted_theta = None
 
     def note_non_decode_step(self) -> None:
         if self._budget_planner is not None:
@@ -414,6 +618,26 @@ class DSparkVerifyPlanner:
     def confidence_budget_prepare(self):
         if not self.schedules_verify_budget:
             return None
+        if self._validate_captured_tiers:
+            # Scheduler binds this callback after target capture. Check what
+            # every runner actually built before accepting the first request.
+            runner = self.model_runner.decode_cuda_graph_runner
+            captured = (
+                None
+                if runner is None
+                else (
+                    runner.capture_bs,
+                    runner.capture_num_tokens,
+                    runner.attn_backend.supports_ragged_verify_graph,
+                )
+            )
+            group = get_parallel().tp_group.cpu_group
+            grids = [None] * torch.distributed.get_world_size(group)
+            torch.distributed.all_gather_object(grids, captured, group=group)
+            if any(grid != captured for grid in grids):
+                raise ValueError(
+                    f"Inconsistent DSpark captured grids by DP rank: {grids}"
+                )
         return self.prepare_verify_budget
 
     def _budget_from_resolved(
@@ -434,6 +658,7 @@ class DSparkVerifyPlanner:
                 generation=resolved.generation,
                 current_generation=current_generation,
                 req_pool_indices_cpu=req_pool_indices_cpu,
+                keep_expected_tokens=self._complex_dp_tier,
             )
         )
 
@@ -448,7 +673,7 @@ class DSparkVerifyPlanner:
         global_num_reqs: Optional[int] = None,
         dp_tier_num_tokens: Optional[int] = None,
     ) -> Optional[RaggedVerifyLayout]:
-        if self._ragged_verify_mode is RaggedVerifyMode.STATIC:
+        if self._ragged_verify_mode is RaggedVerifyMode.STATIC or self._pd_eager_step:
             return None
         num_reqs = int(req_pool_indices.shape[0])
         if self._ragged_verify_mode is RaggedVerifyMode.COMPACT and (
@@ -464,7 +689,7 @@ class DSparkVerifyPlanner:
             # Verify-all: the uniform layout (or None, past the captured grid)
             # is constant per (bs, tier); serve it from cache instead of paying
             # the per-step schedule and its host<->device round-trips.
-            key = (num_reqs, global_num_reqs)
+            key = (num_reqs, global_num_reqs, dp_tier_num_tokens)
             if key not in self._uniform_layout_cache:
                 self._uniform_layout_cache[key] = uniform_ragged_layout(
                     bs=key[0],
@@ -473,6 +698,7 @@ class DSparkVerifyPlanner:
                     ragged_verify_mode=self._ragged_verify_mode,
                     model_runner=self.model_runner,
                     tier_num_reqs=global_num_reqs,
+                    tier_num_tokens=dp_tier_num_tokens,
                 )
             return self._uniform_layout_cache[key]
         verify_lens = self._schedule_verify_lens(
@@ -597,6 +823,8 @@ class DSparkVerifyPlanner:
             model_runner=self.model_runner,
             tier_num_tokens=tier_num_tokens,
         )
+        if self._complex_dp_tier and dp_tier_num_tokens is not None:
+            graph_num_tokens_floor = dp_tier_num_tokens
         exceeds_captured_grid = ragged_layout_exceeds_captured_grid(
             num_reqs=tier_num_reqs,
             verify_num_draft_tokens=self.verify_num_draft_tokens,
@@ -741,6 +969,12 @@ def idle_ragged_layout(
     model_runner,
 ) -> Optional[RaggedVerifyLayout]:
     if ragged_capture_num_tokens(model_runner=model_runner) is None:
+        if (
+            get_disagg().disaggregation_mode == "decode"
+            and model_runner.spec_algorithm.is_dspark()
+            and model_runner.model_config.hf_config.model_type == "deepseek_v41"
+        ):
+            return None
         dp_tier_num_tokens = None
     if dp_tier_num_tokens is None:
         return uniform_ragged_layout(
@@ -779,12 +1013,14 @@ def uniform_ragged_layout(
     ragged_verify_mode: RaggedVerifyMode,
     model_runner,
     tier_num_reqs: Optional[int] = None,
+    tier_num_tokens: Optional[int] = None,
 ) -> Optional[RaggedVerifyLayout]:
     tier_num_reqs = bs if tier_num_reqs is None else tier_num_reqs
     if ragged_layout_exceeds_captured_grid(
         num_reqs=tier_num_reqs,
         verify_num_draft_tokens=verify_num_draft_tokens,
         model_runner=model_runner,
+        tier_tokens_hint=tier_num_tokens,
     ):
         return None
     verify_lens_cpu = [verify_num_draft_tokens] * bs
@@ -798,6 +1034,7 @@ def uniform_ragged_layout(
         ragged_verify_mode=ragged_verify_mode,
         verify_num_draft_tokens=verify_num_draft_tokens,
         model_runner=model_runner,
+        tier_num_tokens=tier_num_tokens,
     )
     return RaggedVerifyLayout.from_verify_lens(
         verify_lens_cpu=verify_lens_cpu,
@@ -943,6 +1180,8 @@ class VerifyBudgetDecision(msgspec.Struct):
     budget: int
     predicted_step_seconds: Optional[float] = None
     predicted_theta: Optional[float] = None
+    # CPU prefix sums indexed by extra-token budget, only for complex DP.
+    expected_tokens: Optional[torch.Tensor] = None
 
 
 def compute_verify_token_budget(
@@ -950,6 +1189,7 @@ def compute_verify_token_budget(
     history_survival_probs: torch.Tensor,
     sps_table: Union[SpsCostTable, SpsAdditiveCostTable],
     cfg: DSparkScheduleConfig,
+    keep_expected_tokens: bool = False,
 ) -> VerifyBudgetDecision:
     num_requests = history_survival_probs.shape[0]
     max_len = cfg.resolved_max_verify_len()
@@ -982,7 +1222,73 @@ def compute_verify_token_budget(
         budget=idx,
         predicted_step_seconds=predicted_step_seconds,
         predicted_theta=float(theta[idx]),
+        expected_tokens=tau_star if keep_expected_tokens else None,
     )
+
+
+def _complex_step_seconds(
+    table: Union[SpsCostTable, SpsAdditiveCostTable], bs: int, tier: int
+) -> float:
+    return sps_table_step_seconds(table, bs, tier)
+
+
+def choose_complex_dp_tier(
+    *,
+    grid: list[int],
+    rows: list[list[float]],
+    max_bs: int,
+) -> Optional[int]:
+    """Score eligible tiers in gather rank order, keeping the smallest on ties."""
+    best_tier = None
+    best_score = -math.inf
+    for i, tier in enumerate(grid):
+        if tier < max_bs:
+            continue
+        offset = 3 + 2 * i
+        expected = 0.0
+        slowest = 0.0
+        for row in rows:
+            seconds = row[offset + 1]
+            if not math.isfinite(seconds) or seconds <= 0:
+                return None
+            expected += row[offset]
+            slowest = max(slowest, seconds)
+        score = expected / slowest
+        if score > best_score:
+            best_score, best_tier = score, tier
+    return best_tier
+
+
+def complex_dp_tier_step_seconds(
+    *, grid: list[int], rows: list[list[float]], tier: int
+) -> float:
+    """The slowest rank's step time at ``tier``, a tier choose_complex_dp_tier
+    returned (so every rank's time there is finite and positive)."""
+    offset = 3 + 2 * grid.index(tier)
+    return max(row[offset + 1] for row in rows)
+
+
+def _gather_tier_rows(
+    *,
+    gathered: torch.Tensor,
+    local_tensor: torch.Tensor,
+    group: torch.distributed.ProcessGroup,
+    use_shm: bool,
+) -> None:
+    """``all_gather_single`` of the tier rows. The /dev/shm channel memcpys int64
+    words in group-rank order, so float64 rows cross it as their exact bits. Every
+    rank takes the same path: ``validate_dp_tier_config`` checks ``use_shm`` equal on
+    every rank, and the communicator comes from a group-wide vote (None everywhere
+    or nowhere)."""
+    if use_shm:
+        comm = get_or_create_shm_communicator(group)
+        if comm is not None:
+            comm.all_gather_int64(
+                local_tensor.contiguous().view(torch.int64),
+                gathered.view(torch.int64),
+            )
+            return
+    all_gather_single(gathered, local_tensor, group=group)
 
 
 def _lookup_sps_tensor(
@@ -1044,6 +1350,7 @@ class HostConfidenceBudgetPlanner:
         generation: torch.Tensor,
         current_generation: torch.Tensor,
         req_pool_indices_cpu: torch.Tensor,
+        keep_expected_tokens: bool = False,
     ) -> int:
         lagged_confidence, lagged_generation = self._shift_to_lag(
             confidence=confidence,
@@ -1065,6 +1372,7 @@ class HostConfidenceBudgetPlanner:
             history_survival_probs=survival,
             sps_table=self.sps_table,
             cfg=self.cfg,
+            keep_expected_tokens=keep_expected_tokens,
         )
         self.last_decision = decision
         return decision.budget
@@ -1123,11 +1431,73 @@ class HostConfidenceBudgetPlanner:
         )
 
 
+_BUILTIN_H20_SPS_DEVICES = ("NVIDIA H20", "NVIDIA H20-3e")
+_BUILTIN_H20_SPS_TABLE = (
+    Path(__file__).resolve().parent / "configs" / "h20_dspark_sps_compact_2d.json"
+)
+_BUILTIN_H20_SPS_TABLE_1214 = (
+    Path(__file__).resolve().parent / "configs" / "h20_dspark_sps_compact_2d_1214.json"
+)
+
+
+def _is_dsv41_1214_model() -> bool:
+    if os.environ.get("SGLANG_DSV41_PROMPT_ENCODING", "").strip() == "1214":
+        return True
+    try:
+        mp = getattr(get_model(), "model_path", None) or ""
+        return "1214" in str(mp)
+    except Exception:
+        return False
+
+
+def _is_h20_sps_device() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return torch.cuda.get_device_name() in _BUILTIN_H20_SPS_DEVICES
+    except Exception:
+        return False
+
+
+def resolve_sps_cost_table_path() -> tuple[Optional[str], str]:
+    """Return ``(path, source_label)`` for the DSpark SPS cost table.
+
+    An explicit ``--speculative-dspark-sps-table-path`` always wins. When unset
+    under ``SGLANG_OPT_DSV41_SM90=1`` PD decode DP compact mode on H20/H20-3e,
+    fall back to the built-in calibrated 2D H20 table shipped in ``configs/``.
+    """
+    sps_table_path = get_spec().speculative_dspark_sps_table_path
+    if sps_table_path:
+        return sps_table_path, sps_table_path
+    from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+
+    if (
+        dsv41_sm90_on("decode")
+        and read_ragged_verify_mode() is RaggedVerifyMode.COMPACT
+        and get_disagg().disaggregation_mode == "decode"
+        and is_dp_attention_enabled()
+        and _is_h20_sps_device()
+    ):
+        table_path = (
+            _BUILTIN_H20_SPS_TABLE_1214
+            if _is_dsv41_1214_model() and _BUILTIN_H20_SPS_TABLE_1214.is_file()
+            else _BUILTIN_H20_SPS_TABLE
+        )
+        if not table_path.is_file():
+            raise FileNotFoundError(
+                "Built-in H20 DSpark 2D SPS table is missing from the sglang "
+                f"installation: {table_path}. Pass "
+                "--speculative-dspark-sps-table-path explicitly or rebuild the wheel."
+            )
+        return str(table_path), f"builtin:{table_path.name}"
+    return None, "uninitialized"
+
+
 def build_sps_cost_table(
     *,
     verify_num_draft_tokens: int,
 ) -> Union[SpsCostTable, SpsAdditiveCostTable]:
-    sps_table_path = get_spec().speculative_dspark_sps_table_path
+    sps_table_path, _ = resolve_sps_cost_table_path()
     if sps_table_path:
         return load_sps_table_from_path(sps_table_path)
     max_batch_tokens = max(

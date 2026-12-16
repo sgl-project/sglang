@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral
@@ -44,6 +45,35 @@ DEFAULT_DFLASH_MASK_TOKEN = "<|MASK|>"
 _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
 
 logger = logging.getLogger(__name__)
+
+_FAST_MIXED_VERIFY_ENV = "SGLANG_OPT_DSV41_FAST_MIXED_VERIFY"
+_fast_mixed_verify_cache: Optional[tuple[str, bool]] = None
+_SOFTMAX_TEMP_CLS = None
+
+
+def _fast_mixed_verify_on() -> bool:
+    global _fast_mixed_verify_cache
+    raw = os.environ.get(_FAST_MIXED_VERIFY_ENV, "0")
+    if _fast_mixed_verify_cache is not None and _fast_mixed_verify_cache[0] == raw:
+        return _fast_mixed_verify_cache[1]
+    enabled = raw.strip().lower() in ("1", "true", "yes", "on")
+    _fast_mixed_verify_cache = (raw, enabled)
+    return enabled
+
+
+def _reset_fast_mixed_verify_cache() -> None:
+    global _fast_mixed_verify_cache
+    _fast_mixed_verify_cache = None
+
+
+def _get_softmax_temp():
+    global _SOFTMAX_TEMP_CLS
+    if _SOFTMAX_TEMP_CLS is None:
+        from sglang.kernels.ops.speculative.dspark.dspark_accept import SoftmaxTemp
+
+        _SOFTMAX_TEMP_CLS = SoftmaxTemp
+    return _SOFTMAX_TEMP_CLS
+
 
 _DFLASH_CHAIN_VERIFY_BUFFERS: dict[tuple[Optional[int], int], dict[str, Any]] = {}
 # Buffers a growth replaced: a CUDA graph captured on them keeps writing there.
@@ -111,34 +141,51 @@ def _dflash_npu_top_k_top_p_renorm_prob(
 
 
 def _dflash_top_k_renorm_prob(
-    probs: torch.Tensor, top_ks: torch.Tensor
+    probs: torch.Tensor,
+    top_ks: torch.Tensor,
+    *,
+    graph_safe_no_sync: bool = False,
 ) -> torch.Tensor:
     if top_k_renorm_prob is not None:
         return top_k_renorm_prob(probs, top_ks)
 
-    npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ks=top_ks)
-    if npu_probs is not None:
-        return npu_probs
+    if not graph_safe_no_sync and probs.device.type != "cpu":
+        npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ks=top_ks)
+        if npu_probs is not None:
+            return npu_probs
 
     vocab_size = probs.shape[-1]
     top_ks = top_ks.reshape(-1).to(device=probs.device, dtype=torch.int64)
-    top_ks = top_ks.clamp(min=1, max=vocab_size)
-    max_top_k = int(top_ks.max().item())
-    topk_probs, topk_indices = torch.topk(probs, k=max_top_k, dim=-1)
-    ranks = torch.arange(max_top_k, device=probs.device)[None, :]
-    topk_probs.masked_fill_(ranks >= top_ks[:, None], 0.0)
-    topk_probs.div_(topk_probs.sum(dim=-1, keepdim=True))
-    return torch.zeros_like(probs).scatter_(1, topk_indices, topk_probs)
+    top_ks = torch.where(top_ks > 0, top_ks.clamp(max=vocab_size), vocab_size)
+    if graph_safe_no_sync:
+        sorted_probs = probs.sort(dim=-1, descending=True).values
+    else:
+        sorted_probs = probs.topk(int(top_ks.max().item()), dim=-1).values
+    pivot = sorted_probs.gather(1, (top_ks - 1)[:, None])
+    kept = probs.masked_fill(probs < pivot, 0.0)
+    return kept / kept.sum(dim=-1, keepdim=True).clamp_min(1e-30)
 
 
 def _dflash_top_p_renorm_prob(
-    probs: torch.Tensor, top_ps: torch.Tensor
+    probs: torch.Tensor,
+    top_ps: torch.Tensor,
+    *,
+    graph_safe_no_sync: bool = False,
 ) -> torch.Tensor:
     if top_p_renorm_prob is not None:
         return top_p_renorm_prob(probs, top_ps)
-    npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ps=top_ps)
-    if npu_probs is not None:
-        return npu_probs
+    if not graph_safe_no_sync and probs.device.type != "cpu":
+        npu_probs = _dflash_npu_top_k_top_p_renorm_prob(probs, top_ps=top_ps)
+        if npu_probs is not None:
+            return npu_probs
+    if graph_safe_no_sync:
+        probs_sort, probs_idx = probs.sort(dim=-1, descending=True)
+        probs_sum = torch.cumsum(probs_sort, dim=-1)
+        probs_sort = probs_sort.masked_fill(
+            (probs_sum - probs_sort) > top_ps.reshape(-1, 1), 0.0
+        )
+        probs_sort = probs_sort / probs_sort.sum(dim=-1, keepdim=True).clamp_min(1e-30)
+        return torch.zeros_like(probs_sort).scatter_(-1, probs_idx, probs_sort)
     return top_p_normalize_probs_torch(probs, top_ps)
 
 
@@ -227,7 +274,13 @@ def _get_or_create_chain_verify_buffers(
 ) -> tuple[
     torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
 ]:
-    key = (device.index, int(draft_token_num))
+    dev = torch.device(device)
+    dev_idx = (
+        torch.cuda.current_device()
+        if (dev.type == "cuda" and dev.index is None)
+        else dev.index
+    )
+    key = (dev_idx, int(draft_token_num))
     cached = _DFLASH_CHAIN_VERIFY_BUFFERS.get(key)
     cap_bs = 0 if cached is None else int(cached["cap_bs"])
     if cap_bs < bs:
@@ -280,6 +333,26 @@ def _get_or_create_chain_verify_buffers(
         accept_index,
         accept_token_num,
     )
+
+
+def prewarm_chain_verify_buffers(
+    *,
+    max_bs: int,
+    verify_num_draft_tokens: int,
+    device: torch.device,
+) -> None:
+    """Pre-allocate persistent chain-verify scratch up to ``max_bs`` outside CUDA
+    graph capture so capturing smaller buckets before larger ones never resizes."""
+    max_bs = int(max_bs)
+    stride = int(verify_num_draft_tokens)
+    if max_bs <= 0 or stride <= 0:
+        return
+    dev = torch.device(device)
+    _get_or_create_chain_verify_buffers(bs=max_bs, draft_token_num=stride, device=dev)
+    if stride > 1:
+        _get_or_create_chain_verify_buffers(
+            bs=max_bs, draft_token_num=stride - 1, device=dev
+        )
 
 
 def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> List[int]:
@@ -1222,6 +1295,41 @@ def _adjust_top_p_for_top_k(
     return torch.clamp(top_ps * (full_sum / topk_sum), max=1.0)
 
 
+def _resolve_active_verify_rows(
+    *,
+    explicit_req_indices: Optional[torch.Tensor],
+    sampling_info: Any,
+    req_attr: str,
+    row_attr: str,
+    draft_token_num: int,
+    device: torch.device,
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """Resolve optional CPU-precomputed request/row index tensors without any sync."""
+    req_idx = (
+        explicit_req_indices
+        if explicit_req_indices is not None
+        else getattr(sampling_info, req_attr, None)
+    )
+    row_idx = None
+    if explicit_req_indices is None and (
+        getattr(sampling_info, "_active_row_stride", None) == draft_token_num
+    ):
+        row_idx = getattr(sampling_info, row_attr, None)
+    if req_idx is not None:
+        req_idx = req_idx.to(device=device, dtype=torch.int64)
+        if row_idx is None:
+            if draft_token_num == 1:
+                row_idx = req_idx
+            else:
+                arange_d = torch.arange(
+                    draft_token_num, device=device, dtype=torch.int64
+                )
+                row_idx = (req_idx[:, None] * draft_token_num + arange_d).reshape(-1)
+    elif row_idx is not None:
+        row_idx = row_idx.to(device=device, dtype=torch.int64)
+    return req_idx, row_idx
+
+
 def build_speculative_verify_target_probs(
     *,
     next_token_logits: torch.Tensor,
@@ -1231,23 +1339,76 @@ def build_speculative_verify_target_probs(
     max_top_k: Optional[int] = None,
     uniform_top_k_value: Optional[int] = None,
     use_sparse_topk: bool = True,
+    req_top_p_sub_indices: Optional[torch.Tensor] = None,
+    graph_safe_no_sync: bool = False,
 ) -> torch.Tensor:
     from sglang.srt.utils import is_cuda
 
+    graph_safe_no_sync = bool(
+        graph_safe_no_sync or getattr(sampling_info, "graph_safe_no_sync", False)
+    )
+    fast_mixed = False if graph_safe_no_sync else _fast_mixed_verify_on()
+    if graph_safe_no_sync or getattr(sampling_info, "keep_top_k_ties", False):
+        use_sparse_topk = False
     device = next_token_logits.device
     need_top_k = sampling_info.facts.need_top_k
     need_top_p = sampling_info.facts.need_top_p
-    expanded_temperature = torch.repeat_interleave(
-        sampling_info.temperatures, draft_token_num, dim=0
-    )
+    sampling_seeds = getattr(sampling_info, "sampling_seeds", None)
     sparse_topk_applied = False
+    expanded_temperature: Optional[torch.Tensor] = None
+
+    active_top_p_reqs: Optional[torch.Tensor] = None
+    active_top_p_rows: Optional[torch.Tensor] = None
+    active_top_k_reqs: Optional[torch.Tensor] = None
+    active_top_k_rows: Optional[torch.Tensor] = None
+    active_min_p_reqs: Optional[torch.Tensor] = None
+    active_min_p_rows: Optional[torch.Tensor] = None
+    if fast_mixed:
+        active_top_p_reqs, active_top_p_rows = _resolve_active_verify_rows(
+            explicit_req_indices=req_top_p_sub_indices,
+            sampling_info=sampling_info,
+            req_attr="_active_top_p_req_indices",
+            row_attr="_active_top_p_row_indices",
+            draft_token_num=draft_token_num,
+            device=device,
+        )
+        active_top_k_reqs, active_top_k_rows = _resolve_active_verify_rows(
+            explicit_req_indices=None,
+            sampling_info=sampling_info,
+            req_attr="_active_top_k_req_indices",
+            row_attr="_active_top_k_row_indices",
+            draft_token_num=draft_token_num,
+            device=device,
+        )
+        active_min_p_reqs, active_min_p_rows = _resolve_active_verify_rows(
+            explicit_req_indices=None,
+            sampling_info=sampling_info,
+            req_attr="_active_min_p_req_indices",
+            row_attr="_active_min_p_row_indices",
+            draft_token_num=draft_token_num,
+            device=device,
+        )
+    elif not graph_safe_no_sync:
+        expanded_temperature = torch.repeat_interleave(
+            sampling_info.temperatures.reshape(-1, 1), draft_token_num, dim=0
+        )
 
     if use_sparse_topk and need_top_k:
+        if expanded_temperature is None:
+            expanded_temperature = torch.repeat_interleave(
+                sampling_info.temperatures.reshape(-1, 1), draft_token_num, dim=0
+            )
         repeated_top_ks = torch.repeat_interleave(
             sampling_info.top_ks, draft_token_num, dim=0
         ).to(dtype=torch.int64)
         vocab_size = int(next_token_logits.shape[-1])
-        repeated_top_ks.clamp_(min=1, max=vocab_size)
+        repeated_top_ks = torch.where(
+            repeated_top_ks > 0, repeated_top_ks.clamp(max=vocab_size), vocab_size
+        )
+        if max_top_k is None and fast_mixed:
+            info_max_top_k = sampling_info.facts.max_top_k
+            if info_max_top_k is not None:
+                max_top_k = int(info_max_top_k)
         if max_top_k is None:
             max_top_k = int(repeated_top_ks.max().item())
         else:
@@ -1272,44 +1433,195 @@ def build_speculative_verify_target_probs(
 
             topk_probs = F.softmax(topk_logits, dim=-1)
             if need_top_p:
-                repeated_top_ps = torch.repeat_interleave(
-                    sampling_info.top_ps, draft_token_num, dim=0
-                )
-                scaled_logits = next_token_logits / expanded_temperature
-                if is_cuda() and sampling_info.sampling_seeds is None:
-                    adjusted_top_ps = _adjust_top_p_for_top_k(
-                        topk_logits, scaled_logits, repeated_top_ps[:, None]
-                    ).squeeze(-1)
+                total_rows = int(topk_probs.shape[0])
+                if (
+                    fast_mixed
+                    and active_top_p_rows is not None
+                    and active_top_p_rows.numel() < total_rows
+                ):
+                    if active_top_p_rows.numel() > 0:
+                        if active_top_p_reqs is not None:
+                            sub_top_ps = torch.repeat_interleave(
+                                sampling_info.top_ps.index_select(0, active_top_p_reqs),
+                                draft_token_num,
+                                dim=0,
+                            )
+                        else:
+                            sub_top_ps = torch.repeat_interleave(
+                                sampling_info.top_ps, draft_token_num, dim=0
+                            ).index_select(0, active_top_p_rows)
+                        topk_logits_sub = topk_logits.index_select(0, active_top_p_rows)
+                        scaled_logits_sub = next_token_logits.index_select(
+                            0, active_top_p_rows
+                        ) / expanded_temperature.index_select(0, active_top_p_rows)
+                        if is_cuda() and sampling_seeds is None:
+                            adjusted_top_ps = _adjust_top_p_for_top_k(
+                                topk_logits_sub,
+                                scaled_logits_sub,
+                                sub_top_ps[:, None],
+                            ).squeeze(-1)
+                        else:
+                            topk_mass = torch.exp(
+                                torch.logsumexp(topk_logits_sub, dim=-1)
+                                - torch.logsumexp(scaled_logits_sub, dim=-1)
+                            )
+                            adjusted_top_ps = torch.clamp(
+                                sub_top_ps / topk_mass, max=1.0
+                            )
+                        renormed_topk = _dflash_top_p_renorm_prob(
+                            topk_probs.index_select(0, active_top_p_rows),
+                            adjusted_top_ps,
+                        )
+                        topk_probs.index_copy_(
+                            0, active_top_p_rows, renormed_topk.to(topk_probs.dtype)
+                        )
                 else:
-                    # Preserve the existing rounding for seeded sampling and other backends.
-                    topk_mass = torch.exp(
-                        torch.logsumexp(topk_logits, dim=-1)
-                        - torch.logsumexp(scaled_logits, dim=-1)
+                    repeated_top_ps = torch.repeat_interleave(
+                        sampling_info.top_ps, draft_token_num, dim=0
                     )
-                    adjusted_top_ps = torch.clamp(repeated_top_ps / topk_mass, max=1.0)
-                topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
+                    scaled_logits = next_token_logits / expanded_temperature
+                    if is_cuda() and sampling_seeds is None:
+                        adjusted_top_ps = _adjust_top_p_for_top_k(
+                            topk_logits, scaled_logits, repeated_top_ps[:, None]
+                        ).squeeze(-1)
+                    else:
+                        # Preserve the existing rounding for seeded sampling and other backends.
+                        topk_mass = torch.exp(
+                            torch.logsumexp(topk_logits, dim=-1)
+                            - torch.logsumexp(scaled_logits, dim=-1)
+                        )
+                        adjusted_top_ps = torch.clamp(
+                            repeated_top_ps / topk_mass, max=1.0
+                        )
+                    topk_probs = _dflash_top_p_renorm_prob(topk_probs, adjusted_top_ps)
 
             target_probs = topk_probs.new_zeros(next_token_logits.shape)
             target_probs.scatter_(1, topk_indices, topk_probs)
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+        if (
+            (fast_mixed or graph_safe_no_sync)
+            and (_is_cuda or is_cuda())
+            and not _is_npu
+            and sampling_seeds is None
+        ):
+            target_probs = _get_softmax_temp().execute(
+                logits=next_token_logits,
+                temperatures=sampling_info.temperatures,
+                rows_per_request=draft_token_num,
+            )
+        else:
+            if expanded_temperature is None:
+                expanded_temperature = torch.repeat_interleave(
+                    sampling_info.temperatures.reshape(-1, 1), draft_token_num, dim=0
+                )
+            target_probs = F.softmax(
+                next_token_logits.float() / expanded_temperature.float(), dim=-1
+            )
+
+        total_rows = int(target_probs.shape[0])
+        vocab_size = int(target_probs.shape[-1])
         if need_top_p:
-            target_probs = _dflash_top_p_renorm_prob(
-                target_probs,
-                torch.repeat_interleave(sampling_info.top_ps, draft_token_num, dim=0),
-            )
+            if (
+                fast_mixed
+                and active_top_p_rows is not None
+                and active_top_p_rows.numel() < total_rows
+            ):
+                if active_top_p_rows.numel() > 0:
+                    if active_top_p_reqs is not None:
+                        sub_top_ps = torch.repeat_interleave(
+                            sampling_info.top_ps.index_select(0, active_top_p_reqs),
+                            draft_token_num,
+                            dim=0,
+                        )
+                    else:
+                        sub_top_ps = torch.repeat_interleave(
+                            sampling_info.top_ps, draft_token_num, dim=0
+                        ).index_select(0, active_top_p_rows)
+                    renormed = _dflash_top_p_renorm_prob(
+                        target_probs.index_select(0, active_top_p_rows),
+                        sub_top_ps,
+                    )
+                    target_probs.index_copy_(
+                        0, active_top_p_rows, renormed.to(target_probs.dtype)
+                    )
+            else:
+                target_probs = _dflash_top_p_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(
+                        sampling_info.top_ps.reshape(-1), draft_token_num, dim=0
+                    ),
+                    graph_safe_no_sync=graph_safe_no_sync,
+                )
         if need_top_k:
-            target_probs = _dflash_top_k_renorm_prob(
-                target_probs,
-                torch.repeat_interleave(sampling_info.top_ks, draft_token_num, dim=0),
-            )
+            if (
+                fast_mixed
+                and active_top_k_rows is not None
+                and active_top_k_rows.numel() < total_rows
+            ):
+                if active_top_k_rows.numel() > 0:
+                    if active_top_k_reqs is not None:
+                        sub_top_ks = torch.repeat_interleave(
+                            sampling_info.top_ks.index_select(0, active_top_k_reqs),
+                            draft_token_num,
+                            dim=0,
+                        )
+                    else:
+                        sub_top_ks = torch.repeat_interleave(
+                            sampling_info.top_ks, draft_token_num, dim=0
+                        ).index_select(0, active_top_k_rows)
+                    renormed = _dflash_top_k_renorm_prob(
+                        target_probs.index_select(0, active_top_k_rows),
+                        sub_top_ks,
+                    )
+                    target_probs.index_copy_(
+                        0, active_top_k_rows, renormed.to(target_probs.dtype)
+                    )
+            else:
+                raw_top_ks = sampling_info.top_ks.reshape(-1).to(dtype=torch.int32)
+                raw_top_ks = torch.where(
+                    raw_top_ks > 0,
+                    raw_top_ks.clamp(max=vocab_size),
+                    vocab_size,
+                )
+                target_probs = _dflash_top_k_renorm_prob(
+                    target_probs,
+                    torch.repeat_interleave(raw_top_ks, draft_token_num, dim=0),
+                    graph_safe_no_sync=graph_safe_no_sync,
+                )
     if sampling_info.facts.need_min_p:
-        target_probs = min_p_renorm_prob(
-            target_probs,
-            torch.repeat_interleave(sampling_info.min_ps, draft_token_num, dim=0),
-        )
+        total_rows = int(target_probs.shape[0])
+        if (
+            fast_mixed
+            and active_min_p_rows is not None
+            and active_min_p_rows.numel() < total_rows
+        ):
+            if active_min_p_rows.numel() > 0:
+                if active_min_p_reqs is not None:
+                    sub_min_ps = torch.repeat_interleave(
+                        sampling_info.min_ps.index_select(0, active_min_p_reqs),
+                        draft_token_num,
+                        dim=0,
+                    )
+                else:
+                    sub_min_ps = torch.repeat_interleave(
+                        sampling_info.min_ps, draft_token_num, dim=0
+                    ).index_select(0, active_min_p_rows)
+                renormed = min_p_renorm_prob(
+                    target_probs.index_select(0, active_min_p_rows),
+                    sub_min_ps,
+                )
+                target_probs.index_copy_(
+                    0, active_min_p_rows, renormed.to(target_probs.dtype)
+                )
+        else:
+            target_probs = min_p_renorm_prob(
+                target_probs,
+                torch.repeat_interleave(
+                    sampling_info.min_ps.reshape(-1), draft_token_num, dim=0
+                ),
+            )
     return target_probs.view(bs, draft_token_num, -1).contiguous()
 
 

@@ -277,7 +277,13 @@ class PenaltyStatePool:
             tables.params.index_copy_(1, param_indices, values)
             tables.stop_token_ids[param_indices] = stop_token_ids.view(len(params), -1)
         if histories:
-            tables.counts.index_fill_(0, history_indices, 0)
+            if _is_npu:
+                # NPU: aclnnIndexFill is unoptimized; direct assignment avoids the overhead.
+                tables.counts[history_indices] = 0
+            else:
+                # CUDA: index_fill_ passes 0 as a kernel scalar; counts[idx] = 0
+                # materializes a pageable host scalar and blocks until the stream drains.
+                tables.counts.index_fill_(0, history_indices, 0)
             tables.lens.index_copy_(0, history_indices, lens.to(torch.int32))
         if num_replays:
             tables.counts.index_put_(

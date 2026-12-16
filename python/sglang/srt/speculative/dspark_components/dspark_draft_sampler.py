@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import TYPE_CHECKING, Optional
 
@@ -12,7 +13,9 @@ from sglang.srt.kernel_plugins.nvidia.binding import megakernel_draft_sampler
 from sglang.srt.kernel_plugins.nvidia.dspark_binding import (
     bind_dspark_draft_strategy,
 )
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dspark_components.dspark_block_accept_estimator import (
     block_accept_estimate_enabled,
 )
@@ -108,12 +111,27 @@ class DsparkDraftSampler:
         self.sampling_params_table = sampling_params_table
         self._force_greedy = ForceGreedy(device)
         # Written by the graph from the batch's slots; the proposer reads them after.
+        # Back temperatures / top_ps / top_ks / min_ps / target_temperatures with one
+        # contiguous [5, max_bs] buffer.
+        self._params_table = torch.empty(
+            (5, self.max_bs), dtype=torch.int32, device=device
+        )
+        params_f32 = self._params_table.view(torch.float32)
+        params_f32[0].fill_(1.0)
+        params_f32[1].fill_(1.0)
+        self._params_table[2].fill_(-1)
+        params_f32[3].zero_()
+        params_f32[4].fill_(1.0)
         self.params = DraftParams(
-            temperatures=torch.ones((self.max_bs,), dtype=torch.float32, device=device),
-            greedy_mask=torch.ones((self.max_bs,), dtype=torch.bool, device=device),
+            temperatures=params_f32[0],
+            greedy_mask=torch.zeros((self.max_bs,), dtype=torch.bool, device=device),
             step_temperatures=torch.zeros(
                 (self.max_bs,), dtype=torch.float32, device=device
             ),
+            top_ps=params_f32[1],
+            top_ks=self._params_table[2],
+            min_ps=params_f32[3],
+            target_temperatures=params_f32[4],
         )
         # [max_bs, gamma, vocab] step logits for sampling accept. The stock path
         # sizes it on first use; a bound specialized path may allocate it now.
@@ -143,6 +161,23 @@ class DsparkDraftSampler:
         self._markov_walker = markov_walker
         if markov_walker is not None:
             self._init_markov_walker(markov_walker)
+        # DeepSeek-V4.1 SM90 decode: a vocab-sharded draft keeps the step logits
+        # TP-local in the graph ([max_bs, gamma, partition]) and gathers them into
+        # step_logits only for a batch whose accept samples (gather_step_logits).
+        # Without DP attention every rank of the gather holds the same batch, so
+        # all of them take that decision alike.
+        self._keeps_local_logits = (
+            dsv41_sm90_on("decode")
+            and get_parallel().attn_dp_size == 1
+            and not greedy_draft
+            and not sharded_accept
+            and acceptance_estimator is None
+            and not block_accept_estimate_enabled()
+            # Only the stock strategy; a specialized one allocates step_logits here.
+            and self.step_logits is None
+            and self.markov_head.vocab_shard is not None
+        )
+        self._local_step_logits: Optional[torch.Tensor] = None
 
     def _init_markov_walker(self, walker: MarkovWalker) -> None:
         assert walker.gamma == self.gamma, (walker.gamma, self.gamma)
@@ -154,6 +189,7 @@ class DsparkDraftSampler:
                 dtype=torch.bfloat16,
                 device=self.out.device,
             )
+            self.markov_head._int8_walker_bf16_logits = True
         self.markov_head._derived_weight_cache_error = (
             "Online weight updates are not supported with "
             "SGLANG_DSPARK_OPT_INT8_MARKOV_WALK: the draft walks an int8 copy of the "
@@ -170,13 +206,45 @@ class DsparkDraftSampler:
                 else torch.cuda.is_current_stream_capturing()
             )
             assert not capturing
+            dtype = self.markov_head.step_logits_dtype(base_logits.dtype)
             width = _step_logits_width(self.model, self.sharded_accept)
-            self.step_logits = torch.empty(
+            self.step_logits = torch.zeros(
                 (self.max_bs, self.gamma, width),
-                dtype=self.markov_head.step_logits_dtype(base_logits.dtype),
+                dtype=dtype,
                 device=base_logits.device,
             )
+            if self._keeps_local_logits:
+                self._local_step_logits = torch.empty(
+                    (self.max_bs, self.gamma, base_logits.shape[-1]),
+                    dtype=dtype,
+                    device=base_logits.device,
+                )
+        if self._keeps_local_logits:
+            return self._local_step_logits
         return self.step_logits
+
+    def gather_step_logits(self, bs: int) -> None:
+        """Fill ``step_logits[:bs]`` from the TP-local step logits of the last
+        replay; a collective, so every rank of the vocab group calls it for the
+        same batches. A no-op unless the graph kept them local."""
+        if not self._keeps_local_logits:
+            return
+        gather = self.markov_head.vocab_shard.gather
+        width = self.step_logits.shape[-1]
+        if os.environ.get(
+            "SGLANG_OPT_DSPARK_BATCH_VOCAB_GATHER", "0"
+        ).strip().lower() in ("1", "true", "yes", "on"):
+            local = (
+                self._local_step_logits[:bs]
+                .reshape(bs * self.gamma, -1)
+                .contiguous()
+            )
+            gathered = gather(local)[:, :width]
+            self.step_logits[:bs].copy_(gathered.unflatten(0, (bs, self.gamma)))
+            return
+        for step in range(self.gamma):
+            local = self._local_step_logits[:bs, step].contiguous()
+            self.step_logits[:bs, step].copy_(gather(local)[:, :width])
 
     def prepare_step(self, *, bs: int, sampling_info) -> None:
         self._force_greedy.set(sampling_info.facts.all_greedy)
@@ -257,6 +325,7 @@ class DsparkDraftSampler:
             else self._step_logits(base_logits)[:bs],
             greedy_draft=self.greedy_draft,
             sharded_accept=self.sharded_accept,
+            keep_local_logits=self._keeps_local_logits,
         )
         self.out[: draft_tokens.numel()].copy_(draft_tokens.reshape(-1))
         return draft_tokens, confidence_features
@@ -359,7 +428,13 @@ def _int8_markov_walk_unsupported_reason(
     if lm_head.num_embeddings_padded != vocab:
         # The kernel reads base logits with row stride V, not a cropped slice.
         return f"lm_head vocab is padded to {lm_head.num_embeddings_padded}"
-    if lm_head.weight.dtype != torch.bfloat16:
+    fp8_use = getattr(draft_model, "_fp8_lm_head_use", None)
+    uses_fp8_head = getattr(lm_head, "fp8_head", None) is not None and (
+        fp8_use is None or bool(getattr(fp8_use, "draft", True))
+    )
+    if getattr(draft_model, "_use_fp32_lm_head", False) and not uses_fp8_head:
+        return "lm_head outputs torch.float32, the kernel reads bf16 base logits"
+    if lm_head.weight.dtype != torch.bfloat16 and not uses_fp8_head:
         return f"lm_head is {lm_head.weight.dtype}, the kernel reads bf16 base logits"
     return None
 
@@ -374,13 +449,23 @@ def _build_int8_markov_walker(
     megakernel: bool,
     online_estimator: bool,
     tp_rank: int,
-) -> MarkovWalker:
+) -> Optional[MarkovWalker]:
     reason = _int8_markov_walk_unsupported_reason(
         draft_model=draft_model,
         megakernel=megakernel,
         online_estimator=online_estimator,
     )
     if reason is not None:
+        from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+
+        if dsv41_sm90_on("decode"):
+            if tp_rank == 0:
+                logger.warning(
+                    "SGLANG_DSPARK_OPT_INT8_MARKOV_WALK cannot run this setup (%s); "
+                    "falling back to standard draft sampler.",
+                    reason,
+                )
+            return None
         raise ValueError(
             f"SGLANG_DSPARK_OPT_INT8_MARKOV_WALK cannot run this setup: {reason}."
         )

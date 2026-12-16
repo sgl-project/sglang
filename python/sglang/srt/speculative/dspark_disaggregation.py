@@ -22,8 +22,13 @@ def build_dspark_disagg_draft_input(
     spec_info = make_next_draft_input(
         bonus_tokens=last_tokens_tensor,
         new_seq_lens=batch.seq_lens,
+        vocab_size=batch.model_config.vocab_size,
     )
     if get_schedule().launches_before_result:
+        if batch.req_pool_indices.device.type != "cpu":
+            cur_stream = torch.get_device_module(batch.device).current_stream()
+            batch.req_pool_indices.record_stream(cur_stream)
+            batch.seq_lens.record_stream(cur_stream)
         spec_info.future_dsa_topk_indices_available = False
         spec_info.future_indices = batch.req_pool_indices
         future_map.publish(spec_info.future_indices, batch.seq_lens)

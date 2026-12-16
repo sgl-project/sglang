@@ -88,9 +88,9 @@ class Spec(msgspec.Struct):
         Optional[str],
         "DSPARK only. Path to a pre-profiled SPS cost table (JSON) built offline with "
         "sglang.benchmark.dspark_sps_profiler, consumed by the ragged-verify "
-        "scheduler (cap-accept / compact). Omit for an uninitialized flat "
-        "constant-SPS table: the budget degenerates to verify-all (zero throughput "
-        "gain by itself).",
+        "scheduler (cap-accept / compact). When omitted under SGLANG_OPT_DSV41_SM90=1 "
+        "PD decode DP compact mode on H20/H20-3e, falls back to the built-in 2D H20 "
+        "table; otherwise uses an uninitialized flat constant-SPS table (verify-all).",
     ] = None
     speculative_dspark_confidence_sts_path: A[
         Optional[str],

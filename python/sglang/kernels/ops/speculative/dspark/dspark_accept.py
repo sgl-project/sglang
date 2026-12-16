@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Optional
+from typing import Callable, Optional
 
 import msgspec
 import torch
@@ -772,10 +772,11 @@ class AcceptGreedy:
         cls,
         *,
         candidates: torch.Tensor,
-        target_logits: torch.Tensor,
+        target_logits: Optional[torch.Tensor],
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         target_predict: Optional[torch.Tensor] = None,
+        row_argmax: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_greedy(
             candidates=candidates,
@@ -783,6 +784,7 @@ class AcceptGreedy:
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             target_predict=target_predict,
+            row_argmax=row_argmax,
         )
 
     @classmethod
@@ -790,10 +792,11 @@ class AcceptGreedy:
         cls,
         *,
         candidates: torch.Tensor,
-        target_logits: torch.Tensor,
+        target_logits: Optional[torch.Tensor],
         verify_num_draft_tokens: int,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
         target_predict: Optional[torch.Tensor] = None,
+        row_argmax: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         return accept_greedy_triton(
             candidates=candidates,
@@ -801,21 +804,27 @@ class AcceptGreedy:
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             target_predict=target_predict,
+            row_argmax=row_argmax,
         )
 
 
 def accept_greedy(
     *,
     candidates: torch.Tensor,
-    target_logits: torch.Tensor,
+    target_logits: Optional[torch.Tensor],
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     target_predict: Optional[torch.Tensor] = None,
+    row_argmax: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     # target_predict: the per-row argmax already resolved (e.g. across vocab shards).
     if target_predict is None:
-        target_predict = sampling_argmax(target_logits)
+        target_predict = (
+            sampling_argmax(target_logits)
+            if row_argmax is None
+            else row_argmax(target_logits)
+        )
     target_predict = target_predict.view(bs, verify_num_draft_tokens)
     correct_len, bonus = compute_dflash_correct_drafts_and_bonus(
         candidates=candidates,
@@ -861,14 +870,19 @@ def gather_row_bonus_triton(*, table: torch.Tensor, idx: torch.Tensor) -> torch.
 def accept_greedy_triton(
     *,
     candidates: torch.Tensor,
-    target_logits: torch.Tensor,
+    target_logits: Optional[torch.Tensor],
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor] = None,
     target_predict: Optional[torch.Tensor] = None,
+    row_argmax: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     if target_predict is None:
-        target_predict = sampling_argmax(target_logits)
+        target_predict = (
+            sampling_argmax(target_logits)
+            if row_argmax is None
+            else row_argmax(target_logits)
+        )
     target_predict = target_predict.view(bs, verify_num_draft_tokens)
     correct_len, bonus = compute_dflash_correct_drafts_and_bonus(
         candidates=candidates,
