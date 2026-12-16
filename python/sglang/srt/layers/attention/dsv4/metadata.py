@@ -365,6 +365,10 @@ class PagedIndexerMetadata:
             or is_in_breakable_cuda_graph()
             or is_in_tc_piecewise_cuda_graph()
         ):
+            if self.use_bf16_indexer:
+                return mqa_logits_budget_bytes(
+                    device_index=device_index, allow_sync=False
+                )
             return None
         return mqa_logits_budget_bytes(device_index=device_index, allow_sync=True)
 

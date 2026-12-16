@@ -340,10 +340,9 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
         plan_topk_v2.assert_called_once()
 
 
-class TestBF16IndexerPrefillGraphChunks(CustomTestCase):
-    """A prefill CUDA graph fixes the BF16 indexer's row chunks before capture;
-    every replay of the bucket must chunk alike and refresh the top-k plans the
-    captured chunks read by address."""
+class TestBF16IndexerGraphChunks(CustomTestCase):
+    """A CUDA graph fixes the BF16 indexer's row chunks at capture. Prefill
+    replay must refresh the top-k plans the captured chunks read by address."""
 
     _ROWS = 640
     _BUDGET = 256 << 20
@@ -390,7 +389,7 @@ class TestBF16IndexerPrefillGraphChunks(CustomTestCase):
         with patch(f"{_METADATA}.is_hip", return_value=False):
             dst.copy_(src)
 
-    def test_only_the_bf16_graph_forward_takes_the_static_budget(self):
+    def _check_graph_budget(self, *, prefill):
         """A captured forward may not read free memory (it syncs the host) and
         must get the same budget on every replay; DeepGEMM keeps one call."""
 
@@ -399,7 +398,7 @@ class TestBF16IndexerPrefillGraphChunks(CustomTestCase):
                 compressed_seq_lens=SimpleNamespace(
                     is_cuda=True, device=torch.device("cuda", 0)
                 ),
-                use_prefill_cuda_graph=True,
+                use_prefill_cuda_graph=prefill,
                 use_bf16_indexer=use_bf16_indexer,
                 max_compressed_seq_len=262_144,
             )
@@ -418,6 +417,13 @@ class TestBF16IndexerPrefillGraphChunks(CustomTestCase):
         result, read = budget(use_bf16_indexer=False)
         self.assertIsNone(result)
         read.assert_not_called()
+
+    def test_prefill_graph_uses_static_budget_only_for_bf16(self):
+        self._check_graph_budget(prefill=True)
+
+    def test_decode_capture_uses_static_budget_only_for_bf16(self):
+        with patch(f"{_METADATA}.get_is_capture_mode", return_value=True):
+            self._check_graph_budget(prefill=False)
 
     def test_replay_refreshes_the_captured_plans_in_place(self):
         """Captured chunks read their top-k plans by address, so a replay must
