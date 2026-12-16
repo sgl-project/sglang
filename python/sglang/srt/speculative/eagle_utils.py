@@ -784,15 +784,16 @@ def _sharded_sampling_applies(
     stays on the stock gathered path. A padded CUDA-graph replay keeps the shards
     whatever the facts say, so this gate still gathers them.
     """
-    return (
-        _is_cuda
-        and verify_input.tree_topk == 1
-        and sampling_allows_vocab_shards(
-            facts,
-            return_logprob=return_logprob,
-            has_local_keys=has_local_keys,
-        )
-        and spec_allows_vocab_shards(get_spec())
+    if not (verify_input.tree_topk == 1 and spec_allows_vocab_shards(get_spec())):
+        return False
+    if _is_hip:
+        # ROCm commits the argmax of every row of such a chain (_verify_uses_greedy),
+        # whatever the batch samples.
+        return not return_logprob and not facts.edits_logits
+    return _is_cuda and sampling_allows_vocab_shards(
+        facts,
+        return_logprob=return_logprob,
+        has_local_keys=has_local_keys,
     )
 
 
@@ -1189,8 +1190,13 @@ def _tree_accept(
                     "requires speculative_eagle_topk=1."
                 )
 
-            # Use target argmax as the synthetic bonus for non-greedy requests.
-            if target_predict is None or sparse_bonus_argmax or vocab_shard is not None:
+            # Use target argmax as the synthetic bonus for non-greedy requests. A
+            # greedy verify on vocab shards already holds it.
+            if (
+                target_predict is None
+                or sparse_bonus_argmax
+                or (vocab_shard is not None and not greedy)
+            ):
                 bonus_predict = None
                 if vocab_shard is not None:
                     bonus_predict = _sharded_tokens(

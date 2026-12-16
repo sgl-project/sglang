@@ -1,6 +1,8 @@
 """Vocabulary-shard equivalence and stock fallback coverage."""
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -8,6 +10,7 @@ from sglang.srt.distributed.device_communicators.vocab_exchange import (
     gather_full_logits,
 )
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.sharded_verify import (
     VocabShard,
     key_splits,
@@ -79,6 +82,46 @@ class TestGatherFullLogits(CustomTestCase):
 
 _TEMPERATURE_ONLY = dict(facts=SamplingFacts())
 _AGENTX_SAMPLING = dict(facts=SamplingFacts(need_top_k=True, need_top_p=True))
+
+
+class TestHipChainVerifyKeepsShards(CustomTestCase):
+    """ROCm commits the argmax of every row of an EAGLE chain while rejection sampling
+    is off (``_verify_uses_greedy``), so a sampled batch takes its tokens from the vocab
+    shards too. A batch whose logprobs or stages read the full logits, a draft tree and
+    a rejection-sampling server must gather: on shards they would return the wrong
+    logprobs, skip the stage or commit the argmax of a sampled verify."""
+
+    def _applies(self, facts, *, tree_topk=1, return_logprob=False, rejection=False):
+        spec = SimpleNamespace(
+            speculative_use_rejection_sampling=rejection,
+            speculative_accept_threshold_single=1.0,
+            speculative_accept_threshold_acc=1.0,
+        )
+        with (
+            patch.object(eagle_utils, "_is_hip", True),
+            patch.object(eagle_utils, "_is_cuda", False),
+            patch.object(eagle_utils, "get_spec", lambda: spec),
+        ):
+            return eagle_utils._sharded_sampling_applies(
+                verify_input=SimpleNamespace(tree_topk=tree_topk),
+                facts=facts,
+                return_logprob=return_logprob,
+                has_local_keys=False,
+            )
+
+    def test_a_chain_without_rejection_sampling_keeps_the_shards(self):
+        for kw in (_TEMPERATURE_ONLY, _AGENTX_SAMPLING):
+            self.assertTrue(self._applies(**kw))
+        self.assertTrue(self._applies(SamplingFacts(all_greedy=True)))
+
+    def test_a_batch_that_reads_the_full_logits_gathers(self):
+        sampled = _AGENTX_SAMPLING["facts"]
+        self.assertFalse(self._applies(sampled, return_logprob=True))
+        self.assertFalse(self._applies(sampled, rejection=True))
+        self.assertFalse(self._applies(sampled, tree_topk=4))
+        for stage in ("grammar", "penalties", "logit_bias", "custom_logit_processor"):
+            with self.subTest(stage=stage):
+                self.assertFalse(self._applies(SamplingFacts(**{stage: True})))
 
 
 if __name__ == "__main__":

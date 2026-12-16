@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -23,7 +24,7 @@ from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
-from sglang.srt.runtime_context import mamba_track_grid
+from sglang.srt.runtime_context import get_spec, mamba_track_grid
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.verify_accept import TreeAccept
 from sglang.srt.sampling.verify_rows import VerifyRows
@@ -34,6 +35,7 @@ from sglang.srt.speculative.eagle_utils import (
     eagle_prepare_for_verify,
     eagle_sample,
 )
+from sglang.srt.speculative.sharded_verify import spec_allows_vocab_shards
 from sglang.srt.speculative.spec_utils import (
     commit_mamba_states_after_verify,
     move_accept_tokens_to_target_kvcache,
@@ -42,10 +44,13 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import is_cpu
 from sglang.srt.utils.async_probe import maybe_detect_oob
-from sglang.srt.utils.device import is_npu
+from sglang.srt.utils.device import is_hip, is_npu
+
+logger = logging.getLogger(__name__)
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
+_is_hip = is_hip()
 
 
 _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
@@ -55,6 +60,12 @@ _SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
     }
+)
+# ROCm: an EAGLE chain's verify commits the argmax of every row when rejection
+# sampling is off (eagle_utils._verify_uses_greedy), so these targets never gather
+# the full logits for it. GLM-5.3-Flash at TP4 on MI355X (gfx950).
+_HIP_SHARDED_VERIFY_TARGET_MODEL_CLASSES = frozenset(
+    {"Glm5NextForConditionalGeneration"}
 )
 
 
@@ -92,6 +103,15 @@ def bind_eagle_runtime_hooks(
             temperature_keys=hooks.local_keys
             is not STOCK_SPECULATIVE_RUNTIME_HOOKS.local_keys
         )
+    elif (
+        _is_hip
+        and supports_sharded_verify
+        and type(model).__name__ in _HIP_SHARDED_VERIFY_TARGET_MODEL_CLASSES
+        and len(processors) == 1
+        and spec_allows_vocab_shards(get_spec())
+        and processors[0].enable_sharded_verify_always()
+    ):
+        logger.info("EAGLE verify: argmax on the LM head's vocab shards.")
     return hooks
 
 
