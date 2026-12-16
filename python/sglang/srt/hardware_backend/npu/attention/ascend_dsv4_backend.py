@@ -3,6 +3,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -46,6 +47,7 @@ from sglang.srt.speculative.ragged_verify import (
 )
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+from sglang.srt.utils.common import ceil_div
 from sglang.srt.utils.log_utils import print_info_once
 
 if TYPE_CHECKING:
@@ -1342,11 +1344,21 @@ _INDEXER_TP_SHARD_MIN_ROWS = 512
 @dataclass(frozen=True)
 class _DSV41IndexerShard:
     rows: slice
+    rows_per_rank: int
+    total_rows: int
     group: GroupCoordinator
     kwargs_by_ratio: dict[int, dict]
 
     def gather(self, indices: torch.Tensor) -> torch.Tensor:
-        return self.group.all_gather(indices.contiguous(), dim=0)
+        # TND kernels see only real rows. Pad the selections for the collective
+        # and drop the tail after concatenating in attention-TP rank order.
+        local = indices.flatten(1)
+        if local.shape[0] < self.rows_per_rank:
+            local = F.pad(
+                local, (0, 0, 0, self.rows_per_rank - local.shape[0]), value=-1
+            )
+        gathered = self.group.all_gather(local.contiguous(), dim=0)
+        return gathered[: self.total_rows].view(self.total_rows, *indices.shape[1:])
 
 
 class LowRatioCompressAscendBackendMixin:
@@ -1718,42 +1730,49 @@ class LowRatioCompressAscendBackendMixin:
     ) -> _DSV41IndexerShard | None:
         fm = self.forward_metadata
         if (
-            forward_batch.forward_mode != ForwardMode.EXTEND
+            forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
             or not envs.SGLANG_OPT_DSV4_INDEXER_TP_SHARD.get()
             or is_npu_arch35()
-            or forward_batch.batch_size != 1
-            or forward_batch.seq_lens.numel() != 1
-            or fm.actual_seq_lengths_q_pa.numel() != 2
             or getattr(fm, "dsv4_prefill_graph_state", None) is not None
         ):
             return None
         parallel = get_parallel()
-        if (
-            parallel.attn_tp_size != 2
-            or parallel.attn_cp_size != 1
-            or parallel.attn_dcp_size != 1
-        ):
+        if parallel.attn_tp_size <= 1 or parallel.attn_cp_size != 1:
             return None
         total = self._dsv41_a3_query_tokens(forward_batch)
-        if total is None or total < _INDEXER_TP_SHARD_MIN_ROWS or total % 2:
+        if total is None or total < _INDEXER_TP_SHARD_MIN_ROWS:
             return None
 
-        half = total // 2
-        start = parallel.attn_tp_rank * half
-        rows = slice(start, start + half)
-        # Right-aligned mask: local L - local T = L - T + start.
-        # Trim in token units before computing C2's unfinished pair.
-        seq_lens = self._dsv41_a3_kv_lengths(forward_batch)
-        if rows.stop < total:
-            seq_lens = seq_lens - (total - rows.stop)
-        cu_q = fm.actual_seq_lengths_q_pa // 2
-        return _DSV41IndexerShard(
-            rows=rows,
-            group=parallel.attn_tp_group,
-            kwargs_by_ratio={
-                r: self._dsv41_a3_index_kwargs(forward_batch, r, local=(cu_q, seq_lens))
+        per = ceil_div(total, parallel.attn_tp_size)
+        start = min(parallel.attn_tp_rank * per, total)
+        stop = min(start + per, total)
+        kwargs = {}
+        if start < stop:
+            # Locate the intersecting requests on the host. A shard can start
+            # and end inside different requests, including on a cached prefix.
+            offsets = fm.actual_seq_lengths_q_pa_cpu.tolist()
+            first = bisect_right(offsets, start) - 1
+            last = bisect_left(offsets, stop)
+            requests = slice(first, last)
+            ends = fm.actual_seq_lengths_q_pa[first : last + 1]
+            cu_q = ends.clamp(min=start, max=stop) - start
+            # Right-aligned mask: only remove tokens AFTER the local query end.
+            # Trim before compression to preserve the unfinished C2 pair.
+            seq_lens = self._dsv41_a3_kv_lengths(forward_batch)[requests]
+            if offsets[last] > stop:
+                seq_lens = seq_lens - (ends[1:] - stop).clamp_min(0)
+            kwargs = {
+                r: self._dsv41_a3_index_kwargs(
+                    forward_batch, r, local=(cu_q, seq_lens, requests)
+                )
                 for r in ratios
-            },
+            }
+        return _DSV41IndexerShard(
+            rows=slice(start, stop),
+            rows_per_rank=per,
+            total_rows=total,
+            group=parallel.attn_tp_group,
+            kwargs_by_ratio=kwargs,
         )
 
     def _dsv41_a3_index_topk(
@@ -1767,18 +1786,22 @@ class LowRatioCompressAscendBackendMixin:
         publish_candidates=False,
         candidate_indices=None,
     ):
-        # A2/A3 share the BF16 indexer. Publish all candidate rows locally,
-        # then slice them along with Q before the consumer's projections.
+        # A2/A3 share the BF16 indexer. All roles use the same row partition.
         ratio = layer.compress_ratio
-        shard = (
-            None
-            if publish_candidates
-            else getattr(self.forward_metadata, "dsv41_index_shard", None)
-        )
+        indexer = layer.indexer
+        shard = getattr(self.forward_metadata, "dsv41_index_shard", None)
         if shard is None:
             kwargs = self._dsv41_a3_index_kwargs(forward_batch, ratio)
         else:
             rows = shard.rows
+            if rows.start == rows.stop:
+                # Empty ranks still participate in every gather, in order.
+                indices = x.new_empty((0, self._dsv4_index_topk), dtype=torch.int32)
+                indices = shard.gather(indices)
+                if publish_candidates:
+                    blocks = indices.new_empty((0, indexer.candidate_topk_blocks))
+                    return indices, (shard.gather(blocks), indices.new_empty(0))
+                return indices, None
             x, q_lora, pos = x[rows], q_lora[rows], pos[rows]
             if candidate_indices is not None:
                 candidate_indices = candidate_indices[rows]
@@ -1786,7 +1809,6 @@ class LowRatioCompressAscendBackendMixin:
 
         q, _, w = self._dsv41_index_q(layer, x, q_lora, pos)
         k = self.token_to_kv_pool.get_index_k(layer.layer_id)
-        indexer = layer.indexer
         if publish_candidates:
             indices, _, blocks, lengths = _dsv41_a3_ops().indexer(
                 q,
@@ -1797,9 +1819,7 @@ class LowRatioCompressAscendBackendMixin:
                 candidate_block_size=indexer.candidate_block_size,
                 **kwargs,
             )
-            # V3 reserves lengths (empty tensor). Consumers use -1 padded IDs.
-            return indices.view(q.shape[0], -1), (blocks, lengths)
-        if candidate_indices is None:
+        elif candidate_indices is None:
             indices, _ = _dsv41_a3_ops().indexer(
                 q, k, w, self._dsv4_index_topk, **kwargs
             )
@@ -1816,22 +1836,25 @@ class LowRatioCompressAscendBackendMixin:
         indices = indices.view(q.shape[0], -1)
         if shard is not None:
             indices = shard.gather(indices)
+            if publish_candidates:
+                # V3 reserves lengths (empty tensor). Consumers use -1 padded IDs.
+                blocks = shard.gather(blocks)
             print_info_once("DSV4.1 indexer gathered prefill TopK across attention TP")
-        return indices, None
+        return indices, (blocks, lengths) if publish_candidates else None
 
     def _dsv41_a3_index_kwargs(self, forward_batch, ratio, *, local=None):
+        table = getattr(self.forward_metadata, f"c{ratio}_index_page_table")
         if local is None:
             seq_lens = self._dsv41_a3_kv_lengths(forward_batch)
             cu_q = self.forward_metadata.actual_seq_lengths_q_pa
         else:
-            cu_q, seq_lens = local
+            cu_q, seq_lens, requests = local
+            table = table[requests]
         return dict(
             cu_seqlens_q=cu_q,
             seqused_k=seq_lens // ratio,
             cmp_residual_k=seq_lens % ratio if ratio > 1 else None,
-            block_table=getattr(self.forward_metadata, f"c{ratio}_index_page_table").to(
-                torch.int32
-            ),
+            block_table=table.to(torch.int32),
             layout_q="TND",
             layout_k="PA_BBND",
             mask_mode=3,
