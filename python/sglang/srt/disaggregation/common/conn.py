@@ -872,20 +872,31 @@ class CommonKVManager(BaseKVManager):
             status = self.request_status.get(room, KVPoll.Failed)
             if status == KVPoll.Bootstrapping:
                 return
-            held, record.held = record.held, None
             if status == KVPoll.Failed:
+                record.held = None
                 return
-            if self.req_to_decode_prefix_len.get(room, 0) > 0 and any(
-                chunk.speculative_zero_prefix for chunk in held
-            ):
-                record.queued -= len(held)
-                record.dropped_for_decode_prefix = True
+            if self._drop_held_sends_for_decode_prefix(room, record):
                 return
+            held, record.held = record.held, None
             # A dummy rank concludes without transfer info.
             if room not in self.transfer_infos:
                 return
             for kv_chunk in held:
                 self._queue_transfer_chunk(kv_chunk)
+
+    def _drop_held_sends_for_decode_prefix(self, room: int, record: SendRecord) -> bool:
+        """Discard held sends built for an empty decode cache under the status lock."""
+        held = record.held
+        if (
+            not held
+            or self.req_to_decode_prefix_len.get(room, 0) <= 0
+            or not any(chunk.speculative_zero_prefix for chunk in held)
+        ):
+            return False
+        record.held = None
+        record.queued -= len(held)
+        record.dropped_for_decode_prefix = True
+        return True
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
         # A room already concluded and cleaned up (or shared by a racing n>1
@@ -3059,7 +3070,10 @@ class CommonKVSender(BaseKVSender):
             if records is None:
                 return False
             record = records.get(self.bootstrap_room)
-            if record is None or not record.dropped_for_decode_prefix:
+            if record is None:
+                return False
+            self.kv_mgr._drop_held_sends_for_decode_prefix(self.bootstrap_room, record)
+            if not record.dropped_for_decode_prefix:
                 return False
             record.dropped_for_decode_prefix = False
             return True

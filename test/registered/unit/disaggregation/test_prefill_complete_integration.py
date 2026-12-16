@@ -1797,11 +1797,14 @@ class TestAllocationIntegration(CustomTestCase):
 
     def test_speculative_zero_prefix_rebuilds_only_on_nonzero_decode_prefix(self):
         puts = self.transfer_queue_puts(self.prefill)
-        for room, (transfer_info_first, prefix_len) in enumerate(
-            ((False, 1), (True, 1), (True, 0)), start=1
+        for room, (transfer_info_first, prefix_len, poll_before_flush) in enumerate(
+            ((False, 1, False), (True, 1, False), (True, 0, False), (False, 1, True)),
+            start=1,
         ):
             with self.subTest(
-                transfer_info_first=transfer_info_first, prefix_len=prefix_len
+                transfer_info_first=transfer_info_first,
+                prefix_len=prefix_len,
+                poll_before_flush=poll_before_flush,
             ):
                 puts.clear()
                 sender, _ = self.sender(room=room), self.receiver(room=room)
@@ -1811,12 +1814,18 @@ class TestAllocationIntegration(CustomTestCase):
                 if transfer_info_first:
                     self.receive_on_bootstrap_thread(self.prefill, ti)
                     scheduler.send_kv_on_transfer_info(req)
+                elif poll_before_flush:
+                    scheduler.send_kv_on_transfer_info(req)
+                    with patch.object(self.prefill, "_queue_held_sends"):
+                        self.receive_on_bootstrap_thread(self.prefill, ti)
                 else:
                     scheduler.send_kv_on_transfer_info(req)
                     self.receive_on_bootstrap_thread(self.prefill, ti)
                 self.assertEqual(len(puts), 1 if prefix_len == 0 else 0)
 
                 self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+                if poll_before_flush:
+                    self.prefill._queue_held_sends(room)
                 self.assertFalse(req.pending_bootstrap)
                 self.assertEqual(len(puts), 1)
                 chunk, _ = puts[0]
