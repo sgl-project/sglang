@@ -16,8 +16,10 @@
 import dataclasses
 import json
 import logging
+from threading import Lock
 from typing import Callable, Dict, List, Optional, Sequence, Union
 
+import msgspec
 import torch
 from xgrammar import (
     BatchGrammarMatcher,
@@ -44,6 +46,7 @@ from sglang.srt.constrained.json_schema_validation import (
     validate_xgrammar_json_schema,
 )
 from sglang.srt.constrained.utils import is_legacy_structural_tag
+from sglang.srt.function_call.glm4_moe_detector import glm47_thinking_grammar_prefix
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import is_pin_memory_available
 
@@ -180,11 +183,15 @@ class XGrammarGrammar(BaseGrammarObject):
         matchers = []
         indices = []
         for entry in entries:
-            if type(entry.grammar) is XGrammarGrammar:
-                matchers.append(entry.grammar.matcher)
+            grammar = entry.grammar
+            if type(grammar) is XGrammarGrammar or (
+                isinstance(grammar, XGrammarThinkingGrammar)
+                and grammar.phase != "thinking"
+            ):
+                matchers.append(grammar.matcher)
                 indices.append(entry.row)
             else:
-                entry.grammar.fill_vocab_mask(vocab_mask, entry.row)
+                grammar.fill_vocab_mask(vocab_mask, entry.row)
         if len(matchers) >= XGRAMMAR_BATCH_MIN_SIZE:
             self.batch_matcher.batch_fill_next_token_bitmask(
                 matchers, vocab_mask, indices
@@ -234,6 +241,115 @@ class TokenizerNotSupportedError(Exception):
     """Raised when tokenizer is not supported by XGrammar backend."""
 
     pass
+
+
+class ThinkingMetadata(msgspec.Struct, frozen=True):
+    mask: torch.Tensor
+    safe_tokens: bytes
+    generation_mask_words: tuple[int, ...]
+
+
+class XGrammarThinkingGrammar(XGrammarGrammar):
+    def __init__(
+        self,
+        full: XGrammarGrammar,
+        thinking_mask: torch.Tensor,
+        safe_tokens: bytes,
+        thinking_mask_overrides: tuple[tuple[int, int], ...] = (),
+    ):
+        super().__init__(
+            full.matcher,
+            full.vocab_size,
+            full.ctx,
+            full.override_stop_tokens,
+            full.key_string,
+            full.grammar_stats,
+            full.batch_matcher,
+        )
+        self.thinking_mask = thinking_mask
+        self.safe_tokens = safe_tokens
+        self.thinking_mask_overrides = thinking_mask_overrides
+        self.phase = "thinking"
+        self.accept_modes: List[str] = []
+
+    def is_terminated(self):
+        return self.phase != "thinking" and super().is_terminated()
+
+    def accept_token(self, token: int):
+        if self.is_terminated():
+            return
+        if (
+            self.phase == "thinking"
+            and 0 <= token < len(self.safe_tokens)
+            and self.safe_tokens[token]
+        ):
+            self.current_token = token
+            self.accepted_tokens.append(token)
+        else:
+            super().accept_token(token)
+            self.phase = "fallback"
+        self.accept_modes.append(self.phase)
+
+    def try_accept_tokens(self, tokens: List[int]) -> bool:
+        if self.is_terminated():
+            return False
+        current_token = self.current_token
+        accepted = 0
+        for token in tokens:
+            if self.is_terminated():
+                if accepted:
+                    self.rollback(accepted)
+                self.current_token = current_token
+                return False
+            if (
+                self.phase == "thinking"
+                and 0 <= token < len(self.safe_tokens)
+                and self.safe_tokens[token]
+            ):
+                self.current_token = token
+                self.accepted_tokens.append(token)
+                self.accept_modes.append("thinking")
+            else:
+                # A rejected token leaves the xgrammar matcher state unchanged.
+                if not self.matcher.accept_token(token):
+                    if accepted:
+                        self.rollback(accepted)
+                    self.current_token = current_token
+                    return False
+                self.current_token = token
+                self.accepted_tokens.append(token)
+                self.phase = "fallback"
+                self.accept_modes.append("fallback")
+            accepted += 1
+        return True
+
+    def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
+        if self.phase == "thinking":
+            vocab_mask[idx].copy_(self.thinking_mask[0])
+            for word, value in self.thinking_mask_overrides:
+                vocab_mask[idx, word] = value
+        else:
+            super().fill_vocab_mask(vocab_mask, idx)
+
+    def rollback(self, k: int):
+        if k == 0:
+            return
+        if not 0 <= k <= len(self.accept_modes):
+            raise ValueError(f"Cannot roll back {k} of {len(self.accept_modes)} tokens")
+        count = self.accept_modes[-k:].count("fallback")
+        if count:
+            self.matcher.rollback(count)
+        del self.accept_modes[-k:]
+        del self.accepted_tokens[-k:]
+        self.phase = self.accept_modes[-1] if self.accept_modes else "thinking"
+
+    def copy(self):
+        return XGrammarThinkingGrammar(
+            super().copy(),
+            self.thinking_mask,
+            self.safe_tokens,
+            self.thinking_mask_overrides,
+        )
 
 
 class XGrammarGrammarBackend(BaseGrammarBackend):
@@ -294,6 +410,8 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         self.override_stop_tokens = override_stop_tokens
         self.any_whitespace = any_whitespace
         self.max_whitespace_cnt = max_whitespace_cnt
+        self._thinking_metadata: Optional[ThinkingMetadata] = None
+        self._thinking_metadata_lock = Lock()
 
     @property
     def is_support_token_filter(self):
@@ -463,6 +581,64 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 return InvalidGrammarObject(error_message)
         return self._from_context(
             ctx, key_string, GrammarStats(dispatch_type=dispatch_type)
+        )
+
+    def wrap_full_assistant_grammar(
+        self, grammar: BaseGrammarObject, key_string: str
+    ) -> BaseGrammarObject:
+        if (
+            not isinstance(grammar, XGrammarGrammar)
+            or self._tokenizer_info.add_prefix_space
+            or not key_string.startswith(glm47_thinking_grammar_prefix())
+        ):
+            return grammar
+        with self._thinking_metadata_lock:
+            if self._thinking_metadata is None:
+                self._thinking_metadata = self._build_thinking_metadata(grammar)
+            metadata = self._thinking_metadata
+        overrides = ()
+        if metadata.generation_mask_words:
+            mask = grammar.allocate_vocab_mask(self.vocab_size, 1, "cpu")
+            grammar.fill_vocab_mask(mask, 0)
+            overrides = tuple(
+                (word, int(mask[0, word]))
+                for word in metadata.generation_mask_words
+                if mask[0, word] != metadata.mask[0, word]
+            )
+        return XGrammarThinkingGrammar(
+            grammar,
+            metadata.mask,
+            metadata.safe_tokens,
+            overrides,
+        )
+
+    def _build_thinking_metadata(self, grammar: BaseGrammarObject) -> ThinkingMetadata:
+        mask = grammar.allocate_vocab_mask(self.vocab_size, 1, "cpu")
+        grammar.fill_vocab_mask(mask, 0)
+        words = mask[0].tolist()
+        safe_tokens = bytearray(self.vocab_size)
+        generation_mask_words = set()
+        for token_id, value in enumerate(self._tokenizer_info.decoded_vocab):
+            if token_id >= self.vocab_size:
+                continue
+            # Tokens spanning the boundary can depend on the generation suffix.
+            if value.partition(b"</think>")[2]:
+                generation_mask_words.add(token_id // 32)
+            if not (words[token_id // 32] >> (token_id % 32)) & 1:
+                continue
+            if not value or b"<" in value:
+                continue
+            try:
+                value.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            # Complete UTF-8 without '<' returns this exclusion DFA to its root.
+            # Delimiter prefixes and partial codepoints retain the full matcher.
+            safe_tokens[token_id] = 1
+        return ThinkingMetadata(
+            mask,
+            bytes(safe_tokens),
+            tuple(sorted(generation_mask_words)),
         )
 
     def dispatch_regex(self, key_string: str) -> BaseGrammarObject:
