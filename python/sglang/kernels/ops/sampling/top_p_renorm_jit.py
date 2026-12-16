@@ -3,9 +3,10 @@
 Same contract as FlashInfer's ``top_p_renorm_probs``: keep the shortest descending
 prefix whose mass reaches ``top_p`` times the row's mass (ties kept), zero the rest,
 divide by the kept mass. Serves CUDA fp32 ``[rows, vocab]`` with unit stride along the
-vocabulary and per-row fp32 ``top_p``; it pools partial sums with shared-memory float
-atomics, so it is not bitwise deterministic (callers needing that use FlashInfer's
-``is_deterministic=True`` path).
+vocabulary and per-row fp32 ``top_p``. Repeated calls on the same input return the same
+bits: histogram masses are integer sums, float sums run in a fixed order, and candidates
+are sorted before they are summed. It is not batch-invariant: the block size follows the
+row count, so a row's output can change in the last bits with the number of rows.
 """
 
 from __future__ import annotations

@@ -92,6 +92,23 @@ def test_per_row_top_p_and_edges():
     _check(edges, torch.tensor([0.95, 0.95, 0.5, 0.95, 0.95], device="cuda"))
 
 
+@pytest.mark.parametrize("threads", [512, 1024])
+def test_same_input_gives_same_bits(threads):
+    """Identical rows in one launch and repeated launches agree bit for bit."""
+    torch.manual_seed(0)
+    vocab = 129280
+    # a flat row takes the histogram path, a peaked one the candidate sort
+    rows = torch.cat([_rows("flat", 1, vocab), _rows("peaked", 1, vocab)])
+    probs = rows.repeat_interleave(48, dim=0)
+    top_p = torch.full((96,), 0.95, device="cuda")
+    ref = top_p_renorm_jit.top_p_renorm_probs(probs, top_p, threads=threads)
+    for copies in (ref[:48], ref[48:]):
+        assert torch.equal(copies, copies[:1].expand_as(copies))
+    for _ in range(20):
+        out = top_p_renorm_jit.top_p_renorm_probs(probs, top_p, threads=threads)
+        assert torch.equal(out, ref)
+
+
 def test_unaligned_rows_take_the_scalar_path():
     torch.manual_seed(0)
     base = _zipf(8, 4097, 1.3)
