@@ -282,7 +282,24 @@ class DeepseekModelNextN(nn.Module):
         if isinstance(self.eh_proj, ReplicatedLinear):
             hidden_states, _ = self.eh_proj(eh_input)
         else:
-            hidden_states = self.eh_proj(eh_input)
+            sm103_eh = None
+            if (
+                envs.SGLANG_SM103_BF16_DECODE_GEMM.get()
+                and 0 < eh_input.shape[0] <= 64
+            ):
+                from sglang.srt.layers.quantization.sm103_bf16_decode_gemm import (
+                    try_sm103_bf16_decode_gemm,
+                )
+
+                sm103_eh = try_sm103_bf16_decode_gemm(
+                    eh_input.detach().contiguous(),
+                    self.eh_proj.weight.detach(),
+                    self.eh_proj.bias,
+                )
+            if sm103_eh is not None:
+                hidden_states = sm103_eh
+            else:
+                hidden_states = self.eh_proj(eh_input)
         return hidden_states
 
 
