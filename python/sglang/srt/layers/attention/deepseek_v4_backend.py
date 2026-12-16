@@ -29,6 +29,7 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     ExpandPrefillCausally,
     late_layer_tail_layout,
     late_layer_tail_lens,
+    refresh_dspark_draft_block_metadata_inplace,
 )
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     can_use_swapab_attention,
@@ -2731,6 +2732,69 @@ class DeepseekV4AttnBackend(
                 if self.trtllm_attn:
                     metadata.core_attn_metadata.init_trtllm_sparse_buffers()
 
+    def _try_refresh_dspark_draft_block_metadata_inplace(
+        self,
+        *,
+        bs: int,
+        block_size: int,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        out_cache_loc: torch.Tensor,
+    ) -> bool:
+        """Refresh captured DSpark draft-block metadata in place in one Triton launch."""
+        captured = self.cuda_graph_metadata_of_bucket_and_bs[
+            _GraphBucket.TARGET_VERIFY
+        ].get(bs)
+        if captured is None:
+            return False
+        pool = self.token_to_kv_pool
+        num_tokens_block = block_size * bs
+        core = captured.core_attn_metadata
+        if not (
+            not self.trtllm_attn
+            and not self.online_c128_mtp.enabled()
+            and not self.needs_cpu_seq_lens
+            and get_parallel().attn_cp_size == 1
+            and pool.request_window is None
+            and pool.swa_req_ring_size is None
+            and bs > 0
+            and block_size > 0
+            and out_cache_loc.dim() == 1
+            and out_cache_loc.shape[0] <= num_tokens_block
+            and self.req_to_token.is_cuda
+            and all(
+                t.is_cuda and t.is_contiguous()
+                for t in (seq_lens, req_pool_indices, out_cache_loc)
+            )
+            and (
+                captured.indexer_metadata,
+                captured.c1_indexer_metadata,
+                captured.c2_indexer_metadata,
+                captured.c4_compress_metadata,
+                captured.c128_compress_metadata,
+            )
+            == (None,) * 5
+            and core.page_table.shape == (num_tokens_block, 1)
+        ):
+            return False
+
+        self.online_c128_mtp.clear()
+        refresh_dspark_draft_block_metadata_inplace(
+            req_to_token=self.req_to_token,
+            req_pool_indices=req_pool_indices,
+            seq_lens=seq_lens,
+            out_cache_loc=out_cache_loc,
+            raw_out_loc=core.raw_out_loc,
+            seq_lens_casual=core.seq_lens_casual,
+            positions_casual=core.positions_casual,
+            page_table=core.page_table,
+            block_size=block_size,
+            page_size=self.page_size,
+        )
+        captured.sparse_prefill_cache = None
+        self.forward_metadata = captured
+        return True
+
     def _dspark_seq_lens_casual(
         self, *, seq_lens: torch.Tensor, block_size: int
     ) -> torch.Tensor:
@@ -2805,11 +2869,15 @@ class DeepseekV4AttnBackend(
                 req_pool_indices,
                 seq_lens,
             )
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, bs - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            out_cache_loc_padded = (
+                torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, bs - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
+                if len(out_cache_loc) < bs
+                else out_cache_loc[:bs]
             )
             temp_metadata = self.init_forward_metadata_decode(
                 max_seq_len=chosen_max_seq_len,
@@ -2821,11 +2889,23 @@ class DeepseekV4AttnBackend(
             block_size = self.speculative_num_draft_tokens - 1
             num_tokens_block = block_size * bs
             assert out_cache_loc is not None
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, num_tokens_block - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            if not in_capture and self._try_refresh_dspark_draft_block_metadata_inplace(
+                bs=bs,
+                block_size=block_size,
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                out_cache_loc=out_cache_loc,
+            ):
+                return
+            out_cache_loc_padded = (
+                torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens_block - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
+                if len(out_cache_loc) < num_tokens_block
+                else out_cache_loc[:num_tokens_block]
             )
             self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
@@ -2869,11 +2949,15 @@ class DeepseekV4AttnBackend(
                 f"({num_tokens_v}), got {len(out_cache_loc)}; the decode graph "
                 "runner does not yet route token-keyed ragged captures."
             )
-            out_cache_loc_padded = torch.nn.functional.pad(
-                out_cache_loc,
-                pad=(0, num_tokens_v - len(out_cache_loc)),
-                mode="constant",
-                value=0,
+            out_cache_loc_padded = (
+                torch.nn.functional.pad(
+                    out_cache_loc,
+                    pad=(0, num_tokens_v - len(out_cache_loc)),
+                    mode="constant",
+                    value=0,
+                )
+                if len(out_cache_loc) < num_tokens_v
+                else out_cache_loc
             )
             online_c128_state_slot_offset = self.online_c128_mtp.prepare_forward(
                 actual_forward_mode,
