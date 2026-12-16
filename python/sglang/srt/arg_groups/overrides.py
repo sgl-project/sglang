@@ -1452,6 +1452,7 @@ def _deterministic_moe_runner_backend(view: Any) -> dict:
 
     if (
         envs.SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS.get()
+        and view.rl_on_policy_target is None
         and effective_quant is None
         and view.moe_a2a_backend == "none"
         and view.ep_size == 1

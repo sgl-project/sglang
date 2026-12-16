@@ -474,6 +474,29 @@ class TestFlashInferBatchInvariantMoE(CustomTestCase):
                 with_bias=True,
             ).cuda()
 
+        # Exceeding tune_max_num_tokens raises early rather than rebuilding at forward time.
+        cfg = MoeRunnerConfig(
+            num_experts=8,
+            num_local_experts=8,
+            hidden_size=256,
+            intermediate_size_per_partition=128,
+            top_k=2,
+            params_dtype=torch.bfloat16,
+        )
+        core = FlashInferBatchInvariantRunnerCore(cfg)
+        core._tune_max_tokens = 16
+        w13 = torch.zeros(8, 256, 256, device="cuda", dtype=torch.bfloat16)
+        w2 = torch.zeros(8, 256, 128, device="cuda", dtype=torch.bfloat16)
+        x = torch.zeros(17, 256, device="cuda", dtype=torch.bfloat16)
+        ids = torch.zeros(17, 2, device="cuda", dtype=torch.int32)
+        wts = torch.ones(17, 2, device="cuda", dtype=torch.float32) / 2
+        with self.assertRaisesRegex(ValueError, "tune_max_num_tokens"):
+            core.run_from_dispatch(
+                StandardDispatchOutput(x, None, StandardTopKOutput(wts, ids, None)),
+                FlashInferBatchInvariantMoeQuantInfo(w13_weight=w13, w2_weight=w2),
+                cfg,
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=3)

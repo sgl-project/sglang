@@ -1915,6 +1915,27 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     self._resolved(opted_out, "moe_runner_backend"), "triton"
                 )
 
+            # --rl-on-policy-target keeps auto on triton for trainer bitwise
+            # parity, while still honoring an explicit flashinfer_batch_invariant.
+            rl_auto = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                rl_on_policy_target="fsdp",
+            )
+            self.assertEqual(self._resolved(rl_auto, "moe_runner_backend"), "triton")
+            rl_explicit = self._construct(
+                "Qwen3MoeForCausalLM",
+                "qwen3_moe",
+                config_extra=moe_extra,
+                rl_on_policy_target="fsdp",
+                moe_runner_backend="flashinfer_batch_invariant",
+            )
+            self.assertEqual(
+                self._resolved(rl_explicit, "moe_runner_backend"),
+                "flashinfer_batch_invariant",
+            )
+
             # Unsupported SM10x sub-arch (e.g. SM101) falls back to triton.
             with override_platform(device_sm=101):
                 sm101 = self._construct(

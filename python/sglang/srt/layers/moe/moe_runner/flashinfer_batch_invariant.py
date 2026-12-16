@@ -240,12 +240,8 @@ class FlashInferBatchInvariantRunnerCore(DispatchMoeRunnerCore):
     def runner_backend(self) -> MoeRunnerBackend:
         return MoeRunnerBackend.FLASHINFER_BATCH_INVARIANT
 
-    def _get_layer(self, device: torch.device, num_tokens: int) -> Any:
-        if (
-            self._layer is None
-            or self._layer_device != device
-            or num_tokens > self._tune_max_tokens
-        ):
+    def _get_layer(self, device: torch.device) -> Any:
+        if self._layer is None or self._layer_device != device:
             from flashinfer.fused_moe import (
                 BackendOptions,
                 BatchInvariantBf16Config,
@@ -258,8 +254,6 @@ class FlashInferBatchInvariantRunnerCore(DispatchMoeRunnerCore):
                 RoutingConfig,
             )
 
-            if num_tokens > self._tune_max_tokens:
-                self._tune_max_tokens = max(num_tokens, 2 * self._tune_max_tokens)
             self._layer = MoELayer(
                 MoEConfig(
                     routing=RoutingConfig(
@@ -352,7 +346,7 @@ class FlashInferBatchInvariantRunnerCore(DispatchMoeRunnerCore):
         else:
             token_final_scales = topk_weights_f32.contiguous()
 
-        layer = self._get_layer(hidden_states.device, num_tokens)
+        layer = self._get_layer(hidden_states.device)
         result = layer(
             MoEActivationPack(
                 hidden_states.contiguous(),
