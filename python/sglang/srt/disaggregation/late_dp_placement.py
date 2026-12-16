@@ -88,6 +88,14 @@ def _room_ttl_s() -> float:
     )
 
 
+def eligible_for_late_placement(req: TokenizedGenerateReqInput) -> bool:
+    """Whether the DP controller may hand ``req`` to another rank. Multimodal
+    features can travel in shared memory that the first rank to read them unlinks,
+    so the controller could not send them again; such a request stays on the rank
+    that admitted it. The controller's book and the decode rank both apply this."""
+    return req.mm_inputs is None
+
+
 # ----------------------------------------------------------------------------
 # Decode rank side
 # ----------------------------------------------------------------------------
@@ -176,9 +184,14 @@ class DecodeLatePlacement:
     @staticmethod
     def should_hand_back(req: Req, *, is_rebootstrap: bool, is_fake: bool) -> bool:
         # A retraction's rebootstrap stays on the rank that holds its host backup;
-        # a fake-transfer request (warmup, health check) was never handed to the
-        # controller's book.
-        return not req.decode_late_placed and not is_rebootstrap and not is_fake
+        # a fake-transfer request (warmup, health check) or one not eligible for
+        # late placement was never handed to the controller's book.
+        return (
+            req.decode_late_placement_eligible
+            and not req.decode_late_placed
+            and not is_rebootstrap
+            and not is_fake
+        )
 
     @staticmethod
     def skips_bootstrap(req: Req, *, is_rebootstrap: bool) -> bool:
@@ -287,7 +300,11 @@ class LatePlacementBroker:
         self._snapshot_ts = [0.0] * num_dp_ranks
 
     def remember(self, req: TokenizedGenerateReqInput) -> None:
-        if req.rid is None or req.decode_late_placed:
+        if (
+            req.rid is None
+            or req.decode_late_placed
+            or not eligible_for_late_placement(req)
+        ):
             return
         now = time.monotonic()
         self._prune(now)
