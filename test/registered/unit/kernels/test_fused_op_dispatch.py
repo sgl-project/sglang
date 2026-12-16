@@ -382,6 +382,69 @@ def test_backend_eligible_override_gates_per_call(monkeypatch):
     assert op(torch.zeros(8)) == "jit"
 
 
+def _selected_and_ran(op, x):
+    selected = op.selected_backend(x)
+    ran = op(x)
+    assert selected == next((b for b in KernelBackend if b.value == ran), None)
+    return selected
+
+
+class _GatedBackendAndPlatformOp(_BackendAndPlatformOp):
+    def backend_eligible(self, backend, *args, **kwargs):
+        if not super().backend_eligible(backend, *args, **kwargs):
+            return False
+        return backend is not KernelBackend.JIT or args[0].shape[-1] % 2 == 0
+
+
+@pytest.mark.parametrize("op_cls", [_BackendAndPlatformOp, _GatedBackendAndPlatformOp])
+@pytest.mark.parametrize(
+    "key, info, oot_key",
+    [
+        ("cuda", _CUDA, None),
+        ("hip", _HIP, None),
+        ("", _CPU, None),
+        ("", _CUDA, "myplat"),
+    ],
+)
+def test_selected_backend_is_the_backend_forward_runs(
+    monkeypatch, op_cls, key, info, oot_key
+):
+    _mock_platform(monkeypatch, key=key, info=info, oot_key=oot_key)
+    BaseFusedOp.register_oot_forward(op_cls, lambda self, x: "oot", "myplat")
+    op = op_cls()
+    for compile_mode in (False, True, False):
+        if compile_mode:
+            op.enter_torch_compile(num_tokens=1)
+        else:
+            op.leave_torch_compile()
+        selected = [_selected_and_ran(op, torch.zeros(n)) for n in (4, 3)]
+        if compile_mode or oot_key is not None or key != "cuda":
+            assert selected == [None, None]
+        elif op_cls is _GatedBackendAndPlatformOp:
+            assert selected == [KernelBackend.JIT, None]
+        else:
+            assert selected == [KernelBackend.JIT, KernelBackend.JIT]
+
+
+def test_selected_backend_names_a_backend_pinned_in_init(monkeypatch):
+    class _Pinned(_UndeclaredBackendOp):
+        def __init__(self, pin):
+            super().__init__()
+            self._forward_method = pin(self)
+
+        def _wrapper(self, x):
+            return "wrapper"
+
+    _mock_platform(monkeypatch, key="hip", info=_HIP)
+    op = _Pinned(lambda op: op.forward_aiter)
+    assert _selected_and_ran(op, torch.zeros(1)) is KernelBackend.AITER
+    op.enter_torch_compile(num_tokens=1)
+    assert _selected_and_ran(op, torch.zeros(1)) is None
+    op.leave_torch_compile()
+    assert _selected_and_ran(op, torch.zeros(1)) is KernelBackend.AITER
+    assert _selected_and_ran(_Pinned(lambda op: op._wrapper), torch.zeros(1)) is None
+
+
 # --- torch.compile protocol -----------------------------------------------------
 
 

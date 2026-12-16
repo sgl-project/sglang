@@ -572,6 +572,25 @@ class BaseFusedOp(nn.Module, ABC):
                 return backend
         return None
 
+    def selected_backend(self, *args, **kwargs) -> Optional[KernelBackend]:
+        """The kernel backend method ``forward(*args, **kwargs)`` dispatches to.
+
+        ``None`` when it dispatches to any other method: an OOT, platform or
+        native forward (including the default torch.compile forward), or a
+        subclass's own wrapper, whose inner choice this does not see. An explicit
+        ``backend=`` or the global forced backend is not reflected.
+        """
+        method = self._forward_method
+        if method is None:
+            method = self._forward_method = self._resolve_forward_method()
+        if method == self._forward_backend_dynamic:
+            return self._eligible_dynamic_backend(*args, **kwargs)
+        # Also covers a backend a subclass pins in __init__ (e.g. forward_aiter).
+        for backend, name in BACKEND_METHODS.items():
+            if backend is not KernelBackend.TORCH and method == getattr(self, name):
+                return backend
+        return None
+
     def _platform_method(self, platform_key: str) -> Optional[Callable]:
         """The platform forward for ``platform_key``, or ``None``.
 
@@ -633,14 +652,20 @@ class BaseFusedOp(nn.Module, ABC):
         """Call the selected eager OOT function, passing this op as self."""
         return self._resolved_oot_forward(self, *args, **kwargs)
 
-    def _forward_backend_dynamic(self, *args, **kwargs):
-        """Per-call backend selection for ops with input-dependent gates."""
+    def _eligible_dynamic_backend(self, *args, **kwargs) -> Optional[KernelBackend]:
         for backend in self._dynamic_backend_candidates:
             if self.backend_eligible(backend, *args, **kwargs):
-                result = getattr(self, BACKEND_METHODS[backend])(*args, **kwargs)
-                if _trace_enabled:
-                    _record_trace(self, backend.value, args, kwargs)
-                return result
+                return backend
+        return None
+
+    def _forward_backend_dynamic(self, *args, **kwargs):
+        """Per-call backend selection for ops with input-dependent gates."""
+        backend = self._eligible_dynamic_backend(*args, **kwargs)
+        if backend is not None:
+            result = getattr(self, BACKEND_METHODS[backend])(*args, **kwargs)
+            if _trace_enabled:
+                _record_trace(self, backend.value, args, kwargs)
+            return result
         method = getattr(self, self._dynamic_fallback_attr)
         result = method(*args, **kwargs)
         if _trace_enabled:
