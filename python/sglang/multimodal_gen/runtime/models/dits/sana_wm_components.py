@@ -2609,150 +2609,133 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         x: torch.Tensor,
         HW: Tuple[int, int, int],
         rotary_emb: Optional[torch.Tensor],
+        kv_cache: Optional[list] = None,
+        save_kv_cache: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ``(out_raw, beta, decay)`` where ``out_raw`` is the GDN
-        scan result before output gate / proj.
-        """
+        """Return the ungated main output and the gates shared with the camera scan."""
         B, N, C = x.shape
-        T, H_sp, W_sp = HW
-        S = H_sp * W_sp
-
+        _, height, width = HW
         qkv = self.qkv(x).reshape(B, N, 3, self.heads, self.dim).contiguous()
         q, k, v = qkv.unbind(2)
-
         if self.conv_k is not None:
-            k = self._dense_temporal_k(k.reshape(B, N, C), self.conv_k, HW)
-            k = k.reshape(B, N, self.heads, self.dim)
-            qkv = torch.stack((q, k, v), dim=2).contiguous()
+            k = k.reshape(B, N, C)
+            if kv_cache is None:
+                k = self._dense_temporal_k(k, self.conv_k, HW)
+                k = k.reshape(B, N, self.heads, self.dim)
+                qkv = torch.stack((q, k, v), dim=2).contiguous()
+                q, k, v = qkv.unbind(2)
+            else:
+                k, prefix = _temporal_short_conv_cached(
+                    k,
+                    self.conv_k,
+                    HW,
+                    prefix=kv_cache[_SLOT_SHORTCONV],
+                    save_prefix=save_kv_cache,
+                    bidirectional=True,
+                )
+                if save_kv_cache:
+                    kv_cache[_SLOT_SHORTCONV] = prefix
 
         beta, decay = _compute_frame_gates(
-            x,
-            HW,
-            self.heads,
-            self.beta_proj,
-            self.gate_proj,
-            self.dt_bias,
-            self.A_log,
+            x, HW, self.heads, self.beta_proj, self.gate_proj, self.dt_bias, self.A_log
         )
-
-        triton_out = self._maybe_main_branch_triton_gdn(
-            qkv,
-            beta,
-            decay,
-            HW,
-            rotary_emb,
-        )
-        if triton_out is not None:
-            return triton_out, beta, decay
-
-        q, k, v = qkv.unbind(2)
+        # The fused scan cannot consume or return recurrent state.
+        if kv_cache is None:
+            out = self._maybe_main_branch_triton_gdn(qkv, beta, decay, HW, rotary_emb)
+            if out is not None:
+                return out, beta, decay
+        else:
+            rotary_emb = _slice_rope_to_current_chunk(rotary_emb, N)
 
         q = self.q_norm(q.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
         k = self.k_norm(k.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-
-        # ReLU kernel + key scale
         q = F.relu(q)
-        k = F.relu(k)
-        k_scale = (self.dim**-0.5) * (S**-0.5)
-        k = k * k_scale
-
-        # (B, H, D, N)
+        k = F.relu(k) * ((self.dim**-0.5) * ((height * width) ** -0.5))
         q = q.permute(0, 2, 3, 1)
         k = k.permute(0, 2, 3, 1)
         v = v.permute(0, 2, 3, 1)
-
+        q_rot, k_rot = q, k
         if rotary_emb is not None:
             q_rot = _apply_rotary_emb_dn(q, rotary_emb)
             k_rot = _apply_rotary_emb_dn(k, rotary_emb)
+
+        # FP32 scan for stability. Only committed chunks update the carry.
+        if kv_cache is None:
+            out = _gdn_scan_bidirectional(
+                q.float(),
+                k.float(),
+                v.float(),
+                q_rot.float(),
+                k_rot.float(),
+                beta.float(),
+                decay.float(),
+                HW=HW,
+                chunk_size=self.chunk_gdn_chunk_size
+                if self.update_rule == "torch_chunk"
+                else None,
+                eps=self.eps,
+            )
         else:
-            q_rot = q
-            k_rot = k
+            out, (state_kv, state_z) = _gdn_scan_cached(
+                q.float(),
+                k.float(),
+                v.float(),
+                q_rot.float(),
+                k_rot.float(),
+                beta.float(),
+                decay.float(),
+                init_state_kv=kv_cache[_SLOT_K],
+                init_state_z=kv_cache[_SLOT_V],
+                eps=self.eps,
+            )
+            if save_kv_cache:
+                kv_cache[_SLOT_K] = state_kv.detach().clone()
+                kv_cache[_SLOT_V] = state_z.detach().clone()
+                kv_cache[_SLOT_TYPE_FLAG] = torch.tensor([_CACHE_TYPE_STATE])
 
-        # fp32 scan for stability
-        dtype = q.dtype
-        scan_chunk_size = (
-            self.chunk_gdn_chunk_size if self.update_rule == "torch_chunk" else None
-        )
-        out = _gdn_scan_bidirectional(
-            q.float(),
-            k.float(),
-            v.float(),
-            q_rot.float(),
-            k_rot.float(),
-            beta.float(),
-            decay.float(),
-            HW=HW,
-            chunk_size=scan_chunk_size,
-            eps=self.eps,
-        ).to(dtype)
+        return out.to(q.dtype).permute(0, 3, 1, 2).reshape(B, N, C), beta, decay
 
-        out = out.permute(0, 3, 1, 2).reshape(B, N, C)
-        return out, beta, decay
-
-    def _main_branch_softmax(
+    def _camera_inputs(
         self,
         x: torch.Tensor,
         HW: Tuple[int, int, int],
-        rotary_emb: Optional[torch.Tensor],
-        chunk_size: Optional[int] = None,
-        chunk_split_strategy: str = "uniform",
-        chunk_index: Optional[List[int]] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Softmax variant of the main branch, via SGLang's pluggable attention backend.
-
-        Returns ``(out_raw, beta, decay)`` so the cam branch can reuse the shared
-        gates -- like upstream ``BidirectionalSoftmaxUCPESinglePathLiteLA``.
-        """
+        apply_q: Callable,
+        apply_kv: Callable,
+        *,
+        streaming: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Project camera Q/K/V in (B,H,D,N) order and keep K before UCPE for GDN."""
         B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.heads, self.dim)
-        q, k, v = qkv.unbind(2)
-        if self.conv_k is not None:
-            k = self._temporal_short_conv(
-                k.reshape(B, N, C), self.conv_k, HW, bidirectional=True
-            )
-            k = k.reshape(B, N, self.heads, self.dim)
-        q = self.q_norm(q.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        k = self.k_norm(k.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        # RoPE primitives use (B, H, N, D); LocalAttention takes (B, N, H, D).
-        q = q.permute(0, 2, 1, 3)  # (B, H, N, D)
-        k = k.permute(0, 2, 1, 3)
-        v = v.permute(0, 2, 1, 3)
-        if rotary_emb is not None:
-            q = _apply_rotary_emb_bhnd(q, rotary_emb)
-            k = _apply_rotary_emb_bhnd(k, rotary_emb)
-        q_in = q.transpose(1, 2).contiguous()
-        k_in = k.transpose(1, 2).contiguous()
-        v_in = v.transpose(1, 2).contiguous()
-        out = None
-        if self.use_chunked_softmax_attention:
-            out = _sana_wm_chunked_attention(
-                q_in,
-                k_in,
-                v_in,
-                HW=HW,
-                chunk_size=chunk_size,
-                chunk_split_strategy=chunk_split_strategy,
-                chunk_index=chunk_index,
-                softmax_scale=self.softmax_attn.softmax_scale,
-            )
-        if out is None:
-            out = self.softmax_attn(q_in, k_in, v_in)
-        out = out.reshape(B, N, C)
+        _, height, width = HW
+        q, k, v = self._cam_qkv(x)
+        # Camera K is always bidirectional within the chunk. Only main K carries a prefix.
+        if self.conv_k_cam is not None:
+            if streaming:
+                k = self._temporal_short_conv(
+                    k, self.conv_k_cam, HW, bidirectional=True
+                )
+            else:
+                k = self._dense_temporal_k(k, self.conv_k_cam, HW)
 
-        # Gates are needed by the cam branch and also exist in the softmax
-        # variant's state dict.
-        beta, decay = _compute_frame_gates(
-            x,
-            HW,
-            self.heads,
-            self.beta_proj,
-            self.gate_proj,
-            self.dt_bias,
-            self.A_log,
+        q = self.q_norm_cam(q).reshape(B, N, self.heads, self.dim)
+        k = self.k_norm_cam(k).reshape(B, N, self.heads, self.dim)
+        v = v.reshape(B, N, self.heads, self.dim)
+        if not self.softmax_main:
+            q = F.relu(q)
+            k = F.relu(k) * ((self.dim**-0.5) * ((height * width) ** -0.5))
+
+        # UCPE operates on (B,H,N,D). Limit the projected per-token RMS to
+        # the pre-projection envelope before either softmax or the GDN scan.
+        q, k, v = q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
+        q_proj = apply_q(q)
+        k_proj, v_proj = apply_kv(torch.cat([k, v], dim=1)).chunk(2, dim=1)
+        k_pre = k.transpose(2, 3)
+        return (
+            _downscale_to_reference_rms(q.transpose(2, 3), q_proj.transpose(2, 3)),
+            _downscale_to_reference_rms(k_pre, k_proj.transpose(2, 3)),
+            _downscale_to_reference_rms(v.transpose(2, 3), v_proj.transpose(2, 3)),
+            k_pre,
         )
-        return out, beta, decay
-
-    # ------------------------------------------------------------------ #
 
     def _cam_branch(
         self,
@@ -2763,47 +2746,15 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         apply_o: Callable,
         beta: torch.Tensor,
         decay: torch.Tensor,
+        kv_cache: Optional[list] = None,
+        save_kv_cache: bool = False,
     ) -> torch.Tensor:
         B, N, C = x.shape
         T, H_sp, W_sp = HW
         S = H_sp * W_sp
-
-        q, k, v = self._cam_qkv(x)
-        q = q.reshape(B, N, self.heads, self.dim)
-        k = k.reshape(B, N, self.heads, self.dim)
-        v = v.reshape(B, N, self.heads, self.dim)
-
-        if self.conv_k_cam is not None:
-            k = self._dense_temporal_k(k.reshape(B, N, C), self.conv_k_cam, HW)
-            k = k.reshape(B, N, self.heads, self.dim)
-
-        q = self.q_norm_cam(q.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        k = self.k_norm_cam(k.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-
-        q = F.relu(q)
-        k = F.relu(k)
-        k_scale = (self.dim**-0.5) * (S**-0.5)
-        k = k * k_scale
-
-        # (B, H, N, D) for UCPE apply, then back to (B, H, D, N) for the scan.
-        q_bhnd = q.permute(0, 2, 1, 3)
-        k_bhnd = k.permute(0, 2, 1, 3)
-        v_bhnd = v.permute(0, 2, 1, 3)
-
-        q_proj = apply_q(q_bhnd)
-        kv_proj = apply_kv(torch.cat([k_bhnd, v_bhnd], dim=1))
-        k_proj, v_proj = torch.chunk(kv_proj, chunks=2, dim=1)
-
-        q_pre_dn = q_bhnd.permute(0, 1, 3, 2)
-        q_dn = q_proj.permute(0, 1, 3, 2)
-        k_pre_dn = k_bhnd.permute(0, 1, 3, 2)
-        k_dn = k_proj.permute(0, 1, 3, 2)
-        v_pre_dn = v_bhnd.permute(0, 1, 3, 2)
-        v_dn = v_proj.permute(0, 1, 3, 2)
-
-        q_dn = _downscale_to_reference_rms(q_pre_dn, q_dn)
-        k_dn = _downscale_to_reference_rms(k_pre_dn, k_dn)
-        v_dn = _downscale_to_reference_rms(v_pre_dn, v_dn)
+        q_dn, k_dn, v_dn, k_pre_dn = self._camera_inputs(
+            x, HW, apply_q, apply_kv, streaming=kv_cache is not None
+        )
 
         pre_ucpe_k_norm = torch.linalg.vector_norm(
             k_pre_dn.float(), dim=2, keepdim=True
@@ -2818,93 +2769,124 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         elif beta.ndim == 4:
             beta = beta / frame_inflation_sq.unsqueeze(-1).clamp_min(1.0)
 
-        dtype = q_dn.dtype
-        out = self._maybe_cam_branch_triton_scan(q_dn, k_dn, v_dn, beta, decay, HW)
-        if out is None:
-            scan_chunk_size = (
-                self.chunk_gdn_chunk_size
-                if self.cam_update_rule == "torch_chunk"
-                else None
-            )
-            out = _single_path_delta_scan_bidirectional(
+        if kv_cache is None:
+            out = self._maybe_cam_branch_triton_scan(q_dn, k_dn, v_dn, beta, decay, HW)
+            if out is None:
+                out = _single_path_delta_scan_bidirectional(
+                    q_dn.float(),
+                    k_dn.float(),
+                    v_dn.float(),
+                    beta.float(),
+                    decay.float(),
+                    HW=HW,
+                    chunk_size=self.chunk_gdn_chunk_size
+                    if self.cam_update_rule == "torch_chunk"
+                    else None,
+                )
+        else:
+            out, state = _single_path_delta_scan_cached(
                 q_dn.float(),
                 k_dn.float(),
                 v_dn.float(),
                 beta.float(),
                 decay.float(),
-                HW=HW,
-                chunk_size=scan_chunk_size,
+                init_state_kv=kv_cache[_SLOT_CAM_K],
             )
-        out = out.to(dtype)
-        out_bhnd = out.permute(0, 1, 3, 2)
-        out_bhnd = apply_o(out_bhnd)
-        return out_bhnd.permute(0, 2, 1, 3).reshape(B, N, C)
+            if save_kv_cache:
+                kv_cache[_SLOT_CAM_K] = state.detach().clone()
 
-    def _cam_branch_softmax(
+        out = apply_o(out.to(q_dn.dtype).transpose(2, 3))
+        return out.transpose(1, 2).reshape(B, N, C)
+
+    def _softmax(
         self,
         x: torch.Tensor,
         HW: Tuple[int, int, int],
-        apply_q: Callable,
-        apply_kv: Callable,
-        apply_o: Callable,
+        rotary_emb: Optional[torch.Tensor],
+        prope_fns: Optional[Tuple[Callable, Callable, Callable]],
+        *,
         chunk_size: Optional[int] = None,
         chunk_split_strategy: str = "uniform",
         chunk_index: Optional[List[int]] = None,
+        kv_cache: Optional[list] = None,
+        save_kv_cache: bool = False,
     ) -> torch.Tensor:
+        """Main and camera softmax use the same attention policy but distinct K/V slots."""
+
+        def attend(q, k, v, *, camera=False):
+            if kv_cache is not None:
+                k_slot, v_slot = (
+                    (_SLOT_CAM_K, _SLOT_CAM_V) if camera else (_SLOT_K, _SLOT_V)
+                )
+                prev_k, prev_v = kv_cache[k_slot], kv_cache[v_slot]
+                # Save only this chunk, not the concatenation with its predecessor.
+                if save_kv_cache:
+                    kv_cache[k_slot] = k.detach().clone()
+                    kv_cache[v_slot] = v.detach().clone()
+                    if not camera:
+                        kv_cache[_SLOT_TYPE_FLAG] = torch.tensor([_CACHE_TYPE_CONCAT])
+                if prev_k is not None:
+                    k = torch.cat([prev_k.to(k.dtype), k], dim=1)
+                    v = torch.cat([prev_v.to(v.dtype), v], dim=1)
+                return _sana_wm_sdpa(
+                    q, k, v, softmax_scale=_sana_wm_padded_scale(self.dim)
+                )
+
+            if self.use_chunked_softmax_attention:
+                out = _sana_wm_chunked_attention(
+                    q,
+                    k,
+                    v,
+                    HW=HW,
+                    chunk_size=chunk_size,
+                    chunk_split_strategy=chunk_split_strategy,
+                    chunk_index=chunk_index,
+                    softmax_scale=self.softmax_attn.softmax_scale,
+                )
+                if out is not None:
+                    return out
+            return self.softmax_attn(q, k, v)
+
+        # Softmax checkpoints have no K convolutions. Their GDN gate weights
+        # are loaded for checkpoint compatibility but neither branch reads them.
         B, N, C = x.shape
+        q, k, v = self.qkv(x).reshape(B, N, 3, self.heads, self.dim).unbind(2)
+        q = self.q_norm(q.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
+        k = self.k_norm(k.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
+        if kv_cache is not None:
+            rotary_emb = _slice_rope_to_current_chunk(rotary_emb, N)
+        if rotary_emb is not None:
+            q = _apply_rotary_emb_bhnd(q.transpose(1, 2), rotary_emb).transpose(1, 2)
+            k = _apply_rotary_emb_bhnd(k.transpose(1, 2), rotary_emb).transpose(1, 2)
+        main = attend(q.contiguous(), k.contiguous(), v.contiguous()).reshape(B, N, C)
+        if prope_fns is None:
+            return main
 
-        q, k, v = self._cam_qkv(x)
-        q = q.reshape(B, N, self.heads, self.dim)
-        k = k.reshape(B, N, self.heads, self.dim)
-        v = v.reshape(B, N, self.heads, self.dim)
+        apply_q, apply_kv, apply_o = prope_fns
+        q, k, v, _ = self._camera_inputs(
+            x, HW, apply_q, apply_kv, streaming=kv_cache is not None
+        )
+        cam = attend(
+            q.permute(0, 3, 1, 2).contiguous(),
+            k.permute(0, 3, 1, 2).contiguous(),
+            v.permute(0, 3, 1, 2).contiguous(),
+            camera=True,
+        )
+        cam = apply_o(cam.transpose(1, 2).contiguous()).transpose(1, 2)
+        return main + self.out_proj_cam(cam.reshape(B, N, C))
 
-        if self.conv_k_cam is not None:
-            k = self._temporal_short_conv(
-                k.reshape(B, N, C), self.conv_k_cam, HW, bidirectional=True
-            )
-            k = k.reshape(B, N, self.heads, self.dim)
+    def _gdn(self, x, HW, rotary_emb, prope_fns, kv_cache=None, save_kv_cache=False):
+        main, beta, decay = self._main_branch_gdn(
+            x, HW, rotary_emb, kv_cache, save_kv_cache
+        )
+        if prope_fns is None:
+            return main
+        cam = self._cam_branch(x, HW, *prope_fns, beta, decay, kv_cache, save_kv_cache)
+        return main + self.out_proj_cam(cam)
 
-        q = self.q_norm_cam(q.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        k = self.k_norm_cam(k.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-
-        q_bhnd = q.permute(0, 2, 1, 3)
-        k_bhnd = k.permute(0, 2, 1, 3)
-        v_bhnd = v.permute(0, 2, 1, 3)
-
-        q_proj = apply_q(q_bhnd)
-        kv_proj = apply_kv(torch.cat([k_bhnd, v_bhnd], dim=1))
-        k_proj, v_proj = torch.chunk(kv_proj, chunks=2, dim=1)
-
-        q_pre_dn = q_bhnd.permute(0, 1, 3, 2)
-        k_pre_dn = k_bhnd.permute(0, 1, 3, 2)
-        v_pre_dn = v_bhnd.permute(0, 1, 3, 2)
-        q_dn = _downscale_to_reference_rms(q_pre_dn, q_proj.permute(0, 1, 3, 2))
-        k_dn = _downscale_to_reference_rms(k_pre_dn, k_proj.permute(0, 1, 3, 2))
-        v_dn = _downscale_to_reference_rms(v_pre_dn, v_proj.permute(0, 1, 3, 2))
-
-        q_in = q_dn.permute(0, 3, 1, 2).contiguous()
-        k_in = k_dn.permute(0, 3, 1, 2).contiguous()
-        v_in = v_dn.permute(0, 3, 1, 2).contiguous()
-        out = None
-        if self.use_chunked_softmax_attention:
-            out = _sana_wm_chunked_attention(
-                q_in,
-                k_in,
-                v_in,
-                HW=HW,
-                chunk_size=chunk_size,
-                chunk_split_strategy=chunk_split_strategy,
-                chunk_index=chunk_index,
-                softmax_scale=self.softmax_attn.softmax_scale,
-            )
-        if out is None:
-            out = self.softmax_attn(q_in, k_in, v_in)  # (B, N, H, D)
-
-        out_bhnd = out.transpose(1, 2).contiguous()
-        out_bhnd = apply_o(out_bhnd)
-        return out_bhnd.transpose(1, 2).reshape(B, N, C)
-
-    # ------------------------------------------------------------------ #
+    def _project_output(self, x: torch.Tensor, combined: torch.Tensor) -> torch.Tensor:
+        gate = F.silu(self.output_gate(x).float())
+        return self.proj((combined * gate).to(self.proj.weight.dtype))
 
     def forward(
         self,
@@ -2917,337 +2899,18 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         chunk_index: Optional[List[int]] = None,
     ) -> torch.Tensor:
         if self.softmax_main:
-            main_raw, beta, decay = self._main_branch_softmax(
+            combined = self._softmax(
                 x,
                 HW,
                 rotary_emb,
+                prope_fns,
                 chunk_size=chunk_size,
                 chunk_split_strategy=chunk_split_strategy,
                 chunk_index=chunk_index,
             )
         else:
-            main_raw, beta, decay = self._main_branch_gdn(x, HW, rotary_emb)
-
-        if prope_fns is not None:
-            apply_q, apply_kv, apply_o = prope_fns
-            if self.softmax_main:
-                cam_raw = self._cam_branch_softmax(
-                    x,
-                    HW,
-                    apply_q,
-                    apply_kv,
-                    apply_o,
-                    chunk_size=chunk_size,
-                    chunk_split_strategy=chunk_split_strategy,
-                    chunk_index=chunk_index,
-                )
-            else:
-                cam_raw = self._cam_branch(
-                    x, HW, apply_q, apply_kv, apply_o, beta, decay
-                )
-            combined = main_raw + self.out_proj_cam(cam_raw)
-        else:
-            combined = main_raw
-
-        # Shared output gate + shared output projection. The SiLU gate is
-        # evaluated in fp32 and multiplied before casting for proj.
-        gate = F.silu(self.output_gate(x).to(torch.float32))
-        combined = combined * gate
-        return self.proj(combined.to(self.proj.weight.dtype))
-
-    # ------------------------------------------------------------------ #
-    # Streaming `forward_long`: chunk-causal cached branch methods + dispatcher.
-    # Each takes a per-block 10-slot `kv_cache` list (mutated in place) +
-    # `save_kv_cache`. GDN/cam scans carry recurrent state (slots 0/1/2);
-    # softmax blocks use a concat-window (slots 0/1 main, 2/3 cam); short-conv
-    # prefix (slot 4); type flag (slot 6). A single chunk with an empty cache
-    # reduces to the dense bidirectional path.
-    # ------------------------------------------------------------------ #
-
-    def _main_branch_gdn_cached(
-        self,
-        x: torch.Tensor,
-        HW: Tuple[int, int, int],
-        rotary_emb: Optional[torch.Tensor],
-        kv_cache: list,
-        save_kv_cache: bool,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        B, N, C = x.shape
-        T, H_sp, W_sp = HW
-        S = H_sp * W_sp
-
-        qkv = self.qkv(x).reshape(B, N, 3, self.heads, self.dim).contiguous()
-        q, k, v = qkv.unbind(2)
-
-        # Cached forward prefix + intra-chunk backward short conv on K.
-        if self.conv_k is not None:
-            k, new_prefix = _temporal_short_conv_cached(
-                k.reshape(B, N, C),
-                self.conv_k,
-                HW,
-                prefix=kv_cache[_SLOT_SHORTCONV],
-                save_prefix=save_kv_cache,
-                bidirectional=True,
-            )
-            k = k.reshape(B, N, self.heads, self.dim)
-            if save_kv_cache:
-                kv_cache[_SLOT_SHORTCONV] = new_prefix
-
-        beta, decay = _compute_frame_gates(
-            x, HW, self.heads, self.beta_proj, self.gate_proj, self.dt_bias, self.A_log
-        )
-
-        # Bypass the Triton fast path: it carries no state.
-        q = self.q_norm(q.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        k = self.k_norm(k.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        q = F.relu(q)
-        k = F.relu(k)
-        k = k * ((self.dim**-0.5) * (S**-0.5))
-
-        q = q.permute(0, 2, 3, 1)
-        k = k.permute(0, 2, 3, 1)
-        v = v.permute(0, 2, 3, 1)
-
-        rotary_emb = _slice_rope_to_current_chunk(rotary_emb, N)
-        if rotary_emb is not None:
-            q_rot = _apply_rotary_emb_dn(q, rotary_emb)
-            k_rot = _apply_rotary_emb_dn(k, rotary_emb)
-        else:
-            q_rot = q
-            k_rot = k
-
-        dtype = q.dtype
-        out, (state_kv, state_z) = _gdn_scan_cached(
-            q.float(),
-            k.float(),
-            v.float(),
-            q_rot.float(),
-            k_rot.float(),
-            beta.float(),
-            decay.float(),
-            init_state_kv=kv_cache[_SLOT_K],
-            init_state_z=kv_cache[_SLOT_V],
-            eps=self.eps,
-        )
-        out = out.to(dtype)
-        if save_kv_cache:
-            kv_cache[_SLOT_K] = state_kv.detach().clone()
-            kv_cache[_SLOT_V] = state_z.detach().clone()
-            # a host flag: it only steers Python control flow
-            kv_cache[_SLOT_TYPE_FLAG] = torch.tensor([_CACHE_TYPE_STATE])
-
-        out = out.permute(0, 3, 1, 2).reshape(B, N, C)
-        return out, beta, decay
-
-    def _main_branch_softmax_cached(
-        self,
-        x: torch.Tensor,
-        HW: Tuple[int, int, int],
-        rotary_emb: Optional[torch.Tensor],
-        kv_cache: list,
-        save_kv_cache: bool,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        B, N, C = x.shape
-        qkv = self.qkv(x).reshape(B, N, 3, self.heads, self.dim)
-        q, k, v = qkv.unbind(2)
-        if self.conv_k is not None:  # softmax blocks have conv_k=None
-            k, new_prefix = _temporal_short_conv_cached(
-                k.reshape(B, N, C),
-                self.conv_k,
-                HW,
-                prefix=kv_cache[_SLOT_SHORTCONV],
-                save_prefix=save_kv_cache,
-                bidirectional=True,
-            )
-            k = k.reshape(B, N, self.heads, self.dim)
-            if save_kv_cache:
-                kv_cache[_SLOT_SHORTCONV] = new_prefix
-        q = self.q_norm(q.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        k = self.k_norm(k.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        q = q.permute(0, 2, 1, 3)  # (B, H, N, D)
-        k = k.permute(0, 2, 1, 3)
-        v = v.permute(0, 2, 1, 3)
-        rotary_emb = _slice_rope_to_current_chunk(rotary_emb, N)
-        if rotary_emb is not None:
-            q = _apply_rotary_emb_bhnd(q, rotary_emb)
-            k = _apply_rotary_emb_bhnd(k, rotary_emb)
-        q_in = q.transpose(1, 2).contiguous()  # (B, N_cur, H, D)
-        k_in = k.transpose(1, 2).contiguous()
-        v_in = v.transpose(1, 2).contiguous()
-
-        # Concat-window: store the CURRENT chunk K/V (RoPE'd at absolute
-        # positions), then prepend the cached prefix. Q stays current-chunk.
-        cached_k = kv_cache[_SLOT_K]
-        cached_v = kv_cache[_SLOT_V]
-        if save_kv_cache:
-            kv_cache[_SLOT_K] = k_in.detach().clone()
-            kv_cache[_SLOT_V] = v_in.detach().clone()
-            kv_cache[_SLOT_TYPE_FLAG] = torch.tensor([_CACHE_TYPE_CONCAT])
-        if cached_k is not None:
-            k_in = torch.cat([cached_k.to(k_in.dtype), k_in], dim=1)
-            v_in = torch.cat([cached_v.to(v_in.dtype), v_in], dim=1)
-
-        out = _sana_wm_sdpa(
-            q_in, k_in, v_in, softmax_scale=_sana_wm_padded_scale(self.dim)
-        )
-        out = out.reshape(B, N, C)
-
-        beta, decay = _compute_frame_gates(
-            x, HW, self.heads, self.beta_proj, self.gate_proj, self.dt_bias, self.A_log
-        )
-        return out, beta, decay
-
-    def _cam_branch_cached(
-        self,
-        x: torch.Tensor,
-        HW: Tuple[int, int, int],
-        apply_q: Callable,
-        apply_kv: Callable,
-        apply_o: Callable,
-        beta: torch.Tensor,
-        decay: torch.Tensor,
-        kv_cache: list,
-        save_kv_cache: bool,
-    ) -> torch.Tensor:
-        B, N, C = x.shape
-        T, H_sp, W_sp = HW
-        S = H_sp * W_sp
-
-        q, k, v = self._cam_qkv(x)
-        q = q.reshape(B, N, self.heads, self.dim)
-        k = k.reshape(B, N, self.heads, self.dim)
-        v = v.reshape(B, N, self.heads, self.dim)
-
-        # Cam K short conv stays bidirectional/uncached; slot 4 is main-K only.
-        if self.conv_k_cam is not None:
-            k = self._temporal_short_conv(
-                k.reshape(B, N, C), self.conv_k_cam, HW, bidirectional=True
-            )
-            k = k.reshape(B, N, self.heads, self.dim)
-
-        q = self.q_norm_cam(q.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        k = self.k_norm_cam(k.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        q = F.relu(q)
-        k = F.relu(k)
-        k = k * ((self.dim**-0.5) * (S**-0.5))
-
-        q_bhnd = q.permute(0, 2, 1, 3)
-        k_bhnd = k.permute(0, 2, 1, 3)
-        v_bhnd = v.permute(0, 2, 1, 3)
-
-        q_proj = apply_q(q_bhnd)
-        kv_proj = apply_kv(torch.cat([k_bhnd, v_bhnd], dim=1))
-        k_proj, v_proj = torch.chunk(kv_proj, chunks=2, dim=1)
-
-        q_pre_dn = q_bhnd.permute(0, 1, 3, 2)
-        q_dn = q_proj.permute(0, 1, 3, 2)
-        k_pre_dn = k_bhnd.permute(0, 1, 3, 2)
-        k_dn = k_proj.permute(0, 1, 3, 2)
-        v_pre_dn = v_bhnd.permute(0, 1, 3, 2)
-        v_dn = v_proj.permute(0, 1, 3, 2)
-
-        # Same per-token RMS downscale as _cam_branch, so a single chunk with
-        # no carried state reduces exactly to the dense scan.
-        q_dn = _downscale_to_reference_rms(q_pre_dn, q_dn)
-        k_dn = _downscale_to_reference_rms(k_pre_dn, k_dn)
-        v_dn = _downscale_to_reference_rms(v_pre_dn, v_dn)
-
-        pre_ucpe_k_norm = torch.linalg.vector_norm(
-            k_pre_dn.float(), dim=2, keepdim=True
-        ).clamp_min(1e-6)
-        post_ucpe_k_norm = torch.linalg.vector_norm(
-            k_dn.float(), dim=2, keepdim=True
-        ).clamp_min(1e-6)
-        inflation_sq = (post_ucpe_k_norm / pre_ucpe_k_norm) ** 2
-        frame_inflation_sq = inflation_sq.view(B, self.heads, T, S).mean(dim=-1)
-        if beta.ndim == 3:
-            beta = beta / frame_inflation_sq.clamp_min(1.0)
-        elif beta.ndim == 4:
-            beta = beta / frame_inflation_sq.unsqueeze(-1).clamp_min(1.0)
-
-        dtype = q_dn.dtype
-        # Bypass the Triton cam scan: it carries no state.
-        out, cam_state = _single_path_delta_scan_cached(
-            q_dn.float(),
-            k_dn.float(),
-            v_dn.float(),
-            beta.float(),
-            decay.float(),
-            init_state_kv=kv_cache[_SLOT_CAM_K],
-        )
-        out = out.to(dtype)
-        if save_kv_cache:
-            kv_cache[_SLOT_CAM_K] = cam_state.detach().clone()
-
-        out_bhnd = out.permute(0, 1, 3, 2)
-        out_bhnd = apply_o(out_bhnd)
-        return out_bhnd.permute(0, 2, 1, 3).reshape(B, N, C)
-
-    def _cam_branch_softmax_cached(
-        self,
-        x: torch.Tensor,
-        HW: Tuple[int, int, int],
-        apply_q: Callable,
-        apply_kv: Callable,
-        apply_o: Callable,
-        kv_cache: list,
-        save_kv_cache: bool,
-    ) -> torch.Tensor:
-        B, N, C = x.shape
-
-        q, k, v = self._cam_qkv(x)
-        q = q.reshape(B, N, self.heads, self.dim)
-        k = k.reshape(B, N, self.heads, self.dim)
-        v = v.reshape(B, N, self.heads, self.dim)
-
-        if self.conv_k_cam is not None:
-            k = self._temporal_short_conv(
-                k.reshape(B, N, C), self.conv_k_cam, HW, bidirectional=True
-            )
-            k = k.reshape(B, N, self.heads, self.dim)
-
-        q = self.q_norm_cam(q.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-        k = self.k_norm_cam(k.reshape(B, N, C)).reshape(B, N, self.heads, self.dim)
-
-        q_bhnd = q.permute(0, 2, 1, 3)
-        k_bhnd = k.permute(0, 2, 1, 3)
-        v_bhnd = v.permute(0, 2, 1, 3)
-
-        q_proj = apply_q(q_bhnd)
-        kv_proj = apply_kv(torch.cat([k_bhnd, v_bhnd], dim=1))
-        k_proj, v_proj = torch.chunk(kv_proj, chunks=2, dim=1)
-
-        # Same per-token RMS downscale as _cam_branch_softmax, so cached
-        # chunks stay on the dense path's numerics.
-        q_dn = _downscale_to_reference_rms(
-            q_bhnd.permute(0, 1, 3, 2), q_proj.permute(0, 1, 3, 2)
-        )
-        k_dn = _downscale_to_reference_rms(
-            k_bhnd.permute(0, 1, 3, 2), k_proj.permute(0, 1, 3, 2)
-        )
-        v_dn = _downscale_to_reference_rms(
-            v_bhnd.permute(0, 1, 3, 2), v_proj.permute(0, 1, 3, 2)
-        )
-
-        q_in = q_dn.permute(0, 3, 1, 2).contiguous()  # (B, N_cur, H, D)
-        k_in = k_dn.permute(0, 3, 1, 2).contiguous()
-        v_in = v_dn.permute(0, 3, 1, 2).contiguous()
-
-        cached_cam_k = kv_cache[_SLOT_CAM_K]
-        cached_cam_v = kv_cache[_SLOT_CAM_V]
-        if save_kv_cache:
-            kv_cache[_SLOT_CAM_K] = k_in.detach().clone()
-            kv_cache[_SLOT_CAM_V] = v_in.detach().clone()
-        if cached_cam_k is not None:
-            k_in = torch.cat([cached_cam_k.to(k_in.dtype), k_in], dim=1)
-            v_in = torch.cat([cached_cam_v.to(v_in.dtype), v_in], dim=1)
-
-        out = _sana_wm_sdpa(
-            q_in, k_in, v_in, softmax_scale=_sana_wm_padded_scale(self.dim)
-        )  # (B, N_cur, H, D)
-        out_bhnd = out.transpose(1, 2).contiguous()
-        out_bhnd = apply_o(out_bhnd)
-        return out_bhnd.transpose(1, 2).reshape(B, N, C)
+            combined = self._gdn(x, HW, rotary_emb, prope_fns)
+        return self._project_output(x, combined)
 
     def forward_long(
         self,
@@ -3259,40 +2922,12 @@ class BidirectionalGDNUCPESinglePathLiteLA(nn.Module):
         kv_cache: list,
         save_kv_cache: bool,
     ) -> Tuple[torch.Tensor, list]:
-        if self.softmax_main:
-            main_raw, beta, decay = self._main_branch_softmax_cached(
-                x, HW, rotary_emb, kv_cache, save_kv_cache
-            )
-        else:
-            main_raw, beta, decay = self._main_branch_gdn_cached(
-                x, HW, rotary_emb, kv_cache, save_kv_cache
-            )
-
-        if prope_fns is not None:
-            apply_q, apply_kv, apply_o = prope_fns
-            if self.softmax_main:
-                cam_raw = self._cam_branch_softmax_cached(
-                    x, HW, apply_q, apply_kv, apply_o, kv_cache, save_kv_cache
-                )
-            else:
-                cam_raw = self._cam_branch_cached(
-                    x,
-                    HW,
-                    apply_q,
-                    apply_kv,
-                    apply_o,
-                    beta,
-                    decay,
-                    kv_cache,
-                    save_kv_cache,
-                )
-            combined = main_raw + self.out_proj_cam(cam_raw)
-        else:
-            combined = main_raw
-
-        gate = F.silu(self.output_gate(x).to(torch.float32))
-        combined = combined * gate
-        return self.proj(combined.to(self.proj.weight.dtype)), kv_cache
+        """Read the previous chunk's state and commit only when requested."""
+        run = self._softmax if self.softmax_main else self._gdn
+        combined = run(
+            x, HW, rotary_emb, prope_fns, kv_cache=kv_cache, save_kv_cache=save_kv_cache
+        )
+        return self._project_output(x, combined), kv_cache
 
 
 # ---------------------------------------------------------------------------
