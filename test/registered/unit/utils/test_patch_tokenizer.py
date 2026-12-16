@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from transformers import AutoTokenizer
 
 from sglang.srt.environ import envs
+from sglang.srt.utils.kimi_encode_fast import _PATCHED as _KIMI_PATCHED
 from sglang.srt.utils.kimi_encode_fast import KimiEncodeFastPatcher
 from sglang.srt.utils.patch_tokenizer import (
     _PadPaddingSideShim,
@@ -269,6 +270,9 @@ class TestKimiEncodeFastPatcherUnitTest(unittest.TestCase):
         for turn in range(turns):
             segments += [
                 _Segment("<|user|>", True),
+                # The same text as plain user text: the cache key must keep
+                # allow_special apart, or this would get the control-token id.
+                _Segment("<|user|>", False),
                 _Segment(f"question {turn} <|user|> literal", False),
                 _Segment(f"x{long_word}y" if turn == 1 else "short", False),
                 _Segment(f"a{long_space}b" if turn == 2 else "\n\t ", False),
@@ -289,9 +293,21 @@ class TestKimiEncodeFastPatcherUnitTest(unittest.TestCase):
             patched = [tokenizer._encode_chat_segments(c) for c in conversations]
             self.assertEqual(patched, reference)
 
-        cache = type(tokenizer)._sglang_kimi_segment_cache
+        cache = KimiEncodeFastPatcher.segment_cache(tokenizer)
         self.assertGreater(cache.stats()["hits"], 0)
         self.assertLessEqual(cache.chars, budget)
+
+    def test_unpatch_restores_the_class(self):
+        tokenizer = _new_fake_kimi_tokenizer()
+        cls = type(tokenizer)
+        original = dict(vars(cls))
+
+        KimiEncodeFastPatcher.patch(tokenizer, max_chars=64)
+        self.assertIn(cls, _KIMI_PATCHED)
+        KimiEncodeFastPatcher.unpatch(tokenizer)
+
+        self.assertNotIn(cls, _KIMI_PATCHED)
+        self.assertEqual(dict(vars(cls)), original)
 
     def test_unset_budget_keeps_the_reference_encoder(self):
         tokenizer = _new_fake_kimi_tokenizer()
@@ -302,7 +318,18 @@ class TestKimiEncodeFastPatcherUnitTest(unittest.TestCase):
             KimiEncodeFastPatcher.patch(tokenizer)
 
         self.assertIs(cls._encode_chat_segments, original)
-        self.assertFalse(getattr(cls, "_sglang_kimi_encode_fast_patched", False))
+        self.assertNotIn(cls, _KIMI_PATCHED)
+
+    def test_instance_level_encoder_skips_the_class_patch(self):
+        # fastokens' Kimi path sets _encode_chat_segments on the instance,
+        # which hides any class-level patch.
+        tokenizer = _new_fake_kimi_tokenizer()
+        cls = type(tokenizer)
+        tokenizer._encode_chat_segments = lambda segments: []
+
+        KimiEncodeFastPatcher.patch(tokenizer, max_chars=64)
+
+        self.assertNotIn(cls, _KIMI_PATCHED)
 
 
 _Segment = namedtuple("_Segment", ["text", "allow_special"])

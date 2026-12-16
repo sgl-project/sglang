@@ -28,6 +28,8 @@ import re
 import threading
 from array import array
 from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any
 
 from sglang.srt.environ import envs
 
@@ -92,31 +94,53 @@ class _SegmentCache:
         )
 
 
-class KimiEncodeFastPatcher:
-    _PATCHED_FLAG = "_sglang_kimi_encode_fast_patched"
+@dataclass
+class _PatchState:
+    # The class's own attributes before the patch, restored as they were.
+    split_attr: Any
+    encode_chat_segments_attr: Any
+    cache: _SegmentCache
 
+
+# Tokenizer classes patched by KimiEncodeFastPatcher.
+_PATCHED: dict[type, _PatchState] = {}
+
+_REQUIRED_METHODS = (
+    "_encode_text_piece",
+    "_encode_chat_segments",
+    "_split_whitespaces_or_nonwhitespaces",
+)
+
+
+class KimiEncodeFastPatcher:
     @classmethod
     def patch(cls, tokenizer, max_chars: int | None = None):
         tokenizer_cls = type(tokenizer)
         if max_chars is None:
             max_chars = envs.SGLANG_KIMI_ENCODE_CACHE.get()
-        if max_chars <= 0 or getattr(tokenizer_cls, cls._PATCHED_FLAG, False):
+        if max_chars <= 0 or tokenizer_cls in _PATCHED:
             return tokenizer
-        for name in (
-            "_encode_text_piece",
-            "_encode_chat_segments",
-            "_split_whitespaces_or_nonwhitespaces",
-        ):
-            if not hasattr(tokenizer_cls, name):
+        class_attrs = vars(tokenizer_cls)
+        for name in _REQUIRED_METHODS:
+            if class_attrs.get(name) is None:
                 logger.warning(
                     "Kimi encode fast path not applied: %s lacks %s",
                     tokenizer_cls,
                     name,
                 )
                 return tokenizer
+        # An encoder set on the instance (for example by
+        # --tokenizer-backend fastokens) hides the class method, so a class
+        # patch would never run.
+        if "_encode_chat_segments" in vars(tokenizer):
+            logger.info(
+                "Kimi encode fast path not applied: %s already has an "
+                "instance-level _encode_chat_segments",
+                tokenizer_cls,
+            )
+            return tokenizer
 
         original_split = tokenizer_cls._split_whitespaces_or_nonwhitespaces
-        original_encode_chat_segments = tokenizer_cls._encode_chat_segments
         cache = _SegmentCache(max_chars)
 
         def fast_split(s, max_consecutive_slice_len):
@@ -139,14 +163,13 @@ class KimiEncodeFastPatcher:
                 token_ids.extend(ids)
             return token_ids
 
-        tokenizer_cls._sglang_original_split = original_split
-        tokenizer_cls._sglang_original_encode_chat_segments = (
-            original_encode_chat_segments
+        _PATCHED[tokenizer_cls] = _PatchState(
+            split_attr=class_attrs["_split_whitespaces_or_nonwhitespaces"],
+            encode_chat_segments_attr=class_attrs["_encode_chat_segments"],
+            cache=cache,
         )
         tokenizer_cls._split_whitespaces_or_nonwhitespaces = staticmethod(fast_split)
         tokenizer_cls._encode_chat_segments = cached_encode_chat_segments
-        tokenizer_cls._sglang_kimi_segment_cache = cache
-        setattr(tokenizer_cls, cls._PATCHED_FLAG, True)
         logger.info(
             "Kimi encode fast path enabled (segment cache budget %d chars per process)",
             max_chars,
@@ -156,19 +179,14 @@ class KimiEncodeFastPatcher:
     @classmethod
     def unpatch(cls, tokenizer):
         tokenizer_cls = type(tokenizer)
-        if not getattr(tokenizer_cls, cls._PATCHED_FLAG, False):
+        state = _PATCHED.pop(tokenizer_cls, None)
+        if state is None:
             return tokenizer
-        tokenizer_cls._split_whitespaces_or_nonwhitespaces = staticmethod(
-            tokenizer_cls._sglang_original_split
-        )
-        tokenizer_cls._encode_chat_segments = (
-            tokenizer_cls._sglang_original_encode_chat_segments
-        )
-        for attr in (
-            "_sglang_original_split",
-            "_sglang_original_encode_chat_segments",
-            "_sglang_kimi_segment_cache",
-        ):
-            delattr(tokenizer_cls, attr)
-        delattr(tokenizer_cls, cls._PATCHED_FLAG)
+        tokenizer_cls._split_whitespaces_or_nonwhitespaces = state.split_attr
+        tokenizer_cls._encode_chat_segments = state.encode_chat_segments_attr
         return tokenizer
+
+    @classmethod
+    def segment_cache(cls, tokenizer) -> _SegmentCache | None:
+        state = _PATCHED.get(type(tokenizer))
+        return None if state is None else state.cache
