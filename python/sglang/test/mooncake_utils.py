@@ -223,6 +223,17 @@ def engine_writes(fn):
     )
 
 
+def bare_mooncake_manager(**attrs):
+    """A MooncakeKVManager that skips __init__ and holds only `attrs`, for a
+    test that drives one send path over attach_mooncake_transport()."""
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+
+    manager = object.__new__(MooncakeKVManager)
+    for name, value in attrs.items():
+        setattr(manager, name, value)
+    return manager
+
+
 def peer_layout(**fields) -> PeerLayout:
     """A decode's PeerLayout: an empty TP1 layout with `fields` overriding it."""
     empty = dict(

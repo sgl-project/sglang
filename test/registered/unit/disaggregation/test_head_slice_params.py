@@ -194,9 +194,9 @@ class TestPageRowHeadSlice(CustomTestCase):
         import threading
 
         from sglang.srt.disaggregation.base.conn import KVArgs
-        from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
         from sglang.test.mooncake_utils import (
             attach_mooncake_transport,
+            bare_mooncake_manager,
             engine_writes,
             peer_layout,
         )
@@ -227,12 +227,13 @@ class TestPageRowHeadSlice(CustomTestCase):
             kv_args.kv_item_lens = [src_row]
             kv_args.num_draft_entries = 0
             kv_args.kv_layer_ids = [0]
-            manager = object.__new__(MooncakeKVManager)
-            manager.kv_args = kv_args
-            manager.attn_tp_size = src_tp
-            manager.draft_kv_tensors = None
-            manager._draft_head_packer = None
-            manager._draft_head_packer_lock = threading.Lock()
+            manager = bare_mooncake_manager(
+                kv_args=kv_args,
+                attn_tp_size=src_tp,
+                draft_kv_tensors=None,
+                _draft_head_packer=None,
+                _draft_head_packer_lock=threading.Lock(),
+            )
             peers = attach_mooncake_transport(
                 manager,
                 engine_writes(copy),

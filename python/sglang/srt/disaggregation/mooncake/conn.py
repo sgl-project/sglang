@@ -7,7 +7,7 @@ import logging
 import os
 import threading
 import time
-from collections import defaultdict
+import weakref
 from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import msgspec
@@ -333,13 +333,20 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     "SGLANG_FAILED_SESSION_IDLE_TIMEOUT_S must be positive"
                 )
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self.peer_failures: Dict[MooncakePeer, int] = defaultdict(int)
-            self.failed_peers: Set[MooncakePeer] = set()
-            # Only the probe loop fills this; empty when the probe is off.
+            # Weak, like fan_in_rejections: rooms still bound to a replaced Peer
+            # keep failing fast, and its entries go when the last such room does.
+            self.peer_failures: weakref.WeakKeyDictionary[MooncakePeer, int] = (
+                weakref.WeakKeyDictionary()
+            )
+            self.failed_peers: weakref.WeakSet[MooncakePeer] = weakref.WeakSet()
+            # Only the probe loop fills this, for current Peers; empty when the
+            # probe is off.
             self.failed_peer_probes: Dict[MooncakePeer, FailedSessionProbe] = {}
             # KV-shard pairing rejections (see _reject_decode_without_fan_in).
             # Unlike failed_peers, a successful probe does not lift these.
-            self.fan_in_rejections: Dict[MooncakePeer, str] = {}
+            self.fan_in_rejections: weakref.WeakKeyDictionary[MooncakePeer, str] = (
+                weakref.WeakKeyDictionary()
+            )
             self.session_lock = threading.Lock()
             self.start_prefill_thread()
             # Determine the number of threads to use for kv sender
@@ -995,9 +1002,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         with self.session_lock:
             previous = self._peers.get(peer.session_id)
             self._peers[peer.session_id] = peer
+            # Rooms still bound to the previous Peer keep its failure and
+            # rejection state; only probing it stops.
             if previous is not None:
-                self._unblacklist_peer(previous)
-                self.fan_in_rejections.pop(previous, None)
+                self.failed_peer_probes.pop(previous, None)
         return mismatch
 
     def _reject_decode_without_fan_in(
@@ -3974,13 +3982,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         return self.transport.session_id
 
     def _blacklist_peer(self, peer: MooncakePeer) -> None:
-        """Caller holds session_lock. Skips a Peer that a re-registration
-        replaced: no new room uses it, and probing it would report a recovery
-        of the decode's current registration."""
-        if self._peers.get(peer.session_id) is not peer:
-            return
-        self.peer_failures[peer] += 1
+        """Caller holds session_lock. A Peer that a re-registration replaced is
+        blacklisted too, so the rooms still bound to it fail fast; the probe
+        loop does not probe it."""
+        self.peer_failures[peer] = self.peer_failures.get(peer, 0) + 1
         self.failed_peers.add(peer)
+
+    def _is_current_peer(self, peer: MooncakePeer) -> bool:
+        """Caller holds session_lock."""
+        return self._peers.get(peer.session_id) is peer
 
     def _unblacklist_peer(self, peer: MooncakePeer) -> None:
         """Caller holds session_lock."""
@@ -4003,9 +4013,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         due = []
         with self.session_lock:
             for peer in list(self.failed_peer_probes):
-                if peer not in self.failed_peers:
+                if peer not in self.failed_peers or not self._is_current_peer(peer):
                     del self.failed_peer_probes[peer]
             for peer in list(self.failed_peers):
+                # A probe of a replaced Peer would report on the decode's
+                # current registration.
+                if not self._is_current_peer(peer):
+                    continue
                 probe = self.failed_peer_probes.setdefault(
                     peer,
                     FailedSessionProbe(

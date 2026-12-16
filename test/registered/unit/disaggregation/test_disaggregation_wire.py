@@ -118,6 +118,7 @@ from sglang.srt.speculative.eagle_disaggregation import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import (
     attach_mooncake_transport,
+    bare_mooncake_manager,
     engine_writes,
     mooncake_peer,
     peer_layout,
@@ -443,7 +444,7 @@ class TestDisaggregationWire(unittest.TestCase):
                 last_requested=0.0, next_probe_at=0.0, interval=300.0
             )
         }
-        manager.fan_in_rejections = {}
+        manager.fan_in_rejections = {previous: "fan-in mismatch"}
         manager.transport = MooncakeTransport(engine=Mock())
         manager._peers = {"decode": previous}
 
@@ -461,9 +462,10 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertTrue(manager._peers["decode"].state_strides_validated)
         self.assertIsNone(manager._peers["decode"].layout_rejection)
         self.assertIs(manager._peers["decode"].layout, good.layout)
-        # A transport blacklist is cleared by registering, as before.
-        self.assertFalse(manager.failed_peers)
-        self.assertFalse(manager.peer_failures)
+        # Rooms still bound to the previous registration keep failing fast:
+        # registering again stops only its probe.
+        self.assertEqual(manager.failed_peers, {previous})
+        self.assertEqual(manager.fan_in_rejections, {previous: "fan-in mismatch"})
         self.assertFalse(manager.failed_peer_probes)
 
         bad, mismatch = register(64)
@@ -2833,22 +2835,23 @@ class TestMooncakePPStaging(unittest.TestCase):
         A layer slot is 128 bytes: 4 tokens x 2 heads x 16 B.
         """
         tensor = SimpleNamespace(shape=(1, 2, 8), element_size=lambda: 2)
-        manager = object.__new__(MooncakeKVManager)
-        manager.kv_buffer_tensors = {
-            "k_buffers": [tensor, tensor],
-            "v_buffers": [tensor, tensor],
-            "page_size": 2,
-            "slot_layer_ids": [],
-        }
-        manager.attn_tp_size = 1
-        manager.pp_size = 2
-        manager.kv_args = SimpleNamespace(
-            engine_rank=0,
-            gpu_id=0,
-            total_kv_head_num=2,
-            kv_head_num=2,
-            kv_layer_ids=list(src_ids),
-            prefill_start_layer=start,
+        manager = bare_mooncake_manager(
+            kv_buffer_tensors={
+                "k_buffers": [tensor, tensor],
+                "v_buffers": [tensor, tensor],
+                "page_size": 2,
+                "slot_layer_ids": [],
+            },
+            attn_tp_size=1,
+            pp_size=2,
+            kv_args=SimpleNamespace(
+                engine_rank=0,
+                gpu_id=0,
+                total_kv_head_num=2,
+                kv_head_num=2,
+                kv_layer_ids=list(src_ids),
+                prefill_start_layer=start,
+            ),
         )
         writes = Mock(return_value=0)
         peers = attach_mooncake_transport(
@@ -2880,21 +2883,22 @@ class TestMooncakePPStaging(unittest.TestCase):
         "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
     )
     def test_pp_stage_writes_its_global_layer_slots(self, gather):
-        manager = object.__new__(MooncakeKVManager)
         tensor = SimpleNamespace(shape=(1, 1, 8), element_size=lambda: 2)
-        manager.kv_buffer_tensors = {
-            "k_buffers": [tensor],
-            "v_buffers": [tensor],
-            "page_size": 2,
-        }
-        manager.attn_tp_size = 1
-        manager.pp_size = 16
-        manager.kv_args = SimpleNamespace(
-            engine_rank=0,
-            gpu_id=0,
-            total_kv_head_num=4,
-            kv_head_num=4,
-            kv_layer_ids=[7, 7],
+        manager = bare_mooncake_manager(
+            kv_buffer_tensors={
+                "k_buffers": [tensor],
+                "v_buffers": [tensor],
+                "page_size": 2,
+            },
+            attn_tp_size=1,
+            pp_size=16,
+            kv_args=SimpleNamespace(
+                engine_rank=0,
+                gpu_id=0,
+                total_kv_head_num=4,
+                kv_head_num=4,
+                kv_layer_ids=[7, 7],
+            ),
         )
         writes = Mock(return_value=0)
         peers = attach_mooncake_transport(

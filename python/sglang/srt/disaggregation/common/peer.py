@@ -44,12 +44,13 @@ class PeerLayout(msgspec.Struct, frozen=True):
     needs_full_draft_kv: bool = True
 
 
-class Peer(msgspec.Struct, frozen=True, eq=False):
+class Peer(msgspec.Struct, frozen=True, eq=False, weakref=True):
     """One decode registration as prefill holds it; compared by identity.
 
     A re-registration builds a new Peer, so state keyed by Peer never mixes two
     registrations of the same decode. A backend subclasses it to add what its
-    send paths read from the registration.
+    send paths read from the registration. Weak-referenceable, so per-Peer
+    failure state leaves with the last room still bound to a replaced Peer.
     """
 
     # The decode rank's reply (host, port), from its REGISTER.
