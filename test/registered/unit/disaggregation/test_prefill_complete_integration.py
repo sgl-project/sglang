@@ -672,7 +672,6 @@ class TestAllocationIntegration(CustomTestCase):
         puts = []
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.enable_all_cp_ranks_for_transfer = False
-        mgr.sends_in_flight = {}
         mgr.transfer_queues = [
             SimpleNamespace(
                 put=lambda chunk: puts.append((chunk, threading.current_thread()))
@@ -1223,8 +1222,6 @@ class TestAllocationIntegration(CustomTestCase):
         if not isinstance(mgr._staging_outstanding, defaultdict):
             mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
-        mgr.sends_in_flight = {}
-        mgr.stalled_send_done = threading.Condition(mgr.session_lock)
         mgr.failed_sessions = set()
         mgr.state_layout_rejections = {}
         mgr.state_strides_validated = set()
@@ -1703,8 +1700,6 @@ class TestAllocationIntegration(CustomTestCase):
         mgr = self.prefill
         mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
-        mgr.sends_in_flight = {}
-        mgr.stalled_send_done = threading.Condition(mgr.session_lock)
         mgr.failed_sessions = set()
         mgr.state_layout_rejections = {}
         mgr.state_strides_validated = set()

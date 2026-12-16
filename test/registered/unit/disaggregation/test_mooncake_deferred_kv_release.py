@@ -20,11 +20,7 @@ from test_deferred_decode_kv_release import (
 )
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.conn import (
-    CommonKVManager,
-    CommonKVSender,
-    SendRecord,
-)
+from sglang.srt.disaggregation.common.conn import CommonKVManager, CommonKVSender
 from sglang.srt.disaggregation.common.messages import AckTarget
 from sglang.srt.disaggregation.common.utils import FastQueue, TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -159,8 +155,6 @@ class TestMooncakeAbortNotification(
         manager.pp_size = manager.attn_cp_size = 1
         manager._staging_outstanding = defaultdict(int)
         manager.session_lock = threading.Lock()
-        manager.sends_in_flight = {}
-        manager.stalled_send_done = threading.Condition(manager.session_lock)
         manager.session_failures = defaultdict(int)
         manager.failed_session_probes = {}
         manager.failed_sessions = set()
@@ -299,7 +293,7 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
         manager.pp_size = 2
         manager.disaggregation_mode = DisaggregationMode.PREFILL
         manager.transfer_queues = [MagicMock()]
-        manager.send_record = MagicMock(return_value=SendRecord())
+        manager.send_record = MagicMock()
         manager.note_send_enqueued = MagicMock()
         (info,) = manager.transfer_infos[ROOM].values()
         manager.transfer_infos[ROOM] = {f"{DECODE_IP}:{DECODE_PORT}": info}
@@ -373,7 +367,7 @@ class TestMooncakeLastChunkWithoutAux(CustomTestCase):
                 TestMooncakeAbortNotification._prepare_worker(self, manager)
                 manager.disaggregation_mode = DisaggregationMode.PREFILL
                 manager.transfer_queues = [MagicMock()]
-                manager.send_record = MagicMock(return_value=SendRecord())
+                manager.send_record = MagicMock()
                 manager.note_send_enqueued = MagicMock()
                 (info,) = manager.transfer_infos[ROOM].values()
                 manager.transfer_infos[ROOM] = {f"{DECODE_IP}:{DECODE_PORT}": info}
@@ -477,8 +471,6 @@ class TestPrefillReleaseAfterDrain(CustomTestCase):
             read_done.set()
             worker.join(timeout=10)
             self.assertFalse(worker.is_alive())
-            # It stopped at the sentinel, so it dequeued the chunk behind.
-            self.assertFalse(queue._buf)
             # The chunk queued behind it found the room cleared: never read.
             manager.send_kvcache.assert_called_once()
             self.assertFalse(manager.awaits_dequeued_chunk(ROOM))

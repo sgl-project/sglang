@@ -254,17 +254,15 @@ class DeferredAbortAckState(msgspec.Struct):
 
 class SendRecord:
     """A room's sends queued for the transfer worker and finished by it, so a
-    page move can tell when the engine is done with one send's rows; the
-    sends held until decode's transfer info is complete; and the transfer
-    queue its first send took, for a backend with several."""
+    page move can tell when the engine is done with one send's rows; and the
+    sends held until decode's transfer info is complete."""
 
-    __slots__ = ("queued", "finished", "held", "queue")
+    __slots__ = ("queued", "finished", "held")
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
-        self.queue: Optional[int] = None
 
 
 class CommonKVManager(BaseKVManager):
