@@ -162,6 +162,10 @@ bool Trie::advanceMatchState_(
       if (suffix_len > len) {
         return false;
       }
+      if (suffix_len == param_.max_trie_depth) {
+        state.anchors[k] = {};
+        continue;
+      }
       state.anchors[k] = capture(advanceFrom_(root_, context + len - suffix_len, suffix_len));
       continue;
     }
