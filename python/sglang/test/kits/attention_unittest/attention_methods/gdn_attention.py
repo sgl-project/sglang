@@ -15,7 +15,13 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
 )
 from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
-from sglang.srt.layers.attention.linear.utils import resolve_linear_attn_backends
+from sglang.srt.layers.attention.linear.selection import (
+    LinearAttnFamily,
+    LinearAttnLaunch,
+    LinearAttnModelFacts,
+    LinearAttnPlatformFacts,
+    select_linear_attn_backends,
+)
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.memory_pool import (
     HybridReqToTokenPool,
@@ -30,7 +36,12 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import get_context, get_parallel, get_server_args
+from sglang.srt.runtime_context import (
+    get_context,
+    get_model,
+    get_parallel,
+    get_server_args,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 _parallel_override = get_parallel().override(attn_tp_size=1)
@@ -630,10 +641,15 @@ def build_gdn_attention_fixture(
     except (AssertionError, ImportError, ModuleNotFoundError) as exc:
         testcase.skipTest(f"{case.backend} backend is not available: {exc}")
 
-    # Standing in for `attn_backend_wrapper`, which is what stamps this on a
-    # runner before building the backend that reads it.
-    runner.linear_attn_backends = resolve_linear_attn_backends()
-    linear_backend = GDNAttnBackend(runner)
+    # Standing in for a runner's model scope: the configured kernels, without
+    # a model's auto-default.
+    configured = select_linear_attn_backends(
+        launch=LinearAttnLaunch.from_published(),
+        model=LinearAttnModelFacts(family=LinearAttnFamily.OTHER),
+        platform=LinearAttnPlatformFacts.probe(),
+    )
+    with get_model().override(linear_attn_backends=configured):
+        linear_backend = GDNAttnBackend(runner)
     if case.linear_attn_prefill_backend == "flashinfer":
         from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
             FlashInferGDNKernel,
@@ -825,7 +841,7 @@ def _pure_torch_gdn_reference(
     k = k.float()
     v = v.float()
 
-    outputs = torch.empty(
+    outputs = torch.zeros(
         1,
         fixture.case.num_input_tokens,
         fixture.case.num_v_heads,
@@ -844,7 +860,12 @@ def _pure_torch_gdn_reference(
         if fixture.case.mis_delimiter_indices:
             delimiters = fixture.case.mis_delimiter_indices[req_idx]
             segments = [(0, delimiters[0])]
-            segments.extend(zip(delimiters, tuple(delimiters[1:]) + (input_len,)))
+            for start_pos, end_pos in zip(delimiters[:-1], delimiters[1:]):
+                segments.append(
+                    (start_pos + 1, end_pos)
+                    if end_pos > start_pos + 1
+                    else (start_pos, end_pos)
+                )
         else:
             segments = [(0, input_len)]
 
@@ -902,7 +923,7 @@ def _pure_torch_mis_conv_reference(fixture: GDNAttentionFixture) -> torch.Tensor
 
     weights = fixture.actual_module.attn.conv_weights.float()
     width = weights.shape[1]
-    result = torch.empty_like(fixture.mixed_qkv)
+    result = torch.zeros_like(fixture.mixed_qkv)
     request_start = 0
     for request_idx, input_len in enumerate(fixture.case.input_lens):
         request_input = fixture.mixed_qkv[
@@ -910,7 +931,12 @@ def _pure_torch_mis_conv_reference(fixture: GDNAttentionFixture) -> torch.Tensor
         ].float()
         delimiters = fixture.case.mis_delimiter_indices[request_idx]
         segments = [(0, delimiters[0])]
-        segments.extend(zip(delimiters, tuple(delimiters[1:]) + (input_len,)))
+        for start_pos, end_pos in zip(delimiters[:-1], delimiters[1:]):
+            segments.append(
+                (start_pos + 1, end_pos)
+                if end_pos > start_pos + 1
+                else (start_pos, end_pos)
+            )
 
         query_state = torch.zeros(
             width - 1,

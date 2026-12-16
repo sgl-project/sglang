@@ -464,6 +464,21 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             r in NPUDSV4KVLayout.COMPRESSED_RATIOS for r in self.compression_ratios
         )
 
+    @property
+    def supports_decode_radix_cache(self) -> bool:
+        """V4.1 C1/C2 KV and index rows share the full page ID.
+
+        PD transfers the SWA tail and any pending C2 half-pair per request.
+        ``SpeculativeAlgorithm.supports_decode_radix_cache()`` checks draft KV
+        ownership separately.
+        """
+        ratios = set(self.compression_ratios) - {0}
+        return (
+            self._is_v41_model()
+            and bool(ratios)
+            and ratios.issubset(NPUDSV4KVLayout.COMPRESSED_RATIOS)
+        )
+
     def compressed_kv_layout(self, compress_ratio: int):
         """V4.1 low ratios use BF16 on A3 and epilog_v2 FP4 rows on A5."""
         if compress_ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS and self._is_v41_model():
@@ -775,15 +790,39 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         return list(self.sources_by_ratio.get(128, []))
 
     def get_swa_state_layer_ids(self) -> List[int]:
-        """Global layer ids in ``get_state_buf_infos`` registration order."""
+        """Global layer ids in ``get_state_buf_infos`` registration order.
+
+        A layer-split prefill registers SWA rows for its owned layers only,
+        and occurrence-order pairing against the full decode peer would
+        then cross-pair the groups. Band each kv_score group above the row
+        id space so every entry pairs by a unique id.
+        """
+        band = len(getattr(self, "compression_ratios", None) or ())
         ids = self.swa_layer_ids()
-        for pools in (self.compress_state_pools, self.indexer_compress_state_pools):
+        for pools, offset in (
+            (self.compress_state_pools, band),
+            (self.indexer_compress_state_pools, 2 * band),
+        ):
             ids.extend(
-                layer_id
+                layer_id + offset
                 for layer_id, pool in enumerate(pools)
                 if pool is not None and pool.ratio == 4
             )
         return ids
+
+    def get_request_state_layer_ids(self) -> List[int]:
+        """Global layer id per ``get_request_state_buf_infos`` entry, in order.
+
+        A layer-split prefill registers only its owned layers' request rings,
+        so the peer pairs the entries by id instead of by position. The
+        filter mirrors ``get_request_state_buf_infos`` exactly so ids align
+        with entries one to one.
+        """
+        return [
+            layer_id
+            for layer_id, pool in enumerate(self.compress_state_pools)
+            if pool is not None and pool.request_scoped
+        ]
 
     def get_state_cache(self, layer_id: int, from_indexer: bool) -> torch.Tensor:
         """FP32 ``[block_num, ring_size, 2*coff*D]`` view of this layer's
@@ -888,12 +927,14 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         layer_id: int,
         loc: torch.Tensor,
         cache: torch.Tensor,
+        cp_gathered_full: bool = False,
     ) -> None:
         """Write ``cache`` into the SWA pool at flat token positions ``loc``.
 
         ``cache`` shape: (num_tokens, num_kv_heads=1, dim). The buffer view is
         (num_pages, page_size, 1, dim) so we flatten the first two dims and
-        index_put.
+        index_put. ``cp_gathered_full`` only drives the layer-split override's
+        seeding; the unsplit pool writes every rank locally and ignores it.
         """
         # Index by PP-stage-local layer_id (see get_swa_buffer).
         pool = self.swa_kv_pool
@@ -1035,10 +1076,13 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
         kv: torch.Tensor,
         kv_scale: Optional[torch.Tensor],
         from_indexer: bool,
+        cp_gathered_full: bool = False,
     ) -> None:
         # Routes to the indexer pool (from_indexer) or to the compressed KV pool
         # of this layer's ratio (4 / 128, plus 1 / 2 for DeepSeek-V4.1). NPU
         # bypasses CUDA fused_store_cache with direct writes into the PA_ND rows.
+        # ``cp_gathered_full`` only drives the layer-split override's seeding;
+        # the unsplit pool writes every rank locally and ignores it.
         item = self.layer_mapping[layer_id]
         ratio = item.compress_ratio
         compress_layer_id = item.compress_layer_id

@@ -264,14 +264,16 @@ for (const path of walk(CONFIGS)) {
     validateResolved(selectionOf(), "commandBuilder default");
     const recipeIds = new Set();
     const recipeSignatures = new Set();
+    const baseDims = (config.overlayDims || []).filter((dim) => dim.scope === "base");
     for (const [index, recipe] of (builder.resource?.verifiedRecipes || []).entries()) {
       if (!recipe.id || recipeIds.has(recipe.id)) fail(where, `verifiedRecipes[${index}] has a duplicate/missing id`);
       recipeIds.add(recipe.id);
+      const selection = selectionOf({ ...recipe, topology_mode: "auto" });
       const signature = [recipe.hw, recipe.nodes, recipe.gpus_per_node, recipe.placement,
-        recipe.tp_size, recipe.ulysses_degree, recipe.ring_degree].join("|");
+        recipe.tp_size, recipe.ulysses_degree, recipe.ring_degree,
+        ...baseDims.map((dim) => selection[dim.id])].join("|");
       if (recipeSignatures.has(signature)) fail(where, `verifiedRecipes[${index}] duplicates ${signature}`);
       recipeSignatures.add(signature);
-      const selection = selectionOf({ ...recipe, topology_mode: "auto" });
       const topology = builder.resource.autoTopology(selection);
       const errors = builder.resource.validateTopology(selection, topology);
       if (!Array.isArray(errors) || errors.length) {
@@ -539,20 +541,8 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
     continue;
   }
 
-  const importPattern = /import\s+\{\s*DiffusionModelTags\s*\}\s+from\s+['"]\/src\/snippets\/diffusion\/model-tags\.jsx['"]/;
-  if (!importPattern.test(src.slice(0, sectionOne.index))) {
-    fail(where, "missing the shared DiffusionModelTags import before section 1");
-  }
-
-  const tagMatch = /<DiffusionModelTags\s+tags=\{\[([^\]]+)]}\s*\/>/.exec(src.slice(0, sectionOne.index));
-  if (!tagMatch) {
-    fail(where, "missing `<DiffusionModelTags tags={[...]} />` before section 1");
-  } else {
-    const tags = [...tagMatch[1].matchAll(/["']([^"']+)["']/g)].map((m) => m[1].trim());
-    if (tags.length < 4 || tags.length > 6) {
-      fail(where, `tag widget has ${tags.length} tags; expected 4–6`);
-    }
-    if (tags.some((tag) => !tag)) fail(where, "tag widget contains an empty tag");
+  if (!src.slice(0, sectionOne.index).includes('className="not-prose sgc-recipe-tags"')) {
+    fail(where, "missing recipe tags before section 1; run node docs/scripts/gen_cookbook_model_index.mjs");
   }
 
   if (quickStart) {

@@ -34,7 +34,7 @@
 // config.playgroundExclusiveGroups declares {axes, when, note} groups whose
 // Enable controls turn each other off for matching selections.
 //   pdDisagg     — role + transfer backend + IB device + optional router
-//   hicache     — enable + backend + write policy
+//   hicache     — enable + backend + write policy, gated by excludesPdModes
 //   hisparse    — enable + host ratio (decode-only)
 //   flagSelects — generic: a config-declared LIST of single-selects, each with
 //                 its own title + strip-prefixes + options (no per-feature code)
@@ -482,6 +482,35 @@ export const Playground = ({ config }) => {
   };
   const cpEnabledIn = (flags) =>
     CP_ENABLE_HEADS.some((head) => hasFlag(flags, head));
+  // Apply a speculative preset's CLI flags and environment as one selection.
+  const applySpeculativeOption = ({ flags, env, value, fc, sel, h, derived }) => {
+    if (value === "current") return { flags, env };
+    if (derived && value === derived) return { flags, env };
+    const picked = (fc.options || []).find((p) => p.id === value);
+    if (picked && h.evaluateChip(picked, {
+      ...sel,
+      dpAttnOn: h.dpAttnOnIn(flags),
+      cpOn: cpEnabledIn(flags),
+    }).disabled) return { flags, env };
+
+    flags = flags.filter((flag) => {
+      const head = flag.split(/[\s=]/)[0];
+      return !head.startsWith("--speculative-") &&
+        !["--enable-linear-replayssm-spec", "--linear-replayssm-cache-len"].includes(head);
+    });
+    const preset = (fc.options || []).find((p) => p.id === value);
+    if (preset?.flags?.length) flags = h.insertBeforeTail(flags, preset.flags);
+
+    // Preset environment variables are owned by this axis: remove a previous
+    // preset's values before adding the selected preset's environment.
+    const envKeys = [...(fc.stripEnv || [])];
+    for (const option of (fc.options || [])) {
+      for (const entry of (option.env || [])) envKeys.push(entry.split("=")[0]);
+    }
+    if (envKeys.length) env = h.stripEnvByPrefix(env, envKeys);
+    if (preset?.env?.length) env = [...env, ...preset.env];
+    return { flags, env };
+  };
   // Strategy a cell's flags carry: --cp-strategy first, else a mapped legacy
   // mode flag, else null (no strategy baked).
   const bakedCpStrategy = (flags) =>
@@ -1054,29 +1083,7 @@ export const Playground = ({ config }) => {
         return algorithmOnly ? algorithmOnly.id : "current";
       },
 
-      apply: ({ flags, env, value, fc, sel, h, derived }) => {
-        if (value === "current") return { flags, env };
-        // No-op when the pick already matches base (preserves flag position).
-        if (derived && value === derived) return { flags, env };
-        const picked = (fc.options || []).find((p) => p.id === value);
-        if (picked && h.evaluateChip(picked, {
-          ...sel,
-          dpAttnOn: h.dpAttnOnIn(flags),
-          cpOn: cpEnabledIn(flags),
-        }).disabled) {
-          return { flags, env };
-        }
-        // Model-specific draft precision and acceptance settings belong to the
-        // old algorithm too; Off/DFlash must not inherit them from EAGLE.
-        flags = flags.filter((flag) => {
-          const head = flag.split(/[\s=]/)[0];
-          return !head.startsWith("--speculative-") &&
-            !["--enable-linear-replayssm-spec", "--linear-replayssm-cache-len"].includes(head);
-        });
-        const preset = (fc.options || []).find((p) => p.id === value);
-        if (preset?.flags?.length) flags = h.insertBeforeTail(flags, preset.flags);
-        return { flags, env };
-      },
+      apply: (args) => applySpeculativeOption(args),
 
       render: ({ axisId, value, setValue, fc, base, s, h, renderChip, derived }) => {
         const opts = fc.options || [];
@@ -1425,11 +1432,13 @@ export const Playground = ({ config }) => {
 
       apply: ({ flags, env, value, fc, sel, h, derived }) => {
         if (fc.excludesHw && sel && fc.excludesHw.includes(sel.hw)) return { flags, env };
+        const excludedRole = fc.excludesPdModes?.includes(
+          sel?.pdMode || h.findFlagArg(flags, "--disaggregation-mode") || "off");
         // When the Deploy panel owns enablement (`showWhen`), the base already
         // carries a complete, verified hicache recipe. Rebuilding it from this
         // axis's own defaults would silently swap ratio/layout/io-backend, so
         // only the two knobs this card actually exposes are touched.
-        if (typeof fc.showWhen === "function") {
+        if (!excludedRole && typeof fc.showWhen === "function") {
           const set = (name, val) => {
             flags = h.stripFlagsByFirstToken(flags, [name]);
             if (val) flags = h.insertBeforeTail(flags, [`${name} ${val}`]);
@@ -1444,7 +1453,7 @@ export const Playground = ({ config }) => {
         const hasOverride = value.enable !== null
           || value.backend !== null
           || (value.writePolicy && value.writePolicy !== "auto");
-        if (!hasOverride) return { flags, env };
+        if (!excludedRole && !hasOverride) return { flags, env };
 
         const backendOptions = fc.backends || [];
         const ownedHeads = [
@@ -1458,6 +1467,7 @@ export const Playground = ({ config }) => {
         ].map((e) => e.split("=")[0]);
         flags = h.stripFlagsByFirstToken(flags, ownedHeads);
         if (ownedEnvKeys.length) env = h.stripEnvByPrefix(env, ownedEnvKeys);
+        if (excludedRole) return { flags, env };
 
         const enabled = value.enable !== null
           ? value.enable : !!(derived && derived.enable);
@@ -1528,6 +1538,7 @@ export const Playground = ({ config }) => {
 
       render: ({ axisId, value, setValue, fc, base, s, renderChip, renderSelect, derived }) => {
         if (fc.excludesHw && fc.excludesHw.includes(base.hw)) return null;
+        if (fc.excludesPdModes?.includes(base.pdMode)) return null;
         const setSlot = (k, v) => setValue({ ...value, [k]: v });
         const hasBackends = (fc.backends || []).length > 0;
         const hasPolicies = (fc.writePolicies || []).length > 0;
@@ -2072,7 +2083,8 @@ export const Playground = ({ config }) => {
           ...(typeof config.dockerMounts === "function" ? config.dockerMounts(sel) : config.dockerMounts || []),
           ...(cell.pd ? cell.dockerMounts || [] : []),
         ].map((mount) => `  -v ${mount}`),
-        `  --env "HF_TOKEN={{HF_TOKEN}}"`,
+        ...(config.placeholders && config.placeholders.HF_TOKEN
+          ? [`  --env "HF_TOKEN={{HF_TOKEN}}"`] : []),
         ...cellEnv.map((e) => `  --env ${e}`),
         "  --ipc=host",
         `  ${image}`,
@@ -2085,7 +2097,14 @@ export const Playground = ({ config }) => {
       const envBlock = pdMode && pgFeatures.pdDisagg?.exportEnv
         ? cellEnv.map((e) => `export ${e}\n`).join("")
         : cellEnv.length ? cellEnv.join(" \\\n") + " \\\n" : "";
-      cmd = `${envBlock}sglang serve \\\n${flagBlock}`;
+      const pythonSetupCommand = typeof config.pythonSetupCommand === "function"
+        ? config.pythonSetupCommand(sel)
+        : (config.pythonSetupCommand || "");
+      const pythonCommand = typeof config.pythonCommand === "function"
+        ? config.pythonCommand(sel)
+        : (config.pythonCommand || "sglang serve");
+      const setupBlock = pythonSetupCommand ? `${pythonSetupCommand} &&\n` : "";
+      cmd = `${setupBlock}${envBlock}${pythonCommand} \\\n${flagBlock}`;
     }
     const cellHints = (cell.pd ? cell.hints || [] : []).filter(() =>
       f.some((x) => x === "--enable-unified-cache-external-linker"));
