@@ -178,10 +178,12 @@ srt_hpu = ["sglang[runtime_common]"]
 
 # https://docs.sglang.io/hardware-platforms/sail
 srt_sail = [
+  "apache-tvm-ffi==0.1.11",
   "deep_gemm>=1.1.0",
   "flash-attn",
   "flashinfer-python",
   "flash-mla",
+  "pla",
   "sailify==1.0.0",
   "sglang[runtime_common]",
   "torch",

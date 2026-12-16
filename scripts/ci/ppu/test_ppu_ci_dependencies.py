@@ -268,6 +268,8 @@ class TestPPUCIDevSailDependencies(CustomTestCase):
             'torch-for-sail; extra == "srt_sail"',
             'triton-for-sail; extra == "srt_sail"',
             'deep_gemm-for-sail>=1.1.0; extra == "srt_sail"',
+            'apache-tvm-ffi==0.1.11; extra == "srt_sail"',
+            'apache-tvm-ffi; extra == "runtime_base"',
             'blake3>=1.0.0; extra == "runtime_base"',
             'transformers==5.19.0; extra == "runtime_base"',
             'peft>=0.18.0,<0.19.0; extra == "test"',
@@ -283,6 +285,7 @@ class TestPPUCIDevSailDependencies(CustomTestCase):
                 "torch": self.message("torch", "2.13.0+ppu2.2.0"),
                 "triton": self.message("triton", "3.7.0+ppu2.2.0"),
                 "deep-gemm": self.message("deep-gemm", "1.1.0+ppu2.2.0"),
+                "apache-tvm-ffi": self.message("apache-tvm-ffi", "0.1.11"),
                 "transformers": self.message(
                     "transformers", "5.12.1", ["obsolete-runtime-helper>=1"]
                 ),
@@ -810,12 +813,117 @@ class TestPPUCIDevSailDependencies(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "Multiple wheels for blake3"):
             self.checker.missing_dev_sail(self.wheels, self.packages())
 
+    def test_tvm_ffi_is_not_collected_or_upgraded_from_offline_wheels(self):
+        self.write_wheel("blake3", "1.0.8")
+        self.write_wheel("apache-tvm-ffi", "0.1.16", ["new-ffi-helper"])
+        with patch.object(self.checker.subprocess, "run") as build:
+            self.checker.collect_dev_sail(self.wheels)
+        build.assert_not_called()
+        for upgrade_all in (False, True):
+            with self.subTest(upgrade_all=upgrade_all):
+                selected = self.checker.missing_dev_sail(
+                    self.wheels, self.packages(), upgrade_all=upgrade_all
+                )
+                self.assertNotIn("apache-tvm-ffi", selected)
+                self.assertNotIn("new-ffi-helper", selected)
+
+    def test_tvm_ffi_requires_the_pinned_runtime_version_without_replacement(self):
+        self.write_wheel("apache-tvm-ffi", "0.1.11")
+        for version in (None, "0.1.10", "0.1.16"):
+            for upgrade_all in (False, True):
+                with self.subTest(version=version, upgrade_all=upgrade_all):
+                    packages = self.packages()
+                    if version is None:
+                        packages.pop("apache-tvm-ffi")
+                    else:
+                        packages["apache-tvm-ffi"]["version"] = version
+                    with self.assertRaisesRegex(
+                        ValueError, "must preinstall apache-tvm-ffi==0.1.11"
+                    ):
+                        self.checker.missing_dev_sail(
+                            self.wheels, packages, upgrade_all=upgrade_all
+                        )
+
+    def test_tvm_ffi_snapshot_preserves_version_and_record(self):
+        before = {"apache-tvm-ffi": {"version": "0.1.11", "record": "preinstalled"}}
+        self.assertEqual(
+            self.checker.check_snapshots(before, before, {}, protected_only=True), 0
+        )
+        for after in (
+            {"apache-tvm-ffi": {"version": "0.1.16", "record": "upgraded"}},
+            {"apache-tvm-ffi": {"version": "0.1.11", "record": "reinstalled"}},
+            {},
+        ):
+            with self.subTest(after=after):
+                self.assertNotEqual(
+                    self.checker.check_snapshots(
+                        before, after, {}, protected_only=True
+                    ),
+                    0,
+                )
+        self.assertNotEqual(
+            self.checker.check_snapshots({}, before, {}, protected_only=True), 0
+        )
+        with self.assertRaisesRegex(ValueError, "platform or built packages"):
+            self.checker.check_snapshots(before, before, {"apache-tvm-ffi": "0.1.16"})
+
+    def test_pla_is_not_collected_or_selected_from_offline_wheels(self):
+        self.root_requirements.append('PLA; extra == "srt_sail"')
+        self.write_root()
+        self.write_wheel("blake3", "1.0.8")
+        self.write_wheel("pla", "0.6.2", ["unrelated-pypi-helper"])
+        self.installed["pla"] = self.message("pla", "1.1.0+vendor")
+        self.assertTrue(self.checker.is_platform_package("pla"))
+        with patch.object(self.checker.subprocess, "run") as build:
+            self.checker.collect_dev_sail(self.wheels)
+        build.assert_not_called()
+        for upgrade_all in (False, True):
+            with self.subTest(upgrade_all=upgrade_all):
+                selected = self.checker.missing_dev_sail(
+                    self.wheels, self.packages(), upgrade_all=upgrade_all
+                )
+                self.assertNotIn("pla", selected)
+                self.assertNotIn("unrelated-pypi-helper", selected)
+        self.installed.pop("pla")
+        with self.assertRaisesRegex(ValueError, "must preinstall pla"):
+            self.checker.missing_dev_sail(self.wheels, self.packages())
+
+    def test_pla_snapshots_reject_replacement_removal_and_addition(self):
+        vendor = {"version": "1.1.0+vendor", "record": "vendor"}
+        before = {"pla": vendor}
+        for protected_only in (False, True):
+            with self.subTest(protected_only=protected_only):
+                self.assertEqual(
+                    self.checker.check_snapshots(
+                        before, before, {}, protected_only=protected_only
+                    ),
+                    0,
+                )
+            for after in (
+                {"pla": {"version": "0.6.2", "record": "pypi"}},
+                {"pla": {**vendor, "record": "replaced"}},
+                {},
+            ):
+                with self.subTest(protected_only=protected_only, after=after):
+                    self.assertNotEqual(
+                        self.checker.check_snapshots(
+                            before, after, {}, protected_only=protected_only
+                        ),
+                        0,
+                    )
+            self.assertNotEqual(
+                self.checker.check_snapshots(
+                    {}, before, {}, protected_only=protected_only
+                ),
+                0,
+            )
+
     def test_platform_packages_cannot_be_added_even_through_dependency_metadata(self):
         self.write_wheel("blake3", "1.0.8", ["nvidia-cublas-cu13"])
         self.write_wheel("runtime-helper", "1.2.0")
         with self.assertRaisesRegex(ValueError, "must preinstall nvidia-cublas-cu13"):
             self.checker.missing_dev_sail(self.wheels, self.packages())
-        for name in ("torch", "nvidia-cublas-cu13", "torch-for-sail", "sglang"):
+        for name in ("torch", "nvidia-cublas-cu13", "torch-for-sail", "pla", "sglang"):
             with (
                 self.subTest(name=name),
                 self.assertRaisesRegex(ValueError, "platform or built packages"),

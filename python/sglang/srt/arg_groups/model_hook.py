@@ -1047,6 +1047,12 @@ def handle_mamba_radix_cache(server_args: Any, hf_config: Any):
         validate_mamba_no_buffer,
     )
 
+    if get_platform().is_sail:
+        from sglang.srt.arg_groups.platform_hook import _sail_fa3_qv_fallbacks
+
+        # Resolve SAIL's MLA decode fallback before choosing a page-1 strategy.
+        # The later attention compatibility slot repeats this idempotent pass.
+        run_post_process_pass(server_args, _sail_fa3_qv_fallbacks)
     run_post_process_pass(server_args, _mamba_radix_cache_resolution)
     view = resolved_view(server_args)
     if not view.uses_mamba_radix_cache:

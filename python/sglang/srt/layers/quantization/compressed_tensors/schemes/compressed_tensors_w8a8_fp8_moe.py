@@ -420,14 +420,20 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
             else:
                 moe_runner_backend = MoeRunnerBackend.TRITON
 
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.fp8 import (
+                create_compressed_fp8_runner,
+            )
+
+            if create_compressed_fp8_runner(
+                self, moe_runner_backend, moe_runner_config
+            ):
+                return
         if (
             moe_runner_backend.is_aiter()
             or moe_runner_backend.is_triton()
             or moe_runner_backend.is_flashinfer_trtllm()
             or moe_runner_backend.is_flashinfer_trtllm_routed()
-            # Only SAIL ships a DeepGEMM path for this scheme; elsewhere deep_gemm
-            # keeps falling through to the unhandled branch below.
-            or (_is_sail and moe_runner_backend.is_deep_gemm())
         ):
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
         elif not moe_runner_backend.is_lora():
@@ -443,10 +449,17 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
         layer: torch.nn.Module,
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
-
         x = dispatch_output.hidden_states
-
         moe_runner_config = self.moe_runner_config
+
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.quantization.fp8 import (
+                try_run_compressed_fp8_moe,
+            )
+
+            output = try_run_compressed_fp8_moe(self, layer, dispatch_output)
+            if output is not None:
+                return output
 
         if (
             _is_xpu
@@ -532,23 +545,7 @@ class CompressedTensorsW8A8Fp8MoE(CompressedTensorsMoEScheme):
                 quant_info = self.get_triton_quant_info(layer)
             return self.runner.run(dispatch_output, quant_info)
         else:
-            if self.runner.runner_backend.is_deep_gemm():
-                from sglang.srt.layers.moe.moe_runner.deep_gemm import (
-                    DeepGemmMoeQuantInfo,
-                )
-
-                quant_info = DeepGemmMoeQuantInfo(
-                    w13_weight=layer.w13_weight,
-                    w2_weight=layer.w2_weight,
-                    use_fp8=True,
-                    per_channel_quant=self.weight_quant.strategy
-                    == QuantizationStrategy.CHANNEL,
-                    w13_scale=layer.w13_weight_scale,
-                    w2_scale=layer.w2_weight_scale,
-                    block_shape=None,
-                )
-            else:
-                quant_info = self.get_triton_quant_info(layer)
+            quant_info = self.get_triton_quant_info(layer)
             return self.runner.run(dispatch_output, quant_info)
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:

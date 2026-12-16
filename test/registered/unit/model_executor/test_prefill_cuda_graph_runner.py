@@ -376,9 +376,12 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         mm_input_embeds = torch.randn(3, 8)
         forward_batch = _three_token_extend(runner, mm_input_embeds=mm_input_embeds)
 
-        static_batch, _ = runner.load_batch(forward_batch)
-
-        self.assertIs(static_batch.mm_input_embeds, mm_input_embeds)
+        for original_mode in (None, ForwardMode.IDLE, ForwardMode.DECODE):
+            with self.subTest(original_mode=original_mode):
+                forward_batch._original_forward_mode = original_mode
+                static_batch, _ = runner.load_batch(forward_batch)
+                self.assertIs(static_batch.mm_input_embeds, mm_input_embeds)
+                self.assertIs(static_batch._original_forward_mode, original_mode)
 
     def test_breakable_static_batch_carries_the_input_logprob_request(self):
         """A Breakable replay runs the logits processor on the static batch,

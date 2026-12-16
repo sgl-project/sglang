@@ -19,6 +19,7 @@ import msgspec
 
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.attention.linear.selection import (
+    LinearAttnFamily,
     LinearAttnLaunch,
     LinearAttnModelFacts,
     LinearAttnPlatformFacts,
@@ -205,12 +206,27 @@ def _resolve_one(
     platform: LinearAttnPlatformFacts,
 ) -> ModelExecutionConfig:
     from sglang.srt.configs.hybrid_arch import linear_state_dtype
+    from sglang.srt.runtime_context import get_platform
 
     facts = linear_attn_model_facts(
         model_config, state_dtype_of=lambda: linear_state_dtype(state_config)
     )
     if facts is None:
         return ModelExecutionConfig()
+    if facts.family is LinearAttnFamily.KDA and get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.attention.kda_backend import (
+            sail_pla_prefill_default,
+        )
+
+        # Resolve PLA per model without inheriting CUDA defaults or changing flags.
+        launch = msgspec.structs.replace(
+            launch,
+            prefill_backend=(
+                launch.prefill_backend
+                or sail_pla_prefill_default(model_config)
+                or launch.backend
+            ),
+        )
     backends = select_linear_attn_backends(
         launch=launch, model=facts, platform=platform
     )

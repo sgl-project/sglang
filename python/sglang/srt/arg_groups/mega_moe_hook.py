@@ -39,7 +39,11 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             "--enable-single-batch-overlap."
         )
     platform = get_platform()
-    if not (
+    if platform.is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import validate_mega_moe
+
+        validate_mega_moe(platform.device_sm)
+    elif not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip
     ):
@@ -86,6 +90,12 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
     if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
         return
     validate_flydsl_decode_capacity(server_args)
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import (
+            validate_mega_moe_token_budget_for_model as validate_sail_model_budget,
+        )
+
+        return validate_sail_model_budget(server_args, cfg)
     if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
         return
     model_config = model_config_of(server_args)
@@ -254,6 +264,12 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
         return
     if get_platform().is_hip:
         return
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import (
+            validate_mega_moe_token_budget as validate_sail_token_budget,
+        )
+
+        return validate_sail_token_budget(cfg, model_label)
 
     max_tokens_per_rank = (
         envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
@@ -294,6 +310,12 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
                 f"{decode_tokens} or lower --cuda-graph-max-bs / "
                 "--max-running-requests / --speculative-num-draft-tokens."
             )
+    validate_mega_moe_prefill_token_budget(cfg, model_label, max_tokens_per_rank)
+
+
+def validate_mega_moe_prefill_token_budget(
+    cfg, model_label: str, max_tokens_per_rank: int, *, include_prefill_max_tokens=False
+) -> None:
     if cfg.disaggregation_mode == "decode":
         # decode node will skip the check because decode bs is not relevant with --chunk-prefill-size
         return
@@ -313,13 +335,14 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     from sglang.srt.configs.model_config import KIMI_K3_ARCHS
 
     kimi = model_label in KIMI_K3_ARCHS
-    if kimi:
+    if kimi or include_prefill_max_tokens:
         prefill_tokens = max(prefill_tokens, getattr(cfg, "max_prefill_tokens", 0) or 0)
         graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
         if graph is not None and graph.backend != "disabled":
             prefill_tokens = max(
                 prefill_tokens, graph.max_bs or 0, max(graph.bs or [0])
             )
+    if kimi:
         # Kimi repacks its experts at load and has no non-mega fallback, so the
         # whole prefill forward must fit the MegaMoE workspace of the EP group.
         ep_capacity = max_tokens_per_rank * (cfg.ep_size or 1)
@@ -348,7 +371,9 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
             cfg.tp_size // cfg.attn_dp_size // cfg.attn_cp_size,
             1,
         )
-        local_chunked_prefill_size = cfg.chunked_prefill_size
+        local_chunked_prefill_size = (
+            prefill_tokens if include_prefill_max_tokens else cfg.chunked_prefill_size
+        )
     elif kimi and cfg.tp_size // cfg.attn_cp_size > 1:
         token_partition_size = cfg.tp_size // cfg.attn_cp_size
         token_partition_name = "attn_tp_size (SP-MoE rows)"

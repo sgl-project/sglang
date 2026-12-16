@@ -46,6 +46,8 @@ PLATFORM_PACKAGES = {
     "flash-attn-4",
     "flash-mla",
     "flashinfer-python",
+    "pla",
+    "apache-tvm-ffi",
 }
 
 
@@ -268,6 +270,14 @@ def collect_dev_sail(wheel_dir):
 
 def missing_dev_sail(wheel_dir, packages, *, upgrade_all=False):
     from packaging.version import Version
+
+    # Vendor TileLang's bundled TVM is incompatible with newer TVM-FFI.
+    tvm_ffi = packages.get("apache-tvm-ffi")
+    if tvm_ffi is None or Version(tvm_ffi["version"]) != Version("0.1.11"):
+        raise ValueError(
+            "Runtime image must preinstall apache-tvm-ffi==0.1.11; "
+            "update the runtime image instead of replacing it during CI."
+        )
 
     if upgrade_all:
         from packaging.utils import parse_wheel_filename

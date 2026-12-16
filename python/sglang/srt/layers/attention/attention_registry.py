@@ -119,15 +119,20 @@ def oot_linear_attention_backend_factory(backend_class_name):
 
 
 def _create_linear_attention_backend(runner, fallback):
-    factory = (
-        oot_linear_attention_backend_factory(
-            f"{fallback.__module__}.{fallback.__qualname__}"
-        )
-        or fallback
+    factory = oot_linear_attention_backend_factory(
+        f"{fallback.__module__}.{fallback.__qualname__}"
     )
+    if factory is None:
+        factory = fallback
+        if _is_sail:
+            from sglang.srt.hardware_backend.sail.attention.kda_backend import (
+                get_linear_attention_backend,
+            )
+
+            factory = get_linear_attention_backend(fallback)
     backend = factory(runner)
     if factory is not fallback:
-        logger.info("Using OOT linear attention backend: %s", type(backend).__name__)
+        logger.info("Using linear attention backend: %s", type(backend).__name__)
     return backend
 
 

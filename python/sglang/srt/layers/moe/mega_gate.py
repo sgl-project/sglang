@@ -17,10 +17,11 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
-from sglang.srt.utils import get_device_sm
+from sglang.srt.utils.device import get_device_sm, is_sail
 
 _device_sm = get_device_sm()
 
+_is_sail = is_sail()
 # Per-forward cache of the gate's row masks, installed by mega_gate_forward_scope.
 _ROW_MASKS_ATTR = "_mega_gate_row_masks"
 
@@ -32,9 +33,26 @@ class MegaGateRouting(NamedTuple):
     in_buffer: bool
 
 
+def _log_platform_fallback() -> None:
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_gate import log_fallback
+
+        log_fallback()
+
+
+def _mega_gate_platform_supported() -> bool:
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_gate import (
+            _sail_mega_gate_available,
+        )
+
+        return _sail_mega_gate_available()
+    return _device_sm // 10 == 10
+
+
 def mega_gate_supported(moe) -> bool:
     if (
-        _device_sm // 10 != 10
+        not _mega_gate_platform_supported()
         or moe.config.model_type != "deepseek_v41"
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
@@ -82,6 +100,12 @@ def mega_gate_supported(moe) -> bool:
 
 
 def should_use_mega_gate(moe, hidden_states: torch.Tensor, forward_batch) -> bool:
+    if _is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_gate import (
+            should_use_mega_gate as sail_should_use_mega_gate,
+        )
+
+        return sail_should_use_mega_gate(moe, hidden_states, forward_batch)
     if not envs.SGLANG_OPT_DEEPGEMM_MEGA_GATE.get() or forward_batch is None:
         return False
     # Prefill, decode and verify; draft extend keeps the regular router.
@@ -182,8 +206,10 @@ def run_mega_gate(
         "lp",
         "fake",
     ):
+        _log_platform_fallback()
         return None
     if moe.is_hash and input_ids is None:
+        _log_platform_fallback()
         return None
     num_tokens = hidden_states.shape[0]
     use_image = (
