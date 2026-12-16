@@ -177,6 +177,45 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
         handle_shared_experts_tp(server_args)
         self.assertEqual(resolution_result(server_args, "shared_experts_tp_size"), 4)
 
+    def test_deprecated_booleans_still_load_from_yaml_config(self):
+        """A deprecated boolean that still works on the command line must also
+        work as a `true` key in a YAML `--config` file, not raise "unsupported"."""
+        from sglang.srt.arg_groups.argparse_actions import DeprecatedStoreConstAction
+
+        throwaway = argparse.ArgumentParser()
+        throwaway.add_argument(
+            "--old",
+            action=DeprecatedStoreConstAction,
+            dest="backend",
+            const_value="disabled",
+            new_flag="--backend",
+        )
+        cases = (
+            (
+                self.parser,
+                "enable-shared-experts-attn-tp",
+                "enable_shared_experts_attn_tp",
+                True,
+            ),
+            (throwaway, "old", "backend", "disabled"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, "config.yaml")
+            for parser, key, dest, expected in cases:
+                with self.subTest(key=key):
+                    with open(config, "w") as handle:
+                        handle.write(f"{key}: true\n")
+                    argv = ConfigArgumentMerger(parser).merge_config_with_args(
+                        ["--config", config]
+                    )
+                    self.assertEqual(argv, [f"--{key}"])
+                    with self.assertLogs():
+                        args = parser.parse_args(
+                            argv
+                            + (["--model", "dummy"] if parser is self.parser else [])
+                        )
+                    self.assertEqual(getattr(args, dest), expected)
+
     def test_each_deprecation_shape_does_its_job(self):
         """Four `Deprecated*Action` shapes, on a throwaway parser.
 
