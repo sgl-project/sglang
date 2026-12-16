@@ -41,7 +41,7 @@ quantization/ FP8 rowwise producers fused into the GEMM input path
 attention/   sparse linear attention, gated delta-net
 routing/     diffusion-model MoE routing and expert selection
 layout/      pure data movement: USP/Ulysses relayout, varlen pack, causal pad
-conv/        convolutions in a library solver's accumulation order (MIOpen replicas)
+conv/        convolutions, including MIOpen replicas and Wan VAE Winograd Conv3D
 common/      platform predicates, non-Triton fallbacks, cached Triton launches (numerics: kernels/numerics.py)
 sites/       request-scoped mount policy — NOT kernels (see below)
 ext/         JIT C++/CUDA extensions (Hunyuan3D raster/inpaint) — NOT kernels
@@ -70,6 +70,10 @@ may also enable model-owned approximate paths such as Cache-DiT or a lower-preci
 decode. A plain fp32 single-pass norm fusion looks harmless and is not: on
 ERNIE-Image it moved the 50-step trajectory to PSNR 18.83 dB, which is what
 motivated the bit-exact rewrite.
+
+The Wan2.2/Cosmos3 Winograd Conv3D is approximate: only `quality="high"`
+can use it. See the [CLI reference](../../../../../docs/docs/sglang-diffusion/api/cli.mdx)
+for `--enable-vae-conv3d-winograd` and its hardware defaults.
 
 **Model/checkpoint-native.** Generic close-contract kernels, sparse operators,
 and FP8/NVFP4 producers can belong to the selected model or deployment path.
@@ -152,6 +156,8 @@ Several norms look interchangeable and are not. Start here.
 
 | Entry point | Backend | Contract | Applies to |
 |---|---|---|---|
+| `head_rmsnorm_fp32_bitexact` | Triton | ATen-ordered FP32 RMS, learned weight and FP32 output | Vidu S3 refiner Q/K, 128-wide token-major heads, before rotary embedding |
+| `rmsnorm_indexed_scale_bitexact` | Triton | ATen-ordered FP32 RMS and scale, BF16 round before residual | Vidu S3 refiner, 4096-wide rows with shared or per-token scale |
 | `rmsnorm_cast_before_weight_modulate_bitexact` | Triton | ATen-ordered FP32 reduction and exact BF16 modulation | MOSS-Image BSC, width 3072 |
 | `fuse_scale_shift_kernel` | Triton | close | contiguous BLC; scalar/row/token modulation plus causal-video `[B, F, 1, C]`, using a static capped power-of-two tile to avoid request-time autotuning |
 | `fused_rmsnorm_scale_shift_bitexact` | Triton | bit-exact vs flashinfer CuTe RMSNorm + aten modulate | bf16, contiguous rows, `H == 64 * threads_per_row` |
@@ -168,6 +174,7 @@ Several norms look interchangeable and are not. Start here.
 
 | Entry point | Backend | Contract | Applies to |
 |---|---|---|---|
+| `lingbot_vla_rmsnorm` | Triton | Torch 2.8 CUDA reduction and checkpoint-specific casts | LingBot-VLA-2.0 Base on NVIDIA CUDA, widths 128/768/2560, BF16/FP32 |
 | `rmsnorm_cast_before_weight_bitexact` | Triton / aten | FP32 reduction, BF16 round before learned scale | MOSS-Image token and head RMSNorm, SM120 Nomas VAE width-4096 token RMSNorm |
 | `rmsnorm_mean_square_bitexact` | Triton | ATen-ordered `x.float().square().mean(-1, keepdim=True)` | BF16 head-64/128 views or contiguous width 4096, at least 16 rows and fewer than 2^29 elements; Nomas DiT/VAE, verified against the live reference per reduction layout |
 | `triton_group_norm_silu` / `apply_group_norm_silu` | Triton | close | NCHW-contiguous, any channels-per-group, always applies SiLU |
@@ -175,6 +182,7 @@ Several norms look interchangeable and are not. Start here.
 | `wan_rmsnorm_silu` | Triton | close | dense `channels_last_3d` 5D (`stride(C) == 1`), Wan VAE channel-first RMSNorm + SiLU; `[ROWS, C]` tiles (~3 TB/s at C = 96); optional `conv_bias` folds the preceding conv's bias with aten `add_` arithmetic |
 | `channel_rmsnorm_finish_silu` | JIT CUDA | bit-exact: keeps the aten fp32 `norm(dim=1)` reduction and fuses the pointwise finish (`max(norm, 1e-12)`, divide, scale, gamma, `+0.0`) with SiLU | Qwen-Image 2.1 VAE, contiguous NCHW/NCDHW bf16, spatial `% 8 == 0` |
 | `channel_rmsnorm_silu_nhwc` | JIT CUDA | close (own fp32 reduction over C in a lane group sized from C; optional fused conv bias with aten rounding) | Qwen-Image 2.1 VAE under `quality=extra-high`/`high`; dense channels_last, even `C <= 2048` |
+| `pixel_norm_silu` | Triton | bit-exact: keeps the aten fp32 `mean(dim=1)` reduction and fuses the square, the pointwise finish (`+ eps`, `sqrt`, divide), SiLU and the cast to the conv dtype, writing straight into a channels_last destination | LTX video VAE (`PerChannelRMSNorm` + SiLU, no affine), bf16/fp16/fp32, dense channels_last_3d or contiguous NCDHW input |
 | `rmsnorm_scale` / `rmsnorm_tanh_residual` | Triton | bf16-native statistics | Z-Image (matches its own reference exactly), Ideogram 4 (gated) |
 | `zimage_qk_rmsnorm_native` | Triton | bit-exact | Z-Image per-head QK RMSNorm |
 | `aten_head_rmsnorm` | Triton | bit-exact vs ROCm aten `rms_norm` (`vectorized_layer_norm_kernel` fold order) | **ROCm only**; bf16 `[..., heads, 128]` views with packed heads (MiniMax-H3 QK norm), optionally fused with the bf16 NeoX `rotary_embedding` that follows |

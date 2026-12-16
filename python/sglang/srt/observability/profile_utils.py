@@ -21,7 +21,9 @@ from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.common import is_mlu
 
+_is_mlu = is_mlu()
 _is_npu = is_npu()
 if _is_npu:
     NPUTraceHandler.apply_patches("srt")
@@ -250,7 +252,11 @@ class _ProfilerBase(ABC):
                         record_shapes=record_shapes,
                     )
                 )
-        if ("CPU" in activities) or ("GPU" in activities):
+        if (
+            "CPU" in activities
+            or "GPU" in activities
+            or (current_platform.is_mlu() and "MLU" in activities)
+        ):
             inners.append(
                 _ProfilerTorch(
                     **kwargs,
@@ -324,6 +330,9 @@ class _ProfilerTorch(_ProfilerConcreteBase):
                 current_platform.get_torch_profiler_activity()
             )
 
+        if hasattr(torch.profiler.ProfilerActivity, "MLU"):
+            activity_map["MLU"] = torch.profiler.ProfilerActivity.MLU
+
         torchprof_activities = [
             activity_map[a] for a in self.activities if a in activity_map
         ]
@@ -375,9 +384,14 @@ class _ProfilerTorch(_ProfilerConcreteBase):
 
 class _ProfilerMemory(_ProfilerConcreteBase):
     def start(self):
-        torch.cuda.memory._record_memory_history(
-            max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
-        )
+        if _is_mlu:
+            torch.mlu.memory._record_memory_history(
+                max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
+            )
+        else:
+            torch.cuda.memory._record_memory_history(
+                max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
+            )
 
     def stop(self):
         Path(self.output_dir).mkdir(parents=True, exist_ok=True)
@@ -390,8 +404,12 @@ class _ProfilerMemory(_ProfilerConcreteBase):
             + self.output_suffix
             + ".pickle",
         )
-        torch.cuda.memory._dump_snapshot(memory_profile_path)
-        torch.cuda.memory._record_memory_history(enabled=None)
+        if _is_mlu:
+            torch.mlu.memory._dump_snapshot(memory_profile_path)
+            torch.mlu.memory._record_memory_history(enabled=None)
+        else:
+            torch.cuda.memory._dump_snapshot(memory_profile_path)
+            torch.cuda.memory._record_memory_history(enabled=None)
 
 
 class _ProfilerCudart(_ProfilerConcreteBase):

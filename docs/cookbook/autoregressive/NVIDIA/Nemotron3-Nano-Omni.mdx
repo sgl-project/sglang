@@ -2,6 +2,7 @@
 title: Nemotron 3 Nano Omni
 metatags:
     description: "Deploy NVIDIA Nemotron 3 Nano Omni multimodal MoE model with SGLang - text, image, video, and audio inputs with reasoning and tool calling."
+modalities: [text]
 ---
 
 import { Nemotron3NanoOmniDeployment } from '/src/snippets/autoregressive/nemotron3-nano-omni-deployment.jsx';

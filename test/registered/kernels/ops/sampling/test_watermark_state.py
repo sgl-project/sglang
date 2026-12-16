@@ -4,12 +4,19 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.srt.sampling.verify_accept import VerifyAccept
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.verify_accept import BlockAccept, TreeAccept
+from sglang.srt.sampling.verify_rows import VerifyRows
 from sglang.srt.sampling.watermarking.config import (
     normalize_watermark_request,
     parse_watermark_key,
 )
-from sglang.srt.sampling.watermarking.gumbel.adapter import GumbelEngine, GumbelRows
+from sglang.srt.sampling.watermarking.gumbel.adapter import (
+    GumbelEngine,
+    GumbelPrefill,
+    GumbelRows,
+    build_prefill,
+)
 from sglang.srt.sampling.watermarking.gumbel.detector import hash_context
 from sglang.srt.sampling.watermarking.gumbel.state import WatermarkState
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -24,6 +31,7 @@ register_amd_ci(
 
 _FEATURES = SimpleNamespace(
     watermark_key="0123456789abcdef",
+    watermark_context_window=2,
     watermark_default_enabled=True,
     watermark_enforce_all=False,
 )
@@ -64,30 +72,34 @@ def test_repeated_context_and_greedy_bypass():
         max_contexts_per_req=8,
         device=device,
     )
-    engine = GumbelEngine(state, _FEATURES)
+    engine = GumbelEngine(state)
     req_pool_indices = torch.tensor([0, 1], device=device, dtype=torch.int32)
     sampling_info = SimpleNamespace(
         temperatures=torch.ones((2, 1), device=device),
         top_ks=torch.tensor([64, 1], device=device, dtype=torch.int32),
         top_ps=torch.ones(2, device=device),
         min_ps=torch.zeros(2, device=device),
-        max_top_k=64,
+        facts=SamplingFacts(max_top_k=64),
         watermark=_server_rows(2, 2),
     )
 
-    def forward_batch(watermark_seed=None):
+    def forward_batch(prefill=None):
         return SimpleNamespace(
-            sampling_info=sampling_info,
+            sampling_info=SimpleNamespace(
+                **vars(sampling_info), watermark_prefill=prefill
+            ),
             req_pool_indices=req_pool_indices,
-            watermark_seed=watermark_seed,
         )
 
     first_logits = torch.zeros((2, 64), device=device)
-    step = engine.bind_sample(forward_batch(([[10, 11], [20, 21]], None))).apply(
+    seed = GumbelPrefill(
+        prompt_tails=[[10, 11], [20, 21]], histories=None, commit_rows=None
+    )
+    logprob_logits = engine.bind_sample(forward_batch(seed)).apply(
         first_logits, keep_logits=True
     )
 
-    assert torch.equal(step.logprob_logits, torch.zeros_like(first_logits))
+    assert torch.equal(logprob_logits, torch.zeros_like(first_logits))
     assert torch.isfinite(first_logits[0]).sum().item() == 1
     assert torch.equal(first_logits[1], torch.zeros(64, device=device))
     assert state.num_watermarked_contexts.tolist() == [1, 0]
@@ -119,7 +131,7 @@ def test_low_entropy_bypass_does_not_consume_context():
         top_ks=torch.tensor([2], device="cuda", dtype=torch.int32),
         top_ps=torch.ones(1, device="cuda"),
         min_ps=torch.zeros(1, device="cuda"),
-        max_top_k=2,
+        facts=SamplingFacts(max_top_k=2),
     )
 
     low_entropy_logits = torch.full((1, 64), -torch.inf, device="cuda")
@@ -158,19 +170,12 @@ def test_retracted_request_restores_context_history():
             ),
             top_k=64,
         ),
+        extend_is_final=True,
         get_fill_ids=lambda: [10, 11, 10, 11],
     )
-    forward_mode = SimpleNamespace(
-        is_extend_without_speculative=lambda: True,
-        is_mixed=lambda: False,
-    )
-    batch = SimpleNamespace(
-        forward_mode=forward_mode,
-        reqs=[request],
-        decoding_reqs=None,
-        sampling_info=SimpleNamespace(watermark=_server_rows(1, 2)),
-    )
-    prompt_tails, history = GumbelEngine(state, _FEATURES).seed_payload(batch)
+    prefill = build_prefill(_server_rows(1, 2), [request], 1, features=_FEATURES)
+    prompt_tails, history = prefill.prompt_tails, prefill.histories
+    assert prefill.commit_rows is None
     assert history is not None
     expected_hashes = {
         hash_context([10, 11]),
@@ -185,13 +190,105 @@ def test_retracted_request_restores_context_history():
         top_ks=torch.tensor([64], device=device, dtype=torch.int32),
         top_ps=torch.ones(1, device=device),
         min_ps=torch.zeros(1, device=device),
-        max_top_k=64,
+        facts=SamplingFacts(max_top_k=64),
     )
     logits = torch.zeros((1, 64), device=device)
     _force(state, logits, req_pool_indices, sampling_info, _server_rows(1, 2))
 
     assert torch.equal(logits, torch.zeros_like(logits))
     assert state.num_watermarked_contexts[1].item() == 2
+
+
+def _gumbel_state(state, slot):
+    """The slot's state, its recorded contexts cut at their count."""
+    count = state.num_watermarked_contexts[slot].item()
+    return (
+        state.token_ids[slot].tolist(),
+        state.lengths[slot].item(),
+        state.write_positions[slot].item(),
+        state.watermarked_context_hashes[slot, :count].tolist(),
+    )
+
+
+def test_chunked_prefill_state_equals_a_single_seed_from_the_prompt():
+    """A chunked prefill, with a decode row beside it, leaves the state that
+    seeding once from the whole prompt and committing the first token does."""
+    device = "cuda"
+    states = [
+        WatermarkState(
+            max_num_reqs=2, context_window=2, max_contexts_per_req=8, device=device
+        )
+        for _ in range(2)
+    ]
+    for state in states:
+        # Slot 0 holds a finished request's state; slot 1 decodes.
+        state.init_from_prompt(
+            torch.tensor([0, 1], device=device), [[30, 31], [20, 21]]
+        )
+    state, reference = states
+    engine = GumbelEngine(state)
+    rows = _server_rows(2, 2)
+    sampling_info = dict(
+        temperatures=torch.ones((2, 1), device=device),
+        top_ks=torch.tensor([64, 64], device=device, dtype=torch.int32),
+        top_ps=torch.ones(2, device=device),
+        min_ps=torch.zeros(2, device=device),
+        facts=SamplingFacts(max_top_k=64),
+        watermark=rows,
+    )
+    prefilling = SimpleNamespace(
+        retracted_stain=False, get_fill_ids=lambda: [10, 11, 12, 13]
+    )
+    req_pool_indices = torch.tensor([0, 1], device=device, dtype=torch.int32)
+    torch.manual_seed(0)
+    logits = torch.randn((2, 2, 64), device=device)
+    token_ids = torch.tensor([[7, 8], [9, 10]], device=device, dtype=torch.int32)
+
+    def step(i, extend_is_final):
+        prefilling.extend_is_final = extend_is_final
+        prefill = build_prefill(
+            rows, [prefilling, SimpleNamespace()], 1, features=_FEATURES
+        )
+        sample = engine.bind_sample(
+            SimpleNamespace(
+                sampling_info=SimpleNamespace(
+                    **sampling_info, watermark_prefill=prefill
+                ),
+                req_pool_indices=req_pool_indices,
+            )
+        )
+        sample.apply(logits[i].clone(), keep_logits=False)
+        sample.commit(token_ids[i])
+
+    before = _gumbel_state(state, 0)
+    step(0, False)  # a non-final chunk: row 0 drops its token
+    assert _gumbel_state(state, 0)[:3] == before[:3]
+    step(1, True)
+
+    # The reference: row 1 decodes alone, then row 0 seeds once from its prompt.
+    one_row = {
+        name: value[1:] if isinstance(value, torch.Tensor) else value
+        for name, value in sampling_info.items()
+    }
+    _force(
+        reference,
+        logits[0, 1:].clone(),
+        req_pool_indices[1:],
+        SimpleNamespace(**one_row),
+        _server_rows(1, 2),
+    )
+    reference.append(req_pool_indices[1:], token_ids[0, 1:])
+    reference.init_from_prompt(req_pool_indices[:1], [[12, 13]])
+    _force(
+        reference,
+        logits[1].clone(),
+        req_pool_indices,
+        SimpleNamespace(**sampling_info),
+        rows,
+    )
+    reference.append(req_pool_indices, token_ids[1])
+    for slot in (0, 1):
+        assert _gumbel_state(state, slot) == _gumbel_state(reference, slot)
 
 
 def test_speculative_record_stops_at_context_capacity():
@@ -263,7 +360,7 @@ def test_speculative_tree_paths_match_tensor_reference():
         top_ks=torch.tensor([20, 31], dtype=torch.int32, device="cuda"),
         top_ps=torch.tensor([0.95, 0.8], device="cuda"),
         min_ps=torch.tensor([0.0, 0.05], device="cuda"),
-        max_top_k=31,
+        facts=SamplingFacts(max_top_k=31),
     )
     keys = torch.tensor(
         [0x0123456789ABCDEF, 0x1111222233334444],
@@ -322,15 +419,20 @@ def test_speculative_tree_paths_match_tensor_reference():
         enabled=watermark_enabled,
         candidates_host=[True, True],
     )
-    verify = GumbelEngine(states[2], _FEATURES).bind_verify(rows, full_mask=True)
-    verify_logits, _ = verify.apply(
+    verify = GumbelEngine(states[2]).bind_verify(rows)
+    verify_logits = verify.apply(
         logits,
         sampling_info=sampling_info,
         req_pool_indices=req_pool_indices,
-        draft_tokens=draft_tokens,
-        positions=positions,
-        draft_token_num=draft_token_num,
-        custom_mask=custom_mask,
+        verify_rows=VerifyRows(
+            draft_tokens=draft_tokens.view(2, draft_token_num),
+            positions=positions,
+            # The tree of `tree_rows`: 0 -> 1 -> 3 and 0 -> 2.
+            next_child=torch.tensor([[1, 3, -1, -1]] * 2, device="cuda"),
+            next_sibling=torch.tensor([[-1, 2, -1, -1]] * 2, device="cuda"),
+            custom_mask=custom_mask,
+            full_mask=True,
+        ),
         keep_logits=True,
     )
     assert torch.equal(verify_logits, reference_logits)
@@ -342,7 +444,7 @@ def test_speculative_tree_paths_match_tensor_reference():
     )
     accept_lens = torch.tensor([3, 2], dtype=torch.int32, device="cuda")
     verify.commit(
-        VerifyAccept(
+        TreeAccept(
             tokens=draft_tokens, accept_lens=accept_lens, accept_index=accept_index
         )
     )
@@ -376,10 +478,7 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
         top_ks=torch.tensor([vocab_size], dtype=torch.int32, device="cuda"),
         top_ps=torch.ones(1, device="cuda"),
         min_ps=torch.zeros(1, device="cuda"),
-        max_top_k=vocab_size,
-        need_top_k_sampling=False,
-        need_top_p_sampling=False,
-        need_min_p_sampling=False,
+        facts=SamplingFacts(max_top_k=vocab_size),
     )
     states = [
         WatermarkState(
@@ -413,16 +512,15 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
         dtype=torch.int64,
         device="cuda",
     )
-    engine = GumbelEngine(state, _FEATURES)
-    verify = engine.bind_verify(rows, full_mask=False)
-    target_logits, _ = verify.apply(
+    engine = GumbelEngine(state)
+    verify = engine.bind_verify(rows)
+    target_logits = verify.apply(
         logits.clone(),
         sampling_info=sampling_info,
         req_pool_indices=req_pool_indices,
-        draft_tokens=chain_tokens,
-        positions=torch.arange(4, device="cuda").view(1, 4),
-        draft_token_num=4,
-        custom_mask=None,
+        verify_rows=VerifyRows.block(
+            chain_tokens, positions=torch.arange(4, device="cuda").view(1, 4)
+        ),
         keep_logits=False,
     )
     draft_probs = torch.softmax(
@@ -448,11 +546,14 @@ def test_dspark_chain_commits_non_speculative_contexts(block_verification):
 
     accept_lens = torch.tensor([2], dtype=torch.int32, device="cuda")
     verify.commit(
-        VerifyAccept(
+        BlockAccept(
+            num_correct_drafts=correct_len,
+            bonus_tokens=bonus,
+            accept_lens=accept_lens,
             tokens=torch.tensor(
                 [[forced[0], forced[1], 0, 0]], dtype=torch.int64, device="cuda"
             ),
-            accept_lens=accept_lens,
+            new_seq_lens=2 + accept_lens,
         )
     )
     assert torch.equal(
@@ -474,7 +575,7 @@ def test_chain_commit_matches_explicit_accept_index():
         top_ks=torch.tensor([64, 64], dtype=torch.int32, device="cuda"),
         top_ps=torch.ones(2, device="cuda"),
         min_ps=torch.zeros(2, device="cuda"),
-        max_top_k=64,
+        facts=SamplingFacts(max_top_k=64),
     )
     draft_tokens = torch.tensor(
         [[30, 31, 32, 33], [40, 41, 42, 43]], dtype=torch.int64, device="cuda"
@@ -496,24 +597,32 @@ def test_chain_commit_matches_explicit_accept_index():
             max_num_reqs=3, context_window=2, max_contexts_per_req=8, device="cuda"
         )
         state.init_from_prompt(req_pool_indices, [[10, 11], [20, 21]])
-        verify = GumbelEngine(state, _FEATURES).bind_verify(rows, full_mask=False)
+        verify = GumbelEngine(state).bind_verify(rows)
         verify.apply(
             logits.clone(),
             sampling_info=sampling_info,
             req_pool_indices=req_pool_indices,
-            draft_tokens=draft_tokens,
-            positions=torch.arange(2, 6, device="cuda").repeat(2, 1),
-            draft_token_num=draft_token_num,
-            custom_mask=None,
+            verify_rows=VerifyRows.block(
+                draft_tokens, positions=torch.arange(2, 6, device="cuda").repeat(2, 1)
+            ),
             keep_logits=False,
         )
-        verify.commit(
-            VerifyAccept(
-                tokens=draft_tokens if accept_index is None else draft_tokens.view(-1),
-                accept_lens=torch.tensor([3, 2], dtype=torch.int32, device="cuda"),
+        accept_lens = torch.tensor([3, 2], dtype=torch.int32, device="cuda")
+        if accept_index is None:
+            accept = BlockAccept(
+                num_correct_drafts=accept_lens - 1,
+                bonus_tokens=torch.tensor([32, 41], device="cuda"),
+                accept_lens=accept_lens,
+                tokens=draft_tokens,
+                new_seq_lens=2 + accept_lens,
+            )
+        else:
+            accept = TreeAccept(
+                tokens=draft_tokens.view(-1),
+                accept_lens=accept_lens,
                 accept_index=accept_index,
             )
-        )
+        verify.commit(accept)
         states.append(state)
 
     for chain, indexed in zip(

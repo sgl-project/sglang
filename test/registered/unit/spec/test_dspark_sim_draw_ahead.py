@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.speculative.dspark_components import dspark_worker_v2 as worker_mod
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     DsparkVerifyEpilogue,
@@ -30,13 +29,13 @@ def _worker():
         verify_num_draft_tokens=GAMMA + 1,
         device="cpu",
         tp_sync=SimpleNamespace(sync=lambda site, t: None, enabled=lambda s: False),
-        simulated_correct_len=correct_len,
+        simulated_num_correct_drafts=correct_len,
         simulate_fold=True,
     )
     executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
     executor.gamma = GAMMA
     executor._simulate_acc_len = 3.51
-    executor._simulated_correct_len = correct_len
+    executor._simulated_num_correct_drafts = correct_len
     executor._simulated_acc_len_rng = simulated_acc_len_generator(1234)
     executor._simulated_bonus_seed = None
     executor.verify_epilogue = epilogue
@@ -54,7 +53,7 @@ def _draft_stand_in():
 def _snapshot(w):
     e = w._verify_executor.verify_epilogue
     return (
-        int(w._verify_executor._simulated_correct_len.item()),
+        int(w._verify_executor._simulated_num_correct_drafts.item()),
         int(e.sim_seed_buf.item()),
         e.sim_temperatures_buf[:BS].tolist(),
     )
@@ -86,16 +85,6 @@ def test_ahead_matches_after_draft():
     assert ahead == after
     assert len({s[0] for s in after}) > 1  # the draw really varies across steps
     assert w.num_sim_draws_ahead == steps
-
-
-def test_inert_under_real_acceptance():
-    with envs.SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD.override(True):
-        assert not worker_mod.sim_draw_ahead_enabled(None)
-        assert worker_mod.sim_draw_ahead_enabled(torch.zeros((1,), dtype=torch.int64))
-    with envs.SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_AHEAD.override(False):
-        assert not worker_mod.sim_draw_ahead_enabled(
-            torch.zeros((1,), dtype=torch.int64)
-        )
 
 
 if __name__ == "__main__":

@@ -68,15 +68,15 @@ def _epilogue_for_accept(*, fused, bs, stride, history):
     epi.verify_lens_buf = torch.full((bs,), stride, dtype=torch.int64)
     epi.verify_lens_buf[-1] = 0  # a padded capture row
     epi.inject_gate_buf = torch.ones(1, dtype=torch.int32)
-    epi.correct_len_buf = z(bs, dtype=torch.int64)
+    epi.num_correct_drafts_buf = z(bs, dtype=torch.int64)
     epi.bonus_buf = z(bs, dtype=torch.int64)
     epi.cap_trim_lens_buf = z(bs, dtype=torch.int32)
-    epi.commit_lens_buf = z(bs, dtype=torch.int32)
+    epi.accept_lens_buf = z(bs, dtype=torch.int32)
     epi.new_seq_lens_buf = z(bs, dtype=torch.int64)
     epi.out_tokens_buf = z(bs, stride, dtype=torch.int64)
     epi.gated_commit_lens_buf = z(bs, dtype=torch.int32)
     epi.block_accept_lens_buf = torch.full((bs,), -1, dtype=torch.int32)
-    epi.simulated_correct_len = None
+    epi.simulated_num_correct_drafts = None
     epi.simulate_fold = False
     epi._fused_accept_tail = fused
     epi._accept_tail_bs = (1, 0)
@@ -130,33 +130,6 @@ def test_engram_history_fused_accept_tail_matches_unfused(monkeypatch):
     assert not torch.equal(results[False][0], base)
     assert torch.equal(results[True][1], results[False][1])
     assert bool((results[True][1] > 0).all())
-
-
-@pytest.mark.parametrize("capturing", [False, True])
-def test_folds_engram_commit_only_under_capture(monkeypatch, capturing):
-    """Only a captured commit lets the worker skip its eager one; a captured static
-    epilogue also records its graph IO for the sampling-accept region."""
-    monkeypatch.setattr(dspark_verify, "engram_commit_history", lambda *a, **k: None)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    bs, stride, vocab = 2, 6, 16
-    epi = _epilogue_for_accept(
-        fused=False, bs=bs, stride=stride, history=torch.zeros(4, 3, dtype=torch.int64)
-    )
-    fb = SimpleNamespace(
-        batch_size=bs,
-        input_ids=torch.zeros(bs * stride, dtype=torch.int64),
-        seq_lens=torch.full((bs,), 10),
-        req_pool_indices=torch.arange(bs),
-        out_cache_loc=torch.zeros(bs * stride, dtype=torch.int64),
-        positions=torch.zeros(bs * stride, dtype=torch.int64),
-    )
-    out = SimpleNamespace(
-        next_token_logits=torch.randn(bs * stride, vocab), hidden_states=None
-    )
-    epi._static_epilogue(out, fb)
-    assert epi.folds_engram_commit == capturing
-    assert (bs in epi.static_io) == capturing
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 title: IQuest-Q1
 description: "Deploy IQuest-Q1 with SGLang — BF16 recipes for the 320B Mixture-of-Experts model on 8× NVIDIA H200, with optional MTP speculative decoding."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

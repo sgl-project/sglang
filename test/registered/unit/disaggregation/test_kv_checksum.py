@@ -1,19 +1,31 @@
 """Tests for KV checksum integration in PD disaggregation."""
 
+import ctypes
 import random
+import re
 import unittest
 import zlib
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 
+from sglang.kernels.ops.memory.adler32 import (
+    _check_item_args,
+    adler32_items_checksum,
+    adler32_strided_checksum,
+)
+from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.checksum import (
     KvChecksumComputer,
+    _ItemTable,
+    _pieces,
     _state_indices,
     is_health_check_req,
     page_indices_for_request,
+    state_indices_for_request,
 )
 from sglang.srt.disaggregation.decode import (
     DecodeTransferQueue,
@@ -27,10 +39,17 @@ from sglang.srt.managers.scheduler_components.request_list import (
     KeyedReqList,
     ListKind,
 )
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
+from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.runtime_context import get_context, reset_context
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.scheduler_test_utils import FakeReq, release_only_retirer
+from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
@@ -147,7 +166,7 @@ class TestKvChecksumComputerConfig(unittest.TestCase):
         self.assertEqual(computer._state_data_ptrs, [55, 66, 77])
         self.assertEqual(computer._state_item_lens, [88, 99, 111])
 
-    def test_leaves_out_the_dflash_draft_kv_ring(self):
+    def test_leaves_out_the_dflash_draft_kv_ring_and_corrector_window(self):
         kv_args = SimpleNamespace(
             kv_data_ptrs=[11],
             kv_item_lens=[33],
@@ -165,6 +184,19 @@ class TestKvChecksumComputerConfig(unittest.TestCase):
         kv_args.state_item_lens = [[88, 99], [4]]
         computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
         self.assertEqual(computer._state_data_ptrs, [55, 66, 79])
+
+        kv_args.state_types = [
+            StateType.MAMBA,
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.DRAFT_RING,
+            StateType.REQUEST_ROW,
+        ]
+        kv_args.state_data_ptrs = [[55, 66], [70], [71], [77, 78], [79]]
+        kv_args.state_item_lens = [[88, 99], [512], [4], [111, 112], [4]]
+        computer = KvChecksumComputer.for_kv_args(kv_args, torch.device("cpu"))
+        self.assertEqual(computer._state_data_ptrs, [55, 66])
+        self.assertEqual(computer._state_entry_sizes, [2])
 
 
 class TestKvChecksumStateIndices(unittest.TestCase):
@@ -320,6 +352,524 @@ class TestKvChecksumComputer(unittest.TestCase):
         self.assertEqual(value, expected)
 
 
+_ROWS = 64
+
+
+class _Launched(Exception):
+    """Stands in for the kernel module a valid input reaches."""
+
+
+def _fake_on(mode: FakeTensorMode, tensor: torch.Tensor, device: str) -> FakeTensor:
+    """A fake of ``tensor``'s shape and type that reports ``device``, so device checks run on the CPU."""
+    # Making a fake on a CUDA device also touches that real device on some torch
+    # versions, and this host need not have it: the check reads only attributes.
+    with patch("torch._subclasses.fake_tensor.init_gpu_context"):
+        return FakeTensor(
+            mode, torch.empty_like(tensor, device="meta"), torch.device(device)
+        )
+
+
+class TestAdler32ItemsChecksumInputs(unittest.TestCase):
+    """The items entry point refuses inputs its kernel would misread, before any launch, on the CPU."""
+
+    def test_refuses_each_input_its_kernel_would_misread(self):
+        ptrs = torch.arange(4, dtype=torch.int64)
+        lens = torch.ones(4, dtype=torch.int32)
+        fakes = FakeTensorMode()
+        for case, args, text in [
+            # A stride-2 slice of item pointers hashes other rows' bytes.
+            (
+                "a stride-2 slice of pointers",
+                (torch.arange(8, dtype=torch.int64)[::2], lens),
+                "ptrs must be 1-D and contiguous, got a non-contiguous 1-D tensor",
+            ),
+            (
+                "a stride-2 slice of lengths",
+                (ptrs, torch.ones(8, dtype=torch.int32)[::2]),
+                "lens must be 1-D and contiguous",
+            ),
+            (
+                "2-D pointers",
+                (ptrs.view(2, 2), lens),
+                "ptrs must be 1-D and contiguous, got a 2-D tensor",
+            ),
+            ("2-D lengths", (ptrs, lens.view(2, 2)), "lens must be 1-D and contiguous"),
+            (
+                "a 0-D pointer",
+                (ptrs[0], lens[:1]),
+                "ptrs must be 1-D and contiguous, got a 0-D tensor",
+            ),
+            # A strided nested tensor has no sizes or strides to read.
+            (
+                "nested pointers",
+                (
+                    torch.nested.nested_tensor(
+                        [ptrs[:2], ptrs[2:3]], layout=torch.strided
+                    ),
+                    lens[:3],
+                ),
+                "ptrs must be 1-D and contiguous, got a 2-D tensor",
+            ),
+            (
+                "sparse pointers",
+                (ptrs.to_sparse(), lens),
+                "ptrs must be a strided tensor, got torch.sparse_coo",
+            ),
+            (
+                "int32 pointers",
+                (ptrs.to(torch.int32), lens),
+                "ptrs must be torch.int64",
+            ),
+            ("int64 lengths", (ptrs, lens.to(torch.int64)), "lens must be torch.int32"),
+            # A lazily negated view hands the kernel its stored, negated values.
+            (
+                "lazily negated pointers",
+                (torch._neg_view(-ptrs), lens),
+                "ptrs must not be a lazily negated view",
+            ),
+            (
+                "lazily negated lengths",
+                (ptrs, torch._neg_view(-lens)),
+                "lens must not be a lazily negated view",
+            ),
+            ("unequal lengths", (ptrs, lens[:3]), "equal lengths, got 4 and 3"),
+            ("an extra length", (ptrs[:3], lens), "equal lengths, got 3 and 4"),
+            ("two devices", (ptrs, lens.to("meta")), "on one device, got cpu and meta"),
+            (
+                "two CUDA devices",
+                (_fake_on(fakes, ptrs, "cuda:0"), _fake_on(fakes, lens, "cuda:1")),
+                "on one device, got cuda:0 and cuda:1",
+            ),
+            ("a host pair", (ptrs, lens), "on a CUDA device, got cpu"),
+            (
+                "a meta pair",
+                (ptrs.to("meta"), lens.to("meta")),
+                "on a CUDA device, got meta",
+            ),
+            (
+                "an empty input of the wrong type",
+                (ptrs[:0].to(torch.int32), lens[:0]),
+                "ptrs must be torch.int64",
+            ),
+        ]:
+            with (
+                self.subTest(case),
+                patch("sglang.kernels.ops.memory.adler32._jit_adler32_module") as jit,
+            ):
+                with self.assertRaisesRegex(ValueError, re.escape(text)):
+                    adler32_items_checksum(*args)
+                jit.assert_not_called()
+
+    def test_an_empty_input_of_the_right_types_hashes_to_one_with_no_launch(self):
+        with patch("sglang.kernels.ops.memory.adler32._jit_adler32_module") as jit:
+            self.assertEqual(
+                adler32_items_checksum(
+                    torch.empty(0, dtype=torch.int64), torch.empty(0, dtype=torch.int32)
+                ),
+                1,
+            )
+        jit.assert_not_called()
+
+    def test_a_pair_on_one_cuda_device_reaches_the_kernel_module(self):
+        fakes = FakeTensorMode()
+        ptrs = _fake_on(fakes, torch.empty(2, dtype=torch.int64), "cuda:0")
+        lens = _fake_on(fakes, torch.empty(2, dtype=torch.int32), "cuda:0")
+        with patch(
+            "sglang.kernels.ops.memory.adler32._jit_adler32_module",
+            side_effect=_Launched,
+        ) as jit:
+            with self.assertRaises(_Launched):
+                adler32_items_checksum(ptrs, lens)
+        jit.assert_called_once_with()
+
+    def test_the_strided_entry_hands_2_d_and_0_d_indices_over_in_flattened_order(self):
+        with patch(
+            "sglang.kernels.ops.memory.adler32.adler32_items_checksum", return_value=7
+        ) as items:
+            index = torch.arange(4).view(2, 2)
+            # A one-element 0-D index hands over its one item.
+            scalar = torch.tensor(3)
+            self.assertEqual(
+                adler32_strided_checksum([0x1000, 0x8000], [64, 32], [index, scalar]),
+                7,
+            )
+        ((ptrs, lens),) = [call.args for call in items.call_args_list]
+        self.assertEqual(
+            ptrs.tolist(), [0x1000 + 64 * row for row in range(4)] + [0x8000 + 32 * 3]
+        )
+        self.assertEqual(lens.tolist(), [64] * 4 + [32])
+
+    def test_an_item_tables_items_pass_the_check(self):
+        table = _ItemTable([0x1000, 0x2000], [64, 128], torch.device("cpu"))
+        _check_item_args(*table.items(torch.tensor([3, 0, 2])))
+
+
+class TestKvChecksumItemTables(unittest.TestCase):
+    """The item tables a CUDA computer reads its buffers through, in byte order."""
+
+    def test_piece_counts(self):
+        self.assertEqual(_pieces(34816), 17)
+        self.assertEqual(_pieces(32768), 16)
+        self.assertEqual(
+            [_pieces(n) for n in (8192, 6144, 4096, 2048, 48, 40, 4100)],
+            [4, 3, 2, 1, 1, 1, 1],
+        )
+        # Two 2056-byte pieces would be 8-byte aligned only: the item stays whole.
+        self.assertEqual(_pieces(4112), 1)
+        # A piece count divides the item: 17, 2 and 3 pieces would leave a remainder.
+        self.assertEqual(_pieces(34832), 7)
+        self.assertEqual([_pieces(4097), _pieces(6145)], [1, 1])
+
+    def test_a_table_reads_each_buffer_in_byte_order_with_empty_padding(self):
+        # A narrower buffer before a wider one: the table is as wide as the widest.
+        table = _ItemTable([1000, 900000], [4096, 8192], torch.device("cpu"))
+        ptrs, lens = table.items(torch.tensor([5, 2]))
+        # Two 2 KiB pieces of each 4 KiB item, then two empty; four of each 8 KiB item.
+        self.assertEqual(
+            ptrs.tolist(),
+            [
+                p
+                for row in (5, 2)
+                for p in (
+                    1000 + row * 4096,
+                    1000 + row * 4096 + 2048,
+                    1000 + row * 4096,
+                    1000 + row * 4096,
+                )
+            ]
+            + [
+                900000 + row * 8192 + piece * 2048
+                for row in (5, 2)
+                for piece in range(4)
+            ],
+        )
+        self.assertEqual(lens.tolist(), [2048, 2048, 0, 0] * 2 + [2048] * 8)
+
+    def test_a_draft_pool_beside_the_target_keeps_its_pieces(self):
+        # A separate draft KV pool's buffers join the target's in the KV group.
+        lens = [34816, 34816, 32768, 32768]
+        table = _ItemTable([0, 10**9, 2 * 10**9, 3 * 10**9], lens, torch.device("cpu"))
+        _, piece_lens = table.items(torch.tensor([3]))
+        rows = piece_lens.view(len(lens), 17).tolist()
+        self.assertEqual(rows[:2], [[2048] * 17] * 2)
+        self.assertEqual(rows[2:], [[2048] * 16 + [0]] * 2)
+        self.assertEqual([sum(r) for r in rows], lens)
+
+    def test_an_int32_index_gives_the_exact_pointer_past_2_31(self):
+        ptrs, _ = _ItemTable([0], [8192], torch.device("cpu")).items(
+            torch.tensor([300000], dtype=torch.int32)
+        )
+        self.assertEqual(int(ptrs[0]), 300000 * 8192)
+        self.assertGreater(int(ptrs[0]), 2**31)
+
+    def test_a_2d_index_reads_as_its_flattened_rows(self):
+        table = _ItemTable([1000, 900000], [4096, 8192], torch.device("cpu"))
+        flat = table.items(torch.tensor([5, 2]))
+        for got, want in zip(table.items(torch.tensor([[5], [2]])), flat):
+            self.assertEqual(got.tolist(), want.tolist())
+
+    def test_tables_only_on_a_device_torch_can_use_as_cuda(self):
+        def build(device, cuda_available):
+            with patch("torch.cuda.is_available", return_value=cuda_available):
+                return KvChecksumComputer(
+                    device, kv_data_ptrs=[11], kv_item_lens=[8192]
+                )
+
+        self.assertIsNone(build(torch.device("cpu"), True)._tables)
+        self.assertIsNone(build(torch.device("meta"), True)._tables)
+        # An NPU engine: handed cuda:N, with CUDA unavailable after init_npu_backend.
+        self.assertIsNone(build(torch.device("cuda:0"), False)._tables)
+
+
+def _host_digest(items) -> int:
+    """zlib's Adler-32 over the bytes at each (pointer, length) item, in order."""
+    return zlib.adler32(b"".join(ctypes.string_at(ptr, n) for ptr, n in items))
+
+
+class _HostTable(_ItemTable):
+    """An item table built on the host for any device."""
+
+    def __init__(self, ptrs, item_lens, device):
+        super().__init__(ptrs, item_lens, torch.device("cpu"))
+
+
+class _OnCuda(torch.Tensor):
+    """Host indices that report the CUDA device the table path takes."""
+
+    @property
+    def device(self):
+        return torch.device("cuda")
+
+
+class TestKvChecksumComputerOnTheHost(unittest.TestCase):
+    """KvChecksumComputer's own table path over host tables, its kernel call recorded."""
+
+    def setUp(self) -> None:
+        self.gen = torch.Generator().manual_seed(20261130)
+
+    def _buffers(self, item_lens):
+        return [
+            torch.randint(0, 256, (_ROWS * n,), dtype=torch.uint8, generator=self.gen)
+            for n in item_lens
+        ]
+
+    def _computer(self, kv, kv_lens, state_data_ptrs, state_item_lens):
+        with (
+            patch("torch.cuda.is_available", return_value=True),
+            patch("sglang.srt.disaggregation.checksum._ItemTable", _HostTable),
+        ):
+            return KvChecksumComputer(
+                torch.device("cuda"),
+                kv_data_ptrs=[t.data_ptr() for t in kv],
+                kv_item_lens=kv_lens,
+                state_data_ptrs=state_data_ptrs,
+                state_item_lens=state_item_lens,
+            )
+
+    def _digest(self, computer, pages, states):
+        """The host digest of the items compute hands the items kernel."""
+        calls = []
+
+        def record(ptrs, lens):
+            plain = [x.as_subclass(torch.Tensor).tolist() for x in (ptrs, lens)]
+            calls.append(list(zip(*plain)))
+            return 0
+
+        if isinstance(states, list):
+            states = [s.as_subclass(_OnCuda) for s in states]
+        with (
+            patch(
+                "sglang.kernels.ops.memory.adler32.adler32_items_checksum",
+                side_effect=record,
+            ),
+            patch(
+                "sglang.kernels.ops.memory.adler32.adler32_strided_checksum",
+                side_effect=AssertionError("the per-buffer path ran"),
+            ),
+            patch("sglang.srt.disaggregation.checksum._ItemTable", _HostTable),
+        ):
+            computer.compute(pages.as_subclass(_OnCuda), states)
+        (items,) = calls
+        return _host_digest(items)
+
+    def test_each_state_entry_reads_its_own_buffers_at_its_own_rows(self):
+        kv_lens, entry_lens = [8192, 48], [[4100], [2048, 6144]]
+        kv = self._buffers(kv_lens)
+        entries = [self._buffers(lens) for lens in entry_lens]
+        computer = self._computer(
+            kv,
+            kv_lens,
+            [[t.data_ptr() for t in entry] for entry in entries],
+            entry_lens,
+        )
+        pages, rows = (
+            torch.tensor([9, 2, 63]),
+            [torch.tensor([5, 1]), torch.tensor([7])],
+        )
+        expected = _ref_strided_adler32(
+            kv + entries[0] + entries[1],
+            [pages] * 2 + [rows[0]] + [rows[1]] * 2,
+            kv_lens + [4100, 2048, 6144],
+        )
+        self.assertEqual(self._digest(computer, pages, rows), expected)
+
+    def test_one_state_tensor_reads_every_state_buffer_through_one_table(self):
+        kv_lens = [8192, 8192]
+        state_lens = [(4096, 8192, 48)[i % 3] for i in range(40)]
+        kv, state = self._buffers(kv_lens), self._buffers(state_lens)
+        # A caller may hand each state buffer as its own entry.
+        computer = self._computer(
+            kv, kv_lens, [t.data_ptr() for t in state], state_lens
+        )
+        pages, rows = torch.tensor([3, 17, 60]), torch.tensor([11, 0, 42])
+        expected = _ref_strided_adler32(
+            kv + state,
+            [pages] * len(kv) + [rows] * len(state),
+            kv_lens + state_lens,
+        )
+        self.assertEqual(
+            self._digest(computer, pages, rows.as_subclass(_OnCuda)), expected
+        )
+
+    def test_each_form_builds_only_the_tables_it_reads(self):
+        kv_lens, entry_lens = [8192], [[4096], [2048, 48]]
+        kv = self._buffers(kv_lens)
+        entries = [self._buffers(lens) for lens in entry_lens]
+        ptrs = [[t.data_ptr() for t in entry] for entry in entries]
+        pages, rows = torch.tensor([3, 9]), torch.tensor([1, 4])
+        expected = _ref_strided_adler32(
+            kv + entries[0] + entries[1],
+            [pages] + [rows] * 3,
+            kv_lens + [4096, 2048, 48],
+        )
+        # Two entries: no state table until a compute reads it, then the one it reads, once.
+        one = self._computer(kv, kv_lens, ptrs, entry_lens)
+        self.assertEqual((len(one._tables), one._state_table), (1, None))
+        self.assertEqual(self._digest(one, pages, rows.as_subclass(_OnCuda)), expected)
+        table = one._state_table
+        self.assertEqual(self._digest(one, pages, rows.as_subclass(_OnCuda)), expected)
+        self.assertIsNotNone(table)
+        self.assertIs(one._state_table, table)
+        self.assertEqual(len(one._tables), 1)
+        listed = self._computer(kv, kv_lens, ptrs, entry_lens)
+        self.assertEqual(self._digest(listed, pages, [rows, rows]), expected)
+        self.assertEqual((len(listed._tables), listed._state_table), (3, None))
+        # A single entry's table, built at init, serves both forms.
+        single = self._computer(kv, kv_lens, [ptrs[1]], [entry_lens[1]])
+        self.assertIs(single._tables[1], single._state_table)
+
+    def test_a_second_per_entry_compute_reads_the_tables_the_first_built(self):
+        kv_lens, entry_lens = [8192], [[4096], [2048, 48]]
+        kv = self._buffers(kv_lens)
+        entries = [self._buffers(lens) for lens in entry_lens]
+        computer = self._computer(
+            kv,
+            kv_lens,
+            [[t.data_ptr() for t in entry] for entry in entries],
+            entry_lens,
+        )
+        pages, rows = torch.tensor([3, 9]), torch.tensor([1, 4])
+        expected = _ref_strided_adler32(
+            kv + entries[0] + entries[1],
+            [pages] + [rows] * 3,
+            kv_lens + [4096, 2048, 48],
+        )
+        self.assertEqual(self._digest(computer, pages, [rows, rows]), expected)
+        built = list(computer._tables)
+        self.assertEqual(self._digest(computer, pages, [rows, rows]), expected)
+        self.assertEqual(len(computer._tables), len(built))
+        for table, first in zip(computer._tables, built):
+            self.assertIs(table, first)
+
+    def test_a_one_entry_state_list_reads_through_the_entrys_table(self):
+        kv_lens, entry_lens = [8192], [2048, 48]
+        kv, entry = self._buffers(kv_lens), self._buffers(entry_lens)
+        computer = self._computer(
+            kv, kv_lens, [[t.data_ptr() for t in entry]], [entry_lens]
+        )
+        table = computer._state_table
+        pages, rows = torch.tensor([3, 9]), torch.tensor([1, 4])
+        expected = _ref_strided_adler32(
+            kv + entry, [pages] + [rows] * 2, kv_lens + entry_lens
+        )
+        self.assertEqual(self._digest(computer, pages, [rows]), expected)
+        self.assertEqual(len(computer._tables), 2)
+        self.assertIs(computer._tables[1], table)
+
+
+class TestKvChecksumItemTablesParity(unittest.TestCase):
+    """The tables against the per-buffer path (adler32_strided_checksum) and zlib."""
+
+    def setUp(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+        torch.manual_seed(20261122)
+
+    def _buffers(self, item_lens):
+        return [
+            torch.randint(0, 256, (_ROWS * n,), dtype=torch.uint8, device="cuda")
+            for n in item_lens
+        ]
+
+    def _check(self, kv_lens, state_lens, pages, states, kv=None):
+        kv = kv if kv is not None else self._buffers(kv_lens)
+        entries = [self._buffers(lens) for lens in state_lens]
+        computer = KvChecksumComputer(
+            torch.device("cuda"),
+            kv_data_ptrs=[t.data_ptr() for t in kv],
+            kv_item_lens=list(kv_lens),
+            state_data_ptrs=[[t.data_ptr() for t in entry] for entry in entries],
+            state_item_lens=[list(lens) for lens in state_lens],
+        )
+        self.assertIsNotNone(computer._tables)
+        per_entry = states if isinstance(states, list) else [states] * len(entries)
+        tensors = kv + [t for entry in entries for t in entry]
+        indices = [pages] * len(kv) + [
+            idx for entry, idx in zip(entries, per_entry) for _ in entry
+        ]
+        strides = list(kv_lens) + [n for lens in state_lens for n in lens]
+        with patch(
+            "sglang.kernels.ops.memory.adler32.adler32_strided_checksum",
+            side_effect=AssertionError("the per-buffer path ran"),
+        ):
+            tables = computer.compute(pages, states if entries else None)
+        per_buffer = adler32_strided_checksum(
+            [t.data_ptr() for t in tensors], strides, indices
+        )
+        self.assertEqual(tables, per_buffer)
+        self.assertEqual(tables, _ref_strided_adler32(tensors, indices, strides))
+        # A computer without tables takes the per-buffer path to the same digest.
+        computer._tables = None
+        self.assertEqual(computer.compute(pages, states if entries else None), tables)
+        return computer
+
+    def _rows(self, *values, dtype=torch.int64):
+        return torch.tensor(values, dtype=dtype, device="cuda")
+
+    def test_mixed_item_lengths(self):
+        self._check(
+            [8192, 8192, 48],
+            [[6144, 6144], [4100]],
+            self._rows(9, 2, 63, 0),
+            [self._rows(5, 1), self._rows(7)],
+        )
+
+    def test_kv_pages_in_any_order(self):
+        for pages in (
+            self._rows(3),
+            self._rows(9, 2, 9, 63, 0),
+            self._rows(5, 7, 1, dtype=torch.int32),
+        ):
+            self._check([48, 48, 80, 16], [], pages, None)
+
+    def test_one_state_tensor_for_every_entry(self):
+        self._check([32, 32], [[24, 40], [8]], self._rows(1, 4), self._rows(6, 0, 2))
+
+    def test_state_rows_per_entry(self):
+        self._check(
+            [32, 64],
+            [[24, 40, 24], [8], [16, 16]],
+            self._rows(5, 1),
+            [self._rows(6, 0, 2), self._rows(), self._rows(11, dtype=torch.int32)],
+        )
+        # A state entry with no buffers.
+        self._check([32], [[]], self._rows(3), None)
+
+    def test_no_pages(self):
+        self._check([32], [[16]], self._rows(), self._rows(2))
+        self._check([32], [[16]], self._rows(), self._rows())
+
+    def test_state_buffers_only(self):
+        self._check([], [[16, 48]], self._rows(0), self._rows(3, 1))
+
+    def test_unaligned_items(self):
+        # Every item starts 5 bytes past a 16-byte boundary.
+        raw = [
+            torch.randint(
+                0, 256, (_ROWS * 8192 + 16,), dtype=torch.uint8, device="cuda"
+            )
+            for _ in range(2)
+        ]
+        self._check(
+            [8192, 8192],
+            [],
+            torch.randperm(_ROWS, device="cuda")[:40].contiguous(),
+            None,
+            kv=[t[5:] for t in raw],
+        )
+
+    def test_a_large_layout(self):
+        pages = torch.randint(0, _ROWS, (257,), device="cuda")
+        rows = torch.randint(0, _ROWS, (65,), device="cuda")
+        self._check([34816] * 32, [[34816] * 92], pages, rows)
+
+    def test_a_draft_pool_beside_the_target(self):
+        pages = torch.randperm(_ROWS, device="cuda")[:40].contiguous()
+        self._check(
+            [34816] * 4 + [32768] * 2, [[34816] * 4], pages, self._rows(9, 3, 50)
+        )
+
+
 def _plain_kv_pool():
     """A one-sub-pool KV pool: no window sub-pool, no wrapped view."""
     pool = SimpleNamespace(start_layer=0, layer_num=1)
@@ -330,7 +880,6 @@ def _plain_kv_pool():
 class _FakeScheduler(SchedulerDisaggregationDecodeMixin):
     def __init__(self, computer, req_to_token):
         self.kv_checksum_computer = computer
-        self.enable_overlap = False
         self.waiting_queue = []
         self.running_reqs = KeyedReqList(ListKind.DECODING)
         # A static pool: no unified storage.
@@ -397,12 +946,12 @@ def _make_req(
 
 
 class TestPrefillChecksum(unittest.TestCase):
-    def _send_last_chunk(self, sched, req):
+    def _send_last(self, sched, req):
         page_indices = Mock(return_value=None)
         with (
             patch.object(
                 SchedulerDisaggregationPrefillMixin,
-                "_send_kv_chunk",
+                "_send_kv",
                 lambda *args, **kwargs: None,
             ),
             patch(
@@ -414,19 +963,19 @@ class TestPrefillChecksum(unittest.TestCase):
                 lambda *args, **kwargs: None,
             ),
         ):
-            sched.send_kv_chunk(req, last_chunk=True)
+            sched.send_kv(req)
         return page_indices
 
     def test_health_check_clears_metadata_checksum(self):
         sched = _FakePrefillScheduler()
         req = _make_req(0xDEADBEEF, 1, rid="HEALTH_CHECK_1")
-        self._send_last_chunk(sched, req)
+        self._send_last(sched, req)
         sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(req, 0, 0)
 
-    def test_last_chunk_ships_digest_with_layout_signature(self):
+    def test_last_send_ships_digest_with_layout_signature(self):
         sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
         req = _make_req(0, 7)
-        self._send_last_chunk(sched, req)
+        self._send_last(sched, req)
         sched.disagg_metadata_buffers.set_kv_checksum.assert_called_once_with(
             req, 0x55, 0x1234
         )
@@ -436,7 +985,7 @@ class TestPrefillChecksum(unittest.TestCase):
         digest must cover that suffix, not the whole prompt."""
         sched = _FakePrefillScheduler(SimpleNamespace(compute=lambda *args: 0x55))
         req = _make_req(0, 7, start_idx=4)
-        page_indices = self._send_last_chunk(sched, req)
+        page_indices = self._send_last(sched, req)
         page_indices.assert_called_once_with(sched, req, 7, start_idx=4)
 
 
@@ -478,6 +1027,9 @@ class TestGetNewPrebuiltBatchChecksum(unittest.TestCase):
         if not torch.cuda.is_available():
             self.skipTest("CUDA not available")
         self.device = torch.device("cuda:0")
+        self.enterContext(
+            get_context().override_server_args(disable_overlap_schedule=True)
+        )
         self.num_pages = 8
         self.kv = _make_kv(num_layers=2, num_pages=self.num_pages, page_elems=32)
         self.item_len = 32 * 2
@@ -693,6 +1245,87 @@ class TestKvChecksumMismatchHiSparse(unittest.TestCase):
         ):
             sched._handle_kv_checksum_mismatch(req, "KV checksum mismatch")
         self.assertEqual(calls, [("hisparse", req), ("kv", req)])
+
+
+class TestStaticWindowAndMambaChecksumUnits(CustomTestCase):
+    """BUG REGRESSION: on real static pools, a window pool beside a Mamba state
+    pool digests the Mamba entry at the request's slot, not at window pages."""
+
+    def setUp(self):
+        setup_allocator_context()
+
+    def tearDown(self):
+        reset_context()
+
+    def test_each_registered_entry_is_digested_at_its_own_units(self):
+        shape = Mamba2StateShape.create(
+            tp_world_size=1,
+            intermediate_size=256,
+            n_groups=1,
+            num_heads=2,
+            head_dim=16,
+            state_size=16,
+            conv_kernel=4,
+        )
+        table = HybridReqToTokenPool(
+            size=4,
+            mamba_size=16,
+            mamba_spec_state_size=4,
+            row_width=64,
+            device="cpu",
+            enable_memory_saver=False,
+            cache_params=Mamba2CacheParams(shape=shape, layers=[2]),
+            mamba_layer_ids=[2],
+            enable_mamba_extra_buffer=False,
+            speculative_num_draft_tokens=3,
+        )
+        pool = SWAKVPool(
+            size=64,
+            size_swa=64,
+            page_size=1,
+            dtype=torch.bfloat16,
+            head_num=1,
+            head_dim=8,
+            swa_attention_layer_ids=[1],
+            full_attention_layer_ids=[0],
+            device="cpu",
+        )
+        allocator = SWATokenToKVPoolAllocator(
+            size=64,
+            size_swa=64,
+            page_size=1,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=pool,
+            need_sort=False,
+        )
+        allocator.state = table.state
+        storage = kv_storage_of(table, allocator)
+        storage.bind_window_retention(2, None)
+        tokens = allocator.alloc(4)
+        table.req_to_token[0, :4] = tokens
+        slot = allocator.state_slots.alloc(1)
+        table.req_index_to_mamba_index_mapping[0] = slot
+        sched = SimpleNamespace(
+            req_to_token_pool=table, token_to_kv_pool_allocator=allocator
+        )
+        self.assertEqual(
+            [entry.state_type for entry in storage.wire_entries()],
+            [StateType.SWA, StateType.MAMBA],
+        )
+
+        req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=0))
+        rows = state_indices_for_request(sched, req, 4)
+
+        self.assertIsInstance(rows, list, "one window vector serves both entries")
+        window_space = allocator.id_spaces()[
+            pool.layer_router.sub_pool(IdSpaceKind.SLIDING_WINDOW).name
+        ]
+        self.assertEqual(
+            [entry.tolist() for entry in rows],
+            [window_space.ids(tokens[-2:]).tolist(), slot.reshape(-1).tolist()],
+        )
+        self.assertNotEqual(rows[0].tolist(), rows[1].tolist())
 
 
 _SENTINEL = object()

@@ -2,6 +2,7 @@
 title: DeepSeek-OCR-2
 metatags:
     description: "Deploy DeepSeek-OCR-2 with SGLang - high-accuracy text extraction from images and documents for OCR tasks."
+modalities: [text]
 ---
 
 import { DeepSeekOCR2Deployment } from '/src/snippets/autoregressive/deepseek-ocr-v2-deployment.jsx';

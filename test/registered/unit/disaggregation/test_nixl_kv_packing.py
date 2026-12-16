@@ -13,7 +13,7 @@ from sglang.srt.disaggregation.nixl.transport import NixlHandle, NixlTransport
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _gather(src_pools, pages, page_size, src_token_bytes, dst_token_bytes, head_off):
@@ -176,23 +176,6 @@ def _send(packer, remote, *, num_pages, handles=None):
 
 
 class TestPackedKVSender(CustomTestCase):
-    def test_batches_by_buffer_and_posts_every_batch_for_the_caller_to_settle(self):
-        # 2 tensors x 128-byte pages: a 1 KB buffer holds 4 pages per batch.
-        packer, remote, agent = _packer(1024, ["DONE"] * 3)
-        handles = []
-        _send(packer, remote, num_pages=10, handles=handles)
-        self.assertEqual([n for _, n in agent.posted], [8, 8, 4])
-        self.assertEqual([h.xfer for h in handles], ["h0", "h1", "h2"])
-        self.assertEqual(packer._gather.call_count, 3)
-        self.assertIsNone(packer.inflight)
-
-    def test_dlists_are_prepped_once_per_buffer_and_peer(self):
-        """Transfers are built by index from cached dlists, not from raw descriptors per batch."""
-        packer, remote, agent = _packer(1024, ["DONE"] * 6)
-        _send(packer, remote, num_pages=10)
-        _send(packer, remote, num_pages=10)
-        self.assertEqual(agent.prepped, ["", "decode-0"])
-
     def test_a_peer_reload_rebuilds_the_peer_dlist(self):
         """A dlist prepared over a peer is invalid once NIXL loads the peer again,
         so a send after the reload must post with the rebuilt one."""

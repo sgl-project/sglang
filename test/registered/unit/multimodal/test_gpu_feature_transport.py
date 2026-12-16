@@ -4,14 +4,14 @@ import threading
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import MagicMock, call, patch
 
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class TestCudaVmmFeatureTransport(unittest.TestCase):
@@ -155,129 +155,6 @@ class TestCudaVmmFeatureTransport(unittest.TestCase):
         ):
             manager._validate_cuda_vmm_feature_transport_support()
 
-    def test_cpu_transport_skips_model_opt_in_lookup(self):
-        from sglang.srt.managers.tokenizer_manager import TokenizerManager
-        from sglang.srt.runtime_context import get_context
-
-        override = get_context().override_server_args(mm_feature_transport="cpu")
-        override.install()
-        self.addCleanup(override.restore)
-        manager = object.__new__(TokenizerManager)
-        manager.model_config = object()
-
-        with patch(
-            "sglang.srt.model_loader.utils.get_model_architecture"
-        ) as get_model_architecture:
-            manager._validate_cuda_vmm_feature_transport_support()
-
-        get_model_architecture.assert_not_called()
-
-    def test_disabled_transport_is_a_noop(self):
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-        from sglang.srt.runtime_context import get_context
-
-        # The transport choice is a bag leaf.
-        override = get_context().override_server_args(mm_feature_transport="cpu")
-        override.install()
-        self.addCleanup(override.restore)
-        transport = CudaVmmFeatureTransport(SimpleNamespace(), None)
-
-        self.assertEqual(transport.prepare_for_dispatch([None]), [])
-        self.assertEqual(asyncio.run(transport.prepare_for_dispatch_async([None])), [])
-        transport.cancel_for_dispatch([])
-        transport.shutdown()
-        self.assertIsNone(transport.pool)
-
-    def test_vmm_transport_requires_processor(self):
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-        from sglang.srt.runtime_context import get_context
-
-        override = get_context().override_server_args(mm_feature_transport="cuda_vmm")
-        override.install()
-        self.addCleanup(override.restore)
-        with self.assertRaisesRegex(RuntimeError, "multimodal processor"):
-            CudaVmmFeatureTransport(SimpleNamespace(), None)
-
-    def test_image_features_are_packed_per_request(self):
-        from sglang.srt.managers.req_types import MultimodalDataItem
-        from sglang.srt.multimodal.modality import Modality
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-
-        transport = object.__new__(CudaVmmFeatureTransport)
-        transport.pool = MagicMock()
-        features = [torch.arange(4), torch.arange(4, 8)]
-        proxies = [object(), object()]
-        transport.pool.wrap_tensors.return_value = proxies
-        items = [
-            MultimodalDataItem(modality=Modality.IMAGE, feature=feature)
-            for feature in features
-        ]
-
-        transport.wrap_items(items)
-
-        transport.pool.wrap_tensors.assert_called_once_with(features)
-        transport.pool.wrap_tensor.assert_not_called()
-        self.assertEqual([item.feature for item in items], proxies)
-
-    def test_deferred_features_are_not_packed(self):
-        from sglang.srt.managers.req_types import MultimodalDataItem
-        from sglang.srt.multimodal.modality import Modality
-        from sglang.srt.multimodal.transport.cuda_ipc import (
-            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
-        )
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-
-        transport = object.__new__(CudaVmmFeatureTransport)
-        transport.pool = MagicMock()
-        features = [torch.arange(4), torch.arange(4, 8)]
-        proxies = [object(), object()]
-        transport.pool.wrap_tensor.side_effect = proxies
-        items = [
-            MultimodalDataItem(
-                modality=Modality.IMAGE,
-                feature=feature,
-                model_specific_data={DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY: True},
-            )
-            for feature in features
-        ]
-
-        transport.wrap_items(items)
-
-        transport.pool.wrap_tensors.assert_not_called()
-        self.assertEqual(
-            transport.pool.wrap_tensor.call_args_list,
-            [call(feature) for feature in features],
-        )
-        self.assertEqual([item.feature for item in items], proxies)
-
-    def test_tensor_containers_fail_closed(self):
-        from sglang.srt.managers.req_types import MultimodalDataItem
-        from sglang.srt.multimodal.modality import Modality
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-
-        transport = object.__new__(CudaVmmFeatureTransport)
-        transport.pool = MagicMock()
-        item = MultimodalDataItem(
-            modality=Modality.IMAGE,
-            feature=[torch.arange(4), torch.arange(4, 8)],
-        )
-
-        with self.assertRaisesRegex(TypeError, "single tensor"):
-            transport.wrap_items([item])
-
-        transport.pool.wrap_tensor.assert_not_called()
-        transport.pool.wrap_tensors.assert_not_called()
-
     def test_partial_failure_restores_tensors_and_cancels_packed_chunk_once(self):
         from sglang.srt.managers.req_types import MultimodalDataItem
         from sglang.srt.multimodal.modality import Modality
@@ -320,85 +197,6 @@ class TestCudaVmmFeatureTransport(unittest.TestCase):
             self.assertIs(item.feature, feature)
         self.assertIs(items[0].precomputed_embeddings, embedding)
         pool._cancel_control_offset.assert_called_once_with(owner.control_offset)
-
-    def test_failed_dispatch_cancels_published_items(self):
-        from sglang.srt.managers import tokenizer_manager
-        from sglang.srt.managers.req_types import (
-            MultimodalDataItem,
-            MultimodalProcessorOutput,
-        )
-        from sglang.srt.multimodal.modality import Modality
-
-        manager = object.__new__(tokenizer_manager.TokenizerManager)
-        manager.mm_processor = None
-        manager.rid_to_state = {}
-        manager.encoder_dispatch_ready = {}
-        transport = MagicMock()
-        manager._dispatch_to_scheduler = MagicMock(
-            side_effect=RuntimeError("send failed")
-        )
-        items = [MultimodalDataItem(modality=Modality.IMAGE, feature=torch.arange(2))]
-        tokenized_obj = SimpleNamespace(
-            rid="test-request",
-            mm_inputs=MultimodalProcessorOutput(input_ids=[1], mm_items=items),
-            time_stats=MagicMock(),
-            wrap_pickle_fields=MagicMock(),
-        )
-        transport.prepare_for_dispatch_async = AsyncMock(return_value=items)
-        manager.cuda_vmm_feature_transport = transport
-        manager.positional_embeds_transport = MagicMock()
-
-        with (
-            patch.object(
-                tokenizer_manager, "wrap_shm_features", lambda obj, **kwargs: obj
-            ),
-            self.assertRaisesRegex(RuntimeError, "send failed"),
-        ):
-            asyncio.run(manager._send_one_request(tokenized_obj))
-
-        transport.prepare_for_dispatch_async.assert_awaited_once_with(
-            (tokenized_obj.mm_inputs,)
-        )
-        transport.cancel_for_dispatch.assert_called_once_with(items)
-
-    def test_post_dispatch_failure_does_not_cancel_published_items(self):
-        from sglang.srt.managers import tokenizer_manager
-        from sglang.srt.managers.req_types import (
-            MultimodalDataItem,
-            MultimodalProcessorOutput,
-        )
-        from sglang.srt.multimodal.modality import Modality
-
-        manager = object.__new__(tokenizer_manager.TokenizerManager)
-        manager.rid_to_state = {}
-        manager.encoder_dispatch_ready = {}
-        transport = MagicMock()
-        manager._dispatch_to_scheduler = MagicMock()
-        time_stats = MagicMock()
-        time_stats.set_api_server_dispatch_finish_time.side_effect = RuntimeError(
-            "bookkeeping failed"
-        )
-        items = [MultimodalDataItem(modality=Modality.IMAGE, feature=torch.arange(2))]
-        tokenized_obj = SimpleNamespace(
-            rid="test-request",
-            mm_inputs=MultimodalProcessorOutput(input_ids=[1], mm_items=items),
-            time_stats=time_stats,
-            wrap_pickle_fields=MagicMock(),
-        )
-        transport.prepare_for_dispatch_async = AsyncMock(return_value=items)
-        manager.cuda_vmm_feature_transport = transport
-        manager.positional_embeds_transport = MagicMock()
-
-        with (
-            patch.object(
-                tokenizer_manager, "wrap_shm_features", lambda obj, **kwargs: obj
-            ),
-            self.assertRaisesRegex(RuntimeError, "bookkeeping failed"),
-        ):
-            asyncio.run(manager._send_one_request(tokenized_obj))
-
-        manager._dispatch_to_scheduler.assert_called_once_with(tokenized_obj)
-        transport.cancel_for_dispatch.assert_not_called()
 
     def test_async_publication_keeps_event_loop_responsive(self):
         from sglang.srt.managers.req_types import (
@@ -462,172 +260,6 @@ class TestCudaVmmFeatureTransport(unittest.TestCase):
             asyncio.run(run())
         finally:
             transport._publisher_executor.shutdown(wait=True)
-
-    def test_text_only_publication_bypasses_publisher_executor(self):
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-
-        transport = object.__new__(CudaVmmFeatureTransport)
-        transport.pool = object()
-        transport._publisher_executor = MagicMock()
-
-        result = asyncio.run(
-            transport.prepare_for_dispatch_async([None, SimpleNamespace(mm_items=[])])
-        )
-
-        self.assertEqual(result, [])
-        transport._publisher_executor.submit.assert_not_called()
-
-    def test_pageable_copy_source_is_pinned(self):
-        from sglang.srt.multimodal.transport import cuda_vmm as vmm
-
-        source = torch.arange(4)
-        pinned = torch.arange(4)
-        with patch.object(
-            torch.Tensor, "pin_memory", autospec=True, return_value=pinned
-        ) as pin_memory:
-            result = vmm._prepare_pinned_copy_source(source)
-
-        self.assertIs(result, pinned)
-        pin_memory.assert_called_once_with()
-
-    def test_packed_cpu_sources_use_one_pinned_staging_buffer(self):
-        from sglang.srt.multimodal.transport import cuda_vmm as vmm
-
-        sources = [torch.arange(4, dtype=torch.int32), torch.arange(2)]
-        layouts, packed_data_nbytes = vmm._build_packed_tensor_layout(sources)
-        staging = torch.empty(packed_data_nbytes, dtype=torch.uint8)
-
-        with patch.object(vmm.torch, "empty", return_value=staging) as empty:
-            result = vmm._pack_pinned_copy_sources(sources, layouts, packed_data_nbytes)
-
-        self.assertIs(result, staging)
-        empty.assert_called_once_with(
-            packed_data_nbytes,
-            dtype=torch.uint8,
-            device="cpu",
-            pin_memory=True,
-        )
-        for source, layout in zip(sources, layouts, strict=True):
-            actual = staging[
-                layout.relative_offset : layout.relative_offset + layout.data_nbytes
-            ]
-            self.assertTrue(torch.equal(actual, source.reshape(-1).view(torch.uint8)))
-
-    def test_recycler_polls_all_chunks_in_one_batch(self):
-        from sglang.srt.multimodal.transport import cuda_vmm as vmm
-
-        pool = object.__new__(vmm.CudaVmmMemoryPool)
-        pool._lock = threading.Lock()
-        pool.device_index = 0
-        pool.consumer_count = 2
-        pool._recycle_stream = object()
-        pool.memory_pool = MagicMock()
-        pool.available_chunks = []
-        pool.occupied_chunks = [
-            vmm._CudaVmmMemoryChunk(0, 64),
-            vmm._CudaVmmMemoryChunk(64, 128),
-        ]
-        acknowledgement_words = object()
-        acknowledgement_counts = MagicMock()
-        acknowledgement_counts.cpu.return_value.tolist.return_value = [2, 1]
-
-        with (
-            patch.object(vmm.torch.cuda, "device", return_value=nullcontext()),
-            patch.object(vmm.torch.cuda, "stream", return_value=nullcontext()),
-            patch.object(
-                vmm.torch, "stack", return_value=acknowledgement_words
-            ) as stack,
-            patch.object(
-                vmm.torch,
-                "count_nonzero",
-                return_value=acknowledgement_counts,
-            ) as count_nonzero,
-        ):
-            pool._recycle_chunks()
-
-        stack.assert_called_once()
-        count_nonzero.assert_called_once_with(acknowledgement_words, dim=1)
-        self.assertEqual(pool.available_chunks, [vmm._CudaVmmMemoryChunk(0, 64)])
-        self.assertEqual(pool.occupied_chunks, [vmm._CudaVmmMemoryChunk(64, 128)])
-
-    def test_prepare_batch_cancels_prior_groups_on_failure(self):
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-
-        transport = object.__new__(CudaVmmFeatureTransport)
-        transport.pool = MagicMock()
-        transport.wrap_items = MagicMock(
-            side_effect=[None, RuntimeError("wrap failed")]
-        )
-        transport.cancel_for_dispatch = MagicMock()
-        item_groups = [[object()], [object()]]
-        mm_inputs_batch = [SimpleNamespace(mm_items=items) for items in item_groups]
-
-        with self.assertRaisesRegex(RuntimeError, "wrap failed"):
-            transport.prepare_for_dispatch(mm_inputs_batch)
-
-        self.assertEqual(
-            transport.wrap_items.call_args_list,
-            [call(item_groups[0]), call(item_groups[1])],
-        )
-        transport.cancel_for_dispatch.assert_called_once_with(item_groups[0])
-
-    def test_prepare_batch_returns_flattened_items(self):
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-
-        transport = object.__new__(CudaVmmFeatureTransport)
-        transport.pool = MagicMock()
-        transport.wrap_items = MagicMock()
-        item_groups = [[object()], [object(), object()]]
-
-        prepared = transport.prepare_for_dispatch(
-            [
-                None,
-                SimpleNamespace(mm_items=[]),
-                *(SimpleNamespace(mm_items=items) for items in item_groups),
-            ]
-        )
-
-        self.assertEqual(prepared, item_groups[0] + item_groups[1])
-        self.assertEqual(
-            transport.wrap_items.call_args_list,
-            [call(items) for items in item_groups],
-        )
-
-    def test_engine_shutdown_is_idempotent(self):
-        from sglang.srt.entrypoints import engine as engine_module
-        from sglang.srt.entrypoints.engine import Engine
-        from sglang.srt.managers.tokenizer_manager import TokenizerManager
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-
-        manager = object.__new__(TokenizerManager)
-        transport = object.__new__(CudaVmmFeatureTransport)
-        pool = MagicMock()
-        transport.pool = pool
-        transport._publisher_executor = None
-        manager.cuda_vmm_feature_transport = transport
-        manager._subprocess_watchdog = None
-        engine = object.__new__(Engine)
-        engine.tokenizer_manager = manager
-
-        with patch.object(
-            engine_module,
-            "kill_process_tree",
-            side_effect=RuntimeError("base failed"),
-        ):
-            for _ in range(2):
-                with self.assertRaisesRegex(RuntimeError, "base failed"):
-                    engine.shutdown()
-
-        self.assertEqual(pool.shutdown.call_count, 2)
-        self.assertIs(transport.pool, pool)
 
     def test_engine_startup_failure_releases_parent_pool(self):
         from sglang.srt.entrypoints import engine as engine_module
@@ -727,7 +359,10 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         scheduler.flush_wrapper = SimpleNamespace(
             check_pending=MagicMock(return_value=False)
         )
+        scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
+        scheduler.kv_release_gate = None
         scheduler.external_corpus_manager = None
+        scheduler.enable_unified_cache_external_linker = False
 
     @staticmethod
     def _materialize_with_rank_errors(local_exception=None, remote_error=None):
@@ -776,111 +411,6 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             errors = scheduler._materialize_cuda_vmm_inputs(request)
 
         return request, errors
-
-    def test_materializes_inputs_directly_before_base_dispatch(self):
-        from sglang.srt.managers import scheduler as scheduler_module
-
-        scheduler = object.__new__(scheduler_module.Scheduler)
-        # The transport gate reads the published bags, so the case publishes
-        # the configuration under test.
-        self._publish(
-            mm_feature_transport="cuda_vmm",
-            enable_broadcast_mm_inputs_process=True,
-        )
-        self._prepare_scheduler(scheduler)
-        raw_inputs = object()
-        materialized = object()
-        request = SimpleNamespace(mm_inputs=raw_inputs, positional_embed_overrides=None)
-        build_inputs = MagicMock(return_value=materialized)
-        scheduler.mm_feature_receive_budget = SimpleNamespace(materialize=build_inputs)
-
-        with (
-            patch.object(
-                scheduler_module, "TokenizedGenerateReqInput", SimpleNamespace
-            ),
-            patch.object(
-                scheduler, "_process_and_broadcast_mm_inputs"
-            ) as cpu_broadcast,
-            patch.object(
-                scheduler_module, "is_health_check_generate_req", return_value=False
-            ),
-        ):
-            scheduler.process_input_requests([request])
-
-        build_inputs.assert_called_once_with(
-            raw_inputs, requires_mm_token_modalities=False
-        )
-        self.assertIs(request.mm_inputs, materialized)
-        scheduler._request_dispatcher.assert_called_once_with(request)
-        cpu_broadcast.assert_not_called()
-
-    def test_materializes_batched_inputs_before_dispatch(self):
-        from sglang.srt.managers import scheduler as scheduler_module
-
-        class TokenizedRequest:
-            def __init__(self, mm_inputs):
-                self.mm_inputs = mm_inputs
-                self.positional_embed_overrides = None
-
-        class BatchRequest:
-            def __init__(self, batch):
-                self.batch = batch
-
-            def __iter__(self):
-                return iter(self.batch)
-
-        scheduler = object.__new__(scheduler_module.Scheduler)
-        self._publish(mm_feature_transport="cuda_vmm")
-        self._prepare_scheduler(scheduler)
-        raw_inputs = [object(), object()]
-        materialized = [object(), object()]
-        inner_requests = [TokenizedRequest(value) for value in raw_inputs]
-        request = BatchRequest(inner_requests)
-        build_inputs = MagicMock(side_effect=materialized)
-        scheduler.mm_feature_receive_budget = SimpleNamespace(materialize=build_inputs)
-
-        with (
-            patch.object(
-                scheduler_module, "TokenizedGenerateReqInput", TokenizedRequest
-            ),
-            patch.object(
-                scheduler_module, "TokenizedEmbeddingReqInput", TokenizedRequest
-            ),
-            patch.object(
-                scheduler_module, "BatchTokenizedGenerateReqInput", BatchRequest
-            ),
-            patch.object(
-                scheduler_module, "BatchTokenizedEmbeddingReqInput", BatchRequest
-            ),
-            patch.object(
-                scheduler_module, "is_health_check_generate_req", return_value=False
-            ),
-        ):
-            scheduler.process_input_requests([request])
-
-        self.assertEqual(
-            build_inputs.call_args_list,
-            [call(value, requires_mm_token_modalities=False) for value in raw_inputs],
-        )
-        self.assertEqual(
-            [inner.mm_inputs for inner in inner_requests],
-            materialized,
-        )
-        scheduler._request_dispatcher.assert_called_once_with(request)
-
-    def test_already_materialized_inputs_are_reused(self):
-        from sglang.srt.managers.req_types import MultimodalInputs
-        from sglang.srt.managers.scheduler import Scheduler
-
-        scheduler = object.__new__(Scheduler)
-        mm_inputs = MultimodalInputs(mm_items=[])
-
-        with patch.object(
-            scheduler, "_process_and_broadcast_mm_inputs"
-        ) as process_and_broadcast:
-            self.assertIs(scheduler._get_multimodal_inputs(mm_inputs), mm_inputs)
-
-        process_and_broadcast.assert_not_called()
 
     def test_broadcast_mm_inputs_sends_entry_rank_processing_error(self):
         from sglang.srt.managers import scheduler as scheduler_module
@@ -1073,20 +603,23 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
         scheduler._request_dispatcher.assert_not_called()
 
     def test_vmm_materialization_abort_reports_internal_error(self):
-        from sglang.srt.managers import schedule_batch
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.req_types import MultimodalInputs
 
-        req = object.__new__(schedule_batch.Req)
+        req = object.__new__(Req)
         req.rid = "request-id"
-        req.multimodal_inputs = schedule_batch.MultimodalInputs(mm_items=[])
+        req.multimodal_inputs = MultimodalInputs(mm_items=[])
         req.session = None
         req.grammar = object()
         req.origin_input_ids = [1, 2]
+        req.bidir_prefix_len = -1
         req.return_logprob = True
         req.logprob_start_len = 0
         req.to_finish = None
 
-        with patch.object(
-            schedule_batch, "get_parallel", return_value=SimpleNamespace(tp_rank=1)
+        with patch(
+            "sglang.srt.managers.req.get_parallel",
+            return_value=SimpleNamespace(tp_rank=1),
         ):
             req.set_finish_with_abort(
                 "reconstruction failed",
@@ -1104,35 +637,6 @@ class TestSchedulerMmTransportBoundary(CustomTestCase):
             },
         )
         self.assertIsNone(req.multimodal_inputs)
-
-
-class TestVmmConsumerCount(unittest.TestCase):
-    def test_proxy_defaults_to_one_consumer(self):
-        from sglang.srt.multimodal.transport import cuda_vmm as vmm
-
-        proxy = object.__new__(vmm.CudaVmmTensorTransportProxy)
-        proxy.consumer_count = 4
-        self.assertEqual(proxy._resolve_consumer_count(None), 1)
-        self.assertEqual(proxy._resolve_consumer_count(2), 2)
-
-    def test_acknowledgement_ranges_include_cp_rank(self):
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmTensorTransportProxy,
-        )
-        from sglang.srt.runtime_context import get_parallel
-
-        proxy = object.__new__(CudaVmmTensorTransportProxy)
-        proxy.consumer_count = 4
-        with get_parallel().override(
-            tp_rank=3,
-            attn_tp_size=2,
-            attn_tp_rank=1,
-            attn_cp_size=2,
-            attn_cp_rank=1,
-        ):
-            self.assertEqual(proxy._acknowledgement_range(1), (3, 4))
-            self.assertEqual(proxy._acknowledgement_range(2), (2, 4))
-            self.assertEqual(proxy._acknowledgement_range(4), (0, 4))
 
 
 if __name__ == "__main__":

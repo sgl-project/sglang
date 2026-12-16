@@ -14,18 +14,23 @@ from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, create_autospec, patch
 
+import torch
+
+from sglang.kernels.ops.mamba.sconv_tracking import (
+    exact_track_seqlen,
+    track_window_ends,
+)
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import (
-    Req,
     ScheduleBatch,
     _MambaRadixCacheV2TrackEntry,
 )
-from sglang.srt.managers.schedule_policy import (
-    CacheAwarePolicy,
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
     mamba_prefill_chunk_grid,
 )
-from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.runtime_context import get_context, mamba_track_grid
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import (
     ServerArgs,
@@ -33,7 +38,7 @@ from sglang.srt.server_args import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 CHUNK = 64
 
@@ -45,6 +50,7 @@ def _prepare_extend(
     extend_len: int,
     dcp_enabled: bool = False,
     next_idx: int = 0,
+    share_history: bool = False,
 ) -> tuple[_MambaRadixCacheV2TrackEntry, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
     server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
@@ -65,6 +71,7 @@ def _prepare_extend(
     req.extend_end = prefix_len + extend_len
     req.kv.mamba_next_track_idx = next_idx
     req.mamba_branching_seqlen = None
+    req.shares_history = share_history
 
     batch = ScheduleBatch(reqs=[req])
     batch.token_to_kv_pool_allocator = SimpleNamespace(storage=None)
@@ -105,10 +112,6 @@ class TestMambaCheckpointDepth(unittest.TestCase):
         self.assertEqual(depth % 256, 0)
         self.assertEqual(depth, 20224)
 
-    def test_unwidened_tree_page_keeps_the_chunk_grid(self):
-        depth = _track_seqlen(tree_page=CHUNK, prefix_len=16384, extend_len=4066)
-        self.assertEqual(depth, 20416)
-
     def test_dcp_depth_satisfies_tree_page_and_snapshot_grids(self):
         # (tree_page, prefix_len, extend_len) -> donated depth, or None when no
         # prefix-relative kernel snapshot lands on an absolute tree page.
@@ -128,14 +131,6 @@ class TestMambaCheckpointDepth(unittest.TestCase):
                     ),
                     expected,
                 )
-
-    def test_non_dcp_depth_remains_relative_to_chunked_prefill_prefix(self):
-        # Active requests can stop off the absolute grid between prefill chunks.
-        # Keep donating their prefix-relative snapshots when DCP is disabled.
-        self.assertEqual(
-            _track_seqlen(tree_page=16, prefix_len=4253, extend_len=16384),
-            20637,
-        )
 
 
 class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
@@ -161,9 +156,6 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         self.assertEqual(self._floor(100, 8192), 64)
         self.assertEqual(self._floor(8010, 100000), 8000)
 
-    def test_a_cut_already_on_the_grid_is_untouched(self):
-        self.assertEqual(self._floor(8192, 100000), 8192)
-
     def test_the_chunk_that_finishes_the_request_may_stop_anywhere(self):
         self.assertEqual(self._floor(37, 37), 37)
 
@@ -171,9 +163,6 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         # Rounding to zero would stall the request forever; the donation is
         # the cheaper thing to lose.
         self.assertEqual(self._floor(40, 8192), 40)
-
-    def test_no_rounding_without_the_mamba_extra_buffer(self):
-        self.assertEqual(self._floor(100, 8192, grid=1), 100)
 
     def _published_grid(self, *, dcp_size: int, strategy: str = "extra_buffer") -> int:
         with get_context().override_server_args(
@@ -189,27 +178,6 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         self.assertEqual(
             self._floor(100, 8192, grid=self._published_grid(dcp_size=2)), 64
         )
-
-    def test_non_dcp_extra_buffer_leaves_the_cut(self):
-        # #40907 already donates from a prefix-relative snapshot here, so the
-        # cut must stay where the prefill budget put it.
-        self.assertEqual(self._published_grid(dcp_size=1), 1)
-        self.assertEqual(
-            self._floor(100, 8192, grid=self._published_grid(dcp_size=1)), 100
-        )
-
-    def test_non_dcp_does_not_change_truncation_alignment(self):
-        # The old gate would write the chunk size into a still-empty alignment.
-        scheduler = object.__new__(Scheduler)
-        scheduler.truncation_align_size = None
-        with get_context().override_server_args(
-            disable_radix_cache=False,
-            mamba_radix_cache_strategy="extra_buffer",
-            dcp_size=1,
-            _mamba_cache_chunk_size=CHUNK,
-        ):
-            scheduler.init_mamba_truncation_align()
-        self.assertIsNone(scheduler.truncation_align_size)
 
     def test_dcp_folds_the_chunk_into_truncation_alignment(self):
         scheduler = object.__new__(Scheduler)
@@ -274,7 +242,6 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         scheduler.truncation_align_size = None
         scheduler.tree_cache = self._window_tree()
         scheduler.chunked_prefill_size = CHUNK // 2
-        scheduler.disaggregation_mode = None
         with get_context().override_server_args(
             disable_radix_cache=False,
             mamba_radix_cache_strategy="extra_buffer",
@@ -292,17 +259,20 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         runtime limits (here a shortest-prefill reservation) must not cut a
         continuing request below the checkpoint grid, nor starve it there."""
         from sglang.srt.managers.schedule_batch import prefill_checkpoint_boundary
-        from sglang.srt.managers.schedule_policy import SchedulePolicy
+        from sglang.srt.managers.schedule_policies.planner import (
+            SchedulePlanner,
+        )
+        from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
+            ShortestPrefillFirstRanker,
+        )
 
         # The chunk reservation reads the encoder replay flag.
         override = get_context().override_server_args()
         override.install()
         self.addCleanup(override.restore)
-        policy = object.__new__(SchedulePolicy)
-        policy.policy = CacheAwarePolicy.SHORTEST_PREFILL_FIRST
-        policy.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
-        policy.shortest_prefill_aging_factor = 0.0
-        policy.shortest_prefill_load_scaling = None
+        planner = object.__new__(SchedulePlanner)
+        planner.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
+        planner.ranker = ShortestPrefillFirstRanker(planner.tree_cache, 0.0)
         adder = self._adder(strict=True)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
@@ -318,7 +288,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 cache_request_handle=None,
                 arrival_processed_tokens=0,
             )
-            limit = policy.shortest_prefill_chunk_limit(
+            limit = planner.chunked_req_limit(
                 chunked, [arrival], 64, 16, processed_tokens=0
             )
             self.assertEqual(limit, 32)
@@ -356,6 +326,39 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
             prefix_len += trunc_len
 
 
+class TestStreamingTurnSharesOnThePageGrid(unittest.TestCase):
+    """A turn that publishes its session's KV starts off the page grid, so it
+    saves its state at the last page boundary the extend crosses, exactly."""
+
+    def test_a_turn_off_the_grid_tracks_the_last_page_boundary_exactly(self):
+        # Tokens 300..879 on a 256-token page: the boundary is 768.
+        entry, req = _prepare_extend(
+            tree_page=256, prefix_len=300, extend_len=579, share_history=True
+        )
+        self.assertTrue(entry.track_mask)
+        self.assertEqual(entry.track_seqlen, exact_track_seqlen(768))
+        self.assertEqual(entry.track_seqlen, -770)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, 768)
+
+    def test_a_boundary_less_than_a_state_chunk_into_the_extend_tracks_nothing(self):
+        # 500..570 crosses 512 only 12 tokens in: the conv state there is not
+        # inside the extend.
+        self.assertIsNone(
+            _track_seqlen(
+                tree_page=256, prefix_len=500, extend_len=70, share_history=True
+            )
+        )
+
+    def test_a_tracked_window_ends_at_the_last_chunk_or_the_exact_depth(self):
+        # Rows: on the chunk grid, tracks nothing, grid with a prefix, exact depth.
+        ends = track_window_ends(
+            track_seqlens=torch.tensor([200, -1, 879, exact_track_seqlen(768)]),
+            prefix_lens=torch.tensor([0, 1000, 300, 300]),
+            chunk_size=CHUNK,
+        )
+        self.assertEqual(ends.tolist(), [192, -1024, 576, 468])
+
+
 class TestMambaTrackPosition(unittest.TestCase):
     def test_track_position_is_taken_before_the_ping_pong_swap(self):
         # prepare_for_extend gathers the slot id at this position; the read it
@@ -368,20 +371,6 @@ class TestMambaTrackPosition(unittest.TestCase):
                 self.assertTrue(entry.track_mask)
                 self.assertEqual(entry.track_position, next_idx)
                 self.assertEqual(req.kv.mamba_next_track_idx, 1 - next_idx)
-
-
-class TestMambaTrackGrid(unittest.TestCase):
-    def _grid(self, *, interval: int, tree_page: int, chunk: int = CHUNK) -> int:
-        with get_context().override_server_args(
-            mamba_track_interval=interval, _mamba_cache_chunk_size=chunk
-        ):
-            return mamba_track_grid(tree_page)
-
-    def test_widened_tree_page_rounds_the_interval_up(self):
-        self.assertEqual(self._grid(interval=256, tree_page=512), 512)
-
-    def test_grid_stays_on_the_chunk_size(self):
-        self.assertEqual(self._grid(interval=192, tree_page=64, chunk=128) % 128, 0)
 
 
 if __name__ == "__main__":

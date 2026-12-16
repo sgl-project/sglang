@@ -29,7 +29,6 @@ from sglang.test.ascend.e2e.test_npu_multi_node_utils import (
 )
 from sglang.test.ascend.test_ascend_utils import maybe_start_hicache_storage_service
 from sglang.test.test_utils import (
-    DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     dump_metric,
     popen_launch_server,
@@ -162,6 +161,9 @@ GLM_5_1_W4A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.1-w
 GLM_5_2_W4A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.2-w4a8"
 GLM_5_2_W8A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.2-w8a8"
 GLM_5_3_W8A8_MODEL_PATH = "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.3-w8a8"
+GLM_5_3_FLASH_W8A8_MODEL_PATH = (
+    "/root/.cache/modelscope/hub/models/Eco-Tech/GLM-5.3-Flash-w8a8"
+)
 MINIMAX_M2_5_W8A8_MODEL_PATH = (
     "/root/.cache/modelscope/hub/models/Eco-Tech/MiniMax-M2.5-w8a8-QuaRot"
 )
@@ -609,6 +611,14 @@ def run_bench_serving(
                     parts = stripped_line.split()
                     if len(parts) >= 3:
                         metrics["accept_length"] = parts[2]
+                elif stripped_line.startswith("Successful requests:"):
+                    # Format: "Successful requests:                     64"
+                    parts = stripped_line.split()
+                    if len(parts) >= 3:
+                        try:
+                            metrics["successful_requests"] = int(parts[2])
+                        except ValueError:
+                            pass
                 elif stripped_line.startswith("Cache hit rate:"):
                     # Overall KV hit rate, e.g. "Cache hit rate: 82.2%"
                     parts = stripped_line.split()
@@ -665,6 +675,7 @@ def run_aisbench(
     request_rate=None,
     repeat_rate=None,
     dp=None,
+    prefix_num=None,
     generation_kwargs=None,
 ):
 
@@ -769,6 +780,8 @@ def run_aisbench(
         cmd += f" --repeat_rate {repeat_rate}"
     if dp is not None:
         cmd += f" --dp {dp}"
+    if prefix_num is not None:
+        cmd += f" --prefix_num {prefix_num}"
     if generation_kwargs:
         cmd += f" --generation-kwargs '{generation_kwargs}'"
 
@@ -1104,6 +1117,19 @@ def assert_metrics(self, metrics):
         self.assertGreater(
             float(metrics["accept_length"]) / spec_num_draft_tokens,
             self.accept_rate,
+        )
+    # Once an expected request count is set, require every benchmark request
+    # to have succeeded: a failed request drops its cached-token accounting
+    # and makes the hit-rate numbers meaningless. A missing line (e.g. the
+    # bench output was not parsed) fails rather than being skipped.
+    expected_successful_requests = getattr(self, "expected_successful_requests", None)
+    if expected_successful_requests is not None:
+        successful = int(metrics.get("successful_requests") or 0)
+        self.assertEqual(
+            successful,
+            int(expected_successful_requests),
+            f"only {successful}/{expected_successful_requests} benchmark "
+            "requests succeeded",
         )
     # Once a hit-rate baseline dict is set, a missing "Cache Hit Details"
     # section (e.g. the case did not set cache_report=True or the server
@@ -1549,6 +1575,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
     request_throughput = None
 
     dp = None
+    prefix_num = None
     generation_kwargs = None
     pop_sglang_is_in_ci_for_gsp = False
 
@@ -1571,6 +1598,7 @@ class TestNpuPerfMultiNodePdSepTestCaseBase(PdSepNodeMixin, CustomTestCase):
                 request_rate=self.request_rate,
                 repeat_rate=self.repeat_rate,
                 dp=self.dp,
+                prefix_num=self.prefix_num,
                 generation_kwargs=self.generation_kwargs,
             )
             assert_metrics(self, metrics)

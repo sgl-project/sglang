@@ -10,7 +10,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding, _use_aiter
+from sglang.srt.layers.rotary_embedding.base import (
+    RotaryEmbedding,
+)
 from sglang.srt.layers.rotary_embedding.utils import (
     apply_rotary_pos_emb_native,
     rotary_embedding_cpu,
@@ -19,30 +21,29 @@ from sglang.srt.layers.rotary_embedding.utils import (
 )
 from sglang.srt.layers.rotary_embedding.yarn import (
     _extend_yarn_cache,
-    yarn_find_correction_range,
-    yarn_get_mscale,
-    yarn_linear_ramp_mask,
+    deepseek_yarn_inv_freq,
+    deepseek_yarn_mscale,
 )
 from sglang.srt.utils import (
     cpu_has_amx_support,
     get_device,
-    is_cuda,
     is_gfx1250_supported,
     is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
-_is_cuda = is_cuda()
+_use_aiter = use_aiter()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter_rope_gfx1250 = _use_aiter and is_gfx1250_supported()
 _is_cpu_amx_available = cpu_has_amx_support()
 
+if _is_npu:
+    from sgl_kernel_npu.operators import rope as npu_rope_ops
+
 if _use_aiter_rope_gfx1250:
     import aiter
-
-if _is_npu:
-    import torch_npu
 
 
 class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
@@ -138,6 +139,9 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         sin = freqs.sin() * mscale
         cache = torch.cat((cos, sin), dim=-1)
         return cache
+
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        return False
 
     def forward(
         self,
@@ -294,6 +298,9 @@ class FourierRotaryEmbedding(nn.Module):
         cache = torch.cat((cos, sin), dim=-1)
         return cache
 
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        return False
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -372,15 +379,14 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         self.attn_factor = attn_factor
         self.beta_fast = beta_fast
         self.beta_slow = beta_slow
-        self.mscale = float(
-            yarn_get_mscale(self.scaling_factor, float(mscale))
-            / yarn_get_mscale(self.scaling_factor, float(mscale_all_dim))
-            * attn_factor
+        self.mscale = deepseek_yarn_mscale(
+            self.scaling_factor, mscale, mscale_all_dim, attn_factor
         )
         self.cos_cached_total = None
         self.sin_cached_total = None
         self.cos_cached = None
         self.sin_cached = None
+        self.lerope_alpha: Optional[torch.Tensor] = None
         self.device = device if device is not None else get_device()
         super().__init__(
             head_size, rotary_dim, max_position_embeddings, base, is_neox_style, dtype
@@ -390,6 +396,22 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
             self._forward_method = self._forward_aiter_cached
         elif _is_hip:
             self._forward_method = self.forward_native
+
+    def set_lerope_alpha(self, lerope_alpha: torch.Tensor) -> None:
+        """Update in place so existing cache references see the LeRoPE frequencies."""
+        assert lerope_alpha.shape == (self.rotary_dim // 2,), lerope_alpha.shape
+        assert not _is_npu, "LeRoPE does not rebuild the NPU cos/sin tables"
+        self.lerope_alpha = lerope_alpha.detach().to(
+            device=self.cos_sin_cache.device, dtype=torch.float32
+        )
+        with torch.no_grad():
+            cache = self._compute_cos_sin_cache()
+            assert cache.shape == self.cos_sin_cache.shape, (
+                cache.shape,
+                self.cos_sin_cache.shape,
+            )
+            self.cos_sin_cache.copy_(cache)
+        self._aiter_cos_sin = None
 
     def _build_aiter_cos_sin(self, dtype: torch.dtype) -> None:
         # The kernel indexes cos/sin as contiguous [max_pos, rotary_dim / 2]
@@ -439,30 +461,17 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         return query.view(query_shape), key.view(key_shape)
 
     def _compute_inv_freq(self, scaling_factor: float) -> torch.Tensor:
-        pos_freqs = self.base ** (
-            torch.arange(0, self.rotary_dim, 2, dtype=torch.float, device=self.device)
-            / self.rotary_dim
+        return deepseek_yarn_inv_freq(
+            base=self.base,
+            rotary_dim=self.rotary_dim,
+            max_position_embeddings=self.max_position_embeddings,
+            scaling_factor=scaling_factor,
+            beta_fast=self.beta_fast,
+            beta_slow=self.beta_slow,
+            extrapolation_factor=self.extrapolation_factor,
+            device=self.device,
+            lerope_alpha=self.lerope_alpha,
         )
-        inv_freq_extrapolation = 1.0 / pos_freqs
-        inv_freq_interpolation = 1.0 / (scaling_factor * pos_freqs)
-        low, high = yarn_find_correction_range(
-            self.beta_fast,
-            self.beta_slow,
-            self.rotary_dim,
-            self.base,
-            self.max_position_embeddings,
-        )
-        inv_freq_mask = (
-            1
-            - yarn_linear_ramp_mask(
-                low, high, self.rotary_dim // 2, dtype=torch.float, device=self.device
-            )
-        ) * self.extrapolation_factor
-        inv_freq = (
-            inv_freq_interpolation * (1 - inv_freq_mask)
-            + inv_freq_extrapolation * inv_freq_mask
-        )
-        return inv_freq
 
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         inv_freq = self._compute_inv_freq(self.scaling_factor)
@@ -579,12 +588,13 @@ class DeepseekScalingRotaryEmbedding(RotaryEmbedding):
         if self.rotary_dim < self.head_size:
             query_pass = query[..., self.rotary_dim :]
             key_pass = key[..., self.rotary_dim :]
-        query_rot = torch_npu.npu_interleave_rope(
+        query_rot = npu_rope_ops.interleave_rope(
             query_rot.reshape(num_tokens, num_q_heads, 1, self.rotary_dim),
             cos,
             sin,
         )
-        key_rot = torch_npu.npu_interleave_rope(
+
+        key_rot = npu_rope_ops.interleave_rope(
             key_rot.reshape(num_tokens, num_k_heads, 1, self.rotary_dim),
             cos,
             sin,

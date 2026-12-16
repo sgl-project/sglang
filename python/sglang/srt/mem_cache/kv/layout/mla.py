@@ -736,4 +736,5 @@ class MLAHostLayout(msgspec.Struct, frozen=True, kw_only=True):
             page_unified_layout=page_layout,
             dcp_size=options.dcp_size,
             dcp_rank=options.dcp_rank,
+            io_backend=options.io_backend,
         )

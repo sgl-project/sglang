@@ -4,6 +4,8 @@ description: "Serve LingBot World 2.0 realtime camera-controlled video world mod
 metatags:
     description: "Serve LingBot World 2.0 realtime camera-controlled video world models with SGLang-diffusion."
 tag: REALTIME
+modalities: [video]
+use_cases: [robotics]
 ---
 
 import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
@@ -46,12 +48,6 @@ sglang serve \
   --vae-config.use-parallel-decode true \
   --vae-config.parallel-decode-mode spatial \
   --enable-torch-compile false
-```
-
-Intel Xeon CPU deployment is supported with `SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu`; omit GPU-only parallel and offload flags.
-
-```bash Command
-SGLANG_DIFFUSION_PLATFORM_OVERRIDE=cpu sglang serve --model-path robbyant/lingbot-world-v2-14b-causal-fast-diffusers --pipeline-class-name LingBotWorldCausalDMDPipeline
 ```
 
 ### Optional KV-Cache Compression

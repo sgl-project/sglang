@@ -18,7 +18,7 @@ PD Disaggregation resolves these by separating the two stages, enabling tailored
 
 For the design details, please refer to [link](https://docs.google.com/document/d/1rQXJwKd5b9b1aOzLh98mnyMhBMhlxXA5ATZTHoQrwvc/edit?tab=t.0).
 
-Currently, we support Mooncake and NIXL as the transfer engine.
+The transfer engine is selected with `--disaggregation-transfer-backend`: `mooncake` (default), `mooncake_tcp`, `nixl`, `mori`, or `ascend`.
 
 ## Decode allocation policy
 
@@ -41,10 +41,11 @@ requests for destination KV capacity. It also retains KV on prefill longer and
 removes overlap between chunked prefill and KV transfer. Compare both policies
 for your workload; this option is not a general throughput improvement.
 
-This initial implementation requires Mooncake (RDMA or `mooncake_tcp`), the Python
-bootstrap registry, attention TP/CP sizes of one, and a decode pipeline size of one;
-prefill may use pipeline parallelism. Attention DP
-is allowed when each DP rank has attention TP size one. Prefill automatically
+This initial implementation requires Mooncake (RDMA or `mooncake_tcp`) or NIXL, the
+Python bootstrap registry, an attention CP size of one, and a decode pipeline size of one;
+prefill may use pipeline parallelism with Mooncake. Attention TP, attention DP, and decode context
+parallelism (`--dcp-size`) are supported; for MLA models, decode attention TP must be at
+least prefill attention TP. Prefill automatically
 resolves `--optimistic-prefill-attempts` from zero to one; configurations that
 disable optimistic prefill after model validation are rejected.
 Chunked prefill does not yield just because decode has not admitted the request.
@@ -129,7 +130,7 @@ Serving-side capability enforcement is tracked in [#39122](https://github.com/sg
 ### Requirements
 
 ```bash
-uv pip install mooncake-transfer-engine
+uv pip install "mooncake-transfer-engine-cuda13==0.3.14"
 ```
 
 On Intel XPU, the PyPI wheel has no XPU support. Use the XPU Docker image (`docker/xpu.Dockerfile`), or build Mooncake from source with icpx and `-DUSE_XPU=ON -DUSE_TENT=ON`; see [Intel GPUs (XPU)](../hardware-platforms/xpu) for the runtime settings.
@@ -387,6 +388,11 @@ Please be aware that this setting will cause prefill instances to take a longer 
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Timeout (seconds) for receiving KV Cache after request initialization</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`300`</td>
     </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>**`SGLANG_DISAGGREGATION_MAX_HEADER_VER`**</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Highest control-plane wire version to advertise and speak; `0` rolls back to the legacy ZMQ frames. Prefill and decode use the highest version both support</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Unset (all supported)</td>
+    </tr>
   </tbody>
 </table>
 
@@ -471,10 +477,10 @@ sgl-router \
 ## NIXL
 ### Requirements
 
-Install via pip.
+Install via pip. The `nixl` package pulls the CUDA 12 binaries, so on a CUDA 13 environment install it without dependencies together with `nixl-cu13`:
 
 ```bash
-pip install nixl
+pip install nixl nixl-cu13 --no-deps
 ```
 
 Or build from source - may be required if you already have UCX installed.
@@ -609,18 +615,73 @@ To use per-GPU CLI selection, unset `UCX_NET_DEVICES`; keep it configured on hos
 Use ascend backend with [memfabric_hybrid](https://gitcode.com/Ascend/memfabric_hybrid) and ASCEND_MF_STORE_URL being set
 
 ```bash Command
-pip install memfabric-hybrid==1.0.0
+pip install "memfabric-hybrid==1.5.0.dev20261127"
 export ASCEND_MF_STORE_URL="tcp://xxx.xx.xxx.xxx:xxxx"
 ```
-Use mooncake backend, more details can be found in mooncake section.
-```bash
-export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
-```
+For the Mooncake backend, see [Mooncake backend with TENT and MemFabric](#mooncake-backend-with-tent-and-memfabric).
+
 ASCEND_NPU_PHY_ID need to be set in container env
 ```bash
 export ASCEND_NPU_PHY_ID=xxx
 ```
 
+### Mooncake backend with TENT and MemFabric
+
+Use Mooncake with TENT and MemFabric to transfer KV cache between prefill and decode services on Ascend NPU. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation#memfabric-hybrid) on each node and ensure the service process can load the MemFabric library `libmf_smem.so`.
+
+1. Select the Mooncake transfer backend in both the prefill and decode launch commands.
+
+   ```bash
+   --disaggregation-transfer-backend mooncake
+   ```
+
+2. Set the following environment variables before starting each prefill or decode service. See the [Mooncake environment variables](/docs/hardware-platforms/ascend-npus/reference/environment_variables#mooncake-tent-and-memfabric).
+
+   ```bash
+   # Mooncake + TENT + MemFabric
+   export MC_USE_TENT=1
+   export MC_TENT_CONF="/etc/sglang/memfabric_tent.json"
+   export MF_PROTOCOL=device_sdma
+   export MF_TRANSFER_TIMEOUT=10000
+   export ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE=true
+
+   # Clear transport overrides inherited from older launch environments.
+   unset MC_FORCE_TCP MF_DATA_OP_TYPE SGLANG_MF_SPLIT_PROTOCOLS
+   ```
+
+3. Create the TENT configuration at the absolute path in `MC_TENT_CONF`. Use a path that the service process can read, including when it runs in a container. This example enables only the MemFabric transport.
+
+   ```json
+   {
+     "metadata_type": "p2p",
+     "rpc_server_hostname": "192.0.2.10",
+     "rpc_server_port": 0,
+     "log_level": "info",
+     "transports": {
+       "memfabric": {"enable": true},
+       "ascend_direct": {"enable": false},
+       "rdma": {"enable": false},
+       "tcp": {"enable": false},
+       "shm": {"enable": false},
+       "gds": {"enable": false},
+       "hp_tcp": {"enable": false},
+       "fabric": {"enable": false},
+       "mnnvl": {"enable": false},
+       "nvlink": {"enable": false}
+     },
+     "policy": [{
+       "name": "default_memory",
+       "segment_type": "memory",
+       "transports": ["memfabric"]
+     }]
+   }
+   ```
+
+   Replace the example address `192.0.2.10` with a local IP of the service that peer services can reach. On multiple nodes, set `rpc_server_hostname` to each service's own node or pod IP. With `rpc_server_port` set to `0`, Mooncake selects an available port.
+
+After startup, check the prefill and decode logs for the loaded TENT configuration and `data_op_type=device_sdma`.
+
+To also use Mooncake Store for HiCache L3, set `--hicache-storage-backend mooncake` and configure the [Store connection](/docs/advanced_features/hicache_best_practices#deployment-with-mooncake).
 
 ### MIMO Single Node
 

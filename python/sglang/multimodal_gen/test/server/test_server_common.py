@@ -1840,6 +1840,9 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                     self._test_diffusion_request(case, diffusion_server, request_index)
             except PerformanceValidationError as exc:
                 _print_case_log_separator(case.id, f"FAILED {label}")
+                if failures:
+                    failures.append(f"[{label}] {exc}")
+                    break
                 raise PerformanceValidationError(f"[{label}] {exc}") from exc
             except pytest.skip.Exception as exc:
                 if request_index == 1:
@@ -1874,7 +1877,11 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
         if os.environ.get("SGLANG_GEN_GT", "0") == "1":
             self._save_gt_output(lead, content)
         elif lead.run_consistency_check:
-            self._validate_consistency(lead, content)
+            try:
+                self._validate_consistency(lead, content)
+            except (Exception, pytest.fail.Exception):
+                save_failed_generation(lead.id, 1, content)
+                raise
 
     def _test_diffusion_request(
         self,
@@ -1903,8 +1910,10 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
             return
 
         failures: list[str] = []
+        perf_error = None
 
         def run_case_check(name: str, fn: Callable[[], None]) -> None:
+            nonlocal perf_error
             try:
                 fn()
             except BaseException as exc:
@@ -1913,8 +1922,8 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                 if name == "performance" and isinstance(
                     exc, (AssertionError, pytest.fail.Exception)
                 ):
-                    save_failed_generation(case.id, request_index, content)
-                    raise PerformanceValidationError(f"[performance] {exc}") from exc
+                    perf_error = exc
+                    return
                 message = str(exc)
                 separator = "\n" if "\n" in message else " "
                 failures.append(
@@ -1966,17 +1975,6 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
 
             run_case_check("mesh correctness", validate_mesh_output)
 
-        if case.run_models_api_check:
-            run_case_check(
-                "/v1/models endpoint",
-                lambda: self._test_v1_models_endpoint(diffusion_server, case),
-            )
-        if case.run_t2v_input_reference_check:
-            run_case_check(
-                "t2v input_reference rejection",
-                lambda: self._test_t2v_rejects_input_reference(diffusion_server, case),
-            )
-
         if (
             case.run_consistency_check
             and os.environ.get("SGLANG_SKIP_CONSISTENCY", "0") != "1"
@@ -1990,6 +1988,26 @@ Pinned revision used by this check: {SGL_TEST_FILES_CI_DATA_REVISION}
                     "audio consistency",
                     lambda: self._validate_audio_consistency(case, content),
                 )
+
+        # Score the existing output before deciding whether this is a retryable
+        # timing failure. No extra generation is needed to detect wrong pixels.
+        if perf_error is not None:
+            save_failed_generation(case.id, request_index, content)
+            detail = f"[performance] {perf_error}"
+            if failures:
+                pytest.fail("\n\n".join([*failures, detail]), pytrace=False)
+            raise PerformanceValidationError(detail) from perf_error
+
+        if case.run_models_api_check:
+            run_case_check(
+                "/v1/models endpoint",
+                lambda: self._test_v1_models_endpoint(diffusion_server, case),
+            )
+        if case.run_t2v_input_reference_check:
+            run_case_check(
+                "t2v input_reference rejection",
+                lambda: self._test_t2v_rejects_input_reference(diffusion_server, case),
+            )
 
         # before the LoRA checks below, which change the server's adapter state
         if case.reference_quality is not None or case.run_lora_effect_check:

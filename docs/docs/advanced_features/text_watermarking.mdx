@@ -320,7 +320,7 @@ A detector written from scratch instead of reusing this package must implement t
 | Feature | Status | Behavior and validation |
 | --- | --- | --- |
 | CUDA graphs | Verified | Decode graphs, eager fallback, and fused state updates use the same selector contract. |
-| Overlap scheduling | Verified | Prompt initialization is carried with the delayed sampling batch. |
+| Overlap scheduling | Verified | Prompt initialization is carried with the step's sampling batch. |
 | Tensor parallelism | Verified | TP2 and TP4 ordinary decode, plus NEXTN with TP2, produce detectable output without rank divergence. |
 | Mixed enabled and disabled requests | Verified | Keys, context windows, histories, and enablement are resolved per request. |
 | JSON schema and regex grammars | Verified | Grammar masking runs before watermark selection; strict outputs remain valid and detectable. |

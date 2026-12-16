@@ -123,10 +123,6 @@ class FakeKVSender(BaseKVSender):
             f"FakeKVSender init with num_kv_indices: {num_kv_indices}, aux_index: {aux_index}"
         )
 
-    def should_send_kv_chunk(self, num_pages: int, last_chunk: bool) -> bool:
-        # A zero-page last chunk must still send: poll() only concludes after send().
-        return num_pages > 0 or last_chunk
-
     def send(
         self,
         kv_indices: npt.NDArray[np.int32],

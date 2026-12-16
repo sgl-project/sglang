@@ -2,6 +2,7 @@
 title: InternVL3.5
 metatags:
     description: "Deploy InternVL3.5 vision-language model with SGLang - community contribution guide for OpenGVLab's multimodal model."
+modalities: [text]
 ---
 
 

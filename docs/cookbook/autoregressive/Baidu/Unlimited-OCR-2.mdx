@@ -2,6 +2,7 @@
 title: Unlimited-OCR-2
 description: "Deploy Baidu Unlimited-OCR-2 with SGLang for multi-page and book-length document OCR: DASH sparse attention, page-window splitting with KV reuse, one request per document."
 tag: NEW
+modalities: [text]
 ---
 
 ## Deployment

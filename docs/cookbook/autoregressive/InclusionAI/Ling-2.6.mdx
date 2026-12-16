@@ -2,6 +2,7 @@
 title: Ling-2.6
 metatags:
     description: "Deploy the Ling-2.6 family with SGLang - Ling-2.6-flash (104B total / 7.4B active BF16 MoE) and Ling-2.6-1T (~1T FP8 MoE) with hybrid linear attention and agentic tool calling."
+modalities: [text]
 ---
 
 ## 1. Model Introduction

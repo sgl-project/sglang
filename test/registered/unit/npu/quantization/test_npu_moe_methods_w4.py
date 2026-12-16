@@ -1,0 +1,171 @@
+"""Unit tests for Ascend W4A4 and W4A8 MoE weight post-processing."""
+
+import unittest
+from typing import Any
+
+import numpy as np
+import torch
+import torch_npu  # noqa: F401
+
+import sglang.srt.layers.quantization  # noqa: F401
+from sglang.srt.hardware_backend.npu.moe import standard_dispatch
+from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+    NPUW4A4Int4MoEMethod,
+    NPUW4A8Int8MoEMethod,
+)
+from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_npu_ci(est_time=20, suite="extra-b-test-1-npu-a3")
+register_npu_ci(est_time=20, suite="nightly-test-1-npu-a3", nightly=True)
+
+
+class _Layer(torch.nn.Module):
+    def __init__(self, **params):
+        super().__init__()
+        for name, value in params.items():
+            self.register_parameter(
+                name, torch.nn.Parameter(value, requires_grad=False)
+            )
+        self.dispatcher = _RecordingDispatcher()
+
+
+class _RecordingDispatcher:
+    def __init__(self):
+        self.quant_config = None
+        self.calls = 0
+
+    def set_quant_config(self, config):
+        self.calls += 1
+        self.quant_config = config
+
+
+class TestW4A4ProcessWeights(CustomTestCase):
+    def _method(self):
+        # Skip __init__: it builds the grouped-matmul kernel wrappers.
+        return object.__new__(NPUW4A4Int4MoEMethod)
+
+    def _layer(self, with_offset):
+        experts, out_dim, in_dim = 1, 8, 8
+        params = dict(
+            w13_weight=torch.zeros(
+                experts, in_dim, out_dim, device="npu", dtype=torch.int8
+            ),
+            w13_weight_scale=torch.ones(
+                experts, out_dim, 1, device="npu", dtype=torch.float32
+            ),
+        )
+        if with_offset:
+            params["w13_weight_offset"] = torch.zeros(
+                experts, out_dim, 1, device="npu", dtype=torch.float32
+            )
+        return _Layer(**params)
+
+    def test_packs_weight_and_reinterprets_scale(self):
+        method = self._method()
+        layer = self._layer(with_offset=True)
+
+        method.process_weights_after_loading(layer, "w13")
+
+        scale: Any = layer.w13_weight_scale
+        self.assertIsInstance(scale, torch.nn.Parameter)
+        self.assertFalse(scale.requires_grad)
+        # [E, N, 1] fp32 -> [E, N] reinterpreted as uint64.
+        self.assertEqual(tuple(scale.shape), (1, 8))
+        self.assertEqual(scale.dtype, torch.int64)
+        self.assertTrue(scale.is_npu)
+
+        offset: Any = layer.w13_weight_offset
+        self.assertEqual(tuple(offset.shape), (1, 8))
+        self.assertTrue(offset.is_npu)
+
+        weight: Any = layer.w13_weight
+        # int4 pairs packed into int8, then 4 int8 viewed as one int32.
+        self.assertEqual(weight.dtype, torch.int32)
+        self.assertEqual(tuple(weight.shape), (1, 8, 1))
+        self.assertEqual(
+            getattr(layer, standard_dispatch._DISPATCH_DTYPE_ATTR),
+            standard_dispatch.DispatcherOutputDtype.BF16.value,
+        )
+
+    def test_missing_offset_is_tolerated(self):
+        method = self._method()
+        layer = self._layer(with_offset=False)
+
+        method.process_weights_after_loading(layer, "w13")
+
+        self.assertFalse(hasattr(layer, "w13_weight_offset"))
+        self.assertEqual(layer.w13_weight.dtype, torch.int32)
+
+    def test_w2_keeps_dispatch_dtype_untouched(self):
+        method = self._method()
+        layer = _Layer(
+            w2_weight=torch.zeros(1, 8, 8, device="npu", dtype=torch.int8),
+            w2_weight_scale=torch.ones(1, 8, 1, device="npu", dtype=torch.float32),
+        )
+
+        method.process_weights_after_loading(layer, "w2")
+
+        self.assertFalse(hasattr(layer, standard_dispatch._DISPATCH_DTYPE_ATTR))
+
+    def test_missing_weight_raises(self):
+        method = self._method()
+        with self.assertRaisesRegex(AttributeError, "w13_weight"):
+            method.process_weights_after_loading(_Layer(), "w13")
+
+
+class TestW4A8ProcessScale(CustomTestCase):
+    def _method(self):
+        return object.__new__(NPUW4A8Int8MoEMethod)
+
+    def test_per_channel_scale_becomes_uint64_on_device(self):
+        method = self._method()
+        scale = torch.arange(1 * 4 * 1, dtype=torch.float32).reshape(1, 4, 1) + 1.0
+
+        processed: Any = method._process_scale(
+            weight=torch.zeros(1, 2, 2, device="npu", dtype=torch.int8),
+            scale=scale,
+            per_group_scale=None,
+            is_per_channel=True,
+        )
+
+        self.assertTrue(processed.is_npu)
+        self.assertEqual(processed.dtype, torch.int64)
+        self.assertEqual(tuple(processed.shape), (1, 1, 4))
+        # Bitwise reinterpret stays on the host side, so the values are checkable.
+        expected = np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32).view(np.uint32)
+        self.assertEqual(
+            processed.cpu().numpy().reshape(-1).tolist(),
+            expected.astype(np.int64).reshape(-1).tolist(),
+        )
+
+    def test_per_group_scale_packs_channel_and_group(self):
+        method = self._method()
+        experts, k_dim, n_dim = 1, 2, 4
+        weight = torch.zeros(experts, k_dim, n_dim, device="npu", dtype=torch.int8)
+        channel_scale = torch.ones(experts, n_dim * 2, 1, dtype=torch.float32) * 2.0
+        group_scale = torch.ones(experts, 2, n_dim, dtype=torch.float32) * 3.0
+
+        processed: Any = method._process_scale(
+            weight=weight,
+            scale=channel_scale,
+            per_group_scale=group_scale,
+            is_per_channel=False,
+        )
+
+        self.assertTrue(processed.is_npu)
+        self.assertEqual(processed.dtype, torch.int64)
+        # n = n_dim * 2 = 8; group_num=1, quantgroup_num=1.
+        self.assertEqual(tuple(processed.shape), (1, 1, 8))
+        values = processed.cpu().numpy().reshape(-1)
+        fp32 = np.zeros((1, 1, 8), dtype=np.float32)
+        fp32[...] = 6.0
+        fp32 = fp32.view(np.uint32)
+        packed = np.zeros((1, 1, 16), dtype=np.uint32)
+        packed[..., ::2] = fp32
+        expected = packed.view(np.int64).reshape(-1)
+        self.assertEqual(values.tolist(), expected.tolist())
+
+
+if __name__ == "__main__":
+    unittest.main()

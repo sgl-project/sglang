@@ -2,6 +2,7 @@
 title: Inkling-2-Mini
 description: "Deploy Inkling-2-Mini with SGLang — verified launch commands, with and without DSpark speculative decoding, for Thinking Machines' looped NVFP4 / MXFP8 Mixture-of-Experts model on GB300, H200, RTX PRO 6000, RTX 5090, DGX Spark, AMD MI350X / MI355X, and TPU7x."
 tag: NEW
+modalities: [text]
 ---
 
 <Callout icon="rocket" color="#d55816">

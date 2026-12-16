@@ -3,16 +3,15 @@
 /docker @Fridge003 @ispobock @HaiShaw @ishandhanani @yctseng0211 @sogalin
 /docker/npu.Dockerfile @ping1jing2 @iforgetmyname @whybeyoung
 /docker/sgl-router.Dockerfile @sherlockwu @Kangyan-Zhou @ShangmingCai
-/docs @wisclmy0611 @zijiexia @sogalin
-/docs @wisclmy0611 @zijiexia @Richardczl98 @JustinTong0323 @sogalin
+/docs @wisclmy0611 @zijiexia @Richardczl98 @JustinTong0323 @HaiShaw @sogalin @1am9trash @kkHuang-amd
 /python/pyproject.toml @merrymercy @Fridge003 @ispobock
-/python/sglang/kernels @DarkSharpness @HaiShaw @BBuf @celve @HydraQYH @yuan-luo
-/python/sglang/kernels/ops/diffusion @yingluosanqian @BBuf @mickqian @triple-mu @niehen6174
-/python/sglang/kernels/ops/attention/fla @yizhang2077 @hebiao064 @yuan-luo
-/python/sglang/kernels/ops/attention/linear @yizhang2077 @hebiao064 @yuan-luo
+/python/sglang/kernels @DarkSharpness @HaiShaw @BBuf @celve @HydraQYH @yuan-luo @1am9trash @kkHuang-amd @zijiecode
+/python/sglang/kernels/ops/diffusion @yingluosanqian @BBuf @mickqian @triple-mu @niehen6174 @HaiShaw @1am9trash @yichiche
+/python/sglang/kernels/ops/attention/fla @yizhang2077 @hebiao064 @yuan-luo @HaiShaw @1am9trash
+/python/sglang/kernels/ops/attention/linear @yizhang2077 @hebiao064 @yuan-luo @HaiShaw @1am9trash @kkHuang-amd @RolaoDenthu
 /python/sglang/kernels/ops/lora @Ying1123 @Fridge003 @lifuhuang @yushengsu-thu @jybsuper
 /python/sglang/kernels/jit/csrc/lora @Ying1123 @Fridge003 @lifuhuang @yushengsu-thu @jybsuper
-/python/sglang/multimodal_gen @mickqian @ping1jing2 @HaiShaw @yichiche @AgainstEntropy @BBuf @triple-mu @kevin-mii @niehen6174 @JackZeng0208 @rwang5203
+/python/sglang/multimodal_gen @mickqian @ping1jing2 @HaiShaw @yichiche @AgainstEntropy @BBuf @triple-mu @kevin-mii @niehen6174 @JackZeng0208 @rwang5203 @avjves
 /python/sglang/multimodal_gen/runtime/cache @DefTruth
 /python/sglang/multimodal_gen/runtime/layers/quantization/ @HaiShaw @BowenBao @OrangeRedeng @TallMessiWu
 /python/sglang/multimodal_gen/test/server/ascend  @ping1jing2 @ssshinigami @Makcum888e @e-martirosian
@@ -42,15 +41,15 @@
 /python/sglang/srt/hardware_backend/npu @ping1jing2 @iforgetmyname @whybeyoung
 /python/sglang/srt/hardware_backend/gpu/quantization @Alisehen
 /python/sglang/srt/hardware_backend/npu/quantization @OrangeRedeng @TamirBaydasov @Alisehen @TallMessiWu
-/python/sglang/srt/layers @merrymercy @Ying1123 @Fridge003 @ispobock @HaiShaw @ch-wan @BBuf @Edwardf0t1
-/python/sglang/srt/layers/attention @merrymercy @Fridge003 @ispobock @Qiaolin-Yu @hebiao064 @HaiShaw
+/python/sglang/srt/layers @merrymercy @Ying1123 @Fridge003 @ispobock @HaiShaw @ch-wan @BBuf @Edwardf0t1 @1am9trash @kkHuang-amd @zijiecode
+/python/sglang/srt/layers/attention @merrymercy @Fridge003 @ispobock @Qiaolin-Yu @hebiao064 @HaiShaw @1am9trash @kkHuang-amd @zijiecode @RolaoDenthu
 /python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py @yizhang2077 @hebiao064 @hanming-lu @yuan-luo
-/python/sglang/srt/layers/attention/linear @yizhang2077 @hebiao064 @yuan-luo @hanming-lu
+/python/sglang/srt/layers/attention/linear @yizhang2077 @hebiao064 @yuan-luo @hanming-lu @HaiShaw @1am9trash @kkHuang-amd @zijiecode @RolaoDenthu
 /python/sglang/srt/layers/attention/mamba @yizhang2077 @hebiao064
 /python/sglang/srt/layers/attention/dsa @1am9trash @hubertlu-tw @kkHuang-amd @HaiShaw @Fridge003 @YAMY1234 @rainj-me
 /python/sglang/srt/layers/attention/dsa/dsa_topk_backend.py @1am9trash @hubertlu-tw @kkHuang-amd @HaiShaw @Fridge003 @YAMY1234 @rainj-me @zianglih
 /python/sglang/srt/layers/attention/vision.py @mickqian @yuan-luo @yhyang201
-/python/sglang/srt/layers/quantization @ch-wan @BBuf @Edwardf0t1 @FlamingoPg @AniZpZ @HaiShaw @b8zhong @OrangeRedeng @TamirBaydasov @Alisehen @TallMessiWu
+/python/sglang/srt/layers/quantization @ch-wan @BBuf @Edwardf0t1 @FlamingoPg @AniZpZ @HaiShaw @b8zhong @OrangeRedeng @TamirBaydasov @Alisehen @TallMessiWu @1am9trash @kkHuang-amd
 /python/sglang/srt/layers/quantization/nvfp4_online.py @zianglih
 /python/sglang/srt/layers/quantization/quark @HaiShaw @kkHuang-amd @yichiche @hubertlu-tw @1am9trash @BowenBao
 /python/sglang/srt/lora @Ying1123 @Fridge003 @lifuhuang @yushengsu-thu @jybsuper
@@ -58,8 +57,8 @@
 /python/sglang/srt/managers/hisparse_coordinator.py @merrymercy @Ying1123 @hnyls2002 @xiezhq-hermann @hzh0425 @ispobock @alphabetc1 @huangtingwei9988
 /python/sglang/srt/managers/scheduler_pp_mixin.py @ShangmingCai @XucSh
 /python/sglang/srt/managers/tokenizer_manager_score_mixin.py @sundar24295s @fortunecookiee
-/python/sglang/srt/mem_cache @merrymercy @Ying1123 @hnyls2002 @xiezhq-hermann @hanming-lu @yizhang2077 @hzh0425 @ispobock @alphabetc1 @huangtingwei9988
-/python/sglang/srt/mem_cache/allocator @hnyls2002 @hzh0425 @xiezhq-hermann @ispobock @alphabetc1 @huangtingwei9988
+/python/sglang/srt/mem_cache @merrymercy @Ying1123 @hnyls2002 @xiezhq-hermann @hanming-lu @yizhang2077 @hzh0425 @ispobock @alphabetc1 @huangtingwei9988 @HaiShaw @1am9trash @kkHuang-amd
+/python/sglang/srt/mem_cache/allocator @hnyls2002 @hzh0425 @xiezhq-hermann @ispobock @alphabetc1 @huangtingwei9988 @HaiShaw @1am9trash @kkHuang-amd
 /python/sglang/srt/mem_cache/rust_tree_core @Jialin @hzh0425 @xiezhq-hermann @ispobock @alphabetc1
 /python/sglang/srt/mem_cache/storage/mooncake_store @huangtingwei9988 @stmatengss
 /python/sglang/srt/mem_cache/storage/nixl @iyastreb @ovidiusm @lluki
@@ -71,7 +70,7 @@
 /python/sglang/srt/models/deepseek_common @Fridge003 @ispobock @fzyzcjy @ch-wan
 /python/sglang/srt/models/deepseek_v2.py @fzyzcjy @zhyncs @ispobock @ch-wan @merrymercy @Fridge003
 /python/sglang/srt/models/transformers.py @adarshxs
-/python/sglang/srt/monokernels @kevin-mii @HaiShaw @kkHuang-amd
+/python/sglang/srt/monokernels @kevin-mii @HaiShaw @kkHuang-amd @1am9trash @zijiecode
 /python/sglang/srt/multimodal @mickqian @JustinTong0323 @yhyang201 @yuan-luo @HaiShaw @yctseng0211
 /python/sglang/srt/observability @merrymercy @fzyzcjy @sufeng-buaa
 /python/sglang/srt/parser @JustinTong0323
