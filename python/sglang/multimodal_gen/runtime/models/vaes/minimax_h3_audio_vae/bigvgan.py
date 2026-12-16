@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT AND Apache-2.0
+# SPDX-License-Identifier: MIT
 # Copyright (c) 2024 NVIDIA CORPORATION.
 #   Licensed under the MIT license.
 

@@ -179,9 +179,6 @@ class LowPassFilter1d(nn.Module):
 
 
 class UpSample1d(nn.Module):
-    # Enabled by the MiniMax-H3 audio decoder only.
-    use_npu_polyphase = False
-
     def __init__(self, ratio=2, kernel_size=None):
         super().__init__()
         self.ratio = ratio
@@ -223,8 +220,7 @@ class UpSample1d(nn.Module):
 
     def forward(self, x):
         if (
-            self.use_npu_polyphase
-            and x.device.type == "npu"
+            x.device.type == "npu"
             and x.dtype == self.filter.dtype == torch.float32
             and self.ratio == 2
             and self.kernel_size == 12

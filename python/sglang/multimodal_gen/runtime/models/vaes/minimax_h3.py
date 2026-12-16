@@ -12,7 +12,6 @@ from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_call
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
-from sglang.multimodal_gen.runtime.models.vaes.alias_free import UpSample1d
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,
@@ -27,10 +26,6 @@ from sglang.multimodal_gen.runtime.models.vaes.minimax_h3_video_vae.klvae import
     get_tile_parallel_state,
     tile_owners,
 )
-from sglang.multimodal_gen.runtime.platforms import current_platform
-from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-
-logger = init_logger(__name__)
 
 
 class MiniMaxH3VideoVAE(AutoencoderKLLegacy, LayerwiseOffloadableModuleMixin):
@@ -206,18 +201,6 @@ class MiniMaxH3AudioVAE(DacAudioVAE, LayerwiseOffloadableModuleMixin):
             attn_proj=True,
             decoder_type="bigvgan",
         )
-        if current_platform.is_npu():
-            count = 0
-            for module in self.decoder.modules():
-                if isinstance(module, UpSample1d):
-                    module.use_npu_polyphase = True
-                    count += 1
-            logger.info(
-                "MiniMax H3 audio VAE: enabled NPU polyphase on %d FIR "
-                "and %d stage upsamplers (FP32)",
-                count,
-                sum(len(stage) for stage in self.decoder.ups),
-            )
         self.config = config
 
 
