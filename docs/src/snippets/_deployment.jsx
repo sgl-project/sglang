@@ -2546,9 +2546,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               </strong>
             </div>
             <div>
-              {renderStatus(recommendedIsVerified ? "verified" : "unverified")}
               {recommendedInUse
-                ? <small>In use</small>
+                ? renderStatus(recommendedIsVerified ? "verified" : "unverified")
                 : <button type="button" className="sgd-builder-text-action" onClick={restoreRecommendedRecipe}>Use {recommendedLabel.toLowerCase()} recipe</button>}
             </div>
           </section>
@@ -2569,8 +2568,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     onClick={() => handleSelect("hw", item.id)}
                   >
                     <span className="sgd-builder-choice-dot" aria-hidden="true" />
-                    <strong>{item.label}</strong>
-                    <small>{item.subtitle}</small>
+                    <span className="sgd-builder-hw-line">
+                      <strong>{item.label}</strong>
+                      <small>{item.subtitle}</small>
+                    </span>
                   </button>
                 );
               })}

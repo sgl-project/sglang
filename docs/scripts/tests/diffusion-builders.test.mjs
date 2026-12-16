@@ -740,6 +740,8 @@ test("diffusion builder uses unified single-flow rows, dimension help, resolved 
   assert.match(headerSrc, /className="sgd-builder-output-actions"/);
   assert.match(headerSrc, /className="sgd-builder-copy"/);
   assert.doesNotMatch(builderSrc.slice(codeStart, codeStart + 200), /sgd-builder-copy/);
+  assert.match(builderSrc, /className="sgd-builder-hw-line"/);
+  assert.match(builderSrc, /recommendedInUse\s*\?\s*renderStatus\(recommendedIsVerified \? "verified" : "unverified"\)\s*:\s*<button/);
 });
 
 test("diffusion builder and bare bash blocks enforce neutral palette, edge alignment, flush corners, and overflow fade", () => {
@@ -752,6 +754,10 @@ test("diffusion builder and bare bash blocks enforce neutral palette, edge align
   assert.doesNotMatch(builderCss, /oklch\([^)]*258\)/);
   assert.doesNotMatch(builderCss, /sgd-builder-setting-layout|sgd-builder-request-direct/);
   assert.match(builderCss, /--sgdb-brand:\s*#D45D44;/);
+  assert.match(builderCss, /\.sgd-builder-hardware\s*\{[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/);
+  assert.match(builderCss, /\.sgd-builder-hw-line\s*\{[^}]*align-items:\s*baseline;/);
+  assert.match(builderCss, /\.sgd-builder-status\s*\{[^}]*line-height:\s*1;/);
+  assert.match(builderCss, /\.sgd-builder-status > span\s*\{[^}]*transform:\s*translateY\(-1px\);/);
   assert.match(builderCss, /\.sgd-builder-output\s*\{[^}]*width:\s*100%;[^}]*margin:\s*0;[^}]*border-left:\s*3px solid var\(--sgdb-brand\);/);
   assert.match(builderCss, /\.sgd-builder-code > pre\s*\{[^}]*white-space:\s*pre;/);
   assert.doesNotMatch(builderCss, /overflow-wrap:\s*anywhere/);
@@ -761,7 +767,7 @@ test("diffusion builder and bare bash blocks enforce neutral palette, edge align
   assert.ok(bashStart >= 0);
   const bashCss = css.slice(bashStart);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]\s*\{[^}]*padding-top:\s*36px;[^}]*overflow:\s*hidden;/);
-  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"bash";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*12px;[^}]*font-weight:\s*500;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"Command";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*12px;[^}]*font-weight:\s*500;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-component-part="code-block-root"\]\s*\{[^}]*--code-padding-right:\s*16px;[^}]*border-top-left-radius:\s*0;[^}]*border-top-right-radius:\s*0;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-floating-buttons="true"\]\s*\{[^}]*top:\s*4\.5px;[^}]*right:\s*12px;[^}]*z-index:\s*2;/);
   assert.doesNotMatch(bashCss, /display:\s*none|visibility:\s*hidden/);

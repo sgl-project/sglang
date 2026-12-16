@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const root = new URL("../../", import.meta.url);
@@ -483,7 +483,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(legacyCss, /\.sg-command-visualizer \.sg-command-input:focus-visible/);
   assert.match(legacyCss, /:where\(\.sg-command-visualizer-tab, \.sg-recipe-rating-btn\):focus-visible\s*\{[^}]*z-index:\s*1;/);
 
-  assert.match(cssSource, /:where\(#navbar, #sidebar, #content-area, #content-side-layout, \.sg-command-visualizer, \.sgc-dir, \.sgc-recipe-tags\),\s*:where\(\.sg-command-visualizer, \.sgc-dir\) :where\(button, select, input\)\s*\{[^}]*text-rendering:\s*geometricPrecision;[^}]*font-kerning:\s*normal;[^}]*font-feature-settings:\s*"kern" 1;[^}]*font-optical-sizing:\s*none;/);
+  assert.match(cssSource, /:where\(#navbar, #sidebar, #content-area, #content-side-layout, \.sg-command-visualizer, \.sgc-dir, \.sgc-recipe-tags\),\s*:where\(#navbar, #sidebar, #content-area, #content-side-layout, \.sg-command-visualizer, \.sgc-dir\) :where\(button, select, option, input, textarea\)\s*\{[^}]*text-rendering:\s*geometricPrecision;[^}]*font-kerning:\s*normal;[^}]*font-feature-settings:\s*"kern" 1;[^}]*font-optical-sizing:\s*none;/);
   assert.match(cssSource, /:where\(pre, code, kbd, samp, \.katex, \.katex \*\)\s*\{[^}]*text-rendering:\s*auto;/);
   assert.match(cssSource, /body:has\(\.sg-modal-backdrop\) #navbar\s*\{[^}]*z-index:\s*1;/);
   assert.match(cssSource, /body:has\(\.sg-modal-backdrop\) #content-area\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*60;/);
@@ -522,6 +522,51 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /\.sgc-recipe-tags > a:hover\s*\{[^}]*border-color:\s*rgba\(55,\s*48,\s*163,\s*0\.30\);[^}]*text-decoration:\s*none;/);
   assert.doesNotMatch(cssSource, /\.sgc-recipe-tags > a[^{]*\{[^}]*text-decoration:\s*underline/);
   assert.match(darkDirCss, /:is\(html\.dark, \[data-theme="dark"\]\) \.sgc-recipe-tags > a:hover\s*\{[^}]*border-color:\s*rgba\(165,\s*180,\s*252,\s*0\.50\);[^}]*text-decoration:\s*none;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select option\s*\{[^}]*text-rendering:\s*geometricPrecision;/);
+  assert.match(cssSource, /@media \(min-width: 641px\)\s*\{\s*\.sg-command-visualizer \.sg-command-select\s*\{\s*text-overflow:\s*clip !important;\s*\}\s*\}/);
+  assert.match(cssSource, /\.sg-agentx \.sg-agentx-win-actions\s*\{[^}]*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\);/);
+  assert.match(cssSource, /\.sg-agentx \.sg-agentx-tabs\s*\{[^}]*flex-wrap:\s*nowrap !important;/);
+  assert.match(cssSource, /\.sg-command-visualizer:not\(\.sgd-command-builder\) input\[type="checkbox"\]\s*\{[^}]*accent-color:\s*#D45D44;/);
+  assert.match(cssSource, /\.sg-legacy-plate > div > div:nth-child\(2\)\s*\{[^}]*align-items:\s*stretch !important;/);
+  assert.match(cssSource, /\.sg-legacy-plate label\s*\{[^}]*flex:\s*1 0 auto !important;[^}]*white-space:\s*nowrap;/);
+  assert.match(cssSource, /\.sg-mamba-calc \.sg-mamba-grid\s*\{[^}]*grid-template-columns:\s*1fr !important;/);
+  assert.match(cssSource, /\.sg-specbundle \.sg-specbundle-card\s*\{[^}]*flex-direction:\s*column !important;[^}]*align-items:\s*stretch !important;/);
+
+  const agentxSource = readFileSync(new URL("src/snippets/_agentx.jsx", root), "utf8");
+  const axStyles = agentxSource.slice(agentxSource.indexOf("// ==== 5. Styles ===="));
+  assert.doesNotMatch(axStyles, /#1f2937|#111827|#374151|⧉|🔗|⚠️/);
+  assert.match(axStyles, /className="not-prose sg-command-visualizer sg-agentx"/);
+  assert.match(axStyles, /winBar:\s*\{[^}]*alignItems:\s*"flex-start"/);
+  assert.match(axStyles, /segNum:\s*\(on\)\s*=>\s*\(\{[^}]*padding:\s*"1\.5px 0 0"/);
+  assert.match(axStyles, /const cleanAgentxText = /);
+  assert.match(axStyles, /className="sg-agentx-card"/);
+
+  const legacyDir = new URL("src/snippets/autoregressive/", root);
+  const legacyFiles = readdirSync(legacyDir).filter((f) => f.endsWith(".jsx"));
+  assert.ok(legacyFiles.length >= 60);
+  for (const file of legacyFiles) {
+    const src = readFileSync(new URL(file, legacyDir), "utf8");
+    assert.doesNotMatch(src, /#1f2937|#111827|#374151|#4b5563|#9ca3af/i, `${file} still contains blue-slate hex`);
+    assert.match(src, /sg-command-visualizer sg-legacy-plate/, `${file} missing sg-legacy-plate class`);
+  }
+
+  const specbundleSource = readFileSync(new URL("src/snippets/specbundle/specbundle-deployment.jsx", root), "utf8");
+  assert.doesNotMatch(specbundleSource, /#1f2937|#111827|#374151|#4b5563|#9ca3af/i);
+  assert.match(specbundleSource, /sg-command-visualizer sg-specbundle/);
+
+  for (const calcFile of [
+    "src/snippets/_kimi_k3_mamba_ratio_calculator.jsx",
+    "src/snippets/_kimi_k31_mamba_ratio_calculator.jsx",
+    "src/snippets/_qwen38_mamba_ratio_calculator.jsx",
+  ]) {
+    const calcSource = readFileSync(new URL(calcFile, root), "utf8");
+    assert.doesNotMatch(calcSource, /#1f2937|#111827|#374151|#64748b|#9ca3af|#f8fafc/i, `${calcFile} still contains blue-slate hex`);
+    const calcJsx = calcSource.slice(calcSource.lastIndexOf("return ("));
+    assert.doesNotMatch(calcJsx, / \u2014 | \u00b7 /);
+    assert.match(calcSource, /sg-command-visualizer sg-mamba-calc/);
+    assert.match(calcSource, /whiteSpace:\s*"pre"/);
+  }
+
   assert.match(darkDirCss, /body:has\(#chat-assistant-sheet\[aria-hidden="false"\]\) #content-side-layout\s*\{[^}]*display:\s*none;/);
   assert.match(darkDirCss, /body:has\(#chat-assistant-sheet\[aria-hidden="false"\]\) #content-area\s*\{[^}]*width:\s*100%;/);
   assert.match(darkDirCss, /:has\(> #chat-assistant-sheet\[aria-hidden="false"\]\)\s*\{[^}]*clamp\(27\.5rem,\s*100vw - 62\.5rem,\s*36rem\)/);

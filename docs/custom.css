@@ -737,7 +737,7 @@ html.dark .sgc-dir-options,
 }
 
 :where(#navbar, #sidebar, #content-area, #content-side-layout, .sg-command-visualizer, .sgc-dir, .sgc-recipe-tags),
-:where(.sg-command-visualizer, .sgc-dir) :where(button, select, input) {
+:where(#navbar, #sidebar, #content-area, #content-side-layout, .sg-command-visualizer, .sgc-dir) :where(button, select, option, input, textarea) {
   text-rendering: geometricPrecision;
   font-kerning: normal;
   font-feature-settings: "kern" 1;
@@ -803,6 +803,44 @@ html.dark .sg-command-visualizer .sg-command-visualizer-tab,
 .sg-command-visualizer:not(.sgd-command-builder) input[type="checkbox"] {
   margin-top: 2px !important;
   flex-shrink: 0;
+  accent-color: #D45D44;
+}
+
+.sg-legacy-plate > div > div:nth-child(2) {
+  align-items: stretch !important;
+  row-gap: 6px !important;
+}
+
+.sg-legacy-plate label {
+  flex: 1 0 auto !important;
+  white-space: nowrap;
+  max-width: 100%;
+  line-height: 1.2 !important;
+  padding: 8px 10px 5px !important;
+}
+
+.sg-legacy-plate label:has(small),
+.sg-specbundle label:has(small) {
+  line-height: 1.2 !important;
+  padding: 7px 10px 6px !important;
+  gap: 3px;
+}
+
+.sg-legacy-plate label small,
+.sg-specbundle label small {
+  white-space: nowrap;
+  margin-top: 0 !important;
+  line-height: 1.2 !important;
+}
+
+.sg-specbundle input[type="checkbox"] {
+  margin-top: 0 !important;
+}
+
+:where(.sg-legacy-plate, .sg-specbundle, .sg-mamba-calc) input:not([type="checkbox"]):not([type="radio"]) {
+  line-height: 1.25 !important;
+  padding-top: 9px !important;
+  padding-bottom: 7px !important;
 }
 
 html.dark .sg-command-visualizer .sg-command-action-btn,
@@ -871,6 +909,21 @@ html.dark .sg-command-visualizer .sg-command-select,
   border-color: #3f3f3f;
   color: #ededed;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a1a1a1' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+.sg-command-visualizer .sg-command-select option {
+  text-rendering: geometricPrecision;
+  font-kerning: normal;
+  font-feature-settings: "kern" 1;
+  font-optical-sizing: none;
+  font-family: inherit;
+  font-size: inherit;
+}
+
+@media (min-width: 641px) {
+  .sg-command-visualizer .sg-command-select {
+    text-overflow: clip !important;
+  }
 }
 
 .sg-command-visualizer .sg-command-input:focus-visible,
@@ -1459,6 +1512,79 @@ body:has(.sg-modal-backdrop) #content-area {
     border-color: #D45D44;
     box-shadow: 0 0 0 3px rgba(212, 93, 68, 0.18);
   }
+
+  .sg-agentx .sg-agentx-card {
+    flex-direction: column !important;
+    gap: 6px !important;
+  }
+
+  .sg-agentx .sg-agentx-row {
+    min-width: 0 !important;
+    padding-top: 0 !important;
+  }
+
+  .sg-agentx .sg-agentx-win-bar {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 8px !important;
+  }
+
+  .sg-agentx .sg-agentx-win-tokens {
+    flex: 0 0 auto !important;
+    min-width: 0 !important;
+    gap: 4px !important;
+  }
+
+  .sg-agentx .sg-agentx-win-actions {
+    width: 100%;
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .sg-agentx .sg-agentx-tabs {
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .sg-agentx .sg-agentx-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .sg-agentx .sg-agentx-tabs [role="tab"][aria-selected="false"] {
+    border-color: rgba(127, 127, 127, 0.24) !important;
+  }
+
+  .sg-mamba-calc .sg-mamba-grid {
+    grid-template-columns: 1fr !important;
+  }
+
+  .sg-specbundle .sg-specbundle-card {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 6px !important;
+  }
+
+  .sg-specbundle .sg-specbundle-label {
+    min-width: 0 !important;
+    padding-top: 0 !important;
+  }
+
+  .sg-legacy-plate > div {
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 6px !important;
+  }
+
+  .sg-legacy-plate > div > div:first-child {
+    min-width: 0 !important;
+  }
+
+  .sg-legacy-plate label small,
+  .sg-specbundle label small {
+    white-space: normal;
+  }
 }
 
 @media (max-width: 640px) and (pointer: coarse) {
@@ -1570,7 +1696,7 @@ html.dark .sgd-command-builder,
   z-index: 1;
   min-width: 0;
   min-height: 32px;
-  padding: 1px 6px 0;
+  padding: 3px 6px 0;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -1742,10 +1868,17 @@ html.dark .sgd-command-builder,
 }
 
 .sgd-builder-hardware {
-  align-items: baseline;
+  align-items: center;
   justify-content: center;
-  gap: 5px;
+  padding: 7px 10px 5px;
   white-space: nowrap;
+}
+
+.sgd-builder-hw-line {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  line-height: 1;
 }
 
 .sgd-builder-hardware strong {
@@ -1910,7 +2043,8 @@ html.dark .sgd-command-builder,
 .sgd-builder-stepper input {
   width: 36px;
   height: 26px;
-  padding: 0;
+  padding: 1px 0 0;
+  box-sizing: border-box;
   border-top: 0;
   border-bottom: 0;
   border-left: 1px solid var(--sgdb-line);
@@ -2064,6 +2198,8 @@ html.dark .sgd-command-builder,
   display: grid;
   width: 20px;
   height: 20px;
+  padding-top: 1.5px;
+  box-sizing: border-box;
   place-items: center;
   border: 1px solid var(--sgdb-brand-border);
   border-radius: 5px;
@@ -2071,7 +2207,7 @@ html.dark .sgd-command-builder,
   color: var(--sgdb-brand);
   font-size: 10.5px;
   font-weight: 700;
-  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 .sgd-builder-output-title {
@@ -2107,6 +2243,7 @@ html.dark .sgd-command-builder,
   color: var(--sgdb-muted);
   font-size: 10.5px;
   font-weight: 500;
+  line-height: 1;
   white-space: nowrap;
 }
 
@@ -2115,6 +2252,8 @@ html.dark .sgd-command-builder,
   height: 6px;
   border-radius: 50%;
   background: var(--sgdb-warn);
+  flex-shrink: 0;
+  transform: translateY(-1px);
 }
 
 .sgd-builder-status[data-status="verified"] > span {
@@ -2219,12 +2358,13 @@ html.dark .sgd-command-builder,
   width: 100%;
   min-width: 0;
   min-height: 32px;
-  padding: 0 8px;
+  padding: 1px 8px 0;
   border: 1px solid var(--sgdb-border);
   border-radius: 6px;
   background: var(--sgdb-surface);
   color: var(--sgdb-ink);
   font-size: 11.5px;
+  line-height: 1.25;
 }
 
 .sgd-builder-code {
@@ -2370,7 +2510,7 @@ html.dark .sgd-command-builder,
   .sgd-builder-hardware {
     flex: 1 1 auto;
     min-height: 36px;
-    padding: 7px 10px 6px;
+    padding: 7px 10px 5px;
   }
   .sgd-builder-choice {
     min-height: 36px;
@@ -2652,7 +2792,7 @@ html.dark :not(pre) > code,
 }
 
 .code-block[data-has-floating-buttons][language="shellscript"]::before {
-  content: "bash";
+  content: "Command";
   position: absolute;
   top: 0;
   left: 0;
