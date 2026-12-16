@@ -20,8 +20,6 @@ from sglang.kernels.ops.speculative.dflash import (
 from sglang.srt.arg_groups.choices import DFLASH_MLA_ONLY_DRAFT_BACKENDS
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.laguna import normalize_gating
-from sglang.srt.distributed import tensor_model_parallel_all_reduce
-from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.activation import SiluAndMul
@@ -38,7 +36,6 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
 )
-from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
@@ -764,22 +761,6 @@ def is_plain_rmsnorm(norm: RMSNorm) -> bool:
     )
 
 
-def _row_parallel_all_reduce(linear: RowParallelLinear, partial: torch.Tensor):
-    """The all-reduce ``linear.forward`` skips under ``skip_all_reduce``, with no forward batch (no quantized
-    communication) and outside sequence parallelism, as the draft layers call it."""
-    _, tp_size = get_group_rank_size(linear.tp_group)
-    if not (
-        ((linear.reduce_results and tp_size > 1) or linear.use_decode_attn_tp)
-        and not should_skip_mlp_all_reduce()
-    ):
-        return partial
-    if linear.use_dp_attention_reduce:
-        return get_parallel().attn_tp_group.all_reduce(partial)
-    if linear.parallel_group == "tp":
-        return get_parallel().tp_group.all_reduce(partial)
-    return tensor_model_parallel_all_reduce(partial)
-
-
 class DFlashGroupedConv(nn.Module):
     """Grouped dynamic depthwise K-tap convolution across one DFlash block.
 
@@ -1059,7 +1040,7 @@ class DFlashDecoderLayer(nn.Module):
         """A sublayer's end: the projection's pending all-reduce (if deferred), the output convolution and the next
         residual add + RMSNorm (the next sublayer's norm, or the model's final norm)."""
         if boundary.pending_reduce is not None:
-            partial = _row_parallel_all_reduce(boundary.pending_reduce, partial)
+            partial = boundary.pending_reduce.reduce_partial(partial)
         return boundary.conv.finish_add_norm(
             partial, boundary.coefficients, residual, norm
         )

@@ -2847,10 +2847,14 @@ class DFlashWorkerV2(BaseSpecWorker):
             with torch.inference_mode(), draft_tp_context(self.draft_parallel_layout):
                 target_hidden = self.project_context(target_hidden)
         bs = int(cache_loc_2d.shape[0])
-        inputs = (target_hidden, cache_loc, positions, commit_lens)
-        if corrector_locs is not None:
-            inputs += (corrector_locs,)
-        if not self.replay_aux(bs, inputs):
+        if not self.replay_aux(
+            bs=bs,
+            target_hidden=target_hidden,
+            cache_loc=cache_loc,
+            positions=positions,
+            commit_lens=commit_lens,
+            corrector_locs=corrector_locs,
+        ):
             # Past the largest bucket the target decode is eager too.
             if bs <= runner.max_bs and not self._logged_aux_graph_mismatch:
                 logger.warning(
@@ -2903,36 +2907,40 @@ class DFlashWorkerV2(BaseSpecWorker):
 
     def replay_aux(
         self,
-        bs: int,
-        inputs: Tuple[torch.Tensor, ...],
         *,
+        bs: int,
+        target_hidden: torch.Tensor,
+        cache_loc: torch.Tensor,
+        positions: torch.Tensor,
+        commit_lens: torch.Tensor,
+        corrector_locs: Optional[torch.Tensor] = None,
         hidden_ready: Optional[torch.cuda.Event] = None,
     ) -> bool:
-        """Replay the aux append graph for ``bs`` requests on ``inputs`` (hidden,
-        cache_loc, positions, commit_lens[, corrector_locs]); False when no captured
-        graph fits. ``hidden_ready`` (overlapped aux only): the hidden is copied in on
-        the aux stream once this event fires, so the main stream never waits on it."""
+        """Replay the aux append graph for ``bs`` requests on the inputs of
+        ``DFlashAuxGraphRunner.load_batch``; False when no captured graph fits.
+        ``hidden_ready`` (overlapped aux only): the hidden is copied in on the aux
+        stream once this event fires, so the main stream never waits on it."""
         runner = self._aux_graph_runner
         if (
             runner is None
-            or not runner.can_run_graph(bs, inputs[0])
+            or not runner.can_run_graph(bs, target_hidden)
             or (hidden_ready is not None and not self._aux_overlap)
         ):
             return False
         graph = runner.load_batch(
-            target_hidden=inputs[0],
-            cache_loc=inputs[1],
-            positions=inputs[2],
-            commit_lens=inputs[3],
-            corrector_locs=inputs[4] if len(inputs) > 4 else None,
+            target_hidden=target_hidden,
+            cache_loc=cache_loc,
+            positions=positions,
+            commit_lens=commit_lens,
+            corrector_locs=corrector_locs,
             copy_hidden=hidden_ready is None,
         )
         if hidden_ready is not None:
             aux_stream = self._ensure_aux_stream()
             aux_stream.wait_event(hidden_ready)
             with torch.cuda.stream(aux_stream):
-                runner.hidden[: inputs[0].shape[0]].copy_(inputs[0])
-            inputs[0].record_stream(aux_stream)
+                runner.hidden[: target_hidden.shape[0]].copy_(target_hidden)
+            target_hidden.record_stream(aux_stream)
         if self._aux_overlap:
             self._replay_aux_overlapped(graph)
         else:

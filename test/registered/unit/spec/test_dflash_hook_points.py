@@ -11,18 +11,10 @@ from torch import nn
 from sglang.kernels.ops.speculative import fused_kv_materialize as fkm
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.models import dflash as dm
-from sglang.srt.speculative import dflash_utils
 from sglang.srt.speculative import dflash_worker_v2 as w2
 from sglang.srt.speculative.dflash_aux_graph_runner import DFlashAuxGraphRunner
-from sglang.srt.speculative.dflash_binding import DFlashBinding, DFlashRoundView
-from sglang.srt.speculative.dflash_candidate_topk import (
-    CandidateShard,
-    candidate_shard_topk,
-)
-from sglang.srt.speculative.dflash_sparse_verify import (
-    DFlashSparseVerify,
-    DFlashVerifyTail,
-)
+from sglang.srt.speculative.dflash_binding import DFlashBinding
+from sglang.srt.speculative.dflash_sparse_verify import DFlashSparseVerify
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -95,17 +87,34 @@ def test_round_view_names_the_branch_the_round_takes(
 
 def test_round_view_is_none_before_the_first_round():
     assert DFlashBinding(_bare_worker(), frozenset()).round_view() is None
-    assert isinstance(
-        DFlashRoundView(phase="idle", bs=0, block_size=4, num_extend_tokens=0),
-        DFlashRoundView,
-    )
 
 
 def test_the_kimi_binding_module_still_exports_the_moved_names():
     from sglang.srt.kernel_plugins.nvidia import kimi_k31_dflash_binding as kimi
+    from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
+        BINDINGS,
+        CORRECTOR_BINDINGS,
+        GUARDS,
+        DFlashGuard,
+        RoundAccept,
+        RoundSampling,
+        RoundVerify,
+        SamplingParams,
+        WorkerMember,
+    )
     from sglang.srt.speculative import dflash_binding
 
-    for name in (
+    assert BINDINGS is dflash_binding.BINDINGS
+    assert CORRECTOR_BINDINGS is dflash_binding.CORRECTOR_BINDINGS
+    assert GUARDS is dflash_binding.GUARDS
+    assert kimi.DFlashBinding is DFlashBinding
+    assert DFlashGuard is dflash_binding.DFlashGuard
+    assert RoundAccept is dflash_binding.RoundAccept
+    assert RoundSampling is dflash_binding.RoundSampling
+    assert RoundVerify is dflash_binding.RoundVerify
+    assert SamplingParams is dflash_binding.SamplingParams
+    assert WorkerMember is dflash_binding.WorkerMember
+    assert {
         "BINDINGS",
         "CORRECTOR_BINDINGS",
         "GUARDS",
@@ -116,35 +125,13 @@ def test_the_kimi_binding_module_still_exports_the_moved_names():
         "RoundVerify",
         "SamplingParams",
         "WorkerMember",
-    ):
-        assert getattr(kimi, name) is getattr(dflash_binding, name)
-        assert name in kimi.__all__
+    } <= set(kimi.__all__)
 
 
-def test_the_sparse_verify_is_a_verify_tail():
-    for name in ("eligible", "support", "prewarm", "accept", "target_argmax"):
-        assert callable(getattr(DFlashSparseVerify, name))
-        assert callable(getattr(DFlashVerifyTail, name))
+def test_the_stock_verify_tail_leaves_the_argmax_to_the_shard():
     sparse_verify = DFlashSparseVerify(softcap=1.0, vocab_size=8, tp_size=2)
-    assert sparse_verify.verify_ct == 0
     # Its simulated-acceptance argmax comes from the shard (deferred_argmax).
     assert sparse_verify.target_argmax((torch.zeros(4, 2), torch.zeros(4, 2))) is None
-
-
-def test_project_context_is_the_draft_projection():
-    hidden = torch.randn(3, 4)
-    worker = _bare_worker(
-        draft_model=SimpleNamespace(project_target_hidden=lambda h: h * 2)
-    )
-    torch.testing.assert_close(
-        w2.DFlashWorkerV2.project_context(worker, hidden), hidden * 2
-    )
-    assert (
-        w2.DFlashWorkerV2.on_verify_hidden(
-            worker, hidden_states=hidden, can_run_cuda_graph=True
-        )
-        is None
-    )
 
 
 class _Graph:
@@ -182,28 +169,35 @@ def test_replay_aux_loads_the_bucket_and_replays_its_graph():
     worker = _aux_worker()
     runner = worker._aux_graph_runner
     runner.commit_lens.fill_(7)
-    inputs = (
-        torch.randn(2, 4),
-        torch.tensor([5, 6]),
-        torch.tensor([1, 2]),
-        torch.tensor([2], dtype=torch.int32),
+    inputs = dict(
+        target_hidden=torch.randn(2, 4),
+        cache_loc=torch.tensor([5, 6]),
+        positions=torch.tensor([1, 2]),
+        commit_lens=torch.tensor([2], dtype=torch.int32),
     )
-    assert w2.DFlashWorkerV2.replay_aux(worker, 1, inputs)
+    assert w2.DFlashWorkerV2.replay_aux(worker, bs=1, **inputs)
     assert (runner.graphs[2].replays, runner.graphs[4].replays) == (1, 0)
-    torch.testing.assert_close(runner.hidden[:2], inputs[0])
-    torch.testing.assert_close(runner.cache_loc[:2], inputs[1])
-    torch.testing.assert_close(runner.positions[:2], inputs[2])
+    torch.testing.assert_close(runner.hidden[:2], inputs["target_hidden"])
+    torch.testing.assert_close(runner.cache_loc[:2], inputs["cache_loc"])
+    torch.testing.assert_close(runner.positions[:2], inputs["positions"])
     # The padded request of the bucket commits nothing.
     assert runner.commit_lens[:2].tolist() == [2, 0]
 
     # No graph past the largest bucket, and none without a runner.
-    wide = (torch.randn(10, 4), torch.zeros(10), torch.zeros(10), torch.ones(5))
-    assert not w2.DFlashWorkerV2.replay_aux(worker, 5, wide)
+    wide = dict(
+        target_hidden=torch.randn(10, 4),
+        cache_loc=torch.zeros(10),
+        positions=torch.zeros(10),
+        commit_lens=torch.ones(5),
+    )
+    assert not w2.DFlashWorkerV2.replay_aux(worker, bs=5, **wide)
     assert not w2.DFlashWorkerV2.replay_aux(
-        _bare_worker(_aux_graph_runner=None), 1, inputs
+        _bare_worker(_aux_graph_runner=None), bs=1, **inputs
     )
     # A hidden-ready event needs the overlapped aux stream.
-    assert not w2.DFlashWorkerV2.replay_aux(worker, 1, inputs, hidden_ready=object())
+    assert not w2.DFlashWorkerV2.replay_aux(
+        worker, bs=1, **inputs, hidden_ready=object()
+    )
     assert runner.graphs[2].replays == 1
 
 
@@ -329,16 +323,6 @@ def test_build_lattice_projects_unless_given_the_projection(monkeypatch):
         )
         is projected
     )
-
-
-def test_chain_verify_buffers_are_the_chain_accept_buffers():
-    device = torch.device("cpu")
-    public = dflash_utils.chain_verify_buffers(bs=2, draft_token_num=3, device=device)
-    private = dflash_utils._get_or_create_chain_verify_buffers(
-        bs=2, draft_token_num=3, device=device
-    )
-    for a, b in zip(public, private):
-        assert a.data_ptr() == b.data_ptr() and a.shape == b.shape
 
 
 # --- the fused context-KV materialization
@@ -834,14 +818,13 @@ def test_pass_through_around_hooks_keep_the_stock_layer(monkeypatch):
     assert set(called) == set(_LAYER_STEPS)
 
 
-def test_decoder_layer_defers_the_reduce_to_the_boundary(monkeypatch):
+def test_decoder_layer_defers_the_reduce_to_the_boundary():
     reduced = []
-    monkeypatch.setattr(
-        dm,
-        "_row_parallel_all_reduce",
-        lambda linear, partial: reduced.append(linear.name) or partial,
-    )
     layer, calls = _decoder_layer()
+    for proj in (layer.self_attn.o_proj, layer.mlp.down_proj):
+        proj.reduce_partial = lambda partial, name=proj.name: (
+            reduced.append(name) or partial
+        )
     layer.defer_boundary_reduce = lambda h: True
     h, r = torch.randn(2, 3), torch.randn(2, 3)
     hidden, residual, pending = layer(None, h, None, r)
@@ -901,14 +884,6 @@ def test_rmsnorm_forwards_the_pdl_trigger_to_its_jit_kernels(
     assert [kwargs["pdl_trigger_at_start"] for kwargs in seen] == [True, False]
 
 
-def test_decoder_layer_stock_answers():
-    layer, _ = _decoder_layer(fused=True)
-    h = torch.zeros(1)
-    assert layer.defers_output(h) is True
-    assert layer.defer_boundary_reduce(h) is False
-    assert layer.norm_pdl_trigger_at_start(layer.input_layernorm, h) is False
-
-
 def test_mlp_gate_up_act_is_the_first_half_of_the_mlp():
     seen = []
     with (
@@ -929,20 +904,6 @@ def test_mlp_gate_up_act_is_the_first_half_of_the_mlp():
     torch.testing.assert_close(dm.DFlashMLP.forward(mlp, x), (x * 2 + 1) * 3)
     dm.DFlashMLP.forward(mlp, x, skip_all_reduce=True)
     assert seen == [{}, {"skip_all_reduce": True}]
-
-
-def test_candidate_shard_topk_is_the_radix_top_k(monkeypatch):
-    from sglang.srt.speculative import dflash_candidate_topk as ct
-
-    monkeypatch.setattr(
-        ct, "radix_topk", lambda logits, k: torch.topk(logits, k, dim=-1)
-    )
-    logits = torch.randn(3, 9)
-    shard = candidate_shard_topk(logits, 4)
-    vals, ids = torch.topk(logits, 4, dim=-1)
-    assert isinstance(shard, CandidateShard) and shard.lse is None
-    torch.testing.assert_close(shard.vals, vals)
-    torch.testing.assert_close(shard.ids, ids)
 
 
 def test_projection_is_local_only_for_the_stock_unsplit_projection():

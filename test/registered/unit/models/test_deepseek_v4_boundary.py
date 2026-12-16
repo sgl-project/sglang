@@ -145,6 +145,7 @@ class TestAttentionCompletion(unittest.TestCase):
             use_dp_attention_reduce = False
             parallel_group = "attn_tp"
             quant_method = SimpleNamespace(apply=lambda layer, value, bias: value + 1)
+            reduce_partial = linear.RowParallelLinear.reduce_partial
 
             def __call__(self, value, **kwargs):
                 return linear.RowParallelLinear.forward(self, value, **kwargs)
