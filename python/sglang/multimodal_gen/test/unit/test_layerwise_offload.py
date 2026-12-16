@@ -1,6 +1,7 @@
 import gc
 import os
 import pathlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -1583,13 +1584,44 @@ def test_pinned_layers_switch_tiers_in_place(monkeypatch):
     with pytest.raises(ValueError, match="non-pinnable"):
         manager.set_pinned_layers([7])
 
-    assert manager.set_pinned_layers(()) == (3,)
+    with torch.device("meta"):
+        assert manager.set_pinned_layers(()) == (3,)
+    assert all(t.device.type == "cpu" for _, t in manager.iter_cpu_weights())
     gc.collect()
     assert budget.committed_bytes == 0
     for name, tensor in manager.iter_cpu_weights():
         value, stride = expected[name]
         assert torch.equal(tensor, value)
         assert tensor.stride() == stride
+
+
+def test_pin_switch_holds_shared_quota_through_rollback(monkeypatch):
+    budget = host_memory_budget.HostPinBudget(available_bytes=60, reserve_bytes=0)
+    manager = _pin_tier_manager(monkeypatch, _MultiBlockModel(3), budget=budget)
+    repack = manager._repack_layer_host_store
+    attempts = []
+
+    def try_acquire():
+        lock = budget.transaction()
+        if lock.acquire(blocking=False):
+            lock.release()
+            return True
+        return False
+
+    with ThreadPoolExecutor(max_workers=1) as other:
+
+        def observe(idx, *, pinned):
+            if pinned:
+                attempts.append((idx, other.submit(try_acquire).result()))
+            repack(idx, pinned=pinned)
+
+        monkeypatch.setattr(manager, "_repack_layer_host_store", observe)
+        with pytest.raises(MemoryError):
+            manager.set_pinned_layers((1, 2))
+        assert attempts == [(1, False), (0, False)]
+        assert other.submit(try_acquire).result()
+    assert manager.pinned_layer_indices() == (0,)
+    assert budget.committed_bytes == 60
 
 
 def test_runtime_pinning_respects_disabled_pin_cpu_memory(monkeypatch):
@@ -1652,6 +1684,16 @@ def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
     assert [m.resident_layers for m in module.layerwise_offload_managers] == [0, 0]
 
     assert module.set_layerwise_pinned_layers(((), (0, 1))) == ((), ())
+    second = module.layerwise_offload_managers[1]
+    with patch.object(second, "_repack_layer_host_store") as repack:
+        for invalid in ((0, False), (1, True), (0, 0.0), (9,)):
+            with pytest.raises(ValueError):
+                module.set_layerwise_pinned_layers(((), invalid))
+            with pytest.raises(ValueError):
+                module.release_layerwise_pins_outside(((), invalid))
+        repack.assert_not_called()
+    assert module.layerwise_pinned_layers() == ((), (0, 1))
+
     # the large group hands one layer's allowance to the small group: releasing
     # first is what lets the small group, applied first, fit the full budget
     assert module.set_layerwise_pinned_layers(((0,), (1,))) == ((), (0, 1))
@@ -1670,6 +1712,82 @@ def test_module_layout_and_pins_apply_to_every_group_or_none(monkeypatch):
     module.restore_layerwise_pinned_layers(((), ()))
     gc.collect()
     assert budget.committed_bytes == 0
+
+
+def test_group_layout_rollback_restores_next_forward(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    module = _MultiGroupComponent()
+    module.small_blocks = torch.nn.ModuleList(
+        [_OrderedLinearLayer(scale) for scale in (2.0, 3.0, 4.0)]
+    )
+    module.layerwise_offload_managers = [
+        LayerwiseOffloadManager(
+            model=module,
+            layers_attr_str=name,
+            num_layers=3,
+            enabled=True,
+            pin_cpu_memory=False,
+            prefetch_size=1,
+            resident_layers=1,
+        )
+        for name in module.layer_names
+    ]
+    first = module.layerwise_offload_managers[0]
+    hooks = tuple(first._forward_hooks)
+
+    def forward():
+        hidden = torch.ones(1, 2)
+        for block in module.small_blocks:
+            hidden = block(hidden)
+        return hidden
+
+    expected = forward()
+    assert torch.equal(expected, torch.full_like(expected, 24.0))
+    resident = first._resident_set
+    assert resident and resident <= first._gpu_layers
+    with pytest.raises(ValueError, match="unknown residency policy"):
+        module.set_layerwise_residency_layout(
+            (2, 0), (RESIDENCY_POLICY_STRIDED, "bogus")
+        )
+    assert not first._gpu_layers
+    assert torch.equal(forward(), expected)
+    assert hooks and tuple(first._forward_hooks) == hooks
+    assert first._resident_set == resident
+    assert resident <= first._gpu_layers
+
+
+def _check_uneven_dtensor_rewrap(rank, rendezvous):
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2)
+    try:
+        mesh = init_device_mesh("cpu", (2,))
+        full = torch.arange(15.0).view(3, 5).t()
+        shard = full.chunk(2, dim=0)[rank]
+        target = DTensor.from_local(
+            shard, mesh, [Shard(0)], shape=full.shape, stride=full.stride()
+        )
+        placeholder = LayerwiseOffloadManager._wrap_for_target(
+            None, target, torch.empty(1)
+        )
+        wrapped = LayerwiseOffloadManager._wrap_for_target(
+            None, placeholder, shard.clone()
+        )
+        assert wrapped.shape == full.shape
+        assert wrapped.stride() == full.stride()
+        assert wrapped.placements == target.placements
+        assert torch.equal(wrapped.to_local(), shard)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_uneven_dtensor_rewrap_preserves_global_layout(tmp_path):
+    mp.spawn(
+        _check_uneven_dtensor_rewrap,
+        args=((tmp_path / "uneven").as_uri(),),
+        nprocs=2,
+    )
 
 
 def _check_dtensor_rewrap_issues_no_collective(_rank, rendezvous):

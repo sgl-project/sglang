@@ -12,7 +12,7 @@ import threading
 import time
 import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from time import perf_counter
 from typing import (
     Any,
@@ -1217,6 +1217,9 @@ class LayerwiseOffloadManager:
                 target.device_mesh,
                 target.placements,
                 run_check=False,
+                # Uneven local shards cannot reconstruct the global layout.
+                shape=target.shape,
+                stride=target.stride(),
             )
         return local_tensor
 
@@ -2754,7 +2757,7 @@ class LayerwiseOffloadManager:
             target = (
                 _pinned_empty(*source.shape, dtype=dtype)
                 if pinned
-                else torch.empty(source.shape, dtype=dtype)
+                else torch.empty(source.shape, dtype=dtype, device="cpu")
             )
             target.copy_(source)
             consolidated[dtype] = target
@@ -2765,7 +2768,10 @@ class LayerwiseOffloadManager:
                 _pinned_empty(source.shape, dtype=source.dtype, stride=source.stride())
                 if pinned
                 else torch.empty_strided(
-                    size=source.shape, stride=source.stride(), dtype=source.dtype
+                    size=source.shape,
+                    stride=source.stride(),
+                    dtype=source.dtype,
+                    device="cpu",
                 )
             )
             target.copy_(source)
@@ -2805,6 +2811,20 @@ class LayerwiseOffloadManager:
             self._pin_budget.release(untracked_bytes)
         self._layer_hosting[layer_idx] = "pinned" if pinned else "pageable"
 
+    def _validated_pin_target(self, pinned_layers: Iterable[int]) -> set[int]:
+        target = set()
+        for idx in pinned_layers:
+            if isinstance(idx, bool) or not isinstance(idx, int):
+                raise ValueError("pinned layer indices must be integers")
+            target.add(idx)
+        pinnable = set(self.pinnable_layer_indices())
+        if not target <= pinnable:
+            raise ValueError(
+                f"pinned layer selection contains non-pinnable layers: "
+                f"{sorted(target - pinnable)}"
+            )
+        return target
+
     def set_pinned_layers(self, pinned_layers: Iterable[int]) -> tuple[int, ...]:
         """Reassign the manager's anonymous host stores between pin tiers.
 
@@ -2814,13 +2834,10 @@ class LayerwiseOffloadManager:
         allowance to another without a transient HostPin oversubscription.
         Returns the previously pinned layers.
         """
-        target = set(pinned_layers)
-        pinnable = set(self.pinnable_layer_indices())
-        if not target <= pinnable:
-            raise ValueError(
-                f"pinned layer selection contains non-pinnable layers: "
-                f"{sorted(target - pinnable)}"
-            )
+        with self._pin_budget.transaction():
+            return self._apply_pin_target(self._validated_pin_target(pinned_layers))
+
+    def _apply_pin_target(self, target: set[int]) -> tuple[int, ...]:
         previous = self.pinned_layer_indices()
         current = set(previous)
         changed_unpinned: list[int] = []
@@ -3552,44 +3569,60 @@ class LayerwiseOffloadableModuleMixin:
             for manager in self.layerwise_offload_managers
         )
 
+    def _validated_pin_targets(
+        self, pinned_layers: Sequence[Sequence[int]]
+    ) -> tuple[set[int], ...]:
+        managers = self.layerwise_offload_managers
+        if len(pinned_layers) != len(managers):
+            raise ValueError("layerwise host-placement group count changed")
+        return tuple(
+            manager._validated_pin_target(target)
+            for manager, target in zip(managers, pinned_layers)
+        )
+
     def release_layerwise_pins_outside(
         self, pinned_layers: Sequence[Sequence[int]]
     ) -> None:
-        """Release pins not in ``pinned_layers`` without acquiring new ones."""
-        if len(pinned_layers) != len(self.layerwise_offload_managers):
-            raise ValueError("layerwise host-placement group count changed")
-        for manager, target in zip(self.layerwise_offload_managers, pinned_layers):
-            retained = set(manager.pinned_layer_indices()) & set(target)
-            manager.set_pinned_layers(retained)
+        """Release pins outside the target without acquiring new ones."""
+        self._switch_layerwise_pins(pinned_layers, release_only=True)
 
     def _apply_layerwise_pinned_layers(
-        self, pinned_layers: Sequence[Sequence[int]]
+        self, targets: tuple[set[int], ...], *, release_only: bool = False
     ) -> None:
-        # Release every allowance first, so a later group can take bytes an
-        # earlier group gives up without a transient budget rejection.
-        self.release_layerwise_pins_outside(pinned_layers)
-        for manager, target in zip(self.layerwise_offload_managers, pinned_layers):
-            manager.set_pinned_layers(target)
+        # Release across all groups before acquiring pins on the shared budget.
+        for manager, target in zip(self.layerwise_offload_managers, targets):
+            manager._apply_pin_target(set(manager.pinned_layer_indices()) & target)
+        if not release_only:
+            for manager, target in zip(self.layerwise_offload_managers, targets):
+                manager._apply_pin_target(target)
 
     def set_layerwise_pinned_layers(
         self, pinned_layers: Sequence[Sequence[int]]
     ) -> tuple[tuple[int, ...], ...]:
-        """Pin exactly ``pinned_layers`` per group; returns the previous pins.
+        """Switch all groups together and return the previous pins."""
+        return self._switch_layerwise_pins(pinned_layers, release_only=False)
 
-        A failure restores the previous pins before re-raising.
-        """
-        previous = self.layerwise_pinned_layers()
-        try:
-            self._apply_layerwise_pinned_layers(pinned_layers)
-        except Exception:
-            self._apply_layerwise_pinned_layers(previous)
-            raise
-        return previous
+    def _switch_layerwise_pins(
+        self, pinned_layers: Sequence[Sequence[int]], *, release_only: bool
+    ) -> tuple[tuple[int, ...], ...]:
+        budgets = {manager.pin_budget for manager in self.layerwise_offload_managers}
+        with ExitStack() as stack:
+            # Groups may share budgets. Acquire each once in a stable order.
+            for budget in sorted(budgets, key=id):
+                stack.enter_context(budget.transaction())
+            targets = self._validated_pin_targets(pinned_layers)
+            previous = self.layerwise_pinned_layers()
+            try:
+                self._apply_layerwise_pinned_layers(targets, release_only=release_only)
+            except Exception:
+                self._apply_layerwise_pinned_layers(tuple(map(set, previous)))
+                raise
+            return previous
 
     def restore_layerwise_pinned_layers(
         self, pinned_layers: Sequence[Sequence[int]]
     ) -> None:
-        self._apply_layerwise_pinned_layers(pinned_layers)
+        self.set_layerwise_pinned_layers(pinned_layers)
 
     def prefetch_layerwise_attr(
         self, layers_attr: str, layer_idx: int, *, non_blocking: bool = True
