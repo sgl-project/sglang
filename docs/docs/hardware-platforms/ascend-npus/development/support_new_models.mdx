@@ -319,7 +319,7 @@ On Ascend NPU, `--device` and `--attention-backend` are auto-detected and can be
 SGLang sets the device to `npu` and attention backend to `ascend` automatically when `torch.npu.is_available()`.
 </Tip>
 
-### The EntryClass Variable
+### The `EntryClass` Variable
 
 When SGLang scans a model package, it looks for the variable `EntryClass` at the module level of your Python file. The [model registry](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/registry.py) imports your file, checks for `EntryClass`, and registers the class assigned to it. If you are using a model based on HuggingFace, the name of this class needs to match the `"architectures"` field in your model's `config.json`.
 
