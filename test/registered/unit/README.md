@@ -87,6 +87,13 @@ implementation. Do not directly mutate `sys.modules` at module level — pytest
 imports all test files before running any, so such mutations pollute the entire
 process. If you must stub, use `patch.dict("sys.modules", ...)` with proper cleanup.
 
+Construct backends through their real constructors; use `published_topology()`
+from `sglang.test.test_utils` to scope runtime configuration on CPU. If an optional
+accelerator import leaves a kernel symbol undefined, replace that boundary with
+a scoped `patch.object(module, "kernel", replacement, create=True)`. Dispatch
+tests must fail on unexpected exceptions rather than treating them as evidence
+that another route was selected.
+
 ## Rules
 
 - **No** `popen_launch_server()` or `Engine(...)`.
