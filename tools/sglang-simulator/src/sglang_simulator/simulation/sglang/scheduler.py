@@ -951,6 +951,7 @@ class C_SchedulerHook(BaseHook):
                 # Iteration statistics
                 iter_record = {
                     "requests": timing.batch.request_info() if timing else [],
+                    "forward_mode": timing.batch.forward_mode if timing else None,
                     "forward_latency": current_inference_dur,
                     "l2_load_latency": hicache_l2_load_dur,
                     "l2_visible_load_latency": hicache_l2_visible_load_dur,

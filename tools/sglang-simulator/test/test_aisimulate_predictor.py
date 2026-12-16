@@ -132,3 +132,65 @@ def test_ml_attention_dp_uses_busiest_rank(tmp_path):
     assert predictor.predict_step((idle, busy)) == pytest.approx(0.02)
     assert predictor.predict_step((busy, idle)) == pytest.approx(0.02)
     assert predictor.predict_step((idle, idle)) == 0
+
+
+@pytest.mark.parametrize("dcp", [1, 4, 8])
+def test_folded_dcp_reaches_ais_estimators(dcp):
+    from sglang_simulator.time_predictor import aisimulate as ais
+
+    deployment = SimpleNamespace(
+        tp_size=8, ep_size=8, pp_size=1, attn_dp_size=1, attn_cp_size=1, dcp_size=dcp
+    )
+    cfg = SchedulerConfig(
+        server_info=SimpleNamespace(
+            tp_size=1, dcp_size=1, _simulator_parallel=deployment
+        ),
+        data_type=DataType.BF16,
+        kv_cache_data_type=DataType.BF16,
+    )
+    model = ModelInfo(model_path=str(ASSETS / "qwen3-8b"))
+    with (
+        patch.object(ais, "ModelConfig") as config,
+        patch.object(ais.models, "get_model"),
+    ):
+        ais.get_perf_model(cfg, model)
+        assert config.call_args.kwargs["dcp_size"] == dcp
+    with patch.object(ais, "RustForwardPassPerfModel") as perf:
+        ais.AISimulateTimePredictor(
+            model=model,
+            hw=SimpleNamespace(name="test_system"),
+            config=cfg,
+            estimation_mode="op_level",
+            systems_paths=[],
+        )
+        assert perf.best_available.call_args.args[0].get("dcp", 1) == dcp
+
+
+@pytest.mark.parametrize("dp", [1, 2])
+def test_unified_fpm_conserves_pp_forward_with_idle_rank(dp):
+    from sglang_simulator.time_predictor import aisimulate as ais
+
+    config = SchedulerConfig(
+        data_type=DataType.BF16,
+        kv_cache_data_type=DataType.BF16,
+        server_info=SimpleNamespace(pp_size=2, tp_size=dp, attn_dp_size=dp),
+    )
+    with patch.object(ais, "RustForwardPassPerfModel") as perf:
+        engine = perf.best_available.return_value
+        engine.estimate_forward_pass_time_ms.return_value = 100.0
+        pred = ais.AISimulateTimePredictor(
+            model=ModelInfo(model_path="stub", num_hidden_layers=12),
+            hw=SimpleNamespace(name="test_system"),
+            config=config,
+            estimation_mode="op_level",
+            systems_paths=[],
+            stage_weights=[0.25, 0.75],
+        )
+        batch = ScheduleBatch([ScheduleRequest(128, 0)])
+        ranks = (batch,) + (ScheduleBatch(),) * (dp - 1)
+        assert [
+            pred.predict_stage_step(ranks, pp_rank=i, pp_size=2) for i in range(2)
+        ] == pytest.approx([0.025, 0.075])
+        assert pred.predict_pp_comm_time(batch, 0, 1, pp_size=2) == 0.0
+        if dp > 1:
+            assert len(engine.estimate_forward_pass_time_ms.call_args.args[0]) == dp

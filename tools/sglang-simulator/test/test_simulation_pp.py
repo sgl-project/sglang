@@ -479,6 +479,8 @@ def test_aisimulate_pp_stage_and_p2p_conservation(monkeypatch):
     for mod_name in (
         "aisimulate",
         "aisimulate.sdk",
+        "aisimulate_core",
+        "aisimulate_core.sdk",
         "aisimulate.sdk.backends",
         "aisimulate.sdk.backends.factory",
         "aisimulate.sdk.common",
@@ -492,7 +494,7 @@ def test_aisimulate_pp_stage_and_p2p_conservation(monkeypatch):
 
     sys.modules["aisimulate.sdk"].models = types.SimpleNamespace(BaseModel=object)
     sys.modules["aisimulate.sdk.backends.factory"].get_backend = lambda *_a, **_kw: None
-    sys.modules["aisimulate.sdk.rust_engine_step"].RustForwardPassPerfModel = object
+    sys.modules["aisimulate_core.sdk"].RustForwardPassPerfModel = object
 
     class _EnumStub:
         bfloat16 = "bf16"
@@ -538,7 +540,11 @@ def test_aisimulate_pp_stage_and_p2p_conservation(monkeypatch):
     pred.prefill_scale_factor = 1.2
     pred.decode_scale_factor = 1.0
     pred.prefill_min_latency = 0.0
-    pred._is_oom = False
+    pred._fpm_mode = "op_level"
+    pred._correction_enabled = False
+    pred._fpm = types.SimpleNamespace(
+        estimate_forward_pass_time_ms=lambda metrics: 109.0
+    )
     pred.predict_infer_latency_dict = lambda _batch: {
         "context_attention": 60.0,
         "context_mlp": 40.0,

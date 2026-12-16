@@ -1,0 +1,23 @@
+{
+  "platform": {
+    "accelerator": {
+      "name": "a100_sxm",
+      "hbm_capacity_gb": 80
+    }
+  },
+  "predictor": {
+    "name": "aisimulate",
+    "estimation_mode": "op_level",
+    "database_mode": "SOL",
+    "estimator_config": {
+      "correction": {
+        "enabled": true
+      }
+    },
+    "tune_observations": "calibration/TP0.ais_observations.json"
+  },
+  "scheduler": {
+    "backend_name": "sglang",
+    "backend_version": "0.5.10"
+  }
+}

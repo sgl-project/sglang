@@ -261,6 +261,20 @@ class ConfigManager:
             prefill_min_latency = predictor_config.get("prefill_min_latency", 0)
             workload_distribution = predictor_config.get("workload_distribution")
             enable_oom_check = predictor_config.get("enable_oom_check", False)
+            estimation_mode = predictor_config.get("estimation_mode", "op_level")
+            estimator_config = predictor_config.get("estimator_config")
+            raw_systems_paths = predictor_config.get("systems_paths")
+            if isinstance(raw_systems_paths, str):
+                raise ValueError("systems_paths must be an array of directories")
+            systems_paths = None
+            tune_observations = predictor_config.get("tune_observations")
+            if raw_systems_paths is not None or tune_observations is not None:
+                root = Path(Envs.config_path()).resolve().parent
+                if raw_systems_paths is not None:
+                    systems_paths = [str(root / p) for p in raw_systems_paths]
+                if tune_observations is not None:
+                    tune_observations = str(root / tune_observations)
+            worker_type = predictor_config.get("worker_type", "aggregated")
 
             return AISimulateTimePredictor(
                 model,
@@ -270,6 +284,12 @@ class ConfigManager:
                     predictor_config.get("database_path")
                 ),
                 database_mode=database_mode,
+                estimation_mode=estimation_mode,
+                estimator_config=estimator_config,
+                systems_paths=systems_paths,
+                tune_observations=tune_observations,
+                worker_type=worker_type,
+                attention_backend=predictor_config.get("attention_backend"),
                 prefill_scale_factor=prefill_scale_factor,
                 decode_scale_factor=decode_scale_factor,
                 prefill_min_latency=prefill_min_latency,
