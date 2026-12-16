@@ -34,6 +34,10 @@ One row per test: what it pins, then the test.
             with two decode slots, a third request decodes only after the first
             request's processor call returns and drops its frames
             -> test_decode_slots_hold_back_a_third_video_until_the_first_is_processed
+            a cancelled request keeps its slot until its processor call returns
+            -> test_a_cancelled_request_keeps_its_slot_until_its_processor_call_returns
+            Intern-S1-Pro takes no slot for precomputed videos
+            -> test_interns1pro_takes_no_decode_slot_for_precomputed_videos
             Omni seconds per grid follow each video's own fps
             -> test_omni_seconds_per_grid_follow_the_item_fps
     audio   use_audio_in_video is rejected
@@ -74,6 +78,7 @@ from sglang.srt.managers.multimodal_processor import get_mm_processor
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors import base_processor
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+from sglang.srt.multimodal.processors.interns1pro import InternS1_1ImageProcessor
 from sglang.srt.multimodal.processors.qwen_vl import (
     QwenVLImageProcessor,
 )
@@ -783,6 +788,146 @@ class TestQwenTokenizedMedia(CustomTestCase):
         )
         # a request drops its decoded frames before it gives up its slot
         self.assertTrue(all(o.videos is None for o in outputs.values()))
+
+    def _legacy_processor(self, processor_cls=QwenVLImageProcessor, **server_args):
+        hf_processor = _make_hf_processor(Qwen3VLProcessor, 16)._processor
+        server_args = ServerArgs(
+            model_path="dummy",
+            model_impl="sglang",
+            mm_process_config={},
+            mm_feature_transport="cpu",
+            mm_preprocess_cache_size_mb=0,
+            image_processor_backend="pil",
+            **server_args,
+        )
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(server_args, role="test")
+        processor = processor_cls(_qwen3_vl_config(), server_args, hf_processor, None)
+        self.addCleanup(processor.shutdown)
+        return processor
+
+    def test_a_cancelled_request_keeps_its_slot_until_its_processor_call_returns(
+        self,
+    ):
+        processor = self._legacy_processor(mm_decode_slots=1)
+        workers = MultimodalProcessorExecutor(lambda: None, max_workers=2)
+        self.addCleanup(workers.shutdown)
+        events, outputs = [], {}
+        started, release = threading.Event(), threading.Event()
+
+        class Released(Exception):
+            pass
+
+        def preprocess_video_sync(video, video_config, retry_on_cpu_after_gpu_oom):
+            events.append(("decode", video))
+            return video, {"source": video}
+
+        async def load_mm_data(*, video_data, **kwargs):
+            outputs[video_data[0]] = SimpleNamespace(
+                videos=list(video_data), input_ids=None
+            )
+            return outputs[video_data[0]]
+
+        def processor_call(video, processor):
+            if video == "a":
+                started.set()
+                release.wait(5)
+            events.append(("processed", video))
+            return [], torch.tensor([1]), {}
+
+        async def process_and_combine(base_output, mm_tokens, **kwargs):
+            # through the processor workers, as with --mm-processor-worker-num
+            return await workers.run(processor_call, base_output.videos[0])
+
+        def after_release(mm_items):
+            raise Released
+
+        def request(video):
+            return processor._process_mm_data_uncached(
+                [], "", SimpleNamespace(video_data=[video], audio_data=None, rid=video)
+            )
+
+        async def cancel_a_during_its_processor_call():
+            a = asyncio.create_task(request("a"))
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            b = asyncio.create_task(request("b"))
+            await asyncio.sleep(0.05)
+            a.cancel()
+            await asyncio.sleep(0.1)
+            events.append(("release", "a"))
+            release.set()
+            return await asyncio.gather(a, b, return_exceptions=True)
+
+        with (
+            patch(
+                "sglang.srt.multimodal.processors.qwen_vl.preprocess_video_sync",
+                preprocess_video_sync,
+            ),
+            patch.object(processor, "load_mm_data", load_mm_data),
+            patch.object(
+                processor, "process_and_combine_mm_data_async", process_and_combine
+            ),
+            patch.object(
+                processor,
+                "_mark_cuda_ipc_features_for_deferred_reconstruction",
+                after_release,
+            ),
+        ):
+            results = asyncio.run(cancel_a_during_its_processor_call())
+
+        self.assertIsInstance(results[0], asyncio.CancelledError)
+        self.assertIsInstance(results[1], Released)
+        # b decodes once a's worker returns, not once a is cancelled
+        self.assertEqual(
+            events,
+            [
+                ("decode", "a"),
+                ("release", "a"),
+                ("processed", "a"),
+                ("decode", "b"),
+                ("processed", "b"),
+            ],
+        )
+        self.assertTrue(all(o.videos is None for o in outputs.values()))
+
+    def test_interns1pro_takes_no_decode_slot_for_precomputed_videos(self):
+        processor = self._legacy_processor(InternS1_1ImageProcessor, mm_decode_slots=1)
+        precomputed = {"format": "processor_output"}
+        seen = {}
+
+        class Stop(Exception):
+            pass
+
+        async def load_mm_data(*, video_data, **kwargs):
+            return SimpleNamespace(videos=list(video_data), input_ids=None)
+
+        async def process_and_combine(base_output, mm_tokens, **kwargs):
+            seen.update(
+                videos=base_output.videos,
+                slot_held=processor.media_decode_slots.locked(),
+            )
+            raise Stop
+
+        with (
+            patch.object(processor, "load_mm_data", load_mm_data),
+            patch.object(processor, "_preprocess_videos", AsyncMock()) as decode,
+            patch.object(
+                processor, "process_and_combine_mm_data_async", process_and_combine
+            ),
+            self.assertRaises(Stop),
+        ):
+            asyncio.run(
+                processor.process_mm_data_async(
+                    [],
+                    "",
+                    SimpleNamespace(video_data=[precomputed], audio_data=None, rid="r"),
+                )
+            )
+
+        decode.assert_not_called()
+        self.assertEqual(seen, {"videos": [precomputed], "slot_held": False})
 
     def assert_same_output(self, actual, expected):
         actual, expected = (msgspec.structs.asdict(o) for o in (actual, expected))

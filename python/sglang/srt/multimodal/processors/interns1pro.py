@@ -57,8 +57,12 @@ class InternS1_1ImageProcessor(QwenVLImageProcessor):
         rid = getattr(request_obj, "rid", "anonymous_rid")
 
         video_metadata = None
-        decodes_videos = bool(base_output.videos)
-        async with self.media_decode_slots if decodes_videos else nullcontext():
+        decodes_videos = bool(base_output.videos) and not isinstance(
+            base_output.videos[0], dict
+        )
+        async with (
+            self._hold_decode_slot(base_output) if decodes_videos else nullcontext()
+        ):
             if decodes_videos:
                 videos_processed = await self._preprocess_videos(base_output.videos)
                 base_output.videos, video_metadata = map(list, zip(*videos_processed))
@@ -72,9 +76,6 @@ class InternS1_1ImageProcessor(QwenVLImageProcessor):
                 video_metadata=video_metadata,
                 do_sample_frames=False,
             )
-            if decodes_videos:
-                # the slot bounds the decoded frames, so they go before it is released
-                base_output.videos = None
 
         process_time = time.perf_counter()
 

@@ -1080,8 +1080,7 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     async def _preprocess_videos(self, videos):
         """Sample and resize a request's videos in one job, so none waits holding frames."""
-        return await asyncio.get_running_loop().run_in_executor(
-            self.video_preprocess_executor,
+        return await self.video_preprocess_executor.run_to_completion(
             partial(
                 preprocess_videos_sync,
                 videos,
@@ -1113,7 +1112,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         decodes_videos = bool(base_output.videos) and not isinstance(
             base_output.videos[0], dict
         )
-        async with self.media_decode_slots if decodes_videos else nullcontext():
+        async with (
+            self._hold_decode_slot(base_output) if decodes_videos else nullcontext()
+        ):
             if decodes_videos:
                 videos_processed = await self._preprocess_videos(base_output.videos)
                 base_output.videos, video_metadata = map(list, zip(*videos_processed))
@@ -1161,9 +1162,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
                 base_output, self.mm_tokens, **processor_kwargs
             )
-            if decodes_videos:
-                # the slot bounds the decoded frames, so they go before it is released
-                base_output.videos = None
 
         self._mark_cuda_ipc_features_for_deferred_reconstruction(mm_items)
 
