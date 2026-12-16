@@ -105,7 +105,8 @@ class TestMxfp4AiterReload(CustomTestCase):
 
     def test_non_gated_shuffle_keeps_parameters_and_records_scale_shapes(self):
         """The non-gated (ReLU²) aiter path shuffles in place like the gated one,
-        so a reload finds the same parameters and can restore the scales."""
+        so a reload finds the same parameters and storage and can restore the
+        scales."""
         from unittest import mock
 
         layer = SimpleNamespace(
@@ -116,6 +117,7 @@ class TestMxfp4AiterReload(CustomTestCase):
         )
         params = {n: getattr(layer, n) for n in vars(layer)}
         loaders = {n: p.weight_loader for n, p in params.items()}
+        storage = {n: p.data_ptr() for n, p in params.items()}
         with (
             mock.patch.object(
                 mxfp4,
@@ -131,6 +133,8 @@ class TestMxfp4AiterReload(CustomTestCase):
         for name, param in params.items():
             self.assertIs(getattr(layer, name), param, name)
             self.assertIs(param.weight_loader, loaders[name], name)
+            # CUDA graphs captured before a reload read this storage
+            self.assertEqual(param.data_ptr(), storage[name], name)
         self.assertEqual(
             layer.aiter_mxfp4_scale_shapes,
             (torch.Size((E, N, K // 32)), torch.Size((E, K, N // 32))),
