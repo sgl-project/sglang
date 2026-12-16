@@ -98,7 +98,16 @@ _Q38_LM_HEAD_ARTIFACTS = os.environ.get("SGLANG_Q38C_LM_HEAD_ARTIFACTS", "")
 _BF16_GEMM_PINS = bool(envs.SGLANG_BF16_GEMM_PIN_FILE.get())
 
 
+_LMHEAD_WSK = os.environ.get("SGLANG_Q38_LMHEAD_WSK", "0") == "1"
+
+
 def _lm_head_matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if _LMHEAD_WSK:
+        from sglang.srt.layers import q38_lmhead_wsk
+
+        logits = q38_lmhead_wsk.matmul(hidden_states, weight)
+        if logits is not None:
+            return logits
     return torch.matmul(hidden_states.to(weight.dtype), weight.T)
 
 
