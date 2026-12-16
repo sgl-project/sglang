@@ -208,8 +208,14 @@ test('the cookbook describes per-instance parallelism and avoids the old rank se
   const ascendSection = cookbook.split('### 3.3 Ascend NPU Deployment')[1].split('## 4. Model Invocation')[0];
   for (const expected of ['CP 16 / EP 16', 'attention DP 16 / EP 16',
     '--nnodes 1 --node-rank 0', '**Instance ID**', 'all four independent instances']) {
-    assert.ok(ascendSection.includes(expected), expected);
+    assert.ok(ascendSection.includes(expected), `${expected} missing from the Ascend section`);
   }
+  assert.ok(ascendSection.includes('| Hardware | A3 Series ×4;'), 'hardware row must use the documented A3 Series name');
+  assert.doesNotMatch(ascendSection, /Atlas|800T/, 'device names must use A3 Series, not a marketing model name');
+  assert.ok(ascendSection.includes('16 local `davinci` devices'), 'an A3 Series node exposes 16 davinci devices');
+  assert.ok(ascendSection.includes('695 GB'), 'the checkpoint size must be stated in GB');
+  assert.ok(ascendSection.includes('647 GiB'), 'the GiB reading must be tied to the same 695 GB checkpoint');
+  assert.doesNotMatch(ascendSection, /647 GB/, '647 GB wrongly restates the GiB reading as a second size');
   assert.doesNotMatch(ascendSection, /\*\*Node Rank\*\*|TP 32 per instance|CP 32|EP 32|DP attention 8/);
   assert.doesNotMatch(cookbook, /dsv32-a[23]|46271/);
 });
