@@ -955,7 +955,7 @@ def _dp_score_worker(rank, world, port, out_q):
             else torch.tensor([5, 8, 11, 13], dtype=torch.int64)
         )
 
-        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner = Mock(spec=PrefillCudaGraphRunner)
         runner._is_full_backend = False
         runner.enable_lora = False
         runner._capture_chunked_prefix = False
@@ -972,6 +972,14 @@ def _dp_score_worker(rank, world, port, out_q):
         runner.max_context_size = None
         runner.max_seq_len = None
         runner.max_num_tokens = 16
+        runner._pad_to_bucket = PrefillCudaGraphRunner._pad_to_bucket
+        runner._uses_eager_prefill_tail.side_effect = lambda: (
+            PrefillCudaGraphRunner._uses_eager_prefill_tail(runner)
+        )
+        runner._has_uncapturable_chunked_prefix.return_value = False
+        runner.can_replay_locally.side_effect = lambda **kwargs: (
+            PrefillCudaGraphRunner.can_replay_locally(self=runner, **kwargs)
+        )
 
         schedule_batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,

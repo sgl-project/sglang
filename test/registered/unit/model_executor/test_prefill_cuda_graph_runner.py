@@ -928,29 +928,13 @@ class TestPrefillCudaGraphRunnerMISAndReadout(CustomTestCase):
         prefill_backend: Backend = Backend.BREAKABLE,
         capture_return_pooled_hidden_states: bool = False,
     ):
-        runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+        runner = _load_batch_runner(SimpleNamespace())
         runner.capture_num_tokens = [8]
-        runner.max_context_size = None
-        runner.max_seq_len = None
-        runner._capture_chunked_prefix = False
         runner.prefill_backend_name = prefill_backend
         runner.buffer_registry = _FakeMISBatchRegistry(max_tokens=8)
-        runner_ids = _static_pool_translator()
-        runner.model_runner = SimpleNamespace(
-            attn_tp_sequence_sharded=lambda _: False,
-            prepare_dummy_forward_batch=lambda batch: batch,
-            runner_ids=runner_ids,
-        )
-        runner.enable_cp_bcg_capture = False
+        runner_ids = runner.model_runner.runner_ids
         runner._is_full_backend = prefill_backend == Backend.FULL
-        runner.backend = SimpleNamespace()
-        runner.has_mha_companion_layers = False
-        runner._prefill_static_buffers = None
-        runner.static_draft_hidden_states = None
         runner.capture_return_pooled_hidden_states = capture_return_pooled_hidden_states
-        runner._next_token_logits_buffer = lambda _rows: None
-        runner._prefill_logits_buffer_rows = lambda _batch: 1
-        runner._prepare_forward_metadata_for_replay = lambda *_args: None
         return runner, runner_ids
 
     def test_load_batch_syncs_mis_positions_and_preserves_padded_tail_zeros(self):
@@ -1058,7 +1042,7 @@ class TestPrefillCudaGraphRunnerMISAndReadout(CustomTestCase):
         for fb_field, req_field, value in cases:
             for backend in (Backend.BREAKABLE, Backend.TC_PIECEWISE):
                 with self.subTest(field=fb_field, backend=backend):
-                    runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+                    runner = _load_batch_runner(SimpleNamespace())
                     runner._is_full_backend = False
                     runner.enable_lora = False
                     runner._capture_chunked_prefix = False
@@ -1126,7 +1110,7 @@ class TestPrefillCudaGraphRunnerMISAndReadout(CustomTestCase):
 
         for backend in (Backend.BREAKABLE, Backend.FULL):
             with self.subTest(backend=backend):
-                runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+                runner = _load_batch_runner(SimpleNamespace())
                 runner._is_full_backend = backend == Backend.FULL
                 runner._fa4_prefill = False
                 runner._capture_req_slots = 4
