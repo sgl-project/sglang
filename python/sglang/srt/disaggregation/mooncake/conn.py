@@ -331,6 +331,32 @@ class _DcpIndexK(msgspec.Struct, frozen=True):
     page_bytes: int
 
 
+def dcp_replicated_index_k_pages(
+    src_pages: npt.NDArray[np.int32],
+    dst_pages: npt.NDArray[np.int32],
+    *,
+    src_page_offset: int,
+    num_kv_tokens: int,
+    physical_page_size: int,
+    dcp_size: int,
+) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64]]:
+    """Prefill index-K pages and the decode pages they fill when the decode
+    replicates index-K over its widened slots.
+
+    A decode virtual page spans ``dcp_size`` index-K pages of the prefill's
+    size, so every prefill page maps whole onto one of them and the copy keeps
+    whatever layout the page holds (AITER preshuffles its keys).
+    """
+    num_pages = -(-num_kv_tokens // physical_page_size)
+    local = src_page_offset + np.arange(num_pages, dtype=np.int64)
+    src = np.asarray(src_pages, dtype=np.int64)[:num_pages]
+    dst = (
+        np.asarray(dst_pages, dtype=np.int64)[local // dcp_size] * dcp_size
+        + local % dcp_size
+    )
+    return src, dst
+
+
 def _dcp_draft_slice_copies(
     slices: Sequence[_DcpDraftSlice],
     *,
