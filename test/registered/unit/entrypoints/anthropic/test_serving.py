@@ -32,6 +32,7 @@ register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 class _FakeOpenAIServingChat:
     native_reasoning_history = False
     native_tool_loading = False
+    web_search_backend = None
 
     def __init__(self, stream_lines=None, chat_template=None):
         self.stream_lines = stream_lines or []
@@ -63,6 +64,7 @@ class _FakeNonStreamingErrorOpenAI:
 
     supports_inline_system = False
     native_tool_loading = False
+    web_search_backend = None
 
     def __init__(self, status_code=400, body=None, content=None, exception=None):
         self._status_code = status_code
@@ -534,7 +536,9 @@ class TestAnthropicServing(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tool_addition"):
             self._serving()._convert_to_chat_completion_request(request)
 
-    def test_builtin_web_search_tool_without_schema_is_skipped(self):
+    def test_builtin_web_search_tool_is_declared_to_the_model(self):
+        """The server runs web_search itself, so the model is offered the
+        built-in tool rather than the schema-less Anthropic declaration."""
         request = AnthropicMessagesRequest.model_validate(
             {
                 "model": "test-model",
@@ -547,8 +551,11 @@ class TestAnthropicServing(unittest.TestCase):
 
         chat_request = self._serving()._convert_to_chat_completion_request(request)
 
-        self.assertIsNone(chat_request.tools)
-        self.assertEqual(chat_request.tool_choice, "none")
+        self.assertEqual(
+            [tool.function.name for tool in chat_request.tools], ["web_search"]
+        )
+        self.assertEqual(chat_request.tool_choice, "auto")
+        self.assertIsNotNone(chat_request._web_tools)
 
     def test_custom_tool_without_description_matches_openai_path(self):
         """A tool sent without a description converts with none, as
@@ -1268,11 +1275,12 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(types[-1], "message_stop")
 
     def test_server_tool_only_with_tool_choice_any_raises_400(self):
-        """A request with only server-side tools cannot honor tool_choice=any."""
+        """A request whose only tool the backend cannot run (unlike web_search,
+        which the server runs itself) cannot honor tool_choice=any."""
         serving = self._serving()
         request = self._anthropic_request(
             stream=False,
-            tools=[{"type": "web_search_20250305", "name": "web_search"}],
+            tools=[{"type": "computer_20250124", "name": "computer"}],
             tool_choice={"type": "any"},
         )
         with self.assertRaises(ValueError) as ctx:
