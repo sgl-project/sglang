@@ -5643,7 +5643,6 @@ class DeepseekSparseAttnBackend(
         otherwise reads in full. q_all [rows, H, 576] E4M3 with this rank's
         heads; returns [rows, H, 512]. Only the first ``live`` rows are split;
         DP / MLP-sync padding rows after them come back as zeros."""
-        world = self._shard_q_world
         group, rank = self._shard_q_group()
         rows = q_all.shape[0]
         assert live <= rows, (live, rows)
@@ -5655,7 +5654,6 @@ class DeepseekSparseAttnBackend(
             layer,
             k_scale,
             metadata,
-            world,
             group,
             rank,
         )
@@ -5672,7 +5670,6 @@ class DeepseekSparseAttnBackend(
         layer,
         k_scale,
         metadata,
-        world,
         group,
         rank,
     ) -> torch.Tensor:
