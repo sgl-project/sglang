@@ -964,6 +964,7 @@ def _static_owner_region(token_to_kv_pool) -> Region:
         if token_to_kv_pool.layer_router.wrapped_view() is not None
         or isinstance(token_to_kv_pool, (MiniMaxSparseKVPool, NPUMLATokenToKVPool))
         or (is_npu() and _is_dsv4_npu(token_to_kv_pool))
+        or _registers_dsv41_layer_ids(token_to_kv_pool)
         else ()
     )
     return Region(
@@ -972,6 +973,12 @@ def _static_owner_region(token_to_kv_pool) -> Region:
         item_lens=tuple(item_lens),
         layer_ids=tuple(layer_ids),
     )
+
+
+def _registers_dsv41_layer_ids(pool) -> bool:
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+
+    return isinstance(pool, DeepSeekV4TokenToKVPool) and bool(pool.kv_source_layers)
 
 
 def _is_dsv4_npu(pool) -> bool:
@@ -1121,6 +1128,8 @@ def _static_state_entries(
             swa_layer_ids = None
             if is_npu() and _is_dsv4_npu(token_to_kv_pool):
                 swa_layer_ids = token_to_kv_pool.get_swa_state_layer_ids()
+            elif _registers_dsv41_layer_ids(token_to_kv_pool):
+                swa_layer_ids = token_to_kv_pool.get_state_layer_ids()
             add(
                 StateType.SWA,
                 data_ptrs,
