@@ -604,7 +604,10 @@ class TestFp4DecodeTopkGate(CustomTestCase):
         publish the served context_len there; the reservation follows it, and a
         server whose req_to_token rows stay below the selector's minimum (slack
         excluded) builds and reserves nothing."""
+        from tempfile import TemporaryDirectory
+
         from sglang.kernels.ops.attention.dsa.hip_gfx950 import fp4_logits, loader, topk
+        from sglang.srt.configs.kimi_k3 import KimiK3Config
         from sglang.srt.configs.model_config import ModelConfig
         from sglang.srt.layers.attention.dsa import dsa_indexer_hip
         from sglang.srt.runtime_context import get_parallel
@@ -619,15 +622,19 @@ class TestFp4DecodeTopkGate(CustomTestCase):
             (65536, True),
             (None, True),
         ):
-            text_config = SimpleNamespace(max_position_embeddings=1 << 20)
-            model_config = ModelConfig.__new__(ModelConfig)
-            model_config.is_draft_model = False
-            model_config.hf_config = SimpleNamespace(
-                text_config=text_config,
-                architectures=["KimiK3ForConditionalGeneration"],
-            )
-            model_config.hf_text_config = text_config
-            model_config._derive_context_length(served)
+            with TemporaryDirectory() as checkpoint:
+                KimiK3Config(
+                    architectures=["KimiK3ForConditionalGeneration"],
+                    text_config={
+                        "max_position_embeddings": 1 << 20,
+                        "qk_nope_head_dim": 128,
+                        "qk_rope_head_dim": 64,
+                        "kv_lora_rank": 512,
+                        "v_head_dim": 128,
+                    },
+                ).save_pretrained(checkpoint)
+                model_config = ModelConfig(model_path=checkpoint, context_length=served)
+            text_config = model_config.hf_config.text_config
             self.assertEqual(text_config.context_len, served or 1 << 20)
             with (
                 get_parallel().override(attn_dcp_size=1),
