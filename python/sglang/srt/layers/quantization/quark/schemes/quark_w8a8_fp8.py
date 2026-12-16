@@ -195,7 +195,7 @@ class QuarkW8A8Fp8(QuarkLinearScheme):
         # [N, 1]) is gated off the aiter fused RMSNorm+quant kernel upstream by
         # _is_block_scale_fp8, so the per-token quant happens in apply_fp8_linear.
         # The one exception is the per-token (fp8, scale [M, 1]) pair that the
-        # Qwen3.5 / Qwen4 producers send on aiter (_fp8_tuple_input).
+        # Qwen3.5 producers send on aiter (_fp8_tuple_input).
         input_scale = layer.input_scale
         if isinstance(x, tuple) and _use_aiter:
             x, input_scale = x

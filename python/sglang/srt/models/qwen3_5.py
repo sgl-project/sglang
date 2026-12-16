@@ -1672,7 +1672,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
-            # the gate quantizes only for the small-M GEMM; this PR widens the GDN norm's hand-off only
+            # the gate hands o_proj the (fp8, scale) pair only where the small-M GEMM takes the shape
             if _fp8_tuple_input(
                 self.o_proj, attn_output.shape[0], attn_output.dtype
             ) and _smallm_fp8_gemm_takes(self.o_proj, attn_output.shape[0]):
