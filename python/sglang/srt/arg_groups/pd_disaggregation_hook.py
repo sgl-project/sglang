@@ -44,6 +44,18 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
 
+    # Truncation keeps the head of the prompt and drops the latest turn, and
+    # prefill and decode each truncate to their own input limit, so the output
+    # of a truncated request is not usable in PD.
+    if cfg.disaggregation_mode != "null" and cfg.allow_auto_truncate:
+        raise ValueError(
+            "--allow-auto-truncate is not supported with --disaggregation-mode "
+            f"{cfg.disaggregation_mode}. A truncated prompt loses its tail, and "
+            "prefill and decode truncate independently, so the generated tokens "
+            "are not usable. Remove --allow-auto-truncate; over-long requests "
+            "are then rejected with an error."
+        )
+
     if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
         _validate_prefill_complete(server_args)
         if (

@@ -2111,6 +2111,22 @@ class TestLoadBalanceMethod(unittest.TestCase):
             resolution_result(server_args, "load_balance_method"), "round_robin"
         )
 
+    def test_pd_rejects_allow_auto_truncate(self):
+        for mode in ("prefill", "decode"):
+            with self.subTest(mode=mode):
+                server_args = ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode=mode,
+                    allow_auto_truncate=True,
+                )
+                with self.assertRaisesRegex(ValueError, "--allow-auto-truncate"):
+                    handle_pd_disaggregation(server_args)
+
+    def test_non_pd_keeps_allow_auto_truncate(self):
+        server_args = ServerArgs(model_path="dummy", allow_auto_truncate=True)
+        handle_pd_disaggregation(server_args)
+        self.assertTrue(server_args.allow_auto_truncate)
+
     def test_pd_prefill_dcp_warns_about_performance(self):
         server_args = ServerArgs(
             model_path="dummy",
