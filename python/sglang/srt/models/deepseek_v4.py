@@ -5595,6 +5595,10 @@ class DeepseekV4ForCausalLM(
                 layer.bind_next(layers[i + 1] if i + 1 < len(layers) else None)
 
     def precompile_kernels_after_loading(self) -> None:
+        from sglang.srt.layers.moe.flashinfer_megamoe import (
+            fuse_flashinfer_megamoe_shared_experts,
+            should_fuse_flashinfer_megamoe_shared_experts,
+        )
         from sglang.srt.layers.moe.mega_moe import (
             build_mega_moe_shared_weights,
             should_fuse_mega_moe_shared_experts,
@@ -5609,13 +5613,23 @@ class DeepseekV4ForCausalLM(
 
             register_fused_all_reduce_comm()
 
+        num_flashinfer_fused = 0
         for module in self.modules():
-            if isinstance(
-                module, deepseek_v2.DeepseekV2MoE
-            ) and should_fuse_mega_moe_shared_experts(module):
+            if not isinstance(module, deepseek_v2.DeepseekV2MoE):
+                continue
+            if should_fuse_mega_moe_shared_experts(module):
                 module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
+            elif should_fuse_flashinfer_megamoe_shared_experts(module):
+                fuse_flashinfer_megamoe_shared_experts(module)
+                num_flashinfer_fused += 1
+        if num_flashinfer_fused > 0:
+            logger.info(
+                "FlashInfer MegaMoE runs the shared expert of %d MoE layers "
+                "inside the routed experts' kernel.",
+                num_flashinfer_fused,
+            )
 
         if _is_gfx95_supported:
             # only MQALayer routes wo_b through _hip.fused_wo_b

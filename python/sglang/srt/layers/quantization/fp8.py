@@ -3968,6 +3968,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 apply_routed_scaling_factor=(
                     not layer.should_fuse_routed_scaling_factor_in_topk
                 ),
+                shared_expert_fused=(
+                    layer._flashinfer_megamoe_shared_expert is not None
+                ),
             )
         elif self.runner.runner_backend.is_deep_gemm():
             quant_info = self.get_deep_gemm_quant_info(layer)

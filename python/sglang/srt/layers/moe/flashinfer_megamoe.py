@@ -75,6 +75,7 @@ if TYPE_CHECKING:
         DispatchOutput,
         StandardCombineInput,
     )
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
 
 @contextmanager
@@ -127,6 +128,7 @@ class FlashInferMegaMoeQuantInfo(MoeQuantInfo):
     fc2_alpha: torch.Tensor | None = None
     fc1_norm_const: torch.Tensor | None = None
     apply_routed_scaling_factor: bool = False
+    shared_expert_fused: bool = False
 
     def __post_init__(self) -> None:
         if self.mega_forward is None:
@@ -264,6 +266,9 @@ def _init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> None:
     layer._flashinfer_megamoe_input_norm_const = None
     layer._flashinfer_megamoe_cake_weights = None
     layer._flashinfer_megamoe_mxfp4_weights = None
+    # (Sm107SharedExpertConfig, prepared FC1/FC2 pairs) once the model fuses its
+    # shared expert into this layer's kernel.
+    layer._flashinfer_megamoe_shared_expert = None
 
 
 def _get_or_init_flashinfer_megamoe_layer_state(layer: FusedMoE) -> Any:
@@ -297,6 +302,18 @@ def _ensure_flashinfer_megamoe_layer(
         transformed_weights = (
             (layer.w13_weight.data, w13_scale.data),
             (layer.w2_weight.data, w2_scale.data),
+        )
+    if layer._flashinfer_megamoe_shared_expert is not None:
+        import dataclasses
+
+        from flashinfer.moe_ep import Sm107SharedExpertWeights
+
+        shared_config, shared_weights = layer._flashinfer_megamoe_shared_expert
+        megakernel_config = dataclasses.replace(
+            megakernel_config, shared_expert=shared_config
+        )
+        transformed_weights = Sm107SharedExpertWeights(
+            routed=transformed_weights, shared=shared_weights
         )
     world_size, rank = _layer_ep_world_rank(layer)
 
@@ -873,6 +890,135 @@ def prepare_mxfp8_moe_weights_for_flashinfer_megamoe(
     )
 
 
+def _routed_kernel_takes_shared_expert(layer: FusedMoE) -> bool:
+    from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptNvFp4FusedMoEMethod,
+    )
+
+    quant_method = layer.quant_method
+    if isinstance(quant_method, Fp8MoEMethod):
+        # W4A4 layers keep the separate shared MLP, as the megamoe backend does.
+        return (
+            quant_method.is_fp4_expert
+            and not quant_method.use_mxfp8
+            and not layer._mega_moe_w4a4
+        )
+    return (
+        isinstance(quant_method, ModelOptNvFp4FusedMoEMethod)
+        and not envs.SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16.get()
+    )
+
+
+def _shared_linear_scales_are_ue8m0(linear: Any) -> bool:
+    """Whether a block-FP8 linear's scales map exactly onto MXFP8's E8M0 scale
+    per row and 32 columns."""
+    from sglang.srt.layers.quantization.fp8 import Fp8Config
+
+    quant_config = linear.quant_method.quant_config
+    _, block_k = quant_config.weight_block_size
+    n, k = linear.weight.shape
+    scale = linear.weight_scale_inv
+    if scale.dtype == torch.int32:
+        # Requantized for the DeepGEMM linear runner: packed UE8M0 bytes, one
+        # per row and block_k columns.
+        return (
+            block_k % 32 == 0
+            and k % block_k == 0
+            and tuple(scale.shape) == (n, (k // block_k + 3) // 4)
+        )
+    return (
+        scale.dtype == torch.float32
+        and block_k == 32
+        and isinstance(quant_config, Fp8Config)
+        and quant_config.scale_fmt == "ue8m0"
+    )
+
+
+def _shared_linear_e8m0_scale(linear: Any) -> torch.Tensor:
+    """E8M0 scales [N, K // 32] of a linear accepted by
+    ``_shared_linear_scales_are_ue8m0``."""
+    from sglang.srt.layers.quantization.fp8_utils import (
+        block_fp8_scale_to_mxfp8_e8m0,
+        unpack_deepgemm_ue8m0_scale,
+    )
+
+    n, k = linear.weight.shape
+    block_n, block_k = linear.quant_method.quant_config.weight_block_size
+    scale = linear.weight_scale_inv.data
+    if scale.dtype == torch.int32:
+        scale_u8 = unpack_deepgemm_ue8m0_scale(scale, k // block_k)
+        # Each block scale covers block_k // 32 of the kernel's column groups.
+        scale_u8 = scale_u8.repeat_interleave(block_k // 32, dim=1)
+    else:
+        scale_u8 = block_fp8_scale_to_mxfp8_e8m0(scale, (n, k), [block_n, block_k])
+    return scale_u8.contiguous().view(torch.float8_e8m0fnu)
+
+
+def should_fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> bool:
+    # FlashInfer's SM107 kernels for FP4 and NVFP4 experts take one replicated
+    # MXFP8 E4M3 FFN that runs the routed experts' clamped SwiGLU.
+    if not (
+        moe.moe_a2a_backend.is_flashinfer_megamoe()
+        and get_device_sm() == 107
+        and moe.shared_experts_is_fp8
+        and moe.shared_experts_weight_block_size is not None
+    ):
+        return False
+    layer, shared = moe.experts, moe.shared_experts
+    return (
+        layer.runner_backend is not None
+        and layer.runner_backend.is_flashinfer_megamoe()
+        and _routed_kernel_takes_shared_expert(layer)
+        and layer.moe_runner_config.activation == "silu"
+        and shared.swiglu_limit == layer.moe_runner_config.swiglu_limit
+        # Sm107SharedExpertConfig takes intermediate sizes in multiples of 128.
+        and shared.down_proj.weight.shape[1] % 128 == 0
+        and _shared_linear_scales_are_ue8m0(shared.gate_up_proj)
+        and _shared_linear_scales_are_ue8m0(shared.down_proj)
+    )
+
+
+def fuse_flashinfer_megamoe_shared_experts(moe: DeepseekV2MoE) -> None:
+    """Hand the shared MLP to the routed experts' mega kernel, which then adds
+    the shared expert to its output; the MoE block stops running the MLP."""
+    from flashinfer.moe_ep import (
+        MoEWeightPack,
+        Sm107SharedExpertConfig,
+        preprocess_sm107_mxfp8_mega_weights,
+    )
+
+    # The kernel takes the shared weights only when it is built, and NVFP4
+    # layers create this state on first use.
+    if _get_or_init_flashinfer_megamoe_layer_state(moe.experts) is not None:
+        raise RuntimeError(
+            "The shared expert must be fused before the FlashInfer MegaMoE "
+            "layer is built."
+        )
+    gate_up_proj = moe.shared_experts.gate_up_proj
+    down_proj = moe.shared_experts.down_proj
+    shared_config = Sm107SharedExpertConfig(intermediate_size=down_proj.weight.shape[1])
+    shared_weights = preprocess_sm107_mxfp8_mega_weights(
+        # One replicated FFN: the pack's leading expert dimension is one.
+        MoEWeightPack(
+            w13=gate_up_proj.weight.data.unsqueeze(0),
+            w2=down_proj.weight.data.unsqueeze(0),
+            w13_scale=_shared_linear_e8m0_scale(gate_up_proj).unsqueeze(0),
+            w2_scale=_shared_linear_e8m0_scale(down_proj).unsqueeze(0),
+        ),
+        intermediate_size=shared_config.intermediate_size,
+        hidden_size=moe.experts.hidden_size,
+        kind=shared_config.kind,
+    )
+    moe.experts._flashinfer_megamoe_shared_expert = (shared_config, shared_weights)
+    moe.flashinfer_megamoe_shared_fused = True
+    moe._derived_weight_cache_error = (
+        "Online weight updates are not supported while the shared expert is "
+        "fused into the FlashInfer MegaMoE kernel: the kernel holds a prepared "
+        "copy of the shared weights that a reload does not rebuild."
+    )
+
+
 @register_fused_func("flashinfer_megamoe", "flashinfer_megamoe")
 def run_flashinfer_megamoe(
     dispatch_output: DispatchOutput,
@@ -890,16 +1036,25 @@ def run_flashinfer_megamoe(
 
     x = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
-    topk_weights = topk_output.topk_weights
+    topk_weights = topk_output.topk_weights.to(torch.float32)
     topk_ids = topk_output.topk_ids
     mega = quant_info.mega
+
+    rsf = runner_config.routed_scaling_factor
+    apply_rsf = (
+        quant_info.apply_routed_scaling_factor and rsf is not None and rsf != 1.0
+    )
+    if apply_rsf and quant_info.shared_expert_fused:
+        # The kernel output already contains the unscaled shared expert, so
+        # the routed scale has to be applied to the routing weights instead.
+        topk_weights = topk_weights * rsf
 
     t = MoEEpTensors(
         hidden_states=x.to(torch.bfloat16),
         # FlashInfer's fused staging accepts the int32 router output and widens
         # directly into its final int64 workspace buffer (SM100). Keep this path copy-free.
         topk_ids=topk_ids,
-        topk_weights=topk_weights.to(torch.float32),
+        topk_weights=topk_weights,
         # Stage per-layer scales on every call so FlashInfer can share its
         # reference-counted workspace across layers and observe weight reloads.
         fc1_alpha=quant_info.fc1_alpha,
@@ -910,10 +1065,8 @@ def run_flashinfer_megamoe(
         assert quant_info.mega_forward is not None
         y = quant_info.mega_forward(mega, t)
 
-    if quant_info.apply_routed_scaling_factor:
-        rsf = runner_config.routed_scaling_factor
-        if rsf is not None and rsf != 1.0:
-            y.mul_(rsf)
+    if apply_rsf and not quant_info.shared_expert_fused:
+        y.mul_(rsf)
 
     return StandardCombineInput(hidden_states=y)
 
