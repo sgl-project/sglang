@@ -69,7 +69,7 @@ class SenseNovaU1GenerationStage(PipelineStage):
             or server_args.warmup_mode != "server"
             or batch_size not in (1, 2)
             or options.think_mode
-            or batch.sampling_params.quality != "lossless"
+            or batch.sampling_params.quality not in ("lossless", "high")
             or batch.sampling_params.enable_cache_dit
             or envs.SGLANG_CACHE_DIT_ENABLED
         ):
@@ -132,9 +132,10 @@ class SenseNovaU1GenerationStage(PipelineStage):
         seed = seeds[0] if batch_size == 1 else seeds
 
         graph = self._graph_for_batch(batch, server_args, options, batch_size)
-        token = generation_graph.set(
-            (graph, batch.is_warmup) if graph is not None else None
-        )
+        active = (graph, batch.is_warmup) if graph is not None else None
+        # Only high quality allows changing the projection batch dimension.
+        pair_cfg = active is not None and batch.sampling_params.quality == "high"
+        token = generation_graph.set(None if pair_cfg else active)
         try:
             out = self.model.t2i_generate(
                 self.tokenizer,
@@ -150,6 +151,7 @@ class SenseNovaU1GenerationStage(PipelineStage):
                 t_eps=options.t_eps,
                 think_mode=options.think_mode,
                 seed=seed,
+                cfg_graph=active if pair_cfg else None,
             )
         finally:
             generation_graph.reset(token)
