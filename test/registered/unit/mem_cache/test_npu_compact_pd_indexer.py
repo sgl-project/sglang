@@ -1,15 +1,19 @@
 """CPU allocation and geometry checks for opt-in NPU PD indexer elision."""
 
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.disaggregation.base.conn import StateType
+from sglang.srt.disaggregation.ascend.conn import AscendKVManager
+from sglang.srt.disaggregation.base.conn import KVArgs, StateType
+from sglang.srt.disaggregation.mooncake.wire import legacy
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
+    setup_state_kv_args,
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.disaggregation import register_npu_indexer_state
@@ -23,6 +27,42 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+class _RegistrationManager(AscendKVManager):
+    """Run the Ascend REGISTER path without starting a transfer engine or workers."""
+
+    def __init__(self, pool):
+        self.pool = pool
+        allocator = SimpleNamespace(storage=None, state=None, get_kvcache=lambda: pool)
+        self.kv_args = args = KVArgs()
+        args.engine_rank = 0
+        args.aux_data_ptrs = []
+        args.kv_data_ptrs, args.kv_data_lens, args.kv_item_lens = (
+            pool.get_contiguous_buf_infos()
+        )
+        args.kv_layer_ids = pool.get_kv_layer_ids()
+        setup_state_kv_args(args, StaticKVStorage(None, allocator), total_kv_layers=8)
+        self.local_ip, self.rank_port = "127.0.0.1", 1234
+        self.pp_size = get_parallel().pp_size
+        self.attn_tp_size = self.dcp_size = 1
+        self.dcp_rank = 0
+        self.is_mla_backend = True
+        self.is_hybrid_mla_backend = self.enable_staging = False
+        self.exchange_aux_item_lens = self.decode_enable_radix_cache = False
+        self.transport = Mock(session_id="decode")
+        self.session_lock = threading.Lock()
+        self.failed_sessions = set()
+        self.session_failures = {}
+        self.failed_session_probes = {}
+        self.state_layout_rejections = {}
+        self.state_strides_validated = set()
+        self.decode_kv_args_table = {}
+        self._peers = {}
+
+    def register_decode(self, receiver):
+        frames = receiver.build_receiver_registration_message()
+        self._on_register(legacy.parse_register(frames))
 
 
 class TestNPUCompactPDIndexer(CustomTestCase):
@@ -81,10 +121,13 @@ class TestNPUCompactPDIndexer(CustomTestCase):
             device="cpu",
         )
 
-    def build_pool(self, compact=True, dtype=torch.bfloat16):
+    def build_pool(self, compact=True, dtype=torch.bfloat16, *, start_layer=0):
+        kvc = self.configurator(dtype)
+        kvc.layer_info.start_layer = start_layer
+        kvc.layer_info.num_effective_layers = kvc.layer_info.end_layer - start_layer
         with envs.SGLANG_NPU_COMPACT_DSA_INDEXER.override(compact):
             return config.KVCacheConfigurator._build_ascend_mla_kv_pool(
-                self.configurator(dtype),
+                kvc,
                 max_total_num_tokens=256,
                 max_running_requests=8,
                 is_dsa_model=True,
@@ -281,6 +324,58 @@ class TestNPUCompactPDIndexer(CustomTestCase):
         compact = target.get_state_layer_ids()
         with self.assertRaisesRegex(RuntimeError, "missing a transfer entry"):
             build_transfer_entry_pairs(dense, compact, len(dense), len(compact))
+
+    def _pd_manager(self, role, cp, dtype):
+        with (
+            get_context().override_server_args(
+                page_size=128, disaggregation_mode=role, enable_hierarchical_cache=False
+            ),
+            get_parallel().override(tp_size=cp, moe_tp_size=cp, attn_cp_size=cp),
+        ):
+            pool = self.build_pool(compact=True, dtype=dtype)
+            self.assertEqual(
+                list(pool.indexer_layer_ids), [0, 3, 6] if cp == 1 else list(range(8))
+            )
+            return _RegistrationManager(pool)
+
+    def test_pd_registration_checks_indexer_layout_in_both_directions(self):
+        for dtype in (torch.bfloat16, torch.int8):
+            for prefill_cp in (1, 2):
+                sender = self._pd_manager("prefill", prefill_cp, dtype)
+                for decode_cp in (1, 2):
+                    with self.subTest(
+                        dtype=dtype, prefill_cp=prefill_cp, decode_cp=decode_cp
+                    ):
+                        receiver = self._pd_manager("decode", decode_cp, dtype)
+                        sender.register_decode(receiver)
+                        if prefill_cp == decode_cp:
+                            self.assertFalse(sender.state_layout_rejections)
+                            self.assertIn("decode", sender.state_strides_validated)
+                        else:
+                            self.assertIn("decode", sender.state_layout_rejections)
+                            self.assertIn(
+                                "DSA indexer layout mismatch",
+                                sender.state_layout_rejections["decode"],
+                            )
+                            self.assertNotIn("decode", sender.state_strides_validated)
+
+    def test_pd_registration_checks_repeated_scale_layer_ids(self):
+        sender = self._pd_manager("prefill", 1, torch.int8)
+        receiver = self._pd_manager("decode", 1, torch.int8)
+        # Same entry count and set of layers, one scale assigned to the wrong layer.
+        receiver.kv_args.state_layer_ids[0][-1] = 3
+        sender.register_decode(receiver)
+        self.assertIn("decode", sender.state_layout_rejections)
+
+    def test_pd_registration_checks_only_the_prefill_stage_layers(self):
+        with get_parallel().override(pp_size=2, pp_rank=1):
+            sender = _RegistrationManager(self.build_pool(start_layer=4))
+        self.assertEqual(sender.kv_args.state_layer_ids[0], [4, 5, 6, 7])
+        sender.register_decode(self._pd_manager("decode", 2, torch.bfloat16))
+        self.assertIn("decode", sender.state_strides_validated)
+        sender.register_decode(self._pd_manager("decode", 1, torch.bfloat16))
+        self.assertIn("decode", sender.state_layout_rejections)
+        self.assertNotIn("decode", sender.state_strides_validated)
 
     def test_packed_registration_has_no_empty_value_entries(self):
         pool = self.build_pool(dtype=torch.int8)
