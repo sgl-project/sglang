@@ -26,11 +26,16 @@ SGLang does not capture one graph for all batch sizes. It captures **one graph p
 batch shape**, then at serving time picks the smallest captured graph that fits the live
 batch and pads up to it.
 
-The Ascend implementation lives in
+The Ascend **decode** implementation lives in
 [`npu_cudagraph_backend.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/hardware_backend/npu/graph_runner/npu_cudagraph_backend.py)
-and is selected automatically whenever the device is `npu` — the backend name you pass for
-CUDA (`full` / `breakable`) does not change this, because only the full-graph style is wired
-for NPU today.
+and is selected automatically whenever the device is `npu` — for decode, the backend name
+you pass for CUDA (`full` / `breakable`) does not change this, because only the full-graph
+style is wired for NPU decode today.
+
+Prefill is different: NPU ships a separate
+[`BreakableNPUGraphBackend`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/hardware_backend/npu/graph_runner/breakable_npu_graph_backend.py)
+and accepts **only** `breakable`, so `breakable` is not ignored on NPU — it is the one
+prefill style that works. See [Prefill Graphs](#prefill-graphs).
 
 The lifecycle has four stages:
 
@@ -102,11 +107,45 @@ dense at low batch sizes, where launch overhead dominates.
 
 <Note>
 
-On Ascend, `--disable-prefill-cuda-graph` is usually redundant — prefill graphs are already
-off by default. It is still the right switch to set explicitly in a script you share with
-CUDA users.
+On Ascend, `--disable-prefill-cuda-graph` is usually redundant — the default prefill backend
+is `disabled` off CUDA, so prefill graphs start off. It is still the right switch to set
+explicitly in a script you share with CUDA users.
 
 </Note>
+
+### Prefill graphs
+
+Prefill graphs are **opt-in** on NPU and use a different backend. Enable them with:
+
+```bash
+--cuda-graph-backend-prefill breakable
+```
+
+`breakable` is the **only** prefill backend NPU accepts; passing `full` or `disabled` to
+`--cuda-graph-backend-prefill` raises `NPU prefill graph only supports 'breakable'`. The
+capture splits the prefill forward at eager break points rather than recording it as one
+graph, which is why the checks below apply.
+
+Two constraints are enforced at startup, before any capture happens:
+
+- **`--enable-torch-compile` is incompatible.** Breakable capture depends on the eager break
+  points that `torch.compile` would fuse away, so the combination fails with
+  `breakable NPU prefill graph does not support torch.compile`. Disable one of the two.
+  NPU *decode* still compiles through `NPUGraphRunner`, so turning compile off for prefill
+  does not cost you decode compilation.
+- **With the `ascend_ops` MoE backend, prefill must be `allgather`.** The `alltoallv` path
+  sizes its buffers from live per-expert counts read on the host, which a captured segment
+  cannot do. Since `alltoallv` is the default (`--moe-ascend-ops-config` defaults to
+  `{"prefill": "alltoallv"}`), opt in explicitly:
+
+  ```bash
+  --moe-a2a-backend ascend_ops \
+  --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}' \
+  --cuda-graph-backend-prefill breakable
+  ```
+
+  With the default `alltoallv` prefill, enabling breakable prefill fails with
+  `breakable NPU prefill graph requires ascend_ops prefill=allgather`.
 
 ## Updating Graph Inputs at Replay
 
