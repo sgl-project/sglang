@@ -16,6 +16,7 @@ from sglang.srt.arg_groups.fields.mm import Mm
 from sglang.srt.multimodal import media_io
 from sglang.srt.multimodal.cache.identity import snapshot_media
 from sglang.srt.multimodal.media_artifacts.base import MediaArtifactCacheMixin
+from sglang.srt.multimodal.media_budget import MAX_REQUEST_BYTES
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
     get_image_bytes,
@@ -228,21 +229,33 @@ class TestImageDecodeErrors(CustomTestCase):
         self.assertIsInstance(ctx.exception.__cause__, Image.DecompressionBombError)
 
 
+def _wav_bytes(subtype="PCM_16", channels=1) -> bytes:
+    buf = io.BytesIO()
+    samples = np.linspace(-1, 1, 16000 * channels, dtype="float32")
+    sf.write(
+        buf, samples.reshape(16000, channels), 16000, format="WAV", subtype=subtype
+    )
+    return buf.getvalue()
+
+
+def _with_data_size(wav: bytes, size: int) -> bytes:
+    field = wav.index(b"data") + 4
+    return wav[:field] + struct.pack("<I", size) + wav[field + 4 :]
+
+
+def _piped(wav: bytes, size: int) -> bytes:
+    """A complete WAV with the placeholder sizes a writer leaves on a pipe: the
+    data size, and the RIFF size that follows from it (everything after the
+    8-byte RIFF header)."""
+    riff_size = (wav.index(b"data") + size) & 0xFFFFFFFF
+    wav = _with_data_size(wav, size)
+    return wav[:4] + struct.pack("<I", riff_size) + wav[8:]
+
+
 class TestTruncatedWav(_PolicyTestCase):
     def setUp(self):
         super().setUp()
-        buf = io.BytesIO()
-        samples = np.linspace(-1, 1, 16000, dtype="float32")
-        sf.write(buf, samples, 16000, format="WAV", subtype="PCM_16")
-        self.wav = buf.getvalue()
-        self.size_field = self.wav.index(b"data") + 4
-
-    def _with_data_size(self, wav, size):
-        return (
-            wav[: self.size_field]
-            + struct.pack("<I", size)
-            + wav[self.size_field + 4 :]
-        )
+        self.wav = _wav_bytes()
 
     def test_truncated_wav_is_rejected_before_decoding(self):
         """A WAV cut short must be a client error rather than audio missing its
@@ -275,14 +288,29 @@ class TestTruncatedWav(_PolicyTestCase):
             "trailing chunk": (self.wav + b"LIST\x04\x00\x00\x00INFO", 16000),
             # Less than one 2-byte frame short; the decoder drops the partial frame.
             "partial last frame": (self.wav[:-1], 15999),
-            "unknown size": (self._with_data_size(self.wav[:-4000], 0xFFFFFFFF), 14000),
+            "unknown size": (_with_data_size(self.wav[:-4000], 0xFFFFFFFF), 14000),
+            "SoX pipe, 16-bit mono": (_piped(self.wav, 0x7FFFF000), 16000),
+            # SoX 14.4 rounds 0x7ffff000 down to a whole frame, 6 bytes here.
+            "SoX pipe, 24-bit stereo": (
+                _piped(_wav_bytes("PCM_24", channels=2), 0x7FFFF000 // 6 * 6),
+                16000,
+            ),
+            "arecord to stdout": (_piped(self.wav, 0x80000000), 16000),
         }
         with patch.object(media_io, "_BACKEND", "soundfile"):
             for name, (wav, frames) in cases.items():
                 with self.subTest(name):
                     self.assertEqual(load_audio(wav, sr=16000).shape, (frames,))
         # soundfile reads a zero data size as empty audio, so only the check is run.
-        media_io._reject_truncated_wav(self._with_data_size(self.wav[:-4000], 0))
+        media_io._reject_truncated_wav(_with_data_size(self.wav[:-4000], 0))
+        # Below the placeholder range a size is taken at its word, up to the most
+        # media a request can carry.
+        for size in (MAX_REQUEST_BYTES, media_io._WAV_UNKNOWN_SIZE_MIN - 2):
+            with (
+                self.subTest(size=hex(size)),
+                self.assertRaisesRegex(ValueError, "Audio data is truncated"),
+            ):
+                media_io._reject_truncated_wav(_with_data_size(self.wav, size))
 
 
 if __name__ == "__main__":

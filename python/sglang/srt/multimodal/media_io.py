@@ -853,8 +853,12 @@ def load_audio(
     return audio
 
 
-# Streaming writers put these in the size fields when the length is not known yet.
-_WAV_UNKNOWN_SIZES = (0, 0xFFFFFFFF)
+# A writer that cannot seek back to fill in the size leaves a placeholder: 0,
+# which never exceeds what arrived, or a value near 2 or 4 GiB (SoX 14.4 writes
+# 0x7ffff000 rounded down to a whole frame, arecord 0x80000000, FFmpeg
+# 0xFFFFFFFF). A request carries at most MAX_REQUEST_BYTES (1280 MiB) of media,
+# so a file declaring this much could never arrive whole anyway.
+_WAV_UNKNOWN_SIZE_MIN = 0x7F000000
 # Arbitrary; real files put a handful of chunks (fmt, LIST, fact) before data.
 _WAV_MAX_CHUNKS_BEFORE_DATA = 64
 
@@ -890,7 +894,7 @@ def _check_wav_data_size(*, read, total: int) -> None:
         elif chunk_id == b"data":
             present = total - body
             # A partial last frame is not counted; decoders drop it either way.
-            if size not in _WAV_UNKNOWN_SIZES and size - present >= max(block_align, 1):
+            if size < _WAV_UNKNOWN_SIZE_MIN and size - present >= max(block_align, 1):
                 raise ValueError(
                     "Audio data is truncated: the WAV header declares "
                     f"{size} bytes of samples but only {present} are present"
