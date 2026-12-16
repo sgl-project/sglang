@@ -487,7 +487,17 @@ class StagingBuffer:
 
     def get_gather_stream(self) -> torch.Stream:
         if self._gather_stream is None:
-            self._gather_stream = self.create_stream()
+            from sglang.srt.environ import envs
+
+            priority = envs.SGLANG_DCP_PACK_STREAM_PRIORITY.get()
+            if priority and self.device.type == "cuda":
+                # The gathers are short copies that a send waits on; at the default
+                # priority they queue behind the prefill forward's kernels.
+                self._gather_stream = torch.cuda.Stream(
+                    device=self.device, priority=priority
+                )
+            else:
+                self._gather_stream = self.create_stream()
         return self._gather_stream
 
 
