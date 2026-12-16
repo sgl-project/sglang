@@ -283,3 +283,6 @@ artifacts/
 
 # Internal, non-published docs
 internal-docs/
+
+# Local review notes
+.review/
