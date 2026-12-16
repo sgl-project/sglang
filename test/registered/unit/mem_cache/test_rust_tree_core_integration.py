@@ -3920,6 +3920,7 @@ def test_swa_match_ignores_tombstones_with_a_request_window(backend, hicache):
         == indices[:8].tolist()
     )
 
+
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("ring", [False, True])
 def test_swa_window_count_across_a_tombstone(backend, ring):
