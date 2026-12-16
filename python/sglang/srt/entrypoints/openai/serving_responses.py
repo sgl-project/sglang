@@ -1106,6 +1106,7 @@ class OpenAIServingResponses(OpenAIServingChat):
 
         status = "completed"
         finish_reason = None
+        refused_tool_call = False
         if self.use_harmony:
             assert isinstance(context, HarmonyContext)
             output = (
@@ -1122,6 +1123,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             status = self._status_from_finish_reason(finish_reason)
             if status == "completed" and context.ends_with_unexecuted_tool_call():
                 status = "incomplete"
+                refused_tool_call = True
         else:
             assert isinstance(context, SimpleContext)
             final_res = context.last_output
@@ -1224,6 +1226,11 @@ class OpenAIServingResponses(OpenAIServingChat):
             status=status,
             usage=usage,
         )
+
+        if refused_tool_call:
+            # The response stopped on a tool call the server refused, not on an
+            # output cap, so it has no incomplete_details reason to report.
+            response.incomplete_details = None
 
         response.error = self._error_from_finish_reason(finish_reason) or response.error
         if self.enable_response_store and request.store:

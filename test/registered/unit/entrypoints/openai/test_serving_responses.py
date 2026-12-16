@@ -1814,6 +1814,8 @@ def test_an_undispatched_tool_call_is_not_reported_as_completed():
 
         assert not isinstance(response, ORJSONResponse), fields
         assert response.status == "incomplete", fields
+        # Nothing was truncated, so there is no output-cap reason to report.
+        assert response.incomplete_details is None, fields
         assert [(item.type, item.status) for item in response.output] == [
             ("web_search_call", "failed")
         ], fields
@@ -1845,6 +1847,7 @@ def test_streaming_stops_at_max_tool_calls_without_claiming_completion():
     assert types.count("response.web_search_call.completed") == 1
     assert types[-1] == "response.incomplete"
     assert final_response["status"] == "incomplete"
+    assert final_response["incomplete_details"] is None
     assert [(item["type"], item["status"]) for item in final_response["output"]] == [
         ("web_search_call", "completed"),
         ("web_search_call", "failed"),
