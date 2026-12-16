@@ -2201,6 +2201,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
             rid=req_id.rid,
             cache_request_handle=req_id,
             prefix_len=cons.tree_core.empty_match_result.device_prefix_len,
+            bidir_prefix_len=-1,
             kv=ReqKvInfo(cache_protected_len=0),
         )
         self.assertTrue(cons.buffer_pipeline.prepare_staged_prefetch(req))
@@ -2361,7 +2362,9 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         """The admission lock must cover every window row a staged repair keeps,
         even when the FULL match ends inside a longer node: the reclaim the
         admission runs before the load may not strip those rows."""
-        from sglang.srt.managers.schedule_policy import PrefillAdder
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            PrefillAdder,
+        )
         from sglang.srt.mem_cache.base_prefix_cache import InitLoadBackParams
 
         page_size = self.cfg.page_size
