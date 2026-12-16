@@ -41,6 +41,7 @@ def _bound_bf16_experts(local=2, rows=4, cols=3):
         torch.randn(local, cols, rows // 2, dtype=torch.bfloat16), requires_grad=False
     )
     experts._megamoe_metadata_prepared = True
+    experts._megamoe_weights_built = False
     megamoe.bind_megamoe_shared_weights(experts, "bf16xbf16")
     return experts
 
@@ -80,9 +81,9 @@ class TestExpertRelocation(CustomTestCase):
         )
 
     def test_rebind_leaves_unbound_layers_alone(self):
-        layer = SimpleNamespace()
+        layer = SimpleNamespace(_megamoe_weights_built=False)
         megamoe.rebind_megamoe_shared_weights(layer)
-        self.assertEqual(vars(layer), {})
+        self.assertEqual(vars(layer), {"_megamoe_weights_built": False})
 
     def test_a_bad_stack_moves_nothing(self):
         experts = _bound_bf16_experts()
@@ -183,6 +184,16 @@ class TestBf16ExpertWindow(CustomTestCase):
         }
         for key in own.keys() - changed:
             self.assertEqual(windowed[key], own[key], key)
+
+    def test_a_window_needs_its_rows(self):
+        stack = torch.zeros(4, 4, 4, dtype=torch.bfloat16)
+        with self.assertRaisesRegex(ValueError, "at least that many rows"):
+            TrtllmExpertWindow(
+                gate_up_proj=stack,
+                down_proj=torch.zeros(2, 4, 2, dtype=torch.bfloat16),
+                local_expert_offset=0,
+                num_local_experts=4,
+            )
 
     def test_a_window_needs_the_trtllm_backend(self):
         self.experts.use_trtllm = False

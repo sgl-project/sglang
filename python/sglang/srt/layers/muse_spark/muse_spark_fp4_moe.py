@@ -180,6 +180,7 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         self.use_fused_w4a16 = self.fused_w4a16_blocker is None
         self.dynamic_guest_setup = self.dynamic_guests = None
+        self._megamoe_weights_built = False
 
         # post_expert_norm is unknown until set_post_expert_norm; start with the
         # OSS default (standard, eps=1e-8) and rebuild when the real module arrives.

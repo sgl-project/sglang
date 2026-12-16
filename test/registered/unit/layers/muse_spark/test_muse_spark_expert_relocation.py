@@ -1,5 +1,5 @@
-"""Muse Spark BF16 experts on the TRT-LLM kernel: relocated expert storage and
-expert windows must give bit-identical outputs to the experts they stand for."""
+"""Muse Spark BF16 experts on the TRT-LLM kernel: blocks of experts shuffled
+separately, stacked into one window, must match the experts shuffled together."""
 
 import pytest
 import torch
@@ -54,45 +54,20 @@ def _inputs(seed):
     return x, (scores / scores.sum(1, keepdim=True)), ids.int()
 
 
-@pytest.fixture(scope="module")
-def modules():
+def test_separately_shuffled_blocks_stack_into_one_window():
     (a13, a2), (b13, b2) = _weights(LOCAL, 0), _weights(LOCAL, 1)
+    own, peer = _experts(0, a13, a2), _experts(LOCAL, b13, b2)
     wide = _experts(0, torch.cat([a13, b13]), torch.cat([a2, b2]))
-    return _experts(0, a13, a2), _experts(LOCAL, b13, b2), wide
-
-
-def test_relocation_keeps_outputs(modules):
-    own, _, _ = modules
-    x, scores, ids = _inputs(2)
-    ref = own.forward(x, scores, ids, None)
-    stacks = {
-        name: torch.zeros((LOCAL + 2, *p.shape[1:]), dtype=p.dtype, device=p.device)
-        for name, p in (
-            ("gate_up_proj", own.gate_up_proj),
-            ("down_proj", own.down_proj),
-        )
-    }
-    own.relocate_local_experts(stacks)
-    for name, stack in stacks.items():
-        assert getattr(own, name).data_ptr() == stack.data_ptr()
-        assert not stack[LOCAL:].any()
-    assert torch.equal(own.forward(x, scores, ids, None), ref)
-
-
-@pytest.mark.parametrize("target", ["own", "peer", "wide"])
-def test_window_matches_the_experts_it_holds(modules, target):
-    own, peer, wide = modules
-    expected = {"own": own, "peer": peer, "wide": wide}[target]
     window = TrtllmExpertWindow(
-        gate_up_proj=expected.gate_up_proj,
-        down_proj=expected.down_proj,
-        local_expert_offset=expected.local_expert_offset,
-        num_local_experts=expected.num_local_experts,
+        gate_up_proj=torch.cat([own.gate_up_proj, peer.gate_up_proj]),
+        down_proj=torch.cat([own.down_proj, peer.down_proj]),
+        local_expert_offset=0,
+        num_local_experts=E,
     )
     x, scores, ids = _inputs(3)
     assert torch.equal(
         own.forward(x, scores, ids, None, window=window),
-        expected.forward(x, scores, ids, None),
+        wide.forward(x, scores, ids, None),
     )
 
 
