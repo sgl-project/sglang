@@ -166,23 +166,31 @@ class TestEagleDraftExtendCudaGraphRunner(unittest.TestCase):
                         runner.buffers.select_index.tolist(), [5, 11, 17, 23]
                     )
 
-    def test_top1_in_graph_needs_one_pp_stage_and_overlap(self):
+    def test_top1_in_graph_needs_one_pp_stage_overlap_and_no_persistence(self):
         # Graph-owned rows must be consumed before another graph replays: the last
         # PP stage sends them after later microbatches replay, and without overlap
-        # scheduling a batch keeps them across a prefill.
+        # scheduling a batch keeps them across a prefill. Graph persistence
+        # captures without warm-up and restores a plain LogitsProcessorOutput.
         spec = SimpleNamespace(speculative_use_rejection_sampling=False)
-        for pp_size, disable_overlap, active in (
-            (1, False, True),
-            (2, False, False),
-            (1, True, False),
+        for pp_size, disable_overlap, persistence, active in (
+            (1, False, False, True),
+            (2, False, False, False),
+            (1, True, False, False),
+            (1, False, True, False),
         ):
-            with self.subTest(pp_size=pp_size, disable_overlap=disable_overlap):
+            with self.subTest(
+                pp_size=pp_size,
+                disable_overlap=disable_overlap,
+                persistence=persistence,
+            ):
                 runner = self._runner(pp_size=pp_size)
                 schedule = SimpleNamespace(disable_overlap_schedule=disable_overlap)
+                foundry = SimpleNamespace(enabled=persistence)
                 with (
                     mock.patch.object(mod, "_is_cuda", True),
                     mock.patch.object(mod, "get_spec", return_value=spec),
                     mock.patch.object(mod, "get_schedule", return_value=schedule),
+                    mock.patch.object(mod, "get_foundry_adapter", return_value=foundry),
                 ):
                     self.assertIs(runner.captures_top1(), active)
 

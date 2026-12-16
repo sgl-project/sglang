@@ -57,6 +57,7 @@ from sglang.srt.speculative.spec_utils import (
 )
 from sglang.srt.utils import is_cuda
 from sglang.srt.utils.device_timer import device_timer_ctx
+from sglang.srt.utils.foundry_adapter import get_foundry_adapter
 from sglang.srt.utils.log_utils import log_info_on_rank0
 
 logger = logging.getLogger(__name__)
@@ -464,6 +465,10 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             # right after the forward; without it a batch keeps them across a
             # prefill and merges them afterwards.
             and not get_schedule().disable_overlap_schedule
+            # Graph persistence captures without warm-up forwards, so the split-row
+            # argmax would allocate its workspace inside the capture, and it restores
+            # the output as a plain LogitsProcessorOutput.
+            and not get_foundry_adapter().enabled
         )
 
     def _capture_top1(
