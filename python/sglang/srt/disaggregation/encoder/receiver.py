@@ -505,7 +505,17 @@ class EmbeddingData:
     @classmethod
     def decode_metadata(cls, payload):
         fields = MediaDecoder((Modality,)).decode(payload)
-        required = {"req_id", "num_parts", "part_idx", "grid_dim", "modality", "dtype", "shape", "error_msg", "error_code"}
+        required = {
+            "req_id",
+            "num_parts",
+            "part_idx",
+            "grid_dim",
+            "modality",
+            "dtype",
+            "shape",
+            "error_msg",
+            "error_code",
+        }
         if type(fields) is not dict or not required <= fields.keys() <= {
             *required,
             "send_time",

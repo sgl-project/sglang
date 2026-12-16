@@ -250,7 +250,9 @@ class SchedulerRequestReceiver:
             # instead of the full tp_group.  This avoids an expensive
             # all-ranks gloo sync.
             if is_control_broadcast_local():
-                control_reqs = attn_cp_tp_broadcast_pyobj(control_reqs, codec=request_batch_wire())
+                control_reqs = attn_cp_tp_broadcast_pyobj(
+                    control_reqs, codec=request_batch_wire()
+                )
             elif get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
                 control_reqs = broadcast_pyobj(

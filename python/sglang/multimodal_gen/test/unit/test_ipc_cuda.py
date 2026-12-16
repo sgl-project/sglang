@@ -10,11 +10,6 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     encode_message,
     local_types,
 )
-from sglang.multimodal_gen.runtime.distributed.rank_wire import (
-    export_peer_tensor,
-    open_peer_tensor,
-)
-from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     CudaIpcRef,
     _map_tree,
@@ -23,6 +18,11 @@ from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
     materialize_cuda_refs,
     spill_cuda_tensors,
 )
+from sglang.multimodal_gen.runtime.distributed.rank_wire import (
+    export_peer_tensor,
+    open_peer_tensor,
+)
+from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 
 
 def _require_cuda() -> None:
