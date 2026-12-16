@@ -1,5 +1,5 @@
 from functools import lru_cache
-from typing import Optional
+from typing import NamedTuple, Optional, Union
 
 import msgspec
 import torch
@@ -32,6 +32,26 @@ _HIP_COMBINE_NORM_MAX_ROWS = 512
 # From here the BLAS + fused-epilogue mix beats the torch.compile one on MI355X
 # (87 vs 129 us at 4096 rows; 44 vs 39 us at 1024).
 _HIP_PREFILL_MIX_MIN_ROWS = 2048
+
+
+class _EarlyExactGate(NamedTuple):
+    gates: torch.Tensor
+
+    def tensor_split(self, sections: int) -> list["_EarlyExactGate"]:
+        return [_EarlyExactGate(g) for g in self.gates.tensor_split(sections)]
+
+    def can_apply(
+        self, block_2d: torch.Tensor, hyper_2d: torch.Tensor, hidden_size: int
+    ) -> bool:
+        return (
+            block_2d.is_cuda
+            and block_2d.shape[0] > 0
+            and block_2d.shape == (self.gates.shape[0], hidden_size)
+            and hyper_2d.shape
+            == (self.gates.shape[0], self.gates.shape[1] * hidden_size)
+            and block_2d.dtype == hyper_2d.dtype
+            and block_2d.device == hyper_2d.device
+        )
 
 
 @lru_cache(None)
@@ -325,7 +345,12 @@ class GatedResidual(nn.Module):
         self,
         hyper_input: torch.Tensor,
         prepared_norm: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
+    ) -> tuple[
+        torch.Tensor,
+        tuple[
+            torch.Tensor, torch.Tensor, Optional[Union[torch.Tensor, _EarlyExactGate]]
+        ],
+    ]:
         """``prepared_norm`` is whatever ``combine_and_normalize`` returned for
         ``hyper_input``: on the fused path, the [M, HC * NP] FP32 partial sums of
         squares from ``hc_apply_inject``; otherwise, ``hc_norm(hyper_input)``.
@@ -436,6 +461,29 @@ class GatedResidual(nn.Module):
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
+        if (
+            self.block_inject_weight is not None
+            and self._jit_combine_ok
+            and not (_is_hip or _is_npu or self._fused_hc_ok)
+            and not torch.compiler.is_compiling()
+            and hyper_input_normed.ndim == 2
+            and hyper_input_normed.shape[0] > 32
+            and self.hidden_size % 512 == 0
+            and self.hidden_size <= 4096
+            and hyper_input_normed.is_cuda
+            and hyper_input_normed.is_contiguous()
+            and hyper_input_normed.dtype in (torch.bfloat16, torch.float16)
+            and self.params_dtype == hyper_input.dtype == hyper_input_normed.dtype
+            and self.block_inject_weight.weight.dtype == hyper_input_normed.dtype
+        ):
+            from sglang.kernels.ops.elementwise.hc_early_gate_exact import (
+                hc_inject_gate_exact,
+            )
+
+            gates = hc_inject_gate_exact(
+                hyper_input_normed, self.block_inject_weight.weight
+            )
+            return mixed_input, (hyper_input, hyper_input, _EarlyExactGate(gates))
         partials = None
         stream = self._gate_stream
         if (
@@ -457,7 +505,9 @@ class GatedResidual(nn.Module):
     def combine_and_normalize(
         self,
         block_output: torch.Tensor,
-        residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
+        residuals: tuple[
+            torch.Tensor, torch.Tensor, Optional[Union[torch.Tensor, _EarlyExactGate]]
+        ],
         next_norm: Optional[GroupedGemmaRMSNorm],
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Return the combined residual and the next ``mix``'s ``prepared_norm``.
@@ -477,6 +527,8 @@ class GatedResidual(nn.Module):
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )
             return out, (sumsq if next_norm is not None else None)
+        if isinstance(partials, _EarlyExactGate):
+            return self.combine(block_output, residuals), None
         if (
             partials is not None
             and next_norm is not None
@@ -524,7 +576,9 @@ class GatedResidual(nn.Module):
     def combine(
         self,
         block_output: torch.Tensor,
-        residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
+        residuals: tuple[
+            torch.Tensor, torch.Tensor, Optional[Union[torch.Tensor, _EarlyExactGate]]
+        ],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
         if self._fused_hc_ok and partials is not None:
@@ -533,6 +587,31 @@ class GatedResidual(nn.Module):
             return hc_apply_inject(
                 h=hyper_input, y=block_output.contiguous(), g=partials
             )[0]
+        if isinstance(partials, _EarlyExactGate):
+            assert hyper_input.shape[-1] == self.hc_count * self.hidden_size
+            assert block_output.shape[-1] == self.hidden_size
+            if block_output.numel() == 0:
+                return hyper_input.to(self.params_dtype)
+            block_2d = block_output.reshape(-1, self.hidden_size)
+            hyper_2d = hyper_input.reshape(-1, self.hc_count * self.hidden_size)
+            if partials.can_apply(block_2d, hyper_2d, self.hidden_size):
+                from sglang.kernels.ops.elementwise.hc_early_gate_exact import (
+                    hc_combine_apply_exact,
+                )
+
+                return hc_combine_apply_exact(
+                    block_2d,
+                    hyper_2d,
+                    partials.gates,
+                    self.hc_count,
+                    self.hidden_size,
+                ).reshape(hyper_input.shape)
+            # Match _combine_compute's operand dtypes on rare non-CUDA or mixed-dtype inputs.
+            gates = partials.gates.to(hyper_2d.dtype)
+            combined = hyper_2d.unflatten(
+                -1, (self.hc_count, self.hidden_size)
+            ) + block_2d.unsqueeze(-2) * gates.unsqueeze(-1)
+            return combined.flatten(-2).reshape(hyper_input.shape).to(self.params_dtype)
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,
