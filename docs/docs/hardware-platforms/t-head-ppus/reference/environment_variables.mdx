@@ -165,11 +165,6 @@ Used by the built-in PyTorch Profiler — see
       </td>
       <td><code>0</code></td>
     </tr>
-    <tr>
-      <td><code>DEEPEP_HCCL_BUFFSIZE</code></td>
-      <td>Configures the HCCL buffer size (in MB) for the process groups used by <br/> DeepEP MoE All-to-All communication (the default group and <code>moe</code>-named <br/> groups), allowing the MoE communication buffer to be tuned independently from <br/> non-MoE groups. If unset, falls back to <code>HCCL_BUFFSIZE</code>, then to <code>200</code>. <br/> A larger buffer reduces All-to-All latency at the cost of more HBM usage.</td>
-      <td><code>200</code></td>
-    </tr>
   </tbody>
 </table>
 
@@ -198,16 +193,6 @@ For the Mooncake PPU wheel install, see [Disaggregation of Diffusion Pipeline](/
   </thead>
   <tbody>
     <tr>
-      <td><code>TASK_QUEUE_ENABLE</code></td>
-      <td>Used to control the optimization level of the dispatch queue<br/> for the task_queue operator.</td>
-      <td><code>1</code></td>
-    </tr>
-    <tr>
-      <td><code>INF_NAN_MODE_ENABLE</code></td>
-      <td>Controls whether the chip uses saturation mode or INF_NAN mode.</td>
-      <td><code>1</code></td>
-    </tr>
-    <tr>
       <td><code>STREAMS_PER_DEVICE</code></td>
       <td>Configures the maximum number of streams for the stream pool.</td>
       <td><code>32</code></td>
@@ -223,18 +208,8 @@ For the Mooncake PPU wheel install, see [Disaggregation of Diffusion Pipeline](/
       <td><code>0</code></td>
     </tr>
     <tr>
-      <td><code>HCCL_OP_EXPANSION_MODE</code></td>
-      <td>Configures the expansion position for communication algorithm scheduling.</td>
-      <td></td>
-    </tr>
-    <tr>
-      <td><code>HCCL_BUFFSIZE</code></td>
-      <td>Controls the size of the buffer area for shared data between two PPUs. <br/>The unit is MB, and the value must be greater than or equal to 1.</td>
-      <td><code>200</code></td>
-    </tr>
-    <tr>
-      <td><code>HCCL_SOCKET_IFNAME</code></td>
-      <td>Configures the name of the network card used by the Host <br/>during HCCL initialization.</td>
+      <td><code>NCCL_SOCKET_IFNAME</code></td>
+      <td>Configures the name of the network interface used for <br/>NCCL communication.</td>
       <td></td>
     </tr>
     <tr>

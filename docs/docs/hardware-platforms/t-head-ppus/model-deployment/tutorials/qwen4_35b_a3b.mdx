@@ -4,6 +4,10 @@ metatags:
   description: "Deploy Qwen4-35B-A3B model with SGLang on T-Head PPUs, including deployment modes and verification."
 ---
 
+<Note>
+**Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
+</Note>
+
 ## Introduction
 
 Qwen4-35B-A3B is the first model of the Qwen4 generation: a hybrid GDN (Gated DeltaNet linear attention) + full-attention

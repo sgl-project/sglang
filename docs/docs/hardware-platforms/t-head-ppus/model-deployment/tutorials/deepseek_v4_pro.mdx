@@ -4,6 +4,10 @@ metatags:
   description: "Deploy DeepSeek-V4-Pro-0813 model with SGLang on T-Head PPUs, including deployment modes and verification."
 ---
 
+<Note>
+**Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
+</Note>
+
 ## Introduction
 
 DeepSeek-V4-Pro-0813 is the 0813 revision of the DeepSeek-V4-Pro MoE model. On T-Head PPUs it supports large-scale prefill (2-node PP2 × CP8 × EP8) and decode (4-node EP32) configurations, plus DSpark speculative decoding on the prefill nodes.

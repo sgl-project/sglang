@@ -4,6 +4,10 @@ metatags:
   description: "Deploy Kimi-K3.1 model with SGLang on T-Head PPUs, including deployment modes and verification."
 ---
 
+<Note>
+**Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
+</Note>
+
 ## Introduction
 
 Kimi-K3.1 is the latest generation MoE model from Moonshot AI. On T-Head PPUs it supports MXFP4 W4A4/W4A8/W4A16 quantization layouts, DSA sparse attention with DeepSelect BF16 TopK, DFlash/KDA speculative verification, and MegaMoE paths (ZhenWu M890 only).

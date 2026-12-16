@@ -35,11 +35,11 @@ Thread 0x0000fff873f6f120 (most recent call first):
 ## 2. Out of PPU memory
 
 ```text highlight=7
-  File "/home/code/sglang/python/sglang/srt/model_executor/pool_configurator.py", line 175, in calculate_pool_sizes
+  File "/path/to/sglang/python/sglang/srt/model_executor/pool_configurator.py", line 175, in calculate_pool_sizes
     return MemoryPoolConfig(max_total_num_tokens=max_total_num_tokens)
            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   File "<string>", line 8, in __init__
-  File "/home/code/sglang/python/sglang/srt/model_executor/pool_configurator.py", line 44, in __post_init__
+  File "/path/to/sglang/python/sglang/srt/model_executor/pool_configurator.py", line 44, in __post_init__
     raise RuntimeError(msg)
 RuntimeError: Not enough memory. Please try to increase --mem-fraction-static.
 ```
@@ -107,6 +107,8 @@ RuntimeError: Cannot send a request, as the client has been closed.
 The machine cannot directly access the HuggingFace server due to network restrictions (firewall, proxy, or regional access limitations).
 
 ### Solution
+
+Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
 
 - **Use an HF mirror site** — set the `HF_ENDPOINT` environment variable to a mirror (e.g., hf-mirror.com):
 
@@ -179,7 +181,7 @@ pip install evalscope
 
 Run the evaluation from inside the venv while the SGLang server keeps running in the main environment.
 
-## 9. How to determine `<network-interface>` for `HCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME`
+## 9. How to determine `<network-interface>` for `NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME`
 
 In multi-node and PD-disaggregated deployments, `<network-interface>` is the actual name of the host NIC used for
 inter-node communication (for example, `bond0`), not an IP address. The name depends on the host — use the method
@@ -197,5 +199,5 @@ This prints the interface name, for example `bond0`. Set it for both variables:
 
 ```bash Command
 export GLOO_SOCKET_IFNAME=bond0
-export HCCL_SOCKET_IFNAME=bond0
+export NCCL_SOCKET_IFNAME=bond0
 ```

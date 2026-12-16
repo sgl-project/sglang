@@ -1,10 +1,10 @@
 ---
 title: "Ring-SP Performance (Wan2.1-T2V-1.3B)"
 metatags:
-    description: "This page reports Ring-SP performance on T-Head PPU with torch_ppu==2.10.0."
+    description: "This page reports Ring-SP performance on T-Head PPU with PyTorch-for-SAIL (PyTorch 2.10.0)."
 ---
 
-This page reports Ring-SP performance on T-Head PPU with `torch_ppu==2.10.0`.
+This page reports Ring-SP performance on T-Head PPU with PyTorch-for-SAIL (PyTorch 2.10.0). See the [PyTorch-for-SAIL repository](https://github.com/t-head/pytorch-for-sail) for installation instructions.
 
 - Baseline config: `ulysses=1, ring=1` (short: `u1r1`)
 - Ring-SP config: `ulysses=1, ring=2` (short: `u1r2`)
@@ -14,14 +14,14 @@ This page reports Ring-SP performance on T-Head PPU with `torch_ppu==2.10.0`.
 - Model: `Wan2.1-T2V-1.3B-Diffusers`
 - Prompt: `"a cat is playing piano"`
 - Framework command: `sglang generate`
-- Runtime: `torch_ppu==2.10.0`
+- Runtime: PyTorch-for-SAIL (PyTorch 2.10.0)
 
 ## Generate Commands
 
 ### Baseline (`u1r1`)
 
 ```bash
-sglang generate --model-path /nas/disk1/Wan2.1-T2V-1.3B-Diffusers \
+sglang generate --model-path /path/to/Wan2.1-T2V-1.3B-Diffusers \
     --prompt "a cat is playing piano" --num-gpus 1 --ring-degree 1 \
     --save-output
 ```
@@ -29,7 +29,7 @@ sglang generate --model-path /nas/disk1/Wan2.1-T2V-1.3B-Diffusers \
 ### Ring-SP (`u1r2`)
 
 ```bash
-sglang generate --model-path /nas/disk1/Wan2.1-T2V-1.3B-Diffusers \
+sglang generate --model-path /path/to/Wan2.1-T2V-1.3B-Diffusers \
     --prompt "a cat is playing piano" --num-gpus 2 --ring-degree 2 \
     --save-output
 ```
@@ -105,6 +105,6 @@ These numbers are from one fixed setup and one prompt case. Actual performance m
 
 ## Summary
 
-- With `torch_ppu==2.10.0`, Ring-SP (`u1r2`) runs successfully on PPU for this case.
+- With PyTorch-for-SAIL (PyTorch 2.10.0), Ring-SP (`u1r2`) runs successfully on PPU for this case.
 - End-to-end generation time improves from `266.50s` to `141.86s` (`1.88x`).
 - The main gain comes from `DenoisingStage` (`1.97x`), while decoding also improves (`1.19x`).

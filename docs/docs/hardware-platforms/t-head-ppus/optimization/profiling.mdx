@@ -15,13 +15,15 @@ data in an SGLang T-Head PPU inference service — from preparation, collection,
 and analysis to visualization — helping you get started with performance
 profiling quickly.
 
+Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
+
 For more profiling scenarios (e.g., Nsight Systems, PD disaggregation, etc.),
 see [SGLang Benchmark and Profiling](/docs/developer_guide/benchmark_and_profiling).
 
 ## T-Head PyTorch Profiler
 
-SGLang has built-in PyTorch Profiler support. Through the T-Head `torch_ppu`
-backend, you can directly collect PPU operator-level performance data. No
+SGLang has built-in PyTorch Profiler support. Through the T-Head
+[PyTorch-for-SAIL](https://github.com/t-head/pytorch-for-sail) backend, you can directly collect PPU operator-level performance data. No
 additional packages are required — profiling start/stop is controlled via API
 requests.
 
@@ -126,7 +128,7 @@ produce identical results — choose the most convenient one.
 
 Send `/start_profile` to start → send workload requests → send `/stop_profile`
 to stop. After stopping, the server automatically parses the data — **no need to
-manually call `analyse()`**.
+manually re-parse**.
 
 ```bash Command
 # Step 1: Start profiling (no num_steps, requires manual stop)
@@ -226,9 +228,8 @@ shown in the server log as `Profiling done. Traces are saved to: <path>`.
 </Note>
 
 <Note>
-On T-Head PPU, SGLang uses `torch_ppu._apply_patches()` to automatically
-redirect PyTorch Profiler's CUDA activity to PPU, so
-`activities: ["CPU", "GPU"]` actually captures PPU operator events.
+On T-Head PPU, PyTorch-for-SAIL maps PyTorch's CUDA interfaces to PPU, so
+`activities: ["CPU", "GPU"]` captures PPU operator events.
 </Note>
 
 **`bench_serving --profile` parameters:**
@@ -447,7 +448,7 @@ The directory structure is
 After profiling stops (either `/stop_profile` returns or `num_steps`
 auto-triggers), the server **automatically parses the raw data**. The
 `PPU_PROFILER_OUTPUT` directory directly contains the following visualization
-files — **no need to manually call `analyse()`**:
+files — **no need to manually re-parse**:
 
 <table>
   <thead>
@@ -487,21 +488,10 @@ For more details, see [Benchmark and Profiling](/docs/developer_guide/benchmark_
 
 ### 6. Re-parsing Raw Data (Optional)
 
-If you need to **re-parse existing data** with different parameters, or if
-profiling was interrupted and `PPU_PROFILER_OUTPUT` was not auto-generated,
-use `torch_ppu`'s `analyse()` tool:
-
-```python
-from torch_ppu.profiler.profiler import analyse
-analyse("./sglang_profile/<hostname>_*_ppu_pt/")
-```
-
-<Note>
-Normally **no need** to manually run `analyse()` — the server already parses
-data automatically. Only use this for re-parsing or handling interrupted data.
-Running `analyse()` when PPU_PROFILER_OUTPUT already exists will overwrite the original directory.
-If the original data is still needed, back it up before running `analyse()`.
-</Note>
+Normally there is **no need** to re-parse manually — the server already parses
+data automatically. If profiling was interrupted before parsed output was
+generated, back up the raw trace directory and rerun profiling with the desired
+parameters.
 
 ## Best Practices
 

@@ -5,6 +5,12 @@ metatags:
 ---
 
 <Note>
+**Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
+</Note>
+
+Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
+
+<Note>
 This page focuses on optimal configuration and benchmark results for MiniMax-M3.1-Flash on the T-Head PPU. For environment setup, model weight download, feature configuration, and deployment instructions, see the [MiniMax-M3.1-Flash Model Tutorial](/docs/hardware-platforms/t-head-ppus/model-deployment/tutorials/minimax_m3_1_flash).
 
 All commands and performance data on this page are extracted from the T-Head official best practices and are measured with **SGLang-for-SAIL v0.5.23** (image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`, measured 2026-11-23). ZhenWu M890 (FP8) and ZhenWu 810E (INT8).

@@ -4,6 +4,10 @@ metatags:
   description: "Deploy DeepSeek-V4.1-Flash-1017 model with SGLang on T-Head PPUs, including deployment modes and verification."
 ---
 
+<Note>
+**Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
+</Note>
+
 ## Introduction
 
 DeepSeek-V4.1-Flash-1017 is the 1017 revision of DeepSeek-V4.1-Flash. On ZhenWu M890 it supports CP8/EP8 prefill, DP16/EP16 decode, and P/D disaggregation with Mooncake transfer. It requires HugePage configuration for the engram lookup tables — see the best practice page.

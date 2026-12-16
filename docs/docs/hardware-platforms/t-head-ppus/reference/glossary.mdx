@@ -43,8 +43,8 @@ to install it.
 
 | Library                                            | Description                                                                                                                                                               |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **HCCL** (Collective Communication Library) | The primary communication backend for multi-card data transfer on T-Head PPUs (SAIL SDK collective communication library). Equivalent to NCCL. Used in `--nnodes`, `--tp-size`, and all distributed scenarios. |
-| **GLOO**                                           | Meta's collective communications library. Used alongside HCCL for distributed initialization and coordination.                                                            |
+| **NCCL** (Collective Communications Library) | The primary collective communication library for multi-card data transfer on T-Head PPUs. Used in `--nnodes`, `--tp-size`, and all distributed scenarios. |
+| **GLOO**                                           | Meta's collective communications library. Used alongside NCCL for distributed initialization and coordination.                                                            |
 | **DeepEP** (Deep Expert Parallelism)               | A communication library optimized for Mixture-of-Experts (MoE) all-to-all dispatch and combine operations. Used with `--moe-a2a-backend deepep`.                          |
 | **RDMA** (Remote Direct Memory Access)             | Enables direct memory access between nodes over InfiniBand or RoCE networks. Required for multi-node PD disaggregation.                                                   |
 
@@ -61,8 +61,7 @@ to install it.
 | **MXFP4**   | Microscaling FP4 (OCP MX block-scaled format) — requires ZhenWu M890                |
 | **INT8**    | 8-bit Integer quantization                                                                  |
 
-To apply quantization, use `--quantization w8a8_int8` for W8A8 INT8, or load a pre-quantized
-checkpoint directly from a model hub.
+To apply offline quantization, convert the model with [QLean-for-SAIL](https://github.com/t-head/QLean-for-SAIL), then load a pre-quantized checkpoint directly or pass `--quantization w8a8_int8`.
 
 ## Deployment terminology
 

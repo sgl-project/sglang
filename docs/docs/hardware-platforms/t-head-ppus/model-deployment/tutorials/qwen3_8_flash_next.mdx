@@ -4,6 +4,10 @@ metatags:
   description: "Deploy Qwen3.8-Flash-Next model with SGLang on T-Head PPUs, including deployment modes and verification."
 ---
 
+<Note>
+**Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
+</Note>
+
 ## Introduction
 
 Qwen3.8-Flash-Next is a fast-inference MoE model in the Qwen3.8 series with sparse (QSA) attention. On ZhenWu M890 it runs 4-card prefill-only and 8-card decode-only configurations, with optional QSA sparse-attention optimizations.

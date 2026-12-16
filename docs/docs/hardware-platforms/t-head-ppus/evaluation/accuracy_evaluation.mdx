@@ -67,7 +67,7 @@ This section covers online evaluation scenarios where the SGLang server is alrea
 export HF_ENDPOINT=https://hf-mirror.com
 
 # Start text model server
-sglang serve --model-path /home/weights/Qwen2.5-7B-Instruct --attention-backend fa3 --host 0.0.0.0 --port 30000 &
+sglang serve --model-path /path/to/Qwen2.5-7B-Instruct --attention-backend fa3 --host 0.0.0.0 --port 30000 &
 ```
 
 For more details of SGLang server, refer to the [T-Head PPU Quick Start](/docs/hardware-platforms/t-head-ppus/getting-started/quick_start)
@@ -79,7 +79,7 @@ Use sgl-eval for GSM8K and MMLU. It owns the datasets, chat prompts and graders.
 ```shell Command
 pip install sgl-eval
 sgl-eval run gsm8k \
- --model /home/weights/Qwen2.5-7B-Instruct \
+ --model /path/to/Qwen2.5-7B-Instruct \
  --base-url http://localhost:30000/v1 \
  --num-examples 10 --max-tokens 2048
 ```
@@ -91,12 +91,12 @@ The run directory contains `metrics.json` and per-example predictions. Use the m
 ```shell Command
 # MMLU
 sgl-eval run mmlu \
- --model /home/weights/Qwen2.5-7B-Instruct \
+ --model /path/to/Qwen2.5-7B-Instruct \
  --base-url http://localhost:30000/v1 --max-tokens 2048
 
 # CEval (Chinese evaluation)
 evalscope eval \
- --model /home/weights/Qwen2.5-7B-Instruct \
+ --model /path/to/Qwen2.5-7B-Instruct \
  --api-url http://localhost:30000/v1 \
  --api-key EMPTY \
  --eval-type openai_api \
@@ -104,7 +104,7 @@ evalscope eval \
 
 # MATH-500
 evalscope eval \
- --model /home/weights/Qwen2.5-7B-Instruct \
+ --model /path/to/Qwen2.5-7B-Instruct \
  --api-url http://localhost:30000/v1 \
  --api-key EMPTY \
  --eval-type openai_api \
@@ -112,7 +112,7 @@ evalscope eval \
 
 # HumanEval (code generation)
 evalscope eval \
- --model /home/weights/Qwen2.5-7B-Instruct \
+ --model /path/to/Qwen2.5-7B-Instruct \
  --api-url http://localhost:30000/v1 \
  --api-key EMPTY \
  --eval-type openai_api \
@@ -126,7 +126,7 @@ evalscope eval \
 ```shell Command
 # Start multimodal model server (Qwen2.5-VL-7B-Instruct)
 # Multimodal models require both --attention-backend and --mm-attention-backend
-sglang serve --model-path /home/weights/Qwen2.5-VL-7B-Instruct \
+sglang serve --model-path /path/to/Qwen2.5-VL-7B-Instruct \
     --attention-backend fa3 \
     --mm-attention-backend fa3_mm \
     --host 0.0.0.0 --port 30000 &
@@ -137,7 +137,7 @@ sglang serve --model-path /home/weights/Qwen2.5-VL-7B-Instruct \
 ```shell Command
 # MMBench (multimodal evaluation)
 evalscope eval \
- --model /home/weights/Qwen2.5-VL-7B-Instruct \
+ --model /path/to/Qwen2.5-VL-7B-Instruct \
  --api-url http://localhost:30000/v1 \
  --api-key EMPTY \
  --eval-type openai_api \
@@ -145,7 +145,7 @@ evalscope eval \
 
 # MMMU (multimodal comprehensive understanding)
 evalscope eval \
- --model /home/weights/Qwen2.5-VL-7B-Instruct \
+ --model /path/to/Qwen2.5-VL-7B-Instruct \
  --api-url http://localhost:30000/v1 \
  --api-key EMPTY \
  --eval-type openai_api \
@@ -153,7 +153,7 @@ evalscope eval \
 
 # HallusionBench (hallucination evaluation)
 evalscope eval \
- --model /home/weights/Qwen2.5-VL-7B-Instruct \
+ --model /path/to/Qwen2.5-VL-7B-Instruct \
  --api-url http://localhost:30000/v1 \
  --api-key EMPTY \
  --eval-type openai_api \

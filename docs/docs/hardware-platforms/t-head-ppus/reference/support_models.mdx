@@ -8,6 +8,14 @@ deployment configurations with benchmark data on the T-Head PPU — see the link
 page for each model. Mainstream Qwen/DeepSeek/GLM/Kimi/MiniMax series are included.
 
 <Note>
+**Model support:** These model families are supported in the T-Head
+[SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`); the validated
+configurations and measurements on this page are based on `release/v0.5.23`. Where upstream public SGLang
+`main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the
+difference is noted.
+</Note>
+
+<Note>
 All validated configurations are based on SGLang-for-SAIL v0.5.23 (SAIL SDK v2.2.1) and the official Docker
 image `pkg.flytiger-eco.com/docker_release/sglang:release-v0.5.23-20261123-cuda13.0.0-sdk2.2.1-ba98b34`
 (platform measurements from 2026-11-23). For hardware specifications (ZhenWu 810E vs ZhenWu M890), see

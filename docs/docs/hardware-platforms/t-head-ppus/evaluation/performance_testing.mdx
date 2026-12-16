@@ -8,6 +8,8 @@ This page walks through performance testing your SGLang deployment on T-Head PPU
 
 <Note>The benchmark output examples in this guide are for illustration only. Actual performance depends on your hardware, model version, SGLang version, and deployment configuration. Always run benchmarks on your own hardware to obtain accurate performance data.</Note>
 
+Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving`, `sglang.bench_serving`, and `sglang.benchmark.offline_throughput`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic` and removed `offline_throughput`.
+
 ## 1. Prepare
 
 ### 1.1 Start SGLang server

@@ -4,6 +4,12 @@ metatags:
   description: "Deploy MiniMax-M3 model with SGLang on T-Head PPUs, including single-node and PD disaggregation modes."
 ---
 
+<Note>
+**Model support:** This model is supported in the T-Head [SGLang-for-SAIL](https://github.com/t-head/sglang-for-sail) fork (`release/v0.5.23`). The configuration, commands, and measurements on this page are based on `release/v0.5.23`; where upstream public SGLang `main` has newer behavior not yet adapted in `release/v0.5.23`, the `release/v0.5.23` usage is kept and the difference is noted.
+</Note>
+
+Benchmark commands on this page use the `release/v0.5.23` entry points (`sglang.benchmark.serving` / `sglang.bench_serving`); upstream public SGLang `main` renamed `sglang.benchmark.serving` to `sglang.benchmark.server_traffic`.
+
 ## Introduction
 
 MiniMax-M3 is a Mixture-of-Experts (MoE) large language model developed by MiniMax, mixing Dense Attention and
