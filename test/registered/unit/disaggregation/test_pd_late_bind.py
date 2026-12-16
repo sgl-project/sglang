@@ -1,16 +1,17 @@
-"""PD prefill late binding of the decode engine (SGLANG_PD_LATE_BIND).
+"""PD prefill late binding of the decode engine (SGLANG_ENABLE_PD_LATE_BIND).
 
 The engine holds a prefill request's stream until the scheduler streams its bind
 chunk, so every request the engine holds must get one, and only once.
 """
 
 import asyncio
+import os
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from sglang.srt.disaggregation import late_bind
+from sglang.srt.disaggregation import late_bind, prefill
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.prefill import (
@@ -50,7 +51,7 @@ def _req(rid, *, stream=True):
 @contextmanager
 def _server(*, late_bind_on=True, disaggregation_mode="prefill", optimistic=1):
     with (
-        envs.SGLANG_PD_LATE_BIND.override(late_bind_on),
+        envs.SGLANG_ENABLE_PD_LATE_BIND.override(late_bind_on),
         published_topology(
             disaggregation_mode=disaggregation_mode,
             optimistic_prefill_attempts=optimistic,
@@ -185,6 +186,39 @@ class TestPdLateBind(CustomTestCase):
                     PrefillBootstrapQueue._init_late_bind(queue)
                 self.assertEqual(queue.late_bind_enabled, expected)
                 self.assertEqual(queue.scheduler.disagg_prefill_late_bind, expected)
+
+    def test_unified_memory_sends_parked_kv_on_the_schedule_stream(self):
+        # Page moves run on the schedule stream, so a side-stream send could
+        # read page ids a queued move is about to vacate.
+        for unified, expected in ((False, "side"), (True, None)):
+            with self.subTest(unified=unified):
+                queue = SimpleNamespace(scheduler=_Scheduler(send_stream=None))
+                with (
+                    _server(),
+                    patch.object(prefill.torch.cuda, "is_available", lambda: True),
+                    patch.object(prefill.torch.cuda, "Stream", lambda: "side"),
+                    patch.object(
+                        prefill,
+                        "get_memory",
+                        lambda: SimpleNamespace(enable_unified_memory=unified),
+                    ),
+                ):
+                    PrefillBootstrapQueue._init_late_bind(queue)
+                self.assertTrue(queue.scheduler.disagg_prefill_late_bind)
+                self.assertEqual(
+                    queue.scheduler.disagg_prefill_late_bind_send_stream, expected
+                )
+
+    def test_the_old_switch_name_still_turns_late_binding_on(self):
+        # Published cookbook recipes set SGLANG_PD_LATE_BIND.
+        with (
+            patch.dict(os.environ, {"SGLANG_PD_LATE_BIND": "1"}),
+            published_topology(
+                disaggregation_mode="prefill", optimistic_prefill_attempts=1
+            ),
+        ):
+            os.environ.pop("SGLANG_ENABLE_PD_LATE_BIND", None)
+            self.assertTrue(late_bind.late_binds())
 
     def test_bind_chunk_goes_out_once_per_request_waiting_for_its_decode_peer(self):
         scheduler = _Scheduler()

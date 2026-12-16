@@ -3,7 +3,7 @@ prefill completes instead of when it is dispatched.
 
 A router that routes the decode leg once the prefill engine's generate call
 returns (Dynamo's SGLang prefill handler, for example) binds the decode engine
-at prefill dispatch, before the prefill has run. With ``SGLANG_PD_LATE_BIND=1``
+at prefill dispatch, before the prefill has run. With ``SGLANG_ENABLE_PD_LATE_BIND=1``
 on a PD prefill server that prefills before bootstrap
 (``--optimistic-prefill-attempts >= 1``):
 
@@ -35,7 +35,7 @@ def late_binds() -> bool:
     The engine and the scheduler both read this, so a request the engine holds
     always gets its bind chunk.
     """
-    if not envs.SGLANG_PD_LATE_BIND.get():
+    if not envs.SGLANG_ENABLE_PD_LATE_BIND.get():
         return False
     disagg = get_disagg()
     # Without optimistic prefill a request runs only after its bootstrap, which

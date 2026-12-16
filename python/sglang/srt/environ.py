@@ -912,8 +912,11 @@ class Envs:
     SGLANG_ENABLE_DISAGG_DECODE_DEFERRED_PUBLISH = EnvBool(True)
     # PD prefill with optimistic prefill: hold Engine.async_generate(stream=True)
     # until the prefill completes, so a router that routes decode when it returns
-    # picks the decode engine then (see disaggregation/late_bind.py).
-    SGLANG_PD_LATE_BIND = EnvBool(False)
+    # picks the decode engine then (see disaggregation/late_bind.py). The alias is
+    # the name published cookbook recipes set.
+    SGLANG_ENABLE_PD_LATE_BIND = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_PD_LATE_BIND"
+    )
 
     # ===================================================================
     # Distributed and model-parallel runtime

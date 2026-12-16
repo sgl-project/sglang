@@ -464,15 +464,17 @@ class PrefillBootstrapQueue:
         """Decide PD prefill late binding once (see late_bind.py)."""
         self.late_bind_enabled = late_bind.late_binds()
         if not self.late_bind_enabled:
-            if envs.SGLANG_PD_LATE_BIND.get():
+            if envs.SGLANG_ENABLE_PD_LATE_BIND.get():
                 logger.warning(
-                    "SGLANG_PD_LATE_BIND needs a PD prefill server with "
+                    "SGLANG_ENABLE_PD_LATE_BIND needs a PD prefill server with "
                     "--optimistic-prefill-attempts >= 1; late binding stays off"
                 )
             return
         logger.info("PD prefill late binding of the decode engine is on")
         self.scheduler.disagg_prefill_late_bind = True
-        if torch.cuda.is_available():
+        # Unified memory moves pages on the schedule stream; a side-stream send
+        # could read page ids before a queued move of them runs.
+        if torch.cuda.is_available() and not get_memory().enable_unified_memory:
             self.scheduler.disagg_prefill_late_bind_send_stream = torch.cuda.Stream()
 
     def _init_kv_manager(self) -> CommonKVManager:
