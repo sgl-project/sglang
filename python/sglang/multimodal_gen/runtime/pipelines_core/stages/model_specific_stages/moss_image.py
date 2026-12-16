@@ -49,12 +49,18 @@ from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
     run_cfg_parallel,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch, CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.models.dits.moss_image import validate_skip_layers
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+    is_layerwise_offloaded_module,
+)
+from sglang.multimodal_gen.runtime.models.dits.moss_image import (
+    MOSSImageTransformer,
+    validate_skip_layers,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     get_or_create_request_scheduler,
 )
@@ -97,6 +103,74 @@ class MOSSImageDenoisingStage(DenoisingStage):
             ],
         )
 
+    def _supports_paired_cfg_execution(self, model, x, batch, args) -> bool:
+        """Pair the FFN only for single-image BF16 inference on a resident model."""
+        if not (
+            x.is_cuda
+            and torch.version.hip is None
+            and x.dtype == torch.bfloat16
+            and x.shape[0] == 1
+            and torch.is_inference_mode_enabled()
+        ):
+            return False
+
+        # Both branches must run eagerly on the same GPU.
+        if (
+            args.num_gpus != 1
+            or args.enable_cfg_parallel
+            or args.enable_breakable_cuda_graph
+            or args.enable_torch_compile
+            or args.use_fsdp_inference
+        ):
+            return False
+
+        if args.lora_path or args.lora_paths or batch.sampling_params.lora:
+            return False
+        if not args.disable_autocast:
+            return False
+        if model._sequence_parallel or is_layerwise_offloaded_module(model):
+            return False
+
+        if self._cache_dit_enabled or batch.enable_teacache or batch.enable_spectrum:
+            return False
+        return self._step_precision is None
+
+    def _can_pair_cfg(self, model, x, batch, policy, args) -> bool:
+        if type(model) is not MOSSImageTransformer:
+            return False
+        params = batch.sampling_params
+        if params.quality != "lossless" or self._has_extra_slg(params):
+            return False
+        if type(policy) is not CFGPolicy or len(policy.branches) != 2:
+            return False
+        if not self._supports_paired_cfg_execution(model, x, batch, args):
+            return False
+
+        pos, neg = policy.branches
+        if (
+            not pos.is_conditional
+            or neg.is_conditional
+            or pos.kwargs.get("skip_layers")
+        ):
+            return False
+
+        rows = 0
+        for branch in policy.branches:
+            cond = branch.kwargs.get("prepared_conditioning")
+            if (
+                type(branch) is not CFGBranch
+                or branch.kwargs.get("fuse_qkv") is not False
+                or cond is None
+                or cond.spatial_shape != x.shape[-2:]
+                or not cond.is_single_sample
+            ):
+                return False
+            rows += x.shape[-2] * x.shape[-1] + cond.groups[0].text.shape[1]
+        # Allow for both residual streams and the larger BF16 packed FFN.
+        return self._batched_cfg_fits(
+            2 * rows * (8 * model.config.dim + 4 * model.config.ffn_dim)
+        )
+
     def _predict_noise_with_cfg(
         self,
         current_model,
@@ -118,6 +192,37 @@ class MOSSImageDenoisingStage(DenoisingStage):
             params.slg_start <= timestep_index / len(batch.timesteps) < params.slg_stop
         )
         uncond_layers = resolve_uncond_skip_layers(params) if active else ()
+        if not (cfg_gate_state and cfg_gate_state["active"]) and self._can_pair_cfg(
+            current_model, latent_model_input, batch, cfg_policy, server_args
+        ):
+            config = server_args.pipeline_config
+            pos, neg = cfg_policy.branches
+            pos.configure_batch(batch)
+            with set_forward_context(
+                current_timestep=timestep_index,
+                attn_metadata=attn_metadata,
+                forward_batch=batch,
+                quality=params.quality,
+            ):
+                pair = self._predict_noise(
+                    current_model=current_model,
+                    latent_model_input=latent_model_input,
+                    timestep=timestep,
+                    target_dtype=target_dtype,
+                    guidance=guidance,
+                    **pos.kwargs,
+                    uncond_conditioning=neg.kwargs["prepared_conditioning"],
+                    uncond_skip_layers=uncond_layers,
+                )
+            neg.configure_batch(batch)
+            return cfg_policy.combine(
+                [config.slice_noise_pred(pred, latents) for pred in pair],
+                batch,
+                config.get_classifier_free_guidance_scale(
+                    batch, current_guidance_scale
+                ),
+                config,
+            )
         cfg_policy = self._with_uncond_skip_layers(cfg_policy, uncond_layers)
         # A cached CFG delta represents the old branch topology. Keep the
         # reference's actual forwards when guidance changes within a request.
@@ -194,6 +299,11 @@ class MOSSImageDenoisingStage(DenoisingStage):
         with set_forward_context(0, None):
             for branch in ctx.cfg_policy.branches:
                 kwargs = branch.kwargs
+                # A wider GEMM may change BF16 rounding; keep exact/lossless
+                # requests on the separate checkpoint projections.
+                kwargs["fuse_qkv"] = quality_allows(
+                    batch.sampling_params.quality, "high"
+                )
                 kwargs["prepared_conditioning"] = self.transformer.prepare_conditioning(
                     kwargs["encoder_hidden_states"],
                     kwargs.get("encoder_attention_mask"),

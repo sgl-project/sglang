@@ -34,6 +34,9 @@ class SpecTpSyncSite(IntEnum):
     DFLASH_ACCEPT_GREEDY = 15
     DFLASH_TARGET = 16
 
+    DFLY_ACCEPT_GREEDY = 18
+    DFLY_ACCEPT_SAMPLE = 19
+
     @property
     def slug(self) -> str:
         return self.name.lower().replace("_", "-")
@@ -41,7 +44,9 @@ class SpecTpSyncSite(IntEnum):
 
 _ALL = frozenset(SpecTpSyncSite)
 _INIT = frozenset({SpecTpSyncSite.DSPARK_MEM, SpecTpSyncSite.DFLASH_MEM})
-# Sites that draw from the RNG, so they can differ under identical logits.
+# Sites that draw from the RNG, so they can differ under identical logits; so did the
+# renorm output the accept sites consume, before sampling_renorm.py made it
+# bit-identical across ranks whenever tp_size > 1.
 _RNG = frozenset(
     {
         SpecTpSyncSite.DSPARK_ACCEPT_SAMPLE,
@@ -49,6 +54,7 @@ _RNG = frozenset(
         SpecTpSyncSite.DFLASH_SELECTOR,
         SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE,
         SpecTpSyncSite.DFLASH_TARGET,
+        SpecTpSyncSite.DFLY_ACCEPT_SAMPLE,
     }
 )
 
@@ -123,9 +129,13 @@ class SpecTpSync:
         # Parsed even on a single rank so a typo fails on every deployment.
         sites = parse_spec_tp_sync(envs.SGLANG_SPEC_TP_SYNC.get())
         self._sites = sites if tp_group.world_size > 1 else frozenset()
-        if sites != _ALL and tp_group.world_size > 1 and tp_group.rank_in_group == 0:
-            logger.warning(
-                "Speculative TP sync limited to %s.",
+        if (
+            envs.SGLANG_SPEC_TP_SYNC.is_set()
+            and tp_group.world_size > 1
+            and tp_group.rank_in_group == 0
+        ):
+            logger.info(
+                "Speculative TP sync broadcasts %s.",
                 [f"{int(s)}:{s.slug}" for s in sorted(sites)] or "no site",
             )
 

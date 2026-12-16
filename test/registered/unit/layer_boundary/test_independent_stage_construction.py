@@ -13,6 +13,7 @@ import test_declared_decoder_boundary as fixture
 import torch
 
 from sglang.srt.layers.layer_boundary import (
+    ExitRows,
     ProducerReduction,
     StageKind,
     append_stages,
@@ -25,12 +26,13 @@ from sglang.srt.layers.layer_boundary.contracts import BatchVariant
 from sglang.srt.layers.layer_boundary.facts import facts_of
 from sglang.srt.layers.layer_boundary.output import OutputTransform
 from sglang.srt.layers.layer_boundary.residual import batch
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.boundary_fixtures import build_stages
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 def next_layer():
@@ -40,6 +42,170 @@ def next_layer():
 
 
 class TestIndependentStageConstruction(CustomTestCase):
+    def test_line_connections_carry_the_stack_decisions(self):
+        # Dense FFNs on this rank's rows (attention DP, dense TP 1): one before
+        # a trailing attention that always leaves its sum, one ending the line.
+        with fixture.planning(
+            fixture.parallel_of(attn_dp=2, attn_tp=2, moe_dense_tp_size=1)
+        ):
+            for trailing, following in itertools.product(
+                (True, False), (None, facts_of(declare_attn()))
+            ):
+                with self.subTest(trailing=trailing, handoff=following is not None):
+                    line = [declare_attn(), declare_ffn()]
+                    if trailing:
+                        line.append(declare_attn())
+                    given = [replace(declaration) for declaration in line]
+                    connections = factories.connect_layer_line(
+                        line,
+                        ["append 0"] * len(line),
+                        previous=None,
+                        following=following,
+                    )
+                    # The decisions reach the connections, not the declarations.
+                    self.assertEqual(line, given)
+                    self.assertEqual(len(connections), len(line) + 1)
+                    self.assertIsNone(connections[0].producer)
+                    self.assertIs(connections[-1].consumer, following)
+                    stages = [c.consumer for c in connections[:-1]]
+                    for stage, outgoing in zip(stages, connections[1:]):
+                        self.assertIs(outgoing.producer, stage)
+                    self.assertIsNone(stages[0].previous)
+                    for before, stage in zip(stages, stages[1:]):
+                        self.assertEqual(stage.previous, facts_of(before))
+                    self.assertEqual(stages[-1].terminal, following is None)
+                    if trailing or following is not None:
+                        self.assertEqual(stages[1].exit_rows, ExitRows.ATTENTION)
+                    if not trailing and following is not None:
+                        self.assertTrue(stages[1].writes_at_handoff)
+
+    def test_line_connections_leave_what_no_decision_applies_to(self):
+        with fixture.planning(fixture.parallel_of(attn_dp=1, attn_tp=2)):
+            # A dense FFN on the attention-TP rows: a trailing attention moves
+            # nothing.
+            line = [declare_attn(), declare_ffn(), declare_attn()]
+            connections = factories.connect_layer_line(
+                line, ["append 0"] * len(line), previous=None, following=None
+            )
+            self.assertEqual(connections[1].consumer.exit_rows, line[1].exit_rows)
+            # A terminal FFN leaves its output on the attention-TP slice only
+            # for a final read that reads the slices.
+            line = [declare_attn(), declare_ffn()]
+            for reads_slices in (False, True):
+                with self.subTest(reads_slices=reads_slices):
+                    connections = factories.connect_layer_line(
+                        line,
+                        ["append 0"] * len(line),
+                        previous=None,
+                        following=None,
+                        final_read=SimpleNamespace(reads_attn_tp_slices=reads_slices),
+                    )
+                    self.assertEqual(
+                        connections[1].consumer.exit_rows,
+                        ExitRows.SLICE if reads_slices else line[1].exit_rows,
+                    )
+
+    def test_branch_connections_start_from_the_bound_source(self):
+        with fixture.planning(
+            fixture.parallel_of(attn_dp=2, attn_tp=2, moe_dense_tp_size=1)
+        ):
+            line = [declare_attn(), declare_ffn(sparse=True)]
+            source = factories.connect_layer_line(
+                line, ["append 0"] * len(line), previous=None, following=None
+            )[1]
+            branch = [declare_ffn(), declare_attn()]
+            given = [replace(declaration) for declaration in branch]
+            prepared = factories.connect_prepared_line(
+                branch, ["append 1"] * len(branch), source_incoming=source
+            )
+        self.assertEqual(branch, given)
+        self.assertEqual(len(prepared), len(branch) + 1)
+        first, last = (c.consumer for c in prepared[:-1])
+        self.assertIs(prepared[0].producer, source.consumer)
+        self.assertIs(prepared[1].producer, first)
+        self.assertEqual(first.prepared_from, facts_of(source.consumer))
+        self.assertIsNone(first.previous)
+        self.assertEqual(last.previous, facts_of(first))
+        # A branch neither hands off nor ends the stack.
+        self.assertIsNone(prepared[-1].consumer)
+        self.assertFalse(last.terminal)
+
+    def test_a_branch_that_cannot_fork_names_its_append(self):
+        with fixture.planning(
+            fixture.parallel_of(
+                attn_dp=1, attn_tp=2, enable_attn_tp_input_scattered=True
+            )
+        ):
+            line = [declare_attn(), declare_ffn(sparse=True)]
+            source = factories.connect_layer_line(
+                line, ["append 0"] * len(line), previous=None, following=None
+            )[1]
+            with self.assertRaisesRegex(
+                NotImplementedError, "ordinary token rows"
+            ) as caught:
+                factories.connect_prepared_line(
+                    [declare_ffn()], ["append 1"], source_incoming=source
+                )
+        self.assertIn(
+            "while binding the stages appended at append 1",
+            caught.exception.__notes__,
+        )
+
+    def test_a_stack_ending_on_a_partial_attention_binds_no_sliced_rows(self):
+        # No stage after a terminal always-partial attention gathers its sliced residual,
+        # so an attention-ended stack rejects these variants at the first stage.
+        cases = {
+            BatchVariant.INPUT_SCATTERED: (
+                fixture.parallel_of(
+                    attn_dp=1, attn_tp=2, enable_attn_tp_input_scattered=True
+                ),
+                {},
+                SimpleNamespace(sp_active=False),
+                SimpleNamespace(input_scattered=True),
+            ),
+            BatchVariant.SEQUENCE_PARALLEL: (
+                fixture.parallel_of(attn_dp=1, attn_tp=2),
+                dict(sp=True),
+                SimpleNamespace(sp_active=True),
+                SimpleNamespace(input_scattered=False),
+            ),
+        }
+        for (variant, case), ends_on_attention, handoff in itertools.product(
+            cases.items(), (True, False), (False, True)
+        ):
+            parallel, options, forward, context = case
+            with (
+                self.subTest(
+                    variant=variant.name,
+                    ends_on_attention=ends_on_attention,
+                    handoff=handoff,
+                ),
+                fixture.planning(parallel, **options),
+            ):
+                with layer_stack(next_layers=[next_layer] if handoff else []):
+                    stages = append_stages(
+                        (declare_attn(), fixture.Norm()),
+                        (declare_ffn(), fixture.Norm()),
+                    )
+                    if ends_on_attention:
+                        stages += append_stages((declare_attn(), fixture.Norm()))
+                for stage in stages:
+                    self.assertIn(BatchVariant.ORDINARY, stage.plan.paths)
+                    self.assertEqual(variant in stage.plan.paths, not ends_on_attention)
+                if not ends_on_attention:
+                    continue
+                with (
+                    patch_communicator("get_forward", lambda: forward),
+                    patch_communicator("get_attn_tp_context", lambda: context),
+                    self.assertRaisesRegex(
+                        NotImplementedError,
+                        f"no stage boundary path for the active {variant.name} batch",
+                    ),
+                ):
+                    stages[0].plan.path_for(
+                        SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+                    )
+
     def test_active_variant_without_a_bound_path_never_falls_back(self):
         from sglang.srt.layers.layer_boundary import construction
         from sglang.test.boundary_fixtures import stub_plan
@@ -116,140 +282,6 @@ class TestIndependentStageConstruction(CustomTestCase):
                     # residual. Snapshot adds the final contribution.
                     torch.testing.assert_close(
                         batch.snapshot(hidden, fb), torch.full((2, 4), float(3**count))
-                    )
-
-    def test_grouping_stages_into_appends_binds_the_same_plans(self):
-        # A stage binds once its producer and consumer are both known, so one
-        # append per stage binds what one append of the whole sequence does.
-        for dp, tp, terminal in itertools.product((1, 2), (1, 2), (False, True)):
-            for kinds in itertools.product(StageKind, repeat=3):
-                with (
-                    self.subTest(dp=dp, tp=tp, terminal=terminal, kinds=kinds),
-                    fixture.planning(fixture.parallel_of(attn_dp=dp, attn_tp=tp)),
-                ):
-
-                    def stages():
-                        return [
-                            (
-                                (
-                                    declare_attn()
-                                    if kind is StageKind.ATTENTION
-                                    else declare_ffn()
-                                ),
-                                fixture.Norm(),
-                            )
-                            for kind in kinds
-                        ]
-
-                    together = build_stages(*stages(), terminal=terminal)
-                    with layer_stack(next_layers=[] if terminal else [next_layer]):
-                        apart = [b for stage in stages() for b in append_stages(stage)]
-                    for index, (combined, single) in enumerate(zip(together, apart)):
-                        ends = terminal and index == len(kinds) - 1
-                        self.assertEqual(combined.plan.terminal, ends)
-                        self.assertEqual(single.plan.terminal, ends)
-                        self.assertEqual(combined.plan.edges, single.plan.edges)
-                        for variant, steps in combined.plan.paths.items():
-                            self.assertEqual(
-                                steps.output, single.plan.paths[variant].output
-                            )
-
-    def test_sequence_branch_keeps_source_lineage(self):
-        for dp, tp, local_dense in itertools.product((1, 2), (1, 2), (False, True)):
-            with (
-                self.subTest(dp=dp, tp=tp, local_dense=local_dense),
-                fixture.planning(
-                    fixture.parallel_of(
-                        attn_dp=dp,
-                        attn_tp=tp,
-                        moe_dense_tp_size=1 if local_dense else None,
-                    )
-                ),
-            ):
-
-                def source_layer():
-                    return append_stages(
-                        (declare_attn(), fixture.Norm()),
-                        (declare_ffn(sparse=True), fixture.Norm()),
-                    )[1]
-
-                def previous_layer():
-                    return (declare_ffn(sparse=True),)
-
-                neighbours = dict(
-                    previous_layers=[previous_layer], next_layers=[next_layer]
-                )
-                with layer_stack(**neighbours):
-                    alone = source_layer()
-                with layer_stack(**neighbours):
-                    source = source_layer()
-                    first, attn, last = append_stages(
-                        (declare_ffn(), fixture.Norm()),
-                        (declare_attn(), fixture.Norm()),
-                        (declare_ffn(), fixture.Norm()),
-                        prepared_from=source.declaration,
-                    )
-                # The branch leaves the stage it reads from as it was.
-                self.assertEqual(source.plan.edges, alone.plan.edges)
-                # Each records the stage before it by what binding reads of it.
-                self.assertEqual(
-                    first.declaration.prepared_from, facts_of(source.declaration)
-                )
-                self.assertEqual(attn.declaration.previous, facts_of(first.declaration))
-                self.assertEqual(last.declaration.previous, facts_of(attn.declaration))
-                for v, edge in first.plan.edges.items():
-                    source_input = source.plan.edges[v].incoming
-                    self.assertEqual(
-                        edge.incoming.produced.layout, source_input.need.layout
-                    )
-                    self.assertEqual(edge.incoming.residual, source_input.residual_to)
-
-    def test_an_ffn_without_a_fusion_object_may_defer_or_reduce_scatter(self):
-        with fixture.planning(fixture.parallel_of(attn_dp=1, attn_tp=2)):
-            _, boundary = build_stages(
-                (declare_attn(), fixture.Norm()),
-                (declare_ffn(sparse=True), fixture.Norm()),
-            )
-        self.assertIsNone(boundary.plan.fusions)
-        produced = boundary.plan.paths[BatchVariant.ORDINARY].output
-        self.assertTrue(produced.may_defer_to_next)
-        self.assertTrue(produced.may_reduce_scatter)
-
-    def test_mixer_successor_comes_from_the_local_sequence(self):
-        for following in (
-            declare_attn(
-                reduction=ProducerReduction.EXIT_SCOPED, gathers_attn_tp_input=False
-            ),
-            declare_ffn(),
-        ):
-            with (
-                self.subTest(kind=following.kind),
-                fixture.planning(fixture.parallel_of(attn_dp=1, attn_tp=2)),
-            ):
-                mixer, consumer = build_stages(
-                    (
-                        declare_attn(
-                            reduction=ProducerReduction.EXIT_SCOPED,
-                            gathers_attn_tp_input=False,
-                        ),
-                        fixture.Norm(),
-                    ),
-                    (following, fixture.Norm()),
-                    terminal=True,
-                )
-                for variant, edge in mixer.plan.edges.items():
-                    output = edge.outgoing.produced
-                    self.assertEqual(
-                        output.always_partial, following.kind is StageKind.FFN
-                    )
-                    self.assertEqual(
-                        output.may_defer_to_next,
-                        following.kind is StageKind.ATTENTION,
-                    )
-                    incoming = consumer.plan.edges[variant].incoming.produced
-                    self.assertEqual(
-                        incoming.group,
-                        output.group if output.always_partial else None,
                     )
 
 
@@ -380,13 +412,11 @@ class TestPipelineCuts(CustomTestCase):
                     for kinds in itertools.product(CUT_STAGES, repeat=count):
                         uncut, rejected = bind_rank(kinds)
                         for cut in range(1, count):
-                            # Input-scattered attention runs only in models
-                            # whose layers end with an FFN, so there a rank's
-                            # stages end on one: after an attention the
-                            # residual stays on this rank's attention-TP slice,
-                            # which is not what a handoff carries.
+                            # Input-scattered models require FFN-ended layers; an
+                            # attention-ended stack has no sliced-residual path to compare.
                             if parallel.enable_attn_tp_input_scattered and (
                                 kinds[cut - 1] not in ("dense", "sparse")
+                                or kinds[-1] == "attention"
                             ):
                                 continue
                             with self.subTest(

@@ -143,7 +143,6 @@ def harness(monkeypatch):
             scenarios={"first": scenario},
             step_fractions=[0, 1],
             tolerances=ToleranceConfig(0, 0, 0, 0, 0),
-            improvement_threshold=0,
         ),
     )
     runner = test_server_common.DiffusionServerBase()
@@ -208,9 +207,7 @@ def test_each_request_failure_fails_case(harness, monkeypatch, bad_request, fail
     expected_requests = bad_request + 1 if terminal else 2
     assert generate.call_count == expected_requests
     assert all(call.args[0] is ctx for call in generate.call_args_list)
-    expected_consistency = (
-        bad_request if terminal else (1 if failure == "generation" else 2)
-    )
+    expected_consistency = expected_requests - (failure == "generation")
     assert runner._validate_consistency.call_count == expected_consistency
     # Even failed performance measurements must survive in the report.
     expected = [
@@ -219,6 +216,17 @@ def test_each_request_failure_fails_case(harness, monkeypatch, bad_request, fail
         if failure != "generation" or i != bad_request
     ]
     assert [r["request_index"] for r in runner._perf_results] == expected
+
+
+def test_failed_quality_is_not_hidden_by_slow_request(harness, monkeypatch):
+    runner, case = harness
+    record = _perf_record()
+    record.total_duration_ms = 10000
+    monkeypatch.setattr(runner, "run_and_collect", Mock(return_value=(record, b"bad")))
+    runner._validate_consistency.side_effect = AssertionError("wrong pixels")
+    with pytest.raises(pytest.fail.Exception) as exc:
+        runner.test_diffusion_generation(case, SimpleNamespace(load_time_ms=100))
+    assert "wrong pixels" in str(exc.value) and "[performance]" in str(exc.value)
 
 
 def test_both_requests_pass(harness, monkeypatch):
@@ -416,6 +424,53 @@ def test_gt_generation_runs_both_requests(harness, monkeypatch):
     ]
     assert all(not call.kwargs["collect_perf"] for call in generate.call_args_list)
     runner._validate_consistency.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["pass", "fail", "gen_gt"])
+def test_lead_request_runs_first_against_its_own_golden(harness, monkeypatch, mode):
+    runner, case = harness
+    case = replace(
+        case,
+        lead_sampling_params=DiffusionSamplingParams(
+            prompt="first", output_size="1360x768"
+        ),
+    )
+    gen_gt = mode == "gen_gt"
+    monkeypatch.setenv("SGLANG_GEN_GT", "1" if gen_gt else "0")
+    record = None if gen_gt else _perf_record()
+    generate = Mock(
+        side_effect=[(None, b"lead"), (record, b"first"), (record, b"second")]
+    )
+    monkeypatch.setattr(runner, "run_and_collect", generate)
+    save = Mock()
+    monkeypatch.setattr(runner, "_save_gt_output", save)
+    archive = Mock()
+    monkeypatch.setattr(test_server_common, "save_failed_generation", archive)
+    if mode == "fail":
+        runner._validate_consistency.side_effect = [
+            AssertionError("streaks"),
+            None,
+            None,
+        ]
+        with pytest.raises(pytest.fail.Exception, match="lead request.*streaks"):
+            runner.test_diffusion_generation(case, SimpleNamespace(load_time_ms=100))
+        archive.assert_called_once_with("first_lead", 1, b"lead")
+    else:
+        runner.test_diffusion_generation(case, SimpleNamespace(load_time_ms=100))
+        archive.assert_not_called()
+
+    checked = save if gen_gt else runner._validate_consistency
+    assert [call.args[0].id for call in checked.call_args_list] == [
+        "first_lead",
+        "first",
+        "first",
+    ]
+    lead, content = checked.call_args_list[0].args
+    assert content == b"lead"
+    assert lead.sampling_params.output_size == "1360x768"
+    assert lead.sampling_params.extras["quality"] == "exact"
+    assert not generate.call_args_list[0].kwargs["collect_perf"]
+    assert len(runner._perf_results) == (0 if gen_gt else 2)
 
 
 def test_baseline_generation_keeps_worst_of_both_requests(harness, monkeypatch):

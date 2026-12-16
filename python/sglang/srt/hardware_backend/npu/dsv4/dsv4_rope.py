@@ -25,10 +25,6 @@ class Dsv4NpuRoPE:
         self.freqs_cis = freqs_cis
         # cos/sin registered as buffers on this module (None -> fall back to _tables).
         self.rotary_emb = rotary_emb
-        # contiguous real/imag halves of complex freqs_cis [max_pos, rope_dim/2];
-        # .real/.imag are strided views, materialize once to avoid per-call
-        # StridedSlice from aclnnIndex over the strided views.
-        self._real_imag: Optional[tuple[torch.Tensor, torch.Tensor]] = None
         self._tables: dict[
             tuple[torch.dtype, torch.device], tuple[torch.Tensor, torch.Tensor]
         ] = {}
@@ -44,13 +40,13 @@ class Dsv4NpuRoPE:
             cls._instances[id(freqs_cis)] = inst
         return inst
 
-    def _contig_real_imag(self) -> tuple[torch.Tensor, torch.Tensor]:
-        if self._real_imag is None:
-            self._real_imag = (
-                self.freqs_cis.real.contiguous(),
-                self.freqs_cis.imag.contiguous(),
-            )
-        return self._real_imag
+    @staticmethod
+    def _build_interleaved_table(src: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        max_pos, half_dim = src.shape
+        table = torch.empty((max_pos, half_dim * 2), dtype=dtype, device=src.device)
+        # Broadcast each strided real/imag value directly into its final pair.
+        table.view(max_pos, half_dim, 2).copy_(src.unsqueeze(-1))
+        return table
 
     @staticmethod
     def _buffer_names(dtype: torch.dtype) -> tuple[str, str]:
@@ -74,7 +70,7 @@ class Dsv4NpuRoPE:
         self, dtype: torch.dtype, *, allow_build: bool = True
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Returns [max_pos, rope_dim] tables. Call once at init (allow_build=True);
-        # decode uses allow_build=False (no repeat_interleave inside the captured graph).
+        # Decode uses allow_build=False to keep table construction out of the graph.
         expected_shape = (self.freqs_cis.shape[0], self.freqs_cis.shape[1] * 2)
 
         if self.rotary_emb is not None:
@@ -105,12 +101,11 @@ class Dsv4NpuRoPE:
         if not allow_build:
             raise RuntimeError(
                 "NPU interleaved RoPE cache is missing in a no-build path. "
-                "Initialize it before forward to keep decode free of repeat_interleave."
+                "Initialize it before forward to keep table construction out of decode."
             )
 
-        real_contig, imag_contig = self._contig_real_imag()
-        cos = real_contig.repeat_interleave(2, dim=-1).to(dtype=dtype).contiguous()
-        sin = imag_contig.repeat_interleave(2, dim=-1).to(dtype=dtype).contiguous()
+        cos = self._build_interleaved_table(self.freqs_cis.real, dtype)
+        sin = self._build_interleaved_table(self.freqs_cis.imag, dtype)
 
         if self.rotary_emb is not None:
             cos_name, sin_name = self._buffer_names(dtype)
@@ -160,7 +155,9 @@ class Dsv4NpuRoPE:
         # kv_rope: [T, 1, head_dim] or None. Prefer the NPU kernel: torch accumulates
         # bf16 muls in bf16 while the kernel uses fp32; drift compounds and flips argmax.
         rope_dim = cos4.shape[-1]
-        torch.ops.custom.inplace_partial_rotary_mul(
+        from sgl_kernel_npu.operators.rope import inplace_partial_rotary_mul
+
+        inplace_partial_rotary_mul(
             q_rope.unsqueeze(1),
             cos4,
             sin4,
@@ -172,13 +169,44 @@ class Dsv4NpuRoPE:
                 kv_view = kv_rope.unsqueeze(1)
             else:
                 kv_view = kv_rope.view(-1, 1, 1, rope_dim)
-            torch.ops.custom.inplace_partial_rotary_mul(
+            inplace_partial_rotary_mul(
                 kv_view,
                 cos4,
                 sin4,
                 rotary_mode="interleave",
                 partial_slice=[qk_nope_dim, qk_nope_dim + rope_dim],
             )
+
+
+def draft_rope_(x, positions, freqs_cis, rope_dim, *, inverse=False):
+    cos, sin = Dsv4NpuRoPE.for_freqs(freqs_cis).get_cos_sin(
+        positions, x.dtype, view_4d=True, inverse=inverse, cache_dtype=torch.float32
+    )
+    Dsv4NpuRoPE.apply_rotary_mul_inplace(x, None, cos, sin, x.shape[-1] - rope_dim)
+
+
+def draft_query_rope(q, positions, freqs_cis, rope_dim, norm_weight, eps, q_out):
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch22
+
+    # The 910 path indexes real cos/sin tables (no complex gather). Keep the
+    # 950 no-norm path and its fused FP8 output when requested.
+    if norm_weight is None and not is_npu_arch22():
+        if q_out is not None and q_out.dtype == torch.float8_e4m3fn:
+            from sglang.kernels.ops.attention.dsv4 import fused_q_norm_rope
+
+            fused_q_norm_rope(q, q_out, None, freqs_cis, positions)
+            return q_out
+        tail = q[..., -rope_dim:]
+        pairs = torch.view_as_complex(tail.float().unflatten(-1, (-1, 2)))
+        rotated = pairs * freqs_cis[positions][:, None, :]
+        tail.copy_(torch.view_as_real(rotated).flatten(-2))
+    else:
+        if norm_weight is not None:
+            from sgl_kernel_npu.operators import norm as npu_norm_ops
+
+            q = npu_norm_ops.rms_norm(q, norm_weight, eps)[0]
+        draft_rope_(q, positions, freqs_cis, rope_dim)
+    return q if q_out is None else q_out.copy_(q)
 
 
 # Per-forward memo of position-gathered (cos, sin), stashed on the ForwardBatch

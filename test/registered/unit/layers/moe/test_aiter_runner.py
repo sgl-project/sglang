@@ -6,6 +6,7 @@ import torch
 
 import sglang.srt.layers.moe.moe_runner.aiter as aiter_runner
 from sglang.srt.environ import envs
+from sglang.srt.layers import zero_copy_context
 from sglang.srt.layers.moe.moe_runner.aiter import (
     AiterMoeQuantInfo,
     AiterQuantType,
@@ -15,7 +16,7 @@ from sglang.srt.layers.moe.moe_runner.aiter import (
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=7, suite="stage-b-test-cpu-intel")
+register_cpu_ci(est_time=7, suite="extra-test-cpu-intel")
 
 
 def _runner_input():
@@ -43,6 +44,7 @@ def _install_fake_aiter(monkeypatch, fused_moe):
     fake_aiter.__path__ = []
     fake_aiter.ActivationType = SimpleNamespace(Silu="Silu")
     fake_aiter.QuantType = SimpleNamespace(per_1x32="per_1x32")
+    fake_aiter.dtypes = SimpleNamespace(fp8=torch.float8_e4m3fn)
 
     fake_fused_moe = ModuleType("aiter.fused_moe")
     fake_fused_moe.fused_moe = fused_moe
@@ -87,6 +89,29 @@ def test_aiter_runner_forwards_no_combine_and_extra_fused_moe_kwargs(monkeypatch
     assert captured["quant_type"] == "per_1x32"
     assert captured["no_combine"] is True
     assert captured["custom_fused_moe_kwarg"] == "enabled"
+
+
+def test_aiter_runner_pins_interleaved_fp4_activations_to_fp8(monkeypatch):
+    captured = {}
+
+    def fused_moe(**kwargs):
+        captured.update(kwargs)
+        return kwargs["hidden_states"]
+
+    _install_fake_aiter(monkeypatch, fused_moe)
+    monkeypatch.setattr(aiter_runner, "is_gfx95_supported", lambda: True)
+    runner = AiterRunnerCore(MoeRunnerConfig(activation="silu"))
+
+    runner.run(
+        _runner_input(),
+        _quant_info(
+            fp8_activations=True,
+            fused_moe_kwargs={"gate_mode": "INTERLEAVE"},
+        ),
+        running_state={},
+    )
+
+    assert captured["quant_dtype_a"] == torch.float8_e4m3fn
 
 
 def test_aiter_runner_rejects_no_combine_when_fused_moe_does_not_support_it(
@@ -146,6 +171,54 @@ def test_aiter_runner_uses_epv2_output_when_kernel_supports_it(
     )
 
 
+def _fused_moe_writing_threes(hidden_states, w2, output=None, **kwargs):
+    result = torch.full(
+        (hidden_states.shape[0], w2.shape[1]), 3.0, dtype=hidden_states.dtype
+    )
+    if output is not None:
+        output.copy_(result)
+        return output
+    return result
+
+
+@pytest.mark.parametrize(
+    "published_shape,expect_zero_copy",
+    [((1, 4), True), ((2, 4), False), ((1, 8), False)],
+)
+def test_aiter_runner_writes_into_published_moe_output(
+    monkeypatch, published_shape, expect_zero_copy
+):
+    """fused_moe raises on an output buffer unlike the one it would allocate,
+    so only a published buffer of shape (M, w2.shape[1]) may be passed."""
+    _install_fake_aiter(monkeypatch, _fused_moe_writing_threes)
+    monkeypatch.setattr(aiter_runner, "_aiter_fused_moe_supports_output", lambda: True)
+    runner = AiterRunnerCore(MoeRunnerConfig(activation="silu"))
+    published = torch.zeros(published_shape, dtype=torch.bfloat16)
+
+    with zero_copy_context.set_moe_output(published):
+        result = runner.run(
+            _runner_input(), _quant_info(), running_state={}
+        ).hidden_states
+
+    torch.testing.assert_close(result, torch.full_like(result, 3))
+    assert (result.data_ptr() == published.data_ptr()) == expect_zero_copy
+
+
+def test_aiter_runner_prefers_epv2_output_over_published_moe_output(monkeypatch):
+    _install_fake_aiter(monkeypatch, _fused_moe_writing_threes)
+    monkeypatch.setattr(aiter_runner, "_aiter_fused_moe_supports_output", lambda: True)
+    runner = AiterRunnerCore(MoeRunnerConfig(activation="silu"))
+    runner_input = _runner_input()
+    runner_input.output = torch.zeros((1, 4), dtype=torch.bfloat16)
+    published = torch.zeros((1, 4), dtype=torch.bfloat16)
+
+    with zero_copy_context.set_moe_output(published):
+        result = runner.run(runner_input, _quant_info(), running_state={}).hidden_states
+
+    assert result.data_ptr() == runner_input.output.data_ptr()
+    torch.testing.assert_close(published, torch.zeros_like(published))
+
+
 @pytest.mark.parametrize(
     "low_latency,recv_cap,expected_rows",
     [(False, 0, 16), (False, 32, 16), (True, 5, 5)],
@@ -196,6 +269,60 @@ def test_mori_pre_permute_consumes_dispatcher_cap(
     if not low_latency:
         assert result.output.shape[0] == expected_rows
         assert result.output.data_ptr() == dispatched.expert_output.data_ptr()
+
+
+@pytest.mark.parametrize(
+    "gate_mode,expected_upscale", [("interleave", True), ("separated", False)]
+)
+def test_mori_fp4_receive_uses_effective_gate_mode(
+    monkeypatch, gate_mode, expected_upscale
+):
+    from sglang.srt.layers.moe.token_dispatcher.moriep import (
+        MoriEPNormalDispatchOutput,
+    )
+
+    upscale_calls = []
+    fake_utils = ModuleType("sglang.kernels.ops.quantization.rocm_upscale")
+    fake_utils.upscale = None
+
+    def upscale_mxfp4(hidden_states, scale, num_local_tokens, output_dtype):
+        upscale_calls.append((hidden_states, scale, num_local_tokens, output_dtype))
+        return torch.zeros((hidden_states.shape[0], 4), dtype=output_dtype)
+
+    fake_utils.upscale_mxfp4 = upscale_mxfp4
+    monkeypatch.setitem(sys.modules, fake_utils.__name__, fake_utils)
+
+    hidden = torch.empty((16, 2), dtype=torch.float4_e2m1fn_x2)
+    scales = torch.ones((16, 1))
+    ids = torch.zeros((16, 2), dtype=torch.int32)
+    weights = torch.ones((16, 2))
+    dispatched = MoriEPNormalDispatchOutput(
+        hidden_states=hidden,
+        hidden_states_scale=scales,
+        topk_ids=ids,
+        topk_weights=weights,
+        num_recv_tokens_per_expert=torch.tensor([5]),
+        origin_topk_ids=ids[:2],
+        origin_topk_weights=weights[:2],
+        out_dtype=torch.bfloat16,
+        recv_cap=0,
+        expert_output=torch.empty((16, 4), dtype=torch.bfloat16),
+    )
+    quant_info = _quant_info(
+        quant_type=AiterQuantType.PER_1X32,
+        swiglu_limit=0.0,
+        fused_moe_kwargs={"gate_mode": gate_mode},
+    )
+
+    result = aiter_runner._pre_permute_deepep_to_aiter(
+        dispatched, quant_info, MoeRunnerConfig(), {}
+    )
+
+    assert bool(upscale_calls) is expected_upscale
+    assert result.hidden_states.dtype == (
+        torch.bfloat16 if expected_upscale else torch.float4_e2m1fn_x2
+    )
+    assert (result.a1_scale is None) is expected_upscale
 
 
 if __name__ == "__main__":

@@ -54,7 +54,6 @@ def torch_ref_rms_norm_rope(
         Combined tensor with Q and K parts normalized and RoPE applied
     """
     # Get input shape information
-    num_tokens = qkv.shape[0]
     hidden_size = qkv.shape[1]
 
     # Calculate dimensions for Q, K, V segments
@@ -79,7 +78,6 @@ def torch_ref_rms_norm_rope(
         base=10000,
         is_neox_style=is_neox,
         rope_scaling=None,
-        dual_chunk_attention_config=None,
         partial_rotary_factor=partial_rotary_factor,
     )
     rotary_emb = rotary_emb.to(qkv.device)

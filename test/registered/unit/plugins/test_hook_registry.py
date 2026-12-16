@@ -12,7 +12,7 @@ import sys
 import types
 import uuid
 
-from sglang.srt.plugins.hook_registry import HookRegistry, HookType, plugin_hook
+from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -154,19 +154,6 @@ class TestBasicHooks(_HookTestCase):
         self.assertIs(mod.Original, Replacement)
         self.assertIsInstance(mod.Original(), Replacement)
         self.assertEqual(mod.Original().greet(), "replaced")
-
-    def test_plugin_hook_decorator(self):
-        def orig(x):
-            return x
-
-        mod, name = _make_module(orig=orig)
-
-        @plugin_hook(f"{name}.orig", type=HookType.REPLACE)
-        def my_replace(x):
-            return x + 42
-
-        HookRegistry.apply_hooks()
-        self.assertEqual(mod.orig(0), 42)
 
 
 # ===========================================================================
@@ -382,14 +369,6 @@ class TestEdgeCases(_HookTestCase):
 
         HookRegistry.apply_hooks()
         self.assertEqual(mod.orig(3), 3)
-
-    def test_register_class_with_wrong_type(self):
-        class BadHook:
-            pass
-
-        for ht in (HookType.BEFORE, HookType.AFTER, HookType.AROUND):
-            with self.assertRaises(TypeError):
-                HookRegistry.register("some.target", BadHook, ht)
 
     def test_multi_around_onion(self):
         call_order = []

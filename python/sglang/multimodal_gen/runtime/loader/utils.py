@@ -8,15 +8,19 @@ import contextlib
 import glob
 import json
 import os
+import posixpath
 import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
 from typing import Any, Dict, Type
 
 import torch
 from huggingface_hub import (
+    constants,
     hf_hub_download,
+    model_info,
     parse_local_safetensors_file_metadata,
     parse_safetensors_file_metadata,
     snapshot_download,
@@ -32,6 +36,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.weight_snapshot impo
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.weights.source import (
     filter_duplicate_precision_variant_safetensors,
+    is_metadata_only_component,
 )
 from sglang.srt.environ import envs
 
@@ -62,7 +67,7 @@ def initialize_model(
     model_cls: type[nn.Module],
     init_params: dict[str, Any],
     dtype: torch.dtype,
-    device: torch.device | None = None,
+    device: torch.device | contextlib.AbstractContextManager | None = None,
 ) -> nn.Module:
     """Construct a checkpoint-backed module without initializing replaceable weights."""
     with (
@@ -419,12 +424,26 @@ def checkpoint_bytes(model_path: str) -> int:
 
 _DIT_SUBFOLDER = "transformer"
 _DIT_SINGLE_FILE = "diffusion_pytorch_model.safetensors"
-_FLOAT_DTYPES = frozenset({"F64", "F32", "F16", "BF16"})
+_FLOAT_DTYPE_BYTES = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
+_FLOAT_DTYPES = frozenset(_FLOAT_DTYPE_BYTES)
+# BatchNorm's int64 step counter (the FLUX.2 VAE has one) is not a weight;
+# counting its dtype would make the checkpoint look quantized and unsized.
+_NON_WEIGHT_BUFFER_SUFFIXES = (".num_batches_tracked",)
+_UNSIZED_WEIGHT_SUFFIXES = (".bin", ".pt", ".pth", ".ckpt", ".gguf")
+VAE_COMPONENT_TYPES = ("vae", "audio_vae", "video_vae")
 
 
 def _index_shard_names(index_path: str) -> list[str]:
     with open(index_path) as f:
         return sorted(set(json.load(f)["weight_map"].values()))
+
+
+def _header_parameter_counts(metadata) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for name, info in metadata.tensors.items():
+        if not name.endswith(_NON_WEIGHT_BUFFER_SUFFIXES):
+            counts[info.dtype] += info.parameter_count
+    return counts
 
 
 def _local_dit_parameter_counts(folder: str) -> Counter[str] | None:
@@ -440,7 +459,9 @@ def _local_dit_parameter_counts(folder: str) -> Counter[str] | None:
         return None
     counts: Counter[str] = Counter()
     for shard in shards:
-        counts.update(parse_local_safetensors_file_metadata(shard).parameter_count)
+        counts.update(
+            _header_parameter_counts(parse_local_safetensors_file_metadata(shard))
+        )
     return counts
 
 
@@ -456,12 +477,21 @@ def _hub_dit_parameter_counts(
         shards = _index_shard_names(index_path)
     except RemoteEntryNotFoundError:
         shards = [_DIT_SINGLE_FILE]
-    counts: Counter[str] = Counter()
-    for shard in shards:
-        metadata = parse_safetensors_file_metadata(
+
+    def shard_counts(shard: str) -> dict[str, int]:
+        return parse_safetensors_file_metadata(
             repo_id=repo_id, filename=f"{folder}/{shard}", revision=revision
-        )
-        counts.update(metadata.parameter_count)
+        ).parameter_count
+
+    if len(shards) == 1:
+        return Counter(shard_counts(shards[0]))
+
+    # Overlap independent Hub range requests, not the checkpoint downloads.
+
+    counts: Counter[str] = Counter()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for per_dtype in pool.map(shard_counts, shards):
+            counts.update(per_dtype)
     return counts
 
 
@@ -507,6 +537,161 @@ def dit_parameter_count(
     return sum(counts.values())
 
 
+def _component_shards(index, list_files, read_index, select_vae_weight_files):
+    """Select each component's serving shards; a partial snapshot is not a size estimate."""
+    shards = {}
+    for name, spec in index.items():
+        if not (
+            isinstance(spec, list)
+            and len(spec) >= 2
+            and isinstance(spec[0], str)
+            and isinstance(spec[1], str)
+        ):
+            continue
+        files = list_files(name)
+        selected = filter_duplicate_precision_variant_safetensors(
+            sorted(f for f in files if f.endswith(".safetensors"))
+        )
+        index_name = (
+            _DEFAULT_SAFETENSORS_INDEX
+            if _DEFAULT_SAFETENSORS_INDEX in files
+            else _unique_safetensors_index(
+                f for f in files if f.endswith(".safetensors.index.json")
+            )
+        )
+        if index_name:
+            selected = read_index(f"{name}/{index_name}")
+            if not selected or not set(selected).issubset(files):
+                raise FileNotFoundError(f"Incomplete shards for {name}")
+        else:
+            # An interrupted download may contain numbered shards but no index yet.
+            families = Counter(
+                match.groups()
+                for f in selected
+                if (match := re.fullmatch(r"(.+)-\d{5}-of-(\d{5})\.safetensors", f))
+            )
+            if any(count != int(total) for (_, total), count in families.items()):
+                raise FileNotFoundError(f"Incomplete shards for {name}")
+        paths = [f"{name}/{f}" for f in selected]
+        if _normalize_component_type(name) in VAE_COMPONENT_TYPES:
+            # as the VAE loader does; its selector may pick files below the component
+            paths = select_vae_weight_files(name, paths)
+        if not paths:
+            if any(f.endswith(_UNSIZED_WEIGHT_SUFFIXES) for f in files):
+                raise ValueError(f"Cannot size non-safetensors weights for {name}")
+            if not is_metadata_only_component(name):
+                raise FileNotFoundError(f"No weights available for {name}")
+            continue
+        shards[name] = paths
+    return shards
+
+
+def _component_sizes(shards, read_headers):
+    sizes = {}
+    for name, paths in shards.items():
+        counts = Counter()
+        for header in read_headers(paths):
+            counts.update(_header_parameter_counts(header))
+        if not counts or not counts.keys() <= _FLOAT_DTYPES:
+            return None
+        sizes[name] = (
+            sum(counts.values()),
+            sum(n * _FLOAT_DTYPE_BYTES[dtype] for dtype, n in counts.items()),
+        )
+    return sizes or None
+
+
+def _cached_component_sizes(root, select_vae_weight_files):
+    with open(os.path.join(root, "model_index.json")) as f:
+        shards = _component_shards(
+            json.load(f),
+            lambda name: os.listdir(os.path.join(root, name)),
+            lambda path: _index_shard_names(os.path.join(root, path)),
+            select_vae_weight_files,
+        )
+    return _component_sizes(
+        shards,
+        lambda paths: (
+            parse_local_safetensors_file_metadata(os.path.join(root, p)) for p in paths
+        ),
+    )
+
+
+def _hub_component_sizes(repo_id, subfolder, revision, select_vae_weight_files):
+    # Pin the listing, indexes and header range requests to the same commit;
+    # model_info waits forever by default, unlike the downloads and header reads.
+    info = model_info(repo_id, revision=revision, timeout=constants.HF_HUB_ETAG_TIMEOUT)
+    prefix = f"{subfolder}/" if subfolder else ""
+    files = defaultdict(set)
+    for sibling in info.siblings:
+        if sibling.rfilename.startswith(prefix):
+            folder, _, name = sibling.rfilename[len(prefix) :].rpartition("/")
+            files[folder].add(name)
+    if not info.sha or "model_index.json" not in files[""]:
+        return None
+
+    def local_json(path):
+        return hf_hub_download(repo_id, f"{prefix}{path}", revision=info.sha)
+
+    def header(path):
+        return parse_safetensors_file_metadata(
+            repo_id=repo_id, filename=f"{prefix}{path}", revision=info.sha
+        )
+
+    with open(local_json("model_index.json")) as f:
+        shards = _component_shards(
+            json.load(f),
+            files.__getitem__,
+            lambda path: _index_shard_names(local_json(path)),
+            select_vae_weight_files,
+        )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return _component_sizes(shards, lambda paths: pool.map(header, paths))
+
+
+def checkpoint_component_sizes(
+    model_path: str,
+    *,
+    subfolder: str | None,
+    revision: str | None,
+    select_vae_weight_files: Callable[[str, list[str]], list[str]] = (
+        lambda component, paths: paths
+    ),
+) -> dict[str, tuple[int, int]] | None:
+    """Count parameters and stored bytes per component without loading weights.
+
+    ``select_vae_weight_files(component, paths)`` is the VAE loader's file
+    selection, on paths relative to the partition root.
+    """
+    try:
+        model_path = os.path.expanduser(model_path)
+        if os.path.isdir(model_path):
+            return _cached_component_sizes(
+                os.path.join(model_path, subfolder or ""), select_vae_weight_files
+            )
+        if os.path.exists(model_path) or envs.SGLANG_USE_MODELSCOPE.get():
+            return None
+        try:
+            # only this partition's index: a cached snapshot that lists other
+            # partitions (MiniMax-H3 Ref2VA beside FL2VA) but lacks them would raise
+            root = snapshot_download(
+                repo_id=model_path,
+                revision=revision,
+                allow_patterns=[posixpath.join(subfolder or "", "model_index.json")],
+                local_files_only=True,
+            )
+            return _cached_component_sizes(
+                os.path.join(root, subfolder or ""), select_vae_weight_files
+            )
+        except (LocalEntryNotFoundError, FileNotFoundError):
+            return _hub_component_sizes(
+                model_path, subfolder, revision, select_vae_weight_files
+            )
+    except Exception as exc:
+        logger.debug("Could not size the checkpoint of %s: %s", model_path, exc)
+        return None
+
+
 def keep_checkpoint_mapped(*, weight_bytes: int, component: str) -> bool:
     """Whether a component's weights should stay on their file mapping.
 
@@ -542,15 +727,18 @@ def keep_checkpoint_mapped(*, weight_bytes: int, component: str) -> bool:
     return True
 
 
+def _unique_safetensors_index(paths: Iterable[str]) -> str | None:
+    candidates = filter_duplicate_precision_variant_safetensors(sorted(paths))
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def _select_safetensors_index_file(model_path: str, preferred_name: str) -> str | None:
     preferred_path = os.path.join(str(model_path), preferred_name)
     if os.path.exists(preferred_path):
         return preferred_path
-
-    candidates = filter_duplicate_precision_variant_safetensors(
-        sorted(glob.glob(os.path.join(str(model_path), "*.safetensors.index.json")))
+    return _unique_safetensors_index(
+        glob.iglob(os.path.join(str(model_path), "*.safetensors.index.json"))
     )
-    return candidates[0] if len(candidates) == 1 else None
 
 
 def _list_safetensors_files(
@@ -689,11 +877,6 @@ class MappedRegions:
 
     def __init__(self) -> None:
         self._maps = _read_process_mappings()
-
-    @property
-    def available(self) -> bool:
-        """False where /proc is absent, in which case nothing is classified."""
-        return self._maps is not None
 
     def holds_pointer(self, pointer: int) -> bool:
         if self._maps is None or pointer == 0:
