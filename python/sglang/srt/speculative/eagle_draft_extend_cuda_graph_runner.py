@@ -149,6 +149,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self.deepep_adapter = DeepEPCudaGraphRunnerAdapter()
 
         self.capture_forward_mode = self.forward_mode
+        self.primts_backend = self._resolve_primts_backend()
         self.capture_hidden_mode = CaptureHiddenMode.LAST
 
         self.capture_bs, _ = get_batch_sizes_to_capture(model_runner)
@@ -348,7 +349,12 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
     def _replay_graph(self, shape_key, forward_batch):
         with self.model_context():
-            return self.backend.replay(shape_key, forward_batch)
+            if self.primts_backend is None:
+                return self.backend.replay(shape_key, forward_batch)
+            else:
+                return self.primts_backend.primts.replay(
+                    self.backend.replay, shape_key, forward_batch
+                )
 
     def _draft_extend_shared_read_ends(self) -> SharedReadEnds:
         shared_read_ends = self._resolve_shared_read_ends(
@@ -378,6 +384,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         return ShapeKey(size=bs, attention_variant=attention_variant)
 
     def can_run_graph(self, forward_batch: ForwardBatch):
+        if (
+            self.primts_backend is not None
+            and not self.primts_backend.primts_graph_pages_representable(forward_batch)
+        ):
+            return False
         # Uniform-width replay invariant: the batch's actual per-request width
         # must match this runner's capture width; anything else falls back to
         # eager. (Unset widths pass: not every path fills the field yet.)

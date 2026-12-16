@@ -104,6 +104,8 @@ class RowUnits(msgspec.Struct, frozen=True, kw_only=True):
 class RequestTable:
     """The rows requests hold, and in each row the ids of the plan's sub-pools."""
 
+    primts_faults: Optional[torch.Tensor] = None
+
     def __init__(
         self,
         *,

@@ -144,6 +144,54 @@ def _configure_rocm_fp8_wo_a_gemm(model_config: Any, download_dir: str | None) -
         logger.info("Disabled ROCm fp8 wo_a GEMM for checkpoint dtype %s", dtype)
 
 
+def _apply_qwen4_primts_prefill_default(server_args, model_config):
+    """PrimTS prefill needs a live indexer width. Respect explicit graph settings."""
+    cfg = resolving_view(server_args)
+    if (
+        cfg.kv_cache_dtype != "fp4_e4m3_block16"
+        or not get_platform().is_cuda
+        or get_platform().device_capability != (10, 3)
+        or cfg.cuda_graph_config.prefill.backend != Backend.BREAKABLE
+        or (Phase.PREFILL, "backend") in server_args._cuda_graph_config_locked
+    ):
+        return
+
+    import torch
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.qsa.config import parse_qsa_profile
+    from sglang.srt.layers.attention.qsa.primts import (
+        is_qwen4_35b,
+        qtoken_api,
+        supports_profile,
+    )
+
+    if (
+        is_qwen4_35b(model_config.hf_text_config)
+        and supports_profile(parse_qsa_profile(model_config.hf_config))
+        and envs.SGLANG_QSA_FP4_PRIMTS.get() is not False
+        and cfg.tp_size
+        == cfg.pp_size
+        == cfg.dp_size
+        == cfg.dcp_size
+        == cfg.attn_cp_size
+        == 1
+        and not cfg.enable_hisparse
+        and cfg.speculative_algorithm in (None, "NEXTN", "EAGLE")
+        and cfg.speculative_num_steps in (None, 1)
+        and model_config.dtype == torch.bfloat16
+        and qtoken_api() is not None
+    ):
+        declare_resolution(
+            server_args,
+            "_handle_model_specific_adjustments",
+            cuda_graph_config=with_phase(
+                cfg.cuda_graph_config, Phase.PREFILL, backend=Backend.DISABLED
+            ),
+        )
+        logger.info("Use eager prefill for Qwen4-35B FP4 PrimTS attention")
+
+
 def handle_model_specific_adjustments(server_args: Any):
     cfg = resolving_view(server_args)
     from sglang.srt.configs.model_config import (
@@ -278,6 +326,9 @@ def handle_model_specific_adjustments(server_args: Any):
     )
     validate_declarations(server_args, model_overrides)
     server_args._resolved_overrides.extend(model_overrides)
+
+    if model_arch == "Qwen4ExpForConditionalGeneration":
+        _apply_qwen4_primts_prefill_default(server_args, model_config)
 
     if model_arch in (
         "KimiLinearForCausalLM",

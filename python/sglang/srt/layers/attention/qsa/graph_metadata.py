@@ -6,8 +6,8 @@ so per-row graph buffers are rebuilt from request lengths and ``req_to_token`` a
 accept-dependent speculative lengths never need the host.
 
 Decode and target verify build row layout and compressed metadata in one kernel.
-Draft extend first builds its variable-length row layout, then derives metadata
-from those rows. Multi-step draft builds metadata for all steps in one launch.
+Small compact draft batches derive request ownership and metadata together.
+Other draft batches stage the variable-length row layout separately.
 The launchers refresh graph buffers on device before replay.
 """
 
@@ -94,9 +94,36 @@ def _qsa_graph_row_metadata_kernel(
     extend_len,
     seq_offset,
     MODE: tl.constexpr,
+    extend_lens_ptr=None,
+    faults_ptr=None,
+    slot_rows: tl.constexpr = 0,
+    slot_columns: tl.constexpr = 0,
+    pool_slots: tl.constexpr = 0,
 ):
     row = tl.program_id(0)
-    if MODE == 0 or MODE == 1:
+    if MODE == 3:
+        # Small draft batches only. Each row finds its owner directly from this
+        # replay's lengths. Empty intervals and graph padding have no owner.
+        request = tl.arange(0, 8)
+        widths = tl.load(extend_lens_ptr + request, request < bs - num_padding, 0).to(
+            tl.int32
+        )
+        ends = tl.cumsum(widths, 0)
+        starts = ends - widths
+        owns = (row >= starts) & (row < ends)
+        real = row < tl.sum(widths, 0)
+        owner = tl.sum(tl.where(owns, request, 0), 0)
+        width = tl.sum(tl.where(owns, widths, 0), 0)
+        start = tl.sum(tl.where(owns, starts, 0), 0)
+        base = tl.load(seq_lens_ptr + owner, real, other=0).to(tl.int32)
+        req = tl.load(req_pool_ptr + owner, real, other=0).to(tl.int64)
+        prefix = tl.maximum(base - width, 0)
+        seq_len = tl.where(real, tl.minimum(prefix + 1 + row - start, base), 1)
+        if tl.program_id(1) == 0:
+            tl.store(row_seq_lens_ptr + row, seq_len)
+            tl.store(row_req_pool_ptr + row, req.to(tl.int32))
+            tl.store(row_prefix_lens_ptr + row, prefix)
+    elif MODE == 0 or MODE == 1:
         req_row = row if MODE == 0 else row // extend_len
         real = req_row < bs - num_padding
         base = tl.load(seq_lens_ptr + req_row, real, other=0).to(tl.int32)
@@ -114,10 +141,27 @@ def _qsa_graph_row_metadata_kernel(
     else:
         seq_len = tl.load(row_seq_lens_ptr + row).to(tl.int32)
         req = tl.load(row_req_pool_ptr + row).to(tl.int64)
+    if faults_ptr is not None:
+        # Compact replay validates selected tokens in the attention graph.
+        # Its indexer runs first, so keep invalid addresses on the sink row.
+        bad = (req < 0) | (req >= slot_rows) | (seq_len < 1) | (seq_len > slot_columns)
+        if bad & (tl.program_id(1) == 0):
+            tl.atomic_or(
+                faults_ptr + tl.where((req > 0) & (req < slot_rows), req, 0), 1
+            )
+            tl.store(row_req_pool_ptr + row, 0)
+            tl.store(row_seq_lens_ptr + row, 1)
+            tl.store(row_prefix_lens_ptr + row, 0)
+        req = tl.where(bad, 0, req)
+        seq_len = tl.where(bad, 1, seq_len)
     token_row = req * req_to_token_row_stride
     if tl.program_id(1) == 0:
         current = tl.maximum(seq_len - 1, 0)
         last_loc = tl.load(req_to_token_ptr + token_row + current).to(tl.int32)
+        if faults_ptr is not None:
+            if (req != 0) & ((last_loc < FULL_PAGE) | (last_loc >= pool_slots)):
+                tl.atomic_or(faults_ptr + req, 1)
+                last_loc = 0
 
         compressed = seq_len // RATIO
         tl.store(compressed_lens_ptr + row, compressed)
@@ -144,7 +188,16 @@ def _qsa_graph_row_metadata_kernel(
     row_width_pages = req_to_token_row_stride // FULL_PAGE
     idx = tl.program_id(1) * PAGE_BLOCK + offs
     valid = idx < tl.minimum(max_pages, row_width_pages)
+    if faults_ptr is not None:
+        valid = (idx < max_pages) & (idx * FULL_PAGE < slot_columns)
     loc = tl.load(req_to_token_ptr + token_row + idx * FULL_PAGE, mask=valid, other=0)
+    if faults_ptr is not None:
+        visible = valid & (idx * FULL_PAGE < seq_len) & (req != 0)
+        invalid = (loc < FULL_PAGE) | (loc >= pool_slots)
+        if tl.max((visible & invalid).to(tl.int32), 0) != 0:
+            tl.atomic_or(faults_ptr + req, 1)
+        loc = tl.where(invalid, 0, loc)
+        valid = idx < max_pages
     tl.store(table_row + idx, tl.maximum(loc // FULL_PAGE, 0), mask=valid)
 
 
@@ -170,6 +223,8 @@ def launch_graph_metadata(
     req_to_token,
     pool,
     seq_offset=0,
+    combine_rows=False,
+    primts_faults=None,
 ) -> None:
 
     indexer = metadata.indexer_metadata
@@ -178,7 +233,16 @@ def launch_graph_metadata(
     row_req_pool = metadata.row_req_pool_indices
     row_prefix_lens = indexer.graph_prefix_lengths
 
-    if mode == 2:
+    fused = (
+        combine_rows
+        and mode == 2
+        and 0 < bs <= 8
+        and 0 < num_rows <= 16
+        and extend_lens is not None
+        and extend_lens.is_contiguous()
+        and extend_lens.numel() >= bs
+    )
+    if mode == 2 and not fused:
         _qsa_graph_layout_kernel[(bs + 1,)](
             seq_lens,
             req_pool_indices,
@@ -218,7 +282,14 @@ def launch_graph_metadata(
         num_padding=num_padding,
         extend_len=extend_len,
         seq_offset=seq_offset,
-        MODE=mode,
+        MODE=3 if fused else mode,
+        extend_lens_ptr=extend_lens if fused else None,
+        faults_ptr=primts_faults,
+        slot_rows=req_to_token.shape[0] if primts_faults is not None else 0,
+        slot_columns=req_to_token.shape[1] if primts_faults is not None else 0,
+        pool_slots=(
+            pool.full_kv_pool.k_buffer[0].shape[0] if primts_faults is not None else 0
+        ),
         num_warps=1,
     )
 

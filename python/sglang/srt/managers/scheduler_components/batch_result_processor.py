@@ -1127,6 +1127,21 @@ class SchedulerBatchResultProcessor:
                 accept_lens = result.accept_lens_cpu = result.accept_lens.tolist()
                 stride = _get_speculative_output_stride(result)
             for i, req in enumerate(batch.reqs):
+                if accept_lens[i] < 0 and result.primts_copy_lens is not None:
+                    # Consume after the existing copy_done fence. Keep the true
+                    # accepted count for allocator settlement, withhold bad tokens.
+                    accept_lens[i] = -accept_lens[i] - 1
+                    result.accept_lens[i] = accept_lens[i]
+                    if still_in_batch_rows[i]:
+                        req.request_finish(
+                            FINISH_ABORT(
+                                "Invalid FP4 KV mapping during QSA attention",
+                                HTTPStatus.INTERNAL_SERVER_ERROR,
+                                "InternalServerError",
+                            )
+                        )
+                    output_ids.append([])
+                    continue
                 run = next_token_ids[i * stride : i * stride + accept_lens[i]]
                 # The beam coordinator commits a beam row's tokens.
                 if (

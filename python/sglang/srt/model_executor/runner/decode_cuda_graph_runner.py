@@ -271,6 +271,21 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     ``_init_replay_attn_metadata`` and ``_process_output_after_replay``.
     """
 
+    primts_backend = None
+
+    def _resolve_primts_backend(self):
+        # Bind once for the captured mode, outside graph admission and replay.
+        if self.model_runner.kv_cache_dtype_str != "fp4_e4m3_block16":
+            return None
+        from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+            QwenSparseAttnBackend,
+        )
+
+        backend = self.attn_backend.resolve(self.capture_forward_mode)
+        if isinstance(backend, QwenSparseAttnBackend) and backend.primts is not None:
+            return backend
+        return None
+
     _restage_skip = False
     _staged_inputs = None
     # Unlimited-OCR v2 decode input/output relay; None for every other model.
@@ -393,6 +408,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         elif self.is_dllm:
             self.capture_forward_mode = ForwardMode.DLLM_EXTEND
 
+        self.primts_backend = self._resolve_primts_backend()
         self.dllm_attention = self.attn_backend.dllm_attention
         self.attention_graph_variants: Optional[AttentionGraphVariants] = (
             self.dllm_attention.graph_variants(self.captured_req_width)
@@ -937,6 +953,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def can_run_graph(self, forward_batch: ForwardBatch):
+        if (
+            self.primts_backend is not None
+            and not self.primts_backend.primts_graph_pages_representable(forward_batch)
+        ):
+            return False
         if not megakernel_can_run_graph(self.model_runner.model, forward_batch):
             return False
         # Disable for token embedding overrides (dynamic per-request)
@@ -2122,7 +2143,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
-            output = self.backend.replay(self._replay_graph_key, forward_batch)
+            if self.primts_backend is None:
+                output = self.backend.replay(self._replay_graph_key, forward_batch)
+            else:
+                output = self.primts_backend.primts.replay(
+                    self.backend.replay, self._replay_graph_key, forward_batch
+                )
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
                 self._publish_read_done(in_graph=True)

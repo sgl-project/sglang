@@ -207,6 +207,10 @@ class GenerationBatchResult:
     # The optional fourth item is the prepared draft-extend layout.
     prepared_draft_extend_inputs: Optional[tuple] = None
 
+    # A private, signed host-copy payload for checked compact QSA. The live
+    # acceptance lengths and the next speculative batch keep their original values.
+    primts_copy_lens: Optional[torch.Tensor] = None
+
     # Refs the worker wants scheduler to keep alive for the same 2-iter window
     # as batch_record_buf. Used for cross-stream tensor lifetime (e.g. a spec
     # V2 verify ForwardBatch whose tensors must outlive mid-iter SB rebinds).
@@ -270,7 +274,10 @@ class GenerationBatchResult:
         self.next_token_ids = _async_d2h(self.next_token_ids)
 
         if self.accept_lens is not None:
-            self.accept_lens = _async_d2h(self.accept_lens)
+            copy_lens = self.primts_copy_lens
+            self.accept_lens = _async_d2h(
+                self.accept_lens if copy_lens is None else copy_lens
+            )
 
         if self.block_accept_lens is not None:
             self.block_accept_lens = _async_d2h(self.block_accept_lens)
