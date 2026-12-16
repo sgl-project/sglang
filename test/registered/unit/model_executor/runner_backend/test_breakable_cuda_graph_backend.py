@@ -35,28 +35,19 @@ class _FakeSegmentCapture:
 
 
 def _make_backend():
-    # Skip __init__, which touches the device.
-    backend = BreakableCudaGraphBackend.__new__(BreakableCudaGraphBackend)
-    backend._cuda_graph_runner = SimpleNamespace(
+    cuda_graph_runner = SimpleNamespace(
+        model_runner=SimpleNamespace(),
+        device_module=SimpleNamespace(synchronize=mock.Mock()),
         cuda_graph_output_capacity_rows=lambda output: None,
         cuda_graph_output_rows=lambda output: None,
     )
-    backend._graphs = {}
-    backend._outputs = {}
-    backend._capture_inputs = {}
-    backend._pool = None
-    backend._capture_stream = None
-    backend._device_module = SimpleNamespace(synchronize=mock.Mock())
-    backend._tp_group = SimpleNamespace(barrier=mock.Mock())
-    backend._debug_eager = False
-    backend._hicache_graph_events = None
-    backend.deduped_cuda_graph = None
-    backend._segment_capture = None
-    backend._shared_output_buffer = None
-    backend._precarve = SimpleNamespace(
-        measure=contextlib.nullcontext, mint=mock.Mock()
-    )
-    return backend
+    parallel = SimpleNamespace(tp_group=SimpleNamespace(barrier=mock.Mock()))
+    precarve = SimpleNamespace(measure=contextlib.nullcontext, mint=mock.Mock())
+    with (
+        mock.patch.object(backend_module, "get_parallel", return_value=parallel),
+        mock.patch.object(backend_module, "GraphPoolPrecarve", return_value=precarve),
+    ):
+        return BreakableCudaGraphBackend(cuda_graph_runner)
 
 
 class TestBreakableCaptureOneFoundry(CustomTestCase):
