@@ -35,13 +35,18 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     KDAPrefillTrackRows,
     build_track_rows,
 )
-from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import FlyDSLGDNKernel
+from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import (
+    FlyDSLGDNKernel,
+    create_flydsl_gdn_kernel,
+)
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
+    ArenaVerifyIndices,
     PoolStaging,
+    arena_verify_indices,
     stage_pool_states,
     unstage_pool_states,
 )
@@ -55,6 +60,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
+from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -355,6 +361,7 @@ class GDNKernelDispatcher:
         verify_backend: LinearAttnKernelBackend,
         *,
         round_beta_to_input_dtype: bool = False,
+        ssm_state_dtype: Optional[torch.dtype] = None,
     ):
         """Build the resolved kernels, rejecting one this device cannot run."""
         triton_kernel = TritonGDNKernel(
@@ -440,7 +447,7 @@ class GDNKernelDispatcher:
                     "The FlyDSL GDN prefill backend requires AMD gfx95 and "
                     "SGLANG_USE_AITER=1"
                 )
-            self.extend_kernel = FlyDSLGDNKernel()
+            self.extend_kernel = create_flydsl_gdn_kernel(ssm_state_dtype)
         elif prefill_backend.is_helion():
             raise ValueError(
                 "The Helion linear-attention backend supports KDA only, not GDN."
@@ -649,6 +656,53 @@ class GDNKernelDispatcher:
 class GDNAttnBackend(MambaAttnBackendBase):
     """Attention backend for GDN (Gated Delta Network) linear attention."""
 
+    supports_request_scratch: bool = True
+    # TritonGDNKernel binds the XPU kernels on XPU.
+    request_scratch_refused_on_xpu: bool = True
+
+    def _arena_verify_indices(
+        self,
+        layer_id: int,
+        cache_indices: torch.Tensor,
+        scratch_rows: torch.Tensor,
+        draft_token_num: int,
+    ) -> Optional[ArenaVerifyIndices]:
+        """This layer's slots for FlashInfer verify through the arena view, from
+        one build per forward that every layer shares (None off that path)."""
+        if not (
+            self.kernel_dispatcher.verify_kernel_is_flashinfer
+            and self.state_pool.verify_scratch_by_request_unit
+        ):
+            return None
+        metadata = self.forward_metadata
+        state = self.state_layer(layer_id)
+        if metadata.arena_verify_indices is None:
+            cache = state.view.mamba_cache
+            batch_size = metadata.query_start_loc.shape[0] - 1
+            metadata.arena_verify_indices = arena_verify_indices(
+                cache.temporal,
+                cache.intermediate_ssm,
+                cache_indices[:batch_size],
+                scratch_rows[:batch_size],
+                draft_token_num,
+                ADDRESS_GRANULE_BYTES,
+            )
+        return metadata.arena_verify_indices.layer(state.view_layer_id)
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        # Warmup and capture share one metadata object: drop the previous run's
+        # build so the capture records its own.
+        super().init_forward_metadata_in_graph(forward_batch)
+        if self.forward_metadata is not None:
+            self.forward_metadata.arena_verify_indices = None
+
+    def request_scratch_verify_kernels(self) -> dict:
+        dispatcher = self.kernel_dispatcher
+        return {
+            "verify": dispatcher.verify_kernel,
+            "tree verify": dispatcher.tree_verify_kernel,
+        }
+
     needs_cpu_seq_lens: bool = False
     supports_mis: bool = True
     requires_contiguous_prefill_state: bool = True
@@ -675,6 +729,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             backends.prefill,
             backends.verify,
             round_beta_to_input_dtype=self._round_beta_to_input_dtype,
+            ssm_state_dtype=self.state_pool.mamba_cache.temporal.dtype,
         )
 
     def __init__(self, model_runner: ModelRunner):
@@ -948,9 +1003,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.mis_metadata = None
         self.kernel_prefill_metadata = None
         extend_kernel = self.kernel_dispatcher.extend_kernel
+        # DP-attention padding can label a decode batch as extend; the linear
+        # layers dispatch on the logical mode, so build no schedule for it.
         if (
             isinstance(extend_kernel, FlyDSLGDNKernel)
-            and forward_batch.forward_mode.is_extend()
+            and forward_batch.logical_forward_mode.is_extend()
             and not forward_batch.forward_mode.is_target_verify()
             and not forward_batch.forward_mode.is_mixed()
             and not forward_batch.eager_mixed_as_extend
@@ -1295,7 +1352,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 replayssm_write_pos=replayssm_write_pos,
                 replayssm_force_flush=replayssm_force_flush,
             )
-            self._track_mamba_state_decode(
+            self.track_mamba_state_decode(
                 forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
             )
             return (core_attn_out, z) if return_z else core_attn_out
@@ -1324,7 +1381,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             query_start_loc=query_start_loc,
         )
 
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
         )
 
@@ -1724,6 +1781,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     cache_steps=forward_batch.spec_info.draft_token_num,
                     retrieve_parent_token=retrieve_parent_token,
                     stable_rows=pp_spec_stable_rows_enabled(),
+                    # Scratch in request entries shares the arena with the
+                    # committed states; FlashInfer reaches both in place.
+                    arena_scratch_rows=mamba_pool.verify_scratch_by_request_unit,
+                    arena_indices=self._arena_verify_indices(
+                        layer.layer_id,
+                        cache_indices,
+                        intermediate_state_indices,
+                        forward_batch.spec_info.draft_token_num,
+                    ),
                     u_states_buffer=u_tuple_cache,
                     k_states_buffer=k_tuple_cache,
                     g_states_buffer=g_tuple_cache,

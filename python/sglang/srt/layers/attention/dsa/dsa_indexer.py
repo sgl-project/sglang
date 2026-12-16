@@ -343,6 +343,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     _hist_topk = None
     fp4_index_k = False
     rocm_nope_prologue = None
+    # gfx950 prefill top-k without the logits matrix (filter_topk_usable)
+    _filter_topk = False
     # One measured budget per device for the process lifetime.
     _mqa_logits_budget_bytes: Dict[int, int] = {}
 
@@ -847,17 +849,17 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         return weights.unsqueeze(-1) * q_scale * self.softmax_scale
 
     def _apply_ssmax_to_head_gates(
-        self, weights_raw: torch.Tensor, positions: torch.Tensor
+        self,
+        weights_raw: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         # SSMax scales each query head by log(pos + 1) * s + b. The factor must be
         # positive (checked at load): relu(c * q.k) = c * relu(q.k) moves it onto the gate.
         if self.ssmax_scaling_s is None:
             return weights_raw
-        factor = (
-            torch.log1p(positions.to(torch.float32)).unsqueeze(-1)
-            * self.ssmax_scaling_s
-            + self.ssmax_scaling_b
-        )
+        log1p_pos = forward_batch.get_ssmax_log1p_positions(positions)
+        factor = log1p_pos.unsqueeze(-1) * self.ssmax_scaling_s + self.ssmax_scaling_b
         return (weights_raw.to(torch.float32) * factor).to(weights_raw.dtype)
 
     def _fused_k_weights(
@@ -1230,7 +1232,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self._update_rope_guarded(query[..., : self.rope_head_dim], q_rope)
             self._update_rope_guarded(key[..., : self.rope_head_dim], k_rope)
         if weights_raw is not None:
-            weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
+            weights_raw = self._apply_ssmax_to_head_gates(
+                weights_raw, positions, forward_batch
+            )
 
         if enable_dual_stream:
             current_stream = torch.cuda.current_stream()
@@ -1396,7 +1400,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if num_tokens is not None:
                 key = key[:num_tokens]
                 weights_raw = weights_raw[:num_tokens]
-            weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
+            weights_raw = self._apply_ssmax_to_head_gates(
+                weights_raw, positions, forward_batch
+            )
             self._fused_k_prepare_and_store(
                 key,
                 positions,
@@ -1421,7 +1427,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if num_tokens is not None:
             key = key[:num_tokens]
             weights_raw = weights_raw[:num_tokens]
-        weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
+        weights_raw = self._apply_ssmax_to_head_gates(
+            weights_raw, positions, forward_batch
+        )
 
         # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):
@@ -2243,9 +2251,30 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             dst_base = row_lo
 
+        filter_topk = (
+            _is_gfx95_supported
+            and global_topk_offset is not None
+            and dst.is_contiguous()
+            and dsa_indexer_hip.filter_topk_usable(
+                self, metadata, forward_batch, row_hi - row_lo, k_offset
+            )
+        )
+        if filter_topk and need_chunk:
+            max_rows = dsa_indexer_hip.filter_topk_max_rows(
+                int(logits_budget_bytes), kv_fp8[0].shape[0], row_hi - row_lo
+            )
         start = row_lo
         while start < row_hi:
             end = min(start + max_rows, row_hi)
+
+            if filter_topk:
+                dsa_indexer_hip.filter_topk(
+                    self, q_fp8[start:end], weights[start:end], kv_fp8,
+                    ks[start:end], ke[start:end], global_topk_offset[start:end],
+                    dst[start - dst_base : end - dst_base],
+                )  # fmt: skip
+                start = end
+                continue
 
             with self._with_real_sm_count():
                 if _is_gfx95_supported:
