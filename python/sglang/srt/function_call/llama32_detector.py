@@ -1,6 +1,5 @@
 import json
 import logging
-import re
 from typing import List
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -112,17 +111,88 @@ class Llama32Detector(BaseFormatDetector):
             normal_text=normal_text + trailing_text, calls=calls
         )
 
+    @staticmethod
+    def _normalize_python_dict_fragment(text: str) -> str:
+        """Convert Python-dict syntax (single-quoted strings, True/False/None) to JSON.
+
+        Works on both complete and partial streaming buffers while preserving double-quoted
+        JSON strings verbatim.
+        """
+        out: List[str] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                # Preserve double-quoted JSON strings verbatim
+                out.append(ch)
+                i += 1
+                while i < n:
+                    c = text[i]
+                    out.append(c)
+                    i += 1
+                    if c == "\\" and i < n:
+                        out.append(text[i])
+                        i += 1
+                    elif c == '"':
+                        break
+            elif ch == "'":
+                # Convert single-quoted Python string to double-quoted JSON string
+                out.append('"')
+                i += 1
+                while i < n:
+                    c = text[i]
+                    if c == "\\" and i + 1 < n:
+                        nxt = text[i + 1]
+                        if nxt == "'":
+                            out.append("'")
+                        else:
+                            out.append("\\")
+                            out.append(nxt)
+                        i += 2
+                    elif c == '"':
+                        out.append('\\"')
+                        i += 1
+                    elif c == "'":
+                        out.append('"')
+                        i += 1
+                        break
+                    else:
+                        out.append(c)
+                        i += 1
+            elif ch.isalpha() or ch == "_":
+                start = i
+                while i < n and (text[i].isalnum() or text[i] == "_"):
+                    i += 1
+                ident = text[start:i]
+                if ident == "True":
+                    out.append("true")
+                elif ident == "False":
+                    out.append("false")
+                elif ident == "None":
+                    out.append("null")
+                else:
+                    out.append(ident)
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+
     def parse_streaming_increment(
         self, new_text: str, tools: List[Tool]
     ) -> StreamingParseResult:
         """Override to handle Python dict format in streaming."""
         # First try with converted Python dict
         self._buffer += new_text
-        converted_buffer = self._buffer
-
-        # Convert Python dict syntax to JSON
-        converted_buffer = re.sub(r"'([^']*)':", r'"\1":', converted_buffer)
-        converted_buffer = re.sub(r":\s*'([^']*)'", r': "\1"', converted_buffer)
+        if "<|python_tag|>" in self._buffer:
+            prefix, rest = self._buffer.split("<|python_tag|>", maxsplit=1)
+            converted_buffer = (
+                prefix + "<|python_tag|>" + self._normalize_python_dict_fragment(rest)
+            )
+        elif self._buffer.lstrip().startswith("{"):
+            converted_buffer = self._normalize_python_dict_fragment(self._buffer)
+        else:
+            converted_buffer = self._buffer
 
         # Temporarily replace buffer for parsing
         original_buffer = self._buffer
