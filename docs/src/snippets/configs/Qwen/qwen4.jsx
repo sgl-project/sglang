@@ -82,7 +82,7 @@ export const config = {
     "35b-a3b|bf16":  "Qwen/Qwen4-35B-A3B",
     "35b-a3b|fp8":   "Qwen/Qwen4-35B-A3B-FP8",
     "35b-a3b|nvfp4": "RadixArk/Qwen4-35B-A3B-NVFP4",
-    "35b-a3b|nvfp4-nvda": "nvidia/Qwen4-35B-NVFP4",
+    "35b-a3b|nvfp4-nvda": "nvidia/Qwen4-35B-A3B-NVFP4",
   },
 
   placeholders: {
@@ -691,13 +691,13 @@ export const config = {
         "--port {{PORT}}",
       ],
     },
-    // gb300: nvidia/Qwen4-35B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
-    // the RadixArk export) on the RadixArk NVFP4 flags above. Verification in progress.
+    // gb300: nvidia/Qwen4-35B-A3B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
+    // the RadixArk export) on the RadixArk NVFP4 flags above. MTP and None measured on
+    // nightly 930922d (sgl-eval GSM8K 200: 98.00% each); DFlash2 in progress.
     {
       match: { hw: "gb300", variant: "35b-a3b", quant: "nvfp4-nvda", strategy: "mtp" },
       nnodes: 1,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -720,8 +720,7 @@ export const config = {
     {
       match: { hw: "gb300", variant: "35b-a3b", quant: "nvfp4-nvda", strategy: "none" },
       nnodes: 1,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -833,7 +832,7 @@ export const config = {
         "--port {{PORT}}",
       ],
     },
-    // b300: nvidia/Qwen4-35B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
+    // b300: nvidia/Qwen4-35B-A3B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
     // the RadixArk export) on the RadixArk NVFP4 flags above. Verification in progress.
     {
       match: { hw: "b300", variant: "35b-a3b", quant: "nvfp4-nvda", strategy: "mtp" },
@@ -978,7 +977,7 @@ export const config = {
         "--port {{PORT}}",
       ],
     },
-    // b200: nvidia/Qwen4-35B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
+    // b200: nvidia/Qwen4-35B-A3B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
     // the RadixArk export) on the RadixArk NVFP4 flags above. Verification in progress.
     {
       match: { hw: "b200", variant: "35b-a3b", quant: "nvfp4-nvda", strategy: "mtp" },
@@ -1377,7 +1376,7 @@ export const config = {
         "--port {{PORT}}",
       ],
     },
-    // rtxpro6000: nvidia/Qwen4-35B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
+    // rtxpro6000: nvidia/Qwen4-35B-A3B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
     // the RadixArk export) on the RadixArk NVFP4 flags above. Verification in progress.
     {
       match: { hw: "rtxpro6000", variant: "35b-a3b", quant: "nvfp4-nvda", strategy: "mtp" },
@@ -1588,7 +1587,7 @@ export const config = {
         "--port {{PORT}}",
       ],
     },
-    // rtx5090: nvidia/Qwen4-35B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
+    // rtx5090: nvidia/Qwen4-35B-A3B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
     // the RadixArk export) on the RadixArk NVFP4 flags above. Verification in progress.
     {
       match: { hw: "rtx5090", variant: "35b-a3b", quant: "nvfp4-nvda", strategy: "mtp" },
@@ -1682,7 +1681,7 @@ export const config = {
         "--port {{PORT}}",
       ],
     },
-    // gpu-16gb: nvidia/Qwen4-35B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
+    // gpu-16gb: nvidia/Qwen4-35B-A3B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
     // the RadixArk export) on the RadixArk NVFP4 flags above. Verification in progress.
     {
       match: { hw: "gpu-16gb", variant: "35b-a3b", quant: "nvfp4-nvda", strategy: "mtp" },
@@ -1916,7 +1915,7 @@ export const config = {
         "--port {{PORT}}",
       ],
     },
-    // dgx-spark: nvidia/Qwen4-35B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
+    // dgx-spark: nvidia/Qwen4-35B-A3B-NVFP4 (NVIDIA ModelOpt export, same tensor layout as
     // the RadixArk export) on the RadixArk NVFP4 flags above. Verification in progress.
     {
       match: { hw: "dgx-spark", variant: "35b-a3b", quant: "nvfp4-nvda", strategy: "mtp" },
