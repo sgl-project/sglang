@@ -393,6 +393,24 @@ def test_the_adapter_keeps_dense_projections_per_member():
     )
 
 
+@pytest.mark.parametrize("gate_first", [True, False])
+def test_non_gated_expert_gate_with_empty_up_placeholder_loads(gate_first):
+    """A non-gated expert adapter shipping gate_proj plus a numel-zero up_proj
+    placeholder loads gate_proj as gate_up_proj, whichever key comes first."""
+    adapter = LoRAAdapter.__new__(LoRAAdapter)
+    object.__setattr__(adapter, "_moe_is_gated_by_layer", {0: False})
+    gate = f"{_PREFIX}mlp.experts.0.gate_proj.lora_A.weight"
+    up = f"{_PREFIX}mlp.experts.0.up_proj.lora_A.weight"
+    gate_weight = torch.randn(_RANK, _HIDDEN)
+    weights = {gate: gate_weight, up: torch.empty(0)}
+
+    names = [gate, up] if gate_first else [up, gate]
+    adapter.normalize_gate_up_proj(names, weights)
+
+    assert list(weights) == [f"{_PREFIX}mlp.experts.0.gate_up_proj.lora_A.weight"]
+    assert torch.equal(next(iter(weights.values())), gate_weight)
+
+
 if __name__ == "__main__":
     import sys
 
