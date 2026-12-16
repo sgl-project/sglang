@@ -2710,7 +2710,6 @@ class TritonAttnBackend(AttentionBackend):
 
         if _is_hip and _hip.takes_split_decode(
             self,
-            q=q,
             layer=layer,
             forward_batch=forward_batch,
             rel_bias=rel_bias,

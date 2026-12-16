@@ -1,6 +1,6 @@
 """When Inkling2's gated decode takes the ROCm split-KV kernel: the init-time
-thresholds (model, architecture, determinism, DCP, KV dtype) and the per-call rule
-(gated decode only, per-layer-type batch threshold)."""
+switch (model, architecture, determinism, DCP, KV dtype) and the per-call rule
+(gated decode only, at every batch size)."""
 
 from types import SimpleNamespace
 
@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from sglang.srt.layers.attention.triton_backend_hip import (
-    split_decode_min_bs,
+    should_use_split_decode,
     takes_split_decode,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -16,7 +16,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
-def _min_bs(**overrides):
+def _enabled(**overrides):
     args = dict(
         is_inkling2=True,
         is_gfx95=True,
@@ -24,33 +24,33 @@ def _min_bs(**overrides):
         dcp_size=1,
         kv_cache_dtype=torch.bfloat16,
     )
-    return split_decode_min_bs(**(args | overrides))
+    return should_use_split_decode(**(args | overrides))
 
 
-def test_split_decode_thresholds():
-    """Every batch on global and window layers (the gfx950 serving A/B), and never
-    where the kernel was not tuned or cannot read the cache."""
-    assert _min_bs() == (1, 1)
-    assert _min_bs(kv_cache_dtype=torch.float16) == (1, 1)
-    assert _min_bs(is_inkling2=False) is None
-    assert _min_bs(is_gfx95=False) is None
-    assert _min_bs(deterministic=True) is None
-    assert _min_bs(dcp_size=2) is None
+def test_should_use_split_decode():
+    """On for 16-bit caches, and never where the kernel was not tuned or cannot read
+    the cache."""
+    assert _enabled() is True
+    assert _enabled(kv_cache_dtype=torch.float16) is True
+    assert _enabled(is_inkling2=False) is False
+    assert _enabled(is_gfx95=False) is False
+    assert _enabled(deterministic=True) is False
+    assert _enabled(dcp_size=2) is False
     # no K / V descale in the kernel: an FP8 cache keeps decode_attention_fwd
-    assert _min_bs(kv_cache_dtype=torch.float8_e4m3fn) is None
-    assert _min_bs(kv_cache_dtype=torch.float8_e5m2) is None
+    assert _enabled(kv_cache_dtype=torch.float8_e4m3fn) is False
+    assert _enabled(kv_cache_dtype=torch.float8_e5m2) is False
 
 
 @pytest.mark.parametrize("window", [None, -1, 512])
 def test_takes_split_decode(window):
-    """Only gated decode (relative bias, gate + sink, no LSE, sinks or soft-cap) from
-    the layer type's threshold up; the gate off disables it everywhere."""
+    """Only gated decode (relative bias, gate + sink, no LSE, sinks or soft-cap), on
+    every layer type and with no batch-size input; the switch off disables it
+    everywhere."""
     decode = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: True))
     extend = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: False))
     layer = SimpleNamespace(k_scale=None, sliding_window_size=window)
-    threshold = 64 if window == 512 else 16
 
-    def takes(bs, min_bs=(16, 64), fb=decode, rel_bias=object(), **kw):
+    def takes(enabled=True, fb=decode, rel_bias=object(), **kw):
         args = (
             dict(
                 gate_sink=(object(), object()),
@@ -61,22 +61,26 @@ def test_takes_split_decode(window):
             | kw
         )
         return takes_split_decode(
-            SimpleNamespace(split_decode_min_bs=min_bs),
-            q=torch.empty(bs, 1),
+            SimpleNamespace(use_split_decode=enabled),
             layer=layer,
             forward_batch=fb,
             rel_bias=rel_bias,
             **args,
         )
 
-    assert takes(threshold) and takes(128)
-    assert not takes(threshold - 1)
-    assert not takes(128, min_bs=None)
-    assert not takes(128, fb=extend)
-    assert not takes(128, rel_bias=None)
-    assert not takes(128, gate_sink=None)
-    assert not takes(128, return_lse=True)
-    assert not takes(128, sinks=object())
-    assert not takes(128, logits_soft_cap=30.0)
+    assert takes()
+    assert not takes(enabled=False)
+    assert not takes(fb=extend)
+    assert not takes(rel_bias=None)
+    assert not takes(gate_sink=None)
+    assert not takes(return_lse=True)
+    assert not takes(sinks=object())
+    assert not takes(logits_soft_cap=30.0)
     layer.k_scale = 1.0
-    assert not takes(128)
+    assert not takes()
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))

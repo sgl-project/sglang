@@ -24,28 +24,22 @@ from sglang.srt.utils import is_gfx95_supported
 
 _DECODE_SPLIT_MIN_TOKENS = 32
 _DECODE_SPLIT_MAX = 128
-# Requests from which Inkling2's gated decode takes the split-KV kernel, as (global
-# layers, window layers): every batch. Per-call timing on MI350X favours the kernel
-# at every batch (window layers at 1 request: a tie), and a serving A/B on MI355X
-# from 4 to 64 requests gained or stayed within noise.
-_SPLIT_DECODE_MIN_BS = (1, 1)
 
 
-def split_decode_min_bs(
+def should_use_split_decode(
     *, is_inkling2, is_gfx95, deterministic, dcp_size, kv_cache_dtype
-):
-    """(global, window) batch thresholds of the split-KV decode, or None: tuned on
+) -> bool:
+    """Whether Inkling2's gated decode takes the split-KV kernel, on global and window
+    layers at every batch size: per-call timing on gfx950 favours it or ties. Tuned on
     gfx950 only; it reads 16-bit keys without scales; deterministic mode and decode
     context parallelism keep decode_attention_fwd."""
-    if (
+    return (
         is_inkling2
         and is_gfx95
         and not deterministic
         and dcp_size == 1
         and kv_cache_dtype in (torch.bfloat16, torch.float16)
-    ):
-        return _SPLIT_DECODE_MIN_BS
-    return None
+    )
 
 
 def _windows_every_layer(hf_config) -> bool:
@@ -126,7 +120,7 @@ def init_inkling2_state(backend, model_runner, max_bs) -> None:
         # KV splits of 32 keys, up to 128 per request (swept on MI350X)
         backend.decode_split_min_tokens = _DECODE_SPLIT_MIN_TOKENS
         backend.max_kv_splits = max(backend.max_kv_splits, _DECODE_SPLIT_MAX)
-    backend.split_decode_min_bs = split_decode_min_bs(
+    backend.use_split_decode = should_use_split_decode(
         is_inkling2=arch.startswith(INKLING2_ARCHS),
         is_gfx95=is_gfx95_supported(),
         deterministic=backend.enable_deterministic,
@@ -359,7 +353,6 @@ def _fill_full_cg_extend_window_out_cache_loc(backend, forward_batch, name, in_c
 def takes_split_decode(
     backend,
     *,
-    q,
     layer,
     forward_batch,
     rel_bias,
@@ -369,12 +362,11 @@ def takes_split_decode(
     sinks,
 ):
     """Whether forward_decode takes forward_split_decode: Inkling2 decode (one query
-    per request, relative bias, gate + sink epilogue) from split_decode_min_bs up.
-    decode_attention_fwd stays for batches below it, for logits soft-capping,
-    attention sinks without the gate, LSE outputs and scaled KV."""
-    if backend.split_decode_min_bs is None:
+    per request, relative bias, gate + sink epilogue) where use_split_decode holds.
+    decode_attention_fwd stays for logits soft-capping, attention sinks without the
+    gate, LSE outputs and scaled KV."""
+    if not backend.use_split_decode:
         return False
-    is_window = layer.sliding_window_size is not None and layer.sliding_window_size > -1
     return (
         rel_bias is not None
         and gate_sink is not None
@@ -383,7 +375,6 @@ def takes_split_decode(
         and not logits_soft_cap
         and layer.k_scale is None
         and forward_batch.forward_mode.is_decode()
-        and q.shape[0] >= backend.split_decode_min_bs[int(is_window)]
     )
 
 

@@ -12,8 +12,8 @@ its split s (block_n keys each), with the query heads of the KV head as rows (pa
 to a power of two, at least 16 rows for the MFMA tile). A second launch merges
 the FP32 partials and applies Inkling2's gate and sink:
 o * sigmoid(gate) * sigmoid(lse - sink). Timed per call on MI350X (CUDA graph
-replay) it is ahead of decode_attention_fwd at every batch, ~2-4x from 64 requests;
-the backend's batch thresholds are a serving choice (triton_backend_hip).
+replay) it is ahead of decode_attention_fwd at every batch or level with it (window
+layers at 1 request), ~2-4x from 64 requests.
 """
 
 import torch
