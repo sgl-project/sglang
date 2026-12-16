@@ -3294,7 +3294,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     and await request.is_disconnected()
                 ):
                     # Abort the request for disconnected requests (non-streaming, waiting queue)
-                    self.abort_request(obj.rid)
+                    self.abort_request(obj.rid, exact_match=True)
                     # Use exception to kill the whole call stack and asyncio task
                     raise ValueError(
                         f"Request is disconnected from the client side (type 1). Abort request {obj.rid=}"
@@ -3388,7 +3388,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 next_disconnect_poll = now + _REQUEST_STATE_WAIT_TIMEOUT
                 if await request.is_disconnected():
                     # Abort the request for disconnected requests (running)
-                    self.abort_request(obj.rid)
+                    self.abort_request(obj.rid, exact_match=True)
                     # Use exception to kill the whole call stack and asyncio task
                     raise ValueError(
                         f"Request is disconnected from the client side (type 3). Abort request {obj.rid=}"
@@ -3624,12 +3624,17 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 return_exceptions=True,
             )
 
-    def abort_request(self, rid: str = "", abort_all: bool = False):
+    def abort_request(
+        self, rid: str = "", abort_all: bool = False, *, exact_match: bool = False
+    ):
         # Empty rid would startswith-match every request on the scheduler.
         if not abort_all and not rid:
             logger.warning("Ignore abort_request with empty rid and abort_all=False")
             return
         state = None if abort_all else self.rid_to_state.get(rid)
+        if exact_match and not abort_all and state is None:
+            # A late cleanup must never queue an abort for a future request.
+            return
         if not abort_all:
             if state is not None:
                 if state.abort_sent:
@@ -3643,6 +3648,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             rid=rid,
             abort_all=abort_all,
             from_non_owner=not abort_all and state is None,
+            exact_match=exact_match,
         )
         try:
             self._dispatch_to_scheduler(req)
@@ -3891,7 +3897,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             rids = [obj.rid] if obj.is_single else obj.rid
             for rid in rids:
                 if rid in self.rid_to_state:
-                    self.abort_request(rid)
+                    self.abort_request(rid, exact_match=True)
 
         background_tasks = BackgroundTasks()
         background_tasks.add_task(abort_request)
@@ -5549,7 +5555,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     continue
                 if state.dispatched:
                     try:
-                        self.abort_request(rid)
+                        self.abort_request(rid, exact_match=True)
                     except Exception:
                         logger.exception(
                             "Failed to abort request %s during cleanup", rid
