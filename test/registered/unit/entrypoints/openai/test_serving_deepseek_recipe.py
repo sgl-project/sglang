@@ -234,6 +234,66 @@ class TestHandlerRequestSemantics(CustomTestCase):
             (None, " world"),
         )
 
+    def test_chat_recipe_honors_unknown_tool_forwarding(self):
+        """An unlisted call must obey the serving flag even with token-level parsing."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+        from sglang.srt.environ import envs
+
+        def tool(name):
+            return {
+                "type": "function",
+                "function": {"name": name, "parameters": {"type": "object"}},
+            }
+
+        engine = _Engine(self.tokenizer)
+        chat = _serving(self, self.tokenizer, engine=engine)
+        output = _dsml_calls(
+            _invoke("unlisted", city="Rome"),
+            _invoke("get_weather", city="Paris"),
+            _invoke("get_time", city="Tokyo"),
+        )
+
+        async def calls(stream):
+            engine.outputs.append(output)
+            engine.chunk_tokens = 1 if stream else None
+            request = ChatCompletionRequest(
+                model="dummy",
+                messages=[
+                    {"role": "system", "content": "", "tools": [tool("get_time")]},
+                    {"role": "user", "content": "hi"},
+                ],
+                tools=[tool("get_weather")],
+                stream=stream,
+            )
+            adapted, request = chat._convert_to_internal_request(request, None)
+            if not stream:
+                response = await chat._handle_non_streaming_request(
+                    adapted, request, None
+                )
+                return [
+                    (call.index, call.function.name)
+                    for call in response.choices[0].message.tool_calls
+                ]
+            response = await chat._handle_streaming_request(adapted, request, None)
+            return [
+                (call["index"], call["function"]["name"])
+                for event in await _sse_payloads(response.body_iterator)
+                for choice in event["choices"]
+                for call in choice["delta"].get("tool_calls") or []
+                if call.get("id")
+            ]
+
+        for stream in (False, True):
+            for forward in (False, True):
+                with self.subTest(stream=stream, forward=forward):
+                    expected = ["get_weather", "get_time"]
+                    if forward:
+                        expected.insert(0, "unlisted")
+                    with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(forward):
+                        self.assertEqual(
+                            asyncio.run(calls(stream)), list(enumerate(expected))
+                        )
+
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
         also behind fastokens' backend, whose decoder carries no type, and when the
@@ -449,7 +509,7 @@ async def _sse_payloads(stream):
         json.loads(line.removeprefix("data: "))
         async for chunk in stream
         for line in chunk.splitlines()
-        if line.startswith("data: ")
+        if line.startswith("data: ") and line != "data: [DONE]"
     ]
 
 
