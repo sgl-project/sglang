@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import _register_op, register_kernel
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend, KernelSpec
+from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
 
 if TYPE_CHECKING:
     import torch
@@ -75,4 +75,18 @@ _register_op(
     "kvcache.store_fp4_index_k_cache",
     KernelBackend.TRITON,
     module="dsv4_fp4_index_k_cache",
+)
+
+register_kernel(
+    KernelSpec(
+        op="kvcache.gather_dequant_nvfp4_index_pages",
+        backend=KernelBackend.JIT,
+        target=(
+            "sglang.kernels.ops.kvcache.msa_v1_compact_dequant:"
+            "gather_dequant_nvfp4_index_pages"
+        ),
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+        ),
+    )
 )
