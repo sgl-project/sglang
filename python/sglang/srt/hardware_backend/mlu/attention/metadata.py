@@ -120,7 +120,9 @@ def build_forward_metadata(
             ),
             max_seq_len_q=max(query_lens, default=0),
             max_seq_len_kv=max(kv_lens, default=0),
-            num_prefill_kv_tokens=sum(kv_lens),
+            num_prefill_kv_tokens=(
+                fb.seq_lens_sum if prefill_count == fb.batch_size else sum(kv_lens)
+            ),
             is_uncached_prefill=not any(fb.extend_prefix_lens_cpu[:prefill_count]),
         )
         if fb.forward_mode.is_mixed():
