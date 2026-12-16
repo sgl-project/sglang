@@ -13,6 +13,7 @@ from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 if TYPE_CHECKING:
     import torch
 
+_SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 
 for _ep_op in ("ep_scatter_sail", "ep_gather"):
     register_op(
@@ -306,3 +307,11 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         target=f"sglang.kernels.ops.moe.vidu_s3_moe:{_name}",
     )
 del _name
+register_kernel(
+    KernelSpec(
+        op="moe.routed_bf16_sm120",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.routed_bf16_sm120:routed_bf16_sm120",
+        capabilities=_SM120,
+    )
+)
