@@ -990,8 +990,9 @@ be enabled independently of HiCache and Mooncake.
 #### Prerequisites
 
 Before you start, install a version of `memfabric-hybrid` that supports `Offload.join` and
-`Offload.synchronize` with matching `acc_offload` kernels. A full copy of the 40-layer
-DeepSeek-V4.1-Flash Engram tables can require approximately 184 GiB of host memory.
+`Offload.synchronize` with matching `acc_offload` kernels. On A3, also install an
+`sgl-kernel-npu` wheel that provides `embedding.mapped_engram_gather`. A full copy of the 40-layer
+DeepSeek-V4.1-Flash Engram tables can require approximately 184 GiB of host memory per node.
 Actual usage depends on the checkpoint and pool configuration. Allow additional memory
 for model loading. MXFP4 Engram tables do not support host offload.
 
@@ -1021,6 +1022,11 @@ the prefill phase. Each rank processes part of the prompt, which can reduce the 
 workload for long inputs. For DeepSeek-V4.1, SGLang automatically derives the attention CP size
 as `TP_SIZE / ATTN_DP_SIZE` when prefill CP is enabled.
 
+The `interleave` strategy assigns newly extended tokens to CP ranks by their flattened index
+in the batch. For CP size 2, rank 0 receives indices 0, 2, 4, and so on, while rank 1 receives
+indices 1, 3, 5, and so on. Each rank uses the required KV data to attend to the appropriate
+context.
+
 #### Usage
 
 Add these two options to the DeepSeek-V4.1 launch command to enable prefill CP with the
@@ -1031,10 +1037,15 @@ Add these two options to the DeepSeek-V4.1 launch command to enable prefill CP w
   --cp-strategy interleave \
 ```
 
-For example, with `--tp-size 16` and `--attn-dp-size 8`, SGLang sets the attention CP size to 2.
-The TP size must be divisible by the attention DP size. CP applies to prefill and does not change
-the configured TP or attention DP sizes. Check the startup log for `attn_cp_size` to confirm the
-resolved CP size.
+To distribute work across more than one CP rank, set `--attn-dp-size` to a divisor of
+`--tp-size` that is smaller than the TP size. For example, with `--tp-size 16` and
+`--attn-dp-size 8`, SGLang sets the attention CP size to 2.
+
+The unified launch scripts above set `DP_SIZE` equal to `TP_SIZE` by default. With those
+values, the attention CP size is 1. To try the CP=2 example on a single A3 node, set
+`DP_SIZE=8` in the A3 script before launching and add the two options above. For other
+layouts, choose an attention DP size that divides the TP size. Check the startup log for
+`attn_cp_size` to confirm the resolved value.
 
 ## Functional verification
 
