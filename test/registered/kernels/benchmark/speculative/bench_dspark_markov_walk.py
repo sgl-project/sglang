@@ -25,6 +25,9 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(
     est_time=60, stage="base-b-kernel-benchmark", runner_config="1-gpu-large"
 )
+register_cuda_ci(
+    est_time=60, stage="base-b-kernel-benchmark", runner_config="1-gpu-b200"
+)
 
 IMPLS = ["int8_walk", "default", "greedy_draft"]
 
@@ -35,7 +38,7 @@ class _NoTpSync:
 
 
 # The weights the kernel reads, cloned per iteration with its state.
-_KERNEL_WEIGHTS = ("row_scale", "w2_res", "w2_str", "w1f")
+_KERNEL_WEIGHTS = ("row_scale", "w2_res", "w2_str", "w1f", "w2_sm100")
 
 
 @cache_once
@@ -103,6 +106,7 @@ def _int8_walk(
     tokens,
     corrected,
     state,
+    greedy_only: bool,
     **weights,
 ):
     anchors = walker.anchor_buf[: anchor.shape[0]]
@@ -117,6 +121,9 @@ def _int8_walk(
         tokens_out=tokens,
         corrected_out=corrected,
         seed=1,
+        use_mma_sync=walker._use_mma_sync,
+        use_tcgen05=walker._use_tcgen05,
+        greedy_only=greedy_only,
     )
 
 
@@ -137,8 +144,8 @@ def _int8_walk(
 @marker.parametrize("mode", ["greedy", "t1"])
 @marker.benchmark("impl", IMPLS)
 def benchmark(vocab: int, num_steps: int, bs: int, mode: str, impl: str):
-    if torch.cuda.get_device_capability() != (9, 0):
-        marker.skip("the fused markov walk is sm_90 only")
+    if torch.cuda.get_device_capability() not in mw.SUPPORTED_SM_CAPS:
+        marker.skip("the fused markov walk requires sm_90, sm_100, or sm_103")
     if mode == "t1" and impl == "greedy_draft":
         marker.skip("greedy-only implementation")
     walker, default_walk = _setup(vocab, num_steps)
@@ -161,9 +168,14 @@ def benchmark(vocab: int, num_steps: int, bs: int, mode: str, impl: str):
         weights = msgspec.structs.asdict(walker.weights)
         inputs.update(
             state=walker.state.buffer.clone(),
-            **{name: weights[name] for name in _KERNEL_WEIGHTS},
+            **{
+                name: weights[name]
+                for name in _KERNEL_WEIGHTS
+                if weights[name] is not None
+            },
         )
-        fn = lambda **kw: _int8_walk(walker, **kw)  # noqa: E731
+        greedy_only = mode == "greedy"
+        fn = lambda **kw: _int8_walk(walker, greedy_only=greedy_only, **kw)  # noqa: E731
     else:
         head = default_walk.head
         inputs.update(
