@@ -289,7 +289,7 @@ def test_sync_scheduler_client_worker_failure_interrupts_wait_without_deadline()
     with pytest.raises(RuntimeError, match="Scheduler worker exited"):
         client._forward_one(
             "tcp://scheduler",
-            object(),
+            "request",
             None,
             check_worker_health=check_worker_health,
         )
@@ -313,7 +313,7 @@ def test_sync_scheduler_client_can_wait_across_multiple_health_polls():
     assert (
         client._forward_one(
             "tcp://scheduler",
-            object(),
+            "request",
             None,
             check_worker_health=check_worker_health,
         )
@@ -345,7 +345,7 @@ def test_sync_scheduler_client_health_polls_share_one_transport_deadline(monkeyp
     with pytest.raises(TimeoutError, match="did not respond"):
         client._forward_one(
             "tcp://scheduler",
-            object(),
+            "request",
             timeout_ms=2500,
             check_worker_health=check_worker_health,
         )
@@ -721,4 +721,4 @@ def test_stage_scheduler_rejects_non_result_replies(sync):
             client._forward_one("tcp://scheduler", "request", None)
         else:
             asyncio.run(client._forward_one("tcp://scheduler", "request", None))
-    socket.recv.assert_not_called()
+    socket.recv.assert_called_once()

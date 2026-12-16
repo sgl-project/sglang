@@ -160,12 +160,10 @@ def test_pipeline_transfer_and_slot_reuse(
                 invalid.request_id = []
                 payload = encode_message([invalid])
             if fault == "unsafe_pickle":
-                payload = pickle.dumps([Req()])
+                payload = pickle.dumps([Req(prompt="example")])
             client.send(payload)
             error = decode_local_reply(client.recv()).error
             assert error
-            if fault == "unsafe_pickle":
-                assert server._thread.is_alive()
             assert server._thread.is_alive()
         reference = tmp_path / "head-only.png"
         reference.write_bytes(b"head-local image upload")

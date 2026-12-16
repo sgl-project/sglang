@@ -78,8 +78,8 @@ from sglang.srt.utils.msgpack_utils import (
     dec_hook,
     enc_hook,
     ext_hook,
-    pickle_unfaithful_values,
-    unpickle_values,
+    encode_object_values,
+    decode_object_values,
 )
 from sglang.srt.utils.msgspec_utils import (
     Base64Bytes,
@@ -1409,15 +1409,15 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     decision_layout: Optional[List[int]] = None
 
     def wrap_pickle_fields(self):
-        self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
-        self.positional_embed_overrides = wrap_object_fields_as_pickle(
+        self.mm_inputs = encode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = encode_object_fields(
             self.positional_embed_overrides
         )
         self.time_stats = wrap_as_pickle(self.time_stats)
 
     def unwrap_pickle_fields(self):
-        self.mm_inputs = unwrap_object_fields_from_pickle(self.mm_inputs)
-        self.positional_embed_overrides = unwrap_object_fields_from_pickle(
+        self.mm_inputs = decode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = decode_object_fields(
             self.positional_embed_overrides
         )
         self.time_stats = unwrap_from_pickle(self.time_stats)
@@ -1815,15 +1815,15 @@ class TokenizedEmbeddingReqInput(BaseReq, kw_only=True):
     lora_name: Optional[str] = None
 
     def wrap_pickle_fields(self):
-        self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)
-        self.positional_embed_overrides = wrap_object_fields_as_pickle(
+        self.mm_inputs = encode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = encode_object_fields(
             self.positional_embed_overrides
         )
         self.time_stats = wrap_as_pickle(self.time_stats)
 
     def unwrap_pickle_fields(self):
-        self.mm_inputs = unwrap_object_fields_from_pickle(self.mm_inputs)
-        self.positional_embed_overrides = unwrap_object_fields_from_pickle(
+        self.mm_inputs = decode_object_fields(self.mm_inputs)
+        self.positional_embed_overrides = decode_object_fields(
             self.positional_embed_overrides
         )
         self.time_stats = unwrap_from_pickle(self.time_stats)
@@ -3143,22 +3143,22 @@ def unwrap_from_pickle(obj: Optional[object]) -> Optional[object]:
     return pickle.loads(obj.data)
 
 
-def wrap_object_fields_as_pickle(
+def encode_object_fields(
     obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
 ):
-    """Pickle the object-typed values in obj that msgpack would not round-trip."""
+    """Encode the object-typed values in obj that msgpack would not round-trip."""
     if obj is None or _USE_PICKLE_IPC:
         return obj
-    return obj.map_object_fields(pickle_unfaithful_values)
+    return obj.map_object_fields(encode_object_values)
 
 
-def unwrap_object_fields_from_pickle(
+def decode_object_fields(
     obj: Optional[Union[MultimodalProcessorOutput, PositionalEmbeds]],
 ):
-    """Inverse of wrap_object_fields_as_pickle."""
+    """Inverse of encode_object_fields."""
     if obj is None or _USE_PICKLE_IPC:
         return obj
-    return obj.map_object_fields(unpickle_values)
+    return obj.map_object_fields(decode_object_values)
 
 
 _struct_types = tuple(

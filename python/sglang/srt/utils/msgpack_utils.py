@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import io
-import pickle
 import struct
 from array import array
 from typing import Sequence, Union
@@ -15,10 +13,8 @@ _MSGPACK_EXT_ARRAY = 1
 _MSGPACK_EXT_TORCH_TENSOR = 2
 _MSGPACK_EXT_NP_ARRAY = 3
 _MSGPACK_EXT_SHM_POINTER_MM_DATA = 4
-# A pickled value in an object-typed field, where a PickleWrapper struct would
-# decode as a dict. ext_hook leaves it an Ext, so a forwarding hop re-sends it
-# unchanged; unpickle_values restores it on the receiver.
-_MSGPACK_EXT_PICKLED_VALUE = 6
+# Code 6 was a pickle escape. Never reuse or decode that representation.
+_MSGPACK_EXT_MEDIA_VALUE=7
 _MSGPACK_BUFFER_METADATA_SIZE = struct.Struct(">I")
 # Values that decode from msgpack IPC with the same type and contents.
 _MSGPACK_FAITHFUL_TYPES = frozenset(
@@ -166,42 +162,28 @@ def _is_msgpack_faithful(value: object) -> bool:
     return _is_shm_pointer_mm_data(value)
 
 
-def _is_pickled_value(value: object) -> bool:
-    return (
-        type(value) is msgspec.msgpack.Ext and value.code == _MSGPACK_EXT_PICKLED_VALUE
-    )
-
-
-def pickle_unfaithful_values(values: list) -> list:
-    """Pickle each value that msgpack would not decode back unchanged.
-
-    msgspec encodes tuples as lists and dataclasses as dicts without calling
-    enc_hook, so object-typed fields pass their values through here. One
-    pickler handles them all, so an object shared by several values (a packed
-    CUDA VMM owner) is still shared after unpickle_values.
-    """
-    if all(map(_is_msgpack_faithful, values)):
+def encode_object_values(values:list)->list:
+    if all(map(_is_msgpack_faithful,values)):
         return values
-    buffer = io.BytesIO()
-    pickler = pickle.Pickler(buffer, protocol=pickle.HIGHEST_PROTOCOL)
-    wrapped = []
-    for value in values:
-        if not _is_msgpack_faithful(value):
-            pickler.dump(value)
-            value = msgspec.msgpack.Ext(_MSGPACK_EXT_PICKLED_VALUE, buffer.getvalue())
-            buffer.seek(0)
-            buffer.truncate()
-        wrapped.append(value)
-    return wrapped
+    from sglang.srt.multimodal.wire import LocalEncoder
+    # A single reference table keeps VMM owners shared across packed views.
+    encoder=LocalEncoder()
+    return [v if _is_msgpack_faithful(v) else msgspec.msgpack.Ext(_MSGPACK_EXT_MEDIA_VALUE,encoder.encode(v)) for v in values]
 
 
-def unpickle_values(values: list) -> list:
-    """Inverse of pickle_unfaithful_values, given the values in the same order."""
-    pickled = [value.data for value in values if _is_pickled_value(value)]
-    if not pickled:
+def decode_object_values(values:list)->list:
+    if not any(type(v) is msgspec.msgpack.Ext for v in values):
         return values
-    unpickler = pickle.Unpickler(io.BytesIO(b"".join(pickled)))
-    return [unpickler.load() if _is_pickled_value(value) else value for value in values]
+    from sglang.srt.multimodal.wire import LocalDecoder
+    decoder=LocalDecoder()
+    restored=[]
+    for v in values:
+        if type(v) is msgspec.msgpack.Ext:
+            if v.code!=_MSGPACK_EXT_MEDIA_VALUE:
+                raise ValueError("Unknown multimodal extension")
+            v=decoder.decode(v.data)
+        restored.append(v)
+    return restored
 
 
 def enc_hook(obj: object) -> object:

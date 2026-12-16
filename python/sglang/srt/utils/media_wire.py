@@ -46,7 +46,7 @@ def _check_buffer(shape, itemsize, data):
         type(shape) is not list
         or len(shape) > 64
         or any(type(n) is not int or not 0 <= n <= 2**31 - 1 for n in shape)
-        or type(data) is not bytes
+        or type(data) not in (bytes,memoryview)
         or math.prod(shape) * itemsize != len(data)
     ):
         raise ValueError("Inconsistent media buffer")
@@ -116,9 +116,14 @@ class MediaEncoder:
         if isinstance(obj, msgspec.Struct) or (
             is_dataclass(obj) and not isinstance(obj, type)
         ):
-            data = {k: object.__getattribute__(obj, k) for k in _field_names(cls)}
-            if cls.__dictoffset__:
-                data.update(vars(obj))
+            if cls.__dictoffset__ and not isinstance(obj,msgspec.Struct):
+                data=vars(obj).copy()
+                for parent in cls.__mro__:
+                    for key in vars(parent).get("__slots__",()):
+                        if key in _field_names(cls):
+                            data[key]=object.__getattribute__(obj,key)
+            else:
+                data = {k: object.__getattribute__(obj, k) for k in _field_names(cls)}
             return ["record", _name(cls), self.pack(data)]
         raise TypeError(f"Unsupported media field {cls.__name__}")
 

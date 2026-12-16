@@ -149,7 +149,7 @@ def test_request_media_and_metadata():
 @pytest.mark.parametrize("protocol", [4, 5])
 def test_rejects_legacy_request_without_fallback(protocol):
     with pytest.raises(ValueError):
-        decode_message(pickle.dumps([Req()], protocol=protocol), request_types())
+        decode_message(pickle.dumps([Req(prompt="example")], protocol=protocol), request_types())
 
 
 def test_reject_file_references_inside_diffusion_package():
