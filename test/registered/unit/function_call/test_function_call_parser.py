@@ -5930,6 +5930,85 @@ class TestGemma4Detector(CustomTestCase):
         params = json.loads(result.calls[0].parameters)
         self.assertEqual(params["location"], "Tokyo")
 
+    def test_tool_arguments_with_missing_opening_string_delimiter(self):
+        # Bare values with a closing delimiter remain strings, including "42".
+        for args, expected in (
+            ('location:Tokyo<|"|>', {"location": "Tokyo"}),
+            (
+                'location:Paris, France<|"|>,unit:<|"|>celsius<|"|>',
+                {"location": "Paris, France", "unit": "celsius"},
+            ),
+            ('refs:[see [1]<|"|>]', {"refs": ["see [1]"]}),
+            (
+                'code:print(x[0], y)<|"|>,lang:<|"|>py<|"|>',
+                {"code": "print(x[0], y)", "lang": "py"},
+            ),
+            ('url:https://a.com/?q=1,2<|"|>', {"url": "https://a.com/?q=1,2"}),
+            ('refs:see [1]<|"|>', {"refs": "see [1]"}),
+            (
+                'code:print(x[0])<|"|>,lang:<|"|>py<|"|>',
+                {"code": "print(x[0])", "lang": "py"},
+            ),
+            (
+                'code:function f() { return 1; }<|"|>',
+                {"code": "function f() { return 1; }"},
+            ),
+            (
+                'code:f(a, b) { return a; }<|"|>,lang:<|"|>js<|"|>',
+                {"code": "f(a, b) { return a; }", "lang": "js"},
+            ),
+            (
+                'location:42<|"|>,unit:<|"|>celsius<|"|>',
+                {"location": "42", "unit": "celsius"},
+            ),
+            (
+                'filters:[{location:Tokyo<|"|>}],unit:<|"|>celsius<|"|>',
+                {"filters": [{"location": "Tokyo"}], "unit": "celsius"},
+            ),
+        ):
+            with self.subTest(args=args):
+                self.detector = Gemma4Detector()
+                text = f"<|tool_call>call:get_weather{{{args}}}<tool_call|> after"
+                split = text.index('<|"|>') + 2
+                normal_text, calls = self._collect_streaming(
+                    [text[:split], text[split:]]
+                )
+                self.assertTrue(calls[0]["parameters"])
+                self.assertEqual(json.loads(calls[0]["parameters"]), expected)
+                self.assertEqual(normal_text, " after")
+                parsed = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
+
+    def test_unbalanced_call_drops_its_closing_brace(self):
+        for args, expected in (
+            ("location:foo{bar,unit:5", {"location": "foo{bar", "unit": 5}),
+            ('location:Enter name:<|"|>', {"location": "Enter name:"}),
+            ("location:{b:12", {"location": {"b": 12}}),
+            ("location:[12", {"location": [12]}),
+            ("location:[{b:12", {"location": [{"b": 12}]}),
+            ("location:[[12", {"location": [[12]]}),
+        ):
+            with self.subTest(args=args):
+                text = f"<|tool_call>call:get_weather{{{args}}}<tool_call|>"
+                parsed = Gemma4Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(json.loads(parsed.calls[0].parameters), expected)
+
+    def test_streaming_recovers_unbalanced_call_before_adjacent_call(self):
+        first = '<|tool_call>call:get_weather{location:Enter name:<|"|>}<tool_call|>'
+        second = (
+            '<|tool_call>call:get_weather{location:<|"|>Tokyo<|"|>}<tool_call|> after'
+        )
+        for chunks in ([first, second], [first + second]):
+            with self.subTest(chunks=len(chunks)):
+                self.detector = Gemma4Detector()
+                text, calls = self._collect_streaming(chunks)
+                self.assertEqual(text, " after")
+                self.assertEqual(sorted(calls), [0, 1])
+                self.assertEqual(
+                    [json.loads(calls[i]["parameters"]) for i in (0, 1)],
+                    [{"location": "Enter name:"}, {"location": "Tokyo"}],
+                )
+
     def test_parse_streaming_increment(self):
         chunks = [
             "Some text ",
