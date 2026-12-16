@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+from sglang.kernels import spec
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import KernelBackend
@@ -74,3 +75,12 @@ register_op(
     KernelBackend.TRITON,
     module="dsv4_fp4_index_k_cache",
 )
+
+for _fn in ("gather_bf16_kv_rows", "gather_bf16_decode_workspace"):
+    register_op(
+        f"kvcache.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        module="dsv4_bf16_kv_gather",
+    )
+del _fn

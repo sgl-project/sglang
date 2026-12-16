@@ -12,12 +12,12 @@ from typing import Collection, Optional, Sequence
 
 import torch
 
-from sglang.kernels.ops.attention.dsv4.bf16_kv_gather import (
-    HEAD_DIM,
-    gather_bf16_decode_workspace,
-)
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
     SPARSE_PREFILL_TOPK_ALIGNMENT,
+)
+from sglang.kernels.ops.kvcache.dsv4_bf16_kv_gather import (
+    HEAD_DIM,
+    gather_bf16_decode_workspace,
 )
 from sglang.srt.utils import ceil_align, ceil_div
 

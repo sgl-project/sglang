@@ -31,7 +31,6 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_lens,
     refresh_dspark_draft_block_metadata_inplace,
 )
-from sglang.kernels.ops.attention.dsv4.bf16_kv_gather import gather_bf16_kv_rows
 from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     can_use_swapab_attention,
 )
@@ -52,6 +51,7 @@ from sglang.kernels.ops.attention.dsv4.metadata_kernel import (
     init_compression_metadata as _init_compression_metadata_triton,
 )
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import combined_topk_width
+from sglang.kernels.ops.kvcache.dsv4_bf16_kv_gather import gather_bf16_kv_rows
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     BuildBlockSeqLensCausal,
     BuildDsparkSwaPageIndices,

@@ -568,8 +568,6 @@ for _mod, _fn in (
     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
     ("dsv4.candidate_blocks", "select_candidate_block_ids_triton"),
     ("dsv4.bf16_indexer", "bf16_indexer_logits"),
-    ("dsv4.bf16_kv_gather", "gather_bf16_kv_rows"),
-    ("dsv4.bf16_kv_gather", "gather_bf16_decode_workspace"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
