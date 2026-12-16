@@ -63,6 +63,7 @@ kernels anyway.
 
 import functools
 import logging
+from collections.abc import Sequence
 from typing import Any, Optional
 
 import torch
@@ -178,18 +179,29 @@ def _tune_cache_path(world_size: int) -> Optional[str]:
         return None
 
 
-def _tune_batches(max_rows: int) -> tuple[int, ...]:
+def _tune_batches(
+    max_rows: int, tune_rows: Optional[Sequence[int]] = None
+) -> tuple[int, ...]:
     """Row counts to profile, bounded by what the workspace can actually take.
 
     The autotuner measures one tactic per shape, so profiling rows the workspace
-    would reject is wasted startup time. Powers of two cover the captured decode
-    batches; ``max_rows`` is appended because it is the widest reduction served
-    and is not always a power of two.
+    would reject is wasted startup time. Powers of two up to ``max_rows`` cover
+    standard decode buckets (and prefill chunks when ``SGLANG_PCIE_IPC_MAX_NUMEL``
+    extends the bound past 512 rows), ``tune_rows`` adds the exact captured
+    decode/verify row counts (such as speculative verify multiples
+    ``bs * tokens_per_req`` and non-power-of-two batch sizes), and ``max_rows``
+    is always included as the widest reduction served.
     """
-    rows = [r for r in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512) if r <= max_rows]
-    if max_rows >= 1 and max_rows not in rows:
-        rows.append(max_rows)
-    return tuple(rows)
+    if max_rows < 1:
+        return ()
+    rows: set[int] = {max_rows}
+    r = 1
+    while r <= max_rows:
+        rows.add(r)
+        r *= 2
+    if tune_rows:
+        rows.update(r for r in tune_rows if 1 <= r <= max_rows)
+    return tuple(sorted(rows))
 
 
 class PcieIpcCommunicator:
@@ -207,6 +219,8 @@ class PcieIpcCommunicator:
         self._bound_stream: Optional[torch.cuda.Stream] = None
         self._cpu_group = cpu_group
         self._max_rows: Optional[int] = None
+        self._tune_rows: Optional[tuple[int, ...]] = None
+        self._resolved_tune_batches: tuple[int, ...] = ()
 
         world_size = dist.get_world_size(group=group)
         if world_size not in _SUPPORTED_WORLD_SIZES:
@@ -276,11 +290,12 @@ class PcieIpcCommunicator:
             max_numel = width * hidden
 
         try:
+            tune_batches = _tune_batches(max_numel // hidden, self._tune_rows)
             self._workspace = self._workspace_cls(
                 group=self._group,
                 max_numel=max_numel,
                 dtype=torch.bfloat16,
-                tune_batches=_tune_batches(max_numel // hidden),
+                tune_batches=tune_batches,
                 tune_cache=_tune_cache_path(self._world_size),
             )
         except Exception as e:
@@ -295,6 +310,7 @@ class PcieIpcCommunicator:
             return False
 
         self.max_numel = max_numel
+        self._resolved_tune_batches = tune_batches
         logger.info(
             "FlashInfer PCIe-IPC workspace built (world=%d, max_numel=%d, hidden=%d)",
             self._world_size,
@@ -304,7 +320,13 @@ class PcieIpcCommunicator:
         self._tune(hidden)
         return True
 
-    def prepare(self, *, hidden: int, max_rows: Optional[int] = None) -> None:
+    def prepare(
+        self,
+        *,
+        hidden: int,
+        max_rows: Optional[int] = None,
+        tune_rows: Optional[Sequence[int]] = None,
+    ) -> None:
         """Build and measure ahead of the first reduction.
 
         Tuning runs here rather than on the first reduction, which may land
@@ -312,10 +334,14 @@ class PcieIpcCommunicator:
         both, leaving the kernels on FlashInfer's seed policy.
 
         ``max_rows`` is the widest decode reduction the runner will issue.
+        ``tune_rows`` supplies the initial target runner's captured decode/verify
+        row counts to include alongside power-of-two buckets during autotuning.
+        Subsequent calls on an already-initialized shared communicator are no-ops.
         """
         if self.disabled or self._workspace is not None:
             return
         self._max_rows = max_rows
+        self._tune_rows = tuple(tune_rows) if tune_rows is not None else None
         probe = torch.empty((1, hidden), dtype=torch.bfloat16, device=self._device)
         self._ensure_workspace(probe)
 
@@ -366,6 +392,9 @@ class PcieIpcCommunicator:
                 e,
             )
             return
+        requested_rows = self._resolved_tune_batches or _tune_batches(
+            self.max_numel // hidden, self._tune_rows
+        )
         # Report what tune() covered, not that it returned: it declines shapes
         # silently, and a log line that only proves no exception was raised is
         # how an autotune that measured nothing reads as a success.
@@ -374,14 +403,15 @@ class PcieIpcCommunicator:
                 "FlashInfer PCIe-IPC autotune covered no shapes for hidden=%d "
                 "(requested rows %s); the kernels keep the seed policy.",
                 hidden,
-                _tune_batches(self.max_numel // hidden),
+                requested_rows,
             )
             return
         logger.info(
-            "FlashInfer PCIe-IPC all-reduce autotuned %d shape(s) (hidden=%d, rows=%s)",
+            "FlashInfer PCIe-IPC all-reduce autotuned %d shape(s) "
+            "(hidden=%d, requested_rows=%s)",
             len(tuned),
             hidden,
-            _tune_batches(self.max_numel // hidden),
+            requested_rows,
         )
 
     def should_pcie_ipc_ar(self, inp: torch.Tensor) -> bool:

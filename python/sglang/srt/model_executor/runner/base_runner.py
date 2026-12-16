@@ -412,9 +412,11 @@ class BaseRunner(ABC):
             return
 
         mr = self.model_runner
+        schedule_rows = self._decode_row_schedule()
         pcie_ipc_comm.prepare(
             hidden=mr.model_config.hidden_size,
-            max_rows=self._widest_decode_rows(),
+            max_rows=schedule_rows[-1] if schedule_rows else None,
+            tune_rows=schedule_rows if self._decode_graphs_enabled() else None,
         )
 
     def _prepare_capture_state(self):
@@ -427,13 +429,20 @@ class BaseRunner(ABC):
             is_ep_scale_joiner=get_exec().moe.is_ep_scale_joiner,
         )
 
-    def _widest_decode_rows(self) -> Optional[int]:
-        """Rows in the widest decode reduction, or None when no graph is captured.
+    @staticmethod
+    def _decode_graphs_enabled() -> bool:
+        from sglang.srt.model_executor.cuda_graph_config import Backend
 
-        Same derivation the decode runner uses for its buffers, so the workspace
-        covers exactly the batches that will be issued: get_batch_sizes_to_capture
-        already applies the attention-tp alignment and the req_to_token_pool clamp,
-        which a second derivation from cuda_graph_config would miss.
+        cg_config = get_exec().graph.cuda_graph_config
+        return cg_config is not None and cg_config.decode.backend != Backend.DISABLED
+
+    def _decode_row_schedule(self) -> Optional[tuple[int, ...]]:
+        """Sorted row counts from the decode batch schedule, or None if unavailable.
+
+        Same derivation the decode runner uses for its buffers:
+        get_batch_sizes_to_capture already applies the attention-tp alignment
+        and the req_to_token_pool clamp, which a second derivation from
+        cuda_graph_config would miss.
         """
         if get_exec().graph.cuda_graph_config is None:
             return None
@@ -450,7 +459,25 @@ class BaseRunner(ABC):
         )
         if not capture_bs:
             return None
-        return max(capture_bs) * tokens_per_req
+        rows = sorted({bs * tokens_per_req for bs in capture_bs if bs > 0})
+        return tuple(rows) if rows else None
+
+    def _decode_capture_rows(self) -> Optional[tuple[int, ...]]:
+        """Sorted row counts of captured target decode/verify graphs, or None.
+
+        Returns None when decode CUDA graphs are disabled so eager-decode
+        servers do not spend startup time profiling unused capture buckets.
+        Covers the initial target runner's fixed decode/verify schedule;
+        separate draft-only or adaptive-width schedules are not enumerated here.
+        """
+        if not self._decode_graphs_enabled():
+            return None
+        return self._decode_row_schedule()
+
+    def _widest_decode_rows(self) -> Optional[int]:
+        """Rows in the widest decode reduction, or None when no schedule exists."""
+        rows = self._decode_row_schedule()
+        return rows[-1] if rows else None
 
     def _decode_autotune_num_tokens(self, batch_size: int) -> int:
         mr = self.model_runner
