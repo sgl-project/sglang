@@ -301,6 +301,7 @@ def parse_output_text(
     *,
     parse_tool_calls: bool,
     thinking: Optional[bool] = None,
+    callable_names: Optional[frozenset[str]] = None,
 ) -> RecipeOutputDelta:
     """`text` parsed as a whole output; the markers it spells count as the tokens
     the model would have sampled. With `thinking` None, text that opens with
@@ -316,5 +317,6 @@ def parse_output_text(
         deepseek_recipe,
         thinking_stage=deepseek_recipe.parse_start(thinking=thinking),
         parse_tool_calls=parse_tool_calls,
+        callable_names=callable_names,
     )
     return parser.finish(output_ids, {"type": "stop"})
