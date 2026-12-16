@@ -287,16 +287,9 @@ def _host_tensor(
 
 
 def _xpu_driver(fake) -> XpuVmmDriver:
-    """An XpuVmmDriver whose Level Zero module is the host fake.
-
-    Built without __init__ because that imports the real xpu_vmm_utils, but it
-    repeats __init__'s guard so "an unsupported driver is refused" still has
-    something to refuse.
-    """
-    driver = XpuVmmDriver.__new__(XpuVmmDriver)
-    driver.xpu = fake
-    if reason := fake.vmm_unsupported_reason():
-        raise RuntimeError(f"Level Zero VMM weight sharing unavailable: {reason}")
+    """An XpuVmmDriver on the host fake that ``_level_zero`` installs."""
+    driver = XpuVmmDriver()
+    assert driver.xpu is fake
     return driver
 
 
