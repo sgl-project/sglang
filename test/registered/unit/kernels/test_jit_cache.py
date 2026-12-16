@@ -181,6 +181,7 @@ def test_build_key_separates_every_build_input(overrides, monkeypatch):
         # 显式 CUDA 架构仅在 CUDA 工具链上生效，固定探针以覆盖该缓存键边界。
         monkeypatch.setattr(toolchain, "is_sail_runtime", lambda: False)
         monkeypatch.setattr(toolchain, "is_hip_runtime", lambda: False)
+        monkeypatch.setattr(toolchain, "is_musa_runtime", lambda: False)
         monkeypatch.setattr(
             toolchain, "get_compile_arch", lambda: CompileArch(9, 0, "a")
         )
@@ -511,6 +512,7 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime(
         "-lamdhip64",
         "-lhggcrt1",
         "-lhggc",
+        "-lmusart",
     }
     assert not gpu_runtime_flags.intersection(ldflags.split())
 
@@ -524,6 +526,8 @@ def test_pure_cpp_module_does_not_link_the_gpu_runtime(
         assert {"-lhggcrt1", "-lhggc"} <= set(ldflags.split())
     elif toolchain.is_hip_runtime():
         assert "-lamdhip64" in ldflags.split()
+    elif toolchain.is_musa_runtime():
+        assert "-lmusart" in ldflags.split()
     else:
         expected = "-lcudart" if cudart_name == "libcudart.so" else f"-l:{cudart_name}"
         assert expected in ldflags.split()
@@ -589,10 +593,20 @@ def test_depfile_parsing_handles_continuations_and_escaped_spaces():
 # --------------------------------------------------------------------------
 
 
+def test_layout_is_readable_and_scoped_by_build_key():
+    scope = cache.build_key_dir(
+        module_name="sgl_kernel_jit_activation_bf16_t", build_key="abc123"
+    )
+    assert scope.name == "build-abc123"
+    assert scope.parent.name == "sgl_kernel_jit_activation_bf16_t"
+    assert scope.parent.parent.name == cache._target_tag()
+
+
 def test_a_family_target_compiles_and_caches_as_itself(monkeypatch):
     # CUDA family target 与 SAIL/ROCm 的架构命名不同，使用受控 CUDA 探针。
     monkeypatch.setattr(toolchain, "is_sail_runtime", lambda: False)
     monkeypatch.setattr(toolchain, "is_hip_runtime", lambda: False)
+    monkeypatch.setattr(toolchain, "is_musa_runtime", lambda: False)
     monkeypatch.setattr(cache, "is_sail_runtime", lambda: False)
     monkeypatch.setattr(cache, "is_hip_runtime", lambda: False)
     monkeypatch.setattr(cache, "is_musa_runtime", lambda: False)

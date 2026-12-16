@@ -40,8 +40,12 @@
 
 #include <concepts>
 #include <cstddef>
-#include <ostream>
+#if defined(__MUSACC__)
+#include <musa/std/ranges>
+#else
 #include <ranges>
+#endif
+#include <ostream>
 #include <sstream>
 #include <utility>
 
@@ -161,8 +165,12 @@ inline auto dtype_bytes(DLDataType dtype) -> std::size_t {
   return static_cast<std::size_t>(dtype.bits / 8);
 }
 
+#if defined(__MUSACC__)
+namespace stdv = ::musa::std::views;
+#else
 namespace stdr = std::ranges;
 namespace stdv = stdr::views;
+#endif
 
 /// \brief Python-style integer range: `irange(n)` -> `[0, n)`.
 template <std::integral T>

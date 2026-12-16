@@ -229,9 +229,10 @@ def _target_tag(arch: Optional[CompileArch] = None, with_device: bool = True) ->
         if not with_device:
             return "hip_host"
         return toolchain.gpu_arch_name().split(":")[0]
+    if is_musa_runtime():
+        return toolchain.gpu_arch_name(arch) if with_device else "musa_host"
     arch = arch or get_compile_arch()
-    prefix = "mp" if is_musa_runtime() else "sm"
-    return f"{prefix}{arch.major}{arch.minor}{arch.suffix}"
+    return f"sm{arch.major}{arch.minor}{arch.suffix}"
 
 
 @cache_once
@@ -257,9 +258,11 @@ def _environment_fingerprint(
         target = f"hgcc:{sail_arch}:sailify-{sailify_version()}"
     elif is_hip_runtime():
         target = f"hip:{toolchain.gpu_arch_name()}" if with_device else "hip:host"
+    elif is_musa_runtime():
+        target = f"musa:{toolchain.gpu_arch_name(arch)}" if with_device else "musa:host"
     else:
         arch = arch or get_compile_arch()
-        target = f"{'musa' if is_musa_runtime() else 'cuda'}:{arch.target_name}"
+        target = f"cuda:{arch.target_name}"
 
     compilers = []
     for path in (toolchain.device_compiler_path(), toolchain.host_compiler_path()):
