@@ -506,6 +506,7 @@ class TestPLAPrefillContract(CustomTestCase):
                     patch.object(
                         gdn_backend,
                         "fused_qkv_split_gdn_prefill",
+                        create=True,
                         return_value=(q, k, v),
                     ) as split,
                 ):
