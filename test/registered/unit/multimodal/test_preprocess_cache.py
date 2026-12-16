@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import ExifTags, Image, ImageOps
 
 from sglang.srt.multimodal.cache import (
     CacheMiss,
@@ -18,6 +18,7 @@ from sglang.srt.multimodal.cache import (
     resolve_multimodal_item_hash,
     snapshot_media,
 )
+from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
@@ -101,6 +102,73 @@ class TestMediaIdentity(unittest.TestCase):
             snapshot_media(first).content_digest,
             snapshot_media(second).content_digest,
         )
+
+    def test_pil_exif_orientation_is_part_of_identity(self):
+        base = Image.new("RGB", (16, 8), (0, 0, 0))
+        base.putpixel((0, 0), (255, 0, 0))
+
+        def with_exif_orientation(orientation: int) -> Image.Image:
+            image = base.copy()
+            exif = Image.Exif()
+            exif[ExifTags.Base.Orientation] = orientation
+            image.info["exif"] = exif.tobytes()
+            return image
+
+        snapshots = {
+            orientation: snapshot_media(with_exif_orientation(orientation))
+            for orientation in range(1, 9)
+        }
+        self.assertEqual(len({s.content_digest for s in snapshots.values()}), 8)
+        self.assertEqual(
+            len({structured_digest(with_exif_orientation(o)) for o in range(1, 9)}),
+            8,
+        )
+
+        # Missing EXIF, orientation 1, non-orientation EXIF tags, out-of-range
+        # orientations, and malformed EXIF all normalize to orientation 1.
+        no_exif = base.copy()
+        other_tag = base.copy()
+        exif_make = Image.Exif()
+        exif_make[ExifTags.Base.Make] = "TestCamera"
+        other_tag.info["exif"] = exif_make.tobytes()
+        out_of_range = with_exif_orientation(9)
+        malformed = base.copy()
+        malformed.info["exif"] = b"not-valid-exif"
+
+        expected_digest = snapshots[1].content_digest
+        expected_structured = structured_digest(with_exif_orientation(1))
+        for variant in (no_exif, other_tag, out_of_range, malformed):
+            self.assertEqual(snapshot_media(variant).content_digest, expected_digest)
+            self.assertEqual(structured_digest(variant), expected_structured)
+
+        # XMP and in-memory getexif() orientations match EXIF-backed orientation 6.
+        xmp_image = base.copy()
+        xmp_image.info["XML:com.adobe.xmp"] = (
+            '<x:xmpmeta><rdf:Description tiff:Orientation="6"/></x:xmpmeta>'
+        )
+        in_memory_exif = base.copy()
+        in_memory_exif.getexif()[ExifTags.Base.Orientation] = 6
+
+        expected_structured_6 = structured_digest(with_exif_orientation(6))
+        for variant in (xmp_image, in_memory_exif):
+            snap = snapshot_media(variant)
+            self.assertEqual(snap.content_digest, snapshots[6].content_digest)
+            self.assertEqual(snap.data.getexif().get(ExifTags.Base.Orientation, 1), 6)
+            self.assertEqual(structured_digest(variant), expected_structured_6)
+
+        # Mutating caller metadata or mutable EXIF buffers after snapshotting
+        # must not alter the snapshot's effective orientation.
+        mutable = base.copy()
+        exif6 = Image.Exif()
+        exif6[ExifTags.Base.Orientation] = 6
+        raw_exif = bytearray(exif6.tobytes())
+        mutable.info["exif"] = raw_exif
+        snap = snapshot_media(mutable)
+        raw_exif[:] = b"\x00" * len(raw_exif)
+        mutable.info["exif"] = b"mutated"
+        mutable.getexif()[ExifTags.Base.Orientation] = 3
+        self.assertEqual(snap.data.getexif().get(ExifTags.Base.Orientation, 1), 6)
+        self.assertEqual(ImageOps.exif_transpose(snap.data).size, (8, 16))
 
     def test_artifact_key_includes_processor_and_kwargs(self):
         digest = snapshot_media(b"image").content_digest

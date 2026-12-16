@@ -16,13 +16,29 @@ from operator import attrgetter
 import blake3
 import numpy as np
 import torch
-from PIL import Image
+from PIL import ExifTags, Image
 
 from sglang.kernels.selector import get_kernel
 
 _DOMAIN = b"sglang-mm-structured-identity-v1"
 # Arbitrary; large enough that thread dispatch is a small share of the hash.
 _PARALLEL_HASH_MIN_BYTES = 1 << 20
+_EXIF_TRANSPOSE_ORIENTATIONS = (2, 3, 4, 5, 6, 7, 8)
+
+
+def pil_exif_orientation(image: Image.Image) -> int:
+    """Return the effective EXIF Orientation tag (1..8), defaulting to 1.
+
+    Matches ``media_io._apply_exif_orientation``: values outside 2..8 and
+    malformed EXIF payloads are treated as no transform (orientation 1).
+    """
+    try:
+        orientation = image.getexif().get(ExifTags.Base.Orientation, 1)
+        if orientation not in _EXIF_TRANSPOSE_ORIENTATIONS:
+            return 1
+        return int(orientation)
+    except Exception:
+        return 1
 
 
 def _blake3(data) -> bytes:
@@ -82,6 +98,7 @@ def _encode(value, gpu_digests) -> bytes:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return _frame(b"bytes", _blake3(value))
     if isinstance(value, Image.Image):
+        payload = value.tobytes()
         palette = value.palette
         return _frame(
             b"pil",
@@ -91,10 +108,11 @@ def _encode(value, gpu_digests) -> bytes:
                     value.size,
                     None if palette is None else (palette.mode, palette.tobytes()),
                     value.info.get("transparency"),
+                    pil_exif_orientation(value),
                 ),
                 gpu_digests,
             ),
-            _blake3(value.tobytes()),
+            _blake3(payload),
         )
     if isinstance(value, (torch.dtype, torch.device, np.dtype)):
         return _frame(b"type", str(value).encode())

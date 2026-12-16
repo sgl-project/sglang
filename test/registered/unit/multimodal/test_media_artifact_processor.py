@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from typing import Optional
 
-from PIL import Image
+from PIL import ExifTags, Image, ImageOps
 
 from sglang.srt.multimodal.cache import (
     MissAbandoned,
@@ -365,6 +365,114 @@ class TestMediaArtifactProcessor(CustomTestCase):
                     actual = processor.decode_media_snapshot(snapshot, Modality.IMAGE)
                     self.assertEqual(actual.mode, "RGB")
                     self.assertEqual(actual.size, size)
+
+    def test_pil_exif_orientation_misses_preprocess_cache_and_preserves_decode_mode(
+        self,
+    ):
+        """PIL images with identical raw pixels but different EXIF orientations
+        must not collide in the preprocess cache, while apply_exif_orientation=False
+        must keep stored pixels untransposed."""
+
+        class _PilDecodeProcessor(_Processor):
+            gpu_image_decode = False
+
+            def decode_media_snapshot(self, snapshot, modality):
+                return MediaArtifactCacheMixin.decode_media_snapshot(
+                    self, snapshot, modality
+                )
+
+            def prepare_artifact_batch(self, entries):
+                self.batches.append(entries)
+                return [
+                    _Artifact(
+                        content_digest=entry.content_digest,
+                        artifact_key=entry.artifact_key,
+                        feature_hash=int(entry.content_digest[-16:], 16),
+                        feature=(entry.media.size, entry.media.tobytes()),
+                    )
+                    for entry in entries
+                ]
+
+        base = Image.new("RGB", (16, 8), (0, 0, 0))
+        base.putpixel((0, 0), (255, 0, 0))
+
+        def make_pil(orientation: Optional[int]) -> Image.Image:
+            image = base.copy()
+            if orientation is not None:
+                exif = Image.Exif()
+                exif[ExifTags.Base.Orientation] = orientation
+                image.info["exif"] = exif.tobytes()
+            return image
+
+        upright = make_pil(None)
+        rotated_180 = make_pil(3)
+        rotated_90 = make_pil(6)
+        in_memory_90 = base.copy()
+        in_memory_90.getexif()[ExifTags.Base.Orientation] = 6
+        malformed = base.copy()
+        malformed.info["exif"] = b"corrupt-exif"
+
+        processor = _PilDecodeProcessor()
+        try:
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts([upright, rotated_180, rotated_90])
+            )
+            self.assertEqual(len(processor.batches), 1)
+            self.assertEqual(len(processor.batches[0]), 3)
+            self.assertEqual(len({a.content_digest for a in artifacts}), 3)
+            self.assertEqual(len({a.artifact_key for a in artifacts}), 3)
+
+            expected = [
+                (img.size, img.tobytes())
+                for img in (
+                    upright,
+                    ImageOps.exif_transpose(rotated_180),
+                    ImageOps.exif_transpose(rotated_90),
+                )
+            ]
+            self.assertEqual([a.feature for a in artifacts], expected)
+
+            # In-memory getexif() orientation 6 hits the cached orientation-6 artifact.
+            cached_mem = asyncio.run(processor.prepare_media_artifacts([in_memory_90]))
+            self.assertEqual(len(processor.batches), 1)
+            self.assertEqual(cached_mem[0].feature, expected[2])
+
+            # Malformed EXIF falls back to orientation 1 and hits the upright artifact.
+            cached_malformed = asyncio.run(
+                processor.prepare_media_artifacts([malformed])
+            )
+            self.assertEqual(len(processor.batches), 1)
+            self.assertEqual(cached_malformed[0].feature, expected[0])
+        finally:
+            processor.close()
+
+        # Cold decode of in-memory EXIF orientation still rotates when enabled,
+        # and opting out preserves the untransposed pixels.
+        cold = _PilDecodeProcessor()
+        try:
+            cold_rotated = cold.decode_media_snapshot(
+                snapshot_media(in_memory_90), Modality.IMAGE
+            )
+            self.assertEqual(cold_rotated.size, (8, 16))
+            self.assertEqual(cold_rotated.tobytes(), expected[2][1])
+
+            # Mutating the caller image after snapshot does not change decode output.
+            mutated = make_pil(6)
+            snap = snapshot_media(mutated)
+            mutated.info.pop("exif", None)
+            mutated.getexif()[ExifTags.Base.Orientation] = 1
+            decoded_snap = cold.decode_media_snapshot(snap, Modality.IMAGE)
+            self.assertEqual(decoded_snap.size, (8, 16))
+            self.assertEqual(decoded_snap.tobytes(), expected[2][1])
+
+            cold.apply_exif_orientation = False
+            unrotated = cold.decode_media_snapshot(
+                snapshot_media(rotated_90), Modality.IMAGE
+            )
+            self.assertEqual(unrotated.size, (16, 8))
+            self.assertEqual(unrotated.tobytes(), base.tobytes())
+        finally:
+            cold.close()
 
     def test_unknown_model_option_is_part_of_artifact_identity(self):
         processor = _Processor()
