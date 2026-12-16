@@ -610,19 +610,6 @@ def prepare_fp4_moe_weights_for_flashinfer_megamoe(
     )
 
 
-def _as_e8m0(sf: torch.Tensor) -> torch.Tensor:
-    """Per-32 block scales as float8_e8m0fnu. FP32 / BF16 scales must be
-    non-negative powers of two (E8M0 holds only the exponent)."""
-    if sf.dtype == torch.float8_e8m0fnu:
-        return sf
-    if sf.dtype in (torch.uint8, torch.int8):
-        return sf.view(torch.uint8).view(torch.float8_e8m0fnu)
-    bits = sf.float().contiguous().view(torch.int32)
-    if bool((bits & 0x7FFFFF).any()) or bool((bits < 0).any()):
-        raise ValueError("MXFP4 block scales are not powers of two")
-    return ((bits >> 23) & 0xFF).to(torch.uint8).view(torch.float8_e8m0fnu)
-
-
 def _expert_byte_slabs(t: torch.Tensor, num_local: int, name: str) -> torch.Tensor:
     """A one-byte (E, ...) tensor whose expert slices are each one gapless block
     (any inner stride order), viewed as a contiguous (E, bytes) uint8 tensor over
@@ -669,8 +656,8 @@ def _prepare_mxfp4_w4a4_weights(layer: FusedMoE) -> None:
         PrequantizedMoEWeights(
             w13,
             w2,
-            _as_e8m0(layer.w13_weight_scale_inv.data),
-            _as_e8m0(layer.w2_weight_scale_inv.data),
+            layer.w13_weight_scale_inv.data.to(torch.float8_e8m0fnu),
+            layer.w2_weight_scale_inv.data.to(torch.float8_e8m0fnu),
         ),
         intermediate_size=intermediate,
         hidden_size=hidden,

@@ -605,18 +605,14 @@ def test_fp4_experts_without_w4a4_keep_deepgemm_megamoe(monkeypatch):
     module = _load_megamoe_module(monkeypatch)
     calls = []
     _install_fake_fp4_moe_ep(monkeypatch, calls)
-    common = types.ModuleType("sglang.srt.layers.utils.common")
-
-    def copy_or_rebind_param(owner, name, value):
-        getattr(owner, name).data = value
-
-    common.copy_or_rebind_param = copy_or_rebind_param
-    monkeypatch.setitem(
-        sys.modules,
-        "sglang.srt.layers.utils",
-        types.ModuleType("sglang.srt.layers.utils"),
+    # Import the real parameter-binding helper without the full runtime.
+    spec = importlib.util.spec_from_file_location(
+        "sglang.srt.layers.utils.common",
+        Path(module.__file__).parents[1] / "utils/common.py",
     )
-    monkeypatch.setitem(sys.modules, common.__name__, common)
+    common = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, common)
+    spec.loader.exec_module(common)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     layer = _fp4_expert_layer(w4a4=False)
     w13 = layer.w13_weight.data
@@ -630,23 +626,6 @@ def test_fp4_experts_without_w4a4_keep_deepgemm_megamoe(monkeypatch):
     assert mega.backend.megakernel.activation_clamp == 10.0
     (fc1_w, _), _ = mega.backend.transformed_weights
     assert fc1_w.data_ptr() == w13.data_ptr()
-
-
-def test_mxfp4_scales_convert_to_e8m0(monkeypatch):
-    module = _load_megamoe_module(monkeypatch)
-    for dtype in (torch.float32, torch.bfloat16):
-        scales = torch.tensor([1.0, 0.5, 4.0, 2.0**-20], dtype=dtype)
-        assert module._as_e8m0(scales).view(torch.uint8).tolist() == [
-            127,
-            126,
-            129,
-            107,
-        ]
-    raw = torch.tensor([127, 3], dtype=torch.uint8)
-    assert module._as_e8m0(raw).data_ptr() == raw.data_ptr()
-    for bad in (torch.tensor([3.0]), torch.tensor([-1.0])):
-        with pytest.raises(ValueError, match="powers of two"):
-            module._as_e8m0(bad)
 
 
 if __name__ == "__main__":
