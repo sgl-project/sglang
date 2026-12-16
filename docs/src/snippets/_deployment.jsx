@@ -14,6 +14,8 @@
 //                      `multiNodeDockerFlags: string[]` (either source) adds
 //                      `docker run` flags the platform's fabric needs
 //   groupHardware      optional — set false to show one flat hardware row
+//   hardwareGroups     optional — custom hardware rows [{ label, items: hwId[] }]
+//                      overriding the default vendor rows from HARDWARE_CATALOG
 //   variants/quantizations/strategies/nodesOptions  LEGACY 4-dim option lists,
 //                      used when `matchDims` is absent (nodesOptions id is
 //                      `single` or `multi-N` → --nnodes N)
@@ -111,6 +113,10 @@
 //                      A recipe is keyed by page path + hw, match-dim and applied
 //                      overlay-dim ids (ratingKey), so renaming any of them
 //                      resets that recipe's ratings
+// Recipe broadcast: the panel dispatches a "sglang-deploy-recipe" window event
+// ({tags, command}: the selection as ratingKey tags and the shown command with
+// placeholders unfilled) and leaves the latest on window.__sglangDeployRecipe.
+// The Community notes section (_community.jsx) reads it.
 // Component props besides `config` / `benchmarks`:
 //   agenticLink        optional — heading id of the page's agentic long-context
 //                      section; adds a footer link to it under the Playground link
@@ -977,6 +983,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             "docker run --privileged",
             "  --shm-size 64g",
           ]
+        : vendorOf(sel.hw) === "intel"
+        ? [
+            // Intel XPU: The GPU is reached through the render-node device plus
+            // the host's video group GID, per docs/docs/hardware-platforms/xpu.mdx.
+            "docker run --privileged",
+            "  --user root",
+            "  --group-add $(getent group video | cut -d: -f3)",
+            "  --device /dev/dri",
+            "  -v /dev/dri/by-path:/dev/dri/by-path",
+            "  -v /dev/shm:/dev/shm",
+            "  --shm-size 32g",
+          ]
         : [
             "docker run --gpus all",
             "  --shm-size 32g",
@@ -1326,6 +1344,23 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const i = list.findIndex((x) => x.id === hw.id);
       if (i >= 0) list[i] = entry; else list.push(entry); // config overrides by id
     }
+    if (Array.isArray(config.hardwareGroups) && config.hardwareGroups.length) {
+      const byId = new Map();
+      for (const list of Object.values(catalog)) {
+        for (const hw of list) byId.set(hw.id, hw);
+      }
+      const groups = [];
+      for (const g of config.hardwareGroups) {
+        const items = (g.items || [])
+          .filter((id) => supported.has(id) && byId.has(id))
+          .map((id) => {
+            const hw = byId.get(id);
+            return { id: hw.id, label: hw.label, subtitle: hw.vram };
+          });
+        if (items.length) groups.push({ label: g.label, items });
+      }
+      return groups;
+    }
     const groups = [];
     for (const [vendor, list] of Object.entries(catalog)) {
       const items = list.filter((hw) => supported.has(hw.id))
@@ -1673,6 +1708,25 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       }
     : env;
   const command = renderCommand(cellWithRatio, sel, commandEnv, activeRunMode);
+  // Broadcast the recipe for the Community notes section (_community.jsx): the
+  // selection as note tags (the dims the recipe key uses) and the command with
+  // placeholders unfilled, so a note never carries the reader's own values.
+  const recipeTags = (() => {
+    if (!cell || commandBuilder) return {};
+    const out = {};
+    for (const kv of ratingKey(sel).split("&")) {
+      const [k, v] = kv.split("=");
+      if (/^[A-Za-z0-9_]{1,40}$/.test(k) && /^[A-Za-z0-9_.+-]{1,60}$/.test(v || "")) out[k] = v;
+    }
+    return out;
+  })();
+  const recipeCommand = cell && !cell.redirect ? renderCommand(cellWithRatio, sel, {}, activeRunMode) : "";
+  const recipeTagsKey = JSON.stringify(recipeTags);
+  useEffect(() => {
+    const detail = { tags: recipeTags, command: recipeCommand };
+    window.__sglangDeployRecipe = detail;
+    window.dispatchEvent(new CustomEvent("sglang-deploy-recipe", { detail }));
+  }, [recipeTagsKey, recipeCommand]);
   // Speculative-decoding hint on the EFFECTIVE flags — speculation can arrive via
   // the Spec Decode overlay as well as the cell. SGLang resets
   // --max-running-requests to 48 when spec is on and it's unset; verified for both
@@ -2621,7 +2675,17 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         <div style={{ ...s.title, marginBottom: "2px" }}>Hardware Platform</div>
         {hwGroups.map((g) => (
           <div key={g.label || "hardware"} style={s.vendorRow}>
-            {g.label && <div style={s.vendorLabel}>{g.label}</div>}
+            {g.label && (
+              <div
+                style={
+                  hwGroups.some((x) => x.label && x.label.length > 9)
+                    ? { ...s.vendorLabel, width: "92px" }
+                    : s.vendorLabel
+                }
+              >
+                {g.label}
+              </div>
+            )}
             <div style={s.itemsGrid(maxHwCols)}>
               {g.items.map((item) => renderButton(item, "hw", sel.hw))}
               {Array.from({ length: maxHwCols - g.items.length }).map((_, i) => (

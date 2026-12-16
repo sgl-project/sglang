@@ -85,102 +85,291 @@ html.dark table tbody tr:nth-child(even) td,
   background-color: rgba(255,255,255,0.05);
 }
 
-.sgd-model-catalog {
-  margin: 16px 0 24px;
-  border-top: 1px solid rgb(226, 232, 240);
+/* Cookbook directory and cards (/src/snippets/_model_directory.jsx). */
+.sgc-anchor-targets {
+  position: relative;
+  height: 0;
 }
 
-.sgd-model-entry {
-  display: grid;
-  grid-template-columns: minmax(138px, 0.34fr) minmax(0, 1fr);
-  column-gap: 28px;
-  min-width: 0;
-  padding: 17px 0;
+.sgc-anchor-targets > div {
+  scroll-margin-top: 260px;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.sgc-dir-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 14px 0 16px;
+  padding: 14px 0;
+  border-top: 1px solid rgb(226, 232, 240);
   border-bottom: 1px solid rgb(226, 232, 240);
 }
 
-.sgd-model-entry-meta {
+.sgc-dir-search-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 
-.sgd-model-entry-meta h3 {
-  margin: 0;
+.sgc-dir-search {
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  padding: 7px 12px;
+  border: 1px solid rgb(203, 213, 225);
+  border-radius: 8px;
+  background: transparent;
   color: rgb(15, 23, 42);
-  font-size: 0.9rem;
-  font-weight: 650;
-  letter-spacing: 0;
+  font-size: 0.88rem;
   line-height: 1.4;
 }
 
-.sgd-model-entry-ids {
-  min-width: 0;
-}
-
-.sgd-model-id {
-  min-width: 0;
-  padding: 2px 0;
-}
-
-.sgd-model-entry .sgd-model-id code {
-  display: block;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-  color: rgb(51, 65, 85);
-  font-size: 0.78rem;
-  font-weight: 500;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
-
-.sgd-model-entry-note {
-  margin: 7px 0 0;
+.sgc-dir-search::placeholder {
   color: rgb(100, 116, 139);
-  font-size: 0.76rem;
-  line-height: 1.45;
 }
 
-.sgd-model-entry-link {
+.sgc-dir-options {
+  position: absolute;
+  inset: calc(100% + 4px) auto auto 0;
+  z-index: 5;
+  width: min(100%, 28rem);
+  max-height: min(40vh, 18rem);
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid rgb(203, 213, 225);
+  border-radius: 6px;
+  background: white;
+}
+
+html.dark .sgc-dir-options,
+[data-theme="dark"] .sgc-dir-options {
+  background: rgb(30, 30, 30);
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+.sgc-dir-options [role="option"] {
+  padding: 4px 8px;
+  cursor: pointer;
+  font-size: 0.875rem;
+}
+
+.sgc-dir-options [aria-selected="true"],
+.sgc-dir-options [role="option"]:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.sgc-dir-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 12px;
+}
+
+.sgc-dir-label {
+  flex: none;
+  min-width: 68px;
+  padding-top: 12px;
+  color: rgb(100, 116, 139);
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.sgc-dir-pills {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sgc-pill,
+.sgc-dir-btn {
   display: inline-flex;
-  gap: 4px;
   align-items: center;
-  margin-top: 7px;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 2px 12px 0;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 999px;
+  background: transparent;
+  color: rgb(30, 41, 59);
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+}
+
+.sgc-dir-btn {
+  border-radius: 8px;
+}
+
+.sgc-pill:hover,
+.sgc-dir-btn:hover {
+  border-color: rgb(194, 65, 12);
   color: rgb(194, 65, 12);
-  font-size: 0.74rem;
+}
+
+.sgc-pill[data-active="true"] {
+  border-color: rgb(194, 65, 12);
+  background: rgb(194, 65, 12);
+  color: rgb(255, 255, 255);
+}
+
+.sgc-pill-count {
+  color: rgb(100, 116, 139);
+  font-size: 0.8rem;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.sgc-dir-count {
+  color: rgb(100, 116, 139);
+  font-size: 0.78rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.sgc-pill[data-active="true"] .sgc-pill-count {
+  color: rgb(255, 255, 255);
+}
+
+.sgc-dir-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 12px;
+}
+
+.sgc-dir-status {
+  color: rgb(100, 116, 139);
+  font-size: 0.82rem;
+}
+
+.sgc-dir-link {
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: rgb(194, 65, 12);
+  font-size: 0.82rem;
   font-weight: 600;
   text-decoration: none;
+  cursor: pointer;
 }
 
-.sgd-model-entry-link:hover {
+.sgc-dir-link:hover {
   text-decoration: underline;
 }
 
-@media (max-width: 620px) {
-  .sgd-model-entry {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 9px;
-    padding: 15px 0;
-  }
+.sgc-dir-section {
+  margin-top: 24px;
+}
 
-  .sgd-model-entry-meta {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 16px;
-  }
+.sgc-dir-section:first-child {
+  margin-top: 8px;
+}
 
-  .sgd-model-entry-link {
-    flex: none;
-    margin-top: 0;
+.sgc-dir-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.sgc-dir-title {
+  margin: 0;
+  color: rgb(15, 23, 42);
+  font-size: 1.2rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.sgc-dir-subtitle {
+  margin: 0;
+  color: rgb(15, 23, 42);
+  font-size: 1rem;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.sgc-dir-blurb {
+  margin-bottom: 12px;
+  color: rgb(71, 85, 105);
+  font-size: 0.88rem;
+  line-height: 1.55;
+}
+
+.sgc-dir-blurb a {
+  color: rgb(194, 65, 12);
+  text-decoration: underline;
+}
+
+.sgc-dir-expand {
+  margin: -12px 0 28px;
+}
+
+.sgc-dir-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin: 20px 0;
+  padding: 24px;
+  border: 1px dashed rgb(203, 213, 225);
+  border-radius: 12px;
+}
+
+.sgc-dir-empty-title {
+  color: rgb(71, 85, 105);
+  font-size: 0.92rem;
+  font-weight: 600;
+}
+
+.sgc-dir-search:focus-visible,
+.sgc-pill:focus-visible,
+.sgc-dir-btn:focus-visible,
+.sgc-dir-link:focus-visible {
+  border-color: rgb(194, 65, 12);
+  outline: 2px solid rgb(194, 65, 12);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .sgc-pill,
+  .sgc-dir-btn,
+  .sgc-dir-search {
+    min-height: 44px;
   }
 }
 
-/* Cookbook browse pages: <ModelsByTag> cards (/src/snippets/_models_by_tag.jsx). */
 .sgc-model-grid {
   display: grid;
+  /* Keep Mintlify's raised links below the directory search suggestions. */
+  isolation: isolate;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr));
   gap: 12px;
   margin: 16px 0 32px;
@@ -215,9 +404,23 @@ html.dark table tbody tr:nth-child(even) td,
   transition: border-color 0.15s ease;
 }
 
-.sgc-model-card:hover,
-.sgc-model-card:focus-visible {
-  border-color: rgb(213, 88, 22);
+.sgc-model-card:hover {
+  border-color: rgb(194, 65, 12);
+}
+
+.sgc-model-card-link {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: inherit;
+  color: inherit;
+  text-decoration: none;
+}
+
+.sgc-model-card:has(.sgc-model-card-link:focus-visible) {
+  border-color: rgb(194, 65, 12);
+  outline: 2px solid rgb(194, 65, 12);
+  outline-offset: 2px;
 }
 
 .sgc-model-card-vendor {
@@ -247,68 +450,78 @@ html.dark table tbody tr:nth-child(even) td,
 
 .sgc-model-card-tags {
   display: flex;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
   margin-top: auto;
   padding-top: 8px;
-  overflow: hidden;
 }
 
 .sgc-model-tag {
-  flex: none;
-  padding: 0 6px;
+  display: inline-flex;
+  max-width: 100%;
+  text-decoration: none;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px 3px;
   border: 1px solid rgb(226, 232, 240);
   border-radius: 999px;
   color: rgb(100, 116, 139);
-  font-size: 0.66rem;
+  font-size: 0.68rem;
   font-weight: 600;
-  line-height: 1.55;
+  line-height: 1;
 }
 
+.sgc-model-tag:hover,
+.sgc-model-tag:focus-visible,
 .sgc-model-tag[data-current="true"] {
   border-color: rgba(213, 88, 22, 0.45);
   color: rgb(194, 65, 12);
 }
 
-.sgd-chip {
-  display: inline-flex;
-  align-items: center;
-  margin: 2px 4px 2px 0;
-  padding: 2px 8px;
-  border: 1px solid rgba(213, 88, 22, 0.22);
-  border-radius: 999px;
-  background: rgba(213, 88, 22, 0.08);
-  color: rgb(154, 52, 18);
-  font-size: 0.75rem;
-  font-weight: 650;
-  line-height: 1.45;
+@media (prefers-reduced-motion: reduce) {
+  .sgc-pill,
+  .sgc-dir-btn,
+  .sgc-model-card {
+    transition: none;
+  }
 }
 
-.sgd-model-tags {
+.sgc-recipe-tags {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-  margin: 8px 0 30px;
+  margin: 8px 0 24px;
 }
 
-.sgd-model-tags .sgd-chip {
-  margin: 0;
+.sgc-recipe-tags > :is(a, span) {
   padding: 4px 9px;
-  border: 0;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.4;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.sgc-recipe-tags > a {
   background: #eef2ff;
   color: #3730a3;
-  font-size: 12px;
-  font-weight: 750;
-  line-height: 1.4;
+  text-decoration: none;
 }
 
-.sgd-model-tags + h2 {
+.sgc-recipe-tags > a:is(:hover, :focus-visible),
+.sgc-model-tag:is(:hover, :focus-visible) {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.sgc-recipe-tags + h2 {
   margin-top: 0;
 }
 
-.prose:has(.sgd-model-tags) {
+.prose:has(.sgc-recipe-tags):has(.sgd-command-builder) {
   overflow-x: clip;
   overflow-y: visible;
 }
@@ -974,33 +1187,87 @@ html.dark .sgd-command-builder, [data-theme="dark"] .sgd-command-builder {
   .sgd-command-builder *, .sgd-command-builder *::before, .sgd-command-builder *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
 }
 
-
-html.dark .sgd-model-catalog,
-[data-theme="dark"] .sgd-model-catalog,
-html.dark .sgd-model-entry,
-[data-theme="dark"] .sgd-model-entry {
-  border-color: rgba(148, 163, 184, 0.2);
+html.dark .sgc-dir-bar,
+[data-theme="dark"] .sgc-dir-bar,
+html.dark .sgc-dir-empty,
+[data-theme="dark"] .sgc-dir-empty {
+  border-color: rgba(148, 163, 184, 0.22);
 }
 
-html.dark .sgd-model-entry-meta h3,
-[data-theme="dark"] .sgd-model-entry-meta h3 {
+html.dark .sgc-dir-search,
+[data-theme="dark"] .sgc-dir-search,
+html.dark .sgc-pill,
+[data-theme="dark"] .sgc-pill,
+html.dark .sgc-dir-btn,
+[data-theme="dark"] .sgc-dir-btn {
+  border-color: rgba(148, 163, 184, 0.28);
   color: rgb(241, 245, 249);
 }
 
-html.dark .sgd-model-entry .sgd-model-id code,
-[data-theme="dark"] .sgd-model-entry .sgd-model-id code {
-  background: transparent;
-  color: rgb(203, 213, 225);
-}
-
-html.dark .sgd-model-entry-note,
-[data-theme="dark"] .sgd-model-entry-note {
+html.dark .sgc-dir-search::placeholder,
+[data-theme="dark"] .sgc-dir-search::placeholder,
+html.dark .sgc-dir-label,
+[data-theme="dark"] .sgc-dir-label,
+html.dark .sgc-pill-count,
+[data-theme="dark"] .sgc-pill-count,
+html.dark .sgc-dir-count,
+[data-theme="dark"] .sgc-dir-count,
+html.dark .sgc-dir-status,
+[data-theme="dark"] .sgc-dir-status {
   color: rgb(148, 163, 184);
 }
 
-html.dark .sgd-model-entry-link,
-[data-theme="dark"] .sgd-model-entry-link {
+html.dark .sgc-dir-title,
+[data-theme="dark"] .sgc-dir-title,
+html.dark .sgc-dir-subtitle,
+[data-theme="dark"] .sgc-dir-subtitle {
+  color: rgb(241, 245, 249);
+}
+
+html.dark .sgc-dir-blurb,
+[data-theme="dark"] .sgc-dir-blurb,
+html.dark .sgc-dir-empty-title,
+[data-theme="dark"] .sgc-dir-empty-title {
+  color: rgb(203, 213, 225);
+}
+
+html.dark .sgc-pill:hover,
+[data-theme="dark"] .sgc-pill:hover,
+html.dark .sgc-dir-btn:hover,
+[data-theme="dark"] .sgc-dir-btn:hover {
+  border-color: rgb(251, 146, 60);
   color: rgb(251, 146, 60);
+}
+
+html.dark .sgc-pill[data-active="true"],
+[data-theme="dark"] .sgc-pill[data-active="true"] {
+  border-color: rgb(251, 146, 60);
+  background: rgb(251, 146, 60);
+  color: rgb(15, 23, 42);
+}
+
+html.dark .sgc-pill[data-active="true"] .sgc-pill-count,
+[data-theme="dark"] .sgc-pill[data-active="true"] .sgc-pill-count {
+  color: rgb(15, 23, 42);
+}
+
+html.dark .sgc-dir-link,
+[data-theme="dark"] .sgc-dir-link,
+html.dark .sgc-dir-blurb a,
+[data-theme="dark"] .sgc-dir-blurb a {
+  color: rgb(251, 146, 60);
+}
+
+html.dark .sgc-dir-search:focus-visible,
+[data-theme="dark"] .sgc-dir-search:focus-visible,
+html.dark .sgc-pill:focus-visible,
+[data-theme="dark"] .sgc-pill:focus-visible,
+html.dark .sgc-dir-btn:focus-visible,
+[data-theme="dark"] .sgc-dir-btn:focus-visible,
+html.dark .sgc-dir-link:focus-visible,
+[data-theme="dark"] .sgc-dir-link:focus-visible {
+  border-color: rgb(251, 146, 60);
+  outline-color: rgb(251, 146, 60);
 }
 
 html.dark .sgc-model-card,
@@ -1009,10 +1276,14 @@ html.dark .sgc-model-card,
 }
 
 html.dark .sgc-model-card:hover,
-[data-theme="dark"] .sgc-model-card:hover,
-html.dark .sgc-model-card:focus-visible,
-[data-theme="dark"] .sgc-model-card:focus-visible {
+[data-theme="dark"] .sgc-model-card:hover {
   border-color: rgb(251, 146, 60);
+}
+
+html.dark .sgc-model-card:has(.sgc-model-card-link:focus-visible),
+[data-theme="dark"] .sgc-model-card:has(.sgc-model-card-link:focus-visible) {
+  border-color: rgb(251, 146, 60);
+  outline-color: rgb(251, 146, 60);
 }
 
 html.dark .sgc-model-card-vendor,
@@ -1036,22 +1307,19 @@ html.dark .sgc-model-tag,
   color: rgb(148, 163, 184);
 }
 
+:is(html.dark, [data-theme="dark"]) .sgc-model-tag:is(:hover, :focus-visible),
 html.dark .sgc-model-tag[data-current="true"],
 [data-theme="dark"] .sgc-model-tag[data-current="true"] {
   border-color: rgba(251, 146, 60, 0.5);
   color: rgb(251, 146, 60);
 }
 
-html.dark .sgd-chip,
-[data-theme="dark"] .sgd-chip {
-  border-color: rgba(251, 146, 60, 0.3);
-  background: rgba(251, 146, 60, 0.12);
-  color: rgb(253, 186, 116);
+:is(html.dark, [data-theme="dark"]) .sgc-recipe-tags > span {
+  background: rgba(148, 163, 184, 0.12);
+  color: rgb(203, 213, 225);
 }
 
-html.dark .sgd-model-tags .sgd-chip,
-[data-theme="dark"] .sgd-model-tags .sgd-chip {
-  border: 0;
+:is(html.dark, [data-theme="dark"]) .sgc-recipe-tags > a {
   background: rgba(129, 140, 248, 0.18);
   color: rgb(199, 210, 254);
 }

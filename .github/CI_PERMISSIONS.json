@@ -53,6 +53,12 @@
         "cooldown_interval_minutes": 60,
         "reason": "custom override"
     },
+    "Jzz1943": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 0,
+        "reason": "custom override"
+    },
     "Makcum888e": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
@@ -70,6 +76,12 @@
         "can_rerun_failed_ci": true,
         "cooldown_interval_minutes": 0,
         "reason": "top contributor"
+    },
+    "SYChen123": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 0,
+        "reason": "custom override"
     },
     "Shunkangz": {
         "can_tag_run_ci_label": true,
@@ -155,6 +167,12 @@
         "cooldown_interval_minutes": 0,
         "reason": "custom override"
     },
+    "avjves": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 0,
+        "reason": "custom override"
+    },
     "caihuali95": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
@@ -185,6 +203,12 @@
         "cooldown_interval_minutes": 0,
         "reason": "top contributor"
     },
+    "chunxiaozheng": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 0,
+        "reason": "custom override"
+    },
     "chunyuan-w": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
@@ -192,6 +216,12 @@
         "reason": "custom override"
     },
     "cyxlily": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 0,
+        "reason": "custom override"
+    },
+    "db-ol": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
         "cooldown_interval_minutes": 0,
@@ -244,6 +274,12 @@
         "can_rerun_failed_ci": true,
         "cooldown_interval_minutes": 60,
         "reason": "custom override"
+    },
+    "htyu": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 15,
+        "reason": "TLX kernels (Meta)"
     },
     "htzo": {
         "can_tag_run_ci_label": true,
@@ -353,6 +389,12 @@
         "cooldown_interval_minutes": 0,
         "reason": "custom override"
     },
+    "plotfi": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 15,
+        "reason": "TLX kernels (Meta)"
+    },
     "polisettyvarma": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
@@ -413,6 +455,12 @@
         "cooldown_interval_minutes": 0,
         "reason": "custom override"
     },
+    "team-ai-agent": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 30,
+        "reason": "custom override"
+    },
     "thanhhao98": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
@@ -442,6 +490,12 @@
         "can_rerun_failed_ci": true,
         "cooldown_interval_minutes": 0,
         "reason": "custom override"
+    },
+    "wlei-llvm": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 15,
+        "reason": "TLX kernels (Meta)"
     },
     "xinguozhu-2026": {
         "can_tag_run_ci_label": true,
@@ -496,5 +550,11 @@
         "can_rerun_failed_ci": true,
         "cooldown_interval_minutes": 0,
         "reason": "custom override"
+    },
+    "zztbit": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 15,
+        "reason": "TLX kernels (Meta)"
     }
 }

@@ -30,7 +30,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _ExtendMode:
@@ -82,6 +82,7 @@ class TestPrefillCPBCGReplay(CustomTestCase):
             seq_lens_cpu=[1534, 161, 353],
             extend_seq_lens_cpu=[1534, 161, 353],
             extend_prefix_lens_cpu=[0, 0, 0],
+            bidir_blocks=None,
         )
 
     def _enable_zigzag(self):

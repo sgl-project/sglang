@@ -195,6 +195,67 @@ def _worker() -> int:
     return 1 if verdict.item() else 0
 
 
+def _check_h3_lora_fallback() -> None:
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
+        MiniMaxH3DiTArchConfig,
+    )
+    from sglang.multimodal_gen.runtime.layers.lora.linear import (
+        RowParallelLinearWithLoRA,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import MiniMaxH3DiTBlock
+
+    width = 128
+    arch = MiniMaxH3DiTArchConfig(
+        hidden_size=width,
+        num_attention_heads=2,
+        attention_head_dim=64,
+        rope_inv_freq_len=8,
+        ffn_hidden_size=width,
+    )
+    block = MiniMaxH3DiTBlock(
+        arch, None, prefix="blocks.0", use_adaln_cache=True
+    ).cuda()
+    block.attn.qkv_proj.weight.fill_(1 / width)
+    block.mlp.fc1.weight.fill_(1 / width)
+    block.attn.out_proj.weight.zero_()
+    block.mlp.fc2.weight.zero_()
+
+    x = torch.ones(1, width, device="cuda", dtype=torch.bfloat16)
+    zeros = torch.zeros_like(x)
+    kwargs = dict(
+        adaln_input=zeros,
+        adaln_params=(zeros, zeros, x, zeros, zeros, x),
+        combined_indices=torch.tensor([0], device="cuda"),
+        rope_cache=None,
+        cu_seqlens=torch.tensor([0, 1], device="cuda", dtype=torch.int32),
+        max_seqlen=1,
+    )
+    # For one token attention returns V. Keep the real output projection, but
+    # don't require a particular attention backend or checkpoint.
+    with patch.object(block.attn, "_attend", lambda x, q, k, v, **kw: v.flatten(1)):
+        for owner, name in ((block.attn, "out_proj"), (block.mlp, "fc2")):
+            assert block._takes_peer_partials(x), name
+            layer = RowParallelLinearWithLoRA(
+                getattr(owner, name), lora_rank=1, lora_alpha=1
+            )
+            # A one-hot rank-one update adds just input channel 0 (rank 0's
+            # shard) to output channel 0; it must survive the regular all-reduce.
+            a = torch.zeros_like(x)
+            a[0, 0] = 1
+            layer.set_lora_weights(a, a.T.contiguous(), merge_weights=False)
+            with patch.object(owner, name, layer):
+                assert not block._takes_peer_partials(x), name
+                actual = block(x.clone(), **kwargs)
+            expected = x.clone()
+            # V is one; the MLP's fc2 input is SwiGLU(1, 1).
+            expected[:, 0] += (
+                1 if name == "out_proj" else torch.nn.functional.silu(x[:, 0])
+            )
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=name)
+
+
 def _tp_worker() -> int:
     """One rank: a row-parallel layer's all-reduce folded into the Z-Image norm
     kernel, Qwen-Image-2.1's gate and MiniMax-H3's gate kernels, against the
@@ -209,6 +270,7 @@ def _tp_worker() -> int:
     torch.cuda.set_device(rank)
     torch.set_grad_enabled(False)  # as when serving; the staged GEMM needs it
     maybe_init_distributed_environment_and_model_parallel(tp_size=_WORLD, sp_size=1)
+    _check_h3_lora_fallback()
 
     from sglang.kernels.kda_kernels.residual_gate_add_jit import _route
     from sglang.kernels.ops.diffusion import (
@@ -224,6 +286,7 @@ def _tp_worker() -> int:
         TP_PEER_PARTIALS,
         row_parallel_deferred,
     )
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import get_tp_group
     from sglang.multimodal_gen.runtime.layers.linear import RowParallelLinear
     from sglang.multimodal_gen.runtime.models.dits.qwen_image21 import (
         projected_residual_gate_add,
@@ -234,8 +297,12 @@ def _tp_worker() -> int:
         zimage_rmsnorm_tanh_mul_add,
     )
 
-    if not torch.cuda.can_device_access_peer(rank, 1 - rank):
-        print("SKIP no peer-to-peer access between the two devices", flush=True)
+    # the path's own gate: peer access reported AND a peer write delivered
+    if not TP_PEER_PARTIALS.ready(get_tp_group()):
+        if rank == 0:
+            print("TP_PEER_PARTIALS_PARITY SKIP: unavailable on these GPUs", flush=True)
+        dist.barrier()
+        dist.destroy_process_group()
         return 0
 
     def raw(t):
@@ -438,6 +505,8 @@ class TestIpcA2ATwoGpu(CustomTestCase):
         if proc.returncode != 0:
             print(proc.stderr, file=sys.stderr)
         self.assertEqual(proc.returncode, 0, "peer partials diverged from all-reduce")
+        if "TP_PEER_PARTIALS_PARITY SKIP" in proc.stdout:
+            self.skipTest("TP peer partials are unavailable between these GPUs")
         self.assertIn("TP_PEER_PARTIALS_PARITY PASS", proc.stdout)
 
 
