@@ -536,10 +536,29 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             ),
         )
 
+        graph_shared_output = getattr(self.model_runner, "graph_shared_output", None)
+        draft_logits_buffer = None
+        if (
+            graph_shared_output is not None
+            and getattr(graph_shared_output, "dtype", torch.float) == torch.bfloat16
+            and self.topk == 1
+            and not get_spec().speculative_use_rejection_sampling
+            and num_seqs <= graph_shared_output.max_rows
+        ):
+            hot_token_id = getattr(self.model_runner.model, "hot_token_id", None)
+            draft_vocab = (
+                len(hot_token_id)
+                if hot_token_id is not None
+                else self.model_runner.model_config.vocab_size
+            )
+            draft_logits_buffer = graph_shared_output.get_logits_buffer(
+                draft_vocab, rows=num_seqs
+            )
         forward_batch = ForwardBatch(
             forward_mode=ForwardMode.DECODE,
             batch_size=num_seqs,
             input_ids=None,
+            next_token_logits_buffer=draft_logits_buffer,
             req_pool_indices=req_pool_indices,
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens_cpu,
