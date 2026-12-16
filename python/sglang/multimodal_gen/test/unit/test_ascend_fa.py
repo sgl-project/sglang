@@ -476,7 +476,7 @@ def native(monkeypatch, adapter):
     config.clear()
     native_float = Mock(side_effect=lambda q, *a, **kw: (torch.zeros_like(q), None))
     monkeypatch.setattr(
-        torch.ops.npu, "npu_fused_infer_attention_score", native_float, raising=False
+        ascend_fa, "fused_infer_attention_score", native_float, raising=False
     )
     # The packed native entry point checks NPU devices before invoking the op.
     monkeypatch.setattr(

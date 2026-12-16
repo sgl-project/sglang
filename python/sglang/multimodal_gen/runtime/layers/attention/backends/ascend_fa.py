@@ -16,8 +16,11 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context_or_none,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum, current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+if current_platform.is_npu():
+    from sgl_kernel_npu.operators.attention import fused_infer_attention_score
 
 logger = init_logger(__name__)
 
@@ -151,7 +154,7 @@ def fused_infer_attention_varlen(
         else:
             q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
 
-    output, lse = torch.ops.npu.npu_fused_infer_attention_score(
+    output, lse = fused_infer_attention_score(
         q,
         k,
         v,
@@ -316,7 +319,7 @@ class AscendFAImpl(AttentionImpl):
         query = query.transpose(1, 2)
         key = key.transpose(1, 2).contiguous()
         value = value.transpose(1, 2).contiguous()
-        output, lse = torch.ops.npu.npu_fused_infer_attention_score(
+        output, lse = fused_infer_attention_score(
             query,
             key,
             value,
