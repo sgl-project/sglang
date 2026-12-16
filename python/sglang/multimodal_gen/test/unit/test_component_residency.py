@@ -912,12 +912,29 @@ def test_finish_use_after_a_partial_move_clears_the_mark(monkeypatch):
     _assert_whole_module_on(module, device)
 
 
-@pytest.mark.parametrize("in_between", ["nothing", "use", "finish_use and use"])
-def test_failed_on_device_cast_is_not_taken_for_ready(monkeypatch, in_between):
+@pytest.mark.parametrize(
+    "in_between, device_name",
+    [
+        ("nothing", "cpu"),
+        ("use", "cpu"),
+        ("finish_use and use", "cpu"),
+        ("failed use and use", "cpu"),
+        # only a real host/device split lets a failed move point everything back
+        pytest.param(
+            "finish_use, failed use and use", "accelerator", marks=_requires_accelerator
+        ),
+    ],
+)
+def test_failed_on_device_cast_is_not_taken_for_ready(
+    monkeypatch, in_between, device_name
+):
     """Tensors already on the device are cast in place and cannot be pointed back, so a cast
-    that fails partway must not pass the one-tensor check, even after uses that move the
-    module without that dtype; the retry is bit-exact."""
-    device = torch.device("cpu")
+    that fails partway must not pass the one-tensor check, even after uses (or failed uses)
+    that move the module without that dtype; the retry is bit-exact."""
+    if device_name == "accelerator":
+        device = _test_device("cuda" if torch.cuda.is_available() else "mps")
+    else:
+        device = torch.device(device_name)
     monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
     module = torch.nn.Sequential(
         torch.nn.Linear(4, 4), _OutOfMemoryOnFirstMove(), torch.nn.Linear(4, 4)
@@ -926,6 +943,9 @@ def test_failed_on_device_cast_is_not_taken_for_ready(monkeypatch, in_between):
         name: tensor.detach().to(torch.bfloat16)
         for name, tensor in module.state_dict().items()
     }
+    module[1].failures_left = 0
+    module.to(device)
+    module[1].failures_left = 1
     use = ComponentUse("TextEncodingStage", "text_encoder", target_dtype=torch.bfloat16)
     use_without_dtype = ComponentUse("TextEncodingStage", "text_encoder")
     strategy = ComponentOffloadStrategy()
@@ -934,6 +954,10 @@ def test_failed_on_device_cast_is_not_taken_for_ready(monkeypatch, in_between):
         strategy.prepare_for_use(module, use, ResidencyState())
     if in_between.startswith("finish_use"):
         strategy.finish_use(module, use, ResidencyState())
+    if "failed use" in in_between:
+        module[1].failures_left = 1
+        with pytest.raises(torch.OutOfMemoryError):
+            strategy.prepare_for_use(module, use_without_dtype, ResidencyState())
     if in_between.endswith("use"):
         strategy.prepare_for_use(module, use_without_dtype, ResidencyState())
 
@@ -946,7 +970,7 @@ def test_failed_on_device_cast_is_not_taken_for_ready(monkeypatch, in_between):
     )
     strategy.prepare_for_use(module, use, ResidencyState())
     for name, tensor in module.state_dict().items():
-        assert torch.equal(tensor, expected[name]), name
+        assert torch.equal(tensor.cpu(), expected[name]), name
 
 
 def test_failed_cast_of_a_module_keeping_a_host_buffer_is_marked(monkeypatch):
@@ -955,6 +979,15 @@ def test_failed_cast_of_a_module_keeping_a_host_buffer_is_marked(monkeypatch):
     leave the module marked, not ready, and loaded whole by the next use."""
     device = torch.device("meta")
     monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+    scans = []
+    scan = residency_strategies._original_tensors
+
+    def record_scan(*args, **kwargs):
+        scans.append(args)
+        return scan(*args, **kwargs)
+
+    monkeypatch.setattr(residency_strategies, "_original_tensors", record_scan)
     failing = _OutOfMemoryOnFirstMove()
     failing.failures_left = 0
     module = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Module(), failing)
@@ -967,11 +1000,13 @@ def test_failed_cast_of_a_module_keeping_a_host_buffer_is_marked(monkeypatch):
     with pytest.raises(torch.OutOfMemoryError):
         strategy.prepare_for_use(module, use, ResidencyState())
 
+    assert scans == []
     assert residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
     assert not residency_strategies._module_ready_on_local_device(
         module, dtype=torch.bfloat16
     )
     strategy.prepare_for_use(module, use, ResidencyState())
+    assert len(scans) == 1
     _assert_whole_module_on(module, device)
     assert {
         tensor.dtype for tensor in chain(module.parameters(), module.buffers())
@@ -1052,13 +1087,15 @@ def test_failed_device_move_copies_swapped_parameters_back_to_the_host(monkeypat
     assert {tensor.device.type for tensor in module.parameters()} == {"cpu"}
 
 
+@pytest.mark.parametrize("wait_fails", [False, True])
 @pytest.mark.parametrize("shared_pool", [False, True])
 def test_failed_prefetch_waits_for_its_stream_before_dropping_device_copies(
-    monkeypatch, shared_pool
+    monkeypatch, shared_pool, wait_fails
 ):
     """Copies queued on the prefetch stream write the device tensors a failed prefetch
     drops, or, on a shared pool, the only copy later reads on the default stream use,
-    so that stream must finish before the error leaves the prefetch."""
+    so that stream must finish before the error leaves the prefetch. A wait that fails
+    itself (an async CUDA error, Ctrl-C) must still leave the module pointed back or marked."""
     device = torch.device("meta")
     monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
@@ -1069,9 +1106,13 @@ def test_failed_prefetch_waits_for_its_stream_before_dropping_device_copies(
     refs = _tensor_refs(module)
     devices_at_sync = []
     default_stream, prefetch_stream = Mock(), Mock()
-    prefetch_stream.synchronize.side_effect = lambda: devices_at_sync.append(
-        module[0].weight.device
-    )
+
+    def synchronize():
+        devices_at_sync.append(module[0].weight.device)
+        if wait_fails:
+            raise KeyboardInterrupt
+
+    prefetch_stream.synchronize.side_effect = synchronize
     streams = [default_stream]
 
     @contextmanager
@@ -1094,11 +1135,15 @@ def test_failed_prefetch_waits_for_its_stream_before_dropping_device_copies(
     # an event left by an earlier prefetch no longer describes this load
     strategy._ready_events["text_encoder"] = Mock()
 
-    with pytest.raises(torch.OutOfMemoryError):
+    with pytest.raises(
+        KeyboardInterrupt if wait_fails else torch.OutOfMemoryError
+    ) as e:
         strategy.prefetch_for_use(
             module, ComponentUse("TextEncodingStage", "text_encoder"), ResidencyState()
         )
 
+    if wait_fails:
+        assert isinstance(e.value.__context__, torch.OutOfMemoryError)
     assert devices_at_sync == [device]
     default_stream.synchronize.assert_not_called()
     if shared_pool:

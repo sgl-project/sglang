@@ -73,7 +73,7 @@ def _module_to_local_device(
     # the device; a shared pool records none, since each host tensor frees as it moves
     original_tensors = None
     if not current_platform.device_shares_host_memory() and not (
-        # unmarked, the whole module is where its reference tensor is
+        # a reference tensor already on the device stays there, so a failure is marked
         not marked and tensor is not None and _same_device(tensor.device, device)
     ):
         original_tensors = _original_tensors(module, device)
@@ -85,13 +85,16 @@ def _module_to_local_device(
     except BaseException as error:
         # Module._apply's frames would hold a device copy for as long as the error lives
         traceback.clear_frames(error.__traceback__)
-        if current_platform.is_cuda():
-            # copies queued on this stream (the prefetch one when prefetching) still
-            # write the device tensors dropped or read after this
-            torch.get_device_module().current_stream().synchronize()
-        if original_tensors is not None:
-            _restore_original_tensors(module, original_tensors)
-        _mark_partial_move(module, device=device, dtype=dtype)
+        try:
+            if current_platform.is_cuda():
+                # copies queued on this stream (the prefetch one when prefetching) still
+                # write the device tensors dropped or read after this
+                torch.get_device_module().current_stream().synchronize()
+        finally:
+            # a failed wait (an async CUDA error, Ctrl-C) must not leave it split unmarked
+            if original_tensors is not None:
+                _restore_original_tensors(module, original_tensors)
+            _mark_partial_move(module, device=device, dtype=dtype)
         raise
     if dtype is not None or module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:
         module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
