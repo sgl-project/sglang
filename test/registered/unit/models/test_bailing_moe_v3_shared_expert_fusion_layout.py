@@ -8,7 +8,9 @@ router emits.
 """
 
 import contextlib
+import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
@@ -19,7 +21,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.models import bailing_moe_v3
 from sglang.srt.models.bailing_moe_nextn import BailingMoeForCausalLMNextN
 from sglang.srt.models.bailing_moe_v3 import BailingMoE, BailingMoeV3ForCausalLM
-from sglang.srt.runtime_context import get_context, get_exec, get_model, get_parallel
+from sglang.srt.runtime_context import get_context, get_model, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -165,15 +167,43 @@ class TestBailingMoeV3SharedExpertFusionLayout(CustomTestCase):
             for layer_id in (1, 2):
                 self._assert_standalone(self._layer(layer_id))
 
-    def test_waterfill_is_kept_on_every_layer_router(self):
-        with get_exec().moe.override(enable_waterfill=True), self._model() as layout:
-            self.assertTrue(layout.use_waterfill)
+    def test_load_balancer_routing_is_kept_on_every_layer_router(self):
+        fake_pipeline = SimpleNamespace(
+            capabilities=SimpleNamespace(
+                routes_shared_expert=True, requires_post_topk_routing=False
+            ),
+            is_applicable=lambda _cfg: None,
+        )
+        fake_sglang_adapter = SimpleNamespace(
+            to_deployment_config=lambda _ctx, *, routes_shared_expert: SimpleNamespace(
+                routes_shared_expert=routes_shared_expert
+            )
+        )
+        fake_adapters = SimpleNamespace(sglang=fake_sglang_adapter)
+        with (
+            patch(
+                "sglang.srt.eplb.moe_load_balancer_glue.get_configured_moe_load_balancer_pipeline",
+                return_value=fake_pipeline,
+            ),
+            patch.dict(
+                sys.modules,
+                {
+                    "evenmoe": SimpleNamespace(adapters=fake_adapters),
+                    "evenmoe.adapters": fake_adapters,
+                    "evenmoe.adapters.sglang": fake_sglang_adapter,
+                },
+            ),
+            self._model() as layout,
+        ):
+            self.assertTrue(layout.routed_by_load_balancer)
             fused, standalone = self._layer(1), self._layer(2)
-        # Waterfill appends the shared column itself: no router-written slot.
+        # The load balancer appends the shared column itself: no router-written slot.
         for layer in (fused, standalone):
-            self.assertTrue(layer.topk.enable_waterfill)
             self.assertEqual(layer.topk.topk_config.top_k, _TOP_K)
-            self.assertTrue(layer.topk.topk_config.shared_experts.use_waterfill)
+            self.assertEqual(layer.topk.topk_config.num_shared_topk_slots, 0)
+            self.assertTrue(
+                layer.topk.topk_config.shared_experts.routed_by_load_balancer
+            )
         self.assertEqual(fused.num_fused_shared_experts, 1)
         self.assertEqual(standalone.num_fused_shared_experts, 0)
 

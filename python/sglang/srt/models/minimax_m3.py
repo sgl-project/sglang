@@ -624,6 +624,8 @@ class MiniMaxM3MoE(nn.Module):
                 staged_buf = self._route_and_stage_mega_moe(
                     hidden_states, router_logits, forward_batch
                 )
+        elif self.topk.moe_load_balancer is not None:
+            self.topk.empty_topk_output(hidden_states.device)
         if num_tokens and staged_buf is None:
             output = self.topk(
                 hidden_states,
@@ -781,7 +783,7 @@ class MiniMaxM3MoE(nn.Module):
             or config.num_shared_topk_slots
             or config.custom_routing_function is not None
             or config.torch_native
-            or getattr(self.topk, "enable_waterfill", False)
+            or self.topk.moe_load_balancer is not None
             or exec_config.moe.enable_eplb
             or (
                 exec_config.moe.ep_dispatch_algorithm is not None

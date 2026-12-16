@@ -52,7 +52,10 @@ class TestModelScopePhases(CustomTestCase):
         self.assertIs(get_model().shared_experts, outer)
 
     def test_post_load_preparation_is_scoped(self):
-        self._assert_phase_scoped(self.runner._prepare_loaded_model, "prepare_moe_topk")
+        self.runner.moe_load_balancer = object()
+        self._assert_phase_scoped(
+            self.runner._prepare_loaded_model, "commit_initial_moe_placement"
+        )
 
     def test_attention_backend_init_is_scoped(self):
         self._assert_phase_scoped(

@@ -22,7 +22,7 @@ def resolve(ep=2, tp=2, a2a="none", mode="prefill"):
         dcp_size=1,
         enable_mixed_chunk=False,
         moe_dp_size=1,
-        enable_waterfill=False,
+        moe_load_balancer_algorithm=None,
         pp_size=1,
         disaggregation_mode=mode,
         cuda_graph_config=None,

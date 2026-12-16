@@ -44,6 +44,84 @@ _LOG_INPUT = get_bool_env_var("SGLANG_EXPERT_LOCATION_UPDATER_LOG_INPUT")
 class ExpertLocationUpdater:
     def __init__(self):
         self._first_execution = True
+        self._layer_temp_buffers = {}
+
+    def prepare_layer_buffers(self, weights_by_layer: Dict[int, List[torch.Tensor]]):
+        """Reserve one layer of scratch before the KV cache is sized.
+
+        Refreshes run serially. Each layer gets typed views of the same storage
+        so quantized and unquantized layers can have different weight layouts.
+        """
+        if not weights_by_layer.keys() or not all(weights_by_layer.values()):
+            raise ValueError(
+                "Layer refresh requires routed expert weights for each MoE layer."
+            )
+
+        def words(tensor):
+            return (tensor.nbytes + 7) // 8
+
+        capacity = max(sum(map(words, layer)) for layer in weights_by_layer.values())
+        device = next(iter(weights_by_layer.values()))[0].device
+        storage = torch.empty(capacity, dtype=torch.int64, device=device)
+        for layer_id, weights in weights_by_layer.items():
+            buffers = []
+            offset = 0
+            for weight in weights:
+                if weight.device != device:
+                    raise ValueError(
+                        "Layer refresh requires all expert weights on one device."
+                    )
+                size = words(weight)
+                view = storage[offset : offset + size].view(weight.dtype)
+                # P2P sends dense expert slices as-is and packs others contiguously.
+                if _is_dense(weight[0]):
+                    stride = (weight[0].numel(), *weight.stride()[1:])
+                    view = view.as_strided(weight.shape, stride)
+                else:
+                    view = view[: weight.numel()].view(weight.shape)
+                buffers.append(view)
+                offset += size
+            self._layer_temp_buffers[layer_id] = buffers
+
+    def update_layer(
+        self,
+        routed_experts_weights: List[torch.Tensor],
+        new_expert_location_metadata: ExpertLocationMetadata,
+        layer_id: int,
+        nnodes: int,
+        rank: int,
+    ):
+        """Commit a one-layer placement (``new_expert_location_metadata`` holds
+        that single layer) with the P2P mover, then publish it as ``layer_id``."""
+        assert_weight_cache_inactive("moving experts")
+        live = get_global_expert_location_metadata()
+        assert live is not None and new_expert_location_metadata.num_layers == 1
+        if self._first_execution:
+            # Initialize the default communicator before a subset of ranks runs P2P.
+            torch.distributed.barrier()
+            self._first_execution = False
+        world_size = torch.distributed.get_world_size()
+        missing: List[int] = []
+        update_expert_weights_single_layer(
+            routed_experts_weights=routed_experts_weights,
+            temp_buffers=self._layer_temp_buffers[layer_id],
+            old_physical_to_logical_map=live.physical_to_logical_map_cpu[
+                layer_id
+            ].tolist(),
+            new_physical_to_logical_map=new_expert_location_metadata.physical_to_logical_map_cpu[
+                0
+            ].tolist(),
+            num_local_physical_experts=live.num_local_physical_experts,
+            num_gpu_per_node=world_size // nnodes,
+            rank=rank,
+            world_size=world_size,
+            missing_logical_experts_info=missing,
+        )
+        if missing:
+            raise RuntimeError(
+                f"Layer {layer_id} refresh lost expert weights: {missing}"
+            )
+        live.update(new_expert_location_metadata, update_layer_ids=[layer_id])
 
     def update(
         self,

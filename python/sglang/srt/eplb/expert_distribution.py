@@ -430,6 +430,10 @@ class _SinglePassGatherer(ABC):
         expert_location_metadata: ExpertLocationMetadata,
         rank: int,
     ) -> _SinglePassGatherer:
+        if _keeps_per_source_rank_statistics():
+            # The policy solves per source rank: count this rank's own TopK
+            # selections rather than what its local experts received.
+            return _SelectExpertsSinglePassGatherer(expert_location_metadata, rank)
         if get_exec().moe.expert_distribution_recorder_mode == "per_token":
             return _DetailSinglePassGatherer(expert_location_metadata, rank)
 
@@ -445,12 +449,12 @@ class _SinglePassGatherer(ABC):
                 raise NotImplementedError
 
         if get_exec().moe.moe_a2a_backend == "deepep":
-            # NPU dispatch retains expert IDs for graph-padding rows, so receive
-            # counts include padding. Use the separately masked TopK IDs to count
-            # valid routes in normal, low-latency, and auto modes.
-            if get_platform().is_npu or get_exec().moe.deepep_mode == "normal":
+            # Auto can change modes after TopK in a breakable graph. Count
+            # selections once. On NPU, only the selection IDs mask padding.
+            mode = get_exec().moe.deepep_mode
+            if get_platform().is_npu or mode in ("normal", "auto"):
                 return _SelectExpertsSinglePassGatherer(expert_location_metadata, rank)
-            elif get_exec().moe.deepep_mode == "low_latency":
+            elif mode == "low_latency":
                 return _DeepepLowLatencySinglePassGatherer(
                     expert_location_metadata,
                     rank,
@@ -687,7 +691,12 @@ class _DeepepNormalSinglePassGatherer(_LayerBasedCpuSinglePassGatherer):
         num_tokens_per_expert,
     ):
         assert isinstance(local_physical_count_of_layer, list)
-        self._on_layer_data(layer_idx, local_physical_count_of_layer)
+        self._on_layer_data(
+            layer_idx,
+            local_physical_count_of_layer[
+                : self._expert_location_metadata.num_local_physical_experts
+            ],
+        )
 
     def collect(self) -> Dict:
         local_physical_count = super()._collect_objects(
@@ -710,6 +719,9 @@ class _DeepepLowLatencySinglePassGatherer(_LayerBasedGpuSinglePassGatherer):
     def on_deepep_dispatch_low_latency(
         self, layer_idx: int, local_physical_count_of_layer: torch.Tensor
     ):
+        local_physical_count_of_layer = local_physical_count_of_layer[
+            : self._expert_location_metadata.num_local_physical_experts
+        ]
         if local_physical_count_of_layer.shape[0] != self._data.shape[1]:
             if not self._elastic_ep_enabled:
                 self._data[layer_idx, :] += local_physical_count_of_layer
@@ -988,14 +1000,29 @@ class _DetailAccumulator(_UtilizationRateAccumulatorMixin):
         )
 
 
+def _keeps_per_source_rank_statistics() -> bool:
+    """Whether the EvenMoE placement policy solves from the per-source-rank
+    logical_count view, so the recorder keeps the rank dimension instead of
+    summing it."""
+    from sglang.srt.runtime_context import get_resources
+
+    moe_load_balancer = get_resources().moe_load_balancer
+    return (
+        moe_load_balancer is not None
+        and moe_load_balancer.placement_logical_count() == "per_source_rank"
+    )
+
+
 class _StatAccumulator(_UtilizationRateAccumulatorMixin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self._global_physical_count_of_buffered_step = _Buffer.init_new(
+        # Counts are buffered per logical expert, converted when each forward is
+        # appended: a physical slot can change occupant before the dump (per-layer
+        # refresh), and converting then would credit old traffic to the new one.
+        self._logical_count_of_buffered_step = _Buffer.init_new(
             item_shape=(
                 self._expert_location_metadata.num_layers,
-                # Cannot use local_physical_count to support select_experts
-                self._expert_location_metadata.num_physical_experts,
+                self._expert_location_metadata.num_logical_experts,
             ),
             buffer_size=get_exec().moe.expert_distribution_recorder_buffer_size,
             dtype=torch.int32,
@@ -1011,38 +1038,58 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
         outputs: Dict[str, Any],
     ):
         super().append(forward_pass_id, gatherer_key, single_pass_data, outputs)
-        # Can optimize if overhead here is large
-        self._global_physical_count_of_buffered_step.append(
-            single_pass_data["global_physical_count"]
+        # Every layer routed this pass through the placement still live now: a
+        # per-layer refresh commits before its layer routes, at most once a pass.
+        metadata = self._expert_location_metadata
+        # DeepEP normal reports stat_approx as host counts.
+        physical = single_pass_data["global_physical_count"].to(
+            device=metadata.physical_to_logical_map.device, dtype=torch.int32
         )
+        logical = _convert_global_physical_count_to_logical_count(
+            physical,
+            num_layers=metadata.num_layers,
+            num_logical_experts=metadata.num_logical_experts,
+            physical_to_logical_map=metadata.physical_to_logical_map,
+        )
+        self._logical_count_of_buffered_step.append(logical)
 
     def reset(self):
         super().reset()
-        self._global_physical_count_of_buffered_step.reset()
+        self._logical_count_of_buffered_step.reset()
 
     def dump(self, output_mode: _OutputMode):
-        logical_count_of_buffered_step = _convert_global_physical_count_to_logical_count(
-            self._global_physical_count_of_buffered_step.get_all(),
-            num_layers=self._expert_location_metadata.num_layers,
-            num_logical_experts=self._expert_location_metadata.num_logical_experts,
-            physical_to_logical_map=self._expert_location_metadata.physical_to_logical_map,
-        )
+        logical_count_of_buffered_step = self._logical_count_of_buffered_step.get_all()
 
         if self._first_dump:
             self._first_dump = False
             torch.get_device_module().empty_cache()
 
-        torch.distributed.all_reduce(
-            logical_count_of_buffered_step,
-            op=torch.distributed.ReduceOp.SUM,
-            group=self._communication_group,
-        )
+        coupled = _keeps_per_source_rank_statistics()
+        if coupled:
+            from sglang.srt.runtime_context import get_parallel
+
+            group = get_parallel().moe_ep_group
+            local_count = logical_count_of_buffered_step.sum(dim=0).contiguous()
+            logical_count_of_buffered_step = group.all_gather(
+                local_count, dim=0
+            ).reshape(group.world_size, *local_count.shape)
+        else:
+            if output_mode == "object":
+                # dump_record resets the backing buffer before returning to EPLB.
+                logical_count_of_buffered_step = logical_count_of_buffered_step.clone()
+            torch.distributed.all_reduce(
+                logical_count_of_buffered_step,
+                op=torch.distributed.ReduceOp.SUM,
+                group=self._communication_group,
+            )
 
         output = dict(
             rank=self._rank,
             logical_count=logical_count_of_buffered_step,
             average_utilization_rate_over_window=self._get_global_average_utilization_rate(),
         )
+        if coupled:
+            output["logical_count_layout"] = "rank_layer_expert"
 
         if output_mode == "file":
             if self._rank == 0:
@@ -1164,26 +1211,17 @@ class _InfiniteBuffer(_Buffer):
 
 
 def _convert_global_physical_count_to_logical_count(
-    # (whatever, num_layers, num_physical_experts)
+    # (..., num_layers, num_physical_experts)
     global_physical_count: torch.Tensor,
     num_layers: int,
     num_logical_experts: int,
     physical_to_logical_map: torch.Tensor,
 ):
-    dim_extra, _, _ = global_physical_count.shape
-    dtype = global_physical_count.dtype
-    device = global_physical_count.device
-    logical_count = torch.zeros(
-        (dim_extra, num_layers, num_logical_experts), dtype=dtype, device=device
+    logical = global_physical_count.new_zeros(
+        (*global_physical_count.shape[:-2], num_layers, num_logical_experts)
     )
-    logical_count.scatter_add_(
-        dim=2,
-        index=physical_to_logical_map.unsqueeze(0)
-        .expand(dim_extra, -1, -1)
-        .to(torch.int64),
-        src=global_physical_count,
-    )
-    return logical_count
+    index = physical_to_logical_map.long().expand_as(global_physical_count)
+    return logical.scatter_add_(-1, index, global_physical_count)
 
 
 def compute_gpu_physical_count(

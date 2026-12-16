@@ -8,6 +8,7 @@ shared expert, and whether the model treats fusion as disabled.
 """
 
 import contextlib
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -277,16 +278,41 @@ class TestQwenSharedExpertFusionLayout(CustomTestCase):
                 disabled=False,
             )
 
-    def test_qwen3_next_waterfill_stays_off(self):
+    def test_qwen3_next_load_balancer_shared_routing_stays_off(self):
+        observed = []
+        fake_pipeline = SimpleNamespace(
+            capabilities=SimpleNamespace(
+                routes_shared_expert=True, requires_post_topk_routing=False
+            ),
+            is_applicable=lambda cfg: (observed.append(cfg), None)[1],
+        )
+        fake_sglang_adapter = SimpleNamespace(
+            to_deployment_config=lambda _ctx, *, routes_shared_expert: SimpleNamespace(
+                routes_shared_expert=routes_shared_expert
+            )
+        )
+        fake_adapters = SimpleNamespace(sglang=fake_sglang_adapter)
         with (
             self._platform("cuda"),
-            get_exec().moe.override(enable_waterfill=True),
+            patch(
+                "sglang.srt.eplb.moe_load_balancer_glue.get_configured_moe_load_balancer_pipeline",
+                return_value=fake_pipeline,
+            ),
+            patch.dict(
+                sys.modules,
+                {
+                    "evenmoe": SimpleNamespace(adapters=fake_adapters),
+                    "evenmoe.adapters": fake_adapters,
+                    "evenmoe.adapters.sglang": fake_sglang_adapter,
+                },
+            ),
         ):
             layout, block, _ = self._build(
                 Qwen3NextForCausalLM, _qwen3_next_config(), _qwen3_next_block
             )
-        self.assertFalse(layout.use_waterfill)
-        self.assertFalse(block.topk.enable_waterfill)
+        self.assertFalse(observed[0].routes_shared_expert)
+        self.assertFalse(layout.routed_by_load_balancer)
+        self.assertFalse(block.topk.topk_config.shared_experts.routed_by_load_balancer)
         self.assertEqual(block.num_fused_shared_experts, 1)
 
     def test_quantization_method_can_veto_fusion(self):

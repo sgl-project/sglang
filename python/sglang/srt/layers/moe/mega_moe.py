@@ -583,6 +583,9 @@ def _run_mega_routed(
         topk_ids = topk_output.topk_ids
         topk_weights = topk_output.topk_weights
     else:
+        # Idle ranks still participate in the balancer's EP collectives.
+        if moe.topk.moe_load_balancer is not None:
+            moe.topk.empty_topk_output(hidden_states.device)
         topk_ids = None
         topk_weights = None
     if routing is None:

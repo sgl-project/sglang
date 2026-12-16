@@ -62,6 +62,7 @@ from sglang.srt.layers.moe.topk import (
     TopK,
     capture_routed_experts_if_allowed,
 )
+from sglang.srt.layers.moe.utils import is_draft_moe_model
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -526,6 +527,14 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
 
         self.use_block_routing = getattr(config, "expert_capacity", None) is not None
         if self.use_block_routing:
+            if (
+                get_exec().moe.moe_load_balancer_algorithm is not None
+                and not is_draft_moe_model()
+            ):
+                raise ValueError(
+                    "LLaDA2 block routing bypasses TopK and does not support "
+                    "--moe-load-balancer-algorithm."
+                )
             _require_block_routing_simulated_experts_compatibility()
             _require_block_routing_ep1(get_parallel().moe_ep_size)
             if _is_npu:

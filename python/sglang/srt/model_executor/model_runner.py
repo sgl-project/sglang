@@ -48,6 +48,7 @@ from sglang.srt.configs.model_execution import (
     model_execution_config,
 )
 from sglang.srt.configs.update_config import adjust_config_with_unaligned_cpu_tp
+from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.debug_utils.dumper import dumper
 from sglang.srt.distributed import bootstrap
 from sglang.srt.dllm.config import DllmConfig
@@ -227,9 +228,9 @@ from sglang.srt.model_executor.model_runner_components.load_model_utils import (
 )
 from sglang.srt.model_executor.model_runner_components.moe_ep_setup import (
     check_quantized_moe_compatibility,
-    init_lplb_solvers,
+    commit_initial_moe_placement,
+    create_moe_load_balancer,
     prebuild_deepep_v2_buffer,
-    prepare_moe_topk,
 )
 from sglang.srt.model_executor.model_runner_components.ngram_embedding_manager import (
     NgramEmbeddingManager,
@@ -869,8 +870,8 @@ class ModelRunner:
     def initialize(self):
         self.init_memory_saver_adapter()
         self.maybe_init_remote_instance_transfer_engine()
+        self.maybe_init_moe_load_balancer()
         self.maybe_init_expert_location_metadata()
-        self.maybe_init_lplb_solvers()
         self.maybe_init_eplb_manager()
         self.expert_location_updater = ExpertLocationUpdater()
         self.maybe_init_elastic_ep()
@@ -886,7 +887,7 @@ class ModelRunner:
             check_layer_types_hybrid_swa_split(
                 model=self.model, model_config=self.model_config
             )
-        prepare_moe_topk(model=self.model, model_config=self.model_config)
+        self.maybe_commit_initial_moe_placement()
         self.maybe_warmup_bf16_gemms()
 
         self.maybe_init_dwdp()
@@ -921,6 +922,12 @@ class ModelRunner:
             is_draft=self.is_draft_worker,
         )
         allocate_mega_moe_buffers(self.model)
+        if self.layer_placement_refresher is not None:
+            # Release scratch with the weights during sleep. Its contents need no backup.
+            with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_WEIGHTS):
+                self.expert_location_updater.prepare_layer_buffers(
+                    self.model.routed_experts_weights_of_layer
+                )
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -930,6 +937,21 @@ class ModelRunner:
     def maybe_init_remote_instance_transfer_engine(self):
         if remote_instance_transfer_engine_enabled(load_format=self.draft_load_format):
             self.remote_instance_weight_transporter.init_engine()
+
+    def maybe_init_moe_load_balancer(self):
+        """Create the target's EvenMoE balancer before the model is built."""
+        self.moe_load_balancer = (
+            None
+            if self.is_draft_worker
+            else create_moe_load_balancer(model_config=self.model_config)
+        )
+
+    def maybe_commit_initial_moe_placement(self):
+        """Hand the loaded placement to the balancer before the first forward."""
+        if self.moe_load_balancer is not None:
+            commit_initial_moe_placement(
+                model=self.model, moe_load_balancer=self.moe_load_balancer
+            )
 
     def maybe_init_expert_location_metadata(self):
         if self.is_draft_worker:
@@ -943,6 +965,7 @@ class ModelRunner:
             compute_initial_expert_location_metadata(
                 model_config=self.model_config,
                 moe_ep_rank=expert_rank,
+                moe_load_balancer=self.moe_load_balancer,
             )
         )
         if (
@@ -960,21 +983,35 @@ class ModelRunner:
             )
         )
 
-    def maybe_init_lplb_solvers(self):
-        if get_exec().moe.ep_dispatch_algorithm == "lp" and not self.is_draft_worker:
-            init_lplb_solvers(model_config=self.model_config)
-
     def maybe_init_eplb_manager(self):
-        self.eplb_manager = (
-            EPLBManager(
+        from sglang.srt.eplb.moe_load_balancer_glue import refreshes_placement_per_layer
+
+        self.eplb_manager = None
+        self.layer_placement_refresher = None
+        if not get_exec().moe.enable_eplb or self.is_draft_worker:
+            return
+        if not refreshes_placement_per_layer(self.moe_load_balancer):
+            self.eplb_manager = EPLBManager(
                 model_config=self.model_config,
                 get_model=lambda: self.model,
                 get_expert_location_updater=lambda: self.expert_location_updater,
                 get_expert_backup_client=lambda: self.expert_backup_client,
                 get_weight_updater=lambda: self.weight_updater,
+                moe_load_balancer=self.moe_load_balancer,
             )
-            if get_exec().moe.enable_eplb and (not self.is_draft_worker)
-            else None
+            return
+        # Per-layer refresh replaces the periodic whole-model rebalance;
+        # statistics are recorded only when explicitly requested.
+        from sglang.srt.eplb.layer_refresh import LayerPlacementRefresher
+
+        self.layer_placement_refresher = LayerPlacementRefresher(
+            moe_load_balancer=self.moe_load_balancer,
+            get_model=lambda: self.model,
+            get_expert_location_updater=lambda: self.expert_location_updater,
+            refresh_interval=get_exec().moe.eplb_rebalance_num_iterations,
+        )
+        get_context().resources.mlb_placement_refresh = (
+            self.layer_placement_refresher.refresh_layer
         )
 
     def maybe_init_elastic_ep(self):
@@ -3093,7 +3130,6 @@ class ModelRunner:
             reload_relabelled=self._reload_relabelled_expert_weights,
             apply_dp_size=self._apply_dp_size,
             scale_ready_barrier=self._elastic_scale_ready_barrier,
-            init_lplb_solvers=self.maybe_init_lplb_solvers,
             reinit_recorder=self._reinit_expert_distribution_recorder,
             rearm_eplb=self._rearm_eplb_after_elastic_scale,
             ranks_to_retire=ranks_to_retire,

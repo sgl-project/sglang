@@ -32,6 +32,8 @@ def rebalance_experts(
 
     num_layers, num_logical_experts = weight.shape
     weight = weight.float().cpu()
+    # Reserved ranks must not add empty slots to the current placement.
+    active_ranks = active_ranks[:num_gpus]
     num_active_ranks = active_ranks.sum().item()
     num_local_experts = num_replicas // num_gpus
     if num_active_ranks < num_gpus:

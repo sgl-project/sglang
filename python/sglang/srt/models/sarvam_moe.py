@@ -374,7 +374,11 @@ class SarvamMoESparseMoeBlock(nn.Module):
         hidden_states: torch.Tensor,
     ) -> torch.Tensor:
         if hidden_states.shape[0] == 0:
-            return hidden_states
+            if self.topk.moe_load_balancer is None:
+                return hidden_states
+            # Idle ranks must join both routing and expert dispatch.
+            topk_output = self.topk.empty_topk_output(hidden_states.device)
+            return self.experts(hidden_states, topk_output)
 
         num_tokens, hidden_dim = hidden_states.shape
         identity = (

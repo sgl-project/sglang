@@ -56,7 +56,9 @@ def _moe(**topk_overrides):
             _mega_moe_w4a4=False,
             _minimax_activation="swigluoai",
         ),
-        topk=SimpleNamespace(topk_config=topk_config, is_draft=False),
+        topk=SimpleNamespace(
+            topk_config=topk_config, is_draft=False, moe_load_balancer=None
+        ),
         config=SimpleNamespace(
             hidden_size=HIDDEN, intermediate_size=2 * HIDDEN, num_experts_per_tok=TOP_K
         ),
@@ -121,7 +123,7 @@ class TestMegaMoEFusedRoutingGate(_StructurePatches, CustomTestCase):
         moe.e_score_correction_bias = None
         self.assertFalse(self._supported(moe))
         moe = _moe()
-        moe.topk.enable_waterfill = True
+        moe.topk.moe_load_balancer = object()
         self.assertFalse(self._supported(moe))
 
     def test_off_with_eplb_or_expert_dispatch(self):

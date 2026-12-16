@@ -323,7 +323,6 @@ POSITIONAL_FIELD_ORDER = (
     "elastic_ep_backend",
     "enable_elastic_expert_backup",
     "mooncake_ib_device",
-    "enable_waterfill",
     "ep_join_mode",
     "ep_join_rank_offset",
     "elastic_ep_initial_size",
@@ -611,5 +610,6 @@ POSITIONAL_FIELD_ORDER = (
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
     "mm_preprocessing_device",
+    "moe_load_balancer_algorithm",
 )
 # fmt: on

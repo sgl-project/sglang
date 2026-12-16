@@ -25,7 +25,7 @@ from sglang.srt.runtime_context import get_exec
 
 @dataclass
 class ExpertLocationDispatchInfo:
-    ep_dispatch_algorithm: Literal["static", "dynamic", "fake", "lp"]
+    ep_dispatch_algorithm: Literal["static", "dynamic", "fake"]
     # (num_logical_experts,)
     partial_logical_to_rank_dispatch_physical_map: Optional[torch.Tensor]
     # (num_logical_experts, X)
@@ -98,32 +98,9 @@ def transform_select_experts_inputs(
     return router_logits, correction_bias
 
 
-def solve_lplb_prob(
-    topk_ids: torch.Tensor,
-    info: Optional[ExpertLocationDispatchInfo],
-    layer_id: Optional[int],
-) -> Optional[torch.Tensor]:
-    """Run this layer's LPLB solver for ``topk_ids``, if LP dispatch is active.
-
-    The solver contains an EP all-reduce, so it must run outside any compiled
-    region and every EP rank must call it on every forward (including ranks with
-    an empty ``topk_ids``).  Callers pass the routed ids, without fused shared
-    expert columns.
-    """
-    if info is None or info.ep_dispatch_algorithm != "lp":
-        return None
-    from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
-
-    lplb_solver = get_global_lplb_solver(layer_id)
-    if lplb_solver is None:
-        return None
-    return lplb_solver.solve(topk_ids)
-
-
 def topk_ids_logical_to_physical(
     topk_ids: torch.Tensor,
     info: Optional[ExpertLocationDispatchInfo],
-    log2phy_prob: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     if info is None:
         return topk_ids
@@ -132,13 +109,6 @@ def topk_ids_logical_to_physical(
         return _topk_ids_logical_to_physical_static(topk_ids, info)
     if info.ep_dispatch_algorithm in ["dynamic", "fake"]:
         return _topk_ids_logical_to_physical_dynamic(topk_ids, info)
-    if info.ep_dispatch_algorithm == "lp":
-        if log2phy_prob is None:
-            raise RuntimeError(
-                "ep_dispatch_algorithm='lp' but log2phy_prob is None at dispatch "
-                f"time (topk_ids.shape={tuple(topk_ids.shape)})."
-            )
-        return _topk_ids_logical_to_physical_probability(topk_ids, info, log2phy_prob)
     raise NotImplementedError(f"Unknown algorithm {info.ep_dispatch_algorithm}")
 
 
@@ -205,20 +175,3 @@ def _topk_ids_logical_to_physical_dynamic(
 
     topk_ids = topk_ids.view(topk_ids_original_shape)
     return topk_ids
-
-
-def _topk_ids_logical_to_physical_probability(
-    topk_ids: torch.Tensor,
-    info: ExpertLocationDispatchInfo,
-    log2phy_prob: torch.Tensor,
-) -> torch.Tensor:
-    """Select physical experts via the platform's fused dispatch kernel.
-
-    CUDA runs the JIT kernel; Ascend NPU runs the Triton-Ascend port. There is
-    no torch-reference fallback at runtime on either platform.
-    """
-    from sglang.srt.eplb.lplb_backend import get_lplb_backend
-
-    return get_lplb_backend().dispatch_probability(
-        topk_ids, log2phy_prob, info.partial_logical_to_all_physical_map
-    )

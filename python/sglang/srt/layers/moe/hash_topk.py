@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Optional, Tuple
 
 import torch
@@ -17,8 +18,10 @@ from sglang.srt.layers.moe.topk import (
     _RENORMALIZE_SUM_EPSILON,
     StandardTopKOutput,
     TopKConfig,
+    _empty_topk_output,
     _mask_topk_ids_padded_region,
     _mask_topk_ids_padded_region_to_int64,
+    _route_standard_topk,
     _sail_topk_ids_need_int64_masking,
     _zero_topk_weights_padded_region,
     remap_topk_for_per_rank_shared_slots,
@@ -52,11 +55,12 @@ class HashTopK(nn.Module):
         super().__init__()
         self.layer_id = layer_id
         self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
+        # See TopK: the MoE load balancer routes after TopK on target layers.
+        from sglang.srt.eplb.moe_load_balancer_glue import resolve_moe_load_balancer
+
+        self.moe_load_balancer = None if self.is_draft else resolve_moe_load_balancer()
 
         self.shared_experts = current_shared_experts()
-        self.enable_waterfill = self.shared_experts.use_waterfill
-        self.waterfill_balancer = None
-
         self.num_experts = num_experts
         # topk counts routed experts; the trailing columns the hash router fills
         # with fused shared experts follow them.
@@ -77,6 +81,16 @@ class HashTopK(nn.Module):
                 "HashTopK + apply_routed_scaling_factor_on_output is not supported "
                 "with fused shared experts; pass --disable-shared-experts-fusion."
             )
+
+        self._routing_config = TopKConfig(
+            top_k=self.topk,
+            layer_id=layer_id,
+            shared_experts=self.shared_experts,
+            routed_scaling_factor=routed_scaling_factor,
+            apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+            # HashTopK's native path does not capture routed experts either.
+            allow_routed_experts_capture=False,
+        )
 
     def routing_inputs(self):
         return resolve_routing_inputs(layer_id=self.layer_id, is_draft=self.is_draft)
@@ -105,42 +119,12 @@ class HashTopK(nn.Module):
     def empty_topk_output(
         self, device: torch.device, *, layer_id: Optional[int] = None
     ):
-        topk = self.topk - self.num_shared_topk_slots
-        if not self.is_draft:
-            layer_id = self.layer_id
-            from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
-
-            lplb_solver = get_global_lplb_solver(layer_id)
-            if lplb_solver is not None:
-                lplb_solver.solve(
-                    torch.empty((0, topk), dtype=torch.int32, device=device)
-                )
-        topk_weights = torch.empty((0, topk), dtype=torch.float32, device=device)
-        topk_ids = torch.full((0, topk), -1, dtype=torch.int32, device=device)
-        router_logits = torch.empty((0, topk), dtype=torch.float32, device=device)
-        topk_output = StandardTopKOutput(topk_weights, topk_ids, router_logits)
-        if has_per_rank_fused_shared_slots(self.num_shared_topk_slots):
-            n = self.num_shared_topk_slots
-            topk_output = topk_output._replace(
-                topk_ids=topk_output.topk_ids.new_empty(
-                    (0, topk_output.topk_ids.shape[-1] + n)
-                ),
-                topk_weights=topk_output.topk_weights.new_empty(
-                    (0, topk_output.topk_weights.shape[-1] + n)
-                ),
-            )
-        return self._apply_waterfill(topk_output, num_tokens=0)
-
-    def _apply_waterfill(
-        self, topk_output: StandardTopKOutput, num_tokens: int
-    ) -> StandardTopKOutput:
-        if self.enable_waterfill and self.waterfill_balancer is None:
-            raise RuntimeError(
-                "Waterfill HashTopK must be prepared by ModelRunner before forward."
-            )
-        if self.waterfill_balancer is None:
-            return topk_output
-        return self.waterfill_balancer.expand_topk(topk_output, num_tokens)
+        return _empty_topk_output(
+            device,
+            self._routing_config,
+            self.moe_load_balancer,
+            allocation_ctx=nullcontext(),
+        )
 
     def _forward_torch(
         self, router_logits: torch.Tensor, input_ids: torch.Tensor
@@ -264,25 +248,21 @@ class HashTopK(nn.Module):
         if self.apply_routed_scaling_factor_on_output:
             topk_weights = topk_weights * self.routed_scaling_factor
 
+        if self.moe_load_balancer is not None:
+            return _route_standard_topk(
+                topk_weights,
+                topk_ids,
+                router_logits,
+                self._routing_config,
+                self.moe_load_balancer,
+                num_token_non_padded,
+            )
         num_shared_topk_slots = self.num_shared_topk_slots
         routed_ids = (
             topk_ids[:, :-num_shared_topk_slots] if num_shared_topk_slots else topk_ids
         )
-        log2phy_prob = None
-        if (
-            expert_location_dispatch_info is not None
-            and expert_location_dispatch_info.ep_dispatch_algorithm == "lp"
-        ):
-            if self.layer_id is None:
-                raise RuntimeError("HashTopK LP dispatch requires layer_id.")
-            from sglang.srt.eplb.lplb_solver import get_global_lplb_solver
-
-            lplb_solver = get_global_lplb_solver(self.layer_id)
-            if lplb_solver is not None:
-                log2phy_prob = lplb_solver.solve(routed_ids)
-
         routed_cols = topk_ids_logical_to_physical(
-            routed_ids, expert_location_dispatch_info, log2phy_prob
+            routed_ids, expert_location_dispatch_info
         )
         recorder_topk_ids = routed_cols if num_shared_topk_slots else None
         if has_per_rank_fused_shared_slots(num_shared_topk_slots):
@@ -296,12 +276,7 @@ class HashTopK(nn.Module):
                 topk_weights[:, :-num_shared_topk_slots],
                 num_shared_topk_slots,
                 num_physical_routed_experts,
-                TopKConfig(
-                    top_k=self.topk,
-                    shared_experts=self.shared_experts,
-                    routed_scaling_factor=self.routed_scaling_factor,
-                    apply_routed_scaling_factor_on_output=self.apply_routed_scaling_factor_on_output,
-                ),
+                self._routing_config,
             )
         elif num_shared_topk_slots:
             topk_ids = torch.cat(
@@ -331,12 +306,6 @@ class HashTopK(nn.Module):
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=recorder_topk_ids
         )
-        topk_output = StandardTopKOutput(
+        return StandardTopKOutput(
             topk_weights=topk_weights, topk_ids=topk_ids, router_logits=router_logits
         )
-        topk_output = self._apply_waterfill(topk_output, hidden_states.shape[0])
-        if _is_hip or _is_npu:
-            _zero_topk_weights_padded_region(
-                topk_output.topk_weights, num_token_non_padded
-            )
-        return topk_output

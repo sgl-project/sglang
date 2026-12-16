@@ -8,7 +8,9 @@ class SharedExpertsConfig(msgspec.Struct, frozen=True):
 
     fusion_disabled: bool = False
     num_fused_shared_experts: int = 0
-    use_waterfill: bool = False
+    # The MoE load balancer (--moe-load-balancer-algorithm) appends the shared
+    # slot after routing; the router emits routed experts only.
+    routed_by_load_balancer: bool = False
     # The model's MoE block appends the fused shared columns itself after
     # routing (with its own per-token weights), so the router writes none.
     appended_by_layer: bool = False
@@ -18,8 +20,8 @@ class SharedExpertsConfig(msgspec.Struct, frozen=True):
 
     @property
     def num_shared_topk_slots(self) -> int:
-        """Shared id/weight slots the router emits, before Waterfill expansion."""
-        if self.use_waterfill or self.appended_by_layer:
+        """Shared id/weight slots emitted before load-balancer expansion."""
+        if self.routed_by_load_balancer or self.appended_by_layer:
             return 0
         return self.num_fused_shared_experts
 

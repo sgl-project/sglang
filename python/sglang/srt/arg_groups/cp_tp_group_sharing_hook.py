@@ -99,7 +99,7 @@ def resolve_cp_tp_group_sharing(server_args: Any, model: Any) -> None:
             # Mixed EP/TP subgroups and token-dispatch a2a are not covered.
             "ep-size not in (1, tp-size)": view.ep_size not in (1, cfg.tp_size),
             "moe-a2a-backend": view.moe_a2a_backend != "none",
-            "enable-waterfill": cfg.enable_waterfill,
+            "moe-load-balancer-algorithm": cfg.moe_load_balancer_algorithm is not None,
             "pp-size > 1": cfg.pp_size > 1,
             # Prefill only: a decode node serves plain TP.
             "disaggregation-mode decode": cfg.disaggregation_mode == "decode",

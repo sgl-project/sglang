@@ -63,7 +63,6 @@ def finalize_scale_down(
     reload_relabelled: Callable[[Dict[int, List[int]]], None],
     apply_dp_size: Callable[[int, int], None],
     scale_ready_barrier: Callable[..., None],
-    init_lplb_solvers: Callable[[], None],
     reinit_recorder: Callable[..., None],
     rearm_eplb: Callable[[], None],
     ranks_to_retire: List[int],
@@ -114,10 +113,6 @@ def finalize_scale_down(
         except Exception as exc:
             # Aborted with nothing installed: the repaired map stands, EPLB retries.
             logger.warning("[Elastic EP] scale reshuffle failed: %s", exc)
-
-    # LPLB solvers hold pre-shrink views, and the reshuffle that rebuilds them is
-    # optional. Before the graph rebuild: a capture replays whatever they hold.
-    init_lplb_solvers()
 
     reuse_graphs = get_exec().moe.elastic_ep_reuse_cuda_graph
     # A kept decode graph still writes the gatherers it was captured against.
