@@ -222,6 +222,15 @@ GLM_5_3_PD_SEP_MODEL_CONFIG = {
     "router_envs": {},
 }
 
+# 128k/1k workload with a 90% prefix cache hit rate. Concurrency 34 over 152
+# prompts cuts the queueing share of TTFT; the mean TTFT baseline is 10 s
+# (assert_metrics allows +2%, i.e. 10,200 ms) and mean_ttft is reported in ms.
+GLM_5_3_128K_PREFIX90_WORKLOAD = {
+    "max_concurrency": 34,
+    "num_prompts": 152,
+    "ttft": 10000,
+}
+
 # 16k/1k workload with a 0% prefix cache hit rate. run_aisbench.sh only enters
 # the aisbench prefix mode when repeat_rate > 0, so repeat_rate=0 runs the
 # standard perf mode, where every prompt is a different GSM8K question.
@@ -287,7 +296,7 @@ class TestNPUGLM5_3_W8A8_1P1D_32P_In128k_Out1k_Prefix90_20ms(
 
     def test_npu_glm_5_3_w8a8_1p1d_32p_in128k_out1k_prefix90_20ms(self):
         """Run NPU performance test for GLM-5.3-w8a8 PD separation"""
-        self._run_workload()
+        self._run_workload(GLM_5_3_128K_PREFIX90_WORKLOAD)
 
     def test_npu_glm_5_3_w8a8_1p1d_32p_in16k_out1k_prefix0_20ms(self):
         """Run the 16k/1k prefix cache 0 workload."""
