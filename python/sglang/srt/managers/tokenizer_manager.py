@@ -906,15 +906,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _get_media_server_args(self) -> ServerArgs:
         if self.isolated_media_gpu is None:
             return self.server_args
-        # Token-space video processing reads this independently of base_gpu_id.
-        device = (get_mm().mm_process_config or {}).get("video_preprocessing_device")
-        if str(device).startswith("cuda:") and torch.device(device).index != 0:
-            raise ValueError(
-                "An isolated media worker can only use cuda:0 for video preprocessing"
-            )
+        from sglang.srt.arg_groups.validation_hook import validate_isolated_video_device
+
+        validate_isolated_video_device(
+            (get_mm().mm_process_config or {}).get("video_preprocessing_device")
+        )
         local = self.server_args.for_isolated_media()
         parent_gpu_id, gpu_uuid = self.isolated_media_gpu
-        logger.info(
+        logging.getLogger("uvicorn.error").info(
             "Media GPU mapping pid=%d base_gpu_id=%d parent_gpu_id=%d "
             "local_gpu_id=%d gpu_uuid=%s",
             os.getpid(),

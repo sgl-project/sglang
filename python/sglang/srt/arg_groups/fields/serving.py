@@ -60,6 +60,11 @@ class Serving(msgspec.Struct):
         int,
         "The worker num of the tokenizer manager.",
     ] = 1
+    media_worker_gpu_ids: A[
+        Optional[List[int]],
+        "Visible CUDA GPU IDs for media preprocessing, one per Uvicorn "
+        "tokenizer worker in order. IDs may repeat.",
+    ] = None
     detokenizer_worker_num: A[
         int,
         "The worker num of the detokenizer manager.",

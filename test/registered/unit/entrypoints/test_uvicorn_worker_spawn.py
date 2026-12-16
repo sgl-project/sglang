@@ -105,6 +105,31 @@ def _worker_id_config(*, native=True, official=True):
 
 
 class TestUvicornWorkerSpawn(CustomTestCase):
+    def test_resolve_media_worker_gpus(self):
+        args = mock.Mock(node_rank=0, use_ray=False, media_worker_gpu_ids=None)
+        with mock.patch.object(http_server.torch, "cuda") as cuda:
+            self.assertIsNone(http_server._resolve_media_worker_gpus(args))
+            args.media_worker_gpu_ids = [2, 0, 2]
+            args.node_rank = 1
+            self.assertIsNone(http_server._resolve_media_worker_gpus(args))
+            cuda.device_count.assert_not_called()
+            cuda.get_device_properties.assert_not_called()
+
+            cuda.device_count.return_value = 3
+            cuda.get_device_properties.side_effect = lambda i: SimpleNamespace(
+                uuid=["GPU-A", "B", "C"][i]
+            )
+            for rank, use_ray in ((0, False), (1, True)):
+                args.node_rank = rank
+                args.use_ray = use_ray
+                self.assertEqual(
+                    http_server._resolve_media_worker_gpus(args),
+                    ((2, "GPU-C"), (0, "GPU-A"), (2, "GPU-C")),
+                )
+            args.media_worker_gpu_ids = [3, 0, 1]
+            with self.assertRaisesRegex(ValueError, "GPU 3 is out of range"):
+                http_server._resolve_media_worker_gpus(args)
+
     def test_native_worker_ids_select_devices_and_limit_scaling(self):
         with _worker_id_config() as config:
             supervisor = http_server._SigquitForwardingMultiprocess(config, sockets=[])

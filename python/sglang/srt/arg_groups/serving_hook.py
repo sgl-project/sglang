@@ -776,6 +776,11 @@ def handle_multimodal_feature_transport(server_args: Any):
         )
         requested_transport = "cpu"
 
+    placement = (
+        f"worker GPUs {cfg.media_worker_gpu_ids}"
+        if cfg.media_worker_gpu_ids is not None
+        else f"base GPU {cfg.base_gpu_id}"
+    )
     if requested_transport == "cuda_vmm":
         if not get_platform().is_cuda:
             raise ValueError("--mm-feature-transport=cuda_vmm requires NVIDIA CUDA.")
@@ -787,12 +792,12 @@ def handle_multimodal_feature_transport(server_args: Any):
         handle_kind = "CUDA FABRIC" if cfg.nnodes > 1 else "POSIX FD"
         logger.info(
             "Using CUDA VMM for multimodal features with %s sharing: "
-            "reserving up to %d MiB on base GPU %d across %d tokenizer "
+            "reserving up to %d MiB on %s across %d tokenizer "
             "worker(s). This reduces KV cache headroom; a full pool falls "
             "back to inline CPU transport.",
             handle_kind,
             pool_budget_mb,
-            cfg.base_gpu_id,
+            placement,
             cfg.tokenizer_worker_num,
         )
 
@@ -807,10 +812,10 @@ def handle_multimodal_feature_transport(server_args: Any):
         pool_budget_mb = envs.SGLANG_MM_FEATURE_CACHE_MB.get()
         logger.info(
             "Using CUDA IPC for multimodal features: reserving up to %d MiB "
-            "on base GPU %d across %d tokenizer worker(s). This reduces KV "
+            "on %s across %d tokenizer worker(s). This reduces KV "
             "cache headroom; a full pool falls back to CPU transport.",
             pool_budget_mb,
-            cfg.base_gpu_id,
+            placement,
             cfg.tokenizer_worker_num,
         )
         logger.info(

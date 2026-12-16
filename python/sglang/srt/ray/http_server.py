@@ -37,6 +37,7 @@ def launch_server(
         _execute_server_warmup,
         _limit_tokenizer_intra_op_threads,
         _reserve_http_socket,
+        _resolve_media_worker_gpus,
         _setup_and_run_http_server,
     )
     from sglang.srt.ray.engine import RayEngine
@@ -44,6 +45,7 @@ def launch_server(
     if execute_warmup_func is None:
         execute_warmup_func = _execute_server_warmup
 
+    worker_gpu_devices = _resolve_media_worker_gpus(server_args)
     reserved_socket = _reserve_http_socket(server_args)
     reserved_metrics_socket = None
     _limit_tokenizer_intra_op_threads()
@@ -74,6 +76,7 @@ def launch_server(
             launch_callback=launch_callback,
             reserved_socket=reserved_socket,
             reserved_metrics_socket=reserved_metrics_socket,
+            worker_gpu_devices=worker_gpu_devices,
         )
     finally:
         if reserved_socket is not None:

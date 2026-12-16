@@ -155,7 +155,7 @@ class TestIsolatedMediaArgs(CustomTestCase):
         from sglang.srt.entrypoints.server_utils import build_server_info
 
         manager = self._manager(3)
-        logger = "sglang.srt.managers.tokenizer_manager"
+        logger = "uvicorn.error"
         with self.assertNoLogs(logger, level="INFO"):
             manager._get_media_server_args()
         manager.isolated_media_gpu = (5, "GPU-test")

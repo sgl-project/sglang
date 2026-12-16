@@ -3322,6 +3322,32 @@ def _limit_tokenizer_intra_op_threads() -> None:
     logger.info("Tokenizer process: %d torch intra-op threads.", threads)
 
 
+def _resolve_media_worker_gpus(
+    server_args: ServerArgs,
+) -> Optional[tuple[tuple[int, str], ...]]:
+    ids = server_args.media_worker_gpu_ids
+    # Ray serves HTTP on the driver regardless of the scheduler node rank.
+    if ids is None or (server_args.node_rank != 0 and not server_args.use_ray):
+        return None
+
+    # Direct Python callers may not have run the CLI's argument resolution.
+    server_args.resolve_once()
+    count = torch.cuda.device_count()
+    devices = []
+    for gpu_id in ids:
+        if gpu_id >= count:
+            raise ValueError(
+                f"--media-worker-gpu-ids: GPU {gpu_id} is out of range "
+                f"({count} visible CUDA devices)"
+            )
+        # CUDA ordinals already reflect the parent's CUDA_VISIBLE_DEVICES order.
+        uuid = str(torch.cuda.get_device_properties(gpu_id).uuid)
+        if not uuid.startswith(("GPU-", "MIG-")):
+            uuid = f"GPU-{uuid}"
+        devices.append((gpu_id, uuid))
+    return tuple(devices)
+
+
 def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
     """Bind host:port before the model load, for the HTTP server to listen on.
 
@@ -3657,6 +3683,7 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
+    worker_gpu_devices = _resolve_media_worker_gpus(server_args)
     reserved_socket = _reserve_http_socket(server_args)
     reserved_metrics_socket = None
     _limit_tokenizer_intra_op_threads()
@@ -3735,6 +3762,7 @@ def launch_server(
                 launch_callback=launch_callback,
                 reserved_socket=reserved_socket,
                 reserved_metrics_socket=reserved_metrics_socket,
+                worker_gpu_devices=worker_gpu_devices,
             )
     finally:
         if reserved_socket is not None:
