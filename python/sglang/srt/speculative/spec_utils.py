@@ -1204,6 +1204,11 @@ def commit_mamba_states_after_verify(
         replay_indices = state_slots.request_units[:bs]
         # Advance the request cursors by the accepted count (incl. the bonus
         # token), fold capacity rows into `temporal`, and roll back conv.
+        prefold_width = (
+            mamba_pool.gdn_inline_prefold_width(model_runner, draft_token_num)
+            if hasattr(mamba_pool, "gdn_inline_prefold_width")
+            else 0
+        )
         commit_gdn_replayssm_after_verify(
             spec_state=spec_state,
             write_pos=mamba_pool.replayssm_spec_write_pos,
@@ -1213,12 +1218,16 @@ def commit_mamba_states_after_verify(
             replay_indices=replay_indices,
             accept_lens=accept_lens,
             last_correct_step_indices=last_correct_step_indices,
-            max_spec_len=draft_token_num,
-            fold_every_commit=spec_state.temporal.dtype != torch.float32,
+            max_spec_len=prefold_width if prefold_width else draft_token_num,
+            fold_every_commit=(
+                False if prefold_width else spec_state.temporal.dtype != torch.float32
+            ),
             mamba_track_indices=replay_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
+            inline_prefold=bool(prefold_width) and replay_track_indices is None,
+            pending_slot=(mamba_pool.replayssm_pending_slot if prefold_width else None),
         )
         commit_ple_states_after_verify(
             model_runner.token_to_kv_pool.layer_router,

@@ -2892,6 +2892,9 @@ class Envs:
     # Qwen3.5 and GDN
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
+    # Opt-in zero-spill inline GDN ReplaySSM pre-fold for BF16 circular rings
+    # (radix-disabled, untracked verifies; folds near-full rows inside verify).
+    SGLANG_GDN_INLINE_PREFOLD = EnvBool(False)
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
     # SM103; other GPUs and layouts keep the Triton kernel.
     SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
