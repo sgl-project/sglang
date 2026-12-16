@@ -25,7 +25,9 @@ _decoder = msgspec.msgpack.Decoder(_Message)
 _dtypes = {
     str(dtype): dtype
     for dtype in vars(torch).values()
-    if isinstance(dtype, torch.dtype)
+    if isinstance(dtype, torch.dtype) and str(dtype).startswith(
+        ("torch.float", "torch.bfloat", "torch.int", "torch.uint", "torch.bool", "torch.complex")
+    )
 }
 _scalars = (str, bytes, int, float, bool, type(None))
 
@@ -155,6 +157,8 @@ class MediaDecoder:
         tag, *args = obj
         if tag == "ref":
             (idx,) = args
+            if type(idx) is not int or idx not in self._memo:
+                raise ValueError("Unknown media reference")
             return self._memo[idx]
         if tag == "store":
             idx, item = args
@@ -170,7 +174,9 @@ class MediaDecoder:
             (values,) = args
             if type(values) is not list:
                 raise ValueError("Invalid media sequence")
-            return {"list": list, "tuple": tuple, "set": set, "frozenset": frozenset}[
+            if tag == "list":
+                return [self.unpack(v) for v in values]
+            return {"tuple": tuple, "set": set, "frozenset": frozenset}[
                 tag
             ](self.unpack(v) for v in values)
         if tag == "integer":

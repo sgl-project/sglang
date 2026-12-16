@@ -139,13 +139,10 @@ class BeamSearchOutput(BaseBatchReq, kw_only=True):
 
 
 class PickleWrapper(msgspec.Struct, tag=True, array_like=True):
-    """Wraps an arbitrary Python object as pickle-serialized bytes for msgpack IPC.
+    """Keep the historical IPC tag for opaque fields.
 
-    In msgpack mode, fields that carry opaque or non-msgspec-typed payloads
-    (e.g. multimodal inputs, time stats, customized info) are stored as
-    PickleWrapper so the outer struct can still be msgpack-encoded.  In pickle
-    mode (_USE_PICKLE_IPC=True), wrap_as_pickle / unwrap_from_pickle are no-ops
-    and this class is not used on the wire.
+    Multimodal workers carry versioned MessagePack bytes here regardless of
+    SGLANG_USE_PICKLE_IPC. Only text-only deployments retain legacy decoding.
     """
 
     data: bytes

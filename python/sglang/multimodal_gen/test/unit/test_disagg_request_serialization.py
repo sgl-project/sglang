@@ -7,6 +7,7 @@ import pkgutil
 from dataclasses import dataclass
 from unittest.mock import Mock
 
+import msgspec
 import numpy as np
 import pytest
 import torch
@@ -156,6 +157,37 @@ def test_rejects_legacy_request_without_fallback(protocol):
         decode_message(
             pickle.dumps([Req(prompt="example")], protocol=protocol), request_types()
         )
+
+
+def test_request_defaults_are_local_and_independent():
+    req = Req(request_id="r", seed=42, prompt="cat")
+    data = encode_message(req)
+    first = decode_message(data, request_types())
+    second = decode_message(data, request_types())
+    first.extra["changed"] = True
+    first.image_embeds.append(torch.zeros(2))
+    first.metrics.steps.append(0.25)
+    assert second.extra == {} and second.image_embeds == [] and second.metrics.steps == []
+    assert second.seed == 42 and second.prompt == "cat"
+    restored = decode_message(encode_message(first), request_types())
+    assert restored.extra["changed"] and restored.metrics.steps == [0.25]
+    assert torch.equal(restored.image_embeds[0], torch.zeros(2))
+    decoded = msgspec.msgpack.decode(data)
+    decoded["value"][2] = b"mismatch"
+    with pytest.raises(ValueError, match="Incompatible request defaults"):
+        decode_message(msgspec.msgpack.encode(decoded), request_types())
+
+
+@pytest.mark.parametrize("field", [
+    ["tensor", "torch.float32", [2], b"bad"],
+    ["array", "|O", [1], bytes(8), False],
+    ["record", "unknown", {}],
+    ["ref", 9],
+])
+def test_invalid_media_fields(field):
+    wire = msgspec.msgpack.encode({"version": 1, "value": field})
+    with pytest.raises(ValueError):
+        decode_message(wire, request_types())
 
 
 def test_reject_file_references_inside_diffusion_package():

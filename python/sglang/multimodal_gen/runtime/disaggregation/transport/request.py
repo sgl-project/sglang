@@ -122,23 +122,30 @@ def _input_defaults(cls):
         for f in fields(cls)
         if f.init and type(f.default) in (str, bool, float, int, type(None))
     }
-    signature = blake2s(msgspec.msgpack.encode(defaults), digest_size=8).digest()
-    return defaults, signature
+    factories = {
+        f.name: f.default_factory for f in fields(cls)
+        if f.init and (f.default_factory is list or f.default_factory is dict)
+    }
+    schema = [defaults, {k: factory.__name__ for k, factory in factories.items()}]
+    signature = blake2s(msgspec.msgpack.encode(schema), digest_size=8).digest()
+    return defaults, factories, signature
 
 
 class RequestEncoder(MediaEncoder):
     def pack_record(self, obj):
         cls = type(obj)
         if cls is Req or issubclass(cls, SamplingParams):
-            defaults, signature = _input_defaults(cls)
+            defaults, factories, signature = _input_defaults(cls)
             state = vars(obj)
-            if defaults.keys() <= state.keys():
+            if defaults.keys() <= state.keys() and factories.keys() <= state.keys():
                 delta = {
                     k: self.pack(v)
                     for k, v in state.items()
-                    if defaults.get(k, ...) is not v
+                    if defaults.get(k, ...) is not v and not (factories.get(k) is type(v) and not v)
                 }
                 return ["input", _name(cls), signature, delta]
+        if cls is RequestMetrics and vars(obj) == vars(RequestMetrics(obj.request_id)):
+            return ["new_metrics", obj.request_id]
         if type(obj) is TraceReqContext:
             return ["trace", self.pack(obj.__getstate__())]
         if type(obj) is TraceNullContext:
@@ -158,6 +165,11 @@ class RequestDecoder(MediaDecoder):
         self.is_input = Req in types
 
     def unpack_special(self, tag, args):
+        if tag == "new_metrics" and RequestMetrics in self.types.values():
+            (request_id,) = args
+            if request_id is not None and type(request_id) is not str:
+                raise ValueError("Invalid metrics request ID")
+            return RequestMetrics(request_id)
         if tag == "image":
             mode, size, data, palette = args
             w, h = size
@@ -179,13 +191,16 @@ class RequestDecoder(MediaDecoder):
                 cls = self.types.get(name)
                 if cls is None or not (cls is Req or issubclass(cls, SamplingParams)):
                     raise ValueError("Unexpected media record")
-                defaults, expected = _input_defaults(cls)
+                defaults, factories, expected = _input_defaults(cls)
                 if signature != expected or type(delta) is not dict:
                     raise ValueError("Incompatible request defaults")
                 values = self.unpack(delta)
                 self._check_fields(cls, values)
                 obj = object.__new__(cls)
                 vars(obj).update(defaults)
+                for key, factory in factories.items():
+                    if key not in values:
+                        vars(obj)[key] = factory()
                 vars(obj).update(values)
                 return obj
             if tag == "rng":

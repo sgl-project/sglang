@@ -18,6 +18,13 @@ from sglang.srt.utils.media_wire import (
     _dtypes,
 )
 
+from sglang.srt.utils.msgpack_utils import (
+    _decode_shm_pointer_mm_data,
+    _encode_shm_pointer_mm_data,
+    _is_shm_pointer_mm_data,
+)
+
+
 _VMM_FIELDS = (
     "fabric_handle",
     "posix_socket_path",
@@ -34,13 +41,6 @@ _IPC_FIELDS = (
     "total_consumer_count",
     "transport_name",
     "proxy_state",
-)
-
-
-from sglang.srt.utils.msgpack_utils import (
-    _decode_shm_pointer_mm_data,
-    _encode_shm_pointer_mm_data,
-    _is_shm_pointer_mm_data,
 )
 
 

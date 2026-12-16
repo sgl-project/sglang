@@ -232,6 +232,7 @@ class SchedulerRequestReceiver:
         rank 0 and would overwrite every DP group's aborts but the first.
         """
         local_reqs = local_reqs or []
+        wire = {"codec": request_batch_wire()} if uses_multimodal_ipc() else {}
         if get_parallel().attn_dp_enabled:
             if get_parallel().attn_tp_rank == 0 and get_parallel().attn_cp_rank == 0:
                 work_reqs, control_reqs = self._split_work_and_control_reqs(recv_reqs)
@@ -241,7 +242,7 @@ class SchedulerRequestReceiver:
                 control_reqs = None
 
             work_reqs = attn_cp_tp_broadcast_pyobj(
-                work_reqs, codec=request_batch_wire()
+                work_reqs, **wire
             )
 
             # When dp_attention_local_control_broadcast is enabled, each DP
@@ -251,7 +252,7 @@ class SchedulerRequestReceiver:
             # all-ranks gloo sync.
             if is_control_broadcast_local():
                 control_reqs = attn_cp_tp_broadcast_pyobj(
-                    control_reqs, codec=request_batch_wire()
+                    control_reqs, **wire
                 )
             elif get_parallel().tp_size != 1:
                 tp_group = get_parallel().tp_group
@@ -260,7 +261,7 @@ class SchedulerRequestReceiver:
                     tp_group.rank,
                     tp_group.cpu_group,
                     src=tp_group.ranks[0],
-                    codec=request_batch_wire(),
+                    **wire,
                 )
             recv_reqs = work_reqs + control_reqs
         else:
@@ -283,7 +284,7 @@ class SchedulerRequestReceiver:
                         tp_group.rank,
                         tp_group.cpu_group,
                         src=tp_group.ranks[0],
-                        codec=request_batch_wire(),
+                        **wire,
                     )
         return recv_reqs
 
