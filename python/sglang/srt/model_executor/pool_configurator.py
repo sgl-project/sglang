@@ -86,6 +86,8 @@ from sglang.srt.utils.device import is_float4_e2m1fn_x2, is_hip, is_npu
 _is_hip = is_hip()
 _is_npu = is_npu()
 
+_NO_LOCAL_TOKEN_LIMIT = 1 << 62
+
 
 @dataclass
 class MemoryPoolConfig:
@@ -2064,7 +2066,11 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if self.requested_max_running_requests_per_worker is not None:
             return self.requested_max_running_requests_per_worker
 
-        full_token = int(available_bytes / self.bytes_per_full_token)
+        full_token = (
+            int(available_bytes / self.bytes_per_full_token)
+            if self.bytes_per_full_token
+            else _NO_LOCAL_TOKEN_LIMIT
+        )
         estimated = int(full_token / self.context_len * 512)
         estimated = max(min(estimated, 4096), 2048)
         return min(estimated, full_token // 2)
@@ -2161,16 +2167,32 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             + c4_state_fixed_bytes
         )
         available_bytes_for_tokens = max(available_bytes - fixed_bytes, 0)
-        full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
-        full_token = full_token // page_size * page_size
-        # The coefficient excludes reserved pages. Remove the few full pages
-        # needed to cover them, including indexer rounding at this capacity.
-        while full_token > 0 and (
-            full_token * self.bytes_per_full_token
-            + self._get_low_ratio_kv_padding_bytes(full_token)
-            > available_bytes_for_tokens
-        ):
-            full_token -= page_size
+        if self.bytes_per_full_token > 0:
+            full_token = int(available_bytes_for_tokens / self.bytes_per_full_token)
+            full_token = full_token // page_size * page_size
+            # The coefficient excludes reserved pages. Remove the few full
+            # pages needed to cover them, including indexer rounding.
+            while full_token > 0 and (
+                full_token * self.bytes_per_full_token
+                + self._get_low_ratio_kv_padding_bytes(full_token)
+                > available_bytes_for_tokens
+            ):
+                full_token -= page_size
+        else:
+            # Peers bound the token count when this stage has only fixed pools.
+            reserved_bytes = self._get_low_ratio_kv_padding_bytes(0)
+            required_bytes = fixed_bytes + reserved_bytes
+            if required_bytes > available_bytes:
+                raise RuntimeError(
+                    f"The DSV4 fixed pools ({required_bytes / (1 << 30):.2f} GB, "
+                    f"including {reserved_bytes / (1 << 30):.2f} GB of reserved "
+                    f"pages) exceed the available "
+                    f"{available_bytes / (1 << 30):.2f} GB on this stage. "
+                    "Reduce --max-running-requests or increase "
+                    "--mem-fraction-static."
+                )
+            full_token = get_schedule().max_total_tokens or _NO_LOCAL_TOKEN_LIMIT
+            full_token = full_token // page_size * page_size
         if full_token <= 0 and self.swa_cap_tokens is not None:
             raise RuntimeError(
                 f"The DSV4 SWA pool cap ({self.swa_cap_tokens} tokens, "

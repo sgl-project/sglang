@@ -39,6 +39,7 @@ from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_disagg,
+    get_parallel,
     get_spec,
 )
 from sglang.srt.utils import is_npu
@@ -621,16 +622,15 @@ def state_indices_per_entry(
     sub-pool's pages, any other entry its state type's payload (or None)."""
     from sglang.srt.disaggregation.base.conn import StateType
 
-    return [
-        (
-            window_payload(sub_pool)
-            if sub_pool is not None and st == StateType.SWA
-            else payloads[st]()
-            if st in payloads
-            else None
-        )
-        for st, sub_pool in zip(state_types, kv_args.state_sub_pools)
-    ]
+    indices = []
+    for i, (st, sub_pool) in enumerate(zip(state_types, kv_args.state_sub_pools)):
+        if not kv_args.state_data_ptrs[i]:
+            indices.append(None)
+        elif sub_pool is not None and st == StateType.SWA:
+            indices.append(window_payload(sub_pool))
+        else:
+            indices.append(payloads[st]() if st in payloads else None)
+    return indices
 
 
 def all_reduce_flags(
@@ -1650,15 +1650,15 @@ def build_kv_layer_ids(
     into a reserved band above the target's layer range. Both PD peers run this
     against the same draft config and so agree on the band.
 
-    Returns [] for pools that cannot report ids, leaving the peers on positional
-    pairing: only a pool wrapping one token KV view (its other layers hold
-    state), or one whose main page rows pair by layer id, reports them.
+    Returns [] when the owner exports buffers without layer IDs.
     """
-    # The owner region reports the ids its entries pair by. A unified pool's
-    # owner region is one whole-envelope entry with none, yet a pool wrapping
-    # one token KV view still pairs its draft's entries by id.
-    layer_ids = list(storage.regions(storage.owner).layer_ids)
-    if not layer_ids and token_to_kv_pool.layer_router.wrapped_view() is None:
+    owner = storage.regions(storage.owner)
+    layer_ids = list(owner.layer_ids)
+    if (
+        owner.ptrs
+        and not layer_ids
+        and token_to_kv_pool.layer_router.wrapped_view() is None
+    ):
         return []
     if draft_token_to_kv_pool is None:
         return layer_ids
@@ -2202,6 +2202,9 @@ def _token_kv_view(token_to_kv_pool):
     return token_to_kv_pool.layer_router.wrapped_view() or token_to_kv_pool
 
 
+_DSV41_SPEC_SHARED_FIELDS = ("num_draft_tokens", "compression_ratios")
+
+
 def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
     """Describe the positional transfer layout without pool capacities or pointers."""
     ratios = getattr(kv_args, "mla_compression_ratios", None) or []
@@ -2210,19 +2213,43 @@ def get_dsv41_spec_layout(kv_args: KVArgs) -> Optional[dict]:
 
     from sglang.srt.disaggregation.base.conn import StateType
 
+    shared = {
+        "num_draft_tokens": get_spec().speculative_num_draft_tokens,
+        "compression_ratios": list(ratios),
+    }
+    if get_parallel().pp_size > 1:
+        if StateType.SWA not in kv_args.state_types:
+            raise RuntimeError("DeepSeek-V4.1 DSpark PD requires target SWA state")
+        return shared
+
     if kv_args.state_types.count(StateType.SWA) != 2:
         raise RuntimeError(
             "DeepSeek-V4.1 DSpark PD requires target and draft SWA state"
         )
 
     return {
-        "num_draft_tokens": get_spec().speculative_num_draft_tokens,
-        "compression_ratios": list(ratios),
-        "kv_layer_ids": list(kv_args.kv_layer_ids),
+        **shared,
+        # Preserve Ascend's PP1 bootstrap schema; the transfer registers real IDs.
+        "kv_layer_ids": (
+            []
+            if get_disagg().disaggregation_transfer_backend == "ascend"
+            else list(kv_args.kv_layer_ids)
+        ),
         "kv_item_lens": list(kv_args.kv_item_lens),
         "state_types": [state_type.value for state_type in kv_args.state_types],
         "state_item_lens": [list(items) for items in kv_args.state_item_lens],
     }
+
+
+def dsv41_spec_layout_mismatches(
+    local: Optional[dict], peer: Optional[dict], *, prefill_pp_size: int
+) -> list[str]:
+    local, peer = local or {}, peer or {}
+    # PP prefill publishes only fields common to all stages.
+    keys = (
+        _DSV41_SPEC_SHARED_FIELDS if prefill_pp_size > 1 else local.keys() | peer.keys()
+    )
+    return sorted(key for key in keys if local.get(key) != peer.get(key))
 
 
 def get_spec_kv_layout(kv_args: KVArgs) -> Optional[dict]:

@@ -87,6 +87,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     check_stage_state_wires,
     check_state_wire,
+    dsv41_spec_layout_mismatches,
     filter_kv_indices_for_cp_rank,
     filter_kv_indices_for_shard_rank,
     get_dsv41_spec_layout,
@@ -2031,14 +2032,10 @@ class CommonKVManager(BaseKVManager):
 
         local_layout = self.dsv41_spec_layout
         if local_layout is not None or info.dsv41_spec_layout is not None:
-            if local_layout != info.dsv41_spec_layout:
-                mismatched_fields = sorted(
-                    key
-                    for key in (local_layout or {}).keys()
-                    | (info.dsv41_spec_layout or {}).keys()
-                    if (local_layout or {}).get(key)
-                    != (info.dsv41_spec_layout or {}).get(key)
-                )
+            mismatched_fields = dsv41_spec_layout_mismatches(
+                local_layout, info.dsv41_spec_layout, prefill_pp_size=info.pp_size
+            )
+            if mismatched_fields:
                 raise RuntimeError(
                     "DeepSeek-V4.1 DSpark PD layout mismatch "
                     f"({', '.join(mismatched_fields)}): both servers must "

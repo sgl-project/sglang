@@ -710,9 +710,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 item_lens.append(buf[0].nbytes)
 
         # V4.1 has no C4 pool: its main component is the per-ratio compressed
-        # KV + index K + index scale. Both PD peers walk the V4.1 low ratios
-        # against the same compression config, so entries pair up positionally;
-        # pools without such layers contribute nothing.
+        # KV + index K + index scale. Keep get_kv_layer_ids in the same
+        # order so a PP stage can pair its entries with a full decode peer.
         for ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
             kv_pool = self.kv_pools.get(ratio)
             if kv_pool is None:
@@ -771,18 +770,37 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
 
     def get_kv_layer_ids(self) -> List[int]:
         """Global layer id per main PD buffer, in registration order."""
-        if self.c4_kv_pool is None:
-            return []
-        c4_ids = self.sources_by_ratio.get(4, [])
-        indexer_pool = self._indexer_pool(4)
         ids: List[int] = []
-        for buffers in (
-            self.c4_kv_pool.kv_buffer,
-            indexer_pool.index_k_buffer,
-            indexer_pool.index_scale_buffer,
-        ):
-            ids.extend(layer_id for _, layer_id in zip(buffers, c4_ids))
+        if self.c4_kv_pool is not None:
+            c4_ids = self.sources_by_ratio.get(4, [])
+            indexer_pool = self._indexer_pool(4)
+            for buffers in (
+                self.c4_kv_pool.kv_buffer,
+                indexer_pool.index_k_buffer,
+                indexer_pool.index_scale_buffer,
+            ):
+                ids.extend(layer for _, layer in zip(buffers, c4_ids))
+
+        for ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
+            pool = self.kv_pools.get(ratio)
+            if pool is None:
+                continue
+            layers = self.sources_by_ratio[ratio]
+            indexer = self._indexer_pool(ratio)
+            ids.extend(layer for _, layer in zip(pool.kv_buffer, layers, strict=True))
+            for buffers in (indexer.index_k_buffer, indexer.index_scale_buffer):
+                ids.extend(
+                    layer
+                    for layer, buf in zip(layers, buffers, strict=True)
+                    if buf.numel()
+                )
         return ids
+
+    @property
+    def register_empty_request_state(self) -> bool:
+        # Keep the C2 state entry aligned with the peer even on a stage
+        # without any local pair rings.
+        return 2 in self.compression_ratios
 
     def get_c128_layer_ids(self) -> List[int]:
         if self.c128_kv_pool is None:

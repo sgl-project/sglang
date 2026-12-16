@@ -17,6 +17,7 @@ import msgspec
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
@@ -398,6 +399,7 @@ class TestDisaggregationWire(unittest.TestCase):
             state_item_lens=[[32]],
             state_layer_ids=[[]],
             aux_data_ptrs=[],
+            kv_data_ptrs=[],
             kv_item_lens=[],
         )
         manager.is_mla_backend = True
@@ -636,6 +638,78 @@ class TestDisaggregationWire(unittest.TestCase):
                 self.assertIn("PD KV layout mismatch", mismatch)
                 self.assertIn(f"prefill={src_lens[0]} decode={dst_lens[-1]}", mismatch)
                 self.assertEqual(manager.state_layout_rejections, {"decode": mismatch})
+
+        manager = object.__new__(AscendKVManager)
+        manager.pp_size = 2
+        manager.is_mla_backend = False
+        manager.is_hybrid_mla_backend = False
+        manager.attn_tp_size = 1
+        manager.kv_args = SimpleNamespace(
+            kv_data_ptrs=[100, 200],
+            kv_item_lens=[8, 4],
+            kv_layer_ids=[1, 1],
+            page_size=64,
+        )
+        manager.enable_custom_mem_pool = False
+        manager.max_transfer_batch_indices = 0
+        manager._validate_envelope_kv_layout = Mock()
+        destination = [300, 400, 500, 600]
+        copy = Mock(return_value=0)
+        attach_mooncake_transport(
+            manager,
+            engine_writes(copy),
+            kv=manager.kv_args.kv_data_ptrs,
+            peer_kv=destination,
+        )
+        info = SimpleNamespace(
+            dst_kv_ptrs=destination,
+            dst_kv_item_lens=[16, 8, 32, 4],
+            dst_kv_layer_ids=[0, 1, 0, 1],
+            dst_attn_tp_size=1,
+            requires_dcp_relayout=False,
+        )
+        with get_context().override_server_args(enable_unified_memory=False):
+            self.assertIsNone(manager._kv_layout_mismatch(info))
+            self.assertEqual(
+                manager.send_kvcache(
+                    "session",
+                    np.array([1]),
+                    destination,
+                    np.array([2]),
+                    None,
+                    dst_layer_ids=info.dst_kv_layer_ids,
+                ),
+                0,
+            )
+            copy.assert_called_once_with("session", [(108, 416, 8), (204, 608, 4)])
+            info.dst_kv_item_lens[3] = 8
+            self.assertIn("item length mismatch", manager._kv_layout_mismatch(info))
+            info.dst_kv_layer_ids = [0, 2, 0, 2]
+            self.assertIn("could not be paired", manager._kv_layout_mismatch(info))
+            info.dst_kv_layer_ids = []
+            self.assertIn("requires a layer ID", manager._kv_layout_mismatch(info))
+            info.dst_kv_layer_ids = [0, 1, 0, 1]
+            info.dst_kv_item_lens = []
+            self.assertIn(
+                "item length for each entry", manager._kv_layout_mismatch(info)
+            )
+
+            manager.kv_args.kv_data_ptrs = []
+            manager.kv_args.kv_item_lens = []
+            manager.kv_args.kv_layer_ids = []
+            self.assertIsNone(manager._kv_layout_mismatch(info))
+            self.assertEqual(
+                manager.send_kvcache(
+                    "session",
+                    np.array([1]),
+                    destination,
+                    np.array([2]),
+                    None,
+                    dst_layer_ids=info.dst_kv_layer_ids,
+                ),
+                0,
+            )
+            copy.assert_called_once()
 
     def test_mooncake_rejects_a_plain_mha_kv_page_stride_at_registration(self):
         """A plain MHA pool (no KV layer ids) at the same attn TP is checked too.

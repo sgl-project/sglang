@@ -294,6 +294,10 @@ class TestC4StateTransferLayout(CustomTestCase):
             ]
         )
         total_layers = max(stage_layers, default=-1) + 1
+        pool.compression_ratios = [
+            4 if i in c4_layers else 128 if i in c128_layers else 0
+            for i in range(total_layers)
+        ]
         pool.compress_state_pools = [None] * total_layers
         pool.indexer_compress_state_pools = [None] * total_layers
         for layer_id in c4_layers:
@@ -351,7 +355,8 @@ class TestC4StateTransferLayout(CustomTestCase):
         self.assertEqual(ptrs, [b.data_ptr() for b in buffers])
         self.assertEqual(lens, [b.nbytes for b in buffers])
         self.assertEqual(items, expected_items)
-        expected_ids = [2, 3, 4, 2, 4, 2, 4]
+        # SWA, C4 KV and indexer occupy distinct bands of five layer IDs.
+        expected_ids = [2, 3, 4, 7, 9, 12, 14]
         self.assertEqual(pool.get_swa_state_layer_ids(), expected_ids)
 
         with patch("sglang.srt.mem_cache.static_kv_storage.is_npu", return_value=True):

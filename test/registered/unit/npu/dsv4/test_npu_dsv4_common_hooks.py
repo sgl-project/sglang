@@ -31,6 +31,28 @@ def _fake_batch(**attrs) -> Any:
     return SimpleNamespace(**attrs)
 
 
+class TestDSV41PPPartition(CustomTestCase):
+    def test_stage_local_sources_and_disabled_candidates(self):
+        cfg = SimpleNamespace(
+            num_hidden_layers=4,
+            vision_n_layers=0,
+            compress_ratios=[1, 1, 1, 1],
+            kv_source_layer_ids=[0, 2],
+            index_source_layer_ids=[0, 2],
+            candidate_source_layer_id=0,
+            candidate_topk_blocks=0,
+        )
+        with patch.dict("os.environ", SGLANG_PP_LAYER_PARTITION="2,2"):
+            h.validate_dsv41_pp_partition(cfg, pp_size=2, language_model_only=True)
+            cfg.candidate_topk_blocks = 8
+            with self.assertRaisesRegex(ValueError, "Candidate source"):
+                h.validate_dsv41_pp_partition(cfg, pp_size=2, language_model_only=True)
+            cfg.candidate_source_layer_id = 2
+            cfg.kv_source_layer_ids = [0]
+            with self.assertRaisesRegex(ValueError, "local kv_source"):
+                h.validate_dsv41_pp_partition(cfg, pp_size=2, language_model_only=True)
+
+
 class TestMaybeWriteExtend(CustomTestCase):
     def test_skips_when_inapplicable(self):
         cases = [

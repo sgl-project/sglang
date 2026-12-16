@@ -1054,6 +1054,13 @@ class ModelRunner:
             start_layer=self.layer_info.start_layer,
         )
 
+    def get_pp_proxy_hc_pre_width(self) -> int:
+        if self.is_draft_worker:
+            return 0
+        return misc_utils.resolve_pp_proxy_hc_pre_width(
+            model_config=self.model_config,
+        )
+
     def decode_num_tokens_per_req(
         self, *, num_draft_tokens: Optional[int] = None
     ) -> int:
@@ -2415,6 +2422,13 @@ class ModelRunner:
         err = getattr(getattr(self, "model", None), "_weights_invalid_error", None)
         if isinstance(err, str):
             raise RuntimeError(err)
+        if not self.pp_group.is_first_rank:
+            # The graph runners refresh only the keys the live proxy carries; a
+            # missing mhc_pre would replay the previous batch's rows.
+            misc_utils.validate_pp_proxy_mhc_pre(
+                pp_proxy_tensors=pp_proxy_tensors,
+                width=self.get_pp_proxy_hc_pre_width(),
+            )
         # The model's hooks must see this model's values.
         prepare = getattr(self.model, "prepare_for_forward", None)
         if prepare is not None:

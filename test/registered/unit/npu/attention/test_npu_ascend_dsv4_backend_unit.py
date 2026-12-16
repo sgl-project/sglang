@@ -366,7 +366,7 @@ class TestSupportsPrefillGraphCapture(CustomTestCase):
 
     def test_cp_dcp_raises(self):
         backend = _methods_backend(is_draft_worker=False)
-        parallel = SimpleNamespace(attn_cp_size=2, attn_dcp_size=1)
+        parallel = SimpleNamespace(pp_size=1, attn_cp_size=2, attn_dcp_size=1)
         with (
             patch.object(dsv4, "check_cuda_graph_backend", return_value=True),
             patch.object(dsv4, "is_npu_arch35", return_value=True),
@@ -377,13 +377,15 @@ class TestSupportsPrefillGraphCapture(CustomTestCase):
 
     def test_supported(self):
         backend = _methods_backend(is_draft_worker=False)
-        parallel = SimpleNamespace(attn_cp_size=1, attn_dcp_size=1)
+        parallel = SimpleNamespace(pp_size=1, attn_cp_size=1, attn_dcp_size=1)
         with (
             patch.object(dsv4, "check_cuda_graph_backend", return_value=True),
             patch.object(dsv4, "is_npu_arch35", return_value=True),
             patch.object(dsv4, "get_parallel", return_value=parallel),
         ):
             self.assertTrue(backend._supports_dsv4_prefill_graph_capture())
+            parallel.pp_size = 2
+            self.assertFalse(backend._supports_dsv4_prefill_graph_capture())
 
 
 class TestValidateSpecSupport(CustomTestCase):
@@ -3920,6 +3922,7 @@ class TestInitDs41GraphMetadata(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=torch.zeros(2, 4),
             actual_seq_lengths_q_pa=torch.tensor([0, 2, 4], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([4, 6], dtype=torch.int32),
         )
         ops = SimpleNamespace(
             mixed_quant_sparse_flash_mla_metadata_dsl=MagicMock(
@@ -3937,6 +3940,12 @@ class TestInitDs41GraphMetadata(CustomTestCase):
                 metadata, bs=2, tokens_per_req=2, device="cpu", num_tokens=4
             )
         self.assertTrue(hasattr(metadata, "positions_cmp_padding_c1"))
+        probes = ops.mixed_quant_sparse_flash_mla_metadata_dsl.call_args_list
+        self.assertIs(
+            probes[0].kwargs["seqused_ori_kv"], metadata.actual_seq_lengths_kv
+        )
+        self.assertNotIn("seqused_cmp_kv", probes[0].kwargs)
+        self.assertEqual(probes[-1].kwargs["seqused_cmp_kv"].tolist(), [2, 3])
         self.assertIn("win_metadata", metadata.kernel_metadata)
         self.assertIn("c1a_metadata", metadata.kernel_metadata)
         self.assertIn("c1a_qli_metadata", metadata.kernel_metadata)
@@ -3948,6 +3957,7 @@ class TestInitDs41GraphMetadata(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=None,
             actual_seq_lengths_q_pa=torch.tensor([0, 2, 4], dtype=torch.int32),
+            actual_seq_lengths_kv=torch.tensor([4, 6], dtype=torch.int32),
         )
         ops = SimpleNamespace(
             mixed_quant_sparse_flash_mla_metadata_dsl=MagicMock(

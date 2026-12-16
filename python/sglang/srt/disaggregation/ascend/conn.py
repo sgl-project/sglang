@@ -130,27 +130,26 @@ class AscendKVManager(MooncakeKVManager):
                 "Ascend PD transfer does not support HiSparse "
                 "destination device KV indices"
             )
+        if not self.kv_args.kv_data_ptrs:
+            return 0
+        if self._uses_pp_kv_layer_ids(dst_layer_ids) or (
+            self.is_hybrid_mla_backend
+            and (self.pp_size > 1 or get_parallel().enable_dsa_cache_layer_split)
+        ):
+            return super().send_kvcache(
+                mooncake_session_id,
+                prefill_kv_indices,
+                dst_kv_ptrs,
+                dst_kv_indices,
+                executor,
+                dst_layer_ids=dst_layer_ids,
+                dst_kv_item_len=dst_kv_item_len,
+                dst_attn_tp_size=dst_attn_tp_size,
+            )
+
         self._validate_envelope_kv_layout(
             dst_kv_ptrs, dst_kv_item_len, dst_attn_tp_size
         )
-        # Hybrid MLA prefill stages expose PP-local entries, while a PP=1
-        # decode peer registers all model layers. Pair only this layout by
-        # global layer id; every other Ascend layout keeps the legacy path.
-        if self.is_hybrid_mla_backend and (
-            self.pp_size > 1 or get_parallel().enable_dsa_cache_layer_split
-        ):
-            return self._send_kvcache_generic(
-                mooncake_session_id=mooncake_session_id,
-                item_lens=self.kv_args.kv_item_lens,
-                prefill_data_indices=prefill_kv_indices,
-                dst_data_indices=dst_kv_indices,
-                executor=executor,
-                src_layer_ids=self.kv_args.kv_layer_ids,
-                dst_layer_ids=dst_layer_ids,
-                src_keys=self._local_keys.kv,
-                dst_keys=self._peers[mooncake_session_id].keys.kv,
-            )
-
         # Group by indices
         prefill_kv_blocks, dst_kv_blocks = group_concurrent_contiguous(
             prefill_kv_indices, dst_kv_indices

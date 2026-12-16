@@ -79,6 +79,7 @@ def allocate_pp_proxy_tensors(
     pp_proxy_topk_size: Optional[int] = None,
     pp_proxy_residual_num_blocks: Optional[int] = None,
     pp_proxy_dspark_hidden_size: int = 0,
+    pp_proxy_mhc_pre_width: int = 0,
 ) -> Dict[str, torch.Tensor]:
     """Allocate the stable buffers consumed by an incoming PP proxy."""
     is_mhc = hc_hidden_size is not None
@@ -104,6 +105,11 @@ def allocate_pp_proxy_tensors(
     if pp_proxy_dspark_hidden_size:
         pp_proxy_tensors["dspark_hidden_states"] = torch.zeros(
             (max_num_tokens, pp_proxy_dspark_hidden_size), dtype=dtype
+        )
+    if pp_proxy_mhc_pre_width:
+        # DSV4.1's lagged mHC pre-mix: fp32 and token-major, like hidden_states.
+        pp_proxy_tensors["mhc_pre"] = torch.zeros(
+            (max_hidden_tokens, pp_proxy_mhc_pre_width), dtype=torch.float32
         )
     return pp_proxy_tensors
 
@@ -157,6 +163,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
         pp_proxy_topk_size: Optional[int] = None,
         pp_proxy_residual_num_blocks: Optional[int] = None,
         pp_proxy_dspark_hidden_size: int = 0,
+        pp_proxy_mhc_pre_width: int = 0,
         aux_hidden_states_width: int = 0,
         input_embeds_hidden_size: Optional[int] = None,
     ) -> DecodeInputBuffers:
@@ -204,6 +211,7 @@ class DecodeInputBuffers(ForwardInputBuffers):
                     pp_proxy_topk_size=pp_proxy_topk_size,
                     pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
                     pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
+                    pp_proxy_mhc_pre_width=pp_proxy_mhc_pre_width,
                 )
                 if pp_size > 1
                 else None
@@ -314,6 +322,7 @@ class PrefillInputBuffers(ForwardInputBuffers):
         pp_proxy_residual_num_blocks: Optional[int] = None,
         pp_proxy_dspark_hidden_size: int = 0,
         input_embeds_dtype: Optional[torch.dtype] = None,
+        pp_proxy_mhc_pre_width: int = 0,
     ) -> PrefillInputBuffers:
         with torch.device(device):
             input_ids = torch.zeros((max_num_tokens,), dtype=torch.int64)
@@ -366,6 +375,7 @@ class PrefillInputBuffers(ForwardInputBuffers):
                     pp_proxy_topk_size=pp_proxy_topk_size,
                     pp_proxy_residual_num_blocks=pp_proxy_residual_num_blocks,
                     pp_proxy_dspark_hidden_size=pp_proxy_dspark_hidden_size,
+                    pp_proxy_mhc_pre_width=pp_proxy_mhc_pre_width,
                 )
                 if pp_size > 1 and not is_first_pp_rank
                 else None

@@ -2112,6 +2112,36 @@ class LowRatioCompressAscendBackendMixin:
         buf.copy_(lens.to(torch.int32).view(-1, 1))
         return buf
 
+    @staticmethod
+    def _dsv41_metadata_op_kwargs(
+        *,
+        cu_seqlens_q: torch.Tensor,
+        seqused_kv: torch.Tensor,
+        win_lengths: torch.Tensor,
+        cmp_lengths: torch.Tensor,
+        head_num: int,
+        head_dim: int,
+        ratio: int,
+    ) -> dict:
+        """Supply the KV lengths required by the A5 metadata operator."""
+        kwargs = dict(
+            ori_topk_length=win_lengths,
+            cmp_topk_length=cmp_lengths,
+            cu_seqlens_q=cu_seqlens_q,
+            seqused_ori_kv=seqused_kv,
+            num_heads_q=head_num,
+            num_heads_kv=1,
+            head_dim=head_dim,
+            quant_mode=1,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            has_ori_kv=True,
+            has_cmp_kv=ratio > 0,
+        )
+        if ratio:
+            kwargs["seqused_cmp_kv"] = seqused_kv // ratio
+        return kwargs
+
     def _dsv41_attention_kernel_metadata(self, forward_batch: ForwardBatch) -> dict:
         """MQSMLA dispatch tables: ``win`` (ratio 0) plus ``c{r}a`` (ratio 1/2)."""
         fm = self.forward_metadata
@@ -2144,17 +2174,15 @@ class LowRatioCompressAscendBackendMixin:
                 cmp_lengths = self._dsv41_cmp_topk_length(forward_batch, ratio)
             key = f"{attention_type}_metadata"
             metadata = ds41.mixed_quant_sparse_flash_mla_metadata_dsl(
-                ori_topk_length=win_lengths,
-                cmp_topk_length=cmp_lengths,
-                cu_seqlens_q=cu_seqlens_q,
-                num_heads_q=head_num,
-                num_heads_kv=1,
-                head_dim=head_dim,
-                quant_mode=1,
-                layout_q="TND",
-                layout_kv="PA_BBND",
-                has_ori_kv=True,
-                has_cmp_kv=ratio > 0,
+                **self._dsv41_metadata_op_kwargs(
+                    cu_seqlens_q=cu_seqlens_q,
+                    seqused_kv=fm.actual_seq_lengths_kv,
+                    win_lengths=win_lengths,
+                    cmp_lengths=cmp_lengths,
+                    head_num=head_num,
+                    head_dim=head_dim,
+                    ratio=ratio,
+                )
             )
             # aclgraph binds the address at capture: refresh in place.
             buf = fm.kernel_metadata.get(key)
@@ -2587,17 +2615,15 @@ class LowRatioCompressAscendBackendMixin:
         for ratio in (0, *self._dsv41_low_ratios()):
             attention_type = "win" if ratio == 0 else f"c{ratio}a"
             probe = ds41.mixed_quant_sparse_flash_mla_metadata_dsl(
-                ori_topk_length=metadata.dsv41_win_topk_length,
-                cmp_topk_length=probe_cmp_lengths,
-                cu_seqlens_q=cu_seqlens_q,
-                num_heads_q=int(self._dsv4_q_head_num),
-                num_heads_kv=1,
-                head_dim=int(self._dsv4_head_dim),
-                quant_mode=1,
-                layout_q="TND",
-                layout_kv="PA_BBND",
-                has_ori_kv=True,
-                has_cmp_kv=ratio > 0,
+                **self._dsv41_metadata_op_kwargs(
+                    cu_seqlens_q=cu_seqlens_q,
+                    seqused_kv=metadata.actual_seq_lengths_kv,
+                    win_lengths=metadata.dsv41_win_topk_length,
+                    cmp_lengths=probe_cmp_lengths,
+                    head_num=int(self._dsv4_q_head_num),
+                    head_dim=int(self._dsv4_head_dim),
+                    ratio=ratio,
+                )
             )
             key = f"kernel_metadata_{attention_type}"
             buf = self.graph_metadata.get(key)
@@ -2953,9 +2979,13 @@ class DeepseekV4AscendAttnBackend(
         self._dsv4_sliding_window_size = (
             cfg.sliding_window_size if cfg.sliding_window_size is not None else 128
         )
-        self._dsv4_unique_compress_ratios = list(
-            dict.fromkeys(self._dsv4_compress_ratios)
-        )
+        ratios = self._dsv4_compress_ratios
+        if self._dsv4_has_low_ratio and get_parallel().pp_size > 1:
+            stage_layers = self.token_to_kv_pool.stage_layer_ids
+            ratios = [ratios[layer] for layer in stage_layers]
+            if self._dsv41_candidate_source_layer not in stage_layers:
+                self._dsv41_candidate_source_layer = -1
+        self._dsv4_unique_compress_ratios = list(dict.fromkeys(ratios))
         self._is_dspark_algorithm = bool(
             model_runner.spec_algorithm is not None
             and model_runner.spec_algorithm.is_dspark()
@@ -3011,10 +3041,10 @@ class DeepseekV4AscendAttnBackend(
         # coverage is handled by the speculative runner.
         if self.is_draft_worker:
             return False
-        # The captured prefill state has no C1/C2 index or candidate buffers.
-        if self._dsv4_has_low_ratio and not is_npu_arch35():
-            return False
         parallel = get_parallel()
+        # The captured prefill metadata cannot represent stage-local C1/C2 tables.
+        if self._dsv4_has_low_ratio and (parallel.pp_size > 1 or not is_npu_arch35()):
+            return False
         if parallel.attn_cp_size != 1 or parallel.attn_dcp_size != 1:
             raise ValueError(
                 "DSV4 breakable prefill graph captures the compressor and "

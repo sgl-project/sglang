@@ -8,6 +8,9 @@ import pytest
 import torch
 
 from sglang.srt.hardware_backend.npu.graph_runner import npu_cudagraph_backend as mod
+from sglang.srt.model_executor.model_runner_components.misc_utils import (
+    validate_pp_proxy_mhc_pre,
+)
 from sglang.srt.model_executor.runner import decode_cuda_graph_runner as runner_mod
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -300,6 +303,8 @@ def test_dflash_preparation_refreshes_lengths_and_cache_slots():
     runner.is_encoder_decoder = False
     runner.buffers = SimpleNamespace(
         input_ids=torch.zeros(4, dtype=torch.int64),
+        # pp_size=1: DecodeInputBuffers.create leaves the proxy tensors unset.
+        pp_proxy_tensors=None,
         positions=torch.zeros(4, dtype=torch.int64),
         seq_lens=torch.full((4,), 99, dtype=torch.int32),
         seq_lens_cpu=torch.full((4,), 99, dtype=torch.int32),
@@ -341,6 +346,12 @@ def test_dflash_preparation_refreshes_lengths_and_cache_slots():
     )
     assert (runner.raw_bs, runner.bs, runner.raw_num_token) == (2, 4, 2)
     assert runner._replay_graph_key == runner_mod.ShapeKey(size=4)
+
+    runner.buffers.pp_proxy_tensors = {"mhc_pre": torch.zeros(4, 4)}
+    assert not backend.prepare_replay(batch)
+    with pytest.raises(ValueError, match="requires a proxy"):
+        validate_pp_proxy_mhc_pre(pp_proxy_tensors=None, width=4)
+    validate_pp_proxy_mhc_pre(pp_proxy_tensors=None, width=0)
 
 
 if __name__ == "__main__":

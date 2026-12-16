@@ -81,15 +81,21 @@ class _Ds41Stub(ModuleType):
 DS41 = _Ds41Stub()
 # Keep the real resolver for routing tests; other tests use CPU metadata stubs.
 _real_ds41_ops = dsv4_backend._ds41_ops
-dsv4_backend._ds41_ops = lambda: DS41
 
 
 def setUpModule():
-    # DS41 mocks the packed A5 ABI, regardless of the machine collecting the suite.
+    # Only this module exercises the packed A5 ABI. Restore the original
+    # operators and architecture probes before collecting other NPU tests.
+    unittest.enterModuleContext(patch.object(dsv4_backend, "_ds41_ops", lambda: DS41))
     for module in (dsv4_backend, dsv4_memory_pool):
         unittest.enterModuleContext(
             patch.object(module, "is_npu_arch35", return_value=True)
         )
+
+
+def tearDownModule():
+    # pytest runs the module hooks without unittest's cleanup phase.
+    unittest.doModuleCleanups()
 
 
 def _low_ratio_backend(*, ratios=(1, 2), window=128):
@@ -157,6 +163,7 @@ def _replay_decode_rows(batch, live):
     metadata = SimpleNamespace(
         block_tables=torch.zeros((len(live), 1), dtype=torch.int32),
         actual_seq_lengths_q_pa=torch.arange(len(live) + 1, dtype=torch.int32),
+        actual_seq_lengths_kv=torch.ones(len(live), dtype=torch.int32),
         kernel_metadata={},
     )
     _seed_graph_index_page_tables(backend, bs=len(live), cols=1)
@@ -561,24 +568,37 @@ class TestPdBufferEnumeration(CustomTestCase):
     def test_each_ratio_registers_its_kv_then_index_k_then_index_scale(self):
         page_size = 256
         (ptrs, lens, items), kv_pools, index_pools = self._pool(
-            ratios=(1, 2), page_size=page_size, kv_layers=2, index_layers=1
+            ratios=(1, 2), page_size=page_size, kv_layers=2, index_layers=2
         )
+        pool = SimpleNamespace(
+            c4_kv_pool=None,
+            kv_pools=kv_pools,
+            sources_by_ratio={1: [20, 26], 2: [2, 8]},
+            _indexer_pool=index_pools.__getitem__,
+        )
+        self.assertEqual(
+            dsv4_memory_pool.DSV4NPUTokenToKVPool.get_kv_layer_ids(pool),
+            [20, 26] * 3 + [2, 8] * 3,
+        )
+        ratio2_scales = index_pools[2].index_scale_buffer
+        index_pools[2].index_scale_buffer = [torch.empty(0), torch.empty(0)]
+        self.assertEqual(
+            dsv4_memory_pool.DSV4NPUTokenToKVPool.get_kv_layer_ids(pool),
+            [20, 26] * 3 + [2, 8] * 2,
+        )
+        index_pools[2].index_scale_buffer = ratio2_scales
         index_pages = page_size // DSV41_INDEX_PAGE_SIZE
         # Ratio 1 first (KV, K, scale), then ratio 2 -- the fixed order both PD
         # peers derive from the shared compression config. Ratio-1 compressed KV
         # item is one physical page; ratio 2 pages at half the full page.
         self.assertEqual(
             items,
-            [
-                page_size * 320,
-                page_size * 320,
-                DSV41_INDEX_PAGE_SIZE * 64 * index_pages,
-                DSV41_INDEX_PAGE_SIZE * 4 * index_pages,
-                (page_size // 2) * 320,
-                (page_size // 2) * 320,
-                DSV41_INDEX_PAGE_SIZE * 64 * (index_pages // 2),
-                DSV41_INDEX_PAGE_SIZE * 4 * (index_pages // 2),
-            ],
+            [page_size * 320] * 2
+            + [DSV41_INDEX_PAGE_SIZE * 64 * index_pages] * 2
+            + [DSV41_INDEX_PAGE_SIZE * 4 * index_pages] * 2
+            + [(page_size // 2) * 320] * 2
+            + [DSV41_INDEX_PAGE_SIZE * 64 * (index_pages // 2)] * 2
+            + [DSV41_INDEX_PAGE_SIZE * 4 * (index_pages // 2)] * 2,
         )
         for buf, ptr in zip(
             (
@@ -771,6 +791,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=torch.zeros((4, 2), dtype=torch.int32),
             actual_seq_lengths_q_pa=torch.arange(5, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(4, dtype=torch.int32),
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=4, cols=2)
@@ -799,6 +820,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=block_tables,
             actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(1, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
@@ -820,6 +842,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=torch.tensor([[7, 8]], dtype=torch.int32),
             actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(1, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
@@ -858,6 +881,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=block_tables,
             actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(1, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
@@ -874,6 +898,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=block_tables,
             actual_seq_lengths_q_pa=torch.arange(2, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(1, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
@@ -901,6 +926,7 @@ class TestGraphBuffers(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=torch.zeros((2, 2), dtype=torch.int32),
             actual_seq_lengths_q_pa=torch.arange(0, 3, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(2, dtype=torch.int32),
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
@@ -961,6 +987,7 @@ class TestGraphBuffers(CustomTestCase):
                         block_tables=torch.zeros((bs, 2), dtype=torch.int32),
                         actual_seq_lengths_q_pa=torch.arange(bs + 1, dtype=torch.int32)
                         * width,
+                        actual_seq_lengths_kv=torch.ones(bs, dtype=torch.int32),
                         kernel_metadata={},
                     )
                     _seed_graph_index_page_tables(backend, bs=bs, cols=2)
@@ -1960,6 +1987,7 @@ class TestKernelMetadataBuilders(CustomTestCase):
             actual_seq_lengths_q_pa=(
                 torch.arange(bs + 1, dtype=torch.int32) * tokens_per_req
             ),
+            actual_seq_lengths_kv=torch.ones(bs, dtype=torch.int32),
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=bs, cols=2)
@@ -2091,6 +2119,7 @@ class TestKernelMetadataBuilders(CustomTestCase):
             # The capture path sets this before the builder; the builder probes the
             # variable-size dispatch tables with it.
             actual_seq_lengths_q_pa=torch.arange(3, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(2, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
@@ -2393,6 +2422,7 @@ class TestVerifyGraphRefresh(CustomTestCase):
         metadata = SimpleNamespace(
             block_tables=torch.tensor([[7, 8], [9, 10]], dtype=torch.int32)[:bs],
             actual_seq_lengths_q_pa=actual_seq_lengths_q_pa,
+            actual_seq_lengths_kv=torch.ones(bs, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=bs, cols=2)

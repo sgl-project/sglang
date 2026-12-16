@@ -1160,23 +1160,19 @@ def _static_state_entries(
                         ring_item_lens,
                     )
             if hasattr(token_to_kv_pool, "get_request_state_buf_infos"):
-                c128_ptrs, c128_lens, c128_item_lens = (
-                    token_to_kv_pool.get_request_state_buf_infos()
-                )
-                # Layer ids pair a split prefill's rings with the full decode
-                # peer's; request rings are unsharded, so ptrs stay non-empty
-                # for split ranks too.
-                if c128_ptrs:
+                ptrs, lens, items = token_to_kv_pool.get_request_state_buf_infos()
+                if ptrs or getattr(
+                    token_to_kv_pool, "register_empty_request_state", False
+                ):
+                    get_ids = getattr(
+                        token_to_kv_pool, "get_request_state_layer_ids", None
+                    )
                     add(
                         StateType.DSV4_REQUEST_STATE,
-                        c128_ptrs,
-                        c128_lens,
-                        c128_item_lens,
-                        layer_ids=(
-                            token_to_kv_pool.get_request_state_layer_ids()
-                            if hasattr(token_to_kv_pool, "get_request_state_layer_ids")
-                            else None
-                        ),
+                        ptrs,
+                        lens,
+                        items,
+                        layer_ids=get_ids() if get_ids is not None else None,
                     )
         elif router.wrapped_view() is not None:
             dim = (

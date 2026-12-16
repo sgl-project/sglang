@@ -32,6 +32,15 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             )
         self._draft_swa_layers = 0
         if (
+            self._compressed_layout is not None
+            and kvc.pp_size > 1
+            and kvc.spec_algorithm.is_dspark()
+            and not kvc.pp_group.is_last_rank
+        ):
+            # Only the last PP stage hosts DSpark. The exact draft cost here
+            # is zero, so suppress the base class's per-token inflation too.
+            self._draft_kv_priced_exactly = True
+        elif (
             self._compressed_layout is NPUDSV4KVLayout.V41_BF16
             and kvc.spec_algorithm.is_dspark()
             and not get_exec().features.enable_encoder_swa_bounded_replay

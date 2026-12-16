@@ -339,6 +339,19 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
             )
         return
+    if cfg.pp_size > 1:
+        if cfg.device != "npu":
+            raise ValueError("DeepSeek-V4.1 pipeline parallelism requires Ascend NPU")
+        from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
+            validate_dsv41_pp_partition,
+        )
+
+        validate_dsv41_pp_partition(
+            model_config_of(server_args).hf_text_config,
+            pp_size=cfg.pp_size,
+            language_model_only=cfg.language_model_only,
+        )
+
     if (
         cfg.dsv4_attn_backend == "trtllm"
         and cfg.cuda_graph_config.prefill.backend
@@ -403,7 +416,6 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             cfg.dsv4_attn_backend == "trtllm" and cfg.enable_encoder_swa_bounded_replay,
         ),
         ("two-batch overlap", cfg.enable_two_batch_overlap),
-        ("pipeline parallelism", cfg.pp_size > 1),
     )
     for feature, enabled in unsupported:
         if enabled:
@@ -469,6 +481,9 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 )
             ),
         ),
+        # The replay tail is stage-local and scattered only on the last rank;
+        # its graph is keyed by the global late-layer start.
+        ("pipeline parallelism", cfg.pp_size > 1),
     )
     if cfg.enable_decoder_swa_bounded_replay:
         for feature, unsupported in incompatible:
