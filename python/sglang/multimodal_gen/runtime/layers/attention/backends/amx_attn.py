@@ -72,3 +72,25 @@ class AMXATTNImpl(AttentionImpl):
             self.softmax_scale,
         )
         return out.view(bsz, seqlen_q, nheads_q, -1)
+
+    def forward_varlen(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        cu_seqlens_host: tuple[int, ...] | None = None,
+    ) -> torch.Tensor:
+        return flash_attn_varlen_func(
+            query,
+            key,
+            value,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen,
+            max_seqlen,
+            self.causal,
+            self.softmax_scale,
+        )

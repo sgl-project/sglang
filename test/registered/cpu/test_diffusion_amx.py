@@ -9,6 +9,9 @@ import torch.nn.functional as F
 from sglang.multimodal_gen.runtime.layers.attention.backends.amx_attn import (
     AMXATTNImpl,
 )
+from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
+    AttentionRequirements,
+)
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     _cached_get_attn_backend,
     get_attn_backend,
@@ -19,7 +22,7 @@ from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.cpu_test_utils import precision
+from sglang.test.cpu_test_utils import parametrize, precision
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="extra-test-cpu-intel")
@@ -40,9 +43,10 @@ class TestCpuAttentionBackendSelection(CustomTestCase):
     def _resolve(
         self,
         *,
-        supported: set[AttentionBackendEnum],
+        supported: set[AttentionBackendEnum] | None = None,
         dtype: torch.dtype = torch.bfloat16,
         selected: AttentionBackendEnum | None = None,
+        packed_varlen: bool = False,
     ) -> AttentionBackendEnum:
         with (
             patch(f"{_SELECTOR}.get_global_forced_attn_backend", return_value=None),
@@ -64,6 +68,9 @@ class TestCpuAttentionBackendSelection(CustomTestCase):
                 dtype,
                 supported_attention_backends=supported,
                 selected_attention_backend=selected,
+                attention_requirements=AttentionRequirements(
+                    packed_varlen=packed_varlen
+                ),
             )
         return backend_cls.get_enum()
 
@@ -93,6 +100,29 @@ class TestCpuAttentionBackendSelection(CustomTestCase):
         )
         self.assertEqual(backend, AttentionBackendEnum.AMX_ATTN)
 
+    def test_packed_varlen_auto_selection(self):
+        self.assertEqual(
+            self._resolve(packed_varlen=True), AttentionBackendEnum.AMX_ATTN
+        )
+
+    def test_packed_varlen_explicit_amx(self):
+        self.assertEqual(
+            self._resolve(selected=AttentionBackendEnum.AMX_ATTN, packed_varlen=True),
+            AttentionBackendEnum.AMX_ATTN,
+        )
+
+    def test_packed_varlen_explicit_sdpa(self):
+        self.assertEqual(
+            self._resolve(selected=AttentionBackendEnum.TORCH_SDPA, packed_varlen=True),
+            AttentionBackendEnum.TORCH_SDPA,
+        )
+
+    def test_packed_varlen_fp32_uses_sdpa(self):
+        self.assertEqual(
+            self._resolve(dtype=torch.float32, packed_varlen=True),
+            AttentionBackendEnum.TORCH_SDPA,
+        )
+
 
 class TestAMXAttentionBatch(CustomTestCase):
     def test_every_batch_is_attended(self):
@@ -118,6 +148,63 @@ class TestAMXAttentionBatch(CustomTestCase):
         ).transpose(1, 2)
         tolerance = precision[torch.bfloat16]
         torch.testing.assert_close(out, expected, atol=tolerance, rtol=tolerance)
+
+    @parametrize(
+        dtype=[torch.bfloat16, torch.float16],
+        causal=[False, True],
+        lengths=[(64,), (35, 96, 7), (0, 35, 0, 96), (55, 9)],
+        strided=[False, True],
+    )
+    def test_packed_varlen(self, dtype, causal, lengths, strided):
+        torch.manual_seed(0)
+        heads, kv_heads, head_size, value_size = 4, 2, 128, 64
+        tokens = sum(lengths)
+        query = torch.randn(tokens, heads, head_size, dtype=dtype)
+        key = torch.randn(tokens, kv_heads, head_size, dtype=dtype)
+        value = torch.randn(tokens, kv_heads, value_size, dtype=dtype)
+        if strided:
+            query, key, value = (
+                tensor.repeat_interleave(2, dim=0)[::2]
+                for tensor in (query, key, value)
+            )
+        cu_seqlens = torch.tensor((0, *lengths), dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        )
+        scale = 0.2
+        impl = AMXATTNImpl(
+            num_heads=heads,
+            num_kv_heads=kv_heads,
+            head_size=head_size,
+            causal=causal,
+            softmax_scale=scale,
+        )
+        expected = torch.empty(tokens, heads, value_size, dtype=dtype)
+        for start, stop in zip(cu_seqlens[:-1], cu_seqlens[1:]):
+            if start == stop:
+                continue
+            expected[start:stop] = F.scaled_dot_product_attention(
+                query[start:stop].transpose(0, 1),
+                key[start:stop].transpose(0, 1),
+                value[start:stop].transpose(0, 1),
+                is_causal=causal,
+                scale=scale,
+                enable_gqa=True,
+            ).transpose(0, 1)
+
+        for bounds in (None, tuple(cu_seqlens.tolist())):
+            with self.subTest(cu_seqlens_host=bounds):
+                out = impl.forward_varlen(
+                    query,
+                    key,
+                    value,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max(lengths),
+                    cu_seqlens_host=bounds,
+                )
+                tolerance = precision[dtype]
+                torch.testing.assert_close(
+                    out, expected, atol=tolerance, rtol=tolerance
+                )
 
 
 class TestQwenImagePackedAddedQKV(CustomTestCase):
