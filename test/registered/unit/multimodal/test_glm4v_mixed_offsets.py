@@ -23,6 +23,7 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 from sglang.srt.multimodal.processors.glm4v import (
     Glm4vImageProcessor,
+    _glm4v_uses_mrope,
     _merge_glm_video_configs,
     glm_decode_frames_at,
     glm_processor_video_config,
@@ -248,6 +249,7 @@ def _glm5_next_processor(pixel_dtype=None, out_hidden_size=1 << 26):
     cfg = _NS(
         **dict(model_type="glm5_next", image_token_id=99, video_start_token_id=101),
         video_end_token_id=102,
+        rope_scaling={"mrope_section": [8, 12, 12]},
         vision_config=vc,
     )
     proc.hf_config, proc.processor_fingerprint = cfg, "sha256:" + "12" * 32
@@ -617,6 +619,7 @@ def test_session_second_video_turn_tracks_rebased_items():
         return _MM_IN(mm_items=items)
 
     req = object.__new__(Req)
+    req.rid = "r-session-turn"
     req.session, req.multimodal_inputs, req._session_mm_items = object(), None, []
     req.origin_input_ids, req.full_untruncated_fill_ids = array("q"), array("q")
     t1, t2 = make_turn([(1, 2), (4, 5)], 1), make_turn([(10, 11), (13, 14)], 10)
@@ -627,6 +630,126 @@ def test_session_second_video_turn_tracks_rebased_items():
     assert all(s is r and s is not orig for s, r, orig in zip(req._session_mm_items[2:], rebased, t2.mm_items))
     req.release_mm_inputs_on_abort()
     assert all(r.feature is None for r in rebased) and t2.mm_items[0].feature is not None
+
+
+@pytest.mark.parametrize(
+    "hf_config, expected",
+    [
+        (SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]}), True),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]})
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_parameters={"mrope_section": [8, 12, 12]}), True),
+        (
+            SimpleNamespace(
+                rope_parameters={}, rope_scaling={"mrope_section": [8, 12, 12]}
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_parameters={"mrope_section": None}), True),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(rope_parameters={"mrope_section": None})
+            ),
+            True,
+        ),
+        (SimpleNamespace(rope_scaling=None, rope_parameters=None), False),
+        (SimpleNamespace(rope_scaling={"rope_type": "default"}), False),
+        (
+            SimpleNamespace(
+                text_config=SimpleNamespace(
+                    rope_parameters={"rope_theta": 10000},
+                    rope_scaling={"mrope_section": [8, 12, 12]},
+                )
+            ),
+            False,
+        ),
+    ],
+)
+def test_glm4v_uses_mrope_detects_v4_and_v5_configs(hf_config, expected):
+    assert _glm4v_uses_mrope(hf_config) is expected
+
+
+class _AsyncGlm4vProcessorStub:
+    IMAGE_TOKEN = "<|image|>"
+    compute_mrope_positions = Glm4vImageProcessor.compute_mrope_positions
+    process_mm_data_async = Glm4vImageProcessor.process_mm_data_async
+
+    def __init__(self, hf_config):
+        self.hf_config = hf_config
+        self._processor = SimpleNamespace(video_processor=None)
+        self.video_config = {}
+        self.mm_tokens = MultimodalSpecialTokens(image_token_id=99, video_token_id=99)
+
+    async def load_mm_data(self, **kwargs):
+        return SimpleNamespace(images=[], videos=[])
+
+    async def process_and_combine_mm_data_async(self, base_output, mm_tokens, **kwargs):
+        return [], torch.tensor([[1, 99, 2]], dtype=torch.long), SimpleNamespace()
+
+
+def _make_async_processor(hf_config):
+    return _AsyncGlm4vProcessorStub(hf_config)
+
+
+def test_glm4v_skips_mrope_computation_when_disabled(monkeypatch):
+    def _fail(*args, **kwargs):
+        raise AssertionError("get_rope_index_glm4v should not be called without mRoPE")
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding, "get_rope_index_glm4v", staticmethod(_fail)
+    )
+
+    processor = _make_async_processor(
+        SimpleNamespace(rope_scaling=None, rope_parameters=None)
+    )
+    assert processor.compute_mrope_positions([1, 99, 2], []) == (None, None)
+
+    out = asyncio.run(
+        processor.process_mm_data_async(
+            image_data=[],
+            input_text="hello <|image|>",
+            request_obj=SimpleNamespace(video_data=None),
+        )
+    )
+    assert out.input_ids == [1, 99, 2]
+    assert out.mrope_positions is None
+    assert out.mrope_position_delta is None
+
+
+def test_glm4v_computes_mrope_positions_when_enabled(monkeypatch):
+    calls = []
+
+    def _fake_rope_index(**kwargs):
+        calls.append(kwargs)
+        return torch.zeros((3, 1, 3), dtype=torch.long), torch.tensor([[0]])
+
+    monkeypatch.setattr(
+        glm4v_module.MRotaryEmbedding,
+        "get_rope_index_glm4v",
+        staticmethod(_fake_rope_index),
+    )
+
+    processor = _make_async_processor(
+        SimpleNamespace(rope_scaling={"mrope_section": [8, 12, 12]})
+    )
+    pos, delta = processor.compute_mrope_positions([1, 99, 2], [])
+    assert pos.shape == (3, 3)
+    assert delta.shape == (1, 1)
+
+    out = asyncio.run(
+        processor.process_mm_data_async(
+            image_data=[],
+            input_text="hello <|image|>",
+            request_obj=SimpleNamespace(video_data=None),
+        )
+    )
+    assert len(calls) == 2
+    assert out.mrope_positions.shape == (3, 3)
+    assert out.mrope_position_delta.shape == (1, 1)
 
 
 if __name__ == "__main__":

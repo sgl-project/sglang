@@ -3,7 +3,10 @@ title: GigaChat 4
 description: "Deploy GigaChat 4 with SGLang — the 708B-A41B hybrid DeepSeek Sparse Attention (DSA) + Gated DeltaNet (GDN) Mixture-of-Experts model. Deployment recipes and OpenAI-compatible API examples cover instant and reasoning modes, tool calling, and multi-turn conversations.\n\nThe [GigaChat blog](https://giga.chat/blog/en) provides live updates on GigaChat 4 training progress and benchmark results, along with technical posts covering training details and multimodal models."
 tag: NEW
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 

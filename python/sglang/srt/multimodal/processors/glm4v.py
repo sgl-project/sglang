@@ -511,9 +511,19 @@ def _passthrough_video_metadata(video, video_config):
     return _glm_video_metadata(num_frames, fps, num_frames / fps, range(num_frames))
 
 
+def _glm4v_uses_mrope(hf_config) -> bool:
+    """Match ``ModelConfig.model_is_mrope`` so processor and runner stay aligned."""
+    text_config = getattr(hf_config, "text_config", None) or hf_config
+    rope_cfg = getattr(text_config, "rope_parameters", None) or getattr(
+        text_config, "rope_scaling", None
+    )
+    return isinstance(rope_cfg, dict) and "mrope_section" in rope_cfg
+
+
 class Glm4vImageProcessor(SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
     smart_rgb_conversion = True
+    generates_input_ids_from_raw_prompt = True
     video_preprocessing_device = "cpu"
     models = [
         m
@@ -716,6 +726,9 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         return slices
 
     def compute_mrope_positions(self, input_ids, mm_items):
+        if not _glm4v_uses_mrope(self.hf_config):
+            return None, None
+
         # Items can arrive in modality order. Within each modality RoPE
         # consumes grid rows in the order of the corresponding prompt spans.
         grids = {Modality.IMAGE: [], Modality.VIDEO: []}
@@ -732,19 +745,12 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
                 grids[item.modality].append(torch.as_tensor(grid).reshape(-1, 3))
 
         image_grids, video_grids = grids[Modality.IMAGE], grids[Modality.VIDEO]
-        return self._get_mrope_positions(
-            input_ids,
-            torch.cat(image_grids) if image_grids else None,
-            torch.cat(video_grids) if video_grids else None,
-        )
-
-    def _get_mrope_positions(self, input_ids, image_grid_thw, video_grid_thw):
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
             input_ids=input_ids_tensor,
             hf_config=self.hf_config,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
+            image_grid_thw=torch.cat(image_grids) if image_grids else None,
+            video_grid_thw=torch.cat(video_grids) if video_grids else None,
             attention_mask=None,
         )
         return mrope_positions.squeeze(1), mrope_position_delta
@@ -854,14 +860,20 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         )
 
         input_ids = input_ids.flatten()
-        mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
-            input_ids=input_ids.unsqueeze(0),
-            hf_config=self.hf_config,
-            image_grid_thw=getattr(ret, "image_grid_thw", None),
-            video_grid_thw=getattr(ret, "video_grid_thw", None),
-            attention_mask=getattr(ret, "attention_mask", None),
-        )
-        mrope_positions = mrope_positions.squeeze(1)
+        if _glm4v_uses_mrope(self.hf_config):
+            mrope_positions, mrope_position_delta = (
+                MRotaryEmbedding.get_rope_index_glm4v(
+                    input_ids=input_ids.unsqueeze(0),
+                    hf_config=self.hf_config,
+                    image_grid_thw=getattr(ret, "image_grid_thw", None),
+                    video_grid_thw=getattr(ret, "video_grid_thw", None),
+                    attention_mask=getattr(ret, "attention_mask", None),
+                )
+            )
+            mrope_positions = mrope_positions.squeeze(1)
+        else:
+            mrope_positions = None
+            mrope_position_delta = None
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist(),
