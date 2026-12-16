@@ -5,6 +5,8 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
+import importlib
+import sys
 import unittest
 from unittest import mock
 
@@ -102,6 +104,122 @@ class TestQuarkMxfp4AsmNarrowLayer(CustomTestCase):
 
         self.assertFalse(layer.use_aiter_asm_fp4_gemm)
         self.assertIs(layer.weight, weight)
+
+
+class TestQuarkMxfp4LazyAiterImport(CustomTestCase):
+    def test_module_imports_without_aiter_mxfp4_kernels(self):
+        """Importing the scheme on ROCm must not need AITER's MXFP4 kernels:
+        every ROCm model imports this module, and older AITER builds lack them."""
+        blocked = {
+            name: None
+            for name in (
+                "aiter.ops.triton.gemm",
+                "aiter.ops.triton.gemm.fused",
+                "aiter.ops.triton.gemm.fused.fused_gemm_afp4wfp4_split_cat",
+                "aiter.ops.triton.gemm_afp4wfp4",
+                "aiter.ops.triton.gemm_afp4wfp4_pre_quant_atomic",
+            )
+        }
+        try:
+            with (
+                mock.patch.dict(sys.modules, blocked),
+                mock.patch("sglang.srt.utils.is_hip", return_value=True),
+                mock.patch(
+                    "sglang.srt.utils.custom_op.direct_register_custom_op"
+                ) as register,
+            ):
+                module = importlib.reload(quark_w4a4_mxfp4)
+                self.assertTrue(module._is_hip)
+                self.assertTrue(register.called)
+                for mod_name, op_name in module._AITER_MXFP4_TRITON_OPS[1:]:
+                    with self.assertRaisesRegex(ImportError, f"{mod_name}.{op_name}"):
+                        module._aiter_mxfp4_op(mod_name, op_name)
+                # The MXFP4 scheme resolves its kernels at construction, so a
+                # partial AITER fails at model load, not during graph capture.
+                with self.assertRaisesRegex(
+                    ImportError, "Quark MXFP4 on ROCm requires"
+                ):
+                    module.QuarkW4A4MXFP4({}, {})
+        finally:
+            importlib.reload(quark_w4a4_mxfp4)
+
+    def test_constructor_binds_quant_callable_before_forward(self):
+        module = quark_w4a4_mxfp4
+        kernel = mock.Mock(return_value=("quantized", "scales"))
+        bindings = {
+            "_bound_" + name: getattr(module, "_bound_" + name)
+            for _, name in module._AITER_MXFP4_TRITON_OPS
+        }
+        with (
+            mock.patch.object(module, "_is_hip", True),
+            mock.patch.object(module, "_dequant_linear_to_bf16", False),
+            mock.patch.object(module, "_use_aiter_asm_fp4_gemm", False),
+            mock.patch.object(
+                module, "_aiter_mxfp4_op", return_value=kernel
+            ) as resolve,
+        ):
+            try:
+                module.QuarkW4A4MXFP4({}, {})
+                assert resolve.call_count == len(module._AITER_MXFP4_TRITON_OPS)
+                resolve.side_effect = AssertionError("resolver in forward")
+                for _ in range(3):
+                    assert module._dynamic_mxfp4_quant_orig("input") == (
+                        "quantized",
+                        "scales",
+                    )
+                assert kernel.call_count == 3
+            finally:
+                for name, value in bindings.items():
+                    setattr(module, name, value)
+
+    def test_direct_first_use_binds_once(self):
+        module = quark_w4a4_mxfp4
+        kernel = mock.Mock(return_value="result")
+        with (
+            mock.patch.object(
+                module,
+                "_bound_dynamic_mxfp4_quant",
+                module._lazy_aiter_mxfp4_op(
+                    "aiter.ops.triton.quant", "dynamic_mxfp4_quant"
+                ),
+            ),
+            mock.patch.object(
+                module, "_aiter_mxfp4_op", return_value=kernel
+            ) as resolve,
+        ):
+            for _ in range(3):
+                assert module._dynamic_mxfp4_quant_orig("input") == "result"
+            resolve.assert_called_once()
+            assert kernel.call_count == 3
+
+    def test_failed_lookup_is_cached(self):
+        with (
+            mock.patch.dict(quark_w4a4_mxfp4._aiter_mxfp4_ops, clear=True),
+            mock.patch.object(
+                quark_w4a4_mxfp4.importlib,
+                "import_module",
+                side_effect=ModuleNotFoundError("No module named 'aiter.x'"),
+            ) as import_module,
+        ):
+            for _ in range(3):
+                with self.assertRaisesRegex(ImportError, "aiter.x.op") as ctx:
+                    quark_w4a4_mxfp4._aiter_mxfp4_op("aiter.x", "op")
+                self.assertIsInstance(ctx.exception.__cause__, ModuleNotFoundError)
+            import_module.assert_called_once_with("aiter.x")
+
+    def test_successful_lookup_is_cached(self):
+        kernel = object()
+        with (
+            mock.patch.dict(quark_w4a4_mxfp4._aiter_mxfp4_ops, clear=True),
+            mock.patch.object(
+                quark_w4a4_mxfp4.importlib,
+                "import_module",
+                return_value=mock.Mock(op=kernel),
+            ) as import_module,
+        ):
+            for _ in range(3):
+                self.assertIs(quark_w4a4_mxfp4._aiter_mxfp4_op("aiter.x", "op"), kernel)
+            import_module.assert_called_once_with("aiter.x")
 
 
 @unittest.skipUnless(is_hip(), "needs a ROCm build with aiter")
