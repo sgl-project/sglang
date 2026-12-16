@@ -12,11 +12,11 @@
 #include <sgl_kernel/ptx/async.cuh>
 #include <sgl_kernel/ptx/barrier.cuh>
 
-#include <cutlass/arch/barrier.h>
-#include <cutlass/numeric_types.h>
 #include <cute/arch/copy_sm100.hpp>
 #include <cute/arch/mma_sm100_umma.hpp>
 #include <cute/atom/mma_traits_sm100.hpp>
+#include <cutlass/arch/barrier.h>
+#include <cutlass/numeric_types.h>
 #include <deep_gemm/common/tma_copy.cuh>
 #include <deep_gemm/ptx/ld_st.cuh>
 #include <deep_gemm/ptx/tcgen05.cuh>
@@ -105,8 +105,8 @@ static __device__ __forceinline__ void tmem_load(uint32_t const taddr, uint32_t*
 }
 
 template <uint32_t kNumRows>
-static __device__ __forceinline__ void tmem_load_and_pack(
-    uint32_t const taddr, uint32_t const r_off, uint32_t const n_local, uint32_t* const dst_u32) {
+static __device__ __forceinline__ void
+tmem_load_and_pack(uint32_t const taddr, uint32_t const r_off, uint32_t const n_local, uint32_t* const dst_u32) {
   uint32_t v[kNumRows];
   tmem_load<kNumRows>(taddr, v);
   cutlass::arch::fence_view_async_tmem_load();
@@ -144,8 +144,8 @@ static __device__ __forceinline__ void quant_to_smem(
 #pragma unroll
   for (uint32_t p = 0u; p < kNumRows / 2u; ++p) {
     // Upper clamp prevents NaN inputs from mapping to FP8 NaN; satfinite clamps +-inf.
-    uint16_t const q = cvt_f32x2_to_e4m3x2(
-        fminf(s[2u * p] * inv[2u * p], 448.0f), fminf(s[2u * p + 1u] * inv[2u * p + 1u], 448.0f));
+    uint16_t const q =
+        cvt_f32x2_to_e4m3x2(fminf(s[2u * p] * inv[2u * p], 448.0f), fminf(s[2u * p + 1u] * inv[2u * p + 1u], 448.0f));
     epi_y_u8[(r_off + 2u * p) * 128u + n_local] = static_cast<uint8_t>(q & 0xffu);
     epi_y_u8[(r_off + 2u * p + 1u) * 128u + n_local] = static_cast<uint8_t>(q >> 8);
   }
@@ -270,8 +270,8 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256, 1) woa_sk2_mxfp
       d.stride_byte_offset_ = sbo >> 4;
       return d;
     };
-    auto instr_desc = cute::UMMA::make_instr_desc_block_scaled<
-        E4M3, E4M3, float, cutlass::float_ue8m0_t, UMMA_M, UMMA_N, kMajorK, kMajorK>();
+    auto instr_desc = cute::UMMA::
+        make_instr_desc_block_scaled<E4M3, E4M3, float, cutlass::float_ue8m0_t, UMMA_M, UMMA_N, kMajorK, kMajorK>();
     auto sf_desc = make_desc(cute::UMMA::LayoutType::SWIZZLE_NONE, nullptr, 128u);
     auto a_desc = make_desc(cute::UMMA::LayoutType::SWIZZLE_128B, smem.a[0], 1024u);
     auto b_desc = make_desc(cute::UMMA::LayoutType::SWIZZLE_128B, smem.b[0], 1024u);
@@ -443,10 +443,9 @@ __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(256, 1) woa_sk2_mxfp
   } else if (warp_idx == 0u) {
     for (uint32_t row = lane_idx; row < own_m_count; row += 32u) {
       uint32_t const m = own_m_start + row;
-      uint32_t const packed = static_cast<uint32_t>(smem.epi_sf[row][0]) |
-                              (static_cast<uint32_t>(smem.epi_sf[row][1]) << 8) |
-                              (static_cast<uint32_t>(smem.epi_sf[row][2]) << 16) |
-                              (static_cast<uint32_t>(smem.epi_sf[row][3]) << 24);
+      uint32_t const packed =
+          static_cast<uint32_t>(smem.epi_sf[row][0]) | (static_cast<uint32_t>(smem.epi_sf[row][1]) << 8) |
+          (static_cast<uint32_t>(smem.epi_sf[row][2]) << 16) | (static_cast<uint32_t>(smem.epi_sf[row][3]) << 24);
       y_sf_out[(static_cast<int64_t>(tile_id) * 32 + (m & 31u)) * 4 + (m >> 5)] = packed;
     }
     if (rank == 1u) {
@@ -481,17 +480,29 @@ static inline void launch_kernel(
   };
   cuuint64_t const m64 = static_cast<cuuint64_t>(o_fp8.size(0));
   auto const d_a = to_desc(make_map(
-      o_fp8.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, {cuuint64_t{4096u}, m64, cuuint64_t{8u}},
-      {static_cast<cuuint64_t>(o_fp8.stride(0)), static_cast<cuuint64_t>(o_fp8.stride(1))}, {128u, BLOCK_M, 1u},
+      o_fp8.data_ptr(),
+      CU_TENSOR_MAP_DATA_TYPE_UINT8,
+      {cuuint64_t{4096u}, m64, cuuint64_t{8u}},
+      {static_cast<cuuint64_t>(o_fp8.stride(0)), static_cast<cuuint64_t>(o_fp8.stride(1))},
+      {128u, BLOCK_M, 1u},
       kSwz128));
   auto const d_b = to_desc(make_map(
-      w_fp8.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_UINT8, {cuuint64_t{4096u}, cuuint64_t{1024u}, cuuint64_t{8u}},
-      {static_cast<cuuint64_t>(w_fp8.stride(1)), static_cast<cuuint64_t>(w_fp8.stride(0))}, {128u, 128u, 1u}, kSwz128));
+      w_fp8.data_ptr(),
+      CU_TENSOR_MAP_DATA_TYPE_UINT8,
+      {cuuint64_t{4096u}, cuuint64_t{1024u}, cuuint64_t{8u}},
+      {static_cast<cuuint64_t>(w_fp8.stride(1)), static_cast<cuuint64_t>(w_fp8.stride(0))},
+      {128u, 128u, 1u},
+      kSwz128));
   auto const d_sfa = to_desc(make_map(
-      o_s.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_INT32, {m64, cuuint64_t{32u}, cuuint64_t{8u}},
-      {static_cast<cuuint64_t>(o_s.stride(2)) * 4u, static_cast<cuuint64_t>(o_s.stride(1)) * 4u}, {128u, 16u, 1u}));
+      o_s.data_ptr(),
+      CU_TENSOR_MAP_DATA_TYPE_INT32,
+      {m64, cuuint64_t{32u}, cuuint64_t{8u}},
+      {static_cast<cuuint64_t>(o_s.stride(2)) * 4u, static_cast<cuuint64_t>(o_s.stride(1)) * 4u},
+      {128u, 16u, 1u}));
   auto const d_sfb = to_desc(make_map(
-      w_sf_t.data_ptr(), CU_TENSOR_MAP_DATA_TYPE_INT32, {cuuint64_t{1024u}, cuuint64_t{32u}, cuuint64_t{8u}},
+      w_sf_t.data_ptr(),
+      CU_TENSOR_MAP_DATA_TYPE_INT32,
+      {cuuint64_t{1024u}, cuuint64_t{32u}, cuuint64_t{8u}},
       {static_cast<cuuint64_t>(w_sf_t.stride(2)) * 4u, static_cast<cuuint64_t>(w_sf_t.stride(0)) * 4u},
       {128u, 16u, 1u}));
 
@@ -502,8 +513,14 @@ static inline void launch_kernel(
 
   host::LaunchKernel(dim3(128u, 1u, 1u), dim3(256u, 1u, 1u), device, kSmemBytes)
       .config({.use_pdl = use_pdl, .cluster_dim = dim3{2u, 1u, 1u}})(
-          fn, static_cast<uint32_t>(o_fp8.size(0)), static_cast<uint8_t*>(y_out.data_ptr()),
-          static_cast<uint32_t*>(y_sf_out.data_ptr()), d_a, d_b, d_sfa, d_sfb);
+          fn,
+          static_cast<uint32_t>(o_fp8.size(0)),
+          static_cast<uint8_t*>(y_out.data_ptr()),
+          static_cast<uint32_t*>(y_sf_out.data_ptr()),
+          d_a,
+          d_b,
+          d_sfa,
+          d_sfb);
 }
 
 }  // namespace sglang::wo_a_einsum_sm103
@@ -537,14 +554,22 @@ inline void wo_a_einsum_sm103_run(
   DLDevice const device = dev.unwrap();
   auto const is_16b = [](void const* const p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
   CHECK_HOST(m >= 1 && m <= 128) << "wo_a_einsum_sm103 requires 1 <= M <= 128, got " << m;
-  CHECK_HOST(o_s0.unwrap() > 0 && o_s1.unwrap() >= 4096 && ((o_s0.unwrap() | o_s1.unwrap()) & 15) == 0 &&
-             is_16b(o_fp8.data_ptr())) << "invalid o_fp8";
-  CHECK_HOST(os_s0.unwrap() == 1 && os_s2.unwrap() >= m && os_s1.unwrap() >= m &&
-             ((os_s2.unwrap() | os_s1.unwrap()) & 3) == 0 && is_16b(o_s.data_ptr())) << "invalid o_s";
-  CHECK_HOST(w_s0.unwrap() > 0 && w_s1.unwrap() >= 4096 && ((w_s0.unwrap() | w_s1.unwrap()) & 15) == 0 &&
-             is_16b(w_fp8.data_ptr())) << "invalid w_fp8";
-  CHECK_HOST(ws_s0.unwrap() >= 32 * ws_s2.unwrap() && ws_s2.unwrap() >= 1024 &&
-             ((ws_s0.unwrap() | ws_s2.unwrap()) & 3) == 0 && is_16b(w_sf_t.data_ptr())) << "invalid w_sf_t";
+  CHECK_HOST(
+      o_s0.unwrap() > 0 && o_s1.unwrap() >= 4096 && ((o_s0.unwrap() | o_s1.unwrap()) & 15) == 0 &&
+      is_16b(o_fp8.data_ptr()))
+      << "invalid o_fp8";
+  CHECK_HOST(
+      os_s0.unwrap() == 1 && os_s2.unwrap() >= m && os_s1.unwrap() >= m &&
+      ((os_s2.unwrap() | os_s1.unwrap()) & 3) == 0 && is_16b(o_s.data_ptr()))
+      << "invalid o_s";
+  CHECK_HOST(
+      w_s0.unwrap() > 0 && w_s1.unwrap() >= 4096 && ((w_s0.unwrap() | w_s1.unwrap()) & 15) == 0 &&
+      is_16b(w_fp8.data_ptr()))
+      << "invalid w_fp8";
+  CHECK_HOST(
+      ws_s0.unwrap() >= 32 * ws_s2.unwrap() && ws_s2.unwrap() >= 1024 && ((ws_s0.unwrap() | ws_s2.unwrap()) & 3) == 0 &&
+      is_16b(w_sf_t.data_ptr()))
+      << "invalid w_sf_t";
   CHECK_HOST(is_16b(y_out.data_ptr())) << "y_out must be 16B-aligned";
 
   auto const run = [&]<uint32_t BM, uint32_t S>() {
