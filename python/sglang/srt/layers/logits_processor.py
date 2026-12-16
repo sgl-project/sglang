@@ -713,6 +713,9 @@ class LogitsProcessor(nn.Module):
         # SGLANG_OPT_LOGITS_NVLINK_GATHER: set by `enable_nvlink_logits_gather`.
         self._nvlink_logits_gather = None
         self._nvlink_logits_gather_dtype = None
+        # SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE: set by `enable_nvlink_logits_gather`.
+        self._lm_head_pipe_parts = 0
+        self._lm_head_pipe_stream = None
 
         chunking_group = None
         if (
@@ -815,7 +818,110 @@ class LogitsProcessor(nn.Module):
             return False
         self._nvlink_logits_gather = gather
         self._nvlink_logits_gather_dtype = dtype
+        parts = envs.SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE.get()
+        if parts >= 2 and gather.cols_out is not None and dtype == torch.float32:
+            self._lm_head_pipe_parts = parts
+            # High priority: the part gathers' CTAs go ahead of the next part's GEMM.
+            self._lm_head_pipe_stream = torch.cuda.Stream(priority=-1)
+            logger.info(
+                "lm_head + logits gather pipeline: %d column parts, %d-CTA gathers "
+                "from %d rows",
+                parts,
+                envs.SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE_BLOCKS.get(),
+                envs.SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE_MIN_ROWS.get(),
+            )
         return True
+
+    def _lm_head_gather_pipeline_parts(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        embedding_bias: Optional[torch.Tensor],
+        logits_metadata: LogitsMetadata,
+    ) -> int:
+        """SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE: the number of column parts this
+        call's lm_head + TP logits gather runs as; 0 when it takes the default path
+        (one GEMM, then the gather). Only where the default would be _compute_lm_head's
+        torch.mm with an fp32 output followed by the NVLink gather."""
+        parts = self._lm_head_pipe_parts
+        gather = self._nvlink_logits_gather
+        if (
+            parts < 2
+            or gather is None
+            or embedding_bias is not None
+            or self.defer_plain_gather
+            or (
+                self.defer_verify_gather
+                and logits_metadata.forward_mode.is_target_verify()
+            )
+            or type(self)._compute_lm_head is not LogitsProcessor._compute_lm_head
+            or hidden_states.dim() != 2
+            or hidden_states.shape[0]
+            < envs.SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE_MIN_ROWS.get()
+            or is_batch_invariant_mode_enabled()
+        ):
+            return 0
+        weight = getattr(lm_head, "weight", None)
+        if (
+            weight is None
+            or weight.dim() != 2
+            or hasattr(lm_head, "set_lora")
+            or should_apply_lm_head_quant_method(
+                lm_head, getattr(lm_head, "quant_method", None)
+            )
+            or not _lm_head_uses_mm_out_dtype(hidden_states, weight)
+            or not (self.use_fp32_lm_head or self.use_fp32_lm_head_output)
+            or _gfx1250_lmhead_applies(hidden_states, weight)
+        ):
+            return 0
+        from sglang.srt.layers.quantization.unquant import sm12x_fp32_lm_head_applies
+
+        if sm12x_fp32_lm_head_applies(hidden_states, weight, None):
+            return 0
+        if not gather.cols_parts_fit(
+            hidden_states.shape[0], weight.shape[0], parts, torch.float32
+        ):
+            return 0
+        return parts
+
+    def _lm_head_gather_pipelined(
+        self,
+        hidden_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        parts: int,
+    ) -> torch.Tensor:
+        """The gathered fp32 logits [rows, world * w]: the lm_head GEMM part by part
+        (columns of the vocab shard) on this stream; each part's column gather on the
+        side stream once its GEMM is done, beside the next part's GEMM. Each logit is
+        the same GEMM dot product as in one GEMM (checked bitwise, L0 l0_lmhp); the
+        gather copies."""
+        gather = self._nvlink_logits_gather
+        weight = lm_head.weight
+        width = weight.shape[0]
+        part = width // parts
+        rows = hidden_states.shape[0]
+        blocks = envs.SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE_BLOCKS.get()
+        local = torch.empty(
+            (parts, rows, part), dtype=torch.float32, device=hidden_states.device
+        )
+        main = torch.cuda.current_stream()
+        side = self._lm_head_pipe_stream
+        for i in range(parts):
+            torch.mm(
+                hidden_states,
+                weight[i * part : (i + 1) * part].T,
+                out_dtype=torch.float32,
+                out=local[i],
+            )
+            # The first wait also orders the side stream after this rank's earlier
+            # readers of the gather output; the kernel's entry barrier, the peers'.
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                gather.gather_cols_part(
+                    local[i], part_col0=i * part, shard_width=width, num_blocks=blocks
+                )
+        main.wait_stream(side)
+        return gather.cols_result(rows)
 
     def _nvlink_gather_fits(self, logits: torch.Tensor) -> bool:
         gather = self._nvlink_logits_gather
@@ -1535,12 +1641,24 @@ class LogitsProcessor(nn.Module):
             and not self.do_tensor_parallel_all_gather
         )
         logits = None
+        # SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE: the lm_head returned the gathered logits.
+        gathered = False
         if (
             self.verify_lm_head is not None
             and embedding_bias is None
             and logits_metadata.forward_mode.is_target_verify()
         ):
             logits = self.verify_lm_head(hidden_states)
+        if logits is None and not keeps_lm_head_dtype:
+            parts = self._lm_head_gather_pipeline_parts(
+                hidden_states, lm_head, embedding_bias, logits_metadata
+            )
+            if parts:
+                with get_forward().scoped(lora_batch_layout=lora_batch_layout):
+                    logits = self._lm_head_gather_pipelined(
+                        hidden_states, lm_head, parts
+                    )
+                gathered = True
         if logits is None:
             if keeps_lm_head_dtype:
                 logits_buffer = self._borrow_logits_buffer_storage(
@@ -1579,7 +1697,7 @@ class LogitsProcessor(nn.Module):
             return logits
 
         used_tp_lm_head_all_to_all = False
-        if self.do_tensor_parallel_all_gather:
+        if self.do_tensor_parallel_all_gather and not gathered:
             _trace_e2e_logits(
                 "tp_logits_gather_enter", logits_shape=tuple(logits.shape)
             )

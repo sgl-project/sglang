@@ -2491,6 +2491,14 @@ class Envs:
     # The push path stacks the ranks' slices and then needs a transposing [world, rows, w] -> [rows, world * w]
     # copy (5.6 / 9.8 us at 8 / 16 rows); the column gather writes the final layout. Same values (copies).
     SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_FIRST = EnvBool(False)
+    # With _COLS: the target lm_head (a plain bf16 weight, torch.mm with an fp32 output) of a call of at least
+    # _MIN_ROWS rows runs as this many column parts of the vocab shard, and each part's column gather runs on a side
+    # stream (a _BLOCKS-CTA grid) while the next part's GEMM runs; 0 or 1 = one GEMM, then the gather. The GEMM is
+    # bound by the 0.5 GB weight read and the gather by NVLink ingress (~0.55 TB/s with 24 CTAs or 128), so they
+    # overlap: GB300 TP8 at B4 x block 8 the head is 85 us and the gather 59 us.
+    SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE = EnvInt(0)
+    SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE_BLOCKS = EnvInt(24)
+    SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE_MIN_ROWS = EnvInt(16)
     # Split the DFLASH draft's context fc across TP by output columns.
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get

@@ -100,6 +100,33 @@ struct VocabGatherCols {
 
   template <uint32_t kUnroll>
   static void run(CommunicatorRef comm, TensorView in, int64_t out_mc_ptr, uint32_t num_blocks) {
+    launch<kUnroll>(comm, in, out_mc_ptr, num_blocks, /*shard_width=*/0, /*part_col0=*/0);
+  }
+
+  // SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE: `in` = [rows, w] is the part of this rank's shard that starts at
+  // column `part_col0` of a `shard_width`-wide shard; it goes to the columns [rank * shard_width + part_col0, ... + w)
+  // of the [rows, world * shard_width] output (one launch a part, in stream order on every rank).
+  template <uint32_t kUnroll>
+  static void run_part(
+      CommunicatorRef comm,
+      TensorView in,
+      int64_t out_mc_ptr,
+      uint32_t num_blocks,
+      int64_t shard_width,
+      int64_t part_col0) {
+    using namespace host;
+    CHECK_HOST(shard_width > 0 && part_col0 >= 0) << "bad shard width " << shard_width << " / part offset " << part_col0;
+    launch<kUnroll>(comm, in, out_mc_ptr, num_blocks, shard_width, part_col0);
+  }
+
+  template <uint32_t kUnroll>
+  static void launch(
+      CommunicatorRef comm,
+      TensorView in,
+      int64_t out_mc_ptr,
+      uint32_t num_blocks,
+      int64_t shard_width,
+      int64_t part_col0) {
     using namespace host;
     constexpr uint32_t kChunkVecs = kUnroll * device::kWarpThreads;
     const auto& pull = comm->get_pull_obj();
@@ -123,6 +150,11 @@ struct VocabGatherCols {
         << "local width " << width << " is not a multiple of the " << kChunkVecs * kVecSize << "-element chunk";
     const auto chunks_per_row = vecs_per_row / kChunkVecs;
     const auto world_size = pull.world_size;
+    // A whole shard (shard_width 0) or a part of one at part_col0.
+    const auto shard = shard_width > 0 ? static_cast<uint32_t>(shard_width) : width;
+    CHECK_HOST(shard % kVecSize == 0 && part_col0 % kVecSize == 0 && part_col0 + width <= shard)
+        << "part [" << part_col0 << ", " << part_col0 + width << ") does not fit a " << shard << "-column shard";
+    const auto shard_vecs = shard / kVecSize;
     const auto params = VocabGatherColsParams{
         .input = in.data_ptr(),
         .output_mc = std::bit_cast<uint8_t*>(out_mc_ptr),
@@ -130,8 +162,8 @@ struct VocabGatherCols {
         .sem_mc = pull.mc_semaphore,
         .num_chunks = rows * chunks_per_row,
         .chunks_per_row = chunks_per_row,
-        .out_vecs_per_row = world_size * vecs_per_row,
-        .col_vec0 = pull.rank * vecs_per_row,
+        .out_vecs_per_row = world_size * shard_vecs,
+        .col_vec0 = pull.rank * shard_vecs + static_cast<uint32_t>(part_col0) / kVecSize,
         .world_size = world_size,
     };
     // The grid must be identical on every rank (CTA b meets CTA b of every peer): it depends only on the hint

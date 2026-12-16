@@ -69,6 +69,7 @@ def _jit_gather_cols_module(dtype: torch.dtype, num_unroll: int) -> Module:
         cuda_files=["distributed/vocab_gather_cols.cuh"],
         cuda_wrappers=[
             ("gather_cols", f"VocabGatherCols<{args}>::run<{num_unroll}>"),
+            ("gather_cols_part", f"VocabGatherCols<{args}>::run_part<{num_unroll}>"),
         ],
     )
 
@@ -88,6 +89,27 @@ def all_gather_cols(
     every rank, and ``w`` a multiple of ``num_unroll * 32`` 16-byte vectors."""
     _jit_gather_cols_module(input.dtype, num_unroll).gather_cols(
         comm, input, out_mc_ptr, num_blocks
+    )
+
+
+def all_gather_cols_part(
+    comm: Communicator,
+    input: torch.Tensor,
+    out_mc_ptr: int,
+    *,
+    shard_width: int,
+    part_col0: int,
+    num_blocks: int,
+    num_unroll: int = 4,
+) -> None:
+    """all_gather_cols of a column part of every rank's shard
+    (SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE): ``input`` [rows, w] holds the
+    columns [part_col0, part_col0 + w) of this rank's ``shard_width``-wide shard and
+    lands in the columns [rank * shard_width + part_col0, ... + w) of the
+    [rows, world * shard_width] output. Every rank calls it for the same parts in
+    the same order, with the same ``num_blocks``."""
+    _jit_gather_cols_module(input.dtype, num_unroll).gather_cols_part(
+        comm, input, out_mc_ptr, num_blocks, shard_width, part_col0
     )
 
 

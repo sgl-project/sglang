@@ -323,6 +323,46 @@ class NVLinkVocabGather(VocabGather):
         )
         return True
 
+    def cols_parts_fit(self, rows: int, width: int, parts: int, dtype: torch.dtype) -> bool:
+        """SGLANG_OPT_LOGITS_LM_HEAD_GATHER_PIPELINE: whether a [rows, width] shard can
+        go to ``cols_out`` as ``parts`` equal column parts (gather_cols_part)."""
+        cols = self.cols_out
+        if cols is None or self.cols_into_only or parts < 2 or width % parts:
+            return False
+        part_bytes = width // parts * torch.finfo(dtype).bits // 8
+        return (
+            dtype == cols.dtype
+            and 0 < rows <= cols.shape[0]
+            and width * self.world_size == cols.shape[1]
+            and part_bytes % _COLS_CHUNK_BYTES == 0
+        )
+
+    def gather_cols_part(
+        self, local_part: torch.Tensor, *, part_col0: int, shard_width: int, num_blocks: int
+    ) -> None:
+        """Gather the columns [part_col0, part_col0 + w) of every rank's
+        ``shard_width``-wide shard into ``cols_out`` (cols_result reads it). Every
+        rank calls it for the same parts, in the same order, on one stream."""
+        from sglang.kernels.ops.communication import nvlink_comm
+
+        nvlink_comm.all_gather_cols_part(
+            self.comm,
+            self._kernel_input(local_part),
+            self.cols_mc_ptr,
+            shard_width=shard_width,
+            part_col0=part_col0,
+            num_blocks=num_blocks,
+            num_unroll=_COLS_UNROLL,
+        )
+
+    def cols_result(self, rows: int) -> torch.Tensor:
+        full = self.cols_out[:rows]
+        # In place, the result aliases the shared output that this object's next
+        # call overwrites (after every rank's earlier readers, in stream order).
+        if self.cols_graph_alias and torch.cuda.is_current_stream_capturing():
+            return full
+        return full.clone()
+
     def _push(self, local: torch.Tensor) -> torch.Tensor:
         return self._unstack(self._push_stacked(local))
 
@@ -346,12 +386,7 @@ class NVLinkVocabGather(VocabGather):
             num_blocks=_COLS_BLOCKS,
             num_unroll=_COLS_UNROLL,
         )
-        full = self.cols_out[: local.shape[0]]
-        # In place, the result aliases the shared output that this object's next
-        # call overwrites (after every rank's earlier readers, in stream order).
-        if self.cols_graph_alias and torch.cuda.is_current_stream_capturing():
-            return full
-        return full.clone()
+        return self.cols_result(local.shape[0])
 
     def _pull(self, local: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         from sglang.kernels.ops.communication import nvlink_comm
