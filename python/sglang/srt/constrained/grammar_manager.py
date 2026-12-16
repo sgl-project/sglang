@@ -15,12 +15,13 @@ from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObjec
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.mlx.runtime import use_mlx
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import get_parallel, get_serving
+from sglang.srt.runtime_context import get_device, get_parallel, get_serving
 from sglang.srt.sampling.sampling_params import (
     get_request_answer_frame,
     get_request_reasoning_end_token_ids,
@@ -242,6 +243,11 @@ class GrammarManager:
             if self.grammar_backend is None:
                 error_msg = "Grammar-based generation (json_schema, regex, ebnf, structural_tag) is not supported when the server is launched with --grammar-backend none"
                 req.set_finish_with_abort(error_msg)
+            elif use_mlx() and not get_device().mlx_enable_sampling:
+                req.set_finish_with_abort(
+                    "Grammar-based generation (json_schema, regex, ebnf, structural_tag) "
+                    "on the MLX backend requires --mlx-enable-sampling"
+                )
             else:
                 if req.sampling_params.json_schema is not None:
                     key = ("json", req.sampling_params.json_schema)
