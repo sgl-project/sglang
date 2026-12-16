@@ -37,6 +37,8 @@ class DSV4CPBCGInput(PrefillCPBCGInput):
     global_input_ids: Optional[torch.Tensor] = None
     num_token_non_padded: Optional[torch.Tensor] = None
     supports_max_context_size = True
+    # The model runs the bounded tail as one eager break (_cp_bounded_tail).
+    supports_decoder_bounded_replay = True
 
     @staticmethod
     def supports(server_args) -> bool:

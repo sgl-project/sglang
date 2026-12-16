@@ -24,4 +24,5 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.capture
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (  # noqa: F401
     enable_breakable_cuda_graph,
     is_in_breakable_cuda_graph,
+    suspend_breakable_cuda_graph,
 )
