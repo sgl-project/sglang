@@ -53,8 +53,8 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     iter_materialized_weights,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
-    RESIDENCY_LIFETIME_FORWARD,
     RESIDENCY_LIFETIME_PERMANENT,
+    RESIDENCY_LIFETIME_STAGE,
     RESIDENCY_POLICY_LEADING,
     RESIDENCY_POLICY_STRIDED,
 )
@@ -229,7 +229,7 @@ def _server_args(**kwargs):
         dit_offload_prefetch_size=1,
         dit_layerwise_resident_layers=0.0,
         dit_layerwise_residency_policy=RESIDENCY_POLICY_LEADING,
-        dit_layerwise_residency_lifetime=RESIDENCY_LIFETIME_FORWARD,
+        dit_layerwise_residency_lifetime=RESIDENCY_LIFETIME_STAGE,
         layerwise_prefetch_size={},
         layerwise_resident_layers={},
         layerwise_residency_policy={},
@@ -281,6 +281,39 @@ def test_layerwise_offload_preserves_non_contiguous_stride(monkeypatch):
     assert reloaded_weight.stride() == original_stride
     assert not reloaded_weight.is_contiguous()
     assert torch.equal(reloaded_weight, original_weight)
+
+
+def test_layerwise_reload_keeps_size_one_dim_strides(monkeypatch):
+    """A contiguous weight's size-one-dim strides survive a reload; they decide
+    the memory format convolutions run in (a 1x1x1 conv in channels_last_3d)."""
+    monkeypatch.setattr(
+        layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
+    )
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "device_type", "cpu")
+
+    model = _DummyModel()
+    weight = torch.arange(12, dtype=torch.float32).reshape(4, 3, 1, 1, 1)
+    model.blocks[0].weight = torch.nn.Parameter(
+        weight.to(memory_format=torch.channels_last_3d)
+    )
+    original_stride = model.blocks[0].weight.stride()
+    assert model.blocks[0].weight.is_contiguous()
+    assert original_stride != weight.stride()
+
+    manager = LayerwiseOffloadManager(
+        model=model,
+        layers_attr_str="blocks",
+        num_layers=1,
+        enabled=True,
+        pin_cpu_memory=False,
+        prefetch_size=1,
+    )
+    manager.release_layer(0)
+    manager.prefetch_layer(0, non_blocking=False)
+
+    reloaded_weight = model.blocks[0].weight.data
+    assert reloaded_weight.stride() == original_stride
+    assert torch.equal(reloaded_weight, weight)
 
 
 def test_layerwise_offload_uses_normal_tensors_under_inference_mode(monkeypatch):
@@ -444,6 +477,28 @@ def test_layerwise_pipeline_selection_uses_dit_group(monkeypatch):
     assert selected == ["text_encoder", "text_encoder_alias"]
     assert configured == ["text_encoder"]
     assert is_layerwise_offloaded_module(layerwise_module)
+
+
+def test_configure_layerwise_offload_skips_required_resident_components(monkeypatch):
+    monkeypatch.setattr(
+        layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
+    )
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "device_type", "cpu")
+
+    text_encoder = _NestedEncoderDummyModel()
+    transformer = _NestedDummyModel()
+    modules = {"text_encoder": text_encoder, "transformer": transformer}
+    args = _server_args(_required_resident_components={"text_encoder"})
+
+    configured = configure_layerwise_offload_modules(
+        modules,
+        args,
+        component_names=["text_encoder", "transformer"],
+    )
+
+    assert configured == ["transformer"]
+    assert not is_layerwise_offloaded_module(text_encoder)
+    assert is_layerwise_offloaded_module(transformer)
 
 
 def test_pin_budget_ranks_by_steps_resolved_from_model_index(monkeypatch):
@@ -858,6 +913,36 @@ def test_layerwise_configuration_filters_by_component_name(monkeypatch):
     assert not is_layerwise_offloaded_module(vae)
 
 
+def test_layerwise_configuration_casts_to_declared_use_dtype(monkeypatch):
+    """A layerwise component runs in the dtype its uses declare, as a resident one
+    does; a mixed-dtype component keeps its per-parameter dtypes."""
+    monkeypatch.setattr(
+        layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
+    )
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "device_type", "cpu")
+    vae = _NestedEncoderDummyModel()
+    mixed = _NestedEncoderDummyModel()
+    mixed.encoder.blocks[0].bias.data = mixed.encoder.blocks[0].bias.data.bfloat16()
+
+    configure_layerwise_offload_modules(
+        {"vae": vae, "mixed": mixed},
+        _server_args(),
+        component_names=["vae", "mixed"],
+        use_dtypes={"vae": torch.bfloat16, "mixed": torch.bfloat16},
+    )
+
+    def stored_dtypes(module):
+        return {
+            meta["dtype"]
+            for manager in module.layerwise_offload_managers
+            for metadata in manager._weight_metadata.values()
+            for meta in metadata.values()
+        }
+
+    assert stored_dtypes(vae) == {torch.bfloat16}
+    assert stored_dtypes(mixed) == {torch.float32, torch.bfloat16}
+
+
 def test_layerwise_configuration_default_group_selects_non_dit_defaults(monkeypatch):
     monkeypatch.setattr(
         layerwise_offload_mod.torch, "get_device_module", lambda: _FakeDeviceModule
@@ -1205,7 +1290,7 @@ def _resident_manager(
     prefetch_size=1,
     resident_layers=0,
     residency_policy=RESIDENCY_POLICY_LEADING,
-    residency_lifetime=RESIDENCY_LIFETIME_FORWARD,
+    residency_lifetime=RESIDENCY_LIFETIME_STAGE,
 ):
     return LayerwiseOffloadManager(
         model=model,
@@ -1463,11 +1548,11 @@ def test_configure_logs_component_start_and_completion(monkeypatch):
         "Configuring layerwise offload for transformer (_ResidentComponent): "
         "blocks (8 layers)"
     )
-    # The lifetime in parentheses is the point of this line: `forward` says the
-    # set is re-established every request, not pinned for the server's lifetime.
+    # The lifetime in parentheses is the point of this line: `stage` says the
+    # set is placed again every request, not kept for the server's lifetime.
     assert logs[-1] == (
         "Layerwise offload ready for transformer (_ResidentComponent) in 2.35s: "
-        "groups=1, layers=8, prefetch/group=2, resident=3/8 (forward), policy=leading"
+        "groups=1, layers=8, prefetch/group=2, resident=3/8 (stage), policy=leading"
     )
 
 
@@ -1671,6 +1756,37 @@ def test_finish_use_keeps_residents_when_the_use_declares_it(monkeypatch):
 
     assert released and all(keep is True for keep in released)
     assert parked == []
+
+
+def test_layerwise_mixed_dtype_uses_run_each_use_in_its_dtype(monkeypatch):
+    """An I2V VAE encodes in fp32 and decodes in bf16. Layerwise must decode in
+    bf16 as resident does, and no decode may round the fp32 weights a later
+    encode streams."""
+    _patch_fake_device(monkeypatch)
+    monkeypatch.setattr(layerwise_offload_mod.current_platform, "is_mps", lambda: False)
+    comp = _ParkableResidentComponent(2)
+    torch.manual_seed(0)
+    with torch.no_grad():
+        for param in comp.parameters():
+            param.copy_(torch.randn_like(param))
+    originals = {name: p.detach().clone() for name, p in comp.named_parameters()}
+    comp.configure_layerwise_offload(_server_args())
+    strategy = LayerwiseOffloadStrategy()
+    strategy.keep_load_dtype = True
+    uses = [
+        ComponentUse("encode", "vae", target_dtype=torch.float32),
+        ComponentUse("decode", "vae", target_dtype=torch.bfloat16),
+    ]
+
+    for use in uses * 2:
+        strategy.prepare_for_use(comp, use, SimpleNamespace())
+        for manager in comp.layerwise_offload_managers:
+            for layer_idx in range(manager.num_layers):
+                manager.prefetch_layer(layer_idx, non_blocking=False)
+        for name, param in comp.named_parameters():
+            assert torch.equal(param, originals[name].to(use.target_dtype)), name
+            assert param.dtype == use.target_dtype, name
+        strategy.finish_use(comp, use, SimpleNamespace())
 
 
 def test_enable_offload_rearms_after_disable(monkeypatch):
@@ -2053,6 +2169,68 @@ def test_weights_are_copied_when_they_fit(tmp_path, monkeypatch):
     assert manager._consolidated_cpu_weights[0]
 
 
+class _SplitQKVBlock(torch.nn.Module):
+    """q/k/v as views of one fused tensor, as the single-file FLUX loader assigns them."""
+
+    def __init__(self, fused: torch.Tensor) -> None:
+        super().__init__()
+        size = fused.shape[0] // 3
+        self.to_q = torch.nn.Parameter(fused[:size], requires_grad=False)
+        self.to_k = torch.nn.Parameter(fused[size : 2 * size], requires_grad=False)
+        self.to_v = torch.nn.Parameter(fused[2 * size :], requires_grad=False)
+
+
+def test_views_of_one_mapped_tensor_are_counted_once(monkeypatch):
+    """A fused checkpoint tensor split into per-projection views is charged once,
+    not once per view; overcounting made a host that fits the copies keep fewer pins."""
+    _patch_fake_device(monkeypatch)
+    num_layers = 4
+    fused = [torch.zeros(24, 8) for _ in range(num_layers)]
+    layer_bytes = fused[0].numel() * fused[0].element_size()
+    model = torch.nn.Module()
+    model.blocks = torch.nn.ModuleList(_SplitQKVBlock(tensor) for tensor in fused)
+    manager = LayerwiseOffloadManager(
+        model=model,
+        layers_attr_str="blocks",
+        num_layers=num_layers,
+        enabled=True,
+        pin_cpu_memory=True,
+        pin_budget=host_memory_budget.HostPinBudget(
+            available_bytes=2 * layer_bytes, reserve_bytes=0
+        ),
+        initialize=False,
+    )
+    mapped_storages = {tensor.untyped_storage().data_ptr() for tensor in fused}
+    manager._mapped_regions = SimpleNamespace(
+        holds=lambda tensor: tensor.untyped_storage().data_ptr() in mapped_storages
+    )
+    monkeypatch.setattr(
+        layerwise_offload_mod, "host_copies_are_redundant", lambda: False
+    )
+    # the host has room to copy every layer once, and no more
+    monkeypatch.setattr(
+        layerwise_offload_mod,
+        "host_copies_would_not_fit",
+        lambda weight_bytes: weight_bytes > num_layers * layer_bytes,
+    )
+    layer_groups = {
+        layer_idx: {
+            torch.float32: [
+                (f"blocks.{layer_idx}.{name}", param)
+                for name, param in block.named_parameters()
+            ]
+        }
+        for layer_idx, block in enumerate(model.blocks)
+    }
+
+    totals, mapped = manager._layer_byte_totals(layer_groups)
+    assert totals == mapped == {idx: layer_bytes for idx in range(num_layers)}
+
+    hosting, pinned_bytes = manager._plan_layer_hosting(layer_groups)
+    assert hosting == {0: "pinned", 1: "pinned", 2: "pageable", 3: "pageable"}
+    assert pinned_bytes == 2 * layer_bytes
+
+
 def test_a_mapped_weight_is_not_written_back(tmp_path, monkeypatch):
     if not pathlib.Path("/proc/self/maps").exists():
         pytest.skip("needs /proc to tell a mapping from anonymous memory")
@@ -2287,13 +2465,13 @@ def test_layerwise_tuning_defaults_match_the_group():
         3.0,
         20.0,
         RESIDENCY_POLICY_STRIDED,
-        RESIDENCY_LIFETIME_FORWARD,
+        RESIDENCY_LIFETIME_STAGE,
     )
     assert args.layerwise_tuning_for("text_encoder", dit_group=False) == (
         0.0,
         0.0,
         RESIDENCY_POLICY_LEADING,
-        RESIDENCY_LIFETIME_FORWARD,
+        RESIDENCY_LIFETIME_STAGE,
     )
 
 
@@ -2310,14 +2488,14 @@ def test_layerwise_tuning_per_component_entry_wins():
         2.0,
         4.0,
         RESIDENCY_POLICY_STRIDED,
-        RESIDENCY_LIFETIME_FORWARD,
+        RESIDENCY_LIFETIME_STAGE,
     )
     # an entry for one component leaves every other component alone
     assert args.layerwise_tuning_for("vae", dit_group=False) == (
         0.0,
         0.0,
         RESIDENCY_POLICY_LEADING,
-        RESIDENCY_LIFETIME_FORWARD,
+        RESIDENCY_LIFETIME_STAGE,
     )
     assert args.layerwise_tuning_for("transformer", dit_group=True)[:2] == (3.0, 20.0)
 
@@ -2366,6 +2544,48 @@ def test_parking_leaves_streamed_layer_weights_alone(monkeypatch):
     restored = dict(comp.named_parameters())
     for name, host_tensor in parked.items():
         assert restored[name].shape == host_tensor.shape
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_permanent_parameters_stay_on_device_when_parking(monkeypatch):
+    comp = _ParkableResidentComponent(4).cuda()
+    comp.configure_layerwise_offload(
+        _server_args(
+            performance_mode="memory",
+            dit_layerwise_resident_layers=2,
+            dit_layerwise_residency_lifetime=RESIDENCY_LIFETIME_PERMANENT,
+        )
+    )
+    _headroom(monkeypatch, 0)
+    permanent = comp.blocks[0].weight
+    pointer = permanent.data_ptr()
+
+    for _ in range(2):
+        comp.park_non_layer_weights()
+        assert set(comp._parked_non_layer_weights) == {"non_layer"}
+        assert permanent.data_ptr() == pointer
+        assert comp.non_layer.shape == (1,)
+        comp.restore_non_layer_weights()
+        assert comp.non_layer.shape == (2,)
+
+
+def test_non_layer_parking_excludes_permanent_layers(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    comp = _ParkableResidentComponent(4)
+    comp.configure_layerwise_offload(
+        _server_args(
+            performance_mode="memory",
+            dit_layerwise_resident_layers=2,
+            dit_layerwise_residency_lifetime=RESIDENCY_LIFETIME_PERMANENT,
+        )
+    )
+    _headroom(monkeypatch, 0)
+    managed = comp._managed_layer_parameter_names()
+    assert {"blocks.0.weight", "blocks.1.weight"} <= managed
+    assert "non_layer" not in managed
+
+    comp.park_non_layer_weights()
+    assert not (managed & comp._parked_non_layer_weights.keys())
 
 
 def test_parking_is_a_no_op_outside_memory_mode(monkeypatch):
@@ -2990,12 +3210,12 @@ def test_unknown_residency_lifetime_is_rejected(monkeypatch):
         )
 
 
-def test_forward_lifetime_is_the_default_and_unchanged(monkeypatch):
+def test_stage_lifetime_is_the_default_and_unchanged(monkeypatch):
     _patch_fake_device(monkeypatch)
     manager = _resident_manager(
         _MultiBlockModel(4), num_layers=4, prefetch_size=1, resident_layers=2
     )
-    assert manager.residency_lifetime == RESIDENCY_LIFETIME_FORWARD
+    assert manager.residency_lifetime == RESIDENCY_LIFETIME_STAGE
     assert manager._permanent_set == frozenset()
     assert manager._residency_active is False
     for i in range(4):
@@ -3006,7 +3226,7 @@ def test_layerwise_tuning_returns_the_lifetime():
     args = _server_args(
         dit_layerwise_resident_layers=20,
         dit_layerwise_residency_lifetime=RESIDENCY_LIFETIME_PERMANENT,
-        layerwise_residency_lifetime="video_vae=forward",
+        layerwise_residency_lifetime="video_vae=stage",
     )
     assert (
         args.layerwise_tuning_for("transformer", dit_group=True)[3]
@@ -3014,12 +3234,28 @@ def test_layerwise_tuning_returns_the_lifetime():
     )
     assert (
         args.layerwise_tuning_for("video_vae", dit_group=False)[3]
-        == RESIDENCY_LIFETIME_FORWARD
+        == RESIDENCY_LIFETIME_STAGE
     )
     # the DiT-group default is not the auxiliary default
     assert (
         args.layerwise_tuning_for("text_encoder", dit_group=False)[3]
-        == RESIDENCY_LIFETIME_FORWARD
+        == RESIDENCY_LIFETIME_STAGE
+    )
+
+
+def test_forward_is_accepted_as_the_old_name_of_stage(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    manager = _resident_manager(
+        _MultiBlockModel(4),
+        num_layers=4,
+        resident_layers=2,
+        residency_lifetime="forward",
+    )
+    assert manager.residency_lifetime == RESIDENCY_LIFETIME_STAGE
+    args = _server_args(layerwise_residency_lifetime="video_vae=forward")
+    assert (
+        args.layerwise_tuning_for("video_vae", dit_group=False)[3]
+        == RESIDENCY_LIFETIME_STAGE
     )
 
 
