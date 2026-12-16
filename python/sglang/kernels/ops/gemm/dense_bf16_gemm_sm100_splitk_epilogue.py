@@ -366,9 +366,11 @@ class SplitKDenseGemmKernel:
         epilogue_scale: float = 1.0,
         epilogue_group: int = 1,
         early_trigger: bool = False,
+        upf: bool = False,
     ) -> None:
         self.acc_dtype = cutlass.Float32
         self.early_trigger = early_trigger
+        self.upf = upf
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
         self.cta_k = _CTA_K
@@ -863,6 +865,22 @@ class SplitKDenseGemmKernel:
                 )
                 rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
+        # HCK1 SGLANG_Q38_HC_UPF: the gate epilogue's mX loads issue right after the grid wait, overlapping the
+        # activation TMA and the MMA, instead of after the MMA + TMEM load + smem staging (same loads and math).
+        pf_vals = []
+        if cutlass.const_expr(self.upf and self.epilogue_mode == "gate"):
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+            pf_rows = cute.size(mOut, mode=[0])
+            pf_hs = cute.size(mOut, mode=[1])
+            pf_jpt = self.cta_m // self.epilogue_group
+            for pf_it in cutlass.range_constexpr((pf_jpt * self.cta_n) // self.epilog_threads):
+                pf_elem = pf_it * self.epilog_threads + epi_tid
+                pf_m = n_idx * self.cta_n + pf_elem // pf_jpt
+                pf_mc = cutlass.select_(pf_m < pf_rows, pf_m, pf_rows - 1)
+                pf_j = bidx * pf_jpt + pf_elem % pf_jpt
+                for pf_g in cutlass.range_constexpr(self.epilogue_group):
+                    pf_vals.append(mX[pf_mc, pf_g * pf_hs + pf_j].to(cutlass.Float32))
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
         _tcgen05_fence(before=False)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
@@ -955,7 +973,10 @@ class SplitKDenseGemmKernel:
                         gated = cutlass.Float32(0.0)
                         for g in cutlass.range_constexpr(group):
                             sig = gate_tile[j_local * group + g, m_local]
-                            xv = mX[m_global, g * hs + j_global].to(cutlass.Float32)
+                            if cutlass.const_expr(self.upf):
+                                xv = pf_vals[it * group + g]
+                            else:
+                                xv = mX[m_global, g * hs + j_global].to(cutlass.Float32)
                             gated = gated + sig * xv
                         mOut[m_global, j_global] = (gated * self.epilogue_scale).to(
                             c_dtype
@@ -1151,9 +1172,12 @@ def _get_compiled_splitk_kernel(
     # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
     real_smem = os.environ.get("SGLANG_Q38_HC_REAL_SMEM", "0") == "1"
     early_trigger = splitk_early_trigger()
+    # HCK1: gate-epilogue operand prefetch, read per call (q38_ab key); same bits.
+    upf = os.environ.get("SGLANG_Q38_HC_UPF", "0") == "1"
     key = (
         real_smem,
         early_trigger,
+        upf,
         dtype,
         tactic,
         use_pdl,
@@ -1180,6 +1204,7 @@ def _get_compiled_splitk_kernel(
         epilogue_scale=epilogue_scale,
         epilogue_group=epilogue_group,
         early_trigger=early_trigger,
+        upf=upf,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)
