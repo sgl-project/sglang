@@ -388,12 +388,22 @@ class TestDeferredKVReleaseMetrics(CustomTestCase):
 
 class TestKVSnapshotMetrics(CustomTestCase):
     def setUp(self):
-        self.labels = {"model_name": "test", "tp_rank": 0, "dp_rank": 1}
-        # Without __init__: only the snapshot series, created on first use.
-        self.collector = _RecordingSchedulerMetricsCollector.__new__(
-            _RecordingSchedulerMetricsCollector
+        self.labels = {"model_name": "test", "moe_ep_rank": 1, "dp_rank": 1}
+        # The constructor also builds a GaugeHistogram and reads the schedule config,
+        # which these tests do not use.
+        module = "sglang.srt.observability.metrics_collector"
+        schedule = SimpleNamespace(
+            prefill_delayer_max_delay_passes=10,
+            prefill_delayer_forward_passes_buckets=None,
+            prefill_delayer_wait_seconds_buckets=None,
         )
-        self.collector.labels = self.labels
+        with (
+            patch(f"{module}.GaugeHistogram"),
+            patch(f"{module}.get_schedule", return_value=schedule),
+        ):
+            self.collector = _RecordingSchedulerMetricsCollector(
+                labels=self.labels, server_args=None
+            )
 
     @staticmethod
     def _stats(**requests):

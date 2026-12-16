@@ -11,9 +11,9 @@ import json
 import random
 import shutil
 import tempfile
+import threading
 import time
 import unittest
-from collections import OrderedDict
 from unittest.mock import patch
 
 import msgspec
@@ -21,7 +21,6 @@ import zmq
 
 from sglang.srt.disaggregation.kv_events import (
     CURSOR_REQUEST,
-    DEFAULT_SNAPSHOT_MIN_INTERVAL,
     SNAPSHOT_FORMAT,
     SNAPSHOT_REQUEST,
     AllBlocksCleared,
@@ -37,7 +36,6 @@ from sglang.srt.disaggregation.kv_events import (
     StorageMedium,
     ZmqEventPublisher,
     _encode_batch,
-    _SnapshotCounters,
 )
 from sglang.srt.runtime_context import describe_kv_events_publisher
 from sglang.srt.server_args import ServerArgs
@@ -1079,39 +1077,40 @@ class TestSnapshotBackpressure(CustomTestCase):
 
     def setUp(self):
         super().setUp()
-        self.ctx = zmq.Context()
-        self.addCleanup(self.ctx.destroy, linger=0)
         # One run per chunk, so a small cache makes a long reply.
         patcher = patch.object(KVCacheShadow, "EVENTS_PER_CHUNK", 1)
         patcher.start()
         self.addCleanup(patcher.stop)
-        shadow = KVCacheShadow()
-        encoder = msgspec.msgpack.Encoder()
+        name = f"{self.id()}-{random.getrandbits(32)}"
+        self.snapshot = f"inproc://kv-snapshot-{name}"
+        # The real socket setup without the publisher thread;
+        # the test thread serves the snapshot socket.
+        with patch.object(threading.Thread, "start"):
+            publisher = ZmqEventPublisher(
+                attn_dp_rank=0,
+                endpoint=f"inproc://kv-live-{name}",
+                snapshot_endpoint=self.snapshot,
+                topic="kv@prefill@model",
+            )
+        atexit.unregister(publisher.shutdown)
+        self.addCleanup(publisher._pub.close, linger=0)
+        self.addCleanup(publisher._snapshot.close, linger=0)
+        self.ctx = publisher._ctx
+        # Set by the publisher thread when it starts.
+        publisher._pack = msgspec.msgpack.Encoder()
+        # As after one live batch.
+        publisher._last_seq = 0
         for i in range(self.CHUNKS):
             event = device_store(i + 1)
-            shadow.apply(event=event, encoded=encoder.encode(event))
-        # Exercise the real socket setup and snapshot loop on the test thread.
-        publisher = ZmqEventPublisher.__new__(ZmqEventPublisher)
-        publisher._ctx = self.ctx
-        publisher._snapshot_endpoint = "inproc://snapshot"
-        publisher._pending_snapshots = OrderedDict()
-        publisher._waiting_snapshots = OrderedDict()
-        publisher._shadow = shadow
-        publisher._last_seq = 0
-        publisher._publisher_id = bytes(16)
-        publisher._topic = "kv@prefill@model"
-        publisher._dp_rank = 0
-        publisher._pack = encoder
-        publisher._snapshot_min_interval = DEFAULT_SNAPSHOT_MIN_INTERVAL
-        publisher._snapshot_counters = _SnapshotCounters()
-        publisher._snapshot_socket_setup()
+            publisher._shadow.apply(event=event, encoded=publisher._pack.encode(event))
         self.publisher = publisher
 
     def _client(self, identity):
         client = self.ctx.socket(zmq.DEALER)
+        self.addCleanup(client.close, linger=0)
         client.setsockopt(zmq.IDENTITY, identity)
         client.setsockopt(zmq.RCVHWM, 1)
-        client.connect("inproc://snapshot")
+        client.connect(self.snapshot)
         return client
 
     def _request(self, client):
