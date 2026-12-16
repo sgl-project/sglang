@@ -13,6 +13,7 @@ after an intervening spin_wait, which orders the rewrite after the peer's
 read of that slot.
 """
 
+from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values,broadcast_values,export_peer_tensor,open_peer_tensor
 import logging
 import socket
 from collections import OrderedDict
@@ -57,7 +58,7 @@ def _peer_cuda_device(group, rank: int, device: int) -> int:
         )
 
     members: list[tuple[str, int] | None] = [None] * world_size
-    dist.all_gather_object(
+    gather_values(
         members,
         (socket.gethostname(), device),
         group=group,
@@ -121,29 +122,18 @@ class IpcA2AState:
         """Exchange `t` with the peer via torch IPC, re-opening the handle in
         the LOCAL device context (the mapping is only dereferenceable from the
         context that opened it)."""
-        from torch.multiprocessing.reductions import reduce_tensor
 
-        fn, args = reduce_tensor(t)
-        mine = [(fn, args)]
+        mine = [export_peer_tensor(t)]
         theirs = [None]
         r0 = dist.get_global_rank(group, 0)
         r1 = dist.get_global_rank(group, 1)
         if self.rank == 0:
-            dist.broadcast_object_list(mine, src=r0, group=group)
-            dist.broadcast_object_list(theirs, src=r1, group=group)
+            broadcast_values(mine, src=r0, group=group)
+            broadcast_values(theirs, src=r1, group=group)
         else:
-            dist.broadcast_object_list(theirs, src=r0, group=group)
-            dist.broadcast_object_list(mine, src=r1, group=group)
-        pf, pa = theirs[0]
-        pa = list(pa)
-        dev = torch.cuda.current_device()
-        for i, v in enumerate(pa):
-            if isinstance(v, torch.device):
-                pa[i] = torch.device(f"cuda:{dev}")
-            elif isinstance(v, int) and i == 6:
-                # rebuild_cuda_tensor positional device index
-                pa[i] = dev
-        return pf(*pa)
+            broadcast_values(theirs, src=r0, group=group)
+            broadcast_values(mine, src=r1, group=group)
+        return open_peer_tensor(theirs[0])
 
     def init(self, group):
         import ctypes

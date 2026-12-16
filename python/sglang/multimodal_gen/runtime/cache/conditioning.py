@@ -4,7 +4,7 @@
 import copy
 import hashlib
 import os
-import pickle
+from sglang.srt.utils.media_wire import encode_media
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -695,7 +695,7 @@ class ConditioningCache:
                 _fingerprint(args),
                 _fingerprint(kwargs),
             )
-            key = hashlib.sha256(pickle.dumps(key)).digest()
+            key = hashlib.sha256(encode_media(key)).digest()
         except Uncacheable:
             key = None
         entry = self._entries.get(key) if cross_request else None

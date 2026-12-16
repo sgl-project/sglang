@@ -20,6 +20,7 @@ Encoding recipes for user-provided reference materials:
 
 from __future__ import annotations
 
+from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values
 import functools
 import math
 import mmap
@@ -604,7 +605,7 @@ def _write_reference_video_to_fd(command: list[str], output_fd: int) -> int:
 
 def _all_gather_group_objects(group: Any, value: Any) -> list[Any]:
     values = [None] * group.world_size
-    torch.distributed.all_gather_object(
+    gather_values(
         values,
         value,
         group=group.cpu_group,

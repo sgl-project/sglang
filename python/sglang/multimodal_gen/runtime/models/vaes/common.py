@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values
 from abc import ABC, abstractmethod
 from functools import lru_cache
 from math import isqrt, prod
@@ -394,7 +395,7 @@ class ParallelTiledVAE(ABC, nn.Module, LayerwiseOffloadableModuleMixin):
         all_gather_single(
             gathered_results.view(-1), padded_results, group=sp_group.device_group
         )
-        dist.all_gather_object(
+        gather_values(
             gathered_dim_metadata, local_dim_metadata, group=sp_group.cpu_group
         )
         gathered_dim_metadata = cast(list[list[torch.Size]], gathered_dim_metadata)

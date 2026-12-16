@@ -14,6 +14,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     use_sequence_parallel_group,
 )
 from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import local_types
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.executors.pipeline_executor import (
@@ -133,6 +134,7 @@ class ParallelExecutor(PipelineExecutor):
                         broadcasted_list = broadcast_pyobj(
                             obj_list,
                             rank=get_world_rank(),
+                            types=local_types(type(batch.sampling_params)),
                             dist_group=cfg_group.cpu_group,
                             src=cfg_group.ranks[0],
                         )
@@ -190,17 +192,15 @@ class ParallelExecutor(PipelineExecutor):
                             )
                             obj_list = [True, batch]
                         except Exception as e:
-                            obj_list = [False, e]
+                            obj_list = [False, str(e)]
 
                     # Send batch to other ranks
                     broadcasted_list = broadcast_pyobj(
-                        obj_list, rank=rank, dist_group=group.cpu_group, src=0
+                        obj_list, rank=rank, dist_group=group.cpu_group, src=0,types=local_types(type(batch.sampling_params))
                     )
                     success, broadcasted_batch = broadcasted_list
 
                     if not success:
-                        if isinstance(broadcasted_batch, BaseException):
-                            raise RuntimeError("Error on rank 0") from broadcasted_batch
                         raise RuntimeError(f"Error on rank 0: {broadcasted_batch}")
 
                     if rank != 0:

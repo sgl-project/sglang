@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_to_rank,broadcast_values
 from typing import TYPE_CHECKING
 
 from sglang.multimodal_gen.runtime.distributed import (
@@ -110,7 +111,7 @@ class GPUWorkerPostTrainingMixin:
 
         is_sp_root = self.sp_group.rank_in_group == 0
         gathered_results = [None] * self.sp_group.world_size if is_sp_root else None
-        torch.distributed.gather_object(
+        gather_to_rank(
             result,
             gathered_results,
             dst=self.sp_group.first_rank,
@@ -138,7 +139,7 @@ class GPUWorkerPostTrainingMixin:
                 final_result = result
 
         final_result_holder = [final_result]
-        torch.distributed.broadcast_object_list(
+        broadcast_values(
             final_result_holder,
             src=self.sp_group.first_rank,
             group=self.sp_cpu_group,

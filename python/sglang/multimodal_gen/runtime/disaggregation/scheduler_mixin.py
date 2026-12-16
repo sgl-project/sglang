@@ -789,6 +789,7 @@ class SchedulerDisaggMixin:
                 data,
                 self.worker.sp_group.rank,
                 self.worker.sp_cpu_group,
+                types=self._local_types,
                 src=self.worker.sp_group.ranks[0],
             )
 
@@ -797,6 +798,7 @@ class SchedulerDisaggMixin:
                 data,
                 self.worker.cfg_group.rank,
                 self.worker.cfg_cpu_group,
+                types=self._local_types,
                 src=self.worker.cfg_group.ranks[0],
             )
 
@@ -805,6 +807,7 @@ class SchedulerDisaggMixin:
                 data,
                 self.worker.tp_group.rank,
                 self.worker.tp_cpu_group,
+                types=self._local_types,
                 src=self.worker.tp_group.ranks[0],
             )
 

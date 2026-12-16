@@ -15,8 +15,12 @@ _VMM_FIELDS=("fabric_handle","posix_socket_path","allocation_size","data_offset"
 _IPC_FIELDS=("ready_byte_offset","ack_byte_offset","generation","total_consumer_count","transport_name","proxy_state")
 
 
+from sglang.srt.utils.msgpack_utils import _is_shm_pointer_mm_data, _decode_shm_pointer_mm_data, _encode_shm_pointer_mm_data
+
 class LocalEncoder(MediaEncoder):
     def pack_record(self,obj):
+        if _is_shm_pointer_mm_data(obj):
+            return ["shm",self.pack(_encode_shm_pointer_mm_data(obj))]
         if type(obj) is CudaVmmPackedTensorTransportProxy:
             owner=obj._packed_owner
             if id(owner) not in self._memo:
@@ -38,6 +42,8 @@ class LocalDecoder(MediaDecoder):
         super().__init__((KimiK3DeferredPreprocessing,_CudaVmmPackedTensorLayout))
 
     def unpack_special(self,tag,args):
+        if tag=="shm":
+            return _decode_shm_pointer_mm_data(self.unpack(args[0]))
         if tag=="packed":
             owner,layout=args
             return CudaVmmPackedTensorTransportProxy(owner=self.unpack(owner),layout=self.unpack(layout))

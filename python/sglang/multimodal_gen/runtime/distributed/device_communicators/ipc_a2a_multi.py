@@ -16,6 +16,7 @@ it has consumed the slot in stream order. The pipelined attention needs one set
 of slots (see ``_PipelinePool``).
 """
 
+from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values,export_peer_tensor,open_peer_tensor
 import dataclasses
 import functools
 import logging
@@ -199,7 +200,7 @@ def _member_devices(group, device: int) -> list[int]:
     """Local CUDA ordinal of every member of a same-host group."""
     world_size = dist.get_world_size(group=group)
     members: list = [None] * world_size
-    dist.all_gather_object(members, (socket.gethostname(), device), group=group)
+    gather_values(members, (socket.gethostname(), device), group=group)
     if len({host for host, _ in members}) != 1:
         raise _Unsupported("requires every Ulysses rank on the same host")
     devices = [dev for _, dev in members]
@@ -483,29 +484,19 @@ class IpcA2AMultiState:
         frees `t` only once that count is back to zero, so one handle opened by
         world - 1 peers never frees it (every dropped pool or staging buffer
         stayed allocated)."""
-        from torch.multiprocessing.reductions import reduce_tensor
 
         mine = [
-            None if member == self.rank else reduce_tensor(t)
+            None if member == self.rank else export_peer_tensor(t)
             for member in range(self.world)
         ]
         handles: list = [None] * self.world
-        dist.all_gather_object(handles, mine, group=group)
-        dev = torch.cuda.current_device()
+        gather_values(handles, mine, group=group)
         out = []
         for member, theirs in enumerate(handles):
             if member == self.rank:
                 out.append(t)
                 continue
-            fn, args = theirs[self.rank]
-            args = list(args)
-            for i, v in enumerate(args):
-                if isinstance(v, torch.device):
-                    args[i] = torch.device(f"cuda:{dev}")
-                elif isinstance(v, int) and i == 6:
-                    # rebuild_cuda_tensor positional device index
-                    args[i] = dev
-            out.append(fn(*args))
+            out.append(open_peer_tensor(theirs[self.rank]))
         return out
 
     def init(self, group) -> None:

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Execute one stage group while serving peer-to-peer tensor transfers."""
 
+from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values
 import asyncio
 import concurrent.futures
 import threading
@@ -56,7 +57,7 @@ def run_partition(scheduler, req):
     if scheduler._is_multi_rank():
         group = get_world_group()
         statuses = [None] * len(group.ranks)
-        dist.all_gather_object(statuses, (error, peak), group=group.cpu_group)
+        gather_values(statuses, (error, peak), group=group.cpu_group)
         error = next((item[0] for item in statuses if item[0]), None)
         peak = max(item[1] for item in statuses)
     req.extra["_deployment_peak_memory_mb"] = peak

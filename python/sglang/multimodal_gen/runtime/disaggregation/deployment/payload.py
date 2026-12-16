@@ -209,3 +209,34 @@ def unpack_fields(tensors, scalar, device="cpu"):
             shape, dtype=str_to_dtype(dtype), device=device
         )
     return tree_unflatten(leaves, treespec_loads(scalar["spec"]))
+
+
+class _RankEncoder(_ContextEncoder):
+    def pack_buffer(self,obj):
+        if isinstance(obj, torch.Generator):
+            return ["rank_rng",obj.device.type,self.pack(obj.get_state())]
+        return ["rank_tensor",obj.device.type,RequestEncoder.pack_buffer(self,obj)]
+
+
+class _RankDecoder(_ContextDecoder):
+    def __init__(self,types):
+        RequestDecoder.__init__(self,types)
+
+    def unpack_special(self,tag,args):
+        if tag=="rank_tensor":
+            kind,tensor=args
+            return self.unpack(tensor).to(kind)
+        if tag=="rank_rng":
+            kind,state=args
+            return torch.Generator(device=kind).set_state(self.unpack(state))
+        if tag in ("tensor_ref","rng_ref"):
+            raise ValueError("Rank message references an external tensor")
+        return super().unpack_special(tag,args)
+
+
+def encode_rank_data(data):
+    return _RankEncoder().encode(data)
+
+
+def decode_rank_data(data,types):
+    return _RankDecoder((*types,*REPLIES)).decode(data)

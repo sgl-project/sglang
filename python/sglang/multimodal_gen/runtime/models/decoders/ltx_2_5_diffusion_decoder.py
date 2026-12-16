@@ -11,6 +11,7 @@ that shifts inward at the grid borders. Prefers NATTEN's fused `na3d` like
 upstream, falling back to a FlexAttention block mask when NATTEN is missing.
 """
 
+from sglang.multimodal_gen.runtime.distributed.rank_wire import gather_values
 import math
 
 import torch
@@ -909,7 +910,7 @@ def _all_gather_tiles(
     world_size = dist.get_world_size(group=group)
     local_meta = [(i, tuple(t.shape)) for i, t in zip(local_indices, local_tiles)]
     meta: list = [None] * world_size
-    dist.all_gather_object(
+    gather_values(
         meta,
         (local_tiles[0].dtype if local_tiles else None, local_meta),
         group=group,
