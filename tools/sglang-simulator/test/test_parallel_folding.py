@@ -176,8 +176,11 @@ def test_model_parallel_layout(cp, ep, lane, expected_tp, cp_ranks, ep_ranks):
         assert parallel.attn_cp_size == 1
 
 
-@pytest.mark.parametrize("nodes, tp, ep, expected", [(4, 8, 8, 8), (2, 4, 4, 2)])
-def test_multi_host_worker_layout(monkeypatch, nodes, tp, ep, expected):
+@pytest.mark.parametrize(
+    "nodes, tp, ep, cp, expected",
+    [(4, 8, 1, 1, 8), (4, 8, 8, 1, 8), (4, 8, 1, 4, 8), (2, 4, 4, 1, 2)],
+)
+def test_multi_host_worker_layout(monkeypatch, nodes, tp, ep, cp, expected):
     install_simulator_runtime_hooks()
     from sglang.srt.entrypoints.engine import _calculate_rank_ranges
     from sglang.srt.runtime_context import get_parallel
@@ -193,6 +196,9 @@ def test_multi_host_worker_layout(monkeypatch, nodes, tp, ep, expected):
                 tp_size=tp,
                 ep_size=ep,
                 attn_dp_size=2,
+                attn_cp_size=cp,
+                enable_prefill_cp=cp > 1,
+                cp_strategy="zigzag" if cp > 1 else None,
                 nnodes=nodes,
                 node_rank=node,
                 dist_init_addr="127.0.0.1:50123",
@@ -201,6 +207,9 @@ def test_multi_host_worker_layout(monkeypatch, nodes, tp, ep, expected):
         args.resolve_once()
         args.check_server_args()
         assert args.tp_size == expected
+        assert args.attn_cp_size == 1
+        if cp > 1:
+            assert args._simulator_parallel.attn_cp_size == cp
         with get_parallel().override(nnodes=nodes, tp_size=expected, pp_size=1):
             pp_ranks, tp_ranks, _, _ = _calculate_rank_ranges(node)
         assert pp_ranks and tp_ranks
@@ -208,44 +217,122 @@ def test_multi_host_worker_layout(monkeypatch, nodes, tp, ep, expected):
     assert workers == list(range(expected))
 
 
+@pytest.mark.parametrize("dp,policy", [(2, 0.3), (4, 1.0)])
+def test_attention_dp_resolves_scheduler_options_once(monkeypatch, dp, policy):
+    install_simulator_runtime_hooks()
+    from sglang.srt.server_args import ServerArgs
+
+    monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "BLOCKING")
+    monkeypatch.setattr(ConfigManager, "_raw_config", {})
+    original = ServerArgs(
+        **_base_server_kwargs(),
+        tp_size=4,
+        ep_size=4,
+        attn_dp_size=dp,
+        chunked_prefill_size=8192 * dp,
+        schedule_conservativeness=policy,
+    )
+    folded = simulation_server_args(original)
+    folded.resolve_once()
+    resolved = folded.resolved_dict()
+    assert resolved["chunked_prefill_size"] == 8192
+    assert (
+        resolved["schedule_conservativeness"]
+        == original.resolved_dict()["schedule_conservativeness"]
+    )
+
+
 @pytest.mark.parametrize(
-    "tp,dcp,expected",
+    "tp,dcp,budget_mb,rows",
     [
-        (8, 1, 32768),
-        (8, 4, 32768),
-        (16, 1, 32768),
-        (16, 4, 65536),
+        (8, 1, 576, 32768),
+        (8, 4, 576, 8192),
+        (16, 1, 576, 32768),
+        (16, 4, 576, 16384),
+        (16, 4, 36, 1024),
+        (16, 4, None, 1024),
     ],
 )
-def test_dcp_logical_capacity(tp, dcp, expected):
-    from sglang_simulator.simulation.sglang.model_runner import _folded_pool_config
+def test_dcp_pool_sizing(monkeypatch, tp, dcp, budget_mb, rows):
+    install_simulator_runtime_hooks()
+    import torch
 
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-    from sglang.srt.model_executor.pool_configurator import DefaultPoolConfigurator
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import create_context, get_parallel, use_context
+    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-    # Qwen3-8B: eight KV heads, 36 layers, 128-wide BF16 K and V.
-    model = SimpleNamespace(is_draft_model=False, get_total_num_kv_heads=lambda: 8)
-    kvc = SimpleNamespace(
-        server_args=SimpleNamespace(_simulator_parallel=SimpleNamespace(dcp_size=dcp)),
-        is_hybrid_swa=False,
-        loc_space_scale=1,
-        sparse_kv_budget_plan=None,
+    monkeypatch.setattr(ConfigManager, "_raw_config", {})
+    args = simulation_server_args(
+        ServerArgs(
+            **_base_server_kwargs(),
+            tp_size=tp,
+            dcp_size=dcp,
+            page_size=16,
+            max_total_tokens=1027 if budget_mb is None else None,
+        )
     )
-    kvc.logical_token_capacity = KVCacheConfigurator.logical_token_capacity.__get__(kvc)
-    pool = object.__new__(DefaultPoolConfigurator)
-    pool._kvc = kvc
-    pool._fixed_overhead_bytes = 0
-    pool._fused_sparse_kv = False
-    parallel = get_parallel()
-
-    def resolve():
-        heads = ModelConfig.get_num_kv_heads(model, tp, parallel.attn_dcp_size)
-        pool._cell_size = heads * 36 * 128 * 2 * 2
-        assert pool._cell_size == max(1, 8 * dcp // tp) * 18 * 1024
-        return pool.calculate_pool_sizes(576 * 1024**2 + 3 * pool._cell_size, 16)
-
-    with parallel.override(attn_dcp_size=1, dcp_size=1, dcp_enabled=False):
-        assert _folded_pool_config(kvc, resolve).max_total_num_tokens == expected
-        assert parallel.attn_dcp_size == 1 and not parallel.dcp_enabled
+    args.resolve_once()
+    if budget_mb is None:
+        monkeypatch.setattr(
+            ConfigManager,
+            "_platform_config",
+            SimpleNamespace(device=SimpleNamespace(hbm_capacity_gb=None)),
+        )
+    else:
+        # Leave a partial page after the last 16-row boundary.
+        budget = budget_mb * 1024**2 + 4 * 18 * 1024
+        monkeypatch.setattr(
+            KVCacheConfigurator, "_profile_available_bytes", lambda *_: budget
+        )
+    groups = {
+        f"{name}_group": SimpleNamespace()
+        for name in ("tp", "attn_tp", "attn_cp", "moe_ep", "moe_tp")
+    }
+    with (
+        use_context(create_context(args, role="scheduler")),
+        get_parallel().override(pp_rank=0, attn_dp_rank=0, attn_tp_rank=0, **groups),
+        model_parallel_layout(args),
+    ):
+        model = ModelConfig.from_server_args(args)
+        kvc = KVCacheConfigurator(
+            device="cpu",
+            gpu_id=0,
+            attn_dp_size=1,
+            pp_size=1,
+            pp_group=None,
+            model=None,
+            model_config=model,
+            server_args=args,
+            kv_cache_dtype=torch.bfloat16,
+            model_dtype=torch.bfloat16,
+            page_size=16,
+            sliding_window_size=None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            is_draft_worker=False,
+            post_capture_kv_active=False,
+            spec_aux_config=None,
+            is_hybrid_swa=False,
+            is_hybrid_swa_compress=False,
+            use_mla_backend=False,
+            layer_info=SimpleNamespace(
+                num_effective_layers=36, draft_owns_its_depth=False
+            ),
+            forward_stream=None,
+            req_to_token_pool=None,
+            sampling_params_pool=None,
+            token_to_kv_pool_allocator=None,
+            memory_pool_config=None,
+        )
+        config, _ = kvc._resolve_memory_pool_config(0)
+        sizes = kvc._derive_pool_sizes(config=config)
+        assert sizes.max_running_requests == kvc.resolve_max_num_reqs(rows)
+        assert sizes.max_total_num_tokens == rows * dcp
+        assert config.max_total_num_tokens == rows
+        assert get_parallel().attn_dcp_size == 1
+        if dcp > 1:
+            # Reusing the same physical budget must not widen it a second time.
+            assert kvc._derive_pool_sizes(config=config) == sizes
+            kvc.is_hybrid_swa = True
+            assert kvc._derive_pool_sizes(config=config).max_total_num_tokens == rows

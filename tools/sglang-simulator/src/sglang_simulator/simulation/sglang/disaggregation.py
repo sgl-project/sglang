@@ -390,8 +390,9 @@ def _pp_page_bytes(kv_item_lens, parallel):
     local = sum(kv_item_lens)
     if parallel.pp_size == 1:
         return local
-    # Only at manager construction. Per-request collectives would block
-    # the pipeline while a later stage waits for its activation.
+    # All Prefill stages must join at manager initialization with the same
+    # transfer config, even stages without KV layers. A per-request gather
+    # would stall the pipeline while a later stage waits for its activation.
     return max(parallel.pp_group.all_gather_object(local))
 
 

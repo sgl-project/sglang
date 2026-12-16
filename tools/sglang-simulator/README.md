@@ -254,7 +254,8 @@ multi-node PP when `pp_size % nnodes == 0`. Non-last stages exchange
 lightweight causal timing metadata through native `PPProxyTensors` with zero
 activation tensor payloads. With Attention DP, a step uses the decode-specific
 hop cost only when every active replica is decoding. A step with any prefill
-work uses the prefill hop cost regardless of rank order.
+work uses the prefill hop cost. Within that phase the simulator passes the
+batch with the most new tokens to the communication predictor.
 
 End-to-end PP workflow (collect on GPU → train per-stage ML predictor → simulate on CPU):
 
@@ -375,9 +376,11 @@ A minimal simulator configuration looks like this:
   `cp_size`. It supports single-node TP/EP and, in BLOCKING mode, DP including attention DP.
   Multi-node execution requires attention DP or a PP width divisible by the
   node count. MoE DP and DWDP remain unsupported. Use native `--attn-cp-size`
-  and `--dcp-size` for context parallelism. A folded DCP worker sizes physical
-  rows with the deployment DCP width and maps them to logical tokens for the
-  CPU allocator. It does not execute DCP collectives.
+  and `--dcp-size` for context parallelism. Folded workers use the deployment
+  DCP width when building model weights and sizing KV rows. Request limits
+  are computed from physical rows. Only the CPU allocator receives the
+  logical token capacity. Hybrid SWA pools keep their native limits. The
+  simulator does not execute DCP collectives.
   The ML regressor uses batch features. Select a bundle trained for the
   deployment topology when changing these widths.
 
