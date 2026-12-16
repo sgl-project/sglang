@@ -514,6 +514,42 @@ class TestRealtimeTranscriptionSessionUpdates(CustomTestCase):
                 self.assertEqual(response["language"], expected_language)
                 self.assertEqual(response["model"], expected_model)
 
+    def test_partial_format_update_keeps_the_sample_rate(self):
+        """A format block without a rate switched the session back to the
+        default rate, and was refused while audio was buffered."""
+        for buffered in (False, True):
+            with self.subTest(buffered=buffered):
+                connection = RealtimeConnection(
+                    websocket=Mock(send_text=AsyncMock()),
+                    tokenizer_manager=Mock(served_model_name="local-asr"),
+                    adapter=Qwen3ASRAdapter(),
+                )
+                self._update_input(
+                    connection, {"format": {"type": "audio/pcm", "rate": 16000}}
+                )
+                if buffered:
+                    connection.audio.pcm_buffer.extend(b"\x00\x00" * 160)
+                response = self._update_input(
+                    connection, {"format": {"type": "audio/pcm"}}
+                )
+
+                self.assertEqual(connection.config.input_sample_rate, 16000)
+                self.assertEqual(response["format"]["rate"], 16000)
+
+    def _update_input(self, connection, audio_input):
+        event = SessionUpdateEvent.model_validate(
+            {
+                "type": "session.update",
+                "session": {"type": "transcription", "audio": {"input": audio_input}},
+            }
+        )
+        get_or_create_event_loop().run_until_complete(
+            connection._on_session_update(event)
+        )
+        response = json.loads(connection.websocket.send_text.call_args.args[0])
+        self.assertEqual(response["type"], "session.updated", response)
+        return response["session"]["audio"]["input"]
+
 
 if __name__ == "__main__":
     unittest.main()
