@@ -87,20 +87,9 @@ srun --ntasks=2 --nodes=2 --output="SLURM_Logs/%x_%j_node%n.out" \
             --dist-init-addr "$NCCL_INIT_ADDR" \
             --nnodes 2 \
             --node-rank "$SLURM_NODEID"
-    ' &
-
-# Wait for the NCCL server to be ready on port 30000
-while ! nc -z "$HEAD_NODE" 30000; do
-    sleep 1
-    echo "[INFO] Waiting for $HEAD_NODE:30000 to accept connections"
-done
-
-echo "[INFO] $HEAD_NODE:30000 is ready to accept connections"
-
-# Keep the script running until the SLURM job times out
-wait
+    '
 ```
 
-Then, you can test the server by sending requests following other [documents](../../basic_usage/openai_api_completions).
+Check the rank 0 log for server startup. From the head node, send [OpenAI-compatible requests](../../basic_usage/openai_api_completions) to `http://127.0.0.1:30000/v1`.
 
 Thanks for [aflah02](https://github.com/aflah02) for providing the example, based on his [blog post](https://aflah02.substack.com/p/multi-node-llm-inference-with-sglang).
