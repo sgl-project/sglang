@@ -25,6 +25,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     ForwardMetadata,
     _expand_dsa_sparse_indices,
     _reshape_kv_for_fia_nz,
+    _resolve_legacy_paged_prefill_dispatch,
 )
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
@@ -32,6 +33,7 @@ from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
 from sglang.srt.layers.cp import base as cp_base
 from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
+from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.model_executor import forward_context as fc
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
@@ -1250,6 +1252,92 @@ class TestAscendKPoolPrefillCP(CustomTestCase):
         self.assertIsNotNone(write.call_args)
         torch.testing.assert_close(write.call_args.kwargs["key"], key)
         torch.testing.assert_close(write.call_args.kwargs["gate_score"], score)
+
+
+class TestLegacyPagedPrefillDispatch(CustomTestCase):
+    def _resolve(
+        self,
+        *,
+        page_size=64,
+        attn_type=None,
+        is_cross_attention=False,
+        encoder_lens=None,
+        logit_cap=0,
+        qk_head_dim=128,
+        use_fa=False,
+        use_alibi=False,
+        use_native_sdpa=False,
+    ):
+        layer = SimpleNamespace(
+            is_cross_attention=is_cross_attention,
+            attn_type=attn_type,
+            qk_head_dim=qk_head_dim,
+            logit_cap=logit_cap,
+        )
+        return _resolve_legacy_paged_prefill_dispatch(
+            layer,
+            encoder_lens,
+            page_size=page_size,
+            use_fa=use_fa,
+            use_alibi=use_alibi,
+            use_native_sdpa=use_native_sdpa,
+        )
+
+    def test_small_pages_enable_fia_fallback_for_qlens_candidate(self):
+        for page_size in (16, 32, 64):
+            with self.subTest(page_size=page_size):
+                dispatch = self._resolve(page_size=page_size)
+
+                self.assertTrue(dispatch.use_small_page_fia_fallback)
+                self.assertTrue(dispatch.can_use_legacy_path)
+                self.assertTrue(dispatch.causal)
+
+    def test_default_pages_disable_fia_fallback_but_keep_legacy_path(self):
+        for page_size in (128, 256):
+            with self.subTest(page_size=page_size):
+                dispatch = self._resolve(page_size=page_size)
+
+                self.assertFalse(dispatch.use_small_page_fia_fallback)
+                self.assertTrue(dispatch.can_use_legacy_path)
+
+    def test_encoder_only_small_page_keeps_non_causal_native_attention(self):
+        dispatch = self._resolve(attn_type=AttentionType.ENCODER_ONLY)
+
+        self.assertFalse(dispatch.use_small_page_fia_fallback)
+        self.assertFalse(dispatch.can_use_legacy_path)
+        self.assertFalse(dispatch.causal)
+
+    def test_cross_attention_small_page_keeps_non_causal_native_attention(self):
+        dispatch = self._resolve(is_cross_attention=True, encoder_lens=[9])
+
+        self.assertFalse(dispatch.use_small_page_fia_fallback)
+        self.assertFalse(dispatch.can_use_legacy_path)
+        self.assertFalse(dispatch.causal)
+
+    def test_logit_cap_small_page_keeps_native_attention(self):
+        dispatch = self._resolve(logit_cap=5.0)
+
+        self.assertFalse(dispatch.use_small_page_fia_fallback)
+        self.assertFalse(dispatch.can_use_legacy_path)
+        self.assertTrue(dispatch.causal)
+
+    def test_native_sdpa_override_small_page_keeps_native_attention(self):
+        dispatch = self._resolve(use_native_sdpa=True)
+
+        self.assertFalse(dispatch.use_small_page_fia_fallback)
+        self.assertFalse(dispatch.can_use_legacy_path)
+
+    def test_alibi_small_page_keeps_legacy_alibi_path(self):
+        dispatch = self._resolve(use_alibi=True)
+
+        self.assertFalse(dispatch.use_small_page_fia_fallback)
+        self.assertTrue(dispatch.can_use_legacy_path)
+
+    def test_flash_attention_small_page_keeps_flash_attention_path(self):
+        dispatch = self._resolve(use_fa=True)
+
+        self.assertFalse(dispatch.use_small_page_fia_fallback)
+        self.assertTrue(dispatch.can_use_legacy_path)
 
 
 if __name__ == "__main__":

@@ -102,6 +102,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 FULL_ATTENTION_WINDOW = 2147483647
+NPU_FLASH_ATTN_QLENS_MIN_PAGE_SIZE = 128
 
 
 def _is_dflash_verify(spec_info: Optional[SpecInput]) -> bool:
@@ -131,6 +132,45 @@ def _reshape_kv_for_fia_nz(
     """Reshapes a tensor for FIA NZ format."""
     tile_size = 32 if tensor.dtype == torch.float8_e4m3fn else 16
     return tensor.view(-1, 1, num_heads * head_dim // tile_size, page_size, tile_size)
+
+
+@dataclass(frozen=True)
+class _LegacyPagedPrefillDispatch:
+    causal: bool
+    can_use_legacy_path: bool
+    use_small_page_fia_fallback: bool
+
+
+def _resolve_legacy_paged_prefill_dispatch(
+    layer: RadixAttention,
+    encoder_lens: object,
+    *,
+    page_size: int,
+    use_fa: bool,
+    use_alibi: bool,
+    use_native_sdpa: bool,
+) -> _LegacyPagedPrefillDispatch:
+    causal = not (
+        layer.is_cross_attention or layer.attn_type == AttentionType.ENCODER_ONLY
+    )
+    can_use_legacy_path = (
+        layer.qk_head_dim <= 128
+        and causal
+        and encoder_lens is None
+        and layer.logit_cap == 0
+        and not use_native_sdpa
+    )
+    use_small_page_fia_fallback = (
+        page_size < NPU_FLASH_ATTN_QLENS_MIN_PAGE_SIZE
+        and not use_fa
+        and not use_alibi
+        and can_use_legacy_path
+    )
+    return _LegacyPagedPrefillDispatch(
+        causal=causal,
+        can_use_legacy_path=can_use_legacy_path,
+        use_small_page_fia_fallback=use_small_page_fia_fallback,
+    )
 
 
 @dataclass
@@ -2987,7 +3027,16 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            if self.use_fia:
+            paged_prefill = _resolve_legacy_paged_prefill_dispatch(
+                layer,
+                forward_batch.encoder_lens,
+                page_size=self.page_size,
+                use_fa=self.use_fa,
+                use_alibi=self.use_alibi,
+                use_native_sdpa=getattr(self, "use_native_sdpa", False),
+            )
+
+            if self.use_fia or paged_prefill.use_small_page_fia_fallback:
                 if self._can_use_tnd(layer):
                     """FIA supports multi-bs in the current version of CANN"""
                     q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
@@ -3122,22 +3171,10 @@ class AscendAttnBackend(AttentionBackend):
                     -1, layer.tp_q_head_num * layer.v_head_dim
                 )
             else:
-                causal = True
-                if (
-                    layer.is_cross_attention
-                    or layer.attn_type == AttentionType.ENCODER_ONLY
-                ):
-                    causal = False
                 # there are some accuracy issues in cross attention scene to use torch_npu._npu_flash_attention_qlens
                 # forward_batch.encoder_lens is not None in cross attention scend, we add native attn to solve accuracy issues
                 # Model skywork-reward-gemma2-2-27B also suffers from precision anomalies, thus the torch native backend becomes beneficial approach.
-                if (
-                    layer.qk_head_dim <= 128
-                    and causal
-                    and forward_batch.encoder_lens is None
-                    and layer.logit_cap == 0
-                    and not getattr(self, "use_native_sdpa", False)
-                ):
+                if paged_prefill.can_use_legacy_path:
                     if not self.use_alibi:
                         query = q.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)
                         attn_output = torch.empty(
@@ -3201,7 +3238,7 @@ class AscendAttnBackend(AttentionBackend):
                         is_cross_attention=layer.is_cross_attention,
                         scaling=layer.scaling,
                         enable_gqa=use_gqa,
-                        causal=causal,
+                        causal=paged_prefill.causal,
                         sliding_window_size=layer.sliding_window_size,
                         full_to_swa_mapping=(
                             self.full_to_swa_index_mapping
