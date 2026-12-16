@@ -39,6 +39,7 @@ def _fresh_resolver():
 
 def _make_backend(k_pool, v_pool, req_to_token, graph_rows=0):
     backend = QwenSparseAttnBackend.__new__(QwenSparseAttnBackend)
+    backend.primts = None
     backend.token_to_kv_pool = routed(
         SimpleNamespace(
             get_key_buffer=lambda _: k_pool, get_value_buffer=lambda _: v_pool

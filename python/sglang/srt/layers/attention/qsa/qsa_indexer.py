@@ -884,7 +884,9 @@ class QSAIndexer(MultiPlatformOp):
                 if layout is None
                 else None
             ),
-            defer_expansion=layout is not None,
+            defer_expansion=(
+                layout is not None or indexer_metadata.defer_block_expansion
+            ),
         )
         if layout is not None:
             selected = self._exchange_prefill_blocks(

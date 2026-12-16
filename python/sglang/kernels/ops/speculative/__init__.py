@@ -49,6 +49,13 @@ for _mod, _fn in _TRITON_KERNELS:
     register_op(f"speculative.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+register_op(
+    "speculative.mark_copy_lengths",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="qsa_primts",
+)
+
 register_op("speculative.simulated_accept", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("speculative.dflash_simulated_accept", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("speculative.div_argmax", KernelBackend.TRITON, module="row_argmax")

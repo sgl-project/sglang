@@ -99,6 +99,49 @@ python3 -m sglang.launch_server \
     --kv-cache-dtype int8 \
 ```
 
+### Qwen4 sparse attention with FP4 KV on SM103
+
+On CUDA SM103, Qwen4-35B-A3B defaults to FlashInfer PrimTS for both
+prefill and decode with device-resident `fp4_e4m3_block16` KV, TP1,
+64-token pages and BF16 queries and outputs. This path supports regular
+decoding and one-step speculation. It uses eager prefill so the indexer can
+vary its output width. Explicit prefill graph settings take precedence.
+
+Use a FlashInfer build with [#10836](https://github.com/flashinfer-ai/flashinfer/pull/10836)
+(source revision [c574dfdb](https://github.com/flashinfer-ai/flashinfer/commit/c574dfdbb4f9213d1b30de3898ef83f0c07651ca)).
+The reader checks for `AttentionTuning`, QToken KV scale factors and
+`partial_o_dtype` in both planning and workspace sizing. SGLang keeps
+the native reader on older builds such as 0.7.7 and on unsupported configurations.
+[HiSparse](/docs/advanced_features/hisparse_guide) uses its own slot mapping and reader.
+
+- Set `SGLANG_QSA_FP4_PRIMTS=0` to use the native reader.
+- To limit PrimTS to one phase, set `SGLANG_QSA_FP4_PRIMTS_PHASE` to
+  `prefill` or `paged`. The default is `all`.
+
+Both PrimTS phases scale Q before the dot product and round it to BF16.
+SGLang passes `AttentionTuning(softmax_rescale_threshold_log2=0.0)` to the
+QToken plan to update the softmax reference whenever its running maximum
+increases.
+
+Prefill always uses a single KV partition. For decode, target verification
+and draft extension, choose a policy for the workload before graph capture.
+
+| Setting | Paged attention |
+| --- | --- |
+| `SGLANG_QSA_FP4_PRIMTS_SPLIT_KV=1` | Permit parallel splits. Keep partial outputs and log-sum-exp in FP32 until the final BF16 result. |
+| `SGLANG_QSA_FP4_PRIMTS_SPLIT_KV=0` | Use a single partition and skip the separate reduction. This can reduce overhead for short contexts. |
+
+The policy is fixed per server. The split plan can vary the number of
+active partitions as the visible window grows. It does not switch to a
+different graph on every request.
+
+With overlap scheduling, one-step EAGLE (top-k 1, two draft tokens)
+and the plan stream disabled, graph batches of up to eight requests gather
+the selected FP4 slots into graph-owned pages. Larger batches can replay
+with the native reader. The worker reports invalid
+mappings through the existing result copy. Eager prefill still validates
+the page layout. Other paths retain their existing admission checks.
+
 ### SM100 native NVFP4 recipes
 
 On SM100, prefill can either consume packed NVFP4 directly or dequantize it into an FP8 E4M3 workspace. Select the online dequantization dtype with `--prefill-kv-cache-dequant-dtype`; SGLang chooses the corresponding attention implementation.
