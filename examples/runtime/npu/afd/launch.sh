@@ -80,6 +80,7 @@ print(json.dumps(dict(
     model_id=os.getenv("AFD_MODEL_ID", Path(os.environ["MODEL_PATH"]).name),
     expert_quant=os.getenv("AFD_EXPERT_QUANT", "w8a8"),
     fused_activation=os.getenv("AFD_FUSED_ACTIVATION", "0") == "1",
+    w8a8_unclipped=os.getenv("AFD_W8A8_UNCLIPPED", "0") == "1",
     submit_batch_size=int(os.getenv("AFD_SUBMIT_BATCH_SIZE", "1")),
     transport=os.getenv("AFD_TRANSPORT", "async"),
     v4_route_on_ffn=os.getenv("AFD_V4_ROUTE_ON_FFN", "0") == "1",

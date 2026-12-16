@@ -1,4 +1,4 @@
-"""A3 W4A8 Pull transport via the pinned afd_ascend native Mega operator.
+"""A3 Pull transport via the pinned afd_ascend native Mega operator.
 
 The native ABI is defined by afd_pull_layout.h and torch_binding_mega_moe_pull.cpp
 in vllm-project/afd-plugin. One source is one independent TP=1 window.
@@ -40,7 +40,7 @@ class MegaCAM(CAM):
             self.layer_map = torch.arange(
                 self.layers, dtype=torch.int64, device=self.anchor.device
             )
-            # TP=1, per-channel packed INT4. Native scratch starts with
+            # TP=1, per-channel INT4 (1) or INT8 (2). Native scratch starts with
             # [rows, source, layer, ...], including on graph replay.
             self.layout = [
                 cfg.max_tokens,
@@ -54,7 +54,7 @@ class MegaCAM(CAM):
                 cfg.ffn + cfg.attention,
                 1,
                 capacity,
-                1,
+                2 if cfg.w8a8_unclipped else 1,
                 1,
                 self.layers,
             ]
@@ -114,10 +114,10 @@ class MegaCAM(CAM):
             bank.up.scales,
             bank.down.scales,
             bank.up.bias,
-            bank.down.bias,
+            [] if self.cfg.w8a8_unclipped else bank.down.bias,
             self.layout,
             self.name,
             1.0,
-            self.shape.limit,
+            0.0 if self.cfg.w8a8_unclipped else self.shape.limit,
         )
         return self.info

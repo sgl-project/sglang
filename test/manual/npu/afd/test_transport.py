@@ -22,8 +22,6 @@ def main():
     parser.add_argument("--camp2p", action="store_true")
     parser.add_argument("--expert-quant", choices=("w8a8", "w4a8"), default="w4a8")
     args = parser.parse_args()
-    if not args.camp2p and args.expert_quant != "w4a8":
-        parser.error("Mega requires W4A8")
     rank = int(os.environ["RANK"])
     if int(os.environ["WORLD_SIZE"]) != 3:
         raise ValueError("Use one A and two F workers")
@@ -35,6 +33,7 @@ def main():
         max_tokens=128,
         executor="layered",
         expert_quant=args.expert_quant,
+        w8a8_unclipped=not args.camp2p and args.expert_quant == "w8a8",
         graph=args.graph,
     )
     count = 8 if args.expert_quant == "w4a8" else 32

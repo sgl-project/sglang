@@ -107,10 +107,11 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_EXPERT_QUANT` | w8a8 | Use `w4a8` for packed symmetric ModelSlim W4A8 or `bf16` for V2. |
 | `AFD_TRANSPORT` | async | Use `camp2p` for synchronous transmission from independent sources. |
 | `AFD_V4_ROUTE_ON_FFN` | 0 | Move V4 hash and learned routing to each CAMP2P FFN shard. Requires non-speculative V4. |
-| `AFD_EXECUTOR` | layered | Use `grouped` for eager W8A8 or `mega` for the experimental packed W4A8 Pull path. |
+| `AFD_EXECUTOR` | layered | Use `grouped` for eager W8A8 or `mega` for the experimental Pull path. |
 | `AFD_FFN_GRAPH` | 1 async, 0 CAMP2P | Replay FFN graphs. CAMP2P uses the ordered sequences sent by attention graphs. |
 | `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require layered Async CAM graphs. |
 | `AFD_FUSED_ACTIVATION` | 0 | Opt in to the A3 Triton clipped SwiGLU and per-token requantization for W8A8. |
+| `AFD_W8A8_UNCLIPPED` | 0 | Use the native unclipped Async CAM W8A8 FFN. Changes model math. Requires `AFD_FUSED_ACTIVATION=0`. |
 | `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. |
 | `AFD_FULL_GRAPH` | 0 | V4 TP1 prefill, decode and FFN graphs. Defaults to CAMP2P. Set `AFD_TRANSPORT=async` for Async CAM. |
 | `AFD_PREFILL_MAX_REQUESTS` | 1 | Prefill requests per batch with `AFD_FULL_GRAPH=1`. Up to eight requests can replay together. |
@@ -159,10 +160,16 @@ before reporting progress. Logs sample the final metadata of a batch.
 If traffic stops mid-batch, a receive can remain blocked. Keep the default
 for online EP replacement or for per-transaction progress reporting.
 
-The layered path uses Push CAM and two grouped projections. Mega uses
-Pull CAM and a fused FFN transaction. It requires static EP, eager attention
-and W4A8. The pinned Mega kernel applies the V4 SwiGLU clamp only to its
-INT4 plan. Leave W8A8 on the layered or grouped path to keep clipping.
+The layered path uses Push CAM. Mega uses Pull CAM and a fused FFN
+transaction. It requires static EP and eager attention. The A3 native
+kernel applies the V4 SwiGLU clamp only to its packed W4A8 plan.
+
+For W8A8, keep the default layered path or use grouped execution to
+respect the checkpoint clamp. To reproduce the AFD plugin's native W8A8
+math, set `AFD_W8A8_UNCLIPPED=1 AFD_FUSED_ACTIVATION=0` on both roles
+with Async CAM and either `layered` or `mega`. This fuses the first
+projection, SwiGLU and requantization without clipping. Recheck accuracy
+before using this mode. Mega requires `AFD_SUBMIT_BATCH_SIZE=1`.
 
 ### Synchronous CAMP2P
 
@@ -563,6 +570,10 @@ with `--graph` and once without.
 ASCEND_RT_VISIBLE_DEVICES=6,7,8 torchrun --nproc-per-node 3 --master-port 29650 \
   test/manual/npu/afd/test_transport.py --model-path "$MODEL_PATH" --graph
 ```
+
+For the native W8A8 Pull vs Push comparison, use W8A8 weights and add
+`--expert-quant w8a8`. Run `test_experts.py --model-path "$MODEL_PATH"
+--w8a8-unclipped` separately to compare against CPU arithmetic.
 
 To compare CAMP2P against Push, use the same command with `--camp2p`
 and set `--expert-quant` to `w8a8` or `w4a8`. The W8A8 test uses 32

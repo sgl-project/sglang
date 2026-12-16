@@ -24,6 +24,8 @@ class AFDConfig:
     transport: str = "async"
     # V4 only. V2 and V4.1 have their own fixed router placement.
     v4_route_on_ffn: bool = False
+    # Match the native A3 W8A8 fused FFN, which ignores the V4 clamp.
+    w8a8_unclipped: bool = False
 
     @classmethod
     def parse(cls, raw):
@@ -60,11 +62,24 @@ class AFDConfig:
             raise ValueError("BF16 experts require grouped CAMP2P without draft layers")
         if self.expert_quant == "w4a8" and self.executor == "grouped":
             raise ValueError("Packed W4A8 requires layered or mega")
-        if self.executor == "mega" and (
-            self.expert_quant != "w4a8" or self.elastic_dir
+        if type(self.w8a8_unclipped) is not bool:
+            raise TypeError("w8a8_unclipped must be a boolean")
+        if self.w8a8_unclipped and (
+            self.expert_quant != "w8a8"
+            or self.transport != "async"
+            or self.executor == "grouped"
+            or self.fused_activation
         ):
-            # The pinned A3 fused kernel only clips packed INT4 activations.
-            raise ValueError("Mega requires a static W4A8 pool")
+            raise ValueError(
+                "Unclipped W8A8 needs Async CAM layered or mega without fused_activation"
+            )
+        if self.executor == "mega" and (
+            self.elastic_dir
+            or (self.expert_quant != "w4a8" and not self.w8a8_unclipped)
+        ):
+            raise ValueError(
+                "Mega requires a static W4A8 or explicitly unclipped W8A8 pool"
+            )
         if type(self.graph) is not bool:
             raise TypeError("graph must be a boolean")
         if type(self.fused_activation) is not bool:

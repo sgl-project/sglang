@@ -343,6 +343,22 @@ class TestAFD(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Batched submission"):
                 replace(graph, **options)
 
+    def test_unclipped_w8a8(self):
+        cfg = replace(self.cfg, executor="layered", graph=True)
+        native = replace(cfg, w8a8_unclipped=True)
+        self.assertNotEqual(cfg.signature(self.shape), native.signature(self.shape))
+        self.assertEqual(
+            Shape.from_model(self.model, replace(native, executor="mega")), self.shape
+        )
+        for options in (
+            {"expert_quant": "w4a8"},
+            {"transport": "camp2p"},
+            {"executor": "grouped", "graph": False},
+            {"fused_activation": True},
+        ):
+            with self.assertRaisesRegex(ValueError, "Unclipped W8A8"):
+                replace(native, **options)
+
     def test_mega(self):
         valid = replace(self.cfg, executor="mega", expert_quant="w4a8", graph=True)
         self.assertEqual(Shape.from_model(self.model, valid), self.shape)

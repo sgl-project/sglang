@@ -41,7 +41,7 @@ class Projection:
     def __init__(self):
         self.weights, self.scales, self.bias = [], [], []
 
-    def append(self, weights, scales, compensation=None, *, down=False):
+    def append(self, weights, scales, compensation=None, *, down=False, fused_up=False):
         w = pack_projection(weights, down=down)
         if compensation is not None:
             # ModelSlim packs two adjacent outputs into each byte. The A3
@@ -53,7 +53,12 @@ class Projection:
             self.bias.append(torch.stack(compensation).npu())
             return
         self.weights.append(w)
-        self.scales.append(torch.stack(scales).bfloat16().npu())
+        scale = torch.stack(scales).bfloat16()
+        if fused_up:
+            # Native W8A8 takes BF16 model scales widened to FP32 and no W13 bias.
+            self.scales.append(scale.float().npu())
+            return
+        self.scales.append(scale.npu())
         if not self.bias:
             self.zero = torch.zeros_like(self.scales[0], dtype=torch.int32)
         self.bias.append(self.zero)
@@ -99,6 +104,7 @@ class ExpertBank:
         self.layered = cfg.executor == "layered"
         self.elastic = bool(cfg.elastic_dir)
         self.int4 = cfg.expert_quant == "w4a8"
+        self.unclipped = cfg.w8a8_unclipped
         self.up = Projection()
         self.down = Projection()
         self.gates = []
@@ -211,7 +217,7 @@ class ExpertBank:
                 for tensors in (w13, s13, w2, s2, b13, b2):
                     if tensors and len(tensors) < n:
                         tensors.extend([tensors[-1]] * (n - len(tensors)))
-                self.up.append(w13, s13, b13 or None)
+                self.up.append(w13, s13, b13 or None, fused_up=self.unclipped)
                 self.down.append(w2, s2, b2 or None, down=True)
                 torch.npu.synchronize()
                 if progress is not None:
@@ -268,7 +274,7 @@ class ExpertBank:
                 layer = 0
         if isinstance(layer, int) and not 0 <= layer < len(self.up.weights):
             raise ValueError("Invalid remote layer index")
-        if self.int4:
+        if self.int4 or self.unclipped:
             act, next_scale = torch.ops.afd_ascend.gmm_swiglu_quant_v2_layered(
                 x,
                 self.up.weights,
@@ -280,7 +286,7 @@ class ExpertBank:
                 dequant_mode=0,
                 quant_mode=0,
                 group_list_type=1,
-                swiglu_limit=self.shape.limit,
+                swiglu_limit=0.0 if self.unclipped else self.shape.limit,
             )
             return self.down(act, next_scale, counts, layer)
         h = self.up(x, scale, counts, layer)

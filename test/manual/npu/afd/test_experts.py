@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--expert-quant", choices=("w4a8", "w8a8"), default="w8a8")
     parser.add_argument("--experts-per-shard", type=int, default=32)
     parser.add_argument("--fused-activation", action="store_true")
+    parser.add_argument("--w8a8-unclipped", action="store_true")
     parser.add_argument(
         "--check-ffn-router", action="store_true", help="V4 or V4.1 CAMP2P"
     )
@@ -39,6 +40,7 @@ def main():
         == "deepseek_v4",
         expert_quant=args.expert_quant,
         fused_activation=args.fused_activation,
+        w8a8_unclipped=args.w8a8_unclipped,
     )
     n = args.experts_per_shard
     assert n >= 4
@@ -73,7 +75,10 @@ def main():
         else:
             wscale = wscale.bfloat16().float()
         accum = F.linear(x.float(), weight.float())
-        return (accum * wscale * scale[:, None]).bfloat16().float()
+        value = accum * wscale * scale[:, None]
+        if args.w8a8_unclipped and proj != 2:
+            return value
+        return value.bfloat16().float()
 
     if shape.hash_layers:
         # A replay must re-read live token IDs even when activations and
@@ -138,14 +143,16 @@ def main():
             gate, up = [linear(layer, expert, p, x[rows], scale[rows]) for p in (1, 3)]
             limit = shape.limit
             clipped += ((gate > limit) | (up.abs() > limit)).sum().item()
-            y = F.silu(gate.clamp(max=limit)) * up.clamp(-limit, limit)
+            if not args.w8a8_unclipped:
+                gate, up = gate.clamp(max=limit), up.clamp(-limit, limit)
+            y = F.silu(gate) * up
             scales = y.abs().amax(-1).clamp_min(1e-28) / 127
             yq = torch.floor(y / scales[:, None] + 0.5).clamp(-128, 127).to(torch.int8)
             reference.append(linear(layer, expert, 2, yq, scales))
         assert clipped > 0
         ref = torch.cat(reference)
         outputs = []
-        for layered in (True,) if bank.int4 else (False, True):
+        for layered in (True,) if bank.int4 or args.w8a8_unclipped else (False, True):
             bank.layered = layered
             out = (
                 bank(x.npu(), scale.npu(), counts.npu(), info.npu())[:start]
