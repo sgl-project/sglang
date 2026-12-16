@@ -144,6 +144,19 @@ class TestEnvField(unittest.TestCase):
                 ):
                     field.get()
 
+    def test_int_choice_rejects_values_outside_its_choices(self):
+        field = envs.SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS
+        for value in (0, 8, 16):
+            with self.subTest(value=value), field.override(value):
+                self.assertEqual(field.get(), value)
+                validate_env_values()
+        for value in (3, 32, -1):
+            with self.subTest(value=value), field.override(value):
+                with self.assertRaisesRegex(
+                    ValueError, f"Invalid value for {field.name}: .*not one of"
+                ):
+                    validate_env_values()
+
     def test_empty_value_reads_as_unset_except_for_strings(self):
         for field in (
             envs.SGLANG_TEST_RETRACT,

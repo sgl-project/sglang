@@ -114,8 +114,11 @@ _last_plan = None
 def _forward_plan(seqused_k, segments, window):
     """``verify_plan``, reused while the same lengths are passed. The capture state is part of the key (a plan built
     outside a capture would leave the planning kernel out of the graph); the lengths stay referenced so their
-    address cannot be reused under a kept plan."""
+    address cannot be reused under a kept plan. Inference tensors have no version counter to tell an in-place
+    update of the lengths, so they are planned on every call."""
     global _last_plan
+    if seqused_k.is_inference():
+        return verify_plan(seqused_k, segments, window)
     key = (
         seqused_k.data_ptr(),
         seqused_k._version,

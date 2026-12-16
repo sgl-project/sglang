@@ -203,6 +203,18 @@ class EnvInt(EnvField):
             raise ValueError(f'"{value}" is not a valid integer value')
 
 
+class EnvIntChoice(EnvInt):
+    def __init__(self, default: int, choices: tuple[int, ...]):
+        super().__init__(default)
+        self.choices = choices
+
+    def parse(self, value: str) -> int:
+        parsed = super().parse(value)
+        if parsed not in self.choices:
+            raise ValueError(f'"{value}" is not one of {self.choices}')
+        return parsed
+
+
 class _DeprecatedEnvFallback:
     """Mixin for EnvField subclasses: if the canonical env var is not set,
     check *deprecated_name* and emit a FutureWarning before reading it.
@@ -2708,8 +2720,9 @@ class Envs:
     # body; only the head and tail chunks keep the masks. Same values.
     SGLANG_ROCM_MUSE_VERIFY_SWA_INTERIOR = EnvBool(False)
     # Verify / decode widths (up to 512 rows): launch the fused norm-residual kernel with this many warps instead of
-    # the shape table's; 0 keeps the table. Only the reduction order changes.
-    SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS = EnvInt(0)
+    # the shape table's; 0 keeps the table. Only the reduction order changes. A power of two up to 16 (a wave64
+    # workgroup holds 1024 threads).
+    SGLANG_ROCM_MUSE_NORM_RESIDUAL_WARPS = EnvIntChoice(0, (0, 1, 2, 4, 8, 16))
     # Decode / verify batches of ..._MIN_ROWS to ..._MAX_ROWS rows (capped at 32; MAX 0 = off): the BF16 QKV + gate
     # projection of the fused QK-norm / RoPE / cache path and the MoE unpooler (fused into the FFN-boundary
     # norm-residual kernel, as at <= 16 rows) run on the weight-streaming GEMM (stream_small_m_gemm). Same BF16
