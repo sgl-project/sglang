@@ -135,7 +135,9 @@ def _pre_permute_standard_contig(
         scale_tma_aligned=ue8m0,
         scale_ue8m0=ue8m0,
     )
-    dispose_tensor(hidden_states)
+    # Preserve the input when a shared expert or its gate may still use it.
+    if runner_config.inplace:
+        dispose_tensor(hidden_states)
 
     # ep_scatter fills expert slots in blocks of 128; size from a static upper
     # bound and accumulate counts on-device to avoid a GPU->CPU sync.
