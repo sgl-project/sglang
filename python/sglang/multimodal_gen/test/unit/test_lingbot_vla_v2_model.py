@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -144,7 +145,11 @@ def tiny_policy(reference_checkpoint, request):
 
 
 def test_loads_original_shards_at_release_precision(reference_checkpoint, tiny_policy):
-    _, policy, _ = reference_checkpoint
+    _, policy, config = reference_checkpoint
+    assert all(
+        layer.mlp.expert_config is config["expert"]
+        for layer in tiny_policy.action_model.layers
+    )
     dtype = next(tiny_policy.parameters()).dtype
     # The official strict CPU load copies raw FP32 into the Qwen modules' BF16
     # parameters, including when the final model runs in FP32.
@@ -203,19 +208,31 @@ def test_rejects_incomplete_and_incompatible_shards(tmp_path, bad_input, error):
         _load_weights(model, tmp_path)
 
 
-@pytest.mark.parametrize("arch", [(7, 5), (8, 0), (8, 9), (9, 0), (10, 0), (12, 0)])
-def test_base_loader_selects_cuda_experts_and_graph(tmp_path, monkeypatch, arch):
+@pytest.mark.parametrize("robotwin", [False, True])
+@pytest.mark.parametrize(
+    "arch", [None, (7, 5), (8, 0), (8, 9), (9, 0), (10, 0), (12, 0)]
+)
+def test_loader_selects_cuda_experts_and_graph(tmp_path, monkeypatch, arch, robotwin):
     # An empty module exercises the CUDA loader settings on CPU-only machines.
     model = nn.Module()
     model.action_graph = None
+    if robotwin:
+        monkeypatch.setattr(
+            lingbot_vla_v2_policy, "_release_path", lambda *_: (tmp_path, tmp_path)
+        )
+        monkeypatch.setattr(
+            lingbot_vla_v2_policy, "_expert_config", lambda _: ExpertConfig()
+        )
 
     def initialize(cls, kwargs, dtype, device):
         expert = kwargs["expert"]
-        assert expert.release_cuda_experts == (arch >= (8, 0))
-        assert expert.release_cuda_norm
-        assert select_kernel("diffusion.lingbot_vla_rmsnorm").is_available(
-            PlatformInfo("cuda", *arch)
-        )
+        assert expert.release_cuda_experts == (arch is not None and arch >= (8, 0))
+        assert expert.release_cuda_norm == (arch is not None and not robotwin)
+        assert expert.is_robotwin == robotwin
+        if arch is not None:
+            assert select_kernel("diffusion.lingbot_vla_rmsnorm").is_available(
+                PlatformInfo("cuda", *arch)
+            )
         return model
 
     monkeypatch.setattr(lingbot_vla_v2_policy, "initialize_model", initialize)
@@ -231,11 +248,13 @@ def test_base_loader_selects_cuda_experts_and_graph(tmp_path, monkeypatch, arch)
         lingbot_vla_v2_policy.LingbotVlaV2Policy.from_pretrained(
             str(tmp_path),
             revision=None,
-            device="cuda",
-            inputs_normalized=True,
+            device="cuda" if arch is not None else "cpu",
+            inputs_normalized=not robotwin,
             enable_action_cuda_graph=True,
         )
-        assert (model.action_graph is not None) == (arch >= (8, 0))
+        assert (model.action_graph is not None) == (
+            arch is not None and (robotwin or arch >= (8, 0))
+        )
         assert cudnn.allow_tf32
         assert matmul.allow_tf32
     finally:
@@ -332,12 +351,18 @@ def test_image_pad_in_prompt_is_a_language_token(tiny_policy, observation):
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("batched", [False, True])
-def test_moe_correction_selects_experts_without_changing_weights(batched):
+@pytest.mark.parametrize("robotwin", [False, True])
+def test_moe_correction_selects_experts_without_changing_weights(robotwin, monkeypatch):
     block = RoutedMLP(
-        ExpertConfig(width=3, experts=4, top_k=2, expert_size=4, shared_size=3)
+        ExpertConfig(
+            width=3,
+            experts=4,
+            top_k=2,
+            expert_size=4,
+            shared_size=3,
+            is_robotwin=robotwin,
+        )
     )
-    block.use_batched_experts = batched
     rng = torch.Generator().manual_seed(44)
     with torch.no_grad():
         for parameter in block.parameters():
@@ -363,6 +388,10 @@ def test_moe_correction_selects_experts_without_changing_weights(batched):
         torch.nn.functional.silu(shared.gate_proj(x)) * shared.up_proj(x)
     )
     torch.testing.assert_close(block(x), target)
+    if robotwin:
+        # Exercise the CUDA reference with CPU FP32 tensors.
+        monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+        torch.testing.assert_close(block(x), target)
 
 
 @torch.no_grad()
@@ -400,6 +429,56 @@ def test_portable_experts_weight_before_down_and_round_after_route_sum():
     torch.testing.assert_close(result, torch.tensor([[3.0, 1.0]]), rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("robotwin", "available"),
+    [
+        (False, (True, True)),
+        (True, (True, True)),
+        (True, (False, False)),
+        (True, (True, False)),
+    ],
+)
+def test_quality_selects_experts_and_graph_per_request(
+    tiny_policy, observation, monkeypatch, robotwin, available
+):
+    from sglang.kernels.ops import diffusion
+
+    # Simulate grouped GEMM on CPU and verify the fallback stays portable.
+    grouped = Mock(side_effect=lambda x, *_: torch.zeros_like(x))
+    portable = Mock(side_effect=lambda x, *_: torch.zeros_like(x))
+    monkeypatch.setitem(diffusion.__dict__, "lingbot_vla_routed_experts", grouped)
+    monkeypatch.setattr(RoutedMLP, "_selected_experts", portable)
+    for layer, enabled in zip(tiny_policy.action_model.layers, available, strict=True):
+        layer.mlp.expert_config = replace(
+            layer.mlp.expert_config, release_cuda_experts=enabled, is_robotwin=robotwin
+        )
+    prefix_forward = Mock(wraps=tiny_policy.prefix_model.forward)
+    monkeypatch.setattr(tiny_policy.prefix_model, "forward", prefix_forward)
+    graph = tiny_policy.action_graph = Mock()
+    graph.run.side_effect = lambda fn, inputs, *, key: fn(*inputs)
+    for quality in ("exact", "high", "lossless", "extra-high"):
+        canonical = "lossless" if quality == "extra-high" else quality
+        expected = 0 if robotwin and quality != "high" else sum(available)
+        prefix_forward.reset_mock()
+        grouped.reset_mock()
+        portable.reset_mock()
+        tiny_policy.predict(
+            observation, noise=None, seed=41, num_steps=10, quality=quality
+        )
+        assert grouped.call_count == 10 * expected
+        assert portable.call_count == 10 * (len(available) - expected)
+        assert graph.run.call_args.kwargs["key"] == canonical
+        grouped.reset_mock()
+        tiny_policy.predict_grouped(
+            [observation] * 2, [None] * 2, [41, 42], 1, quality=quality
+        )
+        assert grouped.call_count == expected
+        assert [call.kwargs["quality"] for call in prefix_forward.call_args_list] == [
+            canonical,
+            canonical,
+        ]
+
+
 def test_request_bypasses_ten_step_graph(tiny_policy, observation):
     args = {"noise": None, "num_steps": 10, "seed": 17}
     expected = tiny_policy.predict(observation, **args)
@@ -417,8 +496,9 @@ def test_action_graph_refreshes_inputs_and_preserves_previous_result(
 
     model = tiny_policy.cuda()
     model.device = torch.device("cuda")
+    expert = replace(model.action_model.layers[0].mlp.expert_config, is_robotwin=True)
     for layer in model.action_model.layers:
-        layer.mlp.use_batched_experts = True
+        layer.mlp.expert_config = expert
     changed = {key: value.clone() for key, value in observation.items()}
     changed["images"].neg_()
     changed["lang_tokens"][0, 0] += 1
