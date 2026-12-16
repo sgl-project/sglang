@@ -1006,6 +1006,18 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
         if self.indexer_kv_store_int8:
             self.index_k_store_dtype = torch.int8
             self.index_k_scale_dtype = torch.float16
+        elif (
+            indexer_quant_mode
+            in (QUANT_MODE_TOKEN_FP8, QUANT_MODE_MXFP8, QUANT_MODE_MXFP4)
+            and not (kv_capability is not None and kv_capability.indexer_quant)
+        ):
+            # An explicit v2 recipe over a non-quantized main store (BF16):
+            # the main KV keeps its own layout while the indexer cache is
+            # quantized -- fp8 keys, FP32 scale for mode 1, E8M0 scales for
+            # modes 3/5 (allocated in _create_buffers).
+            self.indexer_quant = True
+            self.index_k_store_dtype = torch.float8_e4m3fn
+            self.index_k_scale_dtype = torch.float32
         else:
             index_k_dtype = (
                 dtype if kv_capability is None else kv_capability.indexer_kv_dtype
@@ -1169,17 +1181,27 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
             self.index_k_buffer = None
             if self.index_head_dim is not None:
                 # The quantized-indexer cache exists on top of the INT8 DSA
-                # packed store (mode 0) or of the FP8 DSA packed store (v2
-                # recipes); without either, the DSA indexer runs the legacy
-                # bf16 lightning-indexer path. The INT8 recipe is set first:
-                # the A2 INT8 record is also a c8 packed store, so the
-                # dsa_kv_cache_store_fp8 flag alone cannot distinguish it.
+                # packed store (mode 0), of the FP8 DSA packed store (v2
+                # recipes), or, via an explicit --indexer-kv-cache-dtype, on
+                # top of a BF16 main store (v2 recipes); with none of those,
+                # the DSA indexer runs the legacy bf16 lightning-indexer
+                # path. The INT8 recipe is set first: the A2 INT8 record is
+                # also a c8 packed store, so the dsa_kv_cache_store_fp8 flag
+                # alone cannot distinguish it.
                 if self.indexer_kv_store_int8:
                     # Per-token INT8 keys + FP16 scales, read by the v1
                     # npu_quant_lightning_indexer.
                     mode = QUANT_MODE_TOKEN_INT8
                     self.indexer_quant_mode = mode
-                elif self.dsa_kv_cache_store_fp8 and self.num_indexer_layers > 0:
+                elif (
+                    self.dsa_kv_cache_store_fp8
+                    or self._requested_indexer_quant_mode
+                    in (
+                        QUANT_MODE_TOKEN_FP8,
+                        QUANT_MODE_MXFP8,
+                        QUANT_MODE_MXFP4,
+                    )
+                ) and self.num_indexer_layers > 0:
                     mode = (
                         self._requested_indexer_quant_mode
                         if self._requested_indexer_quant_mode is not None

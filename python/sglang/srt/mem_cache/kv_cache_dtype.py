@@ -246,10 +246,11 @@ def resolve_indexer_quant_mode(
     other main dtype leaves the quantized indexer disabled (the DSA indexer
     then runs the legacy bf16 lightning-indexer path).
 
-    Explicit recipes are exclusive with the main KV storage: "int8" requires
-    a non-FP8 main KV cache (the FP8 main cache already stores the indexer
-    quantized); "fp8_e4m3" / "mxfp8" / "fp4_e2m1" require the FP8 main KV
-    cache, where the v2 quantized-indexer storage lives.
+    Explicit recipes: "int8" requires a non-FP8 main KV cache (the FP8 main
+    cache already stores the indexer quantized). "fp8_e4m3" / "mxfp8" /
+    "fp4_e2m1" (quant_lightning_indexer v2) pair with the FP8 main KV cache
+    and may also be requested over a BF16 main cache, where only the indexer
+    cache is quantized (arch35 only; checked at argument-resolution time).
     """
     if indexer_kv_cache_dtype is None:
         if main_kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
@@ -264,20 +265,18 @@ def resolve_indexer_quant_mode(
         torch.float8_e4m3fn,
         torch.float8_e4m3fnuz,
     )
-    if quant_mode == QUANT_MODE_TOKEN_INT8:
-        if is_fp8_main:
-            raise ValueError(
-                f"--indexer-kv-cache-dtype={indexer_kv_cache_dtype} requires a "
-                "non-FP8 main KV cache (--kv-cache-dtype auto, bf16 or int8): "
-                "the FP8 main cache already stores the indexer quantized. "
-                f"Got main KV cache dtype {main_kv_cache_dtype}."
-            )
-    elif not is_fp8_main:
+    if quant_mode == QUANT_MODE_TOKEN_INT8 and is_fp8_main:
         raise ValueError(
-            f"--indexer-kv-cache-dtype={indexer_kv_cache_dtype} requires the "
-            "FP8 DSA packed main cache (--kv-cache-dtype=fp8_e4m3); got main "
-            f"KV cache dtype {main_kv_cache_dtype}."
+            f"--indexer-kv-cache-dtype={indexer_kv_cache_dtype} requires a "
+            "non-FP8 main KV cache (--kv-cache-dtype auto, bf16 or int8): "
+            "the FP8 main cache already stores the indexer quantized. "
+            f"Got main KV cache dtype {main_kv_cache_dtype}."
         )
+    # The v2 recipes (fp8_e4m3 / mxfp8 / fp4_e2m1) run on the arch35
+    # quant_lightning_indexer kernels; over a BF16 main store they quantize
+    # the indexer cache independently of the main KV. The arch35 requirement
+    # is enforced at argument-resolution time
+    # (handle_indexer_kv_cache_compatibility).
     if quant_mode == QUANT_MODE_MXFP4 and not hasattr(torch, "float4_e2m1fn_x2"):
         raise ValueError(
             "--indexer-kv-cache-dtype=fp4_e2m1 requires "

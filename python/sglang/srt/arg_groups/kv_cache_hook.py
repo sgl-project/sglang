@@ -17,7 +17,13 @@ from sglang.srt.arg_groups.overrides import declare_resolution, resolution_resul
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE,
+    QUANT_MODE_MXFP4,
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_FP8,
+    mxfp8_kv_via_bf16,
+)
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
@@ -469,6 +475,24 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
             "--indexer-kv-cache-dtype is only supported on Ascend NPU "
             "(the quantized lightning indexer is a CANN op)."
         )
+
+    # The v2 quant_lightning_indexer recipes exist only in the arch35 CANN
+    # ops-transformer bundle; refuse them on other NPUs, where the pool
+    # would build v2 buffers no kernel can read.
+    if _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE.get(cfg.indexer_kv_cache_dtype) in (
+        QUANT_MODE_TOKEN_FP8,
+        QUANT_MODE_MXFP8,
+        QUANT_MODE_MXFP4,
+    ):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if not is_npu_arch35():
+            raise ValueError(
+                f"--indexer-kv-cache-dtype={cfg.indexer_kv_cache_dtype} "
+                "(quant_lightning_indexer v2) requires an Ascend arch35 NPU "
+                "(950/A5); the CANN ops-transformer kernels are unavailable "
+                "on this device."
+            )
 
     if getattr(model_config_of(server_args), "index_head_dim", None) is None:
         raise ValueError(
