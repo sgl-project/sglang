@@ -33,6 +33,7 @@
 import concurrent.futures
 import logging
 import re
+from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple
 
 import torch
@@ -110,6 +111,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_stream,
 )
@@ -791,6 +793,15 @@ class LongcatFlashModel(nn.Module):
             )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.layers_to_capture = []
+        self.vendor_bf16_verify = False
+        if _is_npu and getattr(config, "longcat_vendor_bf16_verify", False):
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            self.vendor_bf16_verify = (
+                is_npu_arch35()
+                and get_parallel().attn_tp_size == 1
+                and get_parallel().attn_dcp_size == 1
+            )
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
@@ -821,20 +832,35 @@ class LongcatFlashModel(nn.Module):
 
         aux_hidden_states = []
         topk_indices = None
-        for i in range(total_num_layers):
-            if i in self.layers_to_capture:
-                aux_hidden_states.append(
-                    residual_batch.snapshot(hidden_states, forward_batch)
-                )
-            with get_global_expert_distribution_recorder().with_current_layer(i):
-                layer = self.layers[i]
-                hidden_states, topk_indices = layer(
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    zero_allocator,
-                    topk_indices,
-                )
+        indexer_scope = nullcontext()
+        if (
+            self.vendor_bf16_verify
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.ragged_verify_layout is None
+            and forward_batch.spec_info.draft_token_num == 4
+        ):
+            from sglang.srt.hardware_backend.npu.attention.longcat_indexer import (
+                LongCatVerifyIndexer,
+            )
+
+            indexer_scope = get_forward().scoped(
+                longcat_verify_indexer=LongCatVerifyIndexer()
+            )
+        with indexer_scope:
+            for i in range(total_num_layers):
+                if i in self.layers_to_capture:
+                    aux_hidden_states.append(
+                        residual_batch.snapshot(hidden_states, forward_batch)
+                    )
+                with get_global_expert_distribution_recorder().with_current_layer(i):
+                    layer = self.layers[i]
+                    hidden_states, topk_indices = layer(
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        zero_allocator,
+                        topk_indices,
+                    )
 
         hidden_states = residual_batch.final_norm(
             hidden_states, forward_batch, self.norm, skip_empty=True

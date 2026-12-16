@@ -23,7 +23,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import is_npu, print_info_once
 
 if is_npu():
@@ -295,6 +295,23 @@ class DSANPUIndexerMixin:
                 dtype=torch.int32,
                 device=query.device,
             )
+
+        indexer = get_forward().longcat_verify_indexer
+        if indexer is not None and (
+            self.index_topk,
+            self.num_init_tokens,
+            self.num_local_tokens,
+        ) == (2048, 16, 1024):
+            indices = indexer(
+                query,
+                key,
+                weights,
+                actual_seq_lengths_q,
+                actual_seq_lengths_kv,
+                block_table,
+            )
+            if indices is not None:
+                return indices
 
         # Unlike torch_npu's indexer, the LSA operator takes leading-zero
         # INT64 cumulative lengths for BOTH Q and KV. KV includes cached tokens.

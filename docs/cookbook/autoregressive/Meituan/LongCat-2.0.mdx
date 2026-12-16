@@ -82,6 +82,28 @@ To use Ascend Ops with LongCat-2.0, replace `--moe-a2a-backend deepep` and any `
 
 Prefill uses AllToAllV. Decode uses the `torch_npu` MC2 dispatch and combine operators with copy experts for LongCat's identity routes. End-to-end NPU validation is pending.
 
+### Ascend 950 verification
+
+Use CANN 9.2.0 and a build of `sgl-kernel-npu` with `indexer.longcat_restore_windows`. To opt in to native BF16 Lightning Indexer V2 for target verification, add the following flags to a NEXTN launch using local attention heads.
+
+```bash
+--speculative-eagle-topk 1 \
+--speculative-num-steps 3 \
+--speculative-num-draft-tokens 4 \
+--json-model-override-args '{"longcat_vendor_bf16_verify":true}'
+```
+
+The V2 path uses four queries per request, 32 BF16 heads of dimension 128, and 128-token KV pages. It retrieves 1024 history candidates and restores 16 initial positions, 1024 local positions and up to 1008 history positions. Other layouts and forward modes keep the MLP indexer. BF16 reductions can change history membership and the predicted token. Check accuracy before enabling this option for serving.
+
+Optional model overrides can be combined in the same JSON object.
+
+- `parallel_moe_decode` overlaps the routed MoE and dense branches.
+- `longcat_npu_prepack_weights` packs block-FP8 weights during loading. Add `longcat_npu_down_proj_nz` for NZ down projections. Use `SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8=1` for MXFP8.
+- `longcat_npu_fuse_ffn_mxfp8` fuses quantization into the dense FFN with `--moe-dense-tp-size 1`. For sharded dense layers, use `longcat_shard_swiglu_mxfp8` alone to quantize SwiGLU outputs within each aligned TP shard.
+- `longcat_npu_fuse_mla_mxfp8` requires local attention and `SGLANG_NPU_USE_MLAPO=1`. Add `longcat_overlap_indexer` with `SGLANG_NPU_USE_MULTI_STREAM=1` to overlap MLAProlog and indexing.
+- `longcat_npu_direct_draft_chain` skips top-1 tree selection. `longcat_npu_fused_draft_inputs` stages small, unpadded top-1 batches in one launch.
+
+
 ## Playground
 
 The Playground is where you experiment with **SGLang features beyond the verified matrix**. The Deploy panel above only emits combinations the SGLang team has signed off on; the Playground lets you turn on additional knobs on top of whichever cell the Deploy panel is currently showing.
