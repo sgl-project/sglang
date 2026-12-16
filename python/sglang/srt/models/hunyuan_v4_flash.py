@@ -208,7 +208,9 @@ class _RowLayout:
         self.metadata = metadata
         self.num_rows = num_rows
         self._ragged_offsets: Optional[torch.Tensor] = None
-        self.window_indices: dict[tuple[int, int, int, int], torch.Tensor] = {}
+        self.window_indices: dict[
+            tuple[int, int, int, bool], tuple[torch.Tensor, torch.Tensor]
+        ] = {}
 
     @property
     def max_tokens(self) -> int:
@@ -276,22 +278,21 @@ class FlashWindowIndexer(nn.Module):
         layout = _row_layout(forward_batch, metadata, num_rows)
         pages = metadata.get_page_table_64()
         offsets = _ragged_offsets(layout)
-        key = (
+        # Views can share a storage address but differ in width or stride.
+        # Keep each view alive so its identity stays unique within the pass.
+        key = (self.window, self.index_topk, id(pages), offsets is not None)
+        cached = layout.window_indices.get(key)
+        if cached is not None:
+            return cached[1]
+        indices = indexpool_kernels.window_indices(
+            layout.positions,
+            pages,
+            layout.row_to_batch,
+            offsets,
             self.window,
             self.index_topk,
-            pages.data_ptr(),
-            0 if offsets is None else offsets.data_ptr(),
         )
-        indices = layout.window_indices.get(key)
-        if indices is None:
-            indices = layout.window_indices[key] = indexpool_kernels.window_indices(
-                layout.positions,
-                pages,
-                layout.row_to_batch,
-                offsets,
-                self.window,
-                self.index_topk,
-            )
+        layout.window_indices[key] = (pages, indices)
         return indices
 
 

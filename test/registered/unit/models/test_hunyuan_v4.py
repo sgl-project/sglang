@@ -61,9 +61,7 @@ def test_flash_window_indexer_shares_per_pass_indices_and_ragged_offsets(monkeyp
             get_page_table_64=lambda: current_pages["table"],
         )
 
-    backend = SimpleNamespace(
-        get_indexer_metadata=lambda layer_id, fb: make_metadata()
-    )
+    backend = SimpleNamespace(get_indexer_metadata=lambda layer_id, fb: make_metadata())
     monkeypatch.setattr(hunyuan_v4_flash, "get_attn_backend", lambda: backend)
     calls = []
 
@@ -102,6 +100,46 @@ def test_flash_window_indexer_shares_per_pass_indices_and_ragged_offsets(monkeyp
     out_2 = indexer_1(None, q_lora, None, forward_batch, layer_id=2)
     assert out_2 is not out_0
     assert len(calls) == 2
+
+
+def test_flash_window_indexer_distinguishes_page_views_at_same_address(monkeypatch):
+    wide = torch.arange(8, dtype=torch.int32).view(2, 4)
+    narrow = wide[:, :2]
+    assert narrow.data_ptr() == wide.data_ptr()
+    pages_by_layer = (narrow, wide)
+    lengths = torch.tensor([193, 193], dtype=torch.int32)
+    attn_metadata = object()
+
+    def get_indexer_metadata(layer_id, _batch):
+        return SimpleNamespace(
+            attn_metadata=attn_metadata,
+            topk_transform_method=TopkTransformMethod.PAGED,
+            get_seqlens_int32=lambda: lengths,
+            get_page_table_64=lambda: pages_by_layer[layer_id],
+        )
+
+    backend = SimpleNamespace(get_indexer_metadata=get_indexer_metadata)
+    monkeypatch.setattr(hunyuan_v4_flash, "get_attn_backend", lambda: backend)
+
+    def one_token_window(positions, pages, row_to_batch, offsets, window, topk):
+        col = (positions // 64).clamp_max(pages.size(1) - 1)
+        return (pages[row_to_batch, col] * 64 + positions % 64).int().unsqueeze(1)
+
+    monkeypatch.setattr(
+        hunyuan_v4_flash.indexpool_kernels, "window_indices", one_token_window
+    )
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.DECODE,
+        seq_lens=lengths,
+        seq_lens_cpu=None,
+        hy4f_layouts={},
+    )
+    indexer = hunyuan_v4_flash.FlashWindowIndexer(window=1, index_topk=1)
+    q_lora = torch.empty(2, 1)
+
+    for layer_id, expected in enumerate(([64, 320], [192, 448])):
+        indices = indexer(None, q_lora, None, batch, layer_id=layer_id)
+        assert indices.squeeze(1).tolist() == expected
 
 
 if __name__ == "__main__":
