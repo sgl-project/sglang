@@ -11,8 +11,13 @@ logger = logging.getLogger(__name__)
 
 @functools.lru_cache(maxsize=1)
 def is_unified_kv_triton() -> bool:
-    # unified_kv_triton is only implemented on HIP (ROCm)
-    return is_hip() and envs.SGLANG_HACK_FLASHMLA_BACKEND.get() == "unified_kv_triton"
+    # Derived from the resolved decode backend (not the raw env value), so the KV pool,
+    # the cache writers and the decode kernel agree on the unified layout under "auto".
+    if not is_hip():
+        return False
+    from sglang.srt.layers.attention.hip_flash_mla import resolve_hip_flashmla_backend
+
+    return resolve_hip_flashmla_backend() == "unified_kv_triton"
 
 
 @functools.lru_cache(maxsize=1)
