@@ -36,6 +36,22 @@ from sglang.srt.runtime_context import get_context, get_exec, get_parallel  # no
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+class _FakeModelRunner:
+    def __init__(self) -> None:
+        self.device = "cuda"
+        self.dtype = torch.bfloat16
+        self.is_draft_worker = False
+        self.model = SimpleNamespace()
+        self.model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(), quantization=None
+        )
+        self.spec_algorithm = Mock()
+        self.spec_algorithm.is_speculative.return_value = False
+
+    _elastic_cuda_graph_enabled = ModelRunner._elastic_cuda_graph_enabled
+    _joiner_ready_is_deferred = ModelRunner._joiner_ready_is_deferred
+
+
 class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
     def setUp(self):
         super().setUp()
@@ -61,16 +77,7 @@ class TestElasticEpJoinerFlashInferAutotune(CustomTestCase):
                 is_ep_offset_joiner=True,
             )
         )
-        self.mr = ModelRunner.__new__(ModelRunner)
-        self.mr.device = "cuda"
-        self.mr.dtype = torch.bfloat16
-        self.mr.is_draft_worker = False
-        self.mr.model = SimpleNamespace()
-        self.mr.model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(), quantization=None
-        )
-        self.mr.spec_algorithm = Mock()
-        self.mr.spec_algorithm.is_speculative.return_value = False
+        self.mr = _FakeModelRunner()
 
         self.kernels = self.enterContext(
             patch.object(
