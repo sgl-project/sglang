@@ -75,9 +75,7 @@ class TestQwen3NextStateHandoff(CustomTestCase):
         return response.json()["output_ids"]
 
     def test_prefill_decode_state_handoff(self):
-        tokenizer = AutoTokenizer.from_pretrained(
-            self.model, trust_remote_code=True
-        )
+        tokenizer = AutoTokenizer.from_pretrained(self.model, trust_remote_code=True)
         prompt_ids = tokenizer("The capital of France is", add_special_tokens=False)[
             "input_ids"
         ]
