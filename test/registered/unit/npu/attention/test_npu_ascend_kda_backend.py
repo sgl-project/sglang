@@ -25,6 +25,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (  # no
     AscendKDAAttnBackend,
     AscendKDAHybridLinearAttnBackend,
     _AscendKDAExtendKernel,
+    scatter_final_ssm_state,
 )
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (  # noqa: E402
     HybridLinearAttnBackend,
@@ -349,6 +350,20 @@ class TestForwardTargetVerify(CustomTestCase):
             patch.object(kda_mod, "kda_target_verify", MagicMock(return_value=out)),
         )
 
+    def test_empty_verify_returns_empty_output_without_state_access(self):
+        backend = self._backend(include_intermediate=False)
+        backend.state_layer_cache = MagicMock(
+            side_effect=AssertionError("empty verify must not access state")
+        )
+        inputs = torch.empty((0, 24), dtype=torch.bfloat16)
+        result = backend._forward_target_verify(
+            _make_layer(), self._forward_batch(), inputs, torch.empty(0), torch.empty(0)
+        )
+        self.assertEqual(result.shape, (1, 0, 2, 4))
+        self.assertEqual(result.dtype, inputs.dtype)
+        self.assertEqual(result.device, inputs.device)
+        backend.state_layer_cache.assert_not_called()
+
     def test_missing_intermediate_state_raises(self):
         backend = self._backend(include_intermediate=False)
         with self.assertRaises(RuntimeError):
@@ -473,6 +488,78 @@ class TestAscendKDAExtendKernel(CustomTestCase):
         # The -1 padded row is gathered from slot 0 but never written back.
         self.assertTrue(torch.equal(ssm_states[2], torch.zeros(2, 4, 4)))
 
+    def test_single_sequence_extend_passes_none_cu_seqlens(self):
+        q = torch.randn(1, 6, 2, 4)
+        k = torch.randn(1, 6, 2, 4)
+        v = torch.randn(1, 6, 2, 4)
+        g = torch.randn(1, 6, 2, 4)
+        beta = torch.randn(1, 6, 2)
+        ssm_states = torch.zeros(4, 2, 4, 4).transpose(-1, -2)
+        final_state = torch.ones(1, 2, 4, 4)
+        outputs = [torch.zeros(1, 6, 2, 4), final_state] + [None] * 8 + [None]
+        query_start_loc = torch.tensor([0, 6], dtype=torch.int32)
+        cache_indices = torch.tensor([2], dtype=torch.int32)
+        with (
+            patch.object(kda_mod, "l2norm_fwd", MagicMock(side_effect=lambda t: t)),
+            patch.object(
+                kda_mod, "chunk_kda_fwd", MagicMock(return_value=outputs)
+            ) as fwd,
+        ):
+            _AscendKDAExtendKernel().extend(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                return_intermediate_states=False,
+            )
+        self.assertIsNone(fwd.call_args.kwargs["cu_seqlens"])
+        self.assertTrue(torch.equal(ssm_states[2], torch.ones(2, 4, 4)))
+
+
+class TestScatterFinalSSMState(CustomTestCase):
+    def test_cpu_fallback_respects_transposed_strides_and_skips_padding(self):
+        ssm_states = torch.zeros((4, 2, 5, 3), dtype=torch.bfloat16).transpose(-1, -2)
+        final_state = torch.arange(2 * 2 * 3 * 5, dtype=torch.float32).reshape(
+            2, 2, 3, 5
+        )
+        scatter_final_ssm_state(
+            ssm_states,
+            final_state,
+            torch.tensor([3, -1], dtype=torch.int64),
+        )
+        torch.testing.assert_close(ssm_states[3], final_state[0].to(torch.bfloat16))
+        self.assertTrue(torch.equal(ssm_states[0], torch.zeros_like(ssm_states[0])))
+
+    def test_npu_dispatches_triton_kernel_with_real_strides(self):
+        ssm_states = MagicMock()
+        ssm_states.device = SimpleNamespace(type="npu")
+        ssm_states.stride.return_value = (128, 32, 1, 8)
+        final_state = MagicMock()
+        final_state.numel.return_value = 2 * 4 * 128 * 128
+        final_state.shape = (2, 4, 128, 128)
+        final_state.stride.return_value = (65536, 16384, 128, 1)
+        source_indices = torch.tensor([5, -1], dtype=torch.int64)
+
+        launcher = MagicMock()
+        kernel_mock = MagicMock()
+        kernel_mock.__getitem__.return_value = launcher
+
+        with patch.object(kda_mod, "_scatter_final_ssm_state_kernel", kernel_mock):
+            scatter_final_ssm_state(ssm_states, final_state, source_indices)
+
+        kernel_mock.__getitem__.assert_called_once_with((2, 4))
+        launcher.assert_called_once()
+        args = launcher.call_args.args
+        kwargs = launcher.call_args.kwargs
+        self.assertEqual(args[3:7], (128, 32, 1, 8))
+        self.assertEqual(args[7:11], (65536, 16384, 128, 1))
+        self.assertEqual(args[11:13], (128, 128))
+        self.assertEqual(kwargs["BLOCK_K"], 128)
+
 
 class TestScatterHelpers(CustomTestCase):
     def test_scatter_tokens_to_dense(self):
@@ -553,18 +640,31 @@ class TestAscendKDAHybridLinearAttnBackend(CustomTestCase):
         self.assertEqual(self.mamba_mod.conv_state_rollback.call_args.args[3], 3)
 
     def test_track_without_snapshots_rolls_back_both(self):
+        conv_states = torch.arange(2 * 4 * 8, dtype=torch.bfloat16).reshape(2, 4, 8)
+        expected_working0 = conv_states[:, 0].clone()
+        expected_track3 = conv_states[:, 3].clone()
         backend = self._make_instance(
             supports_conv_snapshots=False,
             working=torch.tensor([0, 1]),
             track=torch.tensor([2, 3]),
         )
+        backend.linear_attn_backend.state_pool.get_speculative_mamba2_params_all_layers = (
+            lambda: SimpleNamespace(
+                conv=[conv_states],
+                temporal=torch.zeros(2, 4, 2, 4, 4),
+                intermediate_ssm=torch.zeros(2, 2, 3, 2, 4, 4),
+                intermediate_conv_window=[torch.zeros(2, 2, 3, 8)],
+            )
+        )
         backend.update_mamba_state_after_mtp_verify(
             torch.tensor([2, 1]),
             torch.tensor([2, 3]),
-            torch.tensor([1, 0]),
+            torch.tensor([1, -1]),
             model=None,
         )
         self.assertEqual(self.mamba_mod.conv_state_rollback.call_count, 2)
+        torch.testing.assert_close(conv_states[:, 2], expected_working0)
+        torch.testing.assert_close(conv_states[:, 3], expected_track3)
 
     def test_track_with_snapshots_scatters_and_moves(self):
         backend = self._make_instance(

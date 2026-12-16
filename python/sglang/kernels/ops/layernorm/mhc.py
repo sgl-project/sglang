@@ -2021,6 +2021,15 @@ def _mhc_pre_dispatch(
     return post_mix, comb_mix, layer_input, norm_weight is not None
 
 
+def _detach_for_inference(*tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
+    # CANN mHC adapters check input `.requires_grad` without `torch.is_grad_enabled()`,
+    # so `nn.Parameter` weights trigger training backward-saving outputs even under
+    # `torch.inference_mode()`. Detach only when autograd is disabled.
+    if torch.is_grad_enabled():
+        return tensors
+    return tuple(t.detach() if t.requires_grad else t for t in tensors)
+
+
 @torch._dynamo.disable
 def _mhc_post_dispatch(
     x: torch.Tensor,
@@ -2043,7 +2052,10 @@ def _mhc_post_dispatch(
     if is_npu():
         from sgl_kernel_npu.operators.hyper_conn import mhc_post as npu_mhc_post
 
-        return npu_mhc_post(residual, comb_res_mix, x, post_layer_mix.squeeze(-1))
+        residual, comb_res_mix, x, post_layer_mix = _detach_for_inference(
+            residual, comb_res_mix, x, post_layer_mix.squeeze(-1)
+        )
+        return npu_mhc_post(residual, comb_res_mix, x, post_layer_mix)
     if not _use_tilelang_mhc_post():
         return _mhc_post_torch(x, residual, post_layer_mix, comb_res_mix)
     return mhc_post(x, residual, post_layer_mix, comb_res_mix)
@@ -2083,6 +2095,9 @@ def hc_pre(
     if is_npu():
         from sgl_kernel_npu.operators.hyper_conn import mhc_pre_sinkhorn
 
+        residual_3d, fn, hc_scale, hc_base = _detach_for_inference(
+            residual_3d, fn, hc_scale, hc_base
+        )
         y, post, comb = mhc_pre_sinkhorn(
             residual_3d,
             fn,
@@ -2172,6 +2187,7 @@ def npu_hc_pre(
 
     from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
 
+    x, hc_fn, hc_scale, hc_base = _detach_for_inference(x, hc_fn, hc_scale, hc_base)
     y, post, comb = mhc_pre_dpskv4(
         x, hc_fn, hc_scale, hc_base, hc_mult, hc_sinkhorn_iters, hc_eps, rms_norm_eps
     )

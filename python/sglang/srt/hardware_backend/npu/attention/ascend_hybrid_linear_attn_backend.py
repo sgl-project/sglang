@@ -3,6 +3,7 @@ from typing import Optional, Union
 
 import torch
 import triton
+import triton.language as tl
 from sgl_kernel_npu.operators.mamba import (
     conv_state_rollback,
     move_intermediate_cache,
@@ -29,6 +30,97 @@ logger = logging.getLogger(__name__)
 # fails to compile ("ub overflow"). 192KB UB is the smallest across supported
 # SoCs; keep the tile under half of it and let H_BLOCK_SIZE absorb the rest.
 _ASCEND_UB_BYTES = 192 * 1024
+_CONV_TRACK_BLOCK_SIZE = 8192
+
+
+def _is_entry_contiguous(tensor: torch.Tensor, entry_start_dim: int) -> bool:
+    expected = 1
+    for i in range(tensor.ndim - 1, entry_start_dim - 1, -1):
+        if tensor.shape[i] != 1 and tensor.stride(i) != expected:
+            return False
+        expected *= tensor.shape[i]
+    return True
+
+
+@triton.jit
+def _copy_conv_state_if_tracked_kernel(
+    conv_states_ptr,
+    src_indices_ptr,
+    dst_indices_ptr,
+    steps_to_track_ptr,
+    layer_stride,
+    slot_stride,
+    entry_numel,
+    BLOCK_SIZE: tl.constexpr,
+):
+    req_id = tl.program_id(0)
+    layer_id = tl.program_id(1)
+
+    step_idx = tl.load(steps_to_track_ptr + req_id)
+    if step_idx < 0:
+        return
+
+    src_idx = tl.cast(tl.load(src_indices_ptr + req_id), tl.int64)
+    dst_idx = tl.cast(tl.load(dst_indices_ptr + req_id), tl.int64)
+    if src_idx < 0:
+        return
+    if dst_idx < 0:
+        return
+    if src_idx == dst_idx:
+        return
+
+    layer_stride_i64 = tl.cast(layer_stride, tl.int64)
+    slot_stride_i64 = tl.cast(slot_stride, tl.int64)
+    layer_offset = tl.cast(layer_id, tl.int64) * layer_stride_i64
+    src_base = conv_states_ptr + layer_offset + src_idx * slot_stride_i64
+    dst_base = conv_states_ptr + layer_offset + dst_idx * slot_stride_i64
+
+    for start in range(0, entry_numel, BLOCK_SIZE):
+        offsets = start + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < entry_numel
+        data = tl.load(src_base + offsets, mask=mask)
+        tl.store(dst_base + offsets, data, mask=mask)
+
+
+def copy_conv_state_if_tracked(
+    conv_states: torch.Tensor,
+    src_indices: torch.Tensor,
+    dst_indices: torch.Tensor,
+    steps_to_track: torch.Tensor,
+) -> None:
+    """Copy conv_states[:, src_indices] -> conv_states[:, dst_indices] where steps_to_track >= 0.
+
+    Uses a fused Triton kernel on NPU/CUDA so non-tracked rows (steps_to_track < 0)
+    return immediately on device without triggering aten::nonzero D2H sync or
+    full-batch Index + IndexPutV2 self-copies.
+    """
+    num_requests = steps_to_track.shape[0]
+    if num_requests == 0 or conv_states.numel() == 0:
+        return
+
+    if conv_states.device.type in ("npu", "cuda") and _is_entry_contiguous(
+        conv_states, entry_start_dim=2
+    ):
+        num_layers = conv_states.shape[0]
+        entry_numel = conv_states[0, 0].numel()
+        if num_layers == 0 or entry_numel == 0:
+            return
+        block_size = _CONV_TRACK_BLOCK_SIZE if conv_states.element_size() <= 4 else 4096
+        _copy_conv_state_if_tracked_kernel[(num_requests, num_layers)](
+            conv_states,
+            src_indices.contiguous(),
+            dst_indices.contiguous(),
+            steps_to_track.contiguous(),
+            int(conv_states.stride(0)),
+            int(conv_states.stride(1)),
+            entry_numel,
+            BLOCK_SIZE=block_size,
+        )
+        return
+
+    track_mask = steps_to_track >= 0
+    src_slots = torch.where(track_mask, src_indices, dst_indices)
+    conv_states[:, dst_indices] = conv_states[:, src_slots]
 
 
 def _mamba_scatter_h_block_size(intermediate_state_cache: torch.Tensor) -> int:
@@ -328,11 +420,14 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
                 h_block_size=h_block_size,
             )
 
-            track_mask = mamba_steps_to_track >= 0
             # Track conv state from the verify-time window before rolling back
             # the working slot; NPU does not keep per-step conv intermediates.
-            src_slots = torch.where(track_mask, dst_indices_tensor, mamba_track_indices)
-            conv_states[:, mamba_track_indices] = conv_states[:, src_slots]
+            copy_conv_state_if_tracked(
+                conv_states,
+                dst_indices_tensor,
+                mamba_track_indices,
+                mamba_steps_to_track,
+            )
 
         if dst_indices_tensor.numel() > 0:
             conv_state_rollback(
