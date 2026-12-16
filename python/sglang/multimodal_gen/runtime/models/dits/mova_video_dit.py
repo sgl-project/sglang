@@ -27,8 +27,10 @@ from sglang.multimodal_gen.runtime.layers.layernorm import (
 )
 from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
+    LinearBase,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
@@ -423,6 +425,15 @@ def initialize_mova_transformer_layers(model, config, quant_config):
         nn.SiLU(),
         ReplicatedLinear(config.dim, config.dim * 6, quant_config=quant_config),
     )
+    if current_platform.is_cpu():
+        # These layers are temporarily upcast to FP32 during denoising; casting
+        # VNNI-packed weights does not restore the ordinary linear layout.
+        for module in (model.time_embedding, model.time_projection):
+            for layer in module.modules():
+                if isinstance(layer, LinearBase) and isinstance(
+                    layer.quant_method, UnquantizedLinearMethod
+                ):
+                    layer.quant_method.use_cpu_amx = False
     model.blocks = nn.ModuleList(
         [
             DiTBlock(

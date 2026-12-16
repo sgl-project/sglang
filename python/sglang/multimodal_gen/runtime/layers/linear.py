@@ -451,6 +451,9 @@ def apply_amx_packed_linear(
 class UnquantizedLinearMethod(LinearMethodBase):
     """Linear method without quantization."""
 
+    def __init__(self, *, use_cpu_amx: bool = True) -> None:
+        self.use_cpu_amx = use_cpu_amx
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -474,7 +477,7 @@ class UnquantizedLinearMethod(LinearMethodBase):
         set_weight_attrs(weight, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if USE_CPU_AMX:
+        if USE_CPU_AMX and self.use_cpu_amx:
             _amx_process_weight_after_loading(layer, ["weight"])
 
     def apply(
