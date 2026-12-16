@@ -519,6 +519,66 @@ def test_verify_scratch_in_padded_request_entry():
 
 
 @pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
+@pytest.mark.parametrize("is_kda", [False, True])
+def test_verify_scratch_rows_past_int32_elements(is_kda):
+    """KDA and GDN verify write request-unit scratch whose rows are a whole entry
+    apart, the last starting past 2**31 elements, at units that are neither batch
+    positions nor state slots; a padded request writes the sink unit 0."""
+    if torch.cuda.mem_get_info()[0] < 14 * 2**30:
+        pytest.skip("needs 14 GiB of free device memory")
+    torch.manual_seed(0)
+    N, T, H, HV, K, V, rows = 3, 4, 2, 2, 128, 128, 4
+    state_elems = HV * K * V
+    entry = ((2**31 // (rows - 1)) // state_elems + 1) * state_elems
+    gate_shape = (HV, K) if is_kda else (HV,)
+    A_log = torch.randn(HV, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(*gate_shape, dtype=torch.bfloat16, device="cuda")
+    a = torch.randn(1, N * T, *gate_shape, dtype=torch.bfloat16, device="cuda")
+    b = torch.randn(1, N * T, HV, dtype=torch.bfloat16, device="cuda")
+    q = torch.randn(1, N * T, H, K, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(1, N * T, H, K, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(1, N * T, HV, V, dtype=torch.bfloat16, device="cuda")
+    state = torch.randn(rows, HV, K, V, device="cuda")
+    slots = torch.tensor([2, 0, -1], dtype=torch.int32, device="cuda")
+    units = torch.tensor([1, 3, 0], dtype=torch.int32, device="cuda")
+    cu_seqlens = torch.arange(0, N * T + 1, T, dtype=torch.int32, device="cuda")
+
+    def verify(buffer):
+        return fused_sigmoid_gating_delta_rule_update(
+            A_log=A_log,
+            dt_bias=dt_bias,
+            q=q,
+            k=k,
+            v=v,
+            a=a,
+            b=b,
+            initial_state_source=state,
+            initial_state_indices=slots,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=True,
+            softplus_beta=1.0,
+            softplus_threshold=20.0,
+            is_kda=is_kda,
+            disable_state_update=True,
+            intermediate_states_buffer=buffer,
+            intermediate_state_indices=units,
+            cache_steps=T,
+        )
+
+    compact = torch.zeros(rows, T, HV, K, V, device="cuda")
+    expected = verify(compact)
+    raw = torch.zeros(rows * entry, device="cuda")
+    scratch = raw.as_strided((rows, T, HV, K, V), (entry, state_elems, K * V, V, 1))
+    assert 3 * scratch.stride(0) > 2**31
+    out = verify(scratch)
+
+    live = 2 * T
+    assert torch.equal(out[:, :live], expected[:, :live])
+    for unit in (1, 3):
+        assert torch.equal(scratch[unit], compact[unit])
+
+
+@pytest.mark.skipif(not KERNELS_AVAILABLE, reason="Kernel not available")
 def test_fused_recurrent_update_strided_state_pool():
     """A strided state pool is updated in place and matches a contiguous pool."""
     from sglang.srt.mem_cache.kv.decl import TensorPartDecl
