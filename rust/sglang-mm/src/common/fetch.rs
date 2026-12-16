@@ -301,19 +301,63 @@ fn decode_forgiving_base64(
         }
         return (STANDARD_OPTIONAL_PAD.decode(bytes)).map_err(|_| strict_error.to_string());
     }
-    let mut stripped = bytes.to_vec();
-    stripped.retain(|byte| !byte.is_ascii_whitespace());
     // The strict error points at the first whitespace, so report the retry's own.
-    let error = if stripped.len() % 4 == 1 {
+    decode_skipping_whitespace(bytes)
+        .map_err(|error| format!("{error} (after removing whitespace)"))
+}
+
+/// Input bytes copied per step, so the buffer stays this small however large the
+/// payload is.
+const DECODE_STEP: usize = 16 << 10;
+
+/// Decode `bytes` with ASCII whitespace skipped, a step at a time through a small
+/// buffer instead of a whitespace-free copy of the whole input. Errors give
+/// offsets and lengths in the input without its whitespace.
+fn decode_skipping_whitespace(bytes: &[u8]) -> Result<Vec<u8>, base64::DecodeError> {
+    use base64::DecodeError;
+    let data_len = count_non_whitespace(bytes);
+    if data_len % 4 == 1 {
         // No padding makes this valid, so skip the decode.
-        base64::DecodeError::InvalidLength(stripped.len())
-    } else {
-        match STANDARD_OPTIONAL_PAD.decode(&stripped) {
-            Ok(decoded) => return Ok(decoded),
-            Err(error) => error,
-        }
-    };
-    Err(format!("{error} (after removing whitespace)"))
+        return Err(DecodeError::InvalidLength(data_len));
+    }
+    let mut decoded = Vec::with_capacity(data_len.div_ceil(4) * 3);
+    let mut step = Vec::with_capacity(DECODE_STEP + 3);
+    // Symbols decoded so far; `step` carries the 0 to 3 that did not fill a group.
+    let mut done = 0;
+    for window in bytes.chunks(DECODE_STEP) {
+        step.extend_from_slice(window);
+        step.retain(|byte| !byte.is_ascii_whitespace());
+        let last = done + step.len() == data_len;
+        // Padding may only end the payload, so earlier steps take whole groups
+        // and must have none.
+        let (engine, take) = if last {
+            (&STANDARD_OPTIONAL_PAD, step.len())
+        } else {
+            (
+                &base64::engine::general_purpose::STANDARD_NO_PAD,
+                step.len() / 4 * 4,
+            )
+        };
+        engine
+            .decode_vec(&step[..take], &mut decoded)
+            .map_err(|error| match error {
+                DecodeError::InvalidByte(at, byte) => DecodeError::InvalidByte(done + at, byte),
+                DecodeError::InvalidLastSymbol(at, byte) => {
+                    DecodeError::InvalidLastSymbol(done + at, byte)
+                }
+                DecodeError::InvalidLength(n) => DecodeError::InvalidLength(done + n),
+                // Padding that ends an earlier step: name its first "=", as a
+                // decode of the whole input does.
+                DecodeError::InvalidPadding if !last => {
+                    let at = step[..take].iter().position(|&byte| byte == b'=');
+                    DecodeError::InvalidByte(done + at.unwrap_or(0), b'=')
+                }
+                DecodeError::InvalidPadding => DecodeError::InvalidPadding,
+            })?;
+        step.drain(..take);
+        done += take;
+    }
+    Ok(decoded)
 }
 
 fn over_budget(what: &str) -> String {
@@ -609,6 +653,52 @@ mod tests {
                 assert_eq!(fetch_bytes_budgeted(&lf, &budget).unwrap(), raw);
             }
             assert_eq!(budget.remaining(), 0, "two wrapped, {size}");
+        }
+    }
+
+    /// A payload longer than one `DECODE_STEP` decodes, or fails with the error
+    /// that decoding all of it at once without its whitespace gives, wherever
+    /// padding or a bad character falls relative to the step boundaries.
+    #[test]
+    fn payloads_longer_than_a_step_match_a_whole_decode() {
+        let raw: Vec<u8> = (0..3 * DECODE_STEP as u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        let wrap = |width: usize| -> String {
+            (encoded.as_bytes().chunks(width))
+                .map(|line| std::str::from_utf8(line).unwrap().to_owned() + "\r\n")
+                .collect()
+        };
+        let mut payloads: Vec<String> = [76, DECODE_STEP - 1, DECODE_STEP + 1]
+            .into_iter()
+            .map(wrap)
+            .collect();
+        // A space after the first symbol leaves the first step 3 symbols past a
+        // whole group, so these edits fall on both sides of where it stops.
+        for at in DECODE_STEP - 8..DECODE_STEP + 4 {
+            for edit in ["", "=", "==", "*", "QQ=="] {
+                let edited = format!("{}{edit}{}", &encoded[..at], &encoded[at..]);
+                payloads.push(format!("{} {}", &edited[..1], &edited[1..]));
+            }
+        }
+        for payload in &payloads {
+            let stripped: Vec<u8> = (payload.bytes())
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .collect();
+            let got = fetch_bytes(payload);
+            // A length of 1 mod 4 skips the decode, as it did before steps.
+            let whole = match stripped.len() % 4 {
+                1 => Err(base64::DecodeError::InvalidLength(stripped.len())),
+                _ => STANDARD_OPTIONAL_PAD.decode(&stripped),
+            };
+            match whole {
+                Ok(whole) => assert_eq!(got.unwrap(), whole),
+                Err(error) => assert_eq!(
+                    got.err().unwrap(),
+                    format!("media fetch: base64 decode: {error} (after removing whitespace)")
+                ),
+            }
         }
     }
 
