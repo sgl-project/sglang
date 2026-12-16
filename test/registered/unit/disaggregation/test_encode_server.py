@@ -675,12 +675,17 @@ class TestEncoderAsyncPipeline(CustomTestCase):
         encoder.profiler = encoder_server.EncoderProfiler(0)
         encoder._gpu_executor = None
         encoder._closed = False
-        encoder.delivery = encoder_server.ZmqDelivery(
-            encoder,
-            cleanup_receive_state=(transfer_backend == "zmq_to_scheduler"),
+        encoder.delivery = (
+            encoder_server.MooncakeDelivery(encoder)
+            if transfer_backend == "mooncake"
+            else encoder_server.ZmqDelivery(
+                encoder,
+                cleanup_receive_state=(transfer_backend == "zmq_to_scheduler"),
+            )
         )
         encoder._send = AsyncMock()
         encoder.send_timeout = 1.0
+        encoder.engine = SimpleNamespace(register=Mock(), deregister=Mock())
 
         preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
         preprocessor.model_type = "qwen3_vl"
@@ -874,10 +879,10 @@ class TestEncoderAsyncPipeline(CustomTestCase):
                 )._use_async_pipeline()
             )
             encoder.use_mooncake = True
-            self.assertFalse(encoder.supports_async_cpu_pipeline())
-            encoder.use_mooncake = False
+            self.assertTrue(encoder.supports_async_cpu_pipeline())
             encoder.mm_global_cache_enabled = True
-            self.assertFalse(encoder.supports_async_cpu_pipeline())
+            self.assertTrue(encoder.supports_async_cpu_pipeline())
+            encoder.use_mooncake = False
             encoder.mm_global_cache_enabled = False
         with self._tp_patch(2):
             self.assertFalse(encoder.supports_async_cpu_pipeline())
@@ -1181,6 +1186,241 @@ class TestEncoderAsyncPipeline(CustomTestCase):
                 await tp_enc.execute_prepared_batch_encode(prep, use_gpu_thread=False)
                 self.assertEqual(tp_fwd_calls, 1)
                 tp_enc.close()
+
+        asyncio.run(run())
+
+    def test_mooncake_defers_metadata_until_stage2_and_cleans_shared_mr(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            gpu_entered = asyncio.Event()
+            release_gpu = threading.Event()
+            seen_sync_threads = []
+
+            encoder = self._make_encoder(
+                transfer_backend="mooncake", device="cuda", gpu_id=1
+            )
+            orig_fwd = encoder.model.get_image_feature
+
+            def blocking_fwd(mm_items):
+                if not gpu_entered.is_set():
+                    loop.call_soon_threadsafe(gpu_entered.set)
+                    if not release_gpu.wait(timeout=5):
+                        raise TimeoutError("GPU stage not released")
+                return orig_fwd(mm_items)
+
+            encoder.model.get_image_feature = blocking_fwd
+            sched = encoder_runtime.EncoderScheduler(
+                encoder=encoder,
+                send_sockets=[],
+                max_batch_size=2,
+                coalesce_same_turn=True,
+            )
+            with (
+                self._tp_patch(1),
+                patch.object(
+                    encoder_server,
+                    "get_mm",
+                    return_value=SimpleNamespace(enable_prefix_mm_cache=False),
+                ),
+                patch.object(encoder_server, "is_epd_accelerator", return_value=True),
+                patch.object(
+                    encoder_server.current_platform, "set_device"
+                ) as mock_set_device,
+                patch.object(
+                    encoder_server.current_platform,
+                    "synchronize",
+                    side_effect=lambda: seen_sync_threads.append(
+                        threading.current_thread().name
+                    ),
+                ),
+            ):
+                sched.start()
+                try:
+                    t1 = asyncio.create_task(
+                        encoder_runtime.execute_encode_pipeline(
+                            encoder,
+                            sched,
+                            self._make_request("m1", marker=3.0, ntok=2),
+                        )
+                    )
+                    t2 = asyncio.create_task(
+                        encoder_runtime.execute_encode_pipeline(
+                            encoder,
+                            sched,
+                            self._make_request("m2", marker=5.0, ntok=3),
+                        )
+                    )
+                    await asyncio.wait_for(gpu_entered.wait(), timeout=5)
+                    # Metadata stays unpublished while GPU forward is in flight so /send
+                    # never enters embedding_ready.wait() across Stage 2.
+                    self.assertNotIn("m1", meta_registry._rid_to_meta)
+                    self.assertNotIn("m2", meta_registry._rid_to_meta)
+
+                    release_gpu.set()
+                    out1, out2 = await asyncio.wait_for(
+                        asyncio.gather(t1, t2), timeout=5
+                    )
+                    self.assertEqual(out1["embedding_len"], 2)
+                    self.assertEqual(out2["embedding_len"], 3)
+                    self.assertIn("m1", meta_registry._rid_to_meta)
+                    self.assertIn("m2", meta_registry._rid_to_meta)
+                    mock_set_device.assert_any_call(torch.device("cuda", 1))
+                    self.assertEqual(encoder.engine.register.call_count, 2)
+                    self.assertTrue(
+                        any(t.startswith("mm-encoder-gpu-0") for t in seen_sync_threads)
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            encoder.req_states["m1"].embedding_data.embedding,
+                            torch.full((2, 2), 3.0),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            encoder.req_states["m2"].embedding_data.embedding,
+                            torch.full((3, 2), 5.0),
+                        )
+                    )
+                    # Stale error metadata from an earlier failed attempt is cleared
+                    # before Stage 2 so pull-first waiters wait for fresh metadata and
+                    # queued sweeps from the prior timestamp do not abort the retry.
+                    await meta_registry.publish("m-retry", 0, 0, 0, error="old boom")
+                    old_ts = meta_registry._pending_at["m-retry"]
+                    gpu_entered.clear()
+                    release_gpu.clear()
+                    t_retry = asyncio.create_task(
+                        encoder_runtime.execute_encode_pipeline(
+                            encoder,
+                            sched,
+                            self._make_request("m-retry", marker=8.0, ntok=2),
+                        )
+                    )
+                    await asyncio.wait_for(gpu_entered.wait(), timeout=5)
+                    self.assertNotIn("m-retry", meta_registry._rid_to_meta)
+                    self.assertNotIn("m-retry", meta_registry._pending_at)
+                    await meta_registry._release_stale("m-retry", expected_ts=old_ts)
+                    self.assertIn("m-retry", encoder.req_states)
+                    self.assertFalse(encoder.req_states["m-retry"].release_requested)
+                    wait_retry = asyncio.create_task(meta_registry.wait("m-retry"))
+                    await asyncio.sleep(0.02)
+                    self.assertFalse(wait_retry.done())
+                    release_gpu.set()
+                    await asyncio.wait_for(t_retry, timeout=5)
+                    retry_meta = await asyncio.wait_for(wait_retry, timeout=5)
+                    self.assertEqual(retry_meta["embedding_len"], 2)
+                    await meta_registry._release_stale("m-retry", expected_ts=old_ts)
+                    self.assertIn("m-retry", encoder.req_states)
+
+                    # Cancelling /encode during Stage 2 publishes a terminal error so
+                    # waiting /scheduler_receive_meta_data callers fail fast.
+                    gpu_entered.clear()
+                    release_gpu.clear()
+                    wait_cancel = asyncio.create_task(meta_registry.wait("m-cancel"))
+                    t_cancel = asyncio.create_task(
+                        encoder_runtime.execute_encode_pipeline(
+                            encoder,
+                            sched,
+                            self._make_request("m-cancel", marker=6.0, ntok=2),
+                        )
+                    )
+                    await asyncio.wait_for(gpu_entered.wait(), timeout=5)
+                    t_cancel.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await asyncio.wait_for(t_cancel, timeout=5)
+                    cancel_meta = await asyncio.wait_for(wait_cancel, timeout=5)
+                    self.assertIn("error", cancel_meta)
+                    release_gpu.set()
+                    await asyncio.wait_for(sched.stop(), timeout=5)
+                    self.assertNotIn("m-cancel", encoder.req_states)
+                finally:
+                    release_gpu.set()
+                    await sched.stop()
+                    for rid in ("m1", "m2", "m-retry", "m-cancel"):
+                        await encoder.release_request(rid)
+                        await meta_registry.discard(rid)
+                    self.assertEqual(
+                        encoder.engine.register.call_count,
+                        encoder.engine.deregister.call_count,
+                    )
+                    self.assertGreaterEqual(encoder.engine.register.call_count, 3)
+                    encoder.close()
+
+        asyncio.run(run())
+
+    def test_global_cache_d2h_handles_drain_on_error_and_cancel(self):
+        async def run():
+            encoder = self._make_encoder(transfer_backend="mooncake")
+            encoder.mm_global_cache_enabled = True
+            wait_calls, insert_calls = [], []
+            encoder.mm_global_cache = SimpleNamespace(
+                batch_is_exist=AsyncMock(return_value=[False]),
+                store_to_pool_async=Mock(return_value=["handle-1"]),
+                wait_store_to_pool=lambda handles: wait_calls.append(list(handles)),
+                insert_batch=lambda hashes, mod: insert_calls.append(
+                    (list(hashes), mod)
+                ),
+            )
+            features = torch.ones((8, 2), dtype=torch.float32)
+            grids = torch.tensor([[1, 2, 4]])
+            ctx = EncodeContext(
+                req_id="gc-err",
+                modality=Modality.IMAGE,
+                preprocess_result=EncoderPreprocessResult(
+                    mm_inputs={"pixel_values": features, "image_grid_thw": grids},
+                    grid_thw=grids,
+                    token_counts=[2],
+                ),
+                get_feature_fn=lambda _items: torch.ones((2, 2), dtype=torch.float32),
+                mm_feature=features,
+                num_items=1,
+                items_per_req=[1],
+                aux_data={},
+                str_mm_hashes=["h1"],
+                use_global_cache=True,
+                is_health_check=False,
+            )
+            with (
+                self._tp_patch(1),
+                patch.object(
+                    encoder,
+                    "_assemble_global_cache_gpu",
+                    side_effect=encoder_server.InternalError("assembly boom"),
+                ),
+            ):
+                with self.assertRaises(encoder_server.InternalError):
+                    await encoder._compute_global_cache_embedding(
+                        ctx, keep_on_gpu=True, use_gpu_thread=True
+                    )
+                await asyncio.gather(*list(encoder.background_tasks))
+                self.assertEqual(wait_calls, [["handle-1"]])
+                self.assertEqual(insert_calls, [(["h1"], Modality.IMAGE)])
+
+                wait_calls.clear()
+                insert_calls.clear()
+                prefetch_entered = asyncio.Event()
+
+                async def blocking_wait_prefetch(*_args, **_kwargs):
+                    prefetch_entered.set()
+                    await asyncio.Event().wait()
+
+                with patch.object(
+                    encoder,
+                    "_wait_global_cache_prefetch",
+                    side_effect=blocking_wait_prefetch,
+                ):
+                    cancel_task = asyncio.create_task(
+                        encoder._compute_global_cache_embedding(
+                            ctx, keep_on_gpu=False, use_gpu_thread=True
+                        )
+                    )
+                    await asyncio.wait_for(prefetch_entered.wait(), timeout=5)
+                    cancel_task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await cancel_task
+                await asyncio.gather(*list(encoder.background_tasks))
+                self.assertEqual(wait_calls, [["handle-1"]])
+                self.assertEqual(insert_calls, [(["h1"], Modality.IMAGE)])
+            encoder.close()
 
         asyncio.run(run())
 

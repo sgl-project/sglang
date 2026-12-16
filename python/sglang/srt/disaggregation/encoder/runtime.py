@@ -257,7 +257,13 @@ class EncoderScheduler:
                 pending.future.cancel()
             req_id = request.get("req_id")
             # Free anything the abandoned batch may still stage for this rid.
-            await self.encoder.release_request(req_id)
+            # Under Mooncake, keep error metadata published by execute_encode_pipeline.
+            await self.encoder.release_request(
+                req_id,
+                preserve_metadata=(
+                    getattr(self.encoder, "transfer_backend", None) == "mooncake"
+                ),
+            )
             logger.error(
                 f"EncoderScheduler.submit timed out after {self.request_timeout}s "
                 f"for req_id={req_id}"
@@ -446,6 +452,7 @@ class EncoderScheduler:
                 [p.request for p in group],
                 modality,
                 is_internal_retry=is_internal_retry,
+                defer_metadata_publish=True,
             )
         except BaseException:
             for req_id in claimed_ids:
@@ -1663,8 +1670,18 @@ async def execute_encode_pipeline(
     except asyncio.CancelledError:
         error_msg = "encoder request cancelled"
         time_stats.trace_ctx.abort(abort_info={"reason": error_msg})
+
+        async def _cleanup_cancelled() -> None:
+            error_published = False
+            if backend == "mooncake":
+                error_published = await _publish_pipeline_error(req_id, error_msg)
+            await enc.release_request(
+                req_id,
+                preserve_metadata=backend == "mooncake" and error_published,
+            )
+
         try:
-            await asyncio.shield(enc.release_request(req_id))
+            await asyncio.shield(_cleanup_cancelled())
         except Exception:
             logger.exception("Failed to release cancelled encoder request %s", req_id)
         _record_pipeline_result(modality, "error")
@@ -1737,6 +1754,14 @@ async def execute_encode_pipeline(
         else:
             await _push_embedding_to_prefill(enc, request)
             content = None
+    except asyncio.CancelledError:
+        time_stats.trace_ctx.abort(abort_info={"reason": "encoder request cancelled"})
+        try:
+            await asyncio.shield(enc.release_request(req_id))
+        except Exception:
+            logger.exception("Failed to release cancelled encoder request %s", req_id)
+        _record_pipeline_result(modality, "error")
+        raise
     except Exception as e:
         time_stats.trace_ctx.abort(abort_info={"reason": str(e)})
         await enc.release_request(req_id)
