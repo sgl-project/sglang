@@ -18,6 +18,16 @@ LLHC2 copy (base: LLGF1 overlay f8k1-393f8222 = V6f + SGLANG_Q38_HC_REAL_SMEM) w
     the next read's gate partials part [rows, split_k, 4] = rstd * dot(y_w slice, inject slice) and (one CTA per
     branch) rstd [rows, 4].
   fold="up" (gate): x = y_w and xv = fp32(y_w) * rstd[m, g].
+
+HCK2 options (off by default; read per call, compile-cache key; all bitwise):
+  SGLANG_Q38_HC_RS=1 (fold down): rank-0 DSMEM gather of the live rows only (rows bucket fold_rows).
+  SGLANG_Q38_HC_RS=2 (fold down): reduce-scatter; live thread t sends its 4 values to rank t // (16 * rows / split_k),
+    each rank sums its slice over source ranks 0..split_k-1 in order (the served order), applies silu, stores it.
+  SGLANG_Q38_HC_SGF=1 (fold down silu, gate sigmoid): sigmoid = rcp(exp(-v) + 1) with rcp.rn's fast path
+    written out branch-free (rcp.approx + one FMA Newton step), so the per-thread sigmoids interleave instead of
+    running one branchy rcp.rn / div.rn at a time; any d = exp(-v) + 1 outside [1, 2^126) sends the thread through
+    the served expression. Exhaustively equal to rcp.rn on [1, 2^126) (hck2/bench/sgx.py).
+  STAMP_BASE (module global, rig only): device address of a globaltimer/clock64 stamp buffer.
 """
 
 from __future__ import annotations
@@ -402,6 +412,34 @@ def _rsqrt_f32(v: Float32, *, loc=None, ip=None) -> Float32:
     return Float32(_fasm(T.f32(), [v.ir_value(loc=loc, ip=ip)], "rsqrt.approx.f32 $0, $1;", "=f,f", loc, ip))
 
 
+#: HCK2 rig stamps: [cta][point] of (globaltimer, clock64) u64 pairs; up' stamps start STAMP_UP_OFF bytes later.
+STAMP_BASE = 0
+STAMP_PTS = 16
+STAMP_CTAS = 1280
+STAMP_UP_OFF = STAMP_CTAS * STAMP_PTS * 16
+
+
+@dsl_user_op
+def _stamp_at(addr: Int64, *, loc=None, ip=None) -> None:
+    _fasm(None, [addr.ir_value(loc=loc, ip=ip)],
+          "{\n.reg .u64 hk2t;\n.reg .u64 hk2c;\nmov.u64 hk2t, %globaltimer;\nmov.u64 hk2c, %clock64;\n"
+          "st.global.v2.u64 [$0], {hk2t, hk2c};\n}\n", "l", loc, ip)
+
+
+#: HCK2 SGF: d below this takes the branch-free reciprocal (normal result, no rcp.rn slow path).
+SIG_FAST_LIM = 8.507059173023462e37  # 2^126
+
+
+@dsl_user_op
+def _rcp_nr(d: Float32, *, loc=None, ip=None) -> Float32:
+    """rcp.rn.f32's fast path without its range branch: MUFU.RCP, e = 1 - d * r0, r0 + r0 * e (HCK2 SGF)."""
+    return Float32(llvm.inline_asm(
+        T.f32(), [d.ir_value(loc=loc, ip=ip)],
+        "{\n.reg .f32 hk2r, hk2n, hk2e;\nrcp.approx.ftz.f32 hk2r, $1;\nneg.f32 hk2n, $1;\n"
+        "fma.rn.f32 hk2e, hk2n, hk2r, 0f3F800000;\nfma.rn.f32 $0, hk2r, hk2e, hk2r;\n}\n",
+        "=f,f", has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
+
+
 #: Epilogue modes; "none" preserves the vendored store path byte-for-byte.
 _EPILOGUE_MODES = ("none", "silu", "silu_mask", "gate")
 
@@ -433,8 +471,16 @@ class SplitKDenseGemmKernel:
         fold_slots: int = 16,
         fold_rows: int = 8,
         upf: bool = False,
+        rs: int = 0,
+        sgf: int = 0,
+        stamp: int = 0,
     ) -> None:
         self.upf = upf
+        self.rs = rs
+        self.sgf = sgf
+        self.stamp = (stamp + (0 if fold == "down" else STAMP_UP_OFF)) if stamp else 0
+        if rs and (fold != "down" or tactic.mma_m != 64 or tactic.mma_n != 8):
+            raise ValueError("HCK2 rs needs fold=down with mma_m 64, mma_n 8")
         self.fold = fold
         self.fold_slots = fold_slots
         self.fold_rows = fold_rows
@@ -698,6 +744,10 @@ class SplitKDenseGemmKernel:
 
         if cutlass.const_expr(self.split_k > 1):
             cute.arch.cluster_wait()
+        if cutlass.const_expr(self.stamp != 0):
+            if warp_idx == 0:
+                if cute.arch.lane_idx() == 0:
+                    self._st(0)
 
         # Warp 3 is idle (fold down: the bidx-0 CTAs' warp 3 forms the next gate partials); warps 4-7 run the epilogue.
         if warp_idx == 0:
@@ -861,6 +911,16 @@ class SplitKDenseGemmKernel:
                     _st_f32(mPart.iterator.toint() + (Int64(row_s) * Int64(self.fold_slots * _FOLD_HC)
                                                       + Int64((split_rank // pair) * _FOLD_HC + lane % _FOLD_HC))
                             * Int64(4), r_s * d[0])
+        if cutlass.const_expr(self.stamp != 0):
+            if lane == 0:
+                self._st(12)
+
+    def _st(self, p):
+        """HCK2 rig: stamp point p of this CTA (one thread calls it)."""
+        if self.stamp:
+            bx, by, _ = cute.arch.block_idx()
+            cta = bx + by * Int32(80)
+            _stamp_at(Int64(self.stamp) + (Int64(cta) * Int64(STAMP_PTS) + Int64(p)) * Int64(16))
 
     @cute.experimental.jit
     def dma_warp(
@@ -878,6 +938,9 @@ class SplitKDenseGemmKernel:
         stages = self.num_ab_stage
         if cutlass.const_expr(not is_a and self.use_pdl):
             cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(not is_a and self.stamp != 0):
+            if cute.arch.lane_idx() == 0:
+                self._st(2)
 
         empty_phase = cutlass.Int32(1)
         for k_tile in cutlass.range(k_tile_count, unroll=1):
@@ -904,6 +967,9 @@ class SplitKDenseGemmKernel:
 
         if cutlass.const_expr(is_a and self.use_pdl):
             cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(is_a and self.stamp != 0):
+            if cute.arch.lane_idx() == 0:
+                self._st(1)
         if cutlass.const_expr(not is_a and self.has_bias):
             cute.arch.mbarrier_arrive(bar_tma_epilog)
         self._drain_producer(bar_empty, empty_phase, k_tile_count)
@@ -950,6 +1016,11 @@ class SplitKDenseGemmKernel:
         for k_tile in cutlass.range(k_tile_count, unroll=1):
             stage = k_tile % self.num_ab_stage
             cute.arch.mbarrier_wait(bar_full + stage, full_phase)
+            if cutlass.const_expr(self.stamp != 0):
+                if cute.arch.lane_idx() == 0:
+                    self._st(3)
+                    if k_tile == 0:
+                        self._st(15)
             _tcgen05_fence(before=False)
             for k_block in range(mma_inst_tile_k):
                 if k_block == 0:
@@ -969,6 +1040,9 @@ class SplitKDenseGemmKernel:
 
         with cute.arch.elect_one():
             tcgen05.commit(bar_mma_epilog, None, self.cta_group)
+        if cutlass.const_expr(self.stamp != 0):
+            if cute.arch.lane_idx() == 0:
+                self._st(4)
         # The release arrival must land in phase 1. Made while phase 0 is still
         # open, it counts toward phase 0, and the parity-1 wait can then pass
         # before the epilogue has read TMEM.
@@ -1018,6 +1092,9 @@ class SplitKDenseGemmKernel:
                     tot = tot + mSS[row_c, p * _FOLD_HC + branch]
                 fold_rstd[epi_tid] = cutlass.select_(
                     row_ok, _rsqrt_f32(_div_rn(tot, Float32(_FOLD_HIDDEN)) + self.fold_eps), Float32(0.0))
+            if cutlass.const_expr(self.stamp != 0):
+                if epi_tid == 0:
+                    self._st(5)
         # Wait until MMA publishes the TMEM base pointer.
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
         cute.arch.mbarrier_wait(bar_tmem_alloc, 0)
@@ -1103,13 +1180,22 @@ class SplitKDenseGemmKernel:
                     if cutlass.const_expr(self.fold == "up"):
                         pf_x = pf_x * mRstd[pf_mc, pf_g]
                     pf_vals.append(pf_x)
+        if cutlass.const_expr(self.stamp != 0 and self.epilogue_mode == "gate"):
+            if epi_tid == 0:
+                self._st(5)
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
+        if cutlass.const_expr(self.stamp != 0):
+            if epi_tid == 0:
+                self._st(6)
         _tcgen05_fence(before=False)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
         # Make tcgen05.ld visible before TMEM release and RMEM use.
         cute.arch.fence_view_async_tmem_load()
         _tcgen05_fence(before=True)
         cute.arch.mbarrier_arrive(bar_tmem_alloc)
+        if cutlass.const_expr(self.stamp != 0):
+            if epi_tid == 0:
+                self._st(7)
 
         if cutlass.const_expr(self.fold == "down"):
             self.fold_reduce_store(rAcc, thr_t2r, epi_tile, fold_tile, fold_rstd, mailbox, bar_reduce, split_rank,
@@ -1177,14 +1263,26 @@ class SplitKDenseGemmKernel:
                         rmem_layout,
                         alignment=32,
                     )
-                    rSig.store(_sigmoid_f32(rAcc.load()))
+                    if cutlass.const_expr(self.sgf):
+                        # HCK2 SGF: interleaved branch-free sigmoids; a d outside [1, 2^126) redoes the served form.
+                        nbad = Int32(0)
+                        for si in cutlass.range_constexpr(cute.size(rmem_layout)):
+                            sd = cute_math.exp(rAcc[si] * -1.0) + 1.0
+                            rSig[si] = _rcp_nr(sd)
+                            nbad = nbad + Int32(cutlass.select_(sd < SIG_FAST_LIM, Int32(0), Int32(1)))
+                        if nbad != Int32(0):
+                            rSig.store(_sigmoid_f32(rAcc.load()))
+                    else:
+                        rSig.store(_sigmoid_f32(rAcc.load()))
                     sGate_epi = cute.flat_divide(gate_tile, epi_tile)
                     cute_ext.partition_and_copy(thr_t2r, rSig, sGate_epi[None, None, 0, 0])
                     cute.arch.barrier(
                         barrier_id=_GATE_BARRIER_ID,
                         number_of_threads=self.epilog_threads,
                     )
-
+                    if cutlass.const_expr(self.stamp != 0):
+                        if epi_tid == 0:
+                            self._st(8)
                     rows = cute.size(mOut, mode=[0])
                     hs = cute.size(mOut, mode=[1])
                     j_per_tile = self.cta_m // group
@@ -1209,6 +1307,13 @@ class SplitKDenseGemmKernel:
                             mOut[m_global, j_global] = (gated * self.epilogue_scale).to(
                                 c_dtype
                             )
+                    if cutlass.const_expr(self.stamp != 0):
+                        if epi_tid == 0:
+                            self._st(11)
+                        if epi_tid == 64:
+                            self._st(14)
+                        if epi_tid == 127:
+                            self._st(13)
                 else:
                     rD.store(rAcc.load().to(c_dtype))
                     # Preserve TMEM coordinates; the copy predicates output tails.
@@ -1223,10 +1328,13 @@ class SplitKDenseGemmKernel:
     ):
         """fold down: stage the split's TMEM partial in SMEM, scale it by its branch's rstd per row, reduce across
         the cluster in the stock peer order, and store bf16(silu(scale * sum)) (thread t: tile elements 4t..4t+3,
-        M fastest)."""
+        M fastest). HCK2 rs 1: only the live rows (threads < 16 * fold_rows) go to rank 0; rs 2: reduce-scatter."""
         sTile_epi = cute.flat_divide(fold_tile, epi_tile)
         cute_ext.partition_and_copy(thr_t2r, rAcc, sTile_epi[None, None, 0, 0])
         cute.arch.barrier(barrier_id=_FOLD_BARRIER_ID, number_of_threads=self.epilog_threads)
+        if cutlass.const_expr(self.stamp != 0):
+            if epi_tid == 0:
+                self._st(8)
         vpt = cutlass.const_expr((self.cta_m * self.cta_n) // self.epilog_threads)
         vals = []
         for i in cutlass.range_constexpr(vpt):
@@ -1235,28 +1343,129 @@ class SplitKDenseGemmKernel:
             n = e // self.cta_m
             vals.append(fold_tile[m, n] * fold_rstd[n])
         values_per_peer = cutlass.const_expr(self.epilog_threads * vpt)
-        if split_rank != OWNER_RANK:
-            for vi in cutlass.range_constexpr(0, vpt, 4):
-                _store_shared_remote_v4(
-                    vals[vi], vals[vi + 1], vals[vi + 2], vals[vi + 3],
-                    mailbox.iterator + (split_rank - Int32(1)) * values_per_peer + epi_tid * vpt + vi,
-                    bar_reduce,
-                    Int32(OWNER_RANK),
-                )
-        else:
+        # Live threads: tile rows n < fold_rows (16 threads per row of 64 values).
+        live = cutlass.const_expr(min(self.epilog_threads, (self.cta_m // vpt) * self.fold_rows))
+        if cutlass.const_expr(self.rs == 2):
+            tpo = cutlass.const_expr(live // self.split_k)  # threads per owner rank
+            owner = epi_tid // Int32(tpo)
+            if epi_tid < live:
+                if owner != split_rank:
+                    _store_shared_remote_v4(
+                        vals[0], vals[1], vals[2], vals[3],
+                        mailbox.iterator + (split_rank * Int32(tpo) + epi_tid % Int32(tpo)) * Int32(4),
+                        bar_reduce,
+                        owner,
+                    )
+            if cutlass.const_expr(self.stamp != 0):
+                if epi_tid == 0:
+                    self._st(9)
             if epi_tid == 0:
-                cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, self.expected_transaction_bytes)
-            _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
-            for peer in cutlass.range_constexpr(self.split_k - 1):
+                cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, (self.split_k - 1) * tpo * 16)
+            if owner == split_rank:
+                _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
+                if cutlass.const_expr(self.stamp != 0):
+                    if epi_tid == split_rank * Int32(tpo):
+                        self._st(10)
+                slot = epi_tid % Int32(tpo)
+                acc = []
                 for vi in cutlass.range_constexpr(vpt):
-                    vals[vi] = vals[vi] + mailbox[peer * values_per_peer + epi_tid * vpt + vi]
-            for vi in cutlass.range_constexpr(vpt):
-                e = epi_tid * vpt + vi
-                m = e % self.cta_m
-                n = e // self.cta_m
-                scaled = vals[vi] * self.epilogue_scale
-                if n_idx * self.cta_n + n < rows:
-                    gD_tile[m, n] = (scaled * _sigmoid_f32(scaled)).to(gD_tile.element_type)
+                    acc.append(Float32(cutlass.select_(split_rank == 0, vals[vi], mailbox[slot * Int32(4) + vi])))
+                for src in cutlass.range_constexpr(1, self.split_k):
+                    for vi in cutlass.range_constexpr(vpt):
+                        acc[vi] = acc[vi] + Float32(cutlass.select_(
+                            split_rank == src, vals[vi], mailbox[(Int32(src * tpo) + slot) * Int32(4) + vi]))
+                self._silu_store4(acc[0], acc[1], acc[2], acc[3], epi_tid, gD_tile, n_idx, rows)
+                if cutlass.const_expr(self.stamp != 0):
+                    if epi_tid == split_rank * Int32(tpo):
+                        self._st(11)
+        else:
+            nsend = cutlass.const_expr(live if self.rs == 1 else self.epilog_threads)
+            if split_rank != OWNER_RANK:
+                if epi_tid < nsend:
+                    for vi in cutlass.range_constexpr(0, vpt, 4):
+                        _store_shared_remote_v4(
+                            vals[vi], vals[vi + 1], vals[vi + 2], vals[vi + 3],
+                            mailbox.iterator + (split_rank - Int32(1)) * values_per_peer + epi_tid * vpt + vi,
+                            bar_reduce,
+                            Int32(OWNER_RANK),
+                        )
+                if cutlass.const_expr(self.stamp != 0):
+                    if epi_tid == 0:
+                        self._st(9)
+                        self._st(11)
+            else:
+                if epi_tid == 0:
+                    cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, (self.split_k - 1) * nsend * vpt * 4)
+                if epi_tid < nsend:
+                    _mbarrier_wait_acquire_cluster(bar_reduce, Int32(0))
+                    if cutlass.const_expr(self.stamp != 0):
+                        if epi_tid == 0:
+                            self._st(9)
+                    for peer in cutlass.range_constexpr(self.split_k - 1):
+                        for vi in cutlass.range_constexpr(vpt):
+                            vals[vi] = vals[vi] + mailbox[peer * values_per_peer + epi_tid * vpt + vi]
+                    if cutlass.const_expr(self.stamp != 0):
+                        if epi_tid == 0:
+                            self._st(10)
+                    if cutlass.const_expr(vpt == 4):
+                        self._silu_store4(vals[0], vals[1], vals[2], vals[3], epi_tid, gD_tile, n_idx, rows)
+                    else:
+                        for vi in cutlass.range_constexpr(vpt):
+                            e = epi_tid * vpt + vi
+                            m = e % self.cta_m
+                            n = e // self.cta_m
+                            scaled = vals[vi] * self.epilogue_scale
+                            if n_idx * self.cta_n + n < rows:
+                                gD_tile[m, n] = (scaled * _sigmoid_f32(scaled)).to(gD_tile.element_type)
+                    if cutlass.const_expr(self.stamp != 0):
+                        if epi_tid == 0:
+                            self._st(11)
+        if cutlass.const_expr(self.stamp != 0):
+            if epi_tid == 64:
+                self._st(14)
+            if epi_tid == 127:
+                self._st(13)
+
+
+    @cute.experimental.jit
+    def _silu_store4(self, a0, a1, a2, a3, epi_tid, gD_tile, n_idx, rows):
+        """Thread tile elements 4t..4t+3 (M fastest): gD = bf16(silu(scale * a)) for the live rows. SGF: the 4
+        sigmoids interleave (branch-free reciprocal); a d outside [1, 2^126) redoes all 4 in the served form."""
+        x0 = a0 * self.epilogue_scale
+        x1 = a1 * self.epilogue_scale
+        x2 = a2 * self.epilogue_scale
+        x3 = a3 * self.epilogue_scale
+        if cutlass.const_expr(self.sgf):
+            d0 = cute_math.exp(x0 * -1.0) + 1.0
+            d1 = cute_math.exp(x1 * -1.0) + 1.0
+            d2 = cute_math.exp(x2 * -1.0) + 1.0
+            d3 = cute_math.exp(x3 * -1.0) + 1.0
+            s0 = _rcp_nr(d0)
+            s1 = _rcp_nr(d1)
+            s2 = _rcp_nr(d2)
+            s3 = _rcp_nr(d3)
+            nbad = (Int32(cutlass.select_(d0 < SIG_FAST_LIM, Int32(0), Int32(1)))
+                    + Int32(cutlass.select_(d1 < SIG_FAST_LIM, Int32(0), Int32(1)))
+                    + Int32(cutlass.select_(d2 < SIG_FAST_LIM, Int32(0), Int32(1)))
+                    + Int32(cutlass.select_(d3 < SIG_FAST_LIM, Int32(0), Int32(1))))
+            if nbad != Int32(0):
+                s0 = _sigmoid_f32(x0)
+                s1 = _sigmoid_f32(x1)
+                s2 = _sigmoid_f32(x2)
+                s3 = _sigmoid_f32(x3)
+        else:
+            s0 = _sigmoid_f32(x0)
+            s1 = _sigmoid_f32(x1)
+            s2 = _sigmoid_f32(x2)
+            s3 = _sigmoid_f32(x3)
+        xs = (x0, x1, x2, x3)
+        ss = (s0, s1, s2, s3)
+        for vi in cutlass.range_constexpr(4):
+            e = epi_tid * 4 + vi
+            m = e % self.cta_m
+            n = e // self.cta_m
+            if n_idx * self.cta_n + n < rows:
+                gD_tile[m, n] = (xs[vi] * ss[vi]).to(gD_tile.element_type)
 
 
 import torch as _torch
@@ -1531,9 +1740,16 @@ def _get_compiled_splitk_kernel(
     real_smem = os.environ.get("SGLANG_Q38_HC_REAL_SMEM", "0") == "1"
     # HCK1: gate-epilogue operand prefetch, read per call (q38_ab key SGLANG_Q38_HC_UPF); same bits.
     upf = os.environ.get("SGLANG_Q38_HC_UPF", "0") == "1"
+    # HCK2: down' reduce-scatter / live-row gather and the interleaved exact sigmoid, read per call; same bits.
+    rs = int(os.environ.get("SGLANG_Q38_HC_RS", "0")) if fold == "down" else 0
+    sgf = int(os.environ.get("SGLANG_Q38_HC_SGF", "0")) if (fold == "down" or epilogue_mode == "gate") else 0
+    stamp = STAMP_BASE if fold in ("down", "up") else 0
     key = (
         real_smem,
         upf,
+        rs,
+        sgf,
+        stamp,
         dtype,
         tactic,
         use_pdl,
@@ -1570,6 +1786,9 @@ def _get_compiled_splitk_kernel(
         fold_slots=fold_slots,
         fold_rows=fold_rows,
         upf=upf,
+        rs=rs,
+        sgf=sgf,
+        stamp=stamp,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)

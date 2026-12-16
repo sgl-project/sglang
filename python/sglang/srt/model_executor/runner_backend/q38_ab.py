@@ -181,6 +181,10 @@ KEYS = {
     "SGLANG_Q38_GATE_EARLY_PDL": [("sglang.kernels.ops.elementwise.elementwise", "_GATE_EARLY_PDL", _b())],
     # HCK1 HC up gate-epilogue prefetch (dense_bf16_gemm_sm100_splitk_epilogue.py): read per call, compile-cache key
     "SGLANG_Q38_HC_UPF": [],
+    # HCK2 (hck2/ovl): hcpf_splitk reads these per call (compile-cache key): down' live-row gather (1) /
+    # reduce-scatter (2), and the interleaved exact sigmoid of the down' silu and up' gate (SGF); bitwise
+    "SGLANG_Q38_HC_RS": [],
+    "SGLANG_Q38_HC_SGF": [],
     # GLUE1 (q38fn-rubin-glue1): read per call through os.environ (the post-verify graph key carries both)
     "SGLANG_Q38_RACE_ARGMAX": [],
     "SGLANG_Q38_TOP20_V2": [],
