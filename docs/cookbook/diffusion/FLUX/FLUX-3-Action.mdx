@@ -7,6 +7,8 @@ modalities: [action]
 use_cases: [robotics]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=wam">WAM</a></div>
+
 ## 1. Model Introduction
 
 FLUX 3 Action is a robot policy from Black Forest Labs built on a FLUX 3 video diffusion transformer. From the current camera frames, the robot state and a language instruction, it denoises a chunk of future video latents **jointly** with a chunk of continuous actions; only the actions are returned.

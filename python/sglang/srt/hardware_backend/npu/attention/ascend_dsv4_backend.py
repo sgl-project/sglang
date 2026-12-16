@@ -2119,15 +2119,8 @@ class LowRatioCompressAscendBackendMixin:
             out = {}
             for ratio in (0, *self._dsv41_low_ratios()):
                 key = "win_metadata" if ratio == 0 else f"c{ratio}a_metadata"
-                metadata = _dsv41_a3_ops().metadata(
-                    self._dsv4_q_head_num,
-                    1,
-                    self._dsv4_head_dim,
-                    batch_size=forward_batch.batch_size,
-                    has_ori_kv=True,
-                    has_cmp_kv=ratio > 0,
-                    cmp_topk=self._dsv4_index_topk if ratio else 0,
-                    **self._dsv41_a3_attention_kwargs(forward_batch, ratio),
+                metadata = self._dsv41_smla_schedule(
+                    forward_batch, ratio, forward_batch.batch_size, fm
                 )
                 buf = fm.kernel_metadata.get(key)
                 if buf is not None:
@@ -2197,6 +2190,18 @@ class LowRatioCompressAscendBackendMixin:
         if mode is not None and mode.is_target_verify():
             return fm.actual_seq_lengths_kv.to(torch.int32)
         return forward_batch.seq_lens.to(torch.int32)
+
+    def _dsv41_smla_schedule(self, forward_batch, ratio, batch_size, metadata):
+        return _dsv41_a3_ops().metadata(
+            self._dsv4_q_head_num,
+            1,
+            self._dsv4_head_dim,
+            batch_size=batch_size,
+            has_ori_kv=True,
+            has_cmp_kv=ratio > 0,
+            cmp_topk=self._dsv4_index_topk if ratio else 0,
+            **self._dsv41_a3_attention_kwargs(forward_batch, ratio, metadata=metadata),
+        )
 
     def _dsv41_a3_attention_kwargs(self, forward_batch, ratio, *, metadata=None):
         # Unlike MQSMLA, the BF16 A3 kernel derives causal windows and the
@@ -2552,7 +2557,10 @@ class LowRatioCompressAscendBackendMixin:
         if not hasattr(metadata, "kernel_metadata") or metadata.kernel_metadata is None:
             metadata.kernel_metadata = {}
         if not is_npu_arch35():
-            # BF16 SMLA and its AICPU metadata have a fixed, shared ABI. Do not
+            # BF16 SMLA metadata length is dynamic on newer cann/ops-transformer
+            # (aligned to 1024 by available AI Core counts, e.g. 1024 on A3 vs
+            # 2048 on older releases). Probe once and size the persistent graph
+            # buffer from the producer output instead of hardcoding 2048. Do not
             # probe MQSMLA/QLI or allocate packed-index metadata on A3.
             probe_batch = (
                 forward_batch
@@ -2562,26 +2570,14 @@ class LowRatioCompressAscendBackendMixin:
             for ratio in (0, *self._dsv41_low_ratios()):
                 attention_type = "win" if ratio == 0 else f"c{ratio}a"
                 key = f"kernel_metadata_{attention_type}"
-                buf = self.graph_metadata.get(key)
-                if buf is None or buf.numel() != 2048:
-                    buf = torch.zeros(2048, dtype=torch.int32, device=device)
-                    self.graph_metadata[key] = buf
                 # Warmup/capture uses this table before the first replay
                 # refresh; an all-zero allocation is not a valid schedule.
-                buf.copy_(
-                    _dsv41_a3_ops().metadata(
-                        self._dsv4_q_head_num,
-                        1,
-                        self._dsv4_head_dim,
-                        batch_size=bs,
-                        has_ori_kv=True,
-                        has_cmp_kv=ratio > 0,
-                        cmp_topk=self._dsv4_index_topk if ratio else 0,
-                        **self._dsv41_a3_attention_kwargs(
-                            probe_batch, ratio, metadata=metadata
-                        ),
-                    )
-                )
+                probe = self._dsv41_smla_schedule(probe_batch, ratio, bs, metadata)
+                buf = self.graph_metadata.get(key)
+                if buf is None or buf.shape != probe.shape:
+                    buf = torch.zeros_like(probe)
+                    self.graph_metadata[key] = buf
+                buf.copy_(probe)
                 metadata.kernel_metadata[f"{attention_type}_metadata"] = buf
             return
         # Variable-size dispatch tables: probe one tensor per attention type.
@@ -2867,6 +2863,8 @@ class DeepseekV4AscendAttnBackend(
     CompressorAscendBackendMixin,
     LowRatioCompressAscendBackendMixin,
 ):
+    supports_prefill_cuda_graph_max_context_size = True
+
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
         "actual_seq_lengths_q_pa",
@@ -2971,6 +2969,9 @@ class DeepseekV4AscendAttnBackend(
             getattr(model_runner, "is_draft_worker", False)
             and self._is_dspark_algorithm
         )
+        # BF16 sparse MLA accepts per-rank Q heads; the packed 950 kernel
+        # requires its physical head width for both Q and attention sinks.
+        self.supports_unpadded_dsv41_q = not is_npu_arch35()
         self._is_dsv41_a3_dspark_draft = (
             self._is_dspark_draft_worker
             and self._dsv4_is_v41_model
@@ -4585,6 +4586,7 @@ class DeepseekV4AscendAttnBackend(
             backend=self,
             seed=self.forward_metadata,
             num_tokens=int(forward_batch.positions.shape[0]),
+            max_context_len=getattr(forward_batch, "max_seq_len_override", None),
         ).metadata
 
     def prepare_forward_metadata_for_breakable_cuda_graph_replay(
