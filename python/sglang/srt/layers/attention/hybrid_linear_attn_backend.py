@@ -832,9 +832,21 @@ class MambaAttnBackendBase(AttentionBackend):
             mamba_indices = self._translate_mamba_indices(mamba_indices)
             mamba_indices[bs - num_padding :] = -1
             self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
+        # SGLANG_Q38_EAGER2_TRACK (GLUE2): the track-index refresh below joins the region's launch
+        track_folded = (
+            mamba_track_indices is not None
+            and eager2_prep.TRACK
+            and eager2_prep.active()
+            and self._state_ids.write is None
+            and not (_validate_mamba_replay_state_indices and not in_capture)
+            and self.replayssm_write_pos_list is None
+            and eager2_prep.defer_tail_copy(
+                self.mamba_track_indices_buf[:bs], mamba_track_indices[:bs]
+            )
+        )
         if eager2_prep.active() and (
             (_validate_mamba_replay_state_indices and not in_capture)
-            or mamba_track_indices is not None
+            or (mamba_track_indices is not None and not track_folded)
             or self.replayssm_write_pos_list is not None
         ):
             # SGLANG_Q38_EAGER2_R3: the GPU work below reads what the region deferred
@@ -860,7 +872,8 @@ class MambaAttnBackendBase(AttentionBackend):
                 f"{len(mamba_track_indices)=} < {bs=}"
             )
             track_buf = self.mamba_track_indices_buf[:bs]
-            track_buf.copy_(self._translate_mamba_indices(mamba_track_indices[:bs]))
+            if not track_folded:
+                track_buf.copy_(self._translate_mamba_indices(mamba_track_indices[:bs]))
         # Refresh the static write cursor in-place (mirrors the eager
         # snapshot-then-advance). Skip the advance during capture: dummy slots
         # would corrupt real ring positions.

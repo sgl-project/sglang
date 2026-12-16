@@ -115,6 +115,9 @@ KEYS = {
     "SGLANG_Q38_EAGER_H2D": [("sglang.srt.speculative.eagle_utils", "_EAGER_H2D", _b())],
     "SGLANG_Q38_EAGER2_R1": [("sglang.kernels.ops.speculative.eager2_prep", "R1", _b())],
     "SGLANG_Q38_EAGER2_R3": [("sglang.kernels.ops.speculative.eager2_prep", "R3", _b())],
+    "SGLANG_Q38_EAGER2_R2": [("sglang.kernels.ops.speculative.eager2_prep", "R2", _b())],
+    "SGLANG_Q38_EAGER2_R1S": [("sglang.kernels.ops.speculative.eager2_prep", "R1S", _b())],
+    "SGLANG_Q38_EAGER2_TRACK": [("sglang.kernels.ops.speculative.eager2_prep", "TRACK", _b())],
     # LLK2 QSA KV prestore (qwen4_exp reads it per call; get_bool_env_var semantics)
     "SGLANG_QSA_QPF_KV_PRESTORE": [("sglang.srt.models.qwen4_exp", "_Q38_QSA_KV_PRESTORE",
                                     lambda v: (v or "false").lower() in ("true", "1"))],

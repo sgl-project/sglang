@@ -911,6 +911,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                 _eager2.begin("R1")
             if not (e2 and _eager2.defer_copy(copy_dsts, copy_srcs)):
                 _grouped_foreach_copy_(copy_dsts, copy_srcs)
+        elif _eager2.R1S:
+            # SGLANG_Q38_EAGER2_R1S (GLUE2, read per call): the inputs are staged, so the region holds only the
+            # QSA extend metadata (layout + row metadata as one launch)
+            e2 = True
+            _eager2.begin("R1")
         if host_trace.ENABLED:
             host_trace.mark(host_trace.EXA)
 

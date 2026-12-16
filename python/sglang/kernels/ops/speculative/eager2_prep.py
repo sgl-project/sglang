@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 R1 = os.environ.get("SGLANG_Q38_EAGER2_R1", "0") == "1"
 R2 = os.environ.get("SGLANG_Q38_EAGER2_R2", "0") == "1"
 R3 = os.environ.get("SGLANG_Q38_EAGER2_R3", "0") == "1"
+# GLUE2: R1 also when the post-verify graph staged the draft extend inputs (SGLANG_PERFLL_RS_D1): QSA layout + row
+# metadata as one launch; and R3's GDN track-index refresh as a field of the region's launch (read per call)
+R1S = os.environ.get("SGLANG_Q38_EAGER2_R1S", "0") == "1"
+TRACK = os.environ.get("SGLANG_Q38_EAGER2_TRACK", "0") == "1"
 
 _MAX_COPY = 20
 _MAX_QSA = 4
@@ -53,7 +57,7 @@ def _module():
 
 
 # build the JIT module at boot when a key or a q38_ab arm can engage it, not in the first round that does
-if R1 or R2 or R3 or "SGLANG_Q38_EAGER2" in os.environ.get("SGLANG_Q38_AB_ARMS", ""):
+if R1 or R2 or R3 or R1S or "SGLANG_Q38_EAGER2" in os.environ.get("SGLANG_Q38_AB_ARMS", ""):
     _module()
 
 
@@ -376,6 +380,38 @@ def defer_mamba(req_pool_indices, mapping, out, valid_bs, total_bs, v2p, fallbac
     return True
 
 
+def defer_tail_copy(dst: torch.Tensor, src: torch.Tensor) -> bool:
+    """A copy that the chain runs after the region's metadata jobs, into a buffer none of them reads or writes. A
+    ``src`` that a pending copy writes is read from that copy's source (same rows), so the copy may run beside the
+    jobs; False (nothing recorded) leaves it to the caller after a flush."""
+    r = _active
+    if r is None or len(r.dsts) >= _MAX_COPY or dst.numel() != src.numel() or dst.numel() == 0:
+        return False
+    hit = _pair(src)
+    if hit is None:
+        return False
+    if hit >= 0:
+        if src.numel() > r.dsts[hit].numel() or r.srcs[hit].dim() != 1:
+            return False
+        src = r.srcs[hit][: src.numel()]
+    db, de = _rng(dst)
+    if any(_overlap((db, de), _rng(d)) for d in r.dsts) or _overlap((db, de), _rng(src)):
+        return False
+    # every tensor a deferred job touches is named by its start in the descriptor; dst is a buffer of its own
+    ptrs = [p for e, _ in r.qsa for p in e] + (list(r.mamba[0]) if r.mamba is not None else [])
+    if any(db <= p < de for p in ptrs):
+        return False
+    plan = _copy_plan([dst], [src])
+    if plan is None:
+        return False
+    r.dsts.append(dst)
+    r.srcs.append(src)
+    r.copy_desc += plan[1]
+    r.dst_key += plan[0]
+    r.anchor = r.anchor if r.anchor is not None else dst
+    return True
+
+
 def _launch(r: _Region) -> bool:
     global _desc_t
     if _desc_t is None:
@@ -417,5 +453,5 @@ def flush() -> None:
         r.dsts, r.srcs, r.copy_desc, r.dst_key, r.qsa, r.mamba = [], [], [], (), [], None
 
 
-__all__ = ["R1", "R2", "R3", "begin", "end", "active", "flush", "defer_copy", "defer_qsa", "defer_draft_qsa",
+__all__ = ["R1", "R2", "R3", "R1S", "TRACK", "defer_tail_copy", "begin", "end", "active", "flush", "defer_copy", "defer_qsa", "defer_draft_qsa",
            "defer_mamba", "STATS"]
