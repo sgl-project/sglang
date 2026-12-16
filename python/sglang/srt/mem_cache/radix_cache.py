@@ -705,6 +705,17 @@ class RadixCache(BasePrefixCache):
             node = node.parent
         return DecLockRefResult(delta=delta)
 
+    def full_lock_path(
+        self, node_handle: TreeNode | None
+    ) -> list[tuple[int, int, int]]:
+        path = []
+        node = node_handle
+        while node is not None and node.parent is not None:
+            if node.value is not None:
+                path.append((node.id, len(node.value), node.lock_ref))
+            node = node.parent
+        return path
+
     def supports_prefix_sharing(self) -> bool:
         return not self.disable
 
