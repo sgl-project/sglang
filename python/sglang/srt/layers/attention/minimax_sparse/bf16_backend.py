@@ -18,7 +18,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_parallel, get_schedule, get_spec
+from sglang.srt.runtime_context import get_parallel, get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -185,15 +185,10 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
             # The plan declines every batch under deterministic inference.
             if batch_invariant_prefill() or not index_topk_available(device):
                 return False
-            # Warm up on the stream that serves forwards: FlashInfer keeps its
-            # unguarded score workspace for the first stream that calls it.
-            device_module = torch.get_device_module(device)
-            stream = (
-                runner.forward_stream
-                if get_schedule().runs_ahead_of_forwards
-                else device_module.current_stream()
-            )
-            with device_module.stream(stream):
+            # FlashInfer keeps its unguarded score workspace for the first stream
+            # that calls it. Every scheduler loop runs forwards on the runner's
+            # forward stream (without overlap the schedule stream is that stream).
+            with torch.get_device_module(device).stream(runner.forward_stream):
                 warmup_index_topk(device)
         except Exception as err:
             logger.warning(

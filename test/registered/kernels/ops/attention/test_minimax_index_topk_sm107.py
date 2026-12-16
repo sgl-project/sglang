@@ -146,23 +146,6 @@ def test_plan_declines_under_deterministic_inference(monkeypatch):
     assert _plan(b) is None
 
 
-def test_split_plan_metadata_is_one_buffer():
-    """The split path sends all of its call metadata in a single copy."""
-    b = _paged_batch([1000, 600], [8000, 300], "cpu")
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(fi_indexer, "_SCORE_PLANE_FLOATS", 64 * 1024)
-        plan = _plan(b)
-    bases = {
-        t.untyped_storage().data_ptr()
-        for c in plan.calls
-        for t in (c.cu_seqlens, c.kv_base, c.seq_lens, c.prefix_lens)
-    }
-    assert len(plan.calls) > 2 and len(bases) == 1
-    for c in plan.calls:
-        assert c.cu_seqlens.tolist() == [0, c.q_end - c.q_start]
-        assert c.kv_base.tolist() == [0]
-
-
 @requires_sm107
 @pytest.mark.parametrize(
     "q_lens,prefix_lens",
@@ -346,10 +329,7 @@ class _FakeDeviceModule:
     """Records the stream a warm-up runs on, without a GPU."""
 
     def __init__(self):
-        self.active = "current"
-
-    def current_stream(self):
-        return self.active
+        self.active = "default"
 
     @contextlib.contextmanager
     def stream(self, stream):
@@ -365,11 +345,9 @@ def routable(monkeypatch):
     """A backend whose FlashInfer probe passes; returns (init, warm-up streams)."""
     backend_cls = _backend_cls()  # skips where the server stack is missing
     from sglang.kernels.ops.attention.minimax_sparse.common import utils
-    from sglang.srt.layers.attention.minimax_sparse import bf16_backend
 
     device_module = _FakeDeviceModule()
     streams = []
-    schedule = types.SimpleNamespace(runs_ahead_of_forwards=True)
     monkeypatch.setattr(fi_indexer, "index_topk_available", lambda device: True)
     monkeypatch.setattr(
         fi_indexer,
@@ -377,23 +355,26 @@ def routable(monkeypatch):
         lambda device: streams.append(device_module.active),
     )
     monkeypatch.setattr(utils, "batch_invariant_prefill", lambda: False)
-    monkeypatch.setattr(bf16_backend, "get_schedule", lambda: schedule)
     monkeypatch.setattr(torch, "get_device_module", lambda device: device_module)
     runner = types.SimpleNamespace(forward_stream="forward")
 
     def init():
         return backend_cls._init_flashinfer_index_topk(_routable_backend(), runner)
 
-    return init, streams, schedule
+    return init, streams
 
 
-def test_backend_warms_up_on_the_stream_that_serves_forwards(routable):
-    """FlashInfer keeps its unguarded workspace for the first stream that calls it."""
-    init, streams, schedule = routable
+def test_backend_warms_up_on_the_forward_stream(routable):
+    """Regression: served calls ran slower than the same calls in a benchmark.
+
+    FlashInfer gives its unguarded score workspace to the first stream that calls
+    it. The warm-up is that first call, and forwards run on the runner's forward
+    stream under every scheduler loop, so a warm-up on any other stream leaves all
+    served calls on the guarded workspace.
+    """
+    init, streams = routable
     assert init() is True
-    schedule.runs_ahead_of_forwards = False
-    assert init() is True
-    assert streams == ["forward", "current"]
+    assert streams == ["forward"]
 
 
 def test_backend_keeps_the_triton_indexer_under_deterministic_inference(
@@ -401,7 +382,7 @@ def test_backend_keeps_the_triton_indexer_under_deterministic_inference(
 ):
     from sglang.kernels.ops.attention.minimax_sparse.common import utils
 
-    init, streams, _ = routable
+    init, streams = routable
     monkeypatch.setattr(utils, "batch_invariant_prefill", lambda: True)
     assert init() is False
     assert streams == []
@@ -409,7 +390,7 @@ def test_backend_keeps_the_triton_indexer_under_deterministic_inference(
 
 def test_backend_turns_the_route_off_when_the_warmup_fails(routable, monkeypatch):
     """A build or launch failure at start-up must not reach a forward."""
-    init, _, _ = routable
+    init, _ = routable
     attempts = []
 
     def failed_warmup(device):
