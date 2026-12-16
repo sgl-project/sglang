@@ -4,7 +4,7 @@
 
 import logging
 from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
 import torch
 from torch.nn.parameter import Parameter, UninitializedParameter
@@ -40,6 +40,9 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import cpu_has_amx_support, get_compiler_backend, is_cpu, is_npu
 from sglang.srt.utils.async_probe import maybe_detect_oob
 
+if TYPE_CHECKING:
+    from sglang.srt.distributed.parallel_state import GroupCoordinator
+
 DEFAULT_VOCAB_PADDING_SIZE = 64
 
 _is_cpu_amx_available = cpu_has_amx_support()
@@ -69,6 +72,12 @@ def vocab_range_from_global_vocab_size(
     return vocab_range_from_per_partition_vocab_size(
         per_partition_vocab_size, rank, offset=offset
     )
+
+
+def lm_head_vp_group() -> Optional["GroupCoordinator"]:
+    """The group --lm-head-vp-size shards the LM head over, or None when it is 1."""
+    parallel = get_parallel()
+    return parallel.lm_head_vp_group if parallel.lm_head_vp_size > 1 else None
 
 
 @dataclass
@@ -237,6 +246,7 @@ class VocabParallelEmbedding(torch.nn.Module):
         enable_tp: bool = True,
         use_attn_tp_group: bool = False,
         use_presharded_weights: bool = False,
+        tp_group: Optional["GroupCoordinator"] = None,
     ):
         super().__init__()
         self.quant_config = quant_config
@@ -244,22 +254,32 @@ class VocabParallelEmbedding(torch.nn.Module):
 
         self.enable_tp = enable_tp
         self.use_attn_tp_group = use_attn_tp_group
-        self.tp_group = (
-            _resolve_linear_group("attn_tp" if use_attn_tp_group else "tp")
-            if enable_tp
-            else None
-        )
-        if self.enable_tp:
-            if use_attn_tp_group:
-                tp_rank = get_parallel().attn_tp_rank
-                self.tp_size = get_parallel().attn_tp_size
-            else:
-                tp_rank = get_parallel().tp_rank
-                self.tp_size = get_parallel().tp_size
+        if tp_group is not None:
+            # These peers can hold different token rows. Only the projection
+            # head has a row exchange for that layout.
+            if not isinstance(self, ParallelLMHead):
+                raise ValueError("An explicit tp_group is supported only for LM heads.")
+            assert enable_tp and not use_attn_tp_group
+            self.tp_group = tp_group
+            tp_rank = tp_group.rank_in_group
+            self.tp_size = tp_group.world_size
         else:
-            assert use_attn_tp_group is False
-            tp_rank = 0
-            self.tp_size = 1
+            self.tp_group = (
+                _resolve_linear_group("attn_tp" if use_attn_tp_group else "tp")
+                if enable_tp
+                else None
+            )
+            if self.enable_tp:
+                if use_attn_tp_group:
+                    tp_rank = get_parallel().attn_tp_rank
+                    self.tp_size = get_parallel().attn_tp_size
+                else:
+                    tp_rank = get_parallel().tp_rank
+                    self.tp_size = get_parallel().tp_size
+            else:
+                assert use_attn_tp_group is False
+                tp_rank = 0
+                self.tp_size = 1
 
         self.num_embeddings = num_embeddings
         self.org_vocab_size = org_num_embeddings or num_embeddings
@@ -568,6 +588,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         enable_tp: bool = True,
         use_attn_tp_group: bool = False,
         use_presharded_weights: bool = False,
+        tp_group: Optional["GroupCoordinator"] = None,
     ):
         super().__init__(
             num_embeddings,
@@ -580,6 +601,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             enable_tp=enable_tp,
             use_attn_tp_group=use_attn_tp_group,
             use_presharded_weights=use_presharded_weights,
+            tp_group=tp_group,
         )
         self.quant_config = quant_config
 
