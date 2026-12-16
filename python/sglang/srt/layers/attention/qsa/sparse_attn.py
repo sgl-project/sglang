@@ -37,15 +37,19 @@ def _get_best_config(total_q: int):
     return next(cfg for limit, cfg in table if total_q <= limit)
 
 
-def _fp8_pool_views(src, dst):
+def _fp8_kv_pool_views(k, v, k_dst, v_dst):
     """Views that let a pool gather run where Triton has no e4m3 type: an FP8 pool
-    is read as bytes, and copied as bytes into an FP8 destination. Returns
-    (src, dst, decode) where decode says the kernel must decode the bytes."""
-    if src.dtype != torch.float8_e4m3fn or not fp8_loads_from_bytes():
-        return src, dst, False
-    if dst.dtype == torch.float8_e4m3fn:
-        return src.view(torch.uint8), dst.view(torch.uint8), False
-    return src.view(torch.uint8), dst, True
+    is read as bytes, and copied as bytes into an FP8 destination. K and V share
+    one pool dtype and one destination dtype, so a single check decides both.
+    Returns (k, v, k_dst, v_dst, decode) where decode says the kernel must decode
+    the bytes."""
+    if k.dtype != torch.float8_e4m3fn or not fp8_loads_from_bytes():
+        return k, v, k_dst, v_dst, False
+    assert v.dtype == k.dtype and v_dst.dtype == k_dst.dtype
+    k, v = k.view(torch.uint8), v.view(torch.uint8)
+    if k_dst.dtype == torch.float8_e4m3fn:
+        return k, v, k_dst.view(torch.uint8), v_dst.view(torch.uint8), False
+    return k, v, k_dst, v_dst, True
 
 
 @triton.jit
@@ -420,8 +424,9 @@ def pack_qsa_prefill_kv(
         if compact
         else (blocks_per_request, batch_size)
     )
-    k_src, packed_k_dst, fp8_bytes = _fp8_pool_views(k, packed_k)
-    v_src, packed_v_dst, _ = _fp8_pool_views(v, packed_v)
+    k_src, v_src, packed_k_dst, packed_v_dst, fp8_bytes = _fp8_kv_pool_views(
+        k, v, packed_k, packed_v
+    )
     _pack_qsa_prefill_kv[grid](
         k_src,
         v_src,
@@ -451,8 +456,7 @@ def sparse_gqa_fwd_interface_triton_ck(
     q, k, v, indices, cu_q, cu_k, kv_lens, scale, max_q: Optional[int] = None
 ):
     k, v = k.contiguous(), v.contiguous()
-    k, _, fp8_bytes = _fp8_pool_views(k, q)
-    v, _, _ = _fp8_pool_views(v, q)
+    k, v, _, _, fp8_bytes = _fp8_kv_pool_views(k, v, q, q)
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -510,8 +514,7 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
     """
 
     k, v = k.contiguous(), v.contiguous()
-    k, _, fp8_bytes = _fp8_pool_views(k, q)
-    v, _, _ = _fp8_pool_views(v, q)
+    k, v, _, _, fp8_bytes = _fp8_kv_pool_views(k, v, q, q)
     total_q, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -868,8 +871,7 @@ def sparse_gqa_paged_prefill_triton(
     )
     block_m = max(16, triton.next_power_of_2(group_size))
     block_n, warps, stages = _get_best_config(total_q)
-    k_cache, _, fp8_bytes = _fp8_pool_views(k_cache, q)
-    v_cache, _, _ = _fp8_pool_views(v_cache, q)
+    k_cache, v_cache, _, _, fp8_bytes = _fp8_kv_pool_views(k_cache, v_cache, q, q)
     _sparse_gqa_chunk_prefill[(max_q, num_entries * num_kv_heads)](
         q,
         k_cache,
@@ -1106,8 +1108,7 @@ def qwen_sparse_kv_extraction_compact_triton(
     block_topk = 16
     zero_fill = zero_fill_cols > 0
     num_cols = zero_fill_cols if zero_fill else topk
-    k, out_k, fp8_bytes = _fp8_pool_views(k, out_k)
-    v, out_v, _ = _fp8_pool_views(v, out_v)
+    k, v, out_k, out_v, fp8_bytes = _fp8_kv_pool_views(k, v, out_k, out_v)
     _compact_kv[(batch, heads, triton.cdiv(num_cols, block_topk))](
         k,
         v,
