@@ -52,6 +52,7 @@ def vision_topk(
         if (
             num_shared_topk_slots == 0
             and expert_location_dispatch_info is None
+            and moe.topk.moe_load_balancer is None
             and not use_mega_moe
             and not routing_simulation_enabled()
             and config.runner_backend is not None

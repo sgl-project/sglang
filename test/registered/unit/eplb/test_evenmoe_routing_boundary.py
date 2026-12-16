@@ -483,6 +483,65 @@ class TestLoadBalancerBeforeSharedLayout(CustomTestCase):
                 )
             torch.testing.assert_close(ids, torch.tensor([[6, 1, 9], [-1, -1, -1]]))
 
+    def test_fused_gates_do_not_pack_ids_before_load_balancing(self):
+        from sglang.srt.lora.trtllm_lora_temp.environ import lora_envs
+        from sglang.srt.multimodal.dsv41 import vl_routing
+
+        logits = torch.ones(1, 4)
+        config = TopKConfig(
+            top_k=2,
+            scoring_func="sqrtsoftplus",
+            fused_gate_packed_ids=True,
+            runner_backend=MoeRunnerBackend.FLASHINFER_MXFP4,
+        )
+        mlb = SimpleNamespace(transform_topk_inputs=lambda scores, bias: (scores, bias))
+        moe = Mock(layer_id=0)
+        moe.topk.routing_inputs.return_value = (None, None)
+        moe.topk.topk_config = config
+        moe.topk.moe_load_balancer = mlb
+
+        def gate(*args, packed_out=None, **kwargs):
+            self.assertIsNone(packed_out)
+            return torch.tensor([[0.75, 0.25]]), torch.tensor(
+                [[0, 1]], dtype=torch.int32
+            )
+
+        def route(*, topk_output, **kwargs):
+            return topk_output._replace(topk_ids=topk_output.topk_ids + 2)
+
+        def select():
+            return topk_module.select_experts(
+                logits, logits, config, layer_id=0, moe_load_balancer=mlb
+            )
+
+        with (
+            self._boundary_context(per_rank=False),
+            patch.multiple(
+                topk_module,
+                _is_cuda=True,
+                _is_cpu=False,
+                _SGLANG_EXPERIMENTAL_LORA_OPTI=True,
+                biased_topk_jit_kernel_impl=gate,
+                fused_topk=gate,
+            ),
+            patch.object(topk_module, "apply_routing_simulation") as simulate,
+            patch.object(vl_routing, "is_cuda", return_value=True),
+            patch("sglang.kernels.ops.moe.moe_fused_gate.moe_fused_gate", gate),
+            patch("sglang.srt.eplb.moe_load_balancer_glue.route_topk_with_mlb", route),
+            patch.object(
+                lora_envs.SGLANG_OPT_LORA_FUSED_TOPK_PACK, "get", return_value=True
+            ),
+        ):
+            text = select()
+            vision = vl_routing.vision_topk(moe, logits, torch.tensor([9]))
+            config.scoring_func = "softmax"
+            lora = select()
+            simulate.assert_not_called()
+
+        for output in (text, vision, lora):
+            self.assertIsInstance(output, StandardTopKOutput)
+            self.assertEqual(output.topk_ids.tolist(), [[2, 3]])
+
     def test_topk_and_hash_forward_route_once_before_shared_layout(self):
         pipeline = SimpleNamespace(
             capabilities=SimpleNamespace(requires_post_topk_routing=True)

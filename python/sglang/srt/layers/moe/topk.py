@@ -3049,7 +3049,9 @@ def select_experts(
             "SGLANG_SIMULATE_UNIFORM_EXPERTS and "
             "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS are mutually exclusive"
         )
-    routing_overridden = simulate_uniform_experts or simulate_round_robin_experts
+    simulate_routing = simulate_uniform_experts or simulate_round_robin_experts
+    # Packing in the gate would retain logical IDs after the balancer remaps them.
+    routing_overridden = simulate_routing or moe_load_balancer is not None
 
     if router_logits_partials is not None and not (
         _use_aiter
@@ -3323,7 +3325,7 @@ def select_experts(
         num_routed_for_gate = top_k_for_gate - num_shared_topk_slots_for_gate
         topk_weights[:, :num_routed_for_gate] *= routed_scaling_factor
 
-    if routing_overridden:
+    if simulate_routing:
         apply_routing_simulation(
             topk_ids,
             topk_weights,
