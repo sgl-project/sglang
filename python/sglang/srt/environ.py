@@ -356,6 +356,11 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    # Qwen4 on SM120: fold each gated hyper-connection combine into the next
+    # stage's mix for 1..16 rows (decode and speculative verify).
+    SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
+    # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
+    SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's
@@ -409,7 +414,9 @@ class Envs:
     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
     DISABLE_OPENAPI_DOC = EnvBool(False)
-    SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(5)
+    # Above the idle expiry of common client pools (httpx 5 s, aiohttp 15 s) and load balancers
+    # (AWS ALB 60 s), so the client closes an idle connection first; 75 s is nginx's default.
+    SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(75)
     # Uvicorn multiprocess supervisor pings each worker on this interval; default 5s is
     # too short when many workers cold-start and load tokenizers in parallel.
     SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT = EnvInt(10)
@@ -458,6 +465,8 @@ class Envs:
     # CI and test execution
     # ===================================================================
     SGLANG_IS_IN_CI = EnvBool(False)
+    # Opt-in read-only Hub consumers must fail instead of repairing/downloading.
+    SGLANG_HF_CACHE_READ_ONLY = EnvBool(False)
     SGLANG_IS_IN_CI_AMD = EnvBool(False)
     SGLANG_TEST_MAX_RETRY = EnvInt(None)
     SGLANG_TEST_TI2I_INPUT_IMAGE = EnvStr(None)
@@ -497,6 +506,8 @@ class Envs:
     SGLANG_TEST_RETRACT = EnvBool(False)
     SGLANG_TEST_RETRACT_INTERVAL = EnvInt(3)
     SGLANG_TEST_RETRACT_NO_PREFILL_BS = EnvInt(2**31)
+    # Probability that the unfinished chunked request is skipped for a pass
+    SGLANG_TEST_FORCE_SKIP_CHUNK_PROB = EnvFloat(0.0)
     # Scheduler: report the mamba state pool full to lazy tracking-slot alloc, so each boundary evicts first
     SGLANG_TEST_MAMBA_LAZY_POOL_FULL = EnvBool(False)
     # KL tests: skip the cache-hit count assertion (e.g. when eviction reduces hits)
@@ -1315,8 +1326,9 @@ class Envs:
     # output columns ride along nearly free.
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ = EnvBool(True)
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS = EnvInt(256)
-    # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 Qwen3.5/3.8 GDN
-    # in_proj_qkvz and out_proj to MXFP4 after loading. 0 keeps them BF16.
+    # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 GDN in_proj_qkvz and
+    # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
+    # after loading. BF16 checkpoints are left alone. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
@@ -2100,6 +2112,14 @@ class Envs:
     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
     # Pinned host MB for copies of the embeddings the VLM cache evicts. 0 = off.
     SGLANG_VLM_HOST_CACHE_SIZE_MB = EnvInt(0)
+    # A request whose videos exceed this many tokens, and whose combined video embedding the
+    # cache cannot hold, is encoded by the frame groups each chunk touches, on models that
+    # declare it. Unset is the chunk size; <= 0 turns it off.
+    SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
+    # Vision patches one encoder call takes when a video is encoded by frame group, in
+    # whole groups. Unset is one call per request and chunk, or four groups per call
+    # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
+    SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)
@@ -2364,6 +2384,10 @@ class Envs:
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
+    # SM103a (Blackwell) Early-PDL fused mHC post-combine-norm decode kernel.
+    SGLANG_OPT_USE_EARLY_PDL_MHC_POST = EnvBoolWithAlias(
+        True, deprecated_name="SGLANG_ENABLE_SM103_MHC_POST"
+    )
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
     # Shard the ratio-1/2 index sources' dense prefill scores across the
     # attention-TP group and all-gather the selections, instead of every rank

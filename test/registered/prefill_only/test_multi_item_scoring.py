@@ -622,10 +622,12 @@ class TestMultiItemScoringPrefillCudaGraphParity(CustomTestCase):
         for i, (act_row, exp_row) in enumerate(zip(actual_scores, expected_scores)):
             self.assertEqual(len(act_row), len(exp_row), f"{label}[{i}]")
             for j, (act_val, exp_val) in enumerate(zip(act_row, exp_row)):
+                # 1 BF16 ULP (0.0625) at logit magnitude ~8-16 shifts 2-class
+                # softmax by up to ~0.0156 across padded-graph vs eager GEMMs.
                 self.assertAlmostEqual(
                     act_val,
                     exp_val,
-                    delta=1e-2,
+                    delta=2e-2,
                     msg=f"{label}[{i}][{j}]: actual={act_val} vs expected={exp_val}",
                 )
             if check_top1 and len(act_row) > 1:
