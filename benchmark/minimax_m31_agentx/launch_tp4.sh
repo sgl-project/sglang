@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Use a fresh benchmark environment and four visible gfx950 GPUs.
+set -euo pipefail
+
+usage() {
+    echo 'Usage: bash launch_tp4.sh {1|96} MODEL_DIRECTORY [--agentx-speed]' >&2
+    exit 2
+}
+[[ $# == 2 || ( $# == 3 && $3 == --agentx-speed ) ]] || usage
+[[ -d $2/dspark ]] || { echo "Expected a complete native checkpoint with a dspark directory" >&2; exit 2; }
+
+export PYTHONNOUSERSITE=1 PYTHONUNBUFFERED=1
+export SGLANG_USE_AITER=1 SGLANG_TIMEOUT_KEEP_ALIVE=1800
+export SGLANG_MINIMAX_M3_INDEX_TOPK_FREQ=1
+export SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS=1
+export SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX=1
+export TORCH_BLAS_PREFER_HIPBLASLT=0
+# Keep the original page scoring precision for prompt chunks in both profiles.
+unset SGLANG_MINIMAX_M3_AMD_FP8_PREFILL_INDEX SGLANG_AMD_MONO_M31_GPU_LENS
+unset SGLANG_SIMULATE_ACC_LEN SGLANG_SIMULATE_ACC_METHOD SGLANG_SIMULATE_ACC_TOKEN_MODE
+unset SGLANG_SIMULATE_ACC_GREEDY
+args=(
+    --model-path "$2" --served-model-name MiniMaxAI/MiniMax-M3.1-Flash
+    --host 127.0.0.1 --port "${PORT:-30000}" --trust-remote-code
+    --tensor-parallel-size 4 --chunked-prefill-size 32768
+    --reasoning-parser minimax-m3 --tool-call-parser minimax-m3
+    --speculative-algorithm DSPARK --speculative-use-block-verification
+    --cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 2048
+    --fp8-gemm-backend aiter --enable-metrics --watchdog-timeout 3600
+)
+case "$1" in
+    1)
+        unset SGLANG_MINIMAX_M3_INDEXER_CP
+        export SGLANG_MINIMAX_M3_AMD_LM_HEAD=1 SGLANG_MINIMAX_M3_AMD_FP8_INDEX=1
+        export SGLANG_RENDERED_PROMPT_CACHE_TOKENS=1048576 RAYON_NUM_THREADS=8
+        # Ensure the plugin actually uses the backend's direct FP8 path.
+        "${PYTHON:-python}" - <<'PY'
+import inspect
+import amd_kernels.gemm.bf16_n50016_k6144
+import amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.score_decode
+from sgl_amd_mono.minimax_m31.runner import FrontRunner
+
+if "fp8_iq" not in inspect.signature(FrontRunner.__call__).parameters:
+    raise SystemExit("Apply mono-fp8.patch to the pinned plugin before launching C1")
+PY
+        args+=(
+            --mem-fraction-static 0.8 --speculative-dspark-block-size 7
+            --cuda-graph-max-bs-decode 2 --max-running-requests 2
+            --enable-amd-monokernel --language-model-only --tokenizer-worker-num 1
+        )
+        acceptance=4.04
+        ;;
+    96)
+        unset SGLANG_MINIMAX_M3_AMD_LM_HEAD SGLANG_MINIMAX_M3_AMD_FP8_INDEX
+        unset SGLANG_RENDERED_PROMPT_CACHE_TOKENS
+        export HSA_USERPTR_FOR_PAGED_MEM=0 SGLANG_MINIMAX_M3_INDEXER_CP=1
+        args+=(
+            --mem-fraction-static 0.89 --speculative-dspark-block-size 3
+            --speculative-draft-kv-cache-dtype fp8_e4m3 --tokenizer-worker-num 8
+            --cuda-graph-max-bs-decode 192 --max-running-requests 192
+            --schedule-policy shortest-prefill-first --prefill-decode-interval 1
+            --enable-hierarchical-cache --hicache-size 240
+            --hicache-write-policy write_back
+        )
+        acceptance=2.88
+        ;;
+    *) usage ;;
+esac
+if [[ $# == 3 ]]; then
+    echo "AgentX speed test with simulated acceptance length $acceptance" >&2
+    export SGLANG_SIMULATE_ACC_LEN="$acceptance"
+    export SGLANG_SIMULATE_ACC_METHOD=match-expected
+    export SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token
+fi
+exec "${PYTHON:-python}" -m sglang.launch_server "${args[@]}"

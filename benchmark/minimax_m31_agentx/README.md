@@ -2,6 +2,15 @@
 
 These are experimental TP4 launch settings for gfx950. They exercise two different parts of the latency and throughput curve. Use four visible GPUs with peer access and a local copy of the complete [native checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash/tree/ce7f4df87d2e05262f5775f373dac4772f134041), including its `dspark` directory. Both launches use real draft acceptance by default.
 
+## Launch the selected configurations
+
+[launch_tp4.sh](launch_tp4.sh) starts one server on localhost with the settings selected for full-length validation. The native checkpoint needs a trusted local model directory. Set `PYTHON` to the ROCm interpreter and `PORT` to change the default port of 30000. Use a fresh shell and choose one example per allocation.
+
+* For one session, first [apply the FP8 plugin adapter](#route-the-low-batch-plugin-through-the-fp8-verify-indexer). This configuration uses the packed output projection, FP8 page scoring for verification only, and a tokenizer cache that retains prompt text. Run `bash benchmark/minimax_m31_agentx/launch_tp4.sh 1 "$MODEL"`.
+* For 96 sessions, allow for **240 GB per rank** of host cache and a static fraction of 0.89. This configuration splits page scoring across the four ranks, schedules shorter prefills first and runs one decode round between prefill batches. Run `bash benchmark/minimax_m31_agentx/launch_tp4.sh 96 "$MODEL"`.
+
+Both configurations return literal tool markup on requests that declare no tools. Both use real draft acceptance unless you append `--agentx-speed`. That option explicitly enables the synthetic acceptance protocol and is unsuitable for correctness checks. The commands below provide the individual components for controlled comparisons.
+
 ## Start a server
 
 Use a fresh shell with an SGLang ROCm build, AITER and the MiniMax tokenizer. Replace `MODEL` with the local snapshot path.
