@@ -136,6 +136,8 @@ class TestAllPPLoras(CustomTestCase):
             can_run_list=[],
             preempt_list=[],
             preempt_aborted=[],
+            counted_reqs=[],
+            chunked_req_waits=False,
             budget_state=lambda: AddReqResult.OTHER,
             memory_budget=SimpleNamespace(has_state_slots=False),
         )

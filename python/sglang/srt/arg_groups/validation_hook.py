@@ -155,7 +155,6 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
-    "tokenizer_backend",
     "tokenizer_metrics_allowed_custom_labels",
     # The Rust multimodal pipelines keep no preprocessing-artifact cache, and
     # Python's changes the pad values of the items it serves. A model package
@@ -534,6 +533,7 @@ def check_server_args(server_args: Any):
     assert cfg.detokenizer_worker_num > 0, "Detokenizer worker num must >= 1"
     assert cfg.mm_processor_worker_num >= 0, "Multimodal processor worker num must >= 0"
     assert cfg.mm_io_worker_num >= 0, "Multimodal I/O worker num must >= 0"
+    validate_mm_preprocessing_device(cfg)
     validate_buckets_rule("--prompt-tokens-buckets", cfg.prompt_tokens_buckets)
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)
 
@@ -552,10 +552,15 @@ def check_server_args(server_args: Any):
             "lof",
             "lpm",
             "shortest-prefill-first",
+            "uniboost",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'shortest-prefill-first'. "
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first' or 'uniboost'. "
             f"'{cfg.schedule_policy}' is not supported."
         )
+        if cfg.enable_uniboost_gamma_ada:
+            raise ValueError(
+                "--enable-uniboost-gamma-ada is incompatible with --enable-priority-scheduling"
+            )
         if cfg.default_priority_value is None:
             logger.warning(
                 "--default-priority-value is not set while --enable-priority-scheduling is enabled. "
@@ -667,6 +672,26 @@ def check_server_args(server_args: Any):
 
     check_load_publish_args(server_args)
     warn_multi_node_kv_events(server_args)
+
+
+def validate_mm_preprocessing_device(cfg: Any) -> None:
+    # The CLI restricts the value through its choices; programmatic
+    # construction reaches this check directly.
+    if cfg.mm_preprocessing_device not in ("auto", "cpu", "cuda"):
+        raise ValueError(
+            "--mm-preprocessing-device must be one of auto, cpu, cuda; got "
+            f"{cfg.mm_preprocessing_device!r}."
+        )
+    if cfg.mm_preprocessing_device == "cuda" and cfg.device != "cuda":
+        raise ValueError(
+            "--mm-preprocessing-device=cuda requires --device=cuda; "
+            f"the server device is {cfg.device!r}."
+        )
+    if cfg.mm_preprocessing_device == "cuda" and cfg.rl_on_policy_target is not None:
+        raise ValueError(
+            "--mm-preprocessing-device=cuda conflicts with --rl-on-policy-target, "
+            "which preprocesses on CPU to match the trainer."
+        )
 
 
 def validate_buckets_rule(arg_name: str, buckets_rule: List[str]):

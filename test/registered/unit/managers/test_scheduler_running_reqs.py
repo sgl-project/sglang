@@ -279,7 +279,8 @@ class TestRunningReqsHooks(CustomTestCase):
             memory_budget = SimpleNamespace(has_state_slots=False)
 
             def __init__(self, *_, **__):
-                self.can_run_list = []
+                self.can_run_list = self.counted_reqs = []
+                self.chunked_req_waits = False
                 self.preempt_list = []
                 self.preempt_aborted = []
 
@@ -324,7 +325,8 @@ class TestRunningReqsHooks(CustomTestCase):
                     memory_budget = SimpleNamespace(has_state_slots=False)
 
                     def __init__(self, *_, **__):
-                        self.can_run_list = []
+                        self.can_run_list = self.counted_reqs = []
+                        self.chunked_req_waits = False
                         self.preempt_list = []
                         self.preempt_aborted = []
 
@@ -382,7 +384,8 @@ class TestRunningReqsHooks(CustomTestCase):
 
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
                 self.running_batch = batch
-                self.can_run_list = []
+                self.can_run_list = self.counted_reqs = []
+                self.chunked_req_waits = False
                 self.preempt_list = []
                 self.preempt_aborted = []
 
@@ -430,7 +433,8 @@ class TestRunningReqsHooks(CustomTestCase):
 
             def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
                 self.running_batch = batch
-                self.can_run_list = []
+                self.can_run_list = self.counted_reqs = []
+                self.chunked_req_waits = False
                 self.preempt_list = []
                 self.preempt_aborted = []
 
@@ -497,7 +501,8 @@ class TestRunningReqsHooks(CustomTestCase):
             memory_budget = SimpleNamespace(has_state_slots=False)
 
             def __init__(self, *_, **__):
-                self.can_run_list = []
+                self.can_run_list = self.counted_reqs = []
+                self.chunked_req_waits = False
                 self.preempt_list = []
                 self.preempt_aborted = []
 
@@ -604,7 +609,8 @@ class TestRunningReqsHooks(CustomTestCase):
             memory_budget = SimpleNamespace(has_state_slots=False)
 
             def __init__(self, *_, **__):
-                self.can_run_list = []
+                self.can_run_list = self.counted_reqs = []
+                self.chunked_req_waits = False
                 self.preempt_list = []
                 self.preempt_aborted = []
 
@@ -662,6 +668,8 @@ class TestRunningReqsHooks(CustomTestCase):
                 self.can_run_list = []
                 self.preempt_list = []
                 self.preempt_aborted = []
+                self.chunked_req_waits = False
+                self.counted_reqs = []
 
             preempts_by_demand = True
             memory_budget = SimpleNamespace(has_state_slots=False)
