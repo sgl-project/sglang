@@ -2242,6 +2242,7 @@ def build_swa_draft_pools(
         layer_mapping=layer_mapping,
         transfer_layer_id_max=host_pool.layer_num,
     )
+    target_swa_host_pool.bind_draft_swa_sidecar(host_pool)
     return [spec], [entry]
 
 
