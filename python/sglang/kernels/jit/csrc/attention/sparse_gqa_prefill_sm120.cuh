@@ -242,13 +242,8 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
     const float b_low = low ? score[1] : -INFINITY;
     const float a_high = high ? score[2] : -INFINITY;
     const float b_high = high ? score[3] : -INFINITY;
-    float block_max_a = fmaxf(a_low, a_high);
-    float block_max_b = fmaxf(b_low, b_high);
-#pragma unroll
-    for (int distance = 4; distance < 32; distance *= 2) {
-      block_max_a = fmaxf(block_max_a, __shfl_xor_sync(0xffffffffu, block_max_a, distance));
-      block_max_b = fmaxf(block_max_b, __shfl_xor_sync(0xffffffffu, block_max_b, distance));
-    }
+    const float block_max_a = device::warp::reduce_max<4, 32>(fmaxf(a_low, a_high));
+    const float block_max_b = device::warp::reduce_max<4, 32>(fmaxf(b_low, b_high));
     const float next_a = fmaxf(max_a, block_max_a);
     const float next_b = fmaxf(max_b, block_max_b);
     const float alpha_a = exp2_approx(__fsub_rn(max_a, next_a));

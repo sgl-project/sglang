@@ -4,17 +4,26 @@ The draft reads the full lm_head once per draft step. The target keeps its own
 BF16 head for verification, so only the acceptance length can change.
 """
 
+from __future__ import annotations
+
+import contextlib
 import copy
 import logging
+from typing import TYPE_CHECKING, ContextManager, Optional
 
 import torch
 from torch import nn
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
 from sglang.srt.layers.quantization.marlin_utils_fp4 import (
     apply_fp4_marlin_linear,
     prepare_nvfp4_layer_for_marlin,
 )
+
+if TYPE_CHECKING:
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +33,40 @@ _BLOCK = 16
 # Midpoints between the E2M1 magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6.
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
 _MARLIN_PARAMS = ("weight", "weight_scale", "weight_global_scale")
+# Set on parameters a draft derives from the target (read by direct weight updates).
+DERIVED_WEIGHT_COPY = "derived_weight_copy"
+
+
+def derived_weights_region(
+    memory_saver_adapter: Optional[TorchMemorySaverAdapter],
+) -> ContextManager:
+    """Allocate a draft's copies of target weights in the memory saver's weights
+    region, so releasing the weights releases them too."""
+    if memory_saver_adapter is None:
+        return contextlib.nullcontext()
+    from sglang.srt.runtime_context import get_exec
+
+    features = get_exec().features
+    return memory_saver_adapter.region(
+        GPU_MEMORY_TYPE_WEIGHTS,
+        enable_cpu_backup=features.enable_weights_cpu_backup
+        or features.enable_draft_weights_cpu_backup,
+    )
+
+
+def nvfp4_draft_lm_head_applies(head: nn.Module) -> bool:
+    """A BF16 ParallelLMHead of a Qwen draft on SM 12.0 (not 12.1), unless disabled."""
+    from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
+    from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+
+    return (
+        not envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get()
+        and sm120_qwen_request_rows() > 0
+        and isinstance(head, ParallelLMHead)
+        and head.weight.dtype == torch.bfloat16
+        and head.weight.is_cuda
+        and torch.cuda.get_device_capability(head.weight.device) == (12, 0)
+    )
 
 
 @torch.no_grad()
@@ -89,10 +132,16 @@ def _marlin_nvfp4(weight: torch.Tensor) -> nn.Module:
     layer.params_dtype = weight.dtype
     layer.output_size_per_partition, layer.input_size_per_partition = weight.shape
     prepare_nvfp4_layer_for_marlin(layer)
+    for name in _MARLIN_PARAMS:
+        setattr(getattr(layer, name), DERIVED_WEIGHT_COPY, True)
     return layer
 
 
-def make_nvfp4_draft_lm_head(source: nn.Module) -> nn.Module:
+def make_nvfp4_draft_lm_head(
+    source: nn.Module,
+    *,
+    memory_saver_adapter: Optional[TorchMemorySaverAdapter] = None,
+) -> nn.Module:
     """A copy of `source` (a BF16 ParallelLMHead) whose GEMM runs NVFP4 Marlin."""
     weight = source.weight.data
     head = copy.copy(source)
@@ -102,7 +151,8 @@ def make_nvfp4_draft_lm_head(source: nn.Module) -> nn.Module:
     head._modules = {}
     # The target's quant config (e.g. FP8) does not describe this NVFP4 copy.
     head.quant_config = None
-    marlin = _marlin_nvfp4(weight)
+    with derived_weights_region(memory_saver_adapter):
+        marlin = _marlin_nvfp4(weight)
     for name in _MARLIN_PARAMS:
         setattr(head, name, getattr(marlin, name))
     head.workspace = marlin.workspace

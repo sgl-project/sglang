@@ -459,23 +459,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
     def _maybe_quantize_draft_lm_head(self):
         """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
-        from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
-        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
-
-        draft_model = self.draft_runner.model
-        head = draft_model.lm_head
-        if (
-            envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.get()
-            or sm120_qwen_request_rows() == 0
-            or not isinstance(head, ParallelLMHead)
-            or head.weight.dtype != torch.bfloat16
-        ):
-            return
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (
             make_nvfp4_draft_lm_head,
+            nvfp4_draft_lm_head_applies,
         )
 
-        draft_model.lm_head = make_nvfp4_draft_lm_head(head)
+        draft_model = self.draft_runner.model
+        if not nvfp4_draft_lm_head_applies(draft_model.lm_head):
+            return
+        draft_model.lm_head = make_nvfp4_draft_lm_head(
+            draft_model.lm_head,
+            memory_saver_adapter=self.draft_runner.memory_saver_adapter,
+        )
         self.draft_lm_head_nvfp4 = True
 
     def refresh_weight_copies(self) -> None:

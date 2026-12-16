@@ -1,5 +1,6 @@
 """The draft-private NVFP4 lm_head: quantizer layout, Marlin parity, and source isolation."""
 
+import contextlib
 import sys
 import unittest
 from types import SimpleNamespace
@@ -9,11 +10,16 @@ import pytest
 import torch
 from torch import nn
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _model_load_weights_direct,
+)
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.speculative import eagle_worker_v2
 from sglang.srt.speculative.draft_lm_head_nvfp4 import (
     make_nvfp4_draft_lm_head,
+    nvfp4_draft_lm_head_applies,
     quantize_nvfp4,
     refresh_draft_lm_head_from_target,
     refresh_nvfp4_draft_lm_head,
@@ -164,6 +170,64 @@ class TestOnlineWeightUpdate(CustomTestCase):
         eagle_worker_v2.EAGLEWorkerV2.refresh_weight_copies(
             SimpleNamespace(_draft_worker=None)
         )
+
+
+class TestDraftHeadPlacement(CustomTestCase):
+    def test_direct_update_of_all_runners_skips_the_packed_copy(self):
+        """A direct update sending lm_head.weight to every runner must not write the
+        draft's packed copy (a shape mismatch); end_weight_update re-derives it."""
+        model = nn.Module()
+        model.lm_head = make_nvfp4_draft_lm_head(_head(seed=0))
+        model.proj = nn.Linear(8, 8, bias=False, device="cuda")
+        packed = model.lm_head.weight.data.clone()
+        new_proj = torch.randn(8, 8, device="cuda")
+        _model_load_weights_direct(
+            model,
+            [
+                ("lm_head.weight", _head(seed=1).weight.data),
+                ("proj.weight", new_proj),
+            ],
+        )
+        self.assertTrue(torch.equal(model.lm_head.weight.data, packed))
+        self.assertTrue(torch.equal(model.proj.weight.data, new_proj))
+
+    def test_packed_copy_lives_in_the_weights_region(self):
+        """With the memory saver, releasing the weights must release the copy too."""
+        regions = []
+
+        class Adapter:
+            @contextlib.contextmanager
+            def region(self, tag, enable_cpu_backup=False):
+                regions.append((tag, enable_cpu_backup))
+                yield
+
+        features = SimpleNamespace(
+            enable_weights_cpu_backup=False, enable_draft_weights_cpu_backup=True
+        )
+        with mock.patch(
+            "sglang.srt.runtime_context.get_exec",
+            return_value=SimpleNamespace(features=features),
+        ):
+            make_nvfp4_draft_lm_head(_head(), memory_saver_adapter=Adapter())
+        self.assertEqual(regions, [(GPU_MEMORY_TYPE_WEIGHTS, True)])
+
+    def test_only_sm_12_0_gets_the_packed_copy(self):
+        """SM 12.1 (DGX Spark) keeps the draft on the shared BF16 head."""
+        head = _head()
+        with (
+            mock.patch(
+                "sglang.srt.layers.vocab_parallel_embedding.ParallelLMHead", nn.Module
+            ),
+            mock.patch(
+                "sglang.srt.layers.quantization.unquant.sm120_qwen_request_rows",
+                return_value=4,
+            ),
+        ):
+            for capability, expected in (((12, 0), True), ((12, 1), False)):
+                with mock.patch(
+                    "torch.cuda.get_device_capability", return_value=capability
+                ):
+                    self.assertIs(nvfp4_draft_lm_head_applies(head), expected)
 
 
 if __name__ == "__main__":

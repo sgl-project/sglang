@@ -2144,7 +2144,10 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_model.lm_head = unwrap_lora_layer(
             self._target_worker.model_runner.model.lm_head
         )
-        self.draft_model.set_hot_vocab(torch.tensor(load_token_map(token_map)))
+        self.draft_model.set_hot_vocab(
+            torch.tensor(load_token_map(token_map)),
+            memory_saver_adapter=self.draft_model_runner.memory_saver_adapter,
+        )
         if self._target_tp_rank == 0:
             logger.info(
                 "DFLASH draft candidates restricted to %d hot tokens from %s.",

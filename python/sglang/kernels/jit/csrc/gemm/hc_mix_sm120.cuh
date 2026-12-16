@@ -583,8 +583,12 @@ struct Operands {
 template <int M, bool NORM, int EARLY, bool PREFETCH_UP, bool PDL>
 inline void launch_lowm(Operands const& o) {
   auto const down_fn = norm_down_lowm_kernel<M, NORM, EARLY, PDL>;
-  int const shared = M * kWidth * static_cast<int>(sizeof(bf16));
-  host::RuntimeDeviceCheck(::cudaFuncSetAttribute(down_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+  constexpr int shared = M * kWidth * static_cast<int>(sizeof(bf16));
+  // One row (16 KiB) fits the default limit next to the static shared memory;
+  // from 3 rows (48 KiB) the launch needs the opt-in.
+  if constexpr (M > 1) {
+    host::RuntimeDeviceCheck(::cudaFuncSetAttribute(down_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+  }
   host::LaunchKernel(kRank / kLowMRowsPerBlock, kDownThreads, o.device, shared)(
       down_fn, o.x, o.norm_w, o.down, o.normed, o.t, o.eps);
   host::LaunchKernel(kHidden / (2 * kUpWarps), kUpWarps * 32, o.device)

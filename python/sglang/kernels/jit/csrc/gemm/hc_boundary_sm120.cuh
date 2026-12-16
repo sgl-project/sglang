@@ -418,8 +418,12 @@ inline void dispatch_boundary_tile(BoundaryOperands const& o) {
 template <int M, bool COMBINE, int EARLY>
 inline void launch_boundary(BoundaryOperands const& o) {
   auto const down_fn = boundary_down_kernel<M, COMBINE, EARLY, true>;
-  int const shared = M * kWidth * static_cast<int>(sizeof(bf16));
-  host::RuntimeDeviceCheck(::cudaFuncSetAttribute(down_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+  constexpr int shared = M * kWidth * static_cast<int>(sizeof(bf16));
+  // One row (16 KiB) fits the default limit next to the static shared memory;
+  // from 3 rows (48 KiB) the launch needs the opt-in.
+  if constexpr (M > 1) {
+    host::RuntimeDeviceCheck(::cudaFuncSetAttribute(down_fn, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+  }
   int const blocks = kDownBlocks + (o.inject != nullptr ? kInjectBlocks : 0);
   host::LaunchKernel(blocks, kDownThreads, o.device, shared)
       .enable_pdl(true)(

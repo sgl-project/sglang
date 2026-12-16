@@ -149,6 +149,17 @@ def _fused_candidate_all_gather(
     return gathered_vals, gathered_ids
 
 
+def unsharded_head_vocab_size(lm_head: nn.Module) -> Optional[int]:
+    """Vocabulary rows of a head every rank holds whole, else None (vocab-sharded)."""
+    # A head tied to a plain nn.Embedding (Gemma-4) holds the whole vocabulary on
+    # every rank, so it has no tp_size, org_vocab_size or shard_indices.
+    if isinstance(lm_head, nn.Embedding):
+        return int(lm_head.weight.shape[0])
+    if lm_head.tp_size == 1:
+        return int(lm_head.org_vocab_size)
+    return None
+
+
 def candidate_topk(
     hidden: torch.Tensor,
     lm_head: nn.Module,
@@ -187,11 +198,10 @@ def candidate_topk(
             "group other than the draft's; with dp attention, pass "
             "--enable-dp-lm-head."
         )
-    tp = replicated or lm_head.tp_size == 1
-    if replicated:
-        num_org = int(weight.shape[0])
-    elif tp:
-        num_org = int(lm_head.org_vocab_size)
+    whole_vocab = unsharded_head_vocab_size(lm_head)
+    tp = whole_vocab is not None
+    if tp:
+        num_org = whole_vocab
     else:
         num_org = int(lm_head.shard_indices.num_org_elements)
     logits = _project_candidate_logits(

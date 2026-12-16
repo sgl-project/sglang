@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import logging
 from functools import partial
-from typing import Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -63,6 +63,7 @@ from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
     muse_gfx95_like,
+    unsharded_head_vocab_size,
 )
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
@@ -72,6 +73,7 @@ from sglang.srt.speculative.dflash_utils import (
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
+from sglang.srt.speculative.draft_lm_head_nvfp4 import derived_weights_region
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     BumpAllocator,
@@ -108,6 +110,9 @@ if muse_gfx95_like:
 _GFX950_ROWMAJOR_WEIGHTS = ((2560, 8192), (8192, 7168), (14336, 8192))
 _GFX950_HIPBLASLT_WEIGHTS = ((14336, 8192),)
 _GFX950_HIPBLASLT_ROWS = range(33, 129)
+if TYPE_CHECKING:
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
 logger = logging.getLogger(__name__)
 
 
@@ -2063,18 +2068,23 @@ class DFlash2DraftModel(DFlashDraftModel):
             logits.div_(softcap).tanh_().mul_(softcap)
         return logits
 
-    def set_hot_vocab(self, token_ids: torch.Tensor) -> None:
+    def set_hot_vocab(
+        self,
+        token_ids: torch.Tensor,
+        *,
+        memory_saver_adapter: Optional[TorchMemorySaverAdapter] = None,
+    ) -> None:
         """Restrict draft candidates to token_ids (a dense, unsharded head only)."""
         head = self.lm_head
         assert head is not None, "draft_model.lm_head unset before set_hot_vocab"
-        if head.tp_size != 1 or not is_dense_head_weight(head.weight):
+        vocab_size = unsharded_head_vocab_size(head)
+        if vocab_size is None or not is_dense_head_weight(head.weight):
             raise ValueError(
-                "--speculative-token-map with DFLASH needs a dense, unsharded "
-                f"lm_head; this one has tp_size={head.tp_size}."
+                "--speculative-token-map with DFLASH needs a dense, unsharded lm_head."
             )
         _check_hot_token_ids(
             token_ids,
-            vocab_size=head.org_vocab_size,
+            vocab_size=vocab_size,
             top_k=self.candidate_selector.top_k,
         )
         weight = head.weight
@@ -2082,7 +2092,8 @@ class DFlash2DraftModel(DFlashDraftModel):
         self.hot_token_ids = ids
         # A copy of the selected rows; refresh_hot_vocab() re-copies them after
         # online weight updates.
-        self.hot_head_weight = weight[ids].contiguous()
+        with derived_weights_region(memory_saver_adapter):
+            self.hot_head_weight = weight[ids].contiguous()
 
     @torch.no_grad()
     def refresh_hot_vocab(self) -> None:

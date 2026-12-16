@@ -747,7 +747,7 @@ def _bf16_gemm_dispatch_impl(
     if output is not None:
         return output if addend is None else output.add_(addend)
     m = x.numel() // x.shape[-1]
-    if _sm120_pdl_gemv_eligible(x, weight, bias):
+    if _sm120_pdl_gemv_eligible(x, weight, bias, rows=m):
         output = sm120_pdl_gemv(x, weight)
     elif _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]
@@ -887,10 +887,16 @@ def _sm120_pdl_gemv_eligible(
     weight: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
     layer: Optional[torch.nn.Module] = None,
+    *,
+    rows: Optional[int] = None,
 ) -> bool:
+    if _sm120_qwen_request_rows == 0:
+        return False
+    if rows is None:
+        rows = x.numel() // x.shape[-1]
     # MoE routers stay on the GEMM: the GEMV's rounding can change expert choice.
     return (
-        x.numel() // x.shape[-1] <= _sm120_qwen_request_rows
+        rows <= _sm120_qwen_request_rows
         and not getattr(layer, "is_moe_router", False)
         and not torch.compiler.is_compiling()
         and not is_batch_invariant_mode_enabled()

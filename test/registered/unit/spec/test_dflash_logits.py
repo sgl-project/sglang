@@ -1,3 +1,4 @@
+import contextlib
 import sys
 import tempfile
 import threading
@@ -10,6 +11,7 @@ import pytest
 import torch
 from transformers import LlamaConfig
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_WEIGHTS
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -1312,6 +1314,34 @@ class TestDFlashHotVocabulary(CustomTestCase):
         model = self._model(torch.float32)
         model.refresh_hot_vocab()
         self.assertIsNone(model.hot_head_weight)
+
+    def test_tied_embedding_head_takes_a_token_map(self):
+        """A head tied to a plain nn.Embedding (Gemma 4) has no tp_size; mapping it
+        must still bind, and candidates stay global ids."""
+        model = self._model(torch.float32)
+        tied = torch.nn.Embedding(11, 8)
+        with torch.no_grad():
+            tied.weight.copy_(model.lm_head.weight[:11])
+        model.lm_head = tied
+        model.set_hot_vocab(torch.tensor([10, 2, 7, 0, 9]))
+        ids, _ = model.compute_candidates(torch.ones(6, 8))
+        self.assertEqual(ids.tolist(), [[10, 9, 7]] * 6)
+
+    def test_hot_head_copy_lives_in_the_weights_region(self):
+        """With the memory saver, releasing the weights must release the copy too."""
+        regions = []
+
+        class Adapter:
+            @contextlib.contextmanager
+            def region(self, tag, enable_cpu_backup=False):
+                regions.append(tag)
+                yield
+
+        model = self._model(torch.float32)
+        model.set_hot_vocab(
+            torch.tensor([10, 2, 7, 0, 9]), memory_saver_adapter=Adapter()
+        )
+        self.assertEqual(regions, [GPU_MEMORY_TYPE_WEIGHTS])
 
     def test_invalid_map_does_not_replace_an_existing_valid_binding(self):
         """Failed startup binding must not partially replace an admitted map."""
