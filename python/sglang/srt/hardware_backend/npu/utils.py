@@ -460,7 +460,7 @@ def maybe_clone_nz_weight(src: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
     ):
         return src
 
-    # After view(dtype), the NPU descriptor may still count bytes as elements.
+    # A stale uint8 count overstates the storage size for wider dtypes.
     storage_bytes = torch.ops.npu.get_storage_size(src) * src.element_size()
     if storage_bytes > src.untyped_storage().nbytes():
         return src.clone(memory_format=torch.contiguous_format)
