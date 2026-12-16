@@ -5,13 +5,15 @@ metatags:
     description: "Serve HiDream-O1-Image for pixel-space text-to-image generation with SGLang Diffusion."
 tag: NEW
 modalities: [image]
+use_cases: [image-generation]
+capabilities: [t2i]
+highlights: ["pixel-space", "8B UiT"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#image">Image</a><a href="/cookbook/browse/by-modality?tag=t2i">T2I</a><span>pixel-space</span><span>8B UiT</span></div>
+
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/HiDream/hidream-o1-image.jsx';
-
-<DiffusionModelTags tags={["image", "text-to-image", "pixel-space", "8B UiT"]} />
 
 ## 1. Quick start
 
