@@ -706,7 +706,7 @@ class RustMmProcessor:
             MM_TRANSPORT_STATS.record_shm(stub=feature)
             # The worker placed this item's buffer in a named POSIX segment
             # (see `_use_feature_shm`). Build the stub in its
-            # post-`__setstate__` form: rank 0 never pickle-roundtrips its
+            # post-`__setstate__` form: rank 0 never transmits its
             # own copy, and `materialize()` needs the mapped view.
             stub = ShmPointerMMData.__new__(ShmPointerMMData)
             stub.__setstate__(
@@ -820,8 +820,7 @@ class PythonMmFallback:
 
     @classmethod
     def unwrap(cls, buffers):
-        """Rebuilds the output with its tensors viewing the ring buffer: no copy
-        and no torch unpickling on the scheduler thread."""
+        """Decode MessagePack metadata and view tensor bytes in the ring buffer."""
         payload = memoryview(buffers["mm.feature.0"]).cast("B")
         from sglang.srt.multimodal.wire import RingDecoder
 

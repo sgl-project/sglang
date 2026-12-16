@@ -128,11 +128,18 @@ Use `sglang generate --help` and `sglang serve --help` for the full argument lis
 - `--pe-server-url {HTTPADDRESS}`: url of SGLang server hosting the PE model (e.g., for ERNIE-Image). See [Models with Prompt Enhancement](/docs/sglang-diffusion/models_with_pe).
 - `--prompt-enhancer-config {JSON_FILE}`: configure an independent SRT LLM/VLM for opt-in HTTP prompt rewriting. Requests use `enhance_prompt=true`; no enhancer runs by default. See [Prompt enhancement](/docs/sglang-diffusion/models_with_pe).
 
-Keep internal scheduler ports on a trusted network: they use Python pickle,
-not an authenticated public API. On a monolithic scheduler, malformed payloads
-in valid request envelopes receive an error without discarding other requests
-received in the same poll.
-This isolation does not make untrusted pickle safe or recover from GPU failures.
+Keep internal scheduler ports on a trusted network. The scheduler accepts
+versioned MessagePack messages without peer authentication. Drain pending work
+and upgrade the frontend, scheduler, and workers together. Old pickle messages
+are rejected. A monolithic scheduler returns a per-request error for a malformed
+payload in a valid envelope and continues processing other requests in that poll.
+
+For `/update_weights_from_tensor`, encode each rank's named tensors with
+`encode_named_tensors(named_tensors, output_str=True)` from
+`sglang.multimodal_gen.runtime.post_training.weight_wire`. Pass the resulting
+base64 strings in the `serialized_named_tensors` JSON array. The encoder copies
+tensor data to CPU. Account for this copy and base64 expansion when sizing
+weight updates.
 
 ### Disaggregated serving
 

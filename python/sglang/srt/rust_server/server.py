@@ -1046,7 +1046,7 @@ class RustServer:
             obj.token_ids_logprob = token_ids_logprob.tolist()
         if self._multimodal_enabled and "mm.meta" in buffers:
             # Wrapping the worker's buffers into tensors is the only Python
-            # step of the Rust pipeline (the Python fallback unpickles); a
+            # step of the Rust pipeline (the fallback decodes MessagePack); a
             # text-only request on a multimodal model carries no `mm.*` buffers.
             obj.mm_inputs = self._wrap_mm_result(buffers)
             if self._mm_cache_namespace is None:
