@@ -32,7 +32,6 @@ import tempfile
 import threading
 import time
 import traceback
-import uuid
 import weakref
 from contextlib import asynccontextmanager
 from functools import partial
@@ -51,8 +50,8 @@ from typing import (
 )
 
 import aiohttp
+import meteorjson
 import numpy as np
-import orjson
 import requests
 import setproctitle
 import torch
@@ -73,14 +72,13 @@ from fastapi import (
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import SkipValidation, ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
 from sglang.srt.configs.nemotron_decision import is_nemotron_decision
-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.entrypoints.anthropic.protocol import (
     AnthropicCountTokensRequest,
@@ -157,6 +155,7 @@ from sglang.srt.entrypoints.uvicorn_worker_spawn import (
 from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -238,6 +237,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.auth import add_api_key_middleware, admin_auth_headers
 from sglang.srt.utils.json_response import (
+    ORJSONResponse,
     SGLangORJSONResponse,
     dumps_json,
     model_json_response,
@@ -336,6 +336,7 @@ async def init_multi_tokenizer() -> ServerArgs:
 @asynccontextmanager
 async def lifespan(fast_api_app: FastAPI):
     warmup_thread = None
+    metrics_renderer = None
     if getattr(fast_api_app, "is_single_tokenizer_mode", False):
         server_args = fast_api_app.server_args
         warmup_thread_kwargs = fast_api_app.warmup_thread_kwargs
@@ -350,7 +351,7 @@ async def lifespan(fast_api_app: FastAPI):
 
     # Add prometheus middleware
     if get_observability().enable_metrics:
-        add_prometheus_middleware(app)
+        metrics_renderer = add_prometheus_middleware(app)
         enable_func_timer()
         init_http_request_metrics()
 
@@ -488,18 +489,21 @@ async def lifespan(fast_api_app: FastAPI):
             await tool_server.aclose()
         if warmup_thread is not None:
             warmup_thread.join()
+        if metrics_renderer is not None:
+            await metrics_renderer.aclose()
 
 
 # Fast API
 class ORJSONRequest(Request):
-    """Request whose ``json()`` uses orjson, for the tens-of-MB multimodal
+    """Request whose ``json()`` uses meteorjson, for the tens-of-MB multimodal
     bodies FastAPI would otherwise hand to stdlib json. Stricter than stdlib
-    on bare NaN/Infinity and >64-bit ints: those now 400 instead of parsing.
+    on bare NaN/Infinity and on numbers past the float64 range: those now 400
+    instead of parsing. Integers past 64 bits decode as floats, not ints.
     """
 
     async def json(self) -> Any:
         if not hasattr(self, "_json"):
-            self._json = orjson.loads(await self.body())
+            self._json = meteorjson.loads(await self.body())
         return self._json
 
 
@@ -809,9 +813,8 @@ async def health_generate(request: Request) -> Response:
         return Response(status_code=200)
 
     sampling_params = {"max_new_tokens": 1, "temperature": 0.0}
-    # uuid keeps rids unique across tokenizer workers (a bare time.time() can
-    # collide, and colliding rids overwrite each other's detokenize state).
-    rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+    # The manager admits the health-check prefix only on a rid it minted.
+    rid = _global_state.tokenizer_manager.create_health_check_rid()
 
     if _global_state.tokenizer_manager.is_generation:
         gri = GenerateReqInput(
@@ -840,7 +843,7 @@ async def health_generate(request: Request) -> Response:
         await asyncio.sleep(1)
         if _global_state.tokenizer_manager.last_receive_tstamp > tic:
             task.cancel()
-            _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+            _global_state.tokenizer_manager.finish_health_check(rid)
             _global_state.tokenizer_manager.server_status = ServerStatus.Up
             return Response(status_code=200)
 
@@ -854,7 +857,7 @@ async def health_generate(request: Request) -> Response:
         f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
         f"last_heartbeat time: {last_receive_time}"
     )
-    _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+    _global_state.tokenizer_manager.finish_health_check(rid)
     _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
     return Response(status_code=503)
 
@@ -930,6 +933,7 @@ async def server_info(request: Request):
 
     server_args = _global_state.tokenizer_manager.server_args
 
+    chat = request.app.state.openai_serving_chat
     return msgspec_to_builtins(
         redact_watermark_secrets(
             {
@@ -939,7 +943,8 @@ async def server_info(request: Request):
                 "version": __version__,
                 "frontend": "python",
                 # sgl-router's /v1/messages reads it to place inline system turns.
-                "supports_inline_system": request.app.state.openai_serving_chat.supports_inline_system,
+                "supports_inline_system": chat.supports_inline_system,
+                "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
             }
         )
     )
@@ -947,6 +952,7 @@ async def server_info(request: Request):
 
 # example usage:
 # curl -s -X POST http://localhost:30000/set_internal_state -H "Content-Type: application/json" -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" -d '{"server_args": {"pp_max_micro_batch_size": 8}}'
+# curl -s -X POST http://localhost:30000/set_internal_state -H "Content-Type: application/json" -H "Authorization: Bearer ${SGLANG_ADMIN_API_KEY}" -d '{"server_args": {"max_running_requests_cap": 32}}'
 @app.api_route("/set_internal_state", methods=["POST", "PUT"])
 async def set_internal_state(
     obj: Annotated[SetInternalStateReq, Body()], request: Request
@@ -1732,7 +1738,7 @@ async def load_lora_adapter_from_tensors(
 async def unload_lora_adapter(
     obj: Annotated[UnloadLoRAAdapterReqInput, Body()], request: Request
 ):
-    """Load a new LoRA adapter without re-launching the server."""
+    """Unload a LoRA adapter without re-launching the server."""
     result = await _global_state.tokenizer_manager.unload_lora_adapter(obj, request)
     status_code = HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST
     return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
@@ -2120,6 +2126,15 @@ async def openai_v1_realtime_transcription(ws: WebSocket):
     await ws.app.state.openai_serving_transcription.handle_websocket(ws)
 
 
+def _lora_model_card(lora_ref: LoRARef, parent: str) -> ModelCard:
+    return ModelCard(
+        id=lora_ref.lora_name,
+        root=lora_ref.lora_path,
+        parent=parent,
+        max_model_len=None,
+    )
+
+
 @app.get("/v1/models", response_class=ORJSONResponse)
 async def available_models():
     """Show available models. OpenAI-compatible endpoint."""
@@ -2140,14 +2155,7 @@ async def available_models():
     if get_lora().enable_lora:
         lora_registry = _global_state.tokenizer_manager.lora_registry
         for _, lora_ref in lora_registry.get_all_adapters().items():
-            model_cards.append(
-                ModelCard(
-                    id=lora_ref.lora_name,
-                    root=lora_ref.lora_path,
-                    parent=served_model_names[0],
-                    max_model_len=None,
-                )
-            )
+            model_cards.append(_lora_model_card(lora_ref, served_model_names[0]))
 
     return ModelList(data=model_cards)
 
@@ -2158,6 +2166,13 @@ async def retrieve_model(model: str):
     served_model_names = [_global_state.tokenizer_manager.served_model_name]
 
     if model not in served_model_names:
+        lora_ref = (
+            _global_state.tokenizer_manager.lora_registry.get_all_adapters().get(model)
+            if get_lora().enable_lora
+            else None
+        )
+        if lora_ref is not None:
+            return _lora_model_card(lora_ref, served_model_names[0])
         return ORJSONResponse(
             status_code=404,
             content={
@@ -2471,7 +2486,7 @@ async def vertex_generate(
     )
     ret = await generate_request(req, raw_request)
     if isinstance(ret, Response) and ret.status_code == 200 and hasattr(ret, "body"):
-        return ORJSONResponse({"predictions": orjson.loads(ret.body)})
+        return ORJSONResponse({"predictions": meteorjson.loads(ret.body)})
     return ret
 
 
