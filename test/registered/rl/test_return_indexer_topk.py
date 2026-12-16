@@ -107,12 +107,21 @@ class TestReturnIndexerTopk(CustomTestCase):
             f"(max index {topk.max()}, sequence length {seqlen_minus_1 + 1})",
         )
 
+        # Short rows select every causal position exactly once.
+        for r, row in enumerate(topk[:INDEX_TOPK]):
+            expected = np.arange(r + 1, dtype=row.dtype)
+            ordered = np.sort(row, axis=-1)
+            np.testing.assert_array_equal(ordered[:, : INDEX_TOPK - r - 1], -1)
+            np.testing.assert_array_equal(
+                ordered[:, -(r + 1) :], np.broadcast_to(expected, (num_layers, r + 1))
+            )
+
     def _check_skip_topk_equality(self, topk: np.ndarray):
         """Layers L in {2, 4, 6, ...} must byte-equal layer L-1 with freq=2.
 
         With `skip_topk = max(layer_id - 1, 0) % freq != 0`, freq=2 yields
         skip=True for L >= 2 with L-1 odd → L even (>= 2). The forward_mla.py
-        skip-path mirrors prev_topk_indices into layer L's slot.
+        skip path copies layer L-1's captured positions into layer L's slot.
         """
         for L in range(2, NUM_INDEXER_LAYERS, 2):
             np.testing.assert_array_equal(

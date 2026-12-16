@@ -21,6 +21,7 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha imp
 from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_shared_indexer_topk
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -105,7 +106,7 @@ class TestDSAIndexerIdle(unittest.TestCase):
         self.assertTrue(torch.all(result == -1))
 
 
-class TestDSAIndexerTopkCapture(unittest.TestCase):
+class TestDSAIndexerTopkCapture(CustomTestCase):
     """A replay consumer reads the captured top-k as positions in the request's own
     sequence; the capturer used to receive the KV-cache indices attention reads."""
 
@@ -173,7 +174,7 @@ class TestDSAIndexerTopkCapture(unittest.TestCase):
         self.assertTrue(run_indexer.call_args.kwargs["return_indices"])
 
 
-class TestDSATopkPositions(unittest.TestCase):
+class TestDSATopkPositions(CustomTestCase):
     """The captured positions and the indices attention reads come from one top-k
     selection, so a tie at the k-th score cannot split them."""
 
