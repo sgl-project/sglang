@@ -9,7 +9,14 @@ detection, MLA geometry, quantization) see them.
 from copy import deepcopy
 from typing import Any, Optional
 
+import msgspec
 from transformers.configuration_utils import PretrainedConfig
+
+from sglang.srt.configs.hy_v4 import HYV4VLVisionConfig
+from sglang.srt.configs.hy_v4_vl_processing import HYV4VLProcessor
+from sglang.srt.multimodal.customized_mm_processor_utils import (
+    register_customized_processor,
+)
 
 SPARSE_ATTENTION = "deepseek_sparse_attention"
 SLIDING_ATTENTION = "sliding_attention"
@@ -260,8 +267,14 @@ class HYV4FlashTextConfig(PretrainedConfig):
         self.indexer_types = indexer_types or ["full"] * num_hidden_layers
         # Per-layer-type rope; ``rope_parameters`` stays flat (the sparse layers'
         # values) for engine helpers that expect a single rope config.
+        self.mrope_section, self.mrope_interleaved = self._mrope_settings(
+            rope_parameters
+        )
         self.layer_rope_parameters = self._normalize_rope(rope_parameters)
         self.rope_parameters = dict(self.rope_for_layer_type(SPARSE_ATTENTION))
+        if self.mrope_section is not None:
+            self.rope_parameters["mrope_section"] = list(self.mrope_section)
+            self.rope_parameters["mrope_interleaved"] = self.mrope_interleaved
         self.rope_theta = self.rope_parameters["rope_theta"]
         self.rope_interleave = True
         self.indexer_rope_interleave = True
@@ -296,6 +309,24 @@ class HYV4FlashTextConfig(PretrainedConfig):
             value.pop("mrope_section", None)
             value.pop("mrope_interleaved", None)
         return nested
+
+    def _mrope_settings(self, rope: Optional[dict]):
+        rope = rope or {}
+        values = [rope, *(v for v in rope.values() if isinstance(v, dict))]
+        sections = {tuple(v["mrope_section"]) for v in values if "mrope_section" in v}
+        interleaved = {
+            v["mrope_interleaved"] for v in values if "mrope_interleaved" in v
+        }
+        if len(sections) > 1 or len(interleaved) > 1:
+            raise ValueError("MRoPE sections and interleaving must agree across layers")
+        if not sections:
+            return None, False
+        section = next(iter(sections))
+        if len(section) != 3 or 2 * sum(section) != self.qk_rope_head_dim:
+            raise ValueError(f"mrope_section must cover the rope dimension: {section}")
+        if False in interleaved:
+            raise ValueError("Hy4-Flash supports only interleaved MRoPE")
+        return section, True
 
     def rope_for_layer_type(self, layer_type: str) -> dict:
         return self.layer_rope_parameters[layer_type]
@@ -337,15 +368,93 @@ class HYV4FlashTextConfig(PretrainedConfig):
                 raise ValueError("engram_layer_ids are 1-based decoder layer numbers")
 
 
+class HYV4FlashDFlyConfig(msgspec.Struct, frozen=True, kw_only=True):
+    num_layers: int
+    mask_token_id: int
+    target_kv_layers: tuple[int, ...]
+    target_index_layers: tuple[int, ...]
+    target_index_topk: int
+    draft_index_topk: int
+    block_size: int
+
+
+def parse_dfly_config(
+    text_config: HYV4FlashTextConfig, block_size: int
+) -> HYV4FlashDFlyConfig:
+    def get(name, default=None):
+        return getattr(text_config, f"dfly_{name}", default)
+
+    num_layers = get("num_hidden_layers")
+    if type(num_layers) is not int or num_layers < 1:
+        raise ValueError("DFly requires a positive dfly_num_hidden_layers")
+    if get("mtp_fusion", "slot0") != "slot0":
+        raise ValueError("DFly requires slot0 fusion")
+    if get("enable_hidden_correction", True) is not True:
+        raise ValueError("DFly requires the hidden correction")
+    if get("enable_ihc", False) or get("mlp_type", "dense") != "dense":
+        raise ValueError("DFly requires dense FFNs without iHC")
+    if get("attn_causal", True) is not True:
+        raise ValueError("DFly requires causal attention")
+    if get("context_local_window") not in (None, 0):
+        raise ValueError("DFly context_local_window is not supported")
+    mask_token_id = get("mask_token_id")
+    if (
+        type(mask_token_id) is not int
+        or not 0 <= mask_token_id < text_config.vocab_size
+    ):
+        raise ValueError("DFly dfly_mask_token_id is outside the vocabulary")
+    topk = get("target_index_topk", text_config.index_topk)
+    if topk != text_config.index_topk:
+        raise ValueError("DFly target_index_topk disagrees with the target")
+    kv_layers = tuple(get("target_kv_layers") or ())
+    index_layers = get("target_index_layer")
+    if type(index_layers) is int:
+        index_layers = [index_layers] * num_layers
+    index_layers = tuple(index_layers or ())
+    n = text_config.num_hidden_layers
+    for name, layers in (("kv", kv_layers), ("index", index_layers)):
+        if len(layers) != num_layers or any(
+            type(i) is not int or not 0 <= i < n for i in layers
+        ):
+            raise ValueError(f"DFly needs one target {name} layer per draft layer")
+        if any(text_config.layer_types[i] != SPARSE_ATTENTION for i in layers):
+            raise ValueError("DFly target layers must be sparse attention layers")
+    if len(set(kv_layers)) != num_layers or len(set(index_layers)) != num_layers:
+        raise ValueError("DFly requires distinct target KV and index layers")
+    if not 2 <= block_size <= 17:
+        raise ValueError("DFly requires a draft block of 2..17 tokens")
+    return HYV4FlashDFlyConfig(
+        num_layers=num_layers,
+        mask_token_id=mask_token_id,
+        target_kv_layers=kv_layers,
+        target_index_layers=index_layers,
+        target_index_topk=topk,
+        draft_index_topk=-(-(topk + block_size) // 128) * 128,
+        block_size=block_size,
+    )
+
+
+@register_customized_processor(HYV4VLProcessor)
 class HYV4FlashConfig(PretrainedConfig):
     model_type = "hy_v4_flash"
-    sub_configs = {"text_config": HYV4FlashTextConfig}
+    sub_configs = {
+        "text_config": HYV4FlashTextConfig,
+        "vision_config": HYV4VLVisionConfig,
+    }
     keys_to_ignore_at_inference = ["past_key_values"]
 
     def __init__(
         self,
         text_config: Any = None,
         vision_config: Optional[dict] = None,
+        image_start_token_id: int = 120118,
+        image_end_token_id: int = 120119,
+        image_token_id: int = 120120,
+        image_newline_token_id: int = 120121,
+        video_start_token_id: int = 120122,
+        video_end_token_id: int = 120123,
+        video_token_id: int = 120124,
+        language_model_only: bool = False,
         **kwargs,
     ):
         if isinstance(text_config, dict):
@@ -360,8 +469,15 @@ class HYV4FlashConfig(PretrainedConfig):
             self.text_config = HYV4FlashTextConfig(**top_level)
         else:
             self.text_config = text_config
-        # The engine reads this to serve the text model without multimodal setup.
-        self.language_model_only = True
+        self.vision_config = self._build_vision_config(vision_config)
+        self.image_start_token_id = image_start_token_id
+        self.image_end_token_id = image_end_token_id
+        self.image_token_id = image_token_id
+        self.image_newline_token_id = image_newline_token_id
+        self.video_start_token_id = video_start_token_id
+        self.video_end_token_id = video_end_token_id
+        self.video_token_id = video_token_id
+        self.language_model_only = language_model_only
         quant = getattr(self.text_config, "quantization_config", None)
         if quant is not None:
             kwargs["quantization_config"] = quant
@@ -371,9 +487,27 @@ class HYV4FlashConfig(PretrainedConfig):
                 setattr(self, key, getattr(self.text_config, key))
         if self.architectures:
             self.text_config.architectures = list(self.architectures)
+        for key, value in kwargs.items():
+            if key.startswith("dfly_"):
+                setattr(self.text_config, key, deepcopy(value))
+
+    def _build_vision_config(self, vision_config) -> Optional[HYV4VLVisionConfig]:
+        if vision_config is None:
+            return None
+        if not isinstance(vision_config, HYV4VLVisionConfig):
+            vision_config = HYV4VLVisionConfig(**vision_config)
+        hidden_size = self.text_config.hidden_size
+        if vision_config.out_hidden_size is None:
+            vision_config.out_hidden_size = hidden_size
+        if vision_config.out_hidden_size != hidden_size:
+            raise ValueError("Hy4-Flash projector output must match text hidden_size")
+        if vision_config.cat_extra_token:
+            raise ValueError("Hy4-Flash vision does not support cat_extra_token")
+        vision_config.text_hidden_size = hidden_size
+        return vision_config
 
     def get_text_config(self, *args, **kwargs):
         return self.text_config
 
 
-__all__ = ["HYV4FlashConfig", "HYV4FlashTextConfig"]
+__all__ = ["HYV4FlashConfig", "HYV4FlashDFlyConfig", "HYV4FlashTextConfig"]

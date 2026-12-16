@@ -71,9 +71,6 @@ class DWDPWeightManager:
             return self._moe_layer_indices[pos]
         return None
 
-    def first_moe_layer(self) -> int:
-        return self._moe_layer_indices[0]
-
     def prefetch_layer(self, layer_idx: int) -> None:
         buf_idx = self._weight_buffer.buffer_index_for_layer(layer_idx)
 

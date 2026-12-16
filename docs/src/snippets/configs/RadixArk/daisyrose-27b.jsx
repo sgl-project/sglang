@@ -13,11 +13,12 @@
 export const config = {
   modelName: "DaisyRose-27B",
 
-  supportedHardware: ["gb300", "h200", "rtx6000", "rtx5090", "dgx-spark"],
+  supportedHardware: ["gb300", "h200", "rtxpro6000", "rtx5090", "dgx-spark", "arc_b"],
 
   hardware: [
-    { id: "rtx6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
+    { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
 
   matchDims: [
@@ -43,6 +44,8 @@ export const config = {
         { id: "none", label: "None" },
         {
           id: "eagle", label: "EAGLE",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG only supports no speculative decoding",
           // EAGLE and DSPARK need opposite mem-fraction corrections on the
           // 32GB RTX 5090, so each option strips the cell's value and re-pins
           // its own.
@@ -56,7 +59,7 @@ export const config = {
             "--speculative-num-steps 3",
             "--speculative-eagle-topk 1",
             "--speculative-num-draft-tokens 4",
-            ...(["rtx5090", "rtx6000", "dgx-spark"].includes(sel.hw)
+            ...(["rtx5090", "rtxpro6000", "dgx-spark"].includes(sel.hw)
               ? ["--enable-linear-replayssm-spec"]
               : []),
             ...(sel.hw === "rtx5090"
@@ -68,6 +71,8 @@ export const config = {
         },
         {
           id: "dspark", label: "DSPARK",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG only supports no speculative decoding",
           // The draft model is trained on Qwen3.8-27B; on DaisyRose-27B it is
           // accepted for 3.4-3.5 tokens per step.
           stripPrefixes: (sel) =>
@@ -110,8 +115,10 @@ export const config = {
       stripPrefixes: ["--mamba-radix-cache-strategy"],
       options: [
         { id: "low-latency", label: "Low-Latency",
+          disabled: (sel) => sel.hw === "arc_b",
           flags: ["--mamba-radix-cache-strategy extra_buffer"] },
         { id: "high-throughput", label: "High-Throughput",
+          disabled: (sel) => sel.hw === "arc_b",
           flags: ["--mamba-radix-cache-strategy extra_buffer_lazy"] },
       ],
     },
@@ -120,8 +127,14 @@ export const config = {
       title: "Mamba SSM Dtype",
       default: "float32",
       options: [
-        { id: "float32",  label: "float32",  flags: ["--mamba-ssm-dtype float32"] },
-        { id: "bfloat16", label: "bfloat16", flags: ["--mamba-ssm-dtype bfloat16"] },
+        { id: "float32",  label: "float32",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG does not support selecting the Mamba SSM dtype",
+          flags: ["--mamba-ssm-dtype float32"] },
+        { id: "bfloat16", label: "bfloat16",
+          disabled: (sel) => sel.hw === "arc_b",
+          disableReason: "BMG does not support selecting the Mamba SSM dtype",
+          flags: ["--mamba-ssm-dtype bfloat16"] },
       ],
     },
   ],
@@ -146,7 +159,7 @@ export const config = {
   // --random-range-ratio 1 pins ISL exactly; --flush-cache measures cache-cold.
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang-oai \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -169,9 +182,11 @@ export const config = {
     ["gsm8k_pct", "GSM8K", "%"],
   ],
 
+  runModes: (s) => s.hw === "arc_b" ? ["python"] : ["python", "docker"],
+
   dockerImages: {
     h200:    "lmsysorg/sglang:latest",
-    rtx6000: "lmsysorg/sglang:latest",
+    rtxpro6000: "lmsysorg/sglang:latest",
     rtx5090: "lmsysorg/sglang:latest",
     "dgx-spark": "lmsysorg/sglang:latest",
     gb300:   "lmsysorg/sglang:latest",
@@ -375,7 +390,7 @@ export const config = {
       ],
     },
     {
-      match: { hw: "rtx6000", variant: "default", quant: "nvfp4", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "nvfp4", nodes: "single" },
       verified: false,
       verificationStatus: "unverified",
       env: [],
@@ -393,7 +408,7 @@ export const config = {
       ],
     },
     {
-      match: { hw: "rtx6000", variant: "default", quant: "fp8", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "fp8", nodes: "single" },
       verified: false,
       verificationStatus: "unverified",
       env: [],
@@ -411,7 +426,7 @@ export const config = {
       ],
     },
     {
-      match: { hw: "rtx6000", variant: "default", quant: "bf16", nodes: "single" },
+      match: { hw: "rtxpro6000", variant: "default", quant: "bf16", nodes: "single" },
       verified: false,
       verificationStatus: "unverified",
       env: [],
@@ -504,6 +519,36 @@ export const config = {
         "--chunked-prefill-size 2048",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "bf16", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "fp8", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--tp 2",
+        "--mem-fraction-static 0.8",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],

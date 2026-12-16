@@ -100,7 +100,7 @@ class TransformersAutoMultimodalProcessor(BaseMultimodalProcessor):
         discard_alpha_channel = image_io.get("discard_alpha_channel", True)
         images = []
         for data in image_data:
-            img, _ = load_image(data)
+            img, _ = load_image(data, gpu_image_decode=False)
             if discard_alpha_channel and img.mode != "RGB":
                 img = img.convert("RGB")
             images.append(img)
