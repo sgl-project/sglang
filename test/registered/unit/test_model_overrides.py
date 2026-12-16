@@ -530,8 +530,10 @@ class TestInkling2DataParallelism(_IsolatedPublish):
         from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
 
         def resolve(arch="Inkling2ForConditionalGeneration", **fields):
-            args = ServerArgs(model_path="dummy", device="cpu", tp_size=4, **fields)
-            with override_platform(is_cuda=False, is_hip=False, is_sm120=False):
+            args = ServerArgs(model_path="dummy", device="cuda", tp_size=4, **fields)
+            with override_platform(
+                is_cuda=True, is_hip=False, device_sm=90, is_sm90=True, is_sm120=False
+            ):
                 _inkling_overrides(args, SimpleNamespace(architectures=[arch]))
 
         for fields in (
@@ -771,6 +773,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 moe_dp_size=1,
                 ep_size=1,
                 attn_dp_size=1,
+                ep_join_mode=None,
                 moe_a2a_backend="none",
                 moe_runner_backend="auto",
                 encoder_only=False,
