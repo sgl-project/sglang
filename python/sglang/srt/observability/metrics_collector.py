@@ -832,7 +832,7 @@ class SchedulerMetricsCollector(_StatLoggerDIMixin):
             )
             self.lora_pool_slots_total = Gauge(
                 name="sglang:lora_pool_slots_total",
-                documentation="Total number of LoRA adapter slots available (max_loras_per_batch).",
+                documentation="Total number of LoRA adapter slots available (max_device_loras).",
                 labelnames=labels.keys(),
                 multiprocess_mode="mostrecent",
             )

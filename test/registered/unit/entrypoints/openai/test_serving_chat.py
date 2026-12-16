@@ -30,6 +30,7 @@ from transformers.utils.chat_template_utils import _compile_jinja_template
 from xgrammar import Grammar
 from xgrammar.testing import _is_grammar_accept_string
 
+from sglang.srt.entrypoints.openai.chat_encoding_adapters import NativePrompt
 from sglang.srt.entrypoints.openai.kimi_k3_wire import (
     GENERATION_STUB_TOKENS,
     KimiK3ChatWire,
@@ -73,6 +74,7 @@ from sglang.srt.parser.template_detection import (
     ReasoningToggleConfig,
     detect_reasoning_pattern,
 )
+from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.runtime_context import get_context, publish, reset_context
 from sglang.srt.sampling.sampling_params import (
     ANSWER_FRAME_OFF,
@@ -180,6 +182,7 @@ class _MockTokenizerManager:
     """Minimal mock that satisfies OpenAIServingChat."""
 
     def __init__(self):
+        self.mm_processor = None
         self.model_config = Mock(is_multimodal=False, vocab_size=32000)
         self.server_args = Mock(
             model_path="deepseek-ai/DeepSeek-V4-Flash",
@@ -592,6 +595,129 @@ class ServingChatTestCase(CustomTestCase):
             ],
             ["call-a", "call-b", "call-c", "call-d"],
         )
+
+    def _install_qwen4_processor(self, normalize):
+        from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
+
+        class Qwen4VLProcessor:
+            chat_template = None
+
+        processor = Qwen4VLProcessor()
+        processor.tokenizer = self.tm.tokenizer
+        if normalize is not None:
+            processor.normalize_messages = normalize
+        self.tm.processor = processor
+        self.tm.mm_processor = QwenVLImageProcessor.__new__(QwenVLImageProcessor)
+        self.tm.mm_processor._processor = processor
+
+    def _qwen4_media_chat(self, normalize):
+        # Render in call order independently of the processor's normalization.
+        render = self._render_tool_results_in_call_order
+
+        class Qwen4Tokenizer:
+            chat_template = None
+
+            def apply_chat_template(self, messages, **kwargs):
+                return list(render(messages).encode())
+
+            def decode(self, ids):
+                return bytes(ids).decode()
+
+        self.tm.tokenizer = Qwen4Tokenizer()
+        self._install_qwen4_processor(normalize)
+        self.tm.model_config.hf_config.model_type = "qwen4_exp"
+        template = TemplateManager()
+        template.load_chat_template(self.tm, None, "dummy")
+        return OpenAIServingChat(self.tm, template)
+
+    def test_qwen4_tool_media_follows_prompt_order_across_turns(self):
+        """Native Qwen4 renders in call order even when results arrive reversed."""
+
+        def normalize(messages, *, preserve_thinking):
+            return [messages[i] for i in (0, 2, 1, 3, 5, 4)]
+
+        normalizer = Mock(side_effect=normalize)
+        chat = self._qwen4_media_chat(normalizer)
+        first = self._tool_round(["a", "b"], ["b", "a"])
+        second = self._tool_round(["b", "a"], ["a", "b"], "video_url")
+        for tool in first[1:] + second[1:]:
+            label = tool["tool_call_id"]
+            tool["content"].insert(0, {"type": "text", "text": label})
+        for tool in first[1:]:
+            tool["content"].append(
+                {"type": "audio_url", "audio_url": {"url": tool["tool_call_id"]}}
+            )
+        first[2]["content"].append({"type": "image_url", "image_url": {"url": "a2"}})
+        for preserve in (True, False):
+            with self.subTest(preserve=preserve):
+                request = ChatCompletionRequest(
+                    model="x",
+                    messages=first + second,
+                    chat_template_kwargs={"preserve_thinking": preserve},
+                )
+                original = request.model_dump()
+                result = chat._apply_jinja_template(request, None, is_multimodal=True)
+
+                self.assertEqual(
+                    normalizer.call_args.kwargs,
+                    request.chat_template_kwargs,
+                )
+                self.assertEqual(
+                    result.prompt,
+                    "a<image><audio><image>b<image><audio>b<video>a<video>",
+                )
+                self.assertEqual(
+                    [image.url for image in result.image_data], ["a", "a2", "b"]
+                )
+                self.assertEqual(result.audio_data, ["a", "b"])
+                self.assertEqual(result.video_data, ["b", "a"])
+                self.assertEqual(request.model_dump(), original)
+
+    def test_qwen4_without_processor_normalizer(self):
+        request = ChatCompletionRequest(
+            model="x", messages=self._tool_round(["a"], ["a"])
+        )
+        chat = self._qwen4_media_chat(None)
+        result = chat._apply_jinja_template(request, None, is_multimodal=True)
+        self.assertEqual(result.prompt, "<image>")
+        self.assertEqual(result.image_data[0].url, "a")
+
+    def test_qwen4_compat_jinja_uses_detected_tool_order(self):
+        self.tm.server_args.reasoning_parser = "qwen4"
+        self.tm.model_config.hf_config.model_type = "qwen4_moe"
+        normalizer = Mock()
+        self._install_qwen4_processor(normalizer)
+        tokenizer = self.tm.tokenizer
+        tokenizer.get_vocab.return_value = {}
+        tokenizer.encode.side_effect = lambda text: list(text.encode())
+        tokenizer.decode.side_effect = lambda ids: bytes(ids).decode()
+
+        def render(messages, *, tokenize, **kwargs):
+            prompt = _compile_jinja_template(tokenizer.chat_template).render(
+                messages=messages
+            )
+            return tokenizer.encode(prompt) if tokenize else prompt
+
+        tokenizer.apply_chat_template.side_effect = render
+        messages = self._tool_round(["a", "b"], ["b", "a"])
+        for tool in messages[1:]:
+            tool["content"].insert(0, {"type": "text", "text": tool["tool_call_id"]})
+        request = ChatCompletionRequest(model="x", messages=messages)
+        for field, order in (("m.content[0].text", "ba"), ("m.tool_call_id", "ab")):
+            with self.subTest(field=field):
+                tokenizer.chat_template = (
+                    "{% for m in messages if m.role == 'tool' %}"
+                    "{{ " + field + " }}<image>{% endfor %}"
+                )
+                template = TemplateManager()
+                template.load_chat_template(self.tm, None, "dummy")
+                chat = OpenAIServingChat(self.tm, template)
+                result = chat._apply_jinja_template(request, None, is_multimodal=True)
+                self.assertEqual(result.prompt, "".join(c + "<image>" for c in order))
+                self.assertEqual(
+                    [image.url for image in result.image_data], list(order)
+                )
+                normalizer.assert_not_called()
 
     def test_jinja_text_tool_result_order_follows_model_not_parser(self):
         self.template_manager.chat_template_name = None
@@ -4947,6 +5073,34 @@ class TestRequestChatTemplateTrustGate(CustomTestCase):
                     )
                 )
             )
+
+    def test_the_default_value_passes(self):
+        for template in ("{{ messages }}", "", None):
+            with self.subTest(template=template):
+                self.chat.default_chat_template_kwargs = {"chat_template": template}
+                request = self._request(
+                    chat_template_kwargs={"chat_template": template}
+                )
+                self.assertIsNone(self.chat._validate_request(request))
+                self.chat._apply_request_defaults(request)
+
+    def test_merged_default_passes_later_checks(self):
+        self.chat.default_chat_template_kwargs = {"chat_template": "{{ messages }}"}
+        encoder = Mock()
+        encoder.encode_native.return_value = NativePrompt(prompt_ids=[7, 8], tools=[])
+        self.chat._encoding_adapter = Mock(
+            spec=["native_encoder", "validate_request"],
+            native_encoder=encoder,
+            validate_request=Mock(return_value=None),
+        )
+        request = self._request()
+        self.chat.prepare_native_prompt(request, protocol="messages", body={})
+        self.assertIsNone(self.chat._validate_request(request))
+        processed = self.chat._process_messages(request, is_multimodal=False)
+        self.assertEqual(processed.prompt_ids, [7, 8])
+        request.chat_template_kwargs["chat_template"] = "{{ 1 }}"
+        with self.assertRaisesRegex(ValueError, "--trust-request-chat-template"):
+            self.chat._process_messages(request, is_multimodal=False)
 
 
 class TestStreamNullFieldsOutsideK3(CustomTestCase):
