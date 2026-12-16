@@ -998,6 +998,7 @@ class DeepseekV2MoE(nn.Module):
         self._shared_expert_tp1 = False
         self.mega_shared_l1_weights = None
         self.mega_shared_l2_weights = None
+        self.flashinfer_megamoe_shared_fused = False
         # Shared experts: skip when fused into MoE kernel
         # (self.num_fused_shared_experts > 0) or when DeepEP/MegaMOE fusion is enabled.
         if (
@@ -1286,6 +1287,7 @@ class DeepseekV2MoE(nn.Module):
             elif (
                 self.alt_stream is not None
                 and self.num_fused_shared_experts == 0
+                and not self.flashinfer_megamoe_shared_fused
                 and hidden_states.shape[0] > 0
                 and get_is_capture_mode()
                 and not is_in_breakable_cuda_graph()
@@ -2088,6 +2090,9 @@ class DeepseekV2MoE(nn.Module):
         gemm_output_zero_allocator: BumpAllocator = None,
         pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ):
+        if self.flashinfer_megamoe_shared_fused:
+            # The routed experts' kernel adds the shared expert to its output.
+            return None
         if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
             if pre_quant_input is None and _is_hip:
                 # the gfx950 FFN norm launch's fp8 + ue8m0 of these rows
