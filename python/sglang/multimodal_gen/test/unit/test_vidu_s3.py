@@ -113,6 +113,41 @@ def test_native_root_without_diffusers_metadata(tmp_path):
     assert info.pipeline_config_cls is ViduS3PipelineConfig
 
 
+@pytest.mark.parametrize(
+    ("num_gpus", "available_gb", "overrides", "text_encoder", "dit_cpu_offload"),
+    [
+        (2, 94, {}, "resident", False),
+        (2, 38, {}, "resident", True),
+        (2, 37, {}, "component-offload", True),
+        (2, 31, {}, "component-offload", True),
+        (2, 94, {"dit_cpu_offload": False}, "resident", False),
+        (2, 94, {"text_encoder_cpu_offload": True}, "component-offload", False),
+        (4, 35, {}, "resident", True),
+        (4, 33, {}, "component-offload", True),
+    ],
+)
+def test_auto_text_encoder_residency_follows_free_memory(
+    tmp_path, num_gpus, available_gb, overrides, text_encoder, dit_cpu_offload
+):
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    with mock_cuda_platform(memory_gb=96, available_memory_gb=available_gb):
+        args = ServerArgs.from_dict(
+            dict(
+                model_path=str(tmp_path),
+                model_variant="editing-mini",
+                num_gpus=num_gpus,
+                **overrides,
+            )
+        )
+        assert args.residency_mode("text_encoder") == text_encoder
+        assert args.dit_cpu_offload is dit_cpu_offload
+
+
 @pytest.mark.parametrize("variant", ["editing-mini", "avatar-mini"])
 @pytest.mark.parametrize("num_gpus", [1, 2, 3, 4])
 def test_mini_gpu_counts(variant, num_gpus):
