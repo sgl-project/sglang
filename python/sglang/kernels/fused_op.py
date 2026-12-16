@@ -125,6 +125,13 @@ _METHOD_BACKEND_LABELS: Dict[str, str] = {
     name: backend.value for backend, name in BACKEND_METHODS.items()
 }
 
+# forward_native is the native fallback, which selected_backend reports as None.
+_METHOD_KERNEL_BACKENDS: Dict[str, KernelBackend] = {
+    name: backend
+    for backend, name in BACKEND_METHODS.items()
+    if backend is not KernelBackend.TORCH
+}
+
 # best -> fallback. ``torch_compile`` is deliberately absent: auto-selection
 # must never trigger a surprise compilation in a serving process; force it
 # explicitly when wanted. ``tlx`` is absent too: it needs facebookexperimental/triton
@@ -584,11 +591,11 @@ class BaseFusedOp(nn.Module, ABC):
         if method is None:
             method = self._forward_method = self._resolve_forward_method()
         if method == self._forward_backend_dynamic:
-            return self._eligible_dynamic_backend(*args, **kwargs)
+            eligible = self._eligible_dynamic_backend(*args, **kwargs)
+            return None if eligible is None else eligible[0]
         # Also covers a backend a subclass pins in __init__ (e.g. forward_aiter).
-        for backend, name in BACKEND_METHODS.items():
-            if backend is not KernelBackend.TORCH and method == getattr(self, name):
-                return backend
+        if isinstance(method, types.MethodType) and method.__self__ is self:
+            return _METHOD_KERNEL_BACKENDS.get(method.__func__.__name__)
         return None
 
     def _platform_method(self, platform_key: str) -> Optional[Callable]:
@@ -627,22 +634,25 @@ class BaseFusedOp(nn.Module, ABC):
             return self.forward_native
 
         # 4) Optimized kernel backends by priority.
-        candidates = self._auto_backend_candidates()
+        candidates = tuple(
+            (backend, getattr(self, BACKEND_METHODS[backend]))
+            for backend in self._auto_backend_candidates()
+        )
         if candidates:
             if self._defined_method("backend_eligible") is not None:
                 # Per-call shape/dtype gates: keep selection dynamic.
-                self._dynamic_backend_candidates = candidates
+                self._dynamic_backend_methods = candidates
                 fallback = self._platform_method(_platform_key())
                 self._dynamic_fallback_attr = (
                     fallback.__name__ if fallback is not None else "forward_native"
                 )
                 return self._forward_backend_dynamic
             platform = _platform()
-            for backend in candidates:
+            for backend, method in candidates:
                 if capabilities_satisfied(
                     self.capabilities.get(backend, frozenset()), platform
                 ):
-                    return getattr(self, BACKEND_METHODS[backend])
+                    return method
 
         # 5) Platform-specific forward; 6) native fallback.
         method = self._platform_method(_platform_key())
@@ -652,17 +662,20 @@ class BaseFusedOp(nn.Module, ABC):
         """Call the selected eager OOT function, passing this op as self."""
         return self._resolved_oot_forward(self, *args, **kwargs)
 
-    def _eligible_dynamic_backend(self, *args, **kwargs) -> Optional[KernelBackend]:
-        for backend in self._dynamic_backend_candidates:
+    def _eligible_dynamic_backend(
+        self, *args, **kwargs
+    ) -> Optional[Tuple[KernelBackend, Callable]]:
+        for backend, method in self._dynamic_backend_methods:
             if self.backend_eligible(backend, *args, **kwargs):
-                return backend
+                return backend, method
         return None
 
     def _forward_backend_dynamic(self, *args, **kwargs):
         """Per-call backend selection for ops with input-dependent gates."""
-        backend = self._eligible_dynamic_backend(*args, **kwargs)
-        if backend is not None:
-            result = getattr(self, BACKEND_METHODS[backend])(*args, **kwargs)
+        eligible = self._eligible_dynamic_backend(*args, **kwargs)
+        if eligible is not None:
+            backend, method = eligible
+            result = method(*args, **kwargs)
             if _trace_enabled:
                 _record_trace(self, backend.value, args, kwargs)
             return result

@@ -176,9 +176,50 @@ def test_all_reduce_method_names_the_path_all_reduce_takes(
     group.is_symmetric_memory_enabled = lambda: fields.get("symmetric", False)
     group.debug_check_symmetric_mempool = Mock()
     group._can_use_flashinfer_allreduce = Mock(return_value=flashinfer)
+    group.hpu_communicator = SimpleNamespace(disabled=True, all_reduce=Mock())
+    group.xpu_communicator = SimpleNamespace(disabled=True)
     # Not on CPU, so the device dispatch is taken.
     input_ = torch.empty(8, device="meta")
+    assert _path_taken(group, input_) == expected
+
+    group.world_size = 1
+    assert _path_taken(group, input_) == "none"
+    group.world_size = 2
+    for shm in (True, False):
+        with patch.object(parallel_state, "is_shm_available", return_value=shm):
+            path = _path_taken(group, torch.empty(8, device="cpu"))
+        assert path == ("cpu_shm" if shm else "cpu")
+    group.hpu_communicator.disabled = False
+    assert _path_taken(group, input_) == "hpu"
+    group.hpu_communicator.disabled = True
+    group.xpu_communicator.disabled = False
+    assert _path_taken(group, input_) == "xpu"
+    group.xpu_communicator.disabled = True
+    with patch.object(torch.compiler, "is_compiling", return_value=True):
+        path = _path_taken(group, input_)
+    # Dynamo tracing defers the method choice to the out-of-place op.
+    assert path == ("flashinfer" if flashinfer else "auto")
+
+
+_OUTPLACE_METHODS = (
+    "ca",
+    "pcie_ipc",
+    "qr",
+    "pymscclpp",
+    "torch_symm_mem",
+    "pynccl",
+    "auto",
+)
+
+
+def _path_taken(group, input_) -> str:
     with (
+        patch.object(
+            parallel_state.torch.ops,
+            "sgl_kernel",
+            SimpleNamespace(shm_allreduce=Mock()),
+        ) as sgl_kernel,
+        patch.object(torch.distributed, "all_reduce") as cpu,
         patch.object(parallel_state, "flashinfer_allreduce") as fi,
         patch.object(parallel_state, "outplace_all_reduce") as outplace,
         patch.object(parallel_state, "inplace_all_reduce") as inplace,
@@ -188,37 +229,23 @@ def test_all_reduce_method_names_the_path_all_reduce_takes(
     taken = [
         name
         for name, mock in (
-            ("pynccl_symm", pynccl.all_reduce),
+            ("cpu_shm", sgl_kernel.shm_allreduce),
+            ("cpu", cpu),
+            ("hpu", group.hpu_communicator.all_reduce),
+            ("pynccl_symm", group.pynccl_comm.all_reduce),
             ("flashinfer", fi),
-            ("inplace", inplace),
+            ("inplace" if group.xpu_communicator.disabled else "xpu", inplace),
         )
         if mock.called
     ]
     if outplace.called:
-        taken.append(outplace.call_args.kwargs["outplace_all_reduce_method"])
-    assert taken == [expected]
-    assert method == expected
-
-    group.world_size = 1
-    assert group.all_reduce_method(input_) == "none"
-    group.world_size = 2
-    for shm, label in ((True, "cpu_shm"), (False, "cpu")):
-        with patch.object(parallel_state, "is_shm_available", return_value=shm):
-            assert group.all_reduce_method(torch.empty(8, device="cpu")) == label
-    with (
-        patch.object(torch.compiler, "is_compiling", return_value=True),
-        patch.object(parallel_state, "flashinfer_allreduce") as fi,
-        patch.object(parallel_state, "outplace_all_reduce") as outplace,
-        patch.object(parallel_state, "inplace_all_reduce") as inplace,
-    ):
-        method = group.all_reduce_method(input_)
-        group.all_reduce(input_)
-    if fi.called:
-        assert method == "flashinfer"
-    elif inplace.called:
-        assert method == "inplace"
-    else:
-        assert method == outplace.call_args.kwargs["outplace_all_reduce_method"]
+        outplace_method = outplace.call_args.kwargs["outplace_all_reduce_method"]
+        assert outplace_method in _OUTPLACE_METHODS
+        taken.append(outplace_method)
+    group.pynccl_comm.all_reduce.reset_mock()
+    group.hpu_communicator.all_reduce.reset_mock()
+    assert taken == ([] if method == "none" else [method])
+    return method
 
 
 @pytest.mark.parametrize(

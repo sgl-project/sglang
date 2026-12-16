@@ -426,6 +426,35 @@ def test_selected_backend_is_the_backend_forward_runs(
             assert selected == [KernelBackend.JIT, KernelBackend.JIT]
 
 
+def test_gated_dispatch_runs_the_first_eligible_backend(monkeypatch):
+    class _TwoGated(BaseFusedOp):
+        op = "test.two_gated"
+        priority = (KernelBackend.TRITON, KernelBackend.JIT, KernelBackend.TORCH)
+        capabilities = {
+            KernelBackend.TRITON: frozenset(),
+            KernelBackend.JIT: frozenset(),
+        }
+
+        def forward_native(self, x):
+            return "native"
+
+        def forward_triton(self, x):
+            return "triton"
+
+        def forward_jit(self, x):
+            return "jit"
+
+        def backend_eligible(self, backend, *args, **kwargs):
+            if not super().backend_eligible(backend, *args, **kwargs):
+                return False
+            return backend is not KernelBackend.TRITON or args[0].shape[-1] % 2 == 0
+
+    _mock_platform(monkeypatch, key="", info=_CPU)
+    op = _TwoGated()
+    selected = [_selected_and_ran(op, torch.zeros(n)) for n in (4, 3)]
+    assert selected == [KernelBackend.TRITON, KernelBackend.JIT]
+
+
 def test_selected_backend_names_a_backend_pinned_in_init(monkeypatch):
     class _Pinned(_UndeclaredBackendOp):
         def __init__(self, pin):
