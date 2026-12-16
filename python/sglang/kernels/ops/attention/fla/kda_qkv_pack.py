@@ -57,11 +57,13 @@ def _kda_qkv_pack(
 
 def supports_kda_qkv_pack(q, k, v):
     return (
-        q.is_cuda
+        torch.version.cuda is not None
+        and q.is_cuda
         and q.dtype == torch.bfloat16
         and q.ndim == 4
         and q.shape[0] == 1
         and q.shape[1] > 0
+        and q.shape[2] > 0
         and q.shape == k.shape == v.shape
         and q.shape[-1] == 128
         and q.device == k.device == v.device

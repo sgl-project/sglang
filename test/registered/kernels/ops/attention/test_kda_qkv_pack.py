@@ -1,6 +1,7 @@
-"""Regression tests for optional strided KDA preparation, including state writes."""
+"""Regression tests for automatic strided KDA preparation, including state writes."""
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -11,12 +12,13 @@ from sglang.kernels.ops.attention.fla.kda_qkv_pack import (
     supports_kda_qkv_pack,
 )
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=180, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+pytestmark = pytest.mark.skipif(
+    torch.version.cuda is None or not torch.cuda.is_available(), reason="CUDA required"
+)
 
 
 @pytest.mark.parametrize("length", [1, 65, 4237, 32768])
@@ -86,28 +88,39 @@ def test_complete_kda_state_and_track_parity(lengths, dim, contiguous_v):
     indices = torch.tensor([3, 1][: len(lengths)], device="cuda", dtype=torch.int64)
     snapshots = torch.tensor([0] * len(lengths), device="cuda", dtype=torch.int32)
 
-    def run(enabled):
+    def run(normalize_in_kernel):
         state = pool.clone()[:, 0]
         track = torch.zeros(
             (len(lengths), 16, dim, dim), device="cuda", dtype=torch.float32
         )
         # Each run needs its own V because contiguous inputs are overwritten.
         value = v.clone() if contiguous_v else v
-        with envs.SGLANG_KDA_FUSED_QKV_PACK.override(enabled):
+        query, key = q, k
+        if not normalize_in_kernel:
+            query = l2norm_fwd(q.contiguous())
+            key = l2norm_fwd(k.contiguous())
+        with patch(
+            "sglang.kernels.ops.attention.fla.kda_qkv_pack.kda_qkv_pack",
+            wraps=kda_qkv_pack,
+        ) as pack:
             output = kda.chunk_kda(
-                q,
-                k,
+                query,
+                key,
                 value,
                 gate,
                 beta,
                 initial_state=state,
                 initial_state_indices=indices,
-                use_qk_l2norm_in_kernel=True,
+                use_qk_l2norm_in_kernel=normalize_in_kernel,
                 cu_seqlens=cu,
                 beta_is_raw=True,
                 track_state=track,
                 track_chunk_idx=snapshots,
             )
+        if normalize_in_kernel and dim == 128:
+            pack.assert_called_once()
+        else:
+            pack.assert_not_called()
         if contiguous_v:
             assert output.data_ptr() == value.data_ptr()
             assert not torch.equal(value, v)
@@ -124,22 +137,6 @@ def test_unsupported_layout_guard():
     assert not supports_kda_qkv_pack(cpu, cpu, cpu)
     x = torch.zeros((1, 1, 16, 64), device="cuda", dtype=torch.bfloat16)
     assert not supports_kda_qkv_pack(x, x, x)
-
-
-@pytest.mark.parametrize(
-    "value,expected",
-    [
-        ("1", True),
-        ("true", True),
-        ("yes", True),
-        ("0", False),
-        ("false", False),
-        ("no", False),
-    ],
-)
-def test_standard_boolean_forms(value, expected):
-    with envs.SGLANG_KDA_FUSED_QKV_PACK.override(value):
-        assert envs.SGLANG_KDA_FUSED_QKV_PACK.get() is expected
 
 
 if __name__ == "__main__":
