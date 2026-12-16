@@ -948,6 +948,10 @@ class Engine(EngineScoreMixin, EngineBase):
                         + ((pp_rank % pp_size_per_node) * tp_size_per_node)
                         + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
                     )
+                    if os.environ.get("SGLANG_Q38_CTX_ALL_GPUS", "0") == "1":
+                        # SKEW1: a second CUDA context on each worker GPU (as this process already holds on GPU 0)
+                        # cuts the worker's PDL launch hops ~0.4 us (TEP4 rank-0 skew). No kernel or numeric change.
+                        torch.zeros(1, device=f"cuda:{gpu_id}")
 
                     with maybe_reindex_device_id(gpu_id) as gpu_id:
                         if prelaunch_dp_schedulers:
