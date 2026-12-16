@@ -7,6 +7,7 @@ from unittest import mock
 import torch
 
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 # These tests capture real NPUGraphs on one Ascend device.
 register_npu_ci(est_time=15, suite="extra-b-test-1-npu-a3")
@@ -16,7 +17,7 @@ register_npu_ci(est_time=15, suite="nightly-test-1-npu-a3", nightly=True)
 @unittest.skipUnless(
     hasattr(torch, "npu") and torch.npu.is_available(), "requires an Ascend NPU"
 )
-class TestNPUGraphCapture(unittest.TestCase):
+class TestNPUGraphCapture(CustomTestCase):
     def test_replay_reads_updated_static_input(self):
         static_input = torch.tensor([1.0, 2.0], device="npu")
         torch.npu.synchronize()

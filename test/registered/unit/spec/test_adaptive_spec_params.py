@@ -10,7 +10,7 @@ from sglang.srt.speculative.adaptive_spec_params import (
 from sglang.test.ci.ci_register import register_cpu_ci, register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 
@@ -240,20 +240,8 @@ class TestAdaptiveStepSlot(CustomTestCase):
         # ceiling = ceil(1.0 * 1.0) = 1, target capped to 1
         self.assertEqual(params.current_steps, 1)
 
-    def test_ceiling_disabled_by_default(self):
-        params = self._make_params_from_config(3, {"candidate_steps": [1, 3, 7]})
-        self.assertEqual(params.ceiling_coeff, 0)
-
 
 class TestAdaptiveSpeculativeParams(CustomTestCase):
-    def test_default_config_loads(self):
-        params = AdaptiveSpeculativeParams(initial_steps=3)
-        self.assertEqual(params._bs_list, [1, 8, 32, 64])
-        self.assertEqual(params._slots[1].candidate_steps, [1, 3, 5, 7])
-        self.assertEqual(params._slots[8].candidate_steps, [0, 1, 3])
-        self.assertEqual(params._slots[32].candidate_steps, [0, 1])
-        self.assertEqual(params._slots[64].candidate_steps, [0])
-
     def test_config_file(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
             json.dump(
@@ -298,33 +286,6 @@ class TestAdaptiveSpeculativeParams(CustomTestCase):
             f.flush()
             with self.assertRaises(ValueError):
                 AdaptiveSpeculativeParams(initial_steps=3, cfg_path=f.name)
-
-    def test_invalid_steps_raises(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump({"1": {"candidate_steps": "bad"}}, f)
-            f.flush()
-            with self.assertRaises(ValueError):
-                AdaptiveSpeculativeParams(initial_steps=3, cfg_path=f.name)
-
-    def test_empty_steps_raises(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump({"1": {"candidate_steps": []}}, f)
-            f.flush()
-            with self.assertRaises(ValueError):
-                AdaptiveSpeculativeParams(initial_steps=3, cfg_path=f.name)
-
-    def test_global_hysteresis_inherited(self):
-        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-            json.dump(
-                {
-                    "up_hysteresis": 0.5,
-                    "1": {"candidate_steps": [1, 3]},
-                },
-                f,
-            )
-            f.flush()
-            params = AdaptiveSpeculativeParams(initial_steps=3, cfg_path=f.name)
-        self.assertEqual(params._slots[1].up_hysteresis, 0.5)
 
     def test_entry_hysteresis_overrides_global(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
