@@ -43,7 +43,7 @@ the runner's admission sends those batches to the eager path.
 from __future__ import annotations
 
 import abc
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Dict, Optional, Self
 
 import torch
 
@@ -61,6 +61,10 @@ MAX_PREFILL_GRAPH_REQS = 1
 def compress_capacity(num_tokens: int, ratio: int, max_reqs: int) -> int:
     """Output rows the fused compressor reserves for one token bucket."""
     return min(num_tokens, num_tokens // ratio + max_reqs)
+
+
+def _page_count(context_len: int, page_size: int) -> int:
+    return max(1, (context_len + page_size - 1) // page_size)
 
 
 def _copy_1d(dst: torch.Tensor, src: Optional[torch.Tensor]) -> None:
@@ -128,7 +132,8 @@ class _Dsv4PrefillGraphMetadataBase(abc.ABC):
         backend,
         seed: ForwardMetadata,
         num_tokens: int,
-    ) -> _Dsv4PrefillGraphMetadataBase:
+        max_context_len: Optional[int] = None,
+    ) -> Self:
         """Allocate one capacity-sized metadata object for a capture bucket.
 
         The caller selects the concrete class from the model generation; this
@@ -139,8 +144,14 @@ class _Dsv4PrefillGraphMetadataBase(abc.ABC):
         state.metadata = seed
         state.num_tokens = num_tokens
         state.max_reqs = MAX_PREFILL_GRAPH_REQS
+        # Page tables cover cached prefixes as well as the current token bucket.
+        context_len = (
+            backend.req_to_token_pool.row_width
+            if max_context_len is None
+            else max_context_len
+        )
         state._allocate_sequence_scalars(backend)
-        state._allocate_fields(backend=backend, seed=seed)
+        state._allocate_fields(backend=backend, seed=seed, context_len=context_len)
         state.fill(backend=backend, live=seed, forward_batch=None)
         state._bind(seed)
         return state
@@ -248,7 +259,9 @@ class _Dsv4PrefillGraphMetadataBase(abc.ABC):
         metadata.dsv4_prefill_graph_state = self
 
     @abc.abstractmethod
-    def _allocate_fields(self, *, backend, seed: ForwardMetadata) -> None:
+    def _allocate_fields(
+        self, *, backend, seed: ForwardMetadata, context_len: int
+    ) -> None:
         """Allocate this generation's tensors after the shared scalars."""
 
     @abc.abstractmethod
@@ -290,7 +303,9 @@ class Dsv4PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.state_tables = {}
         self.dummy_state = {}
 
-    def _allocate_fields(self, *, backend, seed: ForwardMetadata) -> None:
+    def _allocate_fields(
+        self, *, backend, seed: ForwardMetadata, context_len: int
+    ) -> None:
         self.ratios = [
             ratio for ratio in backend._dsv4_unique_compress_ratios if ratio in (4, 128)
         ]
@@ -308,9 +323,7 @@ class Dsv4PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             # fills the live prefix; the zero tail keeps its writes isolated.
             self.locs[ratio] = torch.zeros(capacity, dtype=torch.int64, device=device)
 
-        page_size = backend.page_size
-        req_to_token_row_width = backend.req_to_token_pool.row_width
-        swa_cols = max(1, (req_to_token_row_width + page_size - 1) // page_size)
+        swa_cols = _page_count(context_len, backend.page_size)
         self.swa_page_table = torch.zeros((max_reqs, swa_cols), **int32)
         self.c4_page_table = None
         self.c128_page_table = None
@@ -320,11 +333,7 @@ class Dsv4PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             self.c4_page_table = torch.zeros((max_reqs, swa_cols), **int32)
         if backend._dsv4_has_c128:
             c128_page_size = backend.req_to_token_pool.c128_page_size
-            groups = max(
-                1,
-                ((req_to_token_row_width // 128) + c128_page_size - 1)
-                // c128_page_size,
-            )
+            groups = _page_count(context_len // 128, c128_page_size)
             self.c128_page_table = torch.zeros((max_reqs, groups), **int32)
 
         self._allocate_kernel_metadata(backend, seed=seed)
@@ -460,7 +469,9 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
         self.index_page_tables = {}
         self.swa_shared_with_full = False
 
-    def _allocate_fields(self, *, backend, seed: ForwardMetadata) -> None:
+    def _allocate_fields(
+        self, *, backend, seed: ForwardMetadata, context_len: int
+    ) -> None:
         self.ratios = list(backend._dsv41_low_ratios())
         if not self.ratios:
             raise RuntimeError(
@@ -490,11 +501,7 @@ class Dsv41PrefillGraphMetadata(_Dsv4PrefillGraphMetadataBase):
             self.cmp_topk_length[ratio] = torch.zeros((num_tokens, 1), **int32)
 
         page_size = int(backend.page_size)
-        # The eager extend block table steps the whole request-pool row by
-        # page_size, so its width comes from the pool row, not from the model
-        # context alone (the pool carries extra rows).
-        pool_row = int(backend.req_to_token_pool.row_width)
-        page_cols = max(1, (pool_row + page_size - 1) // page_size)
+        page_cols = _page_count(context_len, page_size)
         self.full_block_table = torch.zeros((max_reqs, page_cols), **int32)
         if seed.swa_page_table is seed.block_tables:
             self.swa_page_table = self.full_block_table

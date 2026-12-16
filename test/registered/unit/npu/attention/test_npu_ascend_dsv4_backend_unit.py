@@ -2860,6 +2860,7 @@ class TestBreakablePrefillGraphHooks(CustomTestCase):
         forward_batch: Any = SimpleNamespace(
             batch_size=dsv4.MAX_PREFILL_GRAPH_REQS,
             can_run_tbo=False,
+            max_seq_len_override=None,
             positions=torch.zeros(4, 1, dtype=torch.int32),
         )
 
