@@ -211,6 +211,7 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
         enable_lora=False,
         lora_paths=None,
         enable_eplb=False,
+        with_runner_config=True,
         **weight_overrides,
     ):
         quant_config = CompressedTensorsConfig.from_config(
@@ -219,9 +220,10 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
             )
         )
         layer = torch.nn.Module()
-        layer.moe_runner_config = MoeRunnerConfig(
-            **{"top_k": 2, **(runner_overrides or {})}
-        )
+        if with_runner_config:
+            layer.moe_runner_config = MoeRunnerConfig(
+                **{"top_k": 2, **(runner_overrides or {})}
+            )
         with (
             mock.patch.object(compressed_tensors, "_is_xpu", True),
             mock.patch.object(
@@ -322,6 +324,12 @@ class TestWNA16MoENoLinearGroup(CustomTestCase):
 
                 self.assertIsInstance(scheme, XPUCompressedTensorsWNA16MoE)
         scheme = self._xpu_moe_scheme(MoeRunnerBackend.INTEL_XPU)
+
+        self.assertIsInstance(scheme, XPUCompressedTensorsWNA16MoE)
+
+    def test_xpu_layer_without_runner_config_uses_the_native_kernel(self):
+        """Selection got no runner config here and crashed; the load-time check decides instead."""
+        scheme = self._xpu_moe_scheme(MoeRunnerBackend.AUTO, with_runner_config=False)
 
         self.assertIsInstance(scheme, XPUCompressedTensorsWNA16MoE)
 

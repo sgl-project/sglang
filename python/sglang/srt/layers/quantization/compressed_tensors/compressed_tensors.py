@@ -1164,8 +1164,11 @@ class CompressedTensorsConfig(QuantizationConfig):
                             or moe_runner_backend.is_intel_xpu()
                         )
                         and XPUCompressedTensorsWNA16MoE.is_device_supported()
-                        and XPUCompressedTensorsWNA16MoE.supports_runner_config(
-                            layer.moe_runner_config
+                        and (
+                            runner_config is None
+                            or XPUCompressedTensorsWNA16MoE.supports_runner_config(
+                                runner_config
+                            )
                         )
                         and not get_lora().enable_lora
                         and not get_lora().lora_paths
