@@ -1081,6 +1081,10 @@ def validate_prefill_decode_interval(server_args: Any):
             for value in (cfg.adaptive_prefill_target_ms, cfg.adaptive_prefill_token_ms)
         ):
             raise ValueError("Adaptive prefill costs must be finite and positive")
+        if cfg.enable_prefill_delayer and cfg.prefill_delayer_mode == "coalesce":
+            raise ValueError(
+                "Adaptive prefill cannot share cadence control with the coalescing prefill delayer"
+            )
         if cfg.adaptive_prefill_max_decode_rounds < max(
             1, cfg.prefill_decode_interval or 1
         ):

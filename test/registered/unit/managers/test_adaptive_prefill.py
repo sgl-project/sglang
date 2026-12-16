@@ -140,6 +140,16 @@ class TestAdaptivePrefill(CustomTestCase):
             schedule_policy="fcfs",
         ).resolve_once()
 
+    def test_adaptive_cadence_rejects_coalescing_prefill_delayer(self):
+        with self.assertRaisesRegex(ValueError, "coalescing prefill delayer"):
+            ServerArgs(
+                model_path="dummy",
+                adaptive_prefill=True,
+                disable_overlap_schedule=True,
+                enable_prefill_delayer=True,
+                prefill_delayer_mode="coalesce",
+            ).resolve_once()
+
     def test_adaptive_cadence_cannot_bypass_small_decode_batches(self):
         with self.assertRaisesRegex(ValueError, "min-bs=0"):
             ServerArgs(
