@@ -900,8 +900,30 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         so it aligns capture buckets exactly as the runner itself will."""
         return (
             require_mlp_tp_gather() and not cls._forward_is_dp_local(model_runner),
-            require_attn_tp_gather(),
+            require_attn_tp_gather() and not cls._draft_rows_replicated(model_runner),
         )
+
+    @staticmethod
+    def _draft_rows_replicated(model_runner) -> bool:
+        """SGLANG_OPT_DSPARK_DRAFT_GRAPH_LOCAL_BS: a dense DSpark draft without
+        attention DP, whose layers run on all-reduced rows (no attention-TP scatter),
+        so its graphs need no attn_tp row alignment."""
+        if not envs.SGLANG_OPT_DSPARK_DRAFT_GRAPH_LOCAL_BS.get():
+            return False
+        if not model_runner.is_draft_worker:
+            return False
+        if not model_runner.spec_algorithm.is_dspark():
+            return False
+        if (
+            get_parallel().attn_dp_enabled
+            or get_exec().overlap.enable_two_batch_overlap
+        ):
+            return False
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            draft_uses_compressed_kv_attention,
+        )
+
+        return not draft_uses_compressed_kv_attention()
 
     @staticmethod
     def _forward_is_dp_local(model_runner) -> bool:

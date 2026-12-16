@@ -697,6 +697,16 @@ class Envs:
     # before it. Same Gumbel noise per global token id; the shard GEMM's sum order
     # may differ from the full-vocab one in the last bf16 bit of the bias.
     SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT = EnvBool(False)
+    # Dense DSpark draft (no attention DP, not the compressed-KV MoE draft): capture
+    # the draft graphs at the local batch sizes of the decode bs list instead of only
+    # those whose rows (bs * block) divide by attn_tp. The attention-TP gather that
+    # imposes that alignment serves a MoE a2a target, whose attention input is
+    # scattered; the dense draft runs its layers on all-reduced, replicated rows and
+    # never reads the gathered buffer. TP8 block 7 (7 draft rows a request) otherwise
+    # captures bs 8 / 16 / 24 / 32 only, so B1-7 run the draft (GEMMs, all-reduces,
+    # logits gather) on 56 rows. Same kernels per row; the dense GEMMs may pick another
+    # split-K tactic at the smaller m (BF16 GEMM, FP32 accumulate either way).
+    SGLANG_OPT_DSPARK_DRAFT_GRAPH_LOCAL_BS = EnvBool(False)
     # With SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT on a vanilla markov head: each
     # draft step is one kernel (resolve the previous token from the exchanged
     # candidates, its w1 row, the w2-shard bias GEMV, add, round, keep and select)
