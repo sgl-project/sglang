@@ -123,7 +123,8 @@ The maintained tests define the supported first-version scope:
   batch and attention-DP step latency with Replay, ML, and the AISimulate SDK
   in SOL and SILICON modes, including uneven and idle ranks.
 - [`test/test_simulation_pd_e2e.py`](test/test_simulation_pd_e2e.py):
-  1P1D, 2P1D, 1P2D, 2P2D and 1P3D runs through the repository-level
+  BLOCKING serving through `sgl-router`, plus OFFLINE 1P1D, 2P1D, 1P2D,
+  2P2D and 1P3D runs through the repository-level
   [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py).
 
 From `tools/sglang-simulator`:
@@ -405,7 +406,13 @@ To model variation between requests, supply equal-frequency profiles, e.g.
 `"spec_correct_drafts_histogram": {"request_profiles": [[8, 1, 1], [1, 1, 8]]}`.
 Each scheduler shuffles the profiles, assigns each once per cycle, and uses
 the same profile for every verify round of a request. Each profile has the
-same width and its own 1,000 slots. To calibrate, sort measured requests by
+same width and its own 1,000 slots. To model per-request length-dependent
+acceptance (a fixed initial phase with a different acceptance histogram before
+reaching steady state), pair `"histogram"` or `"request_profiles"` with
+`"initial_steps"` and `"initial_histogram"` of the same width; each request
+samples `"initial_histogram"` for its first `initial_steps` verify steps
+before switching to the steady distribution. To
+calibrate, sort measured requests by
 their mean number of correct drafts, split them into equal-sized groups, and sum
 the per-request verify histograms in each group. For fake-PD benchmarks,
 validate on separate prompts with the same warm-up sequence and client
@@ -415,8 +422,8 @@ The last round is capped by the remaining budget. Only committed tokens advance
 the request's KV positions. The replay or ML predictor receives the full
 verify width and the preceding KV length. The width defaults to the array
 length. Set `--speculative-num-draft-tokens` to model a wider verify pass,
-including its bonus token. Linear NEXTN/EAGLE settings with top-k 1 are
-supported. With pipeline parallelism, the ingress leader samples the output budget
+including its bonus token. Linear NEXTN/EAGLE settings with top-k 1 and DFLASH
+block verification are supported. With pipeline parallelism, the ingress leader samples the output budget
 once and forwards it with the request. For each verify step the first stage
 samples one correct-draft count per request. Each stage reserves the KV slots
 it can provide, and the final counts travel back with the output so every
@@ -472,6 +479,54 @@ batch or grouped-step latency model. Installing the package provides `sglang-sim
 and `sglang-simulator-train`, including a small collected training example.
 
 ## Prefill-decode disaggregation
+
+### BLOCKING serving with sgl-router
+
+From `tools/sglang-simulator`, launch separate Prefill and Decode HTTP workers.
+Set `MODEL` to a local model directory. Use the same tokenizer and model ID on
+both workers.
+
+```bash
+export SGLANG_USE_CPU_ENGINE=1 CUDA_VISIBLE_DEVICES=""
+export SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING
+export SGLANG_SIMULATOR_CONFIG_PATH="$PWD/examples/sim_configs/replay.json"
+
+python -m sglang_simulator.simulation.sglang.launch_server \
+  --model-path "$MODEL" --port 30001 --disaggregation-mode prefill \
+  --disaggregation-bootstrap-port 8998 &
+python -m sglang_simulator.simulation.sglang.launch_server \
+  --model-path "$MODEL" --port 30002 --disaggregation-mode decode &
+```
+
+Install the Router with `pip install sgl-router`. Start it in front of the workers
+and point a normal serving client at its HTTP port.
+
+```bash
+sgl-router --model-id "$MODEL" --tokenizer-path "$MODEL/tokenizer.json" \
+  --host 127.0.0.1 --port 30000 \
+  --worker-urls http://127.0.0.1:30001 http://127.0.0.1:30002
+```
+
+The Router discovers roles and bootstrap ports from each worker's `/server_info`.
+List all worker URLs for multiple instances. Give each Prefill on a host its own
+bootstrap port, reachable from both workers. A single-node Decode coordinates
+its ranks over local IPC. A multi-node Decode uses its own
+`--disaggregation-bootstrap-port` on the host in `--dist-init-addr`.
+For each routed request the
+workers use its bootstrap room to signal Decode allocation and Prefill completion.
+Only control messages cross the network. The client receives tokens from Decode
+after Prefill and the simulated KV sends complete.
+
+With `kv_transfer_config`, each native KV send incurs the configured latency
+and bandwidth cost for its page count plus any sampled excursion. Sends within
+a request run serially and can overlap later prefill chunks. While moving data,
+concurrent requests share their Prefill's outgoing bandwidth and their Decode's
+incoming bandwidth. Each transfer runs at the smaller of its two shares, updated
+as transfers start or finish. The fixed per-send latency consumes no bandwidth.
+Transfers with disjoint endpoints proceed independently. With an empty transfer
+config, BLOCKING still waits for Prefill to finish.
+
+### OFFLINE two-pass benchmark
 
 [`PDDisaggBenchmarkRunner`](../../benchmark/simulator/pd_bench_runner.py) runs
 one workload on one or more prefill instances and one or more decode instances
@@ -567,13 +622,14 @@ The run has two passes with a transfer step between them:
    A prefill prefix hit already on the device is sent on its own when its batch
    starts, ahead of the forward, as SGLang does by default. A send moves whole
    pages, so a partial last page is charged as a full one. Sends of one request
-   are serial. As in SGLang, each prefill instance shards its sends over
-   `transfer_queues` queues by decode instance, and each queue sends one wave at
-   a time. Queues moving data out of one prefill instance, or into one decode
-   instance, share its bandwidth. Queue admission compares only each request's
-   next eligible wave, which becomes eligible after its predecessor finishes.
-   Cross-request order can therefore differ from strict production enqueue FIFO;
-   this is a timing-model approximation, not a replay of the worker queue.
+   are serial. As in SGLang's Mooncake backend, each prefill instance shards
+   its sends over `transfer_queues` queues by bootstrap room, and each queue
+   sends one wave at a time. Queues moving data out of one prefill instance, or
+   into one decode instance, share its bandwidth. Queue admission compares only
+   each request's next eligible wave, which becomes eligible after its
+   predecessor finishes. Cross-request order can therefore differ from strict
+   production enqueue FIFO; this is a timing-model approximation, not a replay
+   of the worker queue.
 3. The decode pass always starts each request at the end of its own prefill and holds
    it in the transfer queue until the part of the transfer that prefill did not
    hide has elapsed.
@@ -595,7 +651,7 @@ original exception, so they cannot continue into a later benchmark.
 
 Requirements:
 
-- PD simulation requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
+- The two-pass benchmark requires `SGLANG_SIMULATOR_OUTPUT_MODE=OFFLINE` (the default).
   The paired runner replays workload timestamps and modelled KV deadlines.
   To benchmark a standalone Decode server with a live client, use
   `SGLANG_SIMULATOR_OUTPUT_MODE=BLOCKING`, `--disaggregation-mode decode`
@@ -603,7 +659,7 @@ Requirements:
   `bootstrap_host="2.2.2.2"` and a unique `bootstrap_room`. SGLang's fake
   receiver completes the handoff locally, including with Attention DP.
 - Prefill `ServerArgs` keep a valid production transfer backend so upstream
-  argument checks still apply. The simulator entry point swaps in no-network
+  argument checks still apply. The simulator entry point swaps in simulated
   managers, senders and receivers inside the simulation process only and never
   initializes a Mooncake engine, so CPU PD simulation needs neither Mooncake nor
   GPU drivers.
@@ -635,7 +691,7 @@ A send costs `alpha + bytes / bandwidth` plus a sampled excursion.
 | `bootstrap_alpha_s` | Time after arrival at which the decode bootstrap completes. Nothing is sent before it: earlier chunks are merged into the next send, and a prefill that finishes first waits for it. Default `0`, for a bootstrap that completes before a request's first batch. |
 | `excursion` | Delays above the alpha-beta line, in the profile format below. |
 | `max_inflight_waves` | Sends of different requests that may overlap in one transfer queue. Default `1`, as a Mooncake queue sends one chunk at a time. |
-| `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). Decode instance `j` uses queue `j % transfer_queues`. Default `4`. |
+| `transfer_queues` | Transfer queues per prefill instance (SGLang's `SGLANG_DISAGGREGATION_QUEUE_SIZE`). A request uses the queue Mooncake picks from its bootstrap room (a SplitMix64 hash modulo `transfer_queues`), so the requests of one decode instance spread over all queues. Default `4`. |
 | `visible_scale` | Scales only the wait decode observes; send times are unchanged. Default `1.0`. |
 | `chunked_prefill` | `false` sends each request in one wave. |
 | `seed` | Seed for excursion sampling, derived per request so runs are reproducible. |
