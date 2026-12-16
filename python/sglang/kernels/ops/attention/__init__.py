@@ -187,6 +187,12 @@ register_op(
     spec.HIP_ONLY,
     target="sglang.kernels.ops.attention.dsa.mxfp4_glm53_hip:glm53_mxfp4_sparse_mla",
 )
+register_op(
+    "attention.glm53_mxfp4_fused_bmm_rope_store",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsa.glm53_mxfp4_fused_bmm_rope_store:glm53_mxfp4_fused_bmm_rope_store",
+)
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _caps in [
