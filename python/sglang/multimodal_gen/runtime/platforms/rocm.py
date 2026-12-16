@@ -329,7 +329,10 @@ class RocmPlatform(Platform):
             # The rewrite creates shapes MIOpen has never seen (C_in becomes
             # Kt*C_in at full resolution). Default find stalls for minutes on the
             # first decode of each new shape; FAST bounds it to ~1.4x warm state.
-            if os.environ.get("MIOPEN_FIND_MODE") is None:
+            if (
+                os.environ.get("SGLANG_ROCM_VAE_NATIVE_CONV3D") != "1"
+                and os.environ.get("MIOPEN_FIND_MODE") is None
+            ):
                 os.environ["MIOPEN_FIND_MODE"] = "FAST"
                 logger.info(
                     "Set MIOPEN_FIND_MODE=FAST: MIOpen's full find costs "
