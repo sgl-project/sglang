@@ -91,6 +91,22 @@ _is_gfx115 = _is_hip and is_gfx115_supported()
 _skip_aiter_unquant = False
 
 
+def quantize_moe_expert_weight_channelwise(
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize [E, N, K] expert weights to symmetric per-output-channel INT8.
+
+    Returns contiguous INT8 weights and float32 scales with shape [E, N, 1],
+    matching the Triton W8A8 MoE kernel's per-channel scale contract.
+    """
+    if weight.ndim != 3:
+        raise ValueError(f"Expected [E, N, K] weight, got {tuple(weight.shape)}")
+    weight_f = weight.detach().float()
+    scale = weight_f.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 127.0
+    quantized = torch.round(weight_f / scale).clamp(-127, 127).to(torch.int8)
+    return quantized.contiguous(), scale.contiguous()
+
+
 def aiter_unquantized_moe_preshuffle_enabled(runner_backend=None) -> bool:
     if not _use_aiter or _skip_aiter_unquant:
         return False
@@ -1357,6 +1373,7 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         self,
         use_flashinfer_trtllm_moe: bool = False,
         use_deep_gemm: bool = False,
+        online_int8: bool = False,
     ):
         super().__init__()
         # The configured MoE runner of the layer this method is built for.
@@ -1378,6 +1395,8 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
         # Set by process_weights_after_loading when w13 rows are permuted to
         # interleave gate/up for the fused swiglu up-GEMM epilogue.
         self.w13_swiglu_interleaved = False
+        # BF16-checkpoint -> INT8 routed-expert quantization for experts_int8.
+        self.online_int8 = online_int8
 
     def create_weights(
         self,
@@ -1449,6 +1468,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self.online_int8:
+            if self._online_int8_weights_ready(layer):
+                return
+            self._validate_online_int8(layer)
+
         if (
             aiter_unquantized_moe_preshuffle_enabled()
             and self._aiter_ck_moe_supported(layer)
@@ -1535,11 +1559,61 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             layer.w13_kernel.process_weights_after_loading(layer, "w13")
             layer.w2_kernel.process_weights_after_loading(layer, "w2")
 
-        self._maybe_interleave_w13_for_fused_swiglu(layer)
+        if self.online_int8:
+            self._quantize_weights_online_int8(layer)
+        else:
+            self._maybe_interleave_w13_for_fused_swiglu(layer)
         from sglang.srt.layers.moe.gluon_backend import prepare_gluon_moe_weights
 
         prepare_gluon_moe_weights(layer)
         return
+
+    @staticmethod
+    def _online_int8_weights_ready(layer: torch.nn.Module) -> bool:
+        # Do not treat an unmarked pre-quantized checkpoint as our finalized
+        # BF16 conversion: first-time validation must still check the source
+        # dtype and supported runner/parallelism layout.
+        return (
+            getattr(layer, "_experts_int8_weights_ready", False)
+            and layer.w13_weight.dtype == torch.int8
+            and layer.w2_weight.dtype == torch.int8
+            and getattr(layer, "w13_weight_scale", None) is not None
+            and getattr(layer, "w2_weight_scale", None) is not None
+        )
+
+    def _validate_online_int8(self, layer: torch.nn.Module) -> None:
+        runner_backend = self.get_moe_runner_backend(layer)
+        if not (
+            _is_cuda
+            and runner_backend is not None
+            and runner_backend.is_triton()
+            and get_moe_a2a_backend().is_none()
+            and getattr(layer, "moe_ep_size", 1) == 1
+            and not get_exec().moe.enable_paged_experts
+            and layer.w13_weight.dtype == torch.bfloat16
+            and layer.w2_weight.dtype == torch.bfloat16
+            and not self.with_bias
+            and not get_lora().enable_lora
+            and not get_lora().lora_paths
+            and not get_exec().moe.enable_eplb
+        ):
+            raise RuntimeError(
+                "experts_int8 requires BF16 Triton MoE, no EP/EPLB, no bias and no LoRA"
+            )
+
+    def _quantize_weights_online_int8(self, layer: torch.nn.Module) -> None:
+        """Quantize local BF16 expert weights once for the Triton W8A8 path."""
+        w13_q, w13_scale = quantize_moe_expert_weight_channelwise(layer.w13_weight.data)
+        w2_q, w2_scale = quantize_moe_expert_weight_channelwise(layer.w2_weight.data)
+        copy_or_rebind_param(layer, "w13_weight", w13_q)
+        copy_or_rebind_param(layer, "w2_weight", w2_q)
+        copy_or_rebind_param(layer, "w13_weight_scale", w13_scale)
+        copy_or_rebind_param(layer, "w2_weight_scale", w2_scale)
+        layer._experts_int8_weights_ready = True
+        logger.info_once(
+            "Online per-channel INT8 routed-expert weights enabled; "
+            "dense and shared-expert weights keep their checkpoint dtype."
+        )
 
     def _maybe_interleave_w13_for_fused_swiglu(self, layer: torch.nn.Module) -> None:
         """Permute W13 rows so the triton up-GEMM epilogue can apply the SwiGLU.
@@ -1901,6 +1975,10 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
     # (pre-existing behavior); under torch.compile the dedicated
     # fused_moe_forward_native is installed instead via this hook.
     def _torch_compile_forward(self, num_tokens: int) -> Optional[Callable]:
+        # The native single-token MoE path only handles the original dtype.
+        # Keep the quantized Triton runner for online INT8 weights.
+        if self.online_int8:
+            return None
         # torch.compile on this layer only pays off at bs=1; keep the
         # optimized dispatch otherwise.
         if num_tokens == 1:
@@ -1985,6 +2063,18 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
                 w2_weight=layer.w2_weight,
                 b13=getattr(layer, "w13_weight_bias", None),
                 b2=getattr(layer, "w2_weight_bias", None),
+                use_int8_w8a8=self.online_int8,
+                per_channel_quant=self.online_int8,
+                w13_scale=(
+                    getattr(layer, "w13_weight_scale", None)
+                    if self.online_int8
+                    else None
+                ),
+                w2_scale=(
+                    getattr(layer, "w2_weight_scale", None)
+                    if self.online_int8
+                    else None
+                ),
                 fuse_swiglu_interleaved=self.w13_swiglu_interleaved,
             )
             return self.runner.run(dispatch_output, quant_info)
@@ -2046,6 +2136,14 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             w2_weight=layer.w2_weight,
             b13=getattr(layer, "w13_weight_bias", None),
             b2=getattr(layer, "w2_weight_bias", None),
+            use_int8_w8a8=self.online_int8,
+            per_channel_quant=self.online_int8,
+            w13_scale=(
+                getattr(layer, "w13_weight_scale", None) if self.online_int8 else None
+            ),
+            w2_scale=(
+                getattr(layer, "w2_weight_scale", None) if self.online_int8 else None
+            ),
             fuse_swiglu_interleaved=self.w13_swiglu_interleaved,
         )
 
