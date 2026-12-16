@@ -121,6 +121,72 @@ fn v41_mismatched_router_tokenizer_keeps_processor_encodes() {
     );
 }
 
+/// The checkpoint template's thinking aliases switch thinking as the engine
+/// folds them: `thinking_mode` outranks `thinking`, which outranks what the
+/// effort implies, which outranks `enable_thinking`. Each alias request must
+/// forward the ids of the request that spells `thinking` out, on the
+/// processor's encode and on the router tokenizer's.
+#[test]
+fn v41_thinking_aliases_encode_like_thinking() {
+    let (tok, _) = tokenizer(&format!("{MINI_V41}/tokenizer.json"), TokenizerBackend::Hf);
+    let processor = formatter(MINI_V41);
+    let routed = formatter(MINI_V41).with_router_tokenizer(&tok);
+    assert!(routed.encodes_with_router_tokenizer());
+    let base = turns(2).pop().unwrap();
+    let with = |kwargs: Value, effort: Option<&str>| {
+        let mut request = base.clone();
+        request["chat_template_kwargs"] = kwargs;
+        if let Some(effort) = effort {
+            request["reasoning_effort"] = json!(effort);
+        }
+        request
+    };
+    let cases = [
+        (json!({"enable_thinking": true}), None, true),
+        (json!({"enable_thinking": false}), None, false),
+        (json!({"thinking_mode": "thinking"}), None, true),
+        (json!({"thinking_mode": "chat"}), None, false),
+        (
+            json!({"thinking_mode": "chat", "thinking": true}),
+            None,
+            false,
+        ),
+        (
+            json!({"thinking": true, "enable_thinking": false}),
+            None,
+            true,
+        ),
+        (
+            json!({"thinking": null, "enable_thinking": true}),
+            None,
+            true,
+        ),
+        (json!({"enable_thinking": false}), Some("high"), true),
+        (json!({"thinking_mode": "chat"}), Some("high"), false),
+    ];
+    for formatter in [&processor, &routed] {
+        let on = formatter
+            .encode(&tok, &with(json!({"thinking": true}), None))
+            .unwrap();
+        let off = formatter
+            .encode(&tok, &with(json!({"thinking": false}), None))
+            .unwrap();
+        assert_ne!(on, off);
+        for (kwargs, effort, thinking) in &cases {
+            let expected = formatter
+                .encode(&tok, &with(json!({"thinking": thinking}), *effort))
+                .unwrap();
+            assert_eq!(
+                formatter
+                    .encode(&tok, &with(kwargs.clone(), *effort))
+                    .unwrap(),
+                expected,
+                "{kwargs} effort={effort:?}"
+            );
+        }
+    }
+}
+
 /// Chats with images keep the processor's multimodal path, placeholders and
 /// image tags included.
 #[test]
