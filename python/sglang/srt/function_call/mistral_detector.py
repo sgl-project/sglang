@@ -162,7 +162,14 @@ class MistralDetector(BaseFormatDetector):
         if not hasattr(self, "_tool_indices"):
             self._tool_indices = self._get_tool_indices(tools)
 
-        # Try compact first; JSON-array requires `] [` and often arrives later in streaming.
+        # Choose the format from the prefix. Argument strings can contain either marker.
+        if current_text.startswith(self.bot_token):
+            tool_id_before = self.current_tool_id
+            result = super().parse_streaming_increment(new_text="", tools=tools)
+            if tool_id_before >= 0 and self.current_tool_id > tool_id_before:
+                self._array_close_pending = True
+            return result
+
         compact = self._try_parse_compact_args_format(current_text)
         if compact:
             func_name, args_obj, consumed = compact
@@ -203,14 +210,6 @@ class MistralDetector(BaseFormatDetector):
             self.current_tool_id += 1
             self.current_tool_name_sent = False
             return StreamingParseResult(normal_text="", calls=calls)
-
-        # Canonical format delegates to the BaseFormatDetector JSON streaming logic.
-        if self.bot_token in current_text:
-            tool_id_before = self.current_tool_id
-            result = super().parse_streaming_increment(new_text="", tools=tools)
-            if tool_id_before >= 0 and self.current_tool_id > tool_id_before:
-                self._array_close_pending = True
-            return result
 
         # Otherwise, keep buffering.
         return StreamingParseResult()
