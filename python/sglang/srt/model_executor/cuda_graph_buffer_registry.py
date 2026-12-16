@@ -31,13 +31,15 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import dp_capacity_for
 from sglang.srt.model_executor.input_buffers import (
     INDEX_SEMANTIC_BUFFERS,
     share_input_buffer,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -420,7 +422,26 @@ class CudaGraphBufferRegistry:
             slot.buffer = bind
             self._slots[slot.name] = slot
             return slot
-        buffer = torch.zeros(shape, dtype=slot.dtype, device=device)
+        try:
+            enable_cuda_graph_mem_saver = (
+                torch.device(device).type == "cuda"
+                and get_exec().features.enable_memory_saver
+                and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+            )
+        except ValueError:
+            enable_cuda_graph_mem_saver = False
+        needs_cpu_backup = (
+            slot.padding_policy is PaddingPolicy.FILL_ONCE
+            and slot.pad_value not in (None, 0)
+        )
+        cuda_graph_memory_saver = TorchMemorySaverAdapter.create(
+            enable=enable_cuda_graph_mem_saver
+        )
+        with cuda_graph_memory_saver.region(
+            tag=GPU_MEMORY_TYPE_CUDA_GRAPH,
+            enable_cpu_backup=needs_cpu_backup,
+        ):
+            buffer = torch.zeros(shape, dtype=slot.dtype, device=device)
         if self.share_pool:
             # Coalesce with any same-named buffer (e.g. the legacy
             # DecodeInputBuffers field) so capture and replay see one

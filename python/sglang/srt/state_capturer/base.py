@@ -4,6 +4,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.pool_host.common import (
     ALLOC_MEMORY_FUNCS,
@@ -12,6 +13,7 @@ from sglang.srt.mem_cache.pool_host.common import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -34,12 +36,18 @@ class BaseDeviceCache:
         topk_size: int,
         device: str,
         name: str,
+        enable_memory_saver: bool = False,
     ):
-        self.buffer = torch.zeros(
-            (max_batch_size, num_layers, topk_size),
-            dtype=torch.int32,
-            device=device,
+        memory_saver_adapter = TorchMemorySaverAdapter.create(
+            enable=enable_memory_saver
         )
+        # Rewritten on every forward pass; safe to unmap without CPU backup.
+        with memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+            self.buffer = torch.zeros(
+                (max_batch_size, num_layers, topk_size),
+                dtype=torch.int32,
+                device=device,
+            )
         self.num_layers = num_layers
         self.topk_size = topk_size
         self.name = name
@@ -157,6 +165,12 @@ class BaseTopkCapturer:
             if allocate_host_cache
             else None
         )
+        try:
+            from sglang.srt.runtime_context import get_exec
+
+            enable_memory_saver = get_exec().features.enable_memory_saver
+        except Exception:
+            enable_memory_saver = False
         self.device_cache = (
             BaseDeviceCache(
                 max_batch_size=max_batch_size,
@@ -164,6 +178,7 @@ class BaseTopkCapturer:
                 topk_size=self.device_topk_size,
                 device=device,
                 name=name,
+                enable_memory_saver=enable_memory_saver,
             )
             if allocate_device_cache
             else None

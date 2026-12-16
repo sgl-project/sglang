@@ -4,10 +4,13 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 import torch
 
+from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     get_exec,
 )
+from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -66,8 +69,20 @@ class GraphSharedOutput:
         )
         buffer = self._logits_buffers.get(vocab_size)
         if buffer is None:
-            buffer = torch.zeros(
-                (self.max_rows, vocab_size), dtype=torch.float, device=self.device
+            try:
+                enable_cuda_graph_mem_saver = (
+                    self.device.type == "cuda"
+                    and get_exec().features.enable_memory_saver
+                    and envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
+                )
+            except ValueError:
+                enable_cuda_graph_mem_saver = False
+            cuda_graph_memory_saver = TorchMemorySaverAdapter.create(
+                enable=enable_cuda_graph_mem_saver
             )
+            with cuda_graph_memory_saver.region(tag=GPU_MEMORY_TYPE_CUDA_GRAPH):
+                buffer = torch.zeros(
+                    (self.max_rows, vocab_size), dtype=torch.float, device=self.device
+                )
             self._logits_buffers[vocab_size] = buffer
         return buffer[:rows]

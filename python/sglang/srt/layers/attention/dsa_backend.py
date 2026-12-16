@@ -25,7 +25,10 @@ from sglang.srt.configs.model_config import (
     is_kimi_k31,
     is_q8_raw_fp8_nope_layout,
 )
-from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
+from sglang.srt.constants import (
+    GPU_MEMORY_TYPE_CUDA_GRAPH,
+    GPU_MEMORY_TYPE_KV_CACHE,
+)
 from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
@@ -1318,14 +1321,18 @@ class DeepseekSparseAttnBackend(
         elif _is_cuda and (
             self.device_sm_major == 10 or self.dsa_decode_impl == "trtllm"
         ):
+            def _alloc_dsa_trtllm_workspace():
+                with model_runner.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
+                    return torch.empty(
+                        envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get()
+                        * (1 if self.dsa_shards_index_k else self.attn_dcp_size),
+                        dtype=torch.uint8,
+                        device=model_runner.device,
+                    )
+
             self.workspace_buffer = get_buffer(
                 "dsa_trtllm_workspace",
-                lambda: torch.empty(
-                    envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get()
-                    * (1 if self.dsa_shards_index_k else self.attn_dcp_size),
-                    dtype=torch.uint8,
-                    device=model_runner.device,
-                ),
+                _alloc_dsa_trtllm_workspace,
             )
             self._multi_ctas_kv_counter_buffer = (
                 make_persistent_multi_ctas_kv_counter_buffer(
