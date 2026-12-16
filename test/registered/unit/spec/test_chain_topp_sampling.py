@@ -27,7 +27,7 @@ from sglang.srt.speculative.chain_topp_sampling import stream_key, worker_tag
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
-register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-b200")
+register_cuda_ci(est_time=60, stage="base-b", runner_config="4-gpu-b200")
 
 _BASE = dict(seed=810067124, dp_rank=None, attn_dp_rank=0, worker_tag="port:17501")
 
