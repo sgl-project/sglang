@@ -235,7 +235,7 @@ export const config = (() => {
           '--deepep-mode normal',
           '--quantization modelslim',
           '--disaggregation-transfer-backend ascend',
-          '--disable-cuda-graph',
+          '--disable-decode-cuda-graph --disable-prefill-cuda-graph',
           '--moe-dense-tp-size 1',
           '--enable-prefill-cp',
           '--cp-strategy interleave',
