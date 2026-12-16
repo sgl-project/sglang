@@ -129,6 +129,12 @@ def _is_pow2_above_one(n: int) -> bool:
     return n > 1 and n & (n - 1) == 0
 
 
+def _width_adapter(in_features: int, out_features: int) -> nn.Module:
+    if in_features == out_features:
+        return nn.Identity()
+    return nn.Linear(in_features, out_features, bias=False)
+
+
 def _get_dflash_attention_type(config, *, default: AttentionType) -> AttentionType:
     """Honor explicit causality while preserving legacy layer defaults."""
     text_config = config.get_text_config()
@@ -1150,6 +1156,25 @@ class DFlashDraftModel(nn.Module):
         draft_config = self.draft_config = parse_dflash_draft_config(
             draft_hf_config=config
         )
+        # The target model's hidden size. A narrow draft has a smaller hidden_size.
+        self.target_hidden_size = draft_config.target_hidden_size or hidden_size
+        # Subclass heads and overrides are sized to hidden_size, not the target's.
+        if (
+            self.target_hidden_size != hidden_size
+            and type(self) is not DFlashDraftModel
+        ):
+            raise ValueError(
+                f"{type(self).__name__} does not support a draft narrower than its "
+                f"target (hidden_size={hidden_size}, "
+                f"target_hidden_size={self.target_hidden_size})."
+            )
+        # Domino's projector and corrector are sized to hidden_size, not the target's.
+        if self.target_hidden_size != hidden_size and draft_config.is_domino:
+            raise ValueError(
+                "A Domino draft cannot be narrower than its target "
+                f"(hidden_size={hidden_size}, "
+                f"target_hidden_size={self.target_hidden_size})."
+            )
         if self.use_hc and self.decoder_layer_cls is not DFlashDecoderLayer:
             raise ValueError(f"{type(self).__name__} does not support HC drafts.")
         layer_cls = DFlashHCDecoderLayer if self.use_hc else self.decoder_layer_cls
@@ -1179,6 +1204,12 @@ class DFlashDraftModel(nn.Module):
                 raise ValueError(
                     "An independent DFLASH head cannot be combined with selector or Domino drafts."
                 )
+            # The head reads the forward's output, which output_adapter widens.
+            if self.target_hidden_size != hidden_size:
+                raise ValueError(
+                    "An independent DFLASH head cannot be combined with a draft "
+                    "narrower than its target."
+                )
             self.own_lm_head = ParallelLMHead(
                 config.vocab_size,
                 hidden_size,
@@ -1194,6 +1225,13 @@ class DFlashDraftModel(nn.Module):
                 quant_config=quant_config,
                 prefix=embed_prefix,
             )
+        # Width of the input embeddings: the target's, unless the draft has its own
+        # embedding. Adapters map between the two widths; they are no-ops when equal.
+        self.input_embeds_hidden_size = (
+            hidden_size if self.embed_tokens is not None else self.target_hidden_size
+        )
+        self.input_adapter = _width_adapter(self.input_embeds_hidden_size, hidden_size)
+        self.output_adapter = _width_adapter(hidden_size, self.target_hidden_size)
 
         if muse_gfx95_like and envs.SGLANG_ROCM_MUSE_DFLASH_DENSE.get():
             register_gfx950_unquantized_gemm_shapes(
@@ -1238,8 +1276,9 @@ class DFlashDraftModel(nn.Module):
             self.norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
         # Project per-token target context features:
-        # concat(K * hidden_size) -> hidden_size, where K is the number of target-layer
-        # feature tensors concatenated per token (not necessarily equal to num_layers).
+        # concat(K * target_hidden_size) -> hidden_size,
+        # where K is the number of target-layer feature tensors concatenated per token
+        # (not necessarily equal to num_layers).
         if draft_config.num_target_layers is not None:
             target_num_layers = int(draft_config.num_target_layers)
         elif draft_config.target_layer_ids is not None:
@@ -1258,7 +1297,7 @@ class DFlashDraftModel(nn.Module):
         if self.quantizable:
             fc_prefix = f"{prefix}.fc" if prefix else "fc"
             self.fc = ReplicatedLinear(
-                self.num_context_features * hidden_size,
+                self.num_context_features * self.target_hidden_size,
                 hidden_size,
                 bias=False,
                 quant_config=quant_config,
@@ -1267,7 +1306,9 @@ class DFlashDraftModel(nn.Module):
         elif self.fc_tp_columns is not None:
             start, end = self.fc_tp_columns
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, end - start, bias=False
+                self.num_context_features * self.target_hidden_size,
+                end - start,
+                bias=False,
             )
             logger.info(
                 "DFLASH aux fc split across TP: columns [%d, %d) of %d "
@@ -1291,7 +1332,9 @@ class DFlashDraftModel(nn.Module):
                     self._fc_ag_comm = lease
         else:
             self.fc = nn.Linear(
-                self.num_context_features * hidden_size, hidden_size, bias=False
+                self.num_context_features * self.target_hidden_size,
+                hidden_size,
+                bias=False,
             )
         self.hidden_norm = norm_cls(hidden_size, eps=rms_norm_eps)
 
@@ -1391,7 +1434,7 @@ class DFlashDraftModel(nn.Module):
             raise ValueError(
                 "DFLASH target_hidden feature dim mismatch. "
                 f"Expected shape [N, {expected}] "
-                f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
+                f"(num_context_features={self.num_context_features}, target_hidden_size={self.target_hidden_size}), "
                 f"but got shape={tuple(target_hidden.shape)}. "
                 "This usually means the target model is capturing a different number of layer features than "
                 "the draft checkpoint/config expects."
@@ -1485,7 +1528,10 @@ class DFlashDraftModel(nn.Module):
                     "embedding)."
                 )
         dt = self._embed_cast_dtype
-        hidden_states = input_embeds if dt is None else input_embeds.to(dt)
+        # Cast first: the adapter's weight has the draft's dtype.
+        hidden_states = self.input_adapter(
+            input_embeds if dt is None else input_embeds.to(dt)
+        )
         if self.use_hc:
             hidden_states = hidden_states.repeat(1, self.hc_count)
         residual: Optional[torch.Tensor] = None
@@ -1524,7 +1570,7 @@ class DFlashDraftModel(nn.Module):
 
         return LogitsProcessorOutput(
             next_token_logits=None,
-            hidden_states=hidden_states,
+            hidden_states=self.output_adapter(hidden_states),
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
@@ -1600,7 +1646,7 @@ class DFlashDraftModel(nn.Module):
                     if self.is_nemotron_35_draft or self.own_lm_head is not None:
                         expected_shape = (
                             int(self.config.hidden_size),
-                            int(self.num_context_features * self.config.hidden_size),
+                            int(self.num_context_features * self.target_hidden_size),
                         )
                         loaded_shape = _logical_linear_weight_shape(
                             param,
@@ -1614,7 +1660,7 @@ class DFlashDraftModel(nn.Module):
                     elif self.fc_tp_columns is not None:
                         expected_shape = (
                             int(self.config.hidden_size),
-                            int(self.num_context_features * self.config.hidden_size),
+                            int(self.num_context_features * self.target_hidden_size),
                         )
                         loaded_shape = tuple(loaded_weight.shape)
                         shape_matches = loaded_shape == expected_shape
@@ -1630,7 +1676,7 @@ class DFlashDraftModel(nn.Module):
                             "DFLASH fc.weight shape mismatch. This usually means the draft checkpoint's "
                             "number of context features (K) does not match this config. "
                             f"Expected fc.weight.shape={expected_shape} "
-                            f"(num_context_features={self.num_context_features}, hidden_size={int(self.config.hidden_size)}), "
+                            f"(num_context_features={self.num_context_features}, target_hidden_size={self.target_hidden_size}), "
                             f"but got {loaded_shape} for weight '{name}'."
                         )
                 if resolved_name.startswith(domino_weights) and tuple(
@@ -1673,7 +1719,27 @@ class DFlashDraftModel(nn.Module):
                     "DFLASH Domino checkpoint is missing required projector weights: "
                     f"{sorted(missing)}."
                 )
+        self._last_loaded_params = loaded_params
         self.post_load_weights()
+
+    def begin_full_weight_load(self) -> None:
+        """Start a load that carries the whole checkpoint."""
+        self._last_loaded_params = set()
+
+    def validate_loaded_weights(self) -> None:
+        """Check that a full checkpoint load provided the width adapters."""
+        required = {"input_adapter.weight", "output_adapter.weight"} & dict(
+            self.named_parameters()
+        ).keys()
+        if not required:
+            return
+        # Without this check, a missing adapter would silently run on random weights.
+        missing = required - self._last_loaded_params
+        if missing:
+            raise ValueError(
+                "DFLASH draft narrower than its target (target_hidden_size="
+                f"{self.target_hidden_size}) is missing {sorted(missing)}."
+            )
 
     def post_load_weights(self) -> None:
         """Loaders that bypass load_weights call this directly."""
