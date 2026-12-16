@@ -102,6 +102,8 @@ def _tensor_parallel_scope(size: int, rank: int):
         tp_size=size,
         tp_rank=rank,
         tp_group=None,
+        # an earlier test in the process may have built a single-rank one
+        attn_tp_group=None,
         attn_tp_rank=rank,
         moe_tp_rank=rank,
         **derive_parallel_widths(
