@@ -152,6 +152,87 @@ class TestTokenizerManagerCrashDump(CustomTestCase):
                     [call.args[0] for call in sleep.call_args_list], expected_waits
                 )
 
+    def test_cuda_coredump_wait_skipped_when_not_triggered(self):
+        for triggered, expected_waits in ((False, [5]), (True, [5, 60])):
+            tm = SimpleNamespace(crash_dump_folder=None, crash_dump_performed=False)
+            with (
+                self.subTest(triggered=triggered),
+                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH.override(True),
+                envs.SGLANG_CUDA_COREDUMP_BEFORE_CRASH_WAIT_SECS.override(60),
+                envs.SGLANG_PYSPY_DUMP_BEFORE_CRASH.override(False),
+                patch.object(
+                    tokenizer_module.current_platform, "is_cuda", return_value=True
+                ),
+                patch.object(
+                    tokenizer_module, "collect_scheduler_processes", return_value=[123]
+                ),
+                patch.object(
+                    tokenizer_module,
+                    "trigger_cuda_user_coredump",
+                    return_value=triggered,
+                ) as coredump,
+                patch.object(tokenizer_module.time, "sleep") as sleep,
+            ):
+                TokenizerManager.dump_requests_before_crash(tm)
+                coredump.assert_called_once_with(scheduler_only=True)
+                self.assertEqual(
+                    [call.args[0] for call in sleep.call_args_list], expected_waits
+                )
+
+    def test_trigger_cuda_user_coredump_return_value(self):
+        from sglang.srt.utils import cudacore_pyspy_dump_utils as dump_utils
+
+        fake_proc = SimpleNamespace(pid=999999)
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(dump_utils, "collect_scheduler_processes", return_value=[]),
+        ):
+            os.environ.pop("CUDA_ENABLE_USER_TRIGGERED_COREDUMP", None)
+            self.assertFalse(dump_utils.trigger_cuda_user_coredump(scheduler_only=True))
+
+        with (
+            patch.dict(os.environ, {}, clear=False),
+            patch.object(
+                dump_utils, "collect_scheduler_processes", return_value=[fake_proc]
+            ),
+            patch.object(
+                dump_utils,
+                "_resolve_cuda_coredump_pipe_path",
+                return_value="/nonexistent/cuda_coredump_pipe_test",
+            ),
+        ):
+            os.environ.pop("CUDA_ENABLE_USER_TRIGGERED_COREDUMP", None)
+            self.assertFalse(dump_utils.trigger_cuda_user_coredump(scheduler_only=True))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pipe_path = os.path.join(tmpdir, "cuda_coredump_pipe")
+            os.mkfifo(pipe_path)
+            reader_fd = os.open(pipe_path, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"CUDA_ENABLE_USER_TRIGGERED_COREDUMP": "1"},
+                        clear=False,
+                    ),
+                    patch.object(
+                        dump_utils,
+                        "collect_scheduler_processes",
+                        return_value=[fake_proc],
+                    ),
+                    patch.object(
+                        dump_utils,
+                        "_resolve_cuda_coredump_pipe_path",
+                        return_value=pipe_path,
+                    ),
+                ):
+                    self.assertTrue(
+                        dump_utils.trigger_cuda_user_coredump(scheduler_only=True)
+                    )
+                self.assertEqual(os.read(reader_fd, 16), b"1")
+            finally:
+                os.close(reader_fd)
+
     def test_secrets_redacted_whatever_the_writer_passes(self):
         """`write_crash_dump` redacts on its own, so the dump carries no
         secret even when the writer passes the server args unredacted, as a

@@ -112,8 +112,11 @@ def pyspy_dump_schedulers(scheduler_only=False):
                     logger.error(f"All pyspy dump attempts failed for PID {pid}.")
 
 
-def trigger_cuda_user_coredump(scheduler_only=False):
-    """Trigger CUDA user-induced GPU core dumps by writing to coredump pipes."""
+def trigger_cuda_user_coredump(scheduler_only=False) -> bool:
+    """Trigger CUDA user-induced GPU core dumps by writing to coredump pipes.
+
+    Returns True if at least one coredump pipe was written to.
+    """
     if os.environ.get("CUDA_ENABLE_USER_TRIGGERED_COREDUMP") != "1":
         logger.error(
             "CUDA user-triggered coredump is not enabled. Set "
@@ -124,10 +127,11 @@ def trigger_cuda_user_coredump(scheduler_only=False):
         procs = collect_scheduler_processes()
         if not procs:
             logger.error("No sglang scheduler processes found for CUDA coredump.")
-            return
+            return False
     else:
         procs = [psutil.Process()]
 
+    triggered = False
     for proc in procs:
         pipe_path = _resolve_cuda_coredump_pipe_path(proc)
         try:
@@ -136,6 +140,7 @@ def trigger_cuda_user_coredump(scheduler_only=False):
                 os.write(fd, b"1")
             finally:
                 os.close(fd)
+            triggered = True
             logger.error(
                 "Triggered CUDA user coredump for PID %s via %s",
                 proc.pid,
@@ -162,3 +167,4 @@ def trigger_cuda_user_coredump(scheduler_only=False):
                     proc.pid,
                     pipe_path,
                 )
+    return triggered
