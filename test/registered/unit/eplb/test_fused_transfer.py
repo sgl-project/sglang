@@ -1,0 +1,104 @@
+"""Validate replica selection and staging independently of the CUDA kernel."""
+
+import random
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+
+from sglang.srt.eplb import fused_transfer
+from sglang.srt.eplb.fused_transfer_plan import plan
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestFusedTransfer(CustomTestCase):
+    def test_replica_and_free_rider(self):
+        # Two ranks per node. Expert 0 lives on ranks 0 and 2. Rank 3
+        # must receive it only once from rank 2 and install two copies.
+        old = [0, 1, 2, 3, 4, 5, 6, 7, 0, 8, 9, 10, 11, 12, 13, 14]
+        new = [13, 1, 2, 3, 4, 5, 6, 7, 14, 8, 9, 10, 11, 12, 0, 0]
+        p = plan(old, new, 3, 4, 2)
+        self.assertEqual(p.recv_counts, [0, 0, 1, 0])
+        self.assertEqual(p.incoming, [0, 0])
+        self.assertEqual(p.dst, [2, 3])
+        self.assertEqual(plan(old, new, 2, 4, 2).src, [0])
+
+    def test_rank_pairs(self):
+        rng = random.Random(37)
+        for world in (2, 4, 8):
+            for ppn in (world, world // 2):
+                before = list(range(3 * world)) + list(range(world))
+                for i in range(15):
+                    after = before.copy()
+                    if i:
+                        rng.shuffle(after)
+                    plans = [plan(before, after, r, 4, ppn) for r in range(world)]
+                    for rank, p in enumerate(plans):
+                        stream = []
+                        for peer, other in enumerate(plans):
+                            count = other.send_counts[rank]
+                            self.assertEqual(count, p.recv_counts[peer])
+                            offset = sum(other.send_counts[:rank])
+                            stream.extend(
+                                before[peer * 4 + x]
+                                for x in other.src[offset : offset + count]
+                            )
+                        slots = before[rank * 4 : rank * 4 + 4]
+                        for dst, src in zip(p.dst, p.incoming, strict=True):
+                            slots[dst] = stream[src]
+                        self.assertEqual(slots, after[rank * 4 : rank * 4 + 4])
+                    before = after
+
+    def test_dense_layout_and_fallback(self):
+        matrix = torch.zeros((4, 32, 32), dtype=torch.int32)
+
+        def fmt(t):
+            return fused_transfer._wire_format([t], 4, t.device)
+
+        self.assertIsNotNone(fmt(matrix))
+        self.assertIsNotNone(fmt(matrix.mT))
+        self.assertNotEqual(fmt(matrix), fmt(matrix.mT))
+        self.assertIsNone(fmt(matrix[:, :, ::2]))
+        self.assertIsNone(fmt(matrix[:, :1].expand_as(matrix)))
+        self.assertIsNone(fmt(torch.empty(4, 11)))
+
+    def test_rank_mismatch_precedes_peer_traffic(self):
+        meta = SimpleNamespace(
+            ep_size=2,
+            num_local_physical_experts=4,
+            physical_to_logical_map_cpu=torch.arange(8).view(1, 8),
+        )
+
+        def gather(out, local):
+            out.copy_(local.repeat(2))
+            out[3 + field] ^= 1
+
+        with (
+            patch.object(fused_transfer.dist, "get_world_size", return_value=2),
+            patch.object(fused_transfer.dist, "get_backend", return_value="nccl"),
+            patch.object(fused_transfer.dist, "get_rank", return_value=0),
+            patch.object(
+                fused_transfer.dist, "all_gather_into_tensor", side_effect=gather
+            ),
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch, "device", return_value="cpu"),
+            patch.object(torch.version, "hip", None),
+            patch.object(fused_transfer, "_run_layer") as move,
+        ):
+            tensors = {0: [torch.zeros((4, 32, 32), dtype=torch.int32)]}
+            for field in (0, 2):
+                self.assertFalse(
+                    fused_transfer.try_fused_transfer(tensors, meta, meta, [0], 1, 0)
+                )
+            field = 1
+            with self.assertRaisesRegex(RuntimeError, "disagree"):
+                fused_transfer.try_fused_transfer(tensors, meta, meta, [0], 1, 0)
+            move.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
