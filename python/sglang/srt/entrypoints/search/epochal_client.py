@@ -1,97 +1,105 @@
 # SPDX-License-Identifier: Apache-2.0
 import asyncio
 import logging
+import math
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import msgspec
+
 from sglang.srt.entrypoints.search.base import (
     SearchClient,
     SearchClientError,
-    truncate_error_body,
+    resolve_domain_filters,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import print_warning_once
 
 logger = logging.getLogger(__name__)
 
-_KEYLESS_KEY = "keyless"
-EPOCHAL_DEFAULT_NUM_RESULTS = 10
+EPOCHAL_API_BASE_URL = "https://api.epochal.com"
 EPOCHAL_MIN_RESULTS = 1
 EPOCHAL_MAX_RESULTS = 20
-EPOCHAL_DEFAULT_MAX_CHARACTERS = 50_000
-EPOCHAL_MAX_CHARACTERS = 1_000_000
-
-
-class EpochalClientError(SearchClientError):
-    """Raised when an Epochal API request fails."""
+EPOCHAL_MAX_CHARACTERS = 50_000
+_KEYLESS_KEY = "keyless"
 
 
 class EpochalSearchConfig(msgspec.Struct, frozen=True, kw_only=True):
-    num_results: int = EPOCHAL_DEFAULT_NUM_RESULTS
+    num_results: int = 10
 
     @classmethod
     def from_env(cls) -> "EpochalSearchConfig":
         num_results = envs.SGLANG_WEB_SEARCH_NUM_RESULTS.get()
         if not EPOCHAL_MIN_RESULTS <= num_results <= EPOCHAL_MAX_RESULTS:
             print_warning_once(
-                f"Ignoring invalid SGLANG_WEB_SEARCH_NUM_RESULTS={num_results!r}; "
-                f"expected a value from {EPOCHAL_MIN_RESULTS} to {EPOCHAL_MAX_RESULTS}."
+                f"Ignoring SGLANG_WEB_SEARCH_NUM_RESULTS={num_results!r}; Epochal "
+                f"serves {EPOCHAL_MIN_RESULTS} to {EPOCHAL_MAX_RESULTS} results."
             )
-            num_results = EPOCHAL_DEFAULT_NUM_RESULTS
+            return cls()
         return cls(num_results=num_results)
 
 
-def _normalize_country_code(value: Any) -> str | None:
+def _country_code(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     code = value.strip().upper()
     return code if len(code) == 2 and code.isalpha() else None
 
 
-def _normalize_epochal_location(location: str | dict[str, Any] | None) -> Any:
-    """Translate OpenAI/Anthropic location dicts to Epochal's Location schema."""
-    if location is None:
-        return None
-    if isinstance(location, str):
-        return _normalize_country_code(location)
-    if isinstance(location, dict):
-        country = _normalize_country_code(location.get("country"))
-        latitude = location.get("latitude")
-        longitude = location.get("longitude")
-        if latitude is not None and longitude is not None:
-            place: dict[str, Any] = {
-                "latitude": float(latitude),
-                "longitude": float(longitude),
-            }
-            if country is not None:
-                place["country"] = country
-            return place
-        return country
-    return None
-
-
-def _extract_error_message(response_text: str) -> str:
-    """Return the human-readable error message from an Epochal JSON error body."""
+def _coordinate(value: Any) -> float | None:
+    # NaN, infinity and 10**400 are not JSON numbers, so junk from the client
+    # has to drop out here rather than fail the request at encoding time.
     try:
-        parsed = msgspec.json.decode(response_text)
-    except Exception:
-        return truncate_error_body(response_text)
-    if isinstance(parsed, dict):
-        err = parsed.get("error")
-        if isinstance(err, dict) and isinstance(err.get("message"), str):
-            return truncate_error_body(err["message"])
-        if isinstance(parsed.get("message"), str):
-            return truncate_error_body(parsed["message"])
-    return truncate_error_body(response_text)
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
 
-def _domain_covered_by(domain: str, rule: str) -> bool:
-    d = domain.lower().lstrip(".")
-    r = rule.lower().lstrip(".")
-    return d == r or d.endswith("." + r)
+def _epochal_location(location: str | dict[str, Any] | None) -> Any:
+    """Translate an OpenAI/Anthropic location into Epochal's Location schema."""
+    if isinstance(location, str):
+        return _country_code(location)
+    if not isinstance(location, dict):
+        return None
+    country = _country_code(location.get("country"))
+    latitude = _coordinate(location.get("latitude"))
+    longitude = _coordinate(location.get("longitude"))
+    if latitude is None or longitude is None:
+        return country
+    place: dict[str, Any] = {"latitude": latitude, "longitude": longitude}
+    if country is not None:
+        place["country"] = country
+    return place
+
+
+def _log_origin(url: str) -> str:
+    # A page URL can carry userinfo and a signed query, which ``hostname`` drops;
+    # a malformed one must not abort the whole batch from a log line.
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return "<invalid-url>"
+    return f"{parts.scheme}://{host}" if host else "<unknown-host>"
+
+
+def _page_error(url: str, error: str) -> dict[str, Any]:
+    # The error stays out of ``text`` so it is never cached as page content that
+    # a later browser.find would match.
+    return {
+        "url": url,
+        "final_url": url,
+        "title": "",
+        "text": "",
+        "summary": None,
+        "error": error,
+    }
 
 
 class EpochalClient(SearchClient):
+    provider = "Epochal"
+
     def __init__(
         self,
         api_key: Optional[str] = None,
@@ -103,14 +111,10 @@ class EpochalClient(SearchClient):
         self.api_key = (api_key or "").strip() or _KEYLESS_KEY
         self.is_keyless = self.api_key == _KEYLESS_KEY
         self.config = config or EpochalSearchConfig()
-        raw_base = base_url or envs.SGLANG_EPOCHAL_BASE_URL.get()
-        super().__init__(base_url=raw_base, timeout=timeout)
+        super().__init__(base_url=base_url or EPOCHAL_API_BASE_URL, timeout=timeout)
 
     def _headers(self) -> dict[str, str]:
-        return {
-            "x-api-key": self.api_key,
-            "Content-Type": "application/json",
-        }
+        return {"x-api-key": self.api_key, "Content-Type": "application/json"}
 
     def _search_payload(
         self,
@@ -121,48 +125,23 @@ class EpochalClient(SearchClient):
         exclude_domains: list[str] | None = None,
         location: str | dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        effective_num = self.config.num_results if num_results is None else num_results
-        effective_num = max(
-            EPOCHAL_MIN_RESULTS, min(int(effective_num), EPOCHAL_MAX_RESULTS)
-        )
+        filters = resolve_domain_filters(domains, exclude_domains)
+        if filters is None:
+            return None
+        allowed, excluded = filters
+        wanted = self.config.num_results if num_results is None else int(num_results)
         payload: dict[str, Any] = {
             "query": query,
-            "num_results": effective_num,
+            "num_results": max(EPOCHAL_MIN_RESULTS, min(wanted, EPOCHAL_MAX_RESULTS)),
         }
-        cleaned_domains = [
-            d.strip() for d in (domains or []) if isinstance(d, str) and d.strip()
-        ]
-        cleaned_exclude = [
-            d.strip()
-            for d in (exclude_domains or [])
-            if isinstance(d, str) and d.strip()
-        ]
-        if cleaned_domains and cleaned_exclude:
-            cleaned_domains = [
-                d
-                for d in cleaned_domains
-                if not any(_domain_covered_by(d, ex) for ex in cleaned_exclude)
-            ]
-            # Never drop an exhausted allowlist and run an unfiltered query.
-            if not cleaned_domains:
-                return None
-        if cleaned_domains:
-            payload["domains"] = cleaned_domains
-        if cleaned_exclude:
-            payload["exclude_domains"] = cleaned_exclude
-        normalized_location = _normalize_epochal_location(location)
-        if normalized_location is not None:
-            payload["location"] = normalized_location
+        if allowed:
+            payload["domains"] = allowed
+        if excluded:
+            payload["exclude_domains"] = excluded
+        place = _epochal_location(location)
+        if place is not None:
+            payload["location"] = place
         return payload
-
-    def _fetch_payload(
-        self, url: str, *, max_characters: int = EPOCHAL_DEFAULT_MAX_CHARACTERS
-    ) -> dict[str, Any]:
-        clamped = max(1, min(int(max_characters), EPOCHAL_MAX_CHARACTERS))
-        return {
-            "url": url,
-            "max_characters": clamped,
-        }
 
     async def search(
         self,
@@ -181,101 +160,78 @@ class EpochalClient(SearchClient):
             location=location,
         )
         if payload is None:
+            # The allowlist is exhausted; an unfiltered query would ignore it.
             return {"requestId": None, "results": []}
 
         data = await self._post("/v1/search", payload)
         results = []
         for item in data.get("results") or []:
             snippet = item.get("snippet") or ""
-            entry: dict[str, Any] = {
-                "url": item.get("url") or "",
-                "title": item.get("title") or "",
-                "highlights": [snippet] if snippet else [],
-                "snippet": snippet,
-            }
-            if item.get("text"):
-                entry["text"] = item["text"]
-            if item.get("published_at") is not None:
-                entry["published_at"] = item["published_at"]
-            results.append(entry)
-        return {
-            "requestId": data.get("request_id"),
-            "results": results,
-        }
+            results.append(
+                {
+                    "url": item.get("url") or "",
+                    "title": item.get("title") or "",
+                    # The browser tool reads highlights first, then text.
+                    "highlights": [snippet] if snippet else [],
+                    "text": item.get("text") or "",
+                }
+            )
+        return {"requestId": data.get("request_id"), "results": results}
 
-    async def fetch(
-        self, url: str, *, max_characters: int = EPOCHAL_DEFAULT_MAX_CHARACTERS
-    ) -> dict[str, Any]:
+    async def fetch(self, url: str) -> dict[str, Any]:
         data = await self._post(
-            "/v1/fetch",
-            self._fetch_payload(url, max_characters=max_characters),
+            "/v1/fetch", {"url": url, "max_characters": EPOCHAL_MAX_CHARACTERS}
         )
-        status = data.get("status", "success")
-        page_error = data.get("page_error") if status == "error" else None
-        if status == "error":
-            if isinstance(page_error, dict):
-                code = page_error.get("http_status_code")
-                detail = page_error.get("message") or "Page could not be fetched."
-                text = (
-                    f"Unable to fetch page (HTTP {code}): {detail}"
-                    if code is not None
-                    else f"Unable to fetch page: {detail}"
-                )
-            else:
-                text = "Unable to fetch page."
-        else:
-            text = data.get("content") or ""
+        if data.get("status") == "error":
+            failure = data.get("page_error")
+            detail = "Page could not be fetched."
+            if isinstance(failure, dict):
+                detail = failure.get("message") or detail
+                code = failure.get("http_status_code")
+                if code is not None:
+                    detail = f"HTTP {code}: {detail}"
+            return _page_error(url, detail)
 
         return {
             "url": url,
             "final_url": data.get("final_url") or url,
             "title": data.get("title") or "",
-            "text": text,
+            "text": data.get("content") or "",
             "summary": data.get("description"),
-            "status": status,
-            "page_error": page_error,
+            "error": None,
         }
 
-    async def contents(
-        self, urls: list[str], *, max_characters: int = EPOCHAL_DEFAULT_MAX_CHARACTERS
-    ) -> dict[str, Any]:
-        if not urls:
-            return {"results": []}
+    async def contents(self, urls: list[str]) -> dict[str, Any]:
         pages = await asyncio.gather(
-            *(self.fetch(url, max_characters=max_characters) for url in urls)
+            *(self.fetch(url) for url in urls), return_exceptions=True
         )
-        return {"results": list(pages)}
+        results = []
+        for url, page in zip(urls, pages):
+            if isinstance(page, BaseException):
+                kind = type(page).__name__
+                logged = kind
+                if isinstance(page, SearchClientError) and page.status_code:
+                    logged = f"{kind} (HTTP {page.status_code})"
+                # The failure detail can quote the request, so the log gets the
+                # origin and the kind of failure, never the URL or its query.
+                logger.warning("Web fetch failed for %s: %s", _log_origin(url), logged)
+                # asyncio.TimeoutError stringifies to "", which a caller would
+                # read back as "no error".
+                page = _page_error(url, str(page) or kind)
+            results.append(page)
+        return {"results": results}
 
-    def _format_error(self, status: int, response_text: str) -> EpochalClientError:
-        detail = _extract_error_message(response_text)
+    def _format_error(self, status: int, response_text: str) -> SearchClientError:
+        error = super()._format_error(status, response_text)
+        # Both are an operator's to fix, so they are logged server-side too.
         if status == 401:
             logger.warning(
-                "Web search API returned HTTP 401; check EPOCHAL_API_KEY on the "
-                "SGLang server: %s",
-                detail,
+                "Web search rejected EPOCHAL_API_KEY on this server: %s", error
             )
-            return EpochalClientError(
-                f"Web search authentication failed (HTTP 401): {detail}",
-                status_code=status,
+        elif status == 429 and self.is_keyless:
+            logger.warning(
+                "Web search keyless rate limit reached; set EPOCHAL_API_KEY on "
+                "this server for higher limits: %s",
+                error,
             )
-        if status == 429:
-            if self.is_keyless:
-                logger.warning(
-                    "Web search keyless rate limit reached (HTTP 429); set "
-                    "EPOCHAL_API_KEY on the SGLang server for higher limits: %s",
-                    detail,
-                )
-            return EpochalClientError(
-                f"Web search rate limit exceeded (HTTP 429): {detail}",
-                status_code=status,
-            )
-        return EpochalClientError(
-            f"Web search request failed with status {status}: {detail}",
-            status_code=status,
-        )
-
-    def _decode_error(self, response_text: str) -> EpochalClientError:
-        return EpochalClientError(
-            f"Failed to decode web search API response: "
-            f"{truncate_error_body(response_text)}"
-        )
+        return error

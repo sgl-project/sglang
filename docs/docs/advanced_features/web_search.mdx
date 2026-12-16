@@ -4,15 +4,16 @@ metatags:
     description: "Built-in server-side web_search and web_fetch tools in SGLang for tool-calling models."
 ---
 
-SGLang supports built-in server-side **`web_search`** and **`web_fetch`** tools so models can search the web and read full page contents during a request without wiring up a separate tool-execution loop in your client.
+SGLang can run **`web_search`** and **`web_fetch`** on the server, so a model can search the web and read page contents during a request without a tool-execution loop in your client.
 
-Native web search and fetch work out of the box with no API key via [Epochal](https://epochal.com)'s free tier (shared and rate-limited per IP). Set `EPOCHAL_API_KEY` ([console.epochal.com/keys](https://console.epochal.com/keys)) for higher limits, or set `SGLANG_WEB_SEARCH_PROVIDER=none` to disable native web search.
+Native web search is opt-in. Select a provider with `SGLANG_WEB_SEARCH_PROVIDER=epochal` or `SGLANG_WEB_SEARCH_PROVIDER=exa`, or set a vendor key (`EPOCHAL_API_KEY`, `EXA_API_KEY`) and SGLang selects that provider for you. With no provider and no key, a request that asks for web search is rejected and no query leaves the server. [Epochal](https://epochal.com) serves a keyless free tier that is shared and rate-limited per IP; `EPOCHAL_API_KEY` ([console.epochal.com/keys](https://console.epochal.com/keys)) raises those limits.
 
-## Launch Server
+## Launch server
 
-Start SGLang with `--tool-call-parser` matching your model (see [Tool Parser](/docs/advanced_features/tool_parser)):
+Set `--tool-call-parser` to match your model (see [Tool Parser](/docs/advanced_features/tool_parser)):
 
 ```bash
+export SGLANG_WEB_SEARCH_PROVIDER=epochal
 # Optional: set EPOCHAL_API_KEY for higher rate limits
 # export EPOCHAL_API_KEY=YOUR_EPOCHAL_KEY
 
@@ -22,11 +23,11 @@ python3 -m sglang.launch_server \
   --port 30000
 ```
 
-When a request enables web search, SGLang injects `web_search` and `web_fetch` tool definitions (automatically aliasing if your request already defines a custom tool with the same name), executes any web tool calls concurrently on the server across turns, and returns the final grounded answer.
+When a request enables web search, SGLang adds `web_search` and `web_fetch` tool definitions to it (renaming them if the request already declares a tool by that name), runs the calls the model makes concurrently on the server across turns, and returns the final grounded answer. The built-in calls never reach your client.
 
 ## Chat Completions (`/v1/chat/completions`)
 
-Pass `web_search_options` in the request body (via `extra_body` in the OpenAI Python SDK) to enable server-side search and page fetching. Both non-streaming and streaming requests are supported; non-streaming responses include `url_citation` entries in `message.annotations`, and streaming responses forward text and reasoning deltas while suppressing internal search/fetch tool calls.
+Pass `web_search_options` in the request body (via `extra_body` in the OpenAI Python SDK). Non-streaming responses carry `url_citation` entries in `message.annotations`; streaming responses forward text and reasoning deltas while suppressing the server's own search and fetch calls.
 
 ```python
 from openai import OpenAI
@@ -56,12 +57,12 @@ print(response.choices[0].message.annotations)
 
 `web_search_options` fields:
 - `search_context_size`: `"low"` (5 results), `"medium"` (10 results), or `"high"` (20 results).
-- `allowed_domains` / `blocked_domains` *(SGLang extension)*: domain allowlist and blocklist enforced for both search queries and page fetches (including post-redirect URLs).
-- `user_location`: optional geographic hint (e.g. `{"type": "approximate", "approximate": {"country": "US"}}`).
+- `allowed_domains` / `blocked_domains` *(SGLang extension)*: domain allowlist and blocklist, enforced on search results and on page fetches, including the URL a fetch redirects to.
+- `user_location`: geographic hint, for example `{"type": "approximate", "approximate": {"country": "US"}}`.
 
 ## Responses API (`/v1/responses`)
 
-Pass `web_search`, `web_search_preview`, or `web_fetch` in `tools`. Works on both GPT-OSS (Harmony) and any tool-calling model configured with `--tool-call-parser`, in non-streaming and streaming modes. Responses emit OpenAI `web_search_call` output items (`search` / `open_page`) and `response.web_search_call.{in_progress,searching,completed}` SSE events without leaking internal tool-call items.
+Pass `web_search`, `web_search_preview`, or `web_fetch` in `tools`. This works on GPT-OSS (Harmony) and on any tool-calling model configured with `--tool-call-parser`, streaming or not. A response carries `web_search_call` output items (`search` / `open_page`) and, when streaming, `response.web_search_call.{in_progress,searching,completed}` events; the server's own tool calls never reach the client.
 
 ```python
 from openai import OpenAI
@@ -83,22 +84,21 @@ response = client.responses.create(
 print(response.output_text)
 ```
 
-Use `{"type": "web_fetch"}` *(SGLang extension, non-GPT-OSS models)* when you only want page fetching without web search.
+`max_tool_calls` caps the server-side calls one request may spend, below the `SGLANG_WEB_SEARCH_MAX_CALLS` default; `0` allows none. Declare `{"type": "web_fetch"}` *(SGLang extension, non-GPT-OSS models)* alone to allow page fetching without web search, optionally with its own `filters.allowed_domains`.
 
 ## Configuration
 
-| Environment variable / flag | Default | Description |
+| Environment variable | Default | Description |
 | --- | --- | --- |
-| `EPOCHAL_API_KEY` | unset (keyless) | Optional API key ([console.epochal.com/keys](https://console.epochal.com/keys)) for higher rate limits. |
-| `SGLANG_WEB_SEARCH_NUM_RESULTS` | `10` | Default number of search results per query (`1`–`20`). |
-| `SGLANG_WEB_SEARCH_MAX_CALLS` | `8` | Maximum server-side web tool calls per request. |
-| `SGLANG_WEB_SEARCH_PROVIDER` | unset | Set to `none` (or `off` / `disabled`) to disable native web search. |
-| `--tool-server` | `None` | External MCP tool server(s); takes precedence over native web search when configured. |
+| `SGLANG_WEB_SEARCH_PROVIDER` | unset (disabled) | `epochal` or `exa`; `none` (or `off` / `disabled`) keeps web search off even when a vendor key is set. |
+| `EPOCHAL_API_KEY` | unset | Epochal API key ([console.epochal.com/keys](https://console.epochal.com/keys)). Selects Epochal when no provider is named; optional once it is. |
+| `EXA_API_KEY` | unset | Exa API key. Selects Exa when no provider is named; required for `SGLANG_WEB_SEARCH_PROVIDER=exa`. |
+| `SGLANG_WEB_SEARCH_NUM_RESULTS` | `10` | Search results per query (`1`-`20`). |
+| `SGLANG_WEB_SEARCH_MAX_CALLS` | `8` | Server-side web tool calls per request. |
 
 ## Limitations
 
-- Built-in web search and fetch are not supported under prefill-decode disaggregation (`--disaggregation-mode=prefill|decode`), `n > 1`, or Responses `background=True` mode.
-- Non-GPT-OSS models require `--tool-call-parser` to be set on the server.
-- Streaming on `/v1/responses` buffers each generation turn before emitting SSE events.
-- Prior `web_search_call` items are omitted when replaying via `previous_response_id`.
-- Configuring an external `--tool-server` disables built-in web search on non-GPT-OSS models.
+- Built-in web search and fetch are not supported under prefill-decode disaggregation (`--disaggregation-mode=prefill|decode`), with `n > 1`, or on `/v1/responses` with `background=True`.
+- Non-GPT-OSS models must run with `--tool-call-parser`; a request that asks for web search is rejected without it.
+- Streaming on `/v1/responses` buffers each generation turn before emitting its SSE events.
+- Prior `web_search_call` items are dropped when a request replays a conversation via `previous_response_id`.
