@@ -4,6 +4,7 @@ Covers the chunk schedule the PP long-context guide documents and the fallback
 when the startup latency probe runs out of memory.
 """
 
+import re
 import unittest
 
 import torch
@@ -33,6 +34,7 @@ class TestXPUPPDynamicChunking(PPLongContextXPUServerBase):
         before = len(self.pp0_chunk_sizes())
         self.assert_passkey(65536, 40913)
         sizes = self.pp0_chunk_sizes()[before:]
+        self.assertGreaterEqual(len(sizes), 2, sizes)
         # The last chunk is the remainder; every predicted chunk before it is
         # no larger than the previous one and no smaller than a quarter of the base.
         predicted = sizes[:-1]
@@ -56,9 +58,11 @@ class TestXPUPPDynamicChunkingProbeFallback(PPLongContextXPUServerBase):
     other_args = ["--chunked-prefill-size", "24576", "--enable-dynamic-chunking"]
 
     def test_server_keeps_serving_after_the_probe_fails(self):
-        if "Failed to profile prefill latency" not in self.server_log():
+        log = self.server_log()
+        if re.search(r"\[PP Dynamic Chunk\] \[PP0\] Predictor ready", log):
             self.skipTest("the probe fit in memory on this card")
-        self.assertIn("Dynamic chunking will be disabled", self.server_log())
+        self.assertRegex(log, r"Failed to profile prefill latency: OutOfMemoryError")
+        self.assertIn("Dynamic chunking will be disabled", log)
         self.assert_passkey(2048, 73104)
 
 

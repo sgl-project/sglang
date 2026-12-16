@@ -25,9 +25,11 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
         kv_capacity=65536,
         swa_capacity=None,
         fail_forward=False,
+        fail_prepare=None,
     ):
         prepared = []
         live = set()
+        reqs = []
         available_capacity = (
             kv_capacity if swa_capacity is None else min(kv_capacity, swa_capacity)
         )
@@ -40,13 +42,15 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
         )
 
         def make_req(**kwargs):
-            return SimpleNamespace(
+            req = SimpleNamespace(
                 rid=kwargs["rid"],
                 full_untruncated_fill_ids=kwargs["origin_input_ids"],
                 init_next_round_input=Mock(),
                 last_node=None,
-                kv=SimpleNamespace(holds_kv=False),
+                kv=SimpleNamespace(holds_kv=False, holds_mamba=False),
             )
+            reqs.append(req)
+            return req
 
         def make_batch(reqs, *_args):
             req = reqs[0]
@@ -54,9 +58,13 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
             def prepare():
                 if req.extend_end > available_capacity:
                     raise RuntimeError("Synthetic prefill exceeds available KV rows")
+                if fail_prepare == "before allocation":
+                    raise RuntimeError("synthetic prepare failed before allocation")
                 prepared.append(req.extend_end)
                 live.add(req.rid)
                 req.kv.holds_kv = True
+                if fail_prepare == "after allocation":
+                    raise RuntimeError("synthetic prepare failed after allocation")
 
             return SimpleNamespace(
                 prepare_for_extend=prepare,
@@ -68,6 +76,7 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
             self.assertFalse(checkpoint)
             live.remove(req.rid)
             req.kv.holds_kv = False
+            req.lock = None
 
         runner.forward = Mock(
             side_effect=RuntimeError("synthetic forward failed")
@@ -104,7 +113,12 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
                 page_size=1,
                 device="cpu",
             )
-            if fail_forward:
+            if fail_prepare is not None:
+                with self.assertRaisesRegex(
+                    RuntimeError, f"synthetic prepare failed {fail_prepare}"
+                ):
+                    sizer._profile_prefill_latency()
+            elif fail_forward:
                 with self.assertRaisesRegex(RuntimeError, "synthetic forward failed"):
                     sizer._profile_prefill_latency()
                 self.assertEqual(len(prepared), 1)
@@ -117,6 +131,11 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
                 self.assertLessEqual(max(lengths), min(context, mapping))
             self.assertEqual(
                 live, set(), "profiling left a prepared request holding KV"
+            )
+            self.assertEqual(
+                [req.rid for req in reqs if req.lock is not None],
+                [],
+                "profiling left a request holding its tree lock",
             )
             return prepared
 
@@ -157,6 +176,19 @@ class TestDynamicChunkSizerProfiling(CustomTestCase):
         self._profile(
             context=8192, mapping=8196, prefill=16384, base=512, fail_forward=True
         )
+
+    def test_prepare_failure_returns_what_the_probe_took(self):
+        """A probe that fails while preparing its batch returns its KV row and tree
+        lock, and its own error is the one that surfaces."""
+        for fail_prepare in ("before allocation", "after allocation"):
+            with self.subTest(fail_prepare=fail_prepare):
+                self._profile(
+                    context=8192,
+                    mapping=8196,
+                    prefill=16384,
+                    base=512,
+                    fail_prepare=fail_prepare,
+                )
 
 
 class TestDynamicChunkSizerCacheRelease(CustomTestCase):
@@ -229,25 +261,25 @@ class TestChunkSizePredictorSmoothing(CustomTestCase):
     COEFFS = (1.18e-06, 3.85e-02, 22.5)
     HISTORY = (12288, 32768, 65536, 98304, 131072, 262144, 524288)
 
-    def _predictor(self):
+    def _predictor(self, base):
         a, b, c = self.COEFFS
         # Same probe shape as the profiler: 128 descending lengths up to 1.25x base.
-        top = int(self.BASE * 1.25)
+        top = int(base * 1.25)
         lengths = [top - i * (top // 128) for i in range(128)]
         predictor = module.ChunkSizePredictor()
         predictor.fit(lengths, [a * n * n + b * n + c for n in lengths])
-        predictor.set_target_latency(self.BASE)
+        predictor.set_target_latency(base)
         predictor.is_ready = True
         return predictor
 
-    def _schedule(self, smooth_factor):
-        predictor = self._predictor()
+    def _schedule(self, smooth_factor, base=BASE, page=PAGE):
+        predictor = self._predictor(base)
         with module.envs.SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR.override(smooth_factor):
             return [
                 predictor.predict_next_chunk_size(
                     history_len=history,
-                    base_chunk_size=self.BASE,
-                    page_size=self.PAGE,
+                    base_chunk_size=base,
+                    page_size=page,
                     context_len=1 << 20,
                     max_chunk_size=16384,
                 )
@@ -276,6 +308,16 @@ class TestChunkSizePredictorSmoothing(CustomTestCase):
             self.assertGreaterEqual(d, s)
         self.assertGreater(sum(gentle), sum(default))
         self.assertGreater(sum(default), sum(strict))
+
+    def test_unaligned_bases_round_down_to_the_alignment(self):
+        """Chunks are multiples of max(page_size, 64), so a base or quarter floor that
+        is not one rounds down to the multiple below it."""
+        # The 320-token quarter floor of a 1280 base on 128-token pages becomes 256.
+        self.assertEqual(self._schedule(1.0, base=1280, page=128)[-1], 256)
+        # Factor 0 keeps a 1000 base on 1-token pages (64-token alignment) at 960.
+        self.assertEqual(
+            self._schedule(0.0, base=1000, page=1), [960] * len(self.HISTORY)
+        )
 
 
 if __name__ == "__main__":
