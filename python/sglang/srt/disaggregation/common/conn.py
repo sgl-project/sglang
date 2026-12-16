@@ -247,9 +247,16 @@ class PrefillRankInfo:
         self.rank_port = int(self.rank_port)
 
 
+_SHM_ABORT_RETRY_INTERVAL_S = 1.0
+
+
 class DeferredAbortAckState(msgspec.Struct):
     generation: int
     prefill_ranks: Set[int]
+    pending_shm_aborts: List[Tuple[dict, List[bytes]]] = msgspec.field(
+        default_factory=list
+    )
+    retry_at: float = 0.0
 
 
 class SendRecord:
@@ -1631,7 +1638,15 @@ class CommonKVManager(BaseKVManager):
         """True once every prefill rank that could still write these pages has acked."""
         state = self._deferred_abort_ack_tracker.get(bootstrap_room)
         acks = state.prefill_ranks if state is not None else ()
-        return len(acks) >= required_acks
+        if len(acks) >= required_acks:
+            return True
+        if (
+            state is not None
+            and state.pending_shm_aborts
+            and time.monotonic() >= state.retry_at
+        ):
+            CommonKVReceiver._retry_shm_aborts(state)
+        return False
 
     def clear_deferred_abort_state(self, bootstrap_room: int) -> None:
         self._deferred_abort_ack_tracker.pop(bootstrap_room, None)
@@ -3888,35 +3903,65 @@ class CommonKVReceiver(BaseKVReceiver):
         # unarmed -- except on a partial publish, where init_time is still None
         # but earlier ranks already hold destinations; those callers defer and
         # pass force_arm.
+        shm_state = None
         if self.kv_mgr.enable_deferred_decode_kv_release and (
             force_arm or self.init_time is not None
         ):
             self._abort_generation = self.kv_mgr.register_deferred_abort_room(
                 self.bootstrap_room
             )
+            if getattr(self.kv_mgr, "shm_enabled", False) is True:
+                shm_state = self.kv_mgr._deferred_abort_ack_tracker[self.bootstrap_room]
         for bootstrap_info in self.bootstrap_infos:
-            # Best-effort notification to prefill side that this request was aborted.
+            parts = None
             try:
+                parts = self.encode_to_prefill(
+                    AbortNotification(
+                        room=self.bootstrap_room,
+                        decode_ip=self.kv_mgr.local_ip,
+                        decode_port=self.kv_mgr.rank_port,
+                        generation=self._abort_generation,
+                    )
+                )
                 sock, lock = self._connect_to_bootstrap_server(bootstrap_info)
                 with lock:
-                    sock.send_multipart(
-                        self.encode_to_prefill(
-                            AbortNotification(
-                                room=self.bootstrap_room,
-                                decode_ip=self.kv_mgr.local_ip,
-                                decode_port=self.kv_mgr.rank_port,
-                                generation=self._abort_generation,
-                            )
-                        )
-                    )
+                    sock.send_multipart(parts)
                 logger.debug(
                     f"Sent abort notification for room {self.bootstrap_room} "
                     f"to {bootstrap_info.get('rank_ip', 'unknown')}:{bootstrap_info.get('rank_port', 'unknown')}"
                 )
             except Exception as e:
+                # SHM has no release timeout. Keep failed sends with the original
+                # generation so retrying cannot discard ACKs from other ranks.
+                if (
+                    shm_state is not None
+                    and parts is not None
+                    and isinstance(e, zmq.ZMQError)
+                ):
+                    shm_state.pending_shm_aborts.append((bootstrap_info, parts))
+                    shm_state.retry_at = time.monotonic() + _SHM_ABORT_RETRY_INTERVAL_S
                 logger.debug(
                     f"Failed to send abort notification for room {self.bootstrap_room}: {e}"
                 )
+
+    @classmethod
+    def _retry_shm_aborts(cls, state: DeferredAbortAckState) -> None:
+        """Retry only unsent ABORTs without blocking the decode scheduler."""
+        remaining = []
+        for info, parts in state.pending_shm_aborts:
+            try:
+                sock, lock = cls._connect_to_bootstrap_server(info)
+                if not lock.acquire(blocking=False):
+                    remaining.append((info, parts))
+                    continue
+                try:
+                    sock.send_multipart(parts, flags=zmq.DONTWAIT)
+                finally:
+                    lock.release()
+            except zmq.ZMQError:
+                remaining.append((info, parts))
+        state.pending_shm_aborts = remaining
+        state.retry_at = time.monotonic() + _SHM_ABORT_RETRY_INTERVAL_S
 
 
 class CommonKVBootstrapServer(BaseKVBootstrapServer):
