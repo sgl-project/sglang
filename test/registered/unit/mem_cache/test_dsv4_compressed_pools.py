@@ -124,26 +124,37 @@ class TestDSV4CompressedPools(CustomTestCase):
             _dsv4_region_page_aligned_only,
         )
 
-        kv_pool = DeepSeekV4BF16SingleKVPool.__new__(DeepSeekV4BF16SingleKVPool)
-        kv_pool.page_size = 64
-        kv_pool.kv_layout = KVLayout.V4
-        kv_pool.kv_buffer = [torch.empty((3, 64 * 512), dtype=torch.bfloat16)]
+        kv_pool = DeepSeekV4BF16SingleKVPool(
+            size=128,
+            page_size=64,
+            dtype=torch.bfloat16,
+            qk_nope_head_dim=448,
+            qk_rope_head_dim=64,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        )
         kv_info = kv_pool.paged_buffer_info()
         self.assertEqual(kv_info.layout, "bf16")
         self.assertEqual(kv_info.page_bytes, 64 * 512 * 2)
 
-        index_pool = DeepSeekV4IndexerPool.__new__(DeepSeekV4IndexerPool)
-        index_pool.index_page_size = 16
-        index_pool.index_k_with_scale_buffer = [
-            torch.empty((3, 16 * 128), dtype=torch.bfloat16)
-        ]
         for use_bf16_indexer, layout, page_aligned_only in (
             (True, "index_bf16", True),
             (False, "index_fused", False),
         ):
-            index_pool.use_bf16_indexer = use_bf16_indexer
-            key = index_pool.indexer_buffer_info().key
             with self.subTest(use_bf16_indexer=use_bf16_indexer):
+                index_pool = DeepSeekV4IndexerPool(
+                    size=32,
+                    page_size=16,
+                    dtype=torch.bfloat16,
+                    index_head_dim=128,
+                    layer_num=1,
+                    device="cpu",
+                    enable_memory_saver=False,
+                    use_fp4_indexer=False,
+                    use_bf16_indexer=use_bf16_indexer,
+                )
+                key = index_pool.indexer_buffer_info().key
                 self.assertEqual(key.layout, layout)
                 self.assertEqual(_dsv4_region_page_aligned_only(key), page_aligned_only)
         self.assertTrue(_dsv4_region_page_aligned_only(kv_info))

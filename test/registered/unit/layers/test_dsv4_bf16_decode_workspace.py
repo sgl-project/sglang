@@ -2,20 +2,22 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import DeepseekV4AttnBackend
 from sglang.srt.layers.attention.dsv4 import bf16_decode
 from sglang.srt.layers.attention.dsv4.bf16_decode import (
     BF16DecodeWorkspace,
     bf16_sparse_decode,
 )
-from sglang.srt.model_executor import pool_configurator
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+from sglang.srt.runtime_context import get_exec
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.pool_configurator_fixtures import make_model_runner
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
@@ -149,58 +151,61 @@ class TestBF16DecodeWorkspaceStageOwnership(CustomTestCase):
     PAGE_SIZE = 256
     MAX_RUNNING_REQUESTS = 256
 
-    def _exec(self):
-        decode = SimpleNamespace(bs=[1, 8, 64])
-        return SimpleNamespace(
-            graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+    def _runner(self):
+        runner = make_model_runner(
+            self,
+            num_layers=3,
+            head_dim=512,
+            v_head_dim=512,
+            page_size=self.PAGE_SIZE,
+            sliding_window_size=128,
+            max_running_requests=self.MAX_RUNNING_REQUESTS,
         )
-
-    def _backend(self, sources):
-        backend = object.__new__(DeepseekV4AttnBackend)
-        # Model-wide ratios; a stage owns only some of them.
-        backend.has_c4 = backend.has_c128 = True
-        backend.main_kv_bf16 = True
-        backend.token_to_kv_pool = SimpleNamespace(
-            sources_by_ratio=sources, num_req_slots=self.MAX_RUNNING_REQUESTS + 1
+        runner.device = META
+        runner.dsv4_main_kv_bf16 = True
+        runner.kv_cache_dtype_str = "bfloat16"
+        cfg = runner.model_config
+        cfg.context_len = self.CONTEXT_LEN
+        cfg.qk_nope_head_dim = 448
+        cfg.index_head_dim = 128
+        cfg.window_size = 128
+        cfg.compress_ratios = [0, 4, 128]
+        cfg.hf_config = cfg.hf_text_config = SimpleNamespace(
+            index_n_heads=64, index_topk=512, kv_source_layer_ids=()
         )
-        backend.index_topk = 512
-        backend.max_kv_len = self.CONTEXT_LEN + self.PAGE_SIZE
-        backend.page_size = self.PAGE_SIZE
-        backend.device = META
-        backend.is_draft_runner = False
-        backend.speculative_num_draft_tokens = None
-        return backend
-
-    def _planner(self, sources):
-        planner = object.__new__(DSV4PoolConfigurator)
-        planner._main_kv_bf16 = True
-        planner.stage_owner_layers = sources
-        planner.page_size = self.PAGE_SIZE
-        planner.disaggregation_mode = "null"
-        planner.disaggregation_decode_extra_slots = 0
-        planner._bf16_decode_index_topk = 512
-        planner._bf16_decode_max_kv_len = self.CONTEXT_LEN + self.PAGE_SIZE
-        return planner
+        runner.req_to_token_pool.row_width = self.CONTEXT_LEN + self.PAGE_SIZE
+        runner.token_to_kv_pool = Mock(
+            spec=DeepSeekV4TokenToKVPool,
+            present_ratios=(4, 128),
+            swa_page_size=self.PAGE_SIZE,
+            num_req_slots=self.MAX_RUNNING_REQUESTS + 1,
+            main_kv_bf16=True,
+            use_bf16_indexer=False,
+        )
+        return runner
 
     def test_reserved_width_follows_the_stage_own_ratios(self):
         """Each pipeline stage holds the workspace its own compress ratios need,
         the shape and bytes DSV4PoolConfigurator budgets for that stage, and
         capturing decode graphs keeps that one reservation."""
-        for name, sources, expected_width in (
-            ("c4_only", {4: [3]}, C4_WIDTH),
-            ("c128_only", {128: [41]}, C128_WIDTH),
-            ("c4_and_c128", {4: [2], 128: [3]}, C128_WIDTH),
-            ("swa_only", {}, SWA_ONLY_WIDTH),
+        runner = self._runner()
+        graphs = CudaGraphConfig(decode=PhaseConfig(bs=[1, 8, 64]))
+        for name, start, end, expected_width in (
+            ("c4_only", 1, 2, C4_WIDTH),
+            ("c128_only", 2, 3, C128_WIDTH),
+            ("c4_and_c128", 1, 3, C128_WIDTH),
+            ("swa_only", 0, 1, SWA_ONLY_WIDTH),
         ):
-            backend = self._backend(sources)
-            planner = self._planner(sources)
             with (
                 self.subTest(name),
-                patch.object(deepseek_v4_backend, "get_exec", self._exec),
-                patch.object(pool_configurator, "get_exec", self._exec),
+                get_exec().graph.override(cuda_graph_config=graphs),
             ):
-                workspace = backend._create_bf16_decode_workspace()
-                backend.bf16_decode_workspace = workspace
+                runner.layer_info.start_layer = start
+                runner.layer_info.end_layer = end
+                planner = DSV4PoolConfigurator(runner)
+                runner.token_to_kv_pool.sources_by_ratio = planner.stage_owner_layers
+                backend = DeepseekV4AttnBackend(runner)
+                workspace = backend.bf16_decode_workspace
                 backend.init_cuda_graph_state(max_bs=64, max_num_tokens=64)
 
                 self.assertIs(backend.bf16_decode_workspace, workspace)

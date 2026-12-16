@@ -449,20 +449,28 @@ class TestNexN3LocalCheckpoint(CustomTestCase):
 
 class TestNexN3DraftModel(CustomTestCase):
     def _draft_config(self, algorithm, **overrides):
-        model = object.__new__(ModelConfig)
-        model.hf_config = model.hf_text_config = NexN3Config(**_checkpoint(**overrides))
-        model.is_draft_model = True
-        model.speculative_algorithm = algorithm
-        return model
+        values = _checkpoint(
+            sliding_window=128,
+            index_head_dim=128,
+            compress_ratios=[0, 0] + [4, 128] * 20 + [4],
+            **overrides,
+        )
+        with tempfile.TemporaryDirectory() as path:
+            Path(path, "config.json").write_text(json.dumps(values))
+            return ModelConfig(
+                path,
+                trust_remote_code=False,
+                is_draft_model=True,
+                speculative_algorithm=algorithm,
+            )
 
     def test_rejects_self_draft_after_bundled_dspark_check(self):
         sinkhorn = dict(hc_residual_mode="sinkhorn")
         with self.assertRaisesRegex(ValueError, "NextN"):
-            self._draft_config("EAGLE", **sinkhorn)._config_draft_model()
+            self._draft_config("EAGLE", **sinkhorn)
         with self.assertRaisesRegex(ValueError, "DSpark"):
-            self._draft_config("DSPARK", **sinkhorn)._config_draft_model()
+            self._draft_config("DSPARK", **sinkhorn)
         model = self._draft_config("DSPARK", dspark_block_size=8, **sinkhorn)
-        model._config_draft_model()
         self.assertEqual(model.hf_config.architectures, ["DeepseekV4ForCausalLMDSpark"])
 
     def test_identity_checkpoint_is_refused_as_any_draft(self):
@@ -470,14 +478,13 @@ class TestNexN3DraftModel(CustomTestCase):
         would silently mis-execute identity weights, so even a bundled DSpark
         head must not bypass the guard."""
         for algorithm, bundled in (("DSPARK", True), (None, True), ("EAGLE", False)):
-            model = self._draft_config(
-                algorithm, **(dict(dspark_block_size=8) if bundled else {})
-            )
             with (
                 self.subTest(algorithm=algorithm),
                 self.assertRaisesRegex(ValueError, "hc_residual_mode=identity"),
             ):
-                model._config_draft_model()
+                self._draft_config(
+                    algorithm, **(dict(dspark_block_size=8) if bundled else {})
+                )
 
 
 class TestNexN3RuntimeArchitecture(CustomTestCase):

@@ -22,6 +22,7 @@ from sglang.srt.models import nex_n3
 from sglang.srt.models.deepseek_common.amd import deepseek_v4_fused_mhc
 from sglang.srt.models.deepseek_v2 import dsv4_router_scoring_func
 from sglang.srt.models.nex_n3 import NexN3DecoderLayer
+from sglang.srt.runtime_context import get_context
 from sglang.test import boundary_fixtures as fixture
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
@@ -600,17 +601,24 @@ class TestIdentityHyperConnections(CustomTestCase):
             ("identity", 2 * _HC_MULT, 2),
             ("sinkhorn", (2 + _HC_MULT) * _HC_MULT, 3),
         ):
-            layer = object.__new__(NexN3DecoderLayer)
-            layer.config = _config(hc_residual_mode=mode)
-            attn_fn, ffn_fn, attn_base, ffn_base, attn_scale, ffn_scale = (
-                layer._make_hc_mixing_params(hc_mult=_HC_MULT, hidden_size=hidden)
-            )
-            with self.subTest(mode=mode):
-                for fn in (attn_fn, ffn_fn):
+            config = _config(hc_residual_mode=mode)
+            config.hidden_size = hidden
+            config.hc_mult = _HC_MULT
+            config.hc_sinkhorn_iters = 20
+            config.hc_eps = config.rms_norm_eps = _EPS
+            with (
+                self.subTest(mode=mode),
+                get_context().override_server_args(tp_size=1),
+                patch.object(NexN3DecoderLayer, "_build_self_attn"),
+                patch.object(NexN3DecoderLayer, "_build_mlp"),
+                patch.object(deepseek_v4, "append_stages", return_value=(None, None)),
+            ):
+                layer = NexN3DecoderLayer(config=config, layer_id=0)
+                for fn in (layer.hc_attn_fn, layer.hc_ffn_fn):
                     self.assertEqual(tuple(fn.shape), (rows, _HC_MULT * hidden))
-                for base in (attn_base, ffn_base):
+                for base in (layer.hc_attn_base, layer.hc_ffn_base):
                     self.assertEqual(tuple(base.shape), (rows,))
-                for scale in (attn_scale, ffn_scale):
+                for scale in (layer.hc_attn_scale, layer.hc_ffn_scale):
                     self.assertEqual(tuple(scale.shape), (scales,))
 
     def test_identity_refuses_pre_mix_from_the_previous_sublayer(self):
