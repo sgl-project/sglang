@@ -481,7 +481,16 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
-            and cfg.cuda_graph_config.prefill.backend != Backend.DISABLED,
+            and cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+            # CUDA interleave CP breakable graphs run the late layers as one
+            # eager break over the bounded tail (DSV4CPBCGInput).
+            and not (
+                get_platform().is_cuda
+                and cfg.enable_prefill_cp
+                and getattr(cfg, "cp_strategy", None) == "interleave"
+                and cfg.pp_size == 1
+                and cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE
+            ),
         ),
         (
             "the prefill CUDA graph",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import functools
 import logging
 import time
@@ -103,6 +104,7 @@ from sglang.srt.layers.dp_attention import (
     get_global_dp_buffer_len,
     is_allocation_symmetric,
     is_dp_attention_enabled,
+    note_rank_barrier_in_prefill_graph,
 )
 from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
 from sglang.srt.layers.layer_boundary import append_stages, get_attn_tp_context
@@ -159,8 +161,11 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
+    forward_context,
     get_attn_backend,
+    get_forward_context,
     get_token_to_kv_pool,
+    has_forward_context,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 from sglang.srt.model_executor.model_interfaces import (
@@ -177,6 +182,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.breakab
 )
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
+    suspend_breakable_cuda_graph,
 )
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     get_tc_piecewise_forward_context,
@@ -1070,6 +1076,202 @@ bcg_deepseek_v4_enter_late_layer_tail = eager_on_graph(
 bcg_deepseek_v4_exit_late_layer_tail = eager_on_graph(
     deepseek_v4_exit_late_layer_tail,
     on_capture=deepseek_v4_exit_late_layer_tail,
+)
+
+
+def _cp_bounded_tail_on_capture(model, *args) -> None:
+    # The break may capture decoder tail graphs behind TP-group barriers.
+    if model.decoder_replay_tail is not None:
+        note_rank_barrier_in_prefill_graph()
+
+
+def _cp_bounded_tail(
+    model,
+    streams: torch.Tensor,
+    pre: Optional[torch.Tensor],
+    source_x: Optional[torch.Tensor],
+    positions: torch.Tensor,
+    input_ids: torch.Tensor,
+    input_ids_global: torch.Tensor,
+    early_aux: Optional[torch.Tensor],
+    num_early_aux: int,
+    out_streams: torch.Tensor,
+    out_pre: Optional[torch.Tensor],
+    out_aux: Optional[torch.Tensor],
+) -> None:
+    """Decoder SWA bounded replay under a prefill-CP breakable CUDA graph: run
+    the layers from late_layer_start on as one eager break over this rank's
+    tail rows, replaying a decoder tail graph when one fits.
+
+    The early layers stay captured. DSpark captures leave the tail rows compact
+    at the head of the outputs (gathered with the tail's CP layout); otherwise
+    the rows go back to their places in this rank's shard.
+    """
+    _cp_bounded_tail_on_capture(model)
+    outer = get_tc_piecewise_forward_context()
+    graph_batch = outer.forward_batch
+    attn_backend = get_attn_backend()
+    live_batch = attn_backend.prefill_graph_replay_batch or graph_batch
+    try:
+        tail_meta = attn_backend.tail_forward_metadata
+        tail = tail_meta.late_layer_tail if tail_meta is not None else None
+        if tail is not None:
+            model._check_late_layer_tail_readers(live_batch, tail)
+            if source_x is not None:
+                attn_backend.write_tail_source_kv(
+                    layer=model.layers[model.late_layer_start].self_attn,
+                    x=source_x,
+                    positions=positions,
+                    forward_batch=graph_batch,
+                )
+
+        state = mhc.HcState(streams, pre)
+        capture_dspark = out_aux is not None
+        rows_out = streams.shape[0] if tail is None else tail.positions.shape[0]
+        tail_packer = None
+        if capture_dspark:
+            tail_packer = AuxHiddenStatePacker(
+                len(model.dspark_layers_to_capture), out=out_aux[:rows_out]
+            )
+            for k in range(num_early_aux):
+                col = early_aux[:, k * model.hidden_size : (k + 1) * model.hidden_size]
+                tail_packer.append(col if tail is None else tail.rows(col))
+
+        run_batch = copy.copy(live_batch) if tail is not None else graph_batch
+        saved_full = (
+            attn_backend.enter_late_layer_tail(run_batch) if tail is not None else None
+        )
+        saved_outer_batch = outer.forward_batch
+        outer.forward_batch = run_batch
+        try:
+            if tail is not None:
+                run_state = state.take_rows(tail.rows)
+                run_ids = tail.rows(input_ids)
+                run_positions = tail.positions
+                if get_moe_a2a_backend().is_none() and model.late_layer_vl_routing:
+                    cp_group = get_parallel().attn_cp_group
+                    run_ids_global = run_ids.new_empty(
+                        (cp_group.world_size * run_ids.shape[0],)
+                    )
+                    cp_group.all_gather_into_tensor(
+                        run_ids_global, run_ids.contiguous()
+                    )
+                else:
+                    run_ids_global = run_ids
+            else:
+                run_state = state
+                run_ids = input_ids
+                run_positions = positions
+                run_ids_global = input_ids_global
+
+            tail_outputs = None
+            replay_tail = model.decoder_replay_tail
+            if (
+                tail is not None
+                and replay_tail is not None
+                and replay_tail.can_run_in_cp_bcg(tail, run_batch)
+            ):
+                tail_outputs = replay_tail.run(
+                    state=run_state,
+                    positions=run_positions,
+                    input_ids=run_ids,
+                    input_ids_global=run_ids_global,
+                    forward_batch=run_batch,
+                    capture_dspark=capture_dspark,
+                )
+            if tail_outputs is not None:
+                residual, tail_pre, aux = tail_outputs
+                if capture_dspark:
+                    tail_packer.extend(aux)
+                run_state = mhc.HcState(residual, tail_pre)
+            else:
+                run_state = _cp_bounded_tail_eager(
+                    model,
+                    run_state,
+                    run_positions,
+                    run_ids,
+                    run_ids_global,
+                    run_batch,
+                    tail_packer,
+                )
+        finally:
+            outer.forward_batch = saved_outer_batch
+            if saved_full is not None:
+                attn_backend.exit_late_layer_tail(saved_full, run_batch)
+
+        if tail is None or capture_dspark:
+            out_streams[:rows_out].copy_(run_state.residual)
+            if out_pre is not None:
+                out_pre[:rows_out].copy_(run_state.pre)
+        else:
+            n_real = tail.token_indices.shape[0]
+            out_streams.zero_()
+            if n_real:
+                out_streams[tail.token_indices] = run_state.residual[:n_real]
+            if out_pre is not None:
+                out_pre.zero_()
+                if n_real:
+                    out_pre[tail.token_indices] = run_state.pre[:n_real]
+    finally:
+        attn_backend.prefill_graph_replay_batch = None
+
+
+def _cp_bounded_tail_eager(
+    model,
+    state: mhc.HcState,
+    positions: torch.Tensor,
+    input_ids: torch.Tensor,
+    input_ids_global: torch.Tensor,
+    forward_batch: ForwardBatch,
+    tail_packer: Optional[AuxHiddenStatePacker],
+) -> mhc.HcState:
+    """The late layers of `_cp_bounded_tail` as plain eager CP code."""
+    with (
+        (
+            forward_context(get_forward_context(), forward_batch=forward_batch)
+            if has_forward_context()
+            else nullcontext()
+        ),
+        suspend_breakable_cuda_graph(),
+    ):
+        residual_batch.start(forward_batch)
+        hidden_states = residual_batch.set_written(state, forward_batch)
+        try:
+            for i in range(model.late_layer_start, model.end_layer):
+                layer = model.layers[i]
+                if tail_packer is not None and i in model.dspark_layers_to_capture:
+                    from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
+
+                    call = hc_boundary.LayerCall(input_ids, input_ids_global)
+                    next_boundary = (
+                        hc_boundary.HcRead(layer, True)
+                        .bind(forward_batch, call)
+                        .next_boundary
+                    )
+                    hidden_states = state = hc_boundary.materialize(
+                        hidden_states, forward_batch, next=next_boundary
+                    )
+                    mhc_stream_mean(
+                        state.residual, out=tail_packer.slot(state.residual[:, 0])
+                    )
+                with get_global_expert_distribution_recorder().with_current_layer(i):
+                    hidden_states = layer(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        input_ids=input_ids,
+                        forward_batch=forward_batch,
+                        input_ids_global=input_ids_global,
+                    )
+            state = residual_batch.read_output(
+                hidden_states, forward_batch, hc_boundary.FinalRead(), None
+            )
+        finally:
+            residual_batch.clear(forward_batch)
+    return state.materialized(model.layers[model.end_layer - 1].hc_cfg)
+
+
+bcg_deepseek_v4_cp_bounded_tail = eager_on_graph(
+    _cp_bounded_tail, on_capture=_cp_bounded_tail_on_capture
 )
 
 
@@ -4356,6 +4558,32 @@ class DeepseekV4Model(nn.Module):
         )
         if not self.lora_bounded_replay:
             self.decoder_replay_tail = DecoderReplayTail.maybe_create(self)
+        # Outputs of the CP breakable-graph tail break, by (dspark, pre, dtype).
+        self._cp_bcg_tail_bridges: Dict[tuple, List[List[Optional[torch.Tensor]]]] = {}
+
+    def _cp_bcg_tail_bridge(
+        self, rows: int, state: mhc.HcState, capture_dspark: bool
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Fixed-address outputs the CP breakable-graph tail break writes and the
+        captured segments after it read."""
+        key = (capture_dspark, state.pre is not None, state.streams.dtype)
+        sets = self._cp_bcg_tail_bridges.get(key)
+        if not sets or sets[0][0].shape[0] < rows:
+            streams = state.streams
+            bufs = [
+                streams.new_zeros((rows, *streams.shape[1:])),
+                None
+                if state.pre is None
+                else state.pre.new_zeros((rows, *state.pre.shape[1:])),
+                streams.new_zeros(
+                    (rows, len(self.dspark_layers_to_capture) * self.hidden_size)
+                )
+                if capture_dspark
+                else None,
+            ]
+            # Older buffers stay alive for the smaller graphs that read them.
+            sets = self._cp_bcg_tail_bridges[key] = [bufs] + (sets or [])
+        return tuple(None if buf is None else buf[:rows] for buf in sets[0])
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
@@ -4514,9 +4742,19 @@ class DeepseekV4Model(nn.Module):
                 bcg_deepseek_v4_engram_hash_ids(self.engram_hasher, input_ids, hash_ids)
             else:
                 hash_ids = self.engram_hasher(input_ids, forward_batch)
+        # Prefill CP under the breakable graph: the late layers run as one eager
+        # break over the tail (bcg_deepseek_v4_cp_bounded_tail).
+        cp_bcg_tail = (
+            cp_extend
+            and is_in_breakable_cuda_graph()
+            and self.late_layer_start is not None
+            and self.start_layer <= self.late_layer_start < self.end_layer
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        )
         tail = None
         if (
             self.late_layer_start is not None
+            and not cp_bcg_tail
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
             attn_backend = get_attn_backend()
@@ -4574,7 +4812,7 @@ class DeepseekV4Model(nn.Module):
                 layer = self.layers[i]
                 if (
                     (
-                        (tail is not None or use_tail_graph)
+                        (tail is not None or use_tail_graph or cp_bcg_tail)
                         and i == self.late_layer_start
                     )
                     or layer.engram is not None
@@ -4592,6 +4830,35 @@ class DeepseekV4Model(nn.Module):
                     hidden_states = state = hc_boundary.materialize(
                         hidden_states, forward_batch, next=next_boundary
                     )
+            if cp_bcg_tail and i == self.late_layer_start:
+                source_x = (
+                    mhc.combine(self.layers[i].attn_hc, state)
+                    if self.tail_writes_source_kv
+                    else None
+                )
+                out_streams, out_pre, out_aux = self._cp_bcg_tail_bridge(
+                    state.streams.shape[0], state, capture_dspark
+                )
+                num_early_aux = len(dspark_aux_hidden_states) if capture_dspark else 0
+                if _is_cuda:
+                    residual_batch.clear(forward_batch)
+                bcg_deepseek_v4_cp_bounded_tail(
+                    self,
+                    state.streams,
+                    state.pre,
+                    source_x,
+                    positions,
+                    input_ids,
+                    input_ids_global,
+                    dspark_aux_hidden_states.buffer if num_early_aux else None,
+                    num_early_aux,
+                    out_streams,
+                    out_pre,
+                    out_aux,
+                )
+                if capture_dspark:
+                    dspark_aux_hidden_states.adopt_packed(out_aux, self.hidden_size)
+                return out_streams, out_pre, None
             if tail is not None and i == self.late_layer_start:
                 if self.tail_writes_source_kv:
                     source = self.layers[i]
@@ -5498,7 +5765,28 @@ class DeepseekV4ForCausalLM(
         logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
         logits_metadata.extend_seq_lens = tail.extend_seq_lens
         logits_metadata.extend_seq_lens_cpu = tail.extend_seq_lens_cpu
-        logits_metadata.extend_logprob_start_lens_cpu = tail.extend_seq_lens_cpu
+        logits_metadata.extend_logprob_start_lens_cpu = (
+            # As in _postprocess_output: a prompt-logprob reader keeps its start.
+            [
+                min(start, t)
+                for start, t in zip(
+                    forward_batch.extend_logprob_start_lens_cpu,
+                    tail.extend_seq_lens_cpu,
+                )
+            ]
+            if forward_batch.return_logprob
+            else tail.extend_seq_lens_cpu
+        )
+        cp_metadata = getattr(tail, "cp_metadata", None)
+        global_indices = getattr(tail, "global_token_indices", None)
+        if cp_metadata is not None and global_indices is not None:
+            # CP tail rows are gathered into compact global request order.
+            return CPLogitsInputs(
+                input_ids[global_indices],
+                logits_metadata,
+                global_indices,
+                cp_metadata=cp_metadata,
+            )
         return CPLogitsInputs(tail.rows(input_ids), logits_metadata, tail.token_indices)
 
     def prepare_language_model_inputs(
