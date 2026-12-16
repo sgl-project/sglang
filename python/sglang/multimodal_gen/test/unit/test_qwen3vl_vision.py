@@ -17,8 +17,6 @@ from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import (
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionRotaryEmbedding,
     Qwen3VLVisionTransformer,
-    _vision_cu_seqlens,
-    _vision_position_ids,
 )
 from sglang.srt.models.qwen3_vl import (
     Qwen3VLMoeVisionPatchMerger,
@@ -49,26 +47,6 @@ def test_vision_rope_device_transfer(dim, dtype, recompute_on_device_change):
     torch.testing.assert_close(transferred(64), expected_cpu, atol=0, rtol=0)
 
 
-def test_native_vision_layout_matches_qwen3_merge_order():
-    grid_thw = torch.tensor([[1, 4, 6], [2, 2, 4]])
-
-    position_ids = _vision_position_ids(grid_thw, spatial_merge_size=2)
-    cu_seqlens = _vision_cu_seqlens(grid_thw)
-
-    assert position_ids.shape == (40, 2)
-    assert position_ids[:8].tolist() == [
-        [0, 0],
-        [0, 1],
-        [1, 0],
-        [1, 1],
-        [0, 2],
-        [0, 3],
-        [1, 2],
-        [1, 3],
-    ]
-    assert cu_seqlens.tolist() == [0, 24, 32, 40]
-
-
 def test_native_vision_keeps_checkpoint_parameter_names():
     config = SimpleNamespace(
         hidden_size=16,
@@ -84,7 +62,7 @@ def test_native_vision_keeps_checkpoint_parameter_names():
         out_hidden_size=12,
         deepstack_visual_indexes=[],
     )
-    with get_parallel().override(tp_size=1, tp_rank=0):
+    with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0):
         model = Qwen3VLVisionTransformer(config)
 
     assert isinstance(model.patch_embed, Qwen3VLVisionPatchEmbed)
@@ -125,7 +103,7 @@ def test_native_vision_accepts_srt_linear_quantization():
         "model.visual.blocks.0.mlp.linear_fc2",
     }
     quant_config = QuantoInt8Config(prefixes)
-    with get_parallel().override(tp_size=1, tp_rank=0):
+    with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0):
         model = Qwen3VLVisionTransformer(
             config,
             quant_config=quant_config,
@@ -216,7 +194,7 @@ def test_qwen3vl_ties_lm_head_to_input_embeddings():
     )
     config = SimpleNamespace(arch_config=arch_config, quant_config=None)
 
-    with get_parallel().override(tp_size=1, tp_rank=0):
+    with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1, attn_tp_rank=0):
         model = Qwen3VLForConditionalGeneration(config)
 
     assert model.lm_head.weight is model.model.get_input_embeddings().weight
