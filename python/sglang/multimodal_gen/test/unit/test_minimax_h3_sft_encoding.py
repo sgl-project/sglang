@@ -11,9 +11,13 @@ import numpy as np
 import pytest
 import torch
 
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
+    presentation,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
     MINIMAX_H3_SFT_TARGET_CLIP_EXTRA_KEY,
     MINIMAX_H3_SFT_TARGET_EXTRA_KEY,
+    MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.stages import (
     sft_encoding,
@@ -124,15 +128,19 @@ def test_target_stage_encodes_audio_only_for_a_clip_with_a_soundtrack(
     """A request without "audio" must not reach the audio VAE: a silent file
     has no stream to decode."""
     audio_calls = []
+    encoded_frames = []
+    rows = torch.zeros(6, 96)
 
     def encode_audio(audio_vae, path, arch_config, **kwargs):
         audio_calls.append((path, kwargs))
         return {"rows": torch.zeros(4, 32), "ref_audio_t": 2, "duration_seconds": 0.1}
 
+    def encode_video(video_vae, frames, arch_config):
+        encoded_frames.append(frames)
+        return rows, 3, 2, 4
+
     monkeypatch.setattr(
-        sft_encoding,
-        "minimax_h3_encode_reference_video_rows",
-        lambda video_vae, frames, arch_config: (torch.zeros(4, 96), 1, 2, 2),
+        sft_encoding, "minimax_h3_encode_reference_video_rows", encode_video
     )
     monkeypatch.setattr(
         sft_encoding, "minimax_h3_encode_reference_audio_rows", encode_audio
@@ -149,7 +157,18 @@ def test_target_stage_encodes_audio_only_for_a_clip_with_a_soundtrack(
     batch = SimpleNamespace(extra={MINIMAX_H3_SFT_TARGET_CLIP_EXTRA_KEY: clip})
     stage.forward(batch, None)
     assert audio_calls == []
-    assert "target_audio_payload" not in batch.extra[MINIMAX_H3_SFT_TARGET_EXTRA_KEY]
+    # the VAE gets the clip's own frames, and its rows and grid come back by name
+    assert np.array_equal(encoded_frames[0], _decode(variable_rate_clip, NUM_FRAMES))
+    target = batch.extra[MINIMAX_H3_SFT_TARGET_EXTRA_KEY]
+    assert target.keys() == {
+        "target_visual_rows",
+        "target_latent_t",
+        "target_latent_h",
+        "target_latent_w",
+    }
+    assert target["target_visual_rows"] is rows
+    grid = [target[f"target_latent_{side}"] for side in ("t", "h", "w")]
+    assert grid == [3, 2, 4]
 
     audio = {"start_time_seconds": 0.5, "max_duration_seconds": 0.25}
     audio |= {"source_sample_rate": 48000}
@@ -160,3 +179,38 @@ def test_target_stage_encodes_audio_only_for_a_clip_with_a_soundtrack(
     assert audio_calls == [(variable_rate_clip, audio | {"material_chain": "audio"})]
     target = batch.extra[MINIMAX_H3_SFT_TARGET_EXTRA_KEY]
     assert target["target_audio_payload"]["ref_audio_t"] == 2
+
+
+class _TextEncoder(torch.nn.Module):
+    def encode_ids(self, ids, **kwargs):
+        # each row carries its token id, so the payload shows what was encoded
+        return ids[:, None].expand(-1, 5120).to(torch.bfloat16)
+
+
+def test_text_stage_encodes_the_prompt_alone_as_a_t2va_request_does(monkeypatch):
+    """The text pool serves every sample the same way: whatever else the request
+    carries, it gets the serving stage's text-only payload for its prompt."""
+    prompts = []
+
+    def text_only_ids(tokenizer, prompt):
+        prompts.append(prompt)
+        return torch.tensor([11, 12, 13])
+
+    monkeypatch.setattr(presentation, "minimax_h3_text_only_ids", text_only_ids)
+    stage = sft_encoding.MiniMaxH3SftTextEncodingStage(
+        _TextEncoder(), object(), object()
+    )
+    monkeypatch.setattr(stage, "_begin_text_encoder_use", lambda encoder_index: None)
+    clip = {"path": "clip.mp4", "num_frames": NUM_FRAMES}
+    batch = SimpleNamespace(
+        prompt="a dog barks", extra={MINIMAX_H3_SFT_TARGET_CLIP_EXTRA_KEY: clip}
+    )
+
+    stage.forward(batch, SimpleNamespace(pipeline_config=None))
+
+    assert prompts == ["a dog barks"]
+    positive = batch.extra[MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY]["positive"]
+    assert positive["text_len"] == 3
+    assert positive["hidden_states"][:, 0].tolist() == [11.0, 12.0, 13.0]
+    assert positive["text_token_tags"].tolist() == [1, 1, 1]
+    assert batch.prompt_embeds[0] is positive["hidden_states"]
