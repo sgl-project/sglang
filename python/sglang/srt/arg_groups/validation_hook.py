@@ -388,11 +388,47 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
         "parallelism: allocatable slots per microbatch are bounded by "
         "pp-max-micro-batch-size, so the threshold may never be reached"
     )
-    assert not cfg.enable_return_indexer_topk, (
-        "--enable-return-indexer-topk is not supported with pipeline parallelism: "
-        "each stage captures only its own layers and nothing merges them, so the "
-        "other stages' layers would be returned as zeros"
-    )
+
+
+def check_indexer_topk_capture_compat(cfg: Any) -> None:
+    """Refuse the layouts where indexer top-k capture would return wrong rows."""
+    unsupported = [
+        f"{layout} ({reason})"
+        for layout, on, reason in (
+            (
+                "pipeline parallelism",
+                cfg.pp_size > 1,
+                "each stage captures only its own layers",
+            ),
+            (
+                "context parallelism",
+                cfg.attn_cp_size > 1,
+                "each rank captures only its own token shard",
+            ),
+            (
+                "--enable-two-batch-overlap",
+                cfg.enable_two_batch_overlap,
+                "both half-batches write the same capture rows",
+            ),
+            (
+                "PD disaggregation",
+                cfg.disaggregation_mode != "null",
+                "the decode server receives the prompt's KV without running its indexer",
+            ),
+            (
+                "--enable-hierarchical-cache",
+                cfg.enable_hierarchical_cache,
+                "a prefix loaded back from the host tier lands in slots that hold "
+                "another request's rows",
+            ),
+        )
+        if on
+    ]
+    if unsupported:
+        raise ValueError(
+            "--enable-return-indexer-topk is not supported with "
+            f"{'; '.join(unsupported)}."
+        )
 
 
 def check_server_args(server_args: Any):
@@ -454,6 +490,8 @@ def check_server_args(server_args: Any):
 
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
+    if cfg.enable_return_indexer_topk:
+        check_indexer_topk_capture_compat(cfg)
 
     if cfg.checkpoint_prepare_on_startup:
         assert cfg.enable_memory_saver, (

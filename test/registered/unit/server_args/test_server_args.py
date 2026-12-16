@@ -107,6 +107,7 @@ from sglang.srt.arg_groups.serving_hook import (
 )
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.arg_groups.validation_hook import (
+    check_indexer_topk_capture_compat,
     check_pipeline_parallel_compat,
     check_two_batch_overlap,
     validate_device_lora_backend,
@@ -4126,6 +4127,38 @@ class TestPrefillOnlyDisableKvCache(unittest.TestCase):
             self._validate_prefill_only_args(kv_cache_dtype=_PLATFORM_KV_CACHE_DTYPE)
 
 
+class TestIndexerTopkCaptureCompat(CustomTestCase):
+    """Layouts whose indexer top-k capture would return wrong rows are refused."""
+
+    @staticmethod
+    def _cfg(**overrides):
+        cfg = dict(
+            pp_size=1,
+            attn_cp_size=1,
+            enable_two_batch_overlap=False,
+            disaggregation_mode="null",
+            enable_hierarchical_cache=False,
+        )
+        cfg.update(overrides)
+        return SimpleNamespace(**cfg)
+
+    def test_single_rank_capture_layout_is_accepted(self):
+        check_indexer_topk_capture_compat(self._cfg())
+
+    def test_layouts_with_incomplete_capture_are_rejected(self):
+        layouts = (
+            (dict(pp_size=2), "pipeline parallelism"),
+            (dict(attn_cp_size=8), "context parallelism"),
+            (dict(enable_two_batch_overlap=True), "--enable-two-batch-overlap"),
+            (dict(disaggregation_mode="decode"), "PD disaggregation"),
+            (dict(enable_hierarchical_cache=True), "--enable-hierarchical-cache"),
+        )
+        for overrides, layout in layouts:
+            with self.subTest(layout=layout):
+                with self.assertRaisesRegex(ValueError, layout):
+                    check_indexer_topk_capture_compat(self._cfg(**overrides))
+
+
 class TestPipelineParallelCompat(CustomTestCase):
     """Features supported with `pipeline-parallel-size > 1`."""
 
@@ -4139,15 +4172,9 @@ class TestPipelineParallelCompat(CustomTestCase):
             min_free_slots_delay=None,
             scheduler_recv_interval=1,
             enable_return_routed_experts=False,
-            enable_return_indexer_topk=False,
         )
         cfg.update(overrides)
         return SimpleNamespace(**cfg)
-
-    def test_indexer_topk_capture_is_rejected(self):
-        # Each stage captures its own layers and nothing merges them.
-        with self.assertRaisesRegex(AssertionError, "--enable-return-indexer-topk"):
-            check_pipeline_parallel_compat(self._cfg(enable_return_indexer_topk=True))
 
     def test_overlap_schedule_must_be_off(self):
         with self.assertRaisesRegex(AssertionError, "overlap schedule"):
