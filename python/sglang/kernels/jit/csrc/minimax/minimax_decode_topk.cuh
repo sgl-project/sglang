@@ -33,7 +33,7 @@ namespace sglang {
 // On ROCm every regime is replaced by rocm_hist_select over a packed
 // (score, ~id) u64 total order: one coarse histogram round (256 bins for
 // n <= 1024, else 2048), 11-bit refine rounds while > kRocmCap candidates
-// remain, then a wave-0 bitonic-sort finish.
+// remain, then rank the survivors across the CTA's waves.
 template <uint32_t kNumThreads = 512, bool kRankOwned = false>
 struct TopKTraitImpl {
   // Also sizes the kernels' smem staging for the ascending-order emit; the
@@ -56,7 +56,7 @@ struct TopKTraitImpl {
   static constexpr uint32_t kWaveSize = 64;  // physical wave64, not the logical-32 kWarpThreads
   static constexpr uint32_t kNumWaves = kCTASize / kWaveSize;
   static constexpr uint32_t kRocmBins = 2048;  // refine rounds (11-bit); round 1 may use 256
-  static constexpr uint32_t kRocmCap = 128;    // max candidates for the bitonic-sort finish
+  static constexpr uint32_t kRocmCap = 128;    // max candidates for the wave ballot finish
 #endif
 
   struct Smem {
@@ -189,11 +189,11 @@ struct TopKTraitImpl {
     __syncthreads();
   }
 
-  // Stage the <= kRocmCap survivors to LDS; wave 0 bitonic-sorts all 128
-  // slots (element e = lane + 64*r held as v0/v1, descending, sentinel-0
-  // padded) and emits the first topk_remain elements in parallel.
+  // Stage at most two keys per lane. Each wave ranks a disjoint subset
+  // of survivors against the whole set. Packed keys include the page id,
+  // so no two waves can write the same output slot.
   template <uint32_t kSlots>
-  SGL_DEVICE static void rocm_sort_finish(
+  SGL_DEVICE static void rocm_rank_finish(
       uint64_t (&packed)[kSlots],
       bool (&live)[kSlots],
       const uint32_t topk,
@@ -214,38 +214,15 @@ struct TopKTraitImpl {
     }
     __syncthreads();
     const uint32_t nc = smem->rocm_stage_count < kRocmCap ? smem->rocm_stage_count : kRocmCap;
-    if (wave == 0) {
-      static_assert(kRocmCap == 2 * kWaveSize);
-      uint64_t v0 = lane < nc ? smem->rocm_stage[lane] : 0;
-      uint64_t v1 = lane + kWaveSize < nc ? smem->rocm_stage[lane + kWaveSize] : 0;
-#pragma unroll
-      for (uint32_t kk = 2; kk <= 2 * kWaveSize; kk <<= 1) {
-#pragma unroll
-        for (uint32_t j = kWaveSize; j >= 1; j >>= 1) {
-          if (j >= kk) continue;
-          // element e is in a descending run iff (e & kk) == 0 (final pass kk=128: all descending)
-          if (j == kWaveSize) {  // stride-64 exchange pairs v0 (e=lane) with v1 (e=lane+64)
-            const bool desc = ((lane & kk) == 0) || kk == 2 * kWaveSize;
-            const uint64_t hi = v0 > v1 ? v0 : v1;
-            const uint64_t lo = v0 > v1 ? v1 : v0;
-            v0 = desc ? hi : lo;
-            v1 = desc ? lo : hi;
-          } else {
-            const uint64_t o0 = __shfl_xor(v0, j, kWaveSize);
-            const uint64_t o1 = __shfl_xor(v1, j, kWaveSize);
-            const bool lower = (lane & j) == 0;
-            const bool desc0 = ((lane & kk) == 0) || kk == 2 * kWaveSize;
-            const bool desc1 = (((lane + kWaveSize) & kk) == 0) || kk == 2 * kWaveSize;
-            const bool take_max0 = (lower == desc0);
-            const bool take_max1 = (lower == desc1);
-            v0 = (take_max0 == (o0 > v0)) ? o0 : v0;
-            v1 = (take_max1 == (o1 > v1)) ? o1 : v1;
-          }
-        }
+    static_assert(kRocmCap == 2 * kWaveSize);
+    const uint64_t a = lane < nc ? smem->rocm_stage[lane] : 0;
+    const uint64_t b = lane + kWaveSize < nc ? smem->rocm_stage[lane + kWaveSize] : 0;
+    for (uint32_t i = wave; i < nc; i += kNumWaves) {
+      const uint64_t key = smem->rocm_stage[i];
+      const uint32_t rank = __popcll(__ballot(a > key)) + __popcll(__ballot(b > key));
+      if (lane == 0 && rank < topk_remain) {
+        topk_out[topk - topk_remain + rank] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key));
       }
-      // descending order: e-th largest at e = lane (r = 0); topk_remain <= 64
-      const uint32_t base = topk - topk_remain;
-      if (lane < topk_remain) topk_out[base + lane] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(v0));
     }
   }
 
@@ -256,8 +233,8 @@ struct TopKTraitImpl {
 
   // Load the row once into registers (wave-contiguous), run histogram rounds
   // until <= kRocmCap candidates remain (the shift ladder covers the whole
-  // 64-bit key and keys are unique, so the loop terminates), then sort the
-  // survivors on wave 0. topk_out[0, topk) holds the exact top-k set in
+  // 64-bit key and keys are unique, so the loop terminates), then rank the
+  // survivors using the full CTA. topk_out[0, topk) holds the exact top-k set in
   // unspecified order. Callers guarantee num_blocks > topk.
   template <uint32_t kSlots, uint32_t kBits1>
   SGL_DEVICE static void rocm_hist_select(
@@ -291,7 +268,7 @@ struct TopKTraitImpl {
       int shift = 64 - static_cast<int>(kBits1);
       // The shift ladder covers all 64 key bits in kMaxRefineRounds, and keys
       // are unique, so cand_count <= 1 by the last round; the explicit bound
-      // makes a broken-invariant failure degrade to the sort-finish clamp
+      // makes a broken-invariant failure degrade to the rank-finish clamp
       // instead of a device hang.
       constexpr int kMaxRefineRounds = (64 + 10) / 11 + 1;
       for (int round = 0; round < kMaxRefineRounds && cand_count > kRocmCap; ++round) {
@@ -300,7 +277,7 @@ struct TopKTraitImpl {
         rocm_hist_round<11>(packed, live, shift, topk, topk_remain, cand_count, topk_out, smem);
       }
     }
-    rocm_sort_finish(packed, live, topk, topk_remain, topk_out, smem);
+    rocm_rank_finish(packed, live, topk, topk_remain, topk_out, smem);
   }
 #endif  // USE_ROCM
 

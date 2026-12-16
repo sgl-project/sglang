@@ -188,6 +188,34 @@ def test_decode_topk_register_buckets(S):
     assert torch.equal(sel, torch.sort(sel).values), f"not ascending: {sel}"
 
 
+@pytest.mark.skipif(torch.version.hip is None, reason="ROCm packed-key selection")
+@pytest.mark.parametrize("topk", [1, 16, 64])
+def test_decode_topk_wave_boundaries(topk):
+    # Test two registers per lane, a partial last wave and a histogram
+    # whose winning bucket straddles the staging capacity.
+    lengths = [0, 1, 63, 64, 65, 127, 128, 129, 1025, 4096, 16384]
+    ids = torch.arange(max(lengths), device="cuda")
+    nonfinite = torch.where(ids % 3 == 1, torch.nan, -torch.inf)
+    scores = torch.stack(
+        (
+            nonfinite,
+            torch.where(ids % 5 == 0, torch.inf, -torch.inf),
+            (ids % 17).float() - 10,
+            torch.where(ids % 129 == 0, 1e20, 1e-30),
+        )
+    )
+    scores = scores[:, None, :].expand(-1, len(lengths), -1).contiguous()
+    lens = torch.tensor(lengths, device="cuda", dtype=torch.int64) * 128
+    actual = minimax_decode_topk(scores, lens, 128, topk)
+    expected = torch.full_like(actual, -1)
+    clean = scores.masked_fill(scores.isnan(), -torch.inf)
+    for row, n in enumerate(lengths):
+        keep = min(n, topk)
+        ranked = clean[:, row, :n].argsort(dim=-1, descending=True, stable=True)
+        expected[:, row, :keep] = ranked[:, :keep].sort(dim=-1).values.int()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_decode_topk_rejects_over_cap():
     """Above the largest bucket both the wrapper and the kernel must raise.
 
