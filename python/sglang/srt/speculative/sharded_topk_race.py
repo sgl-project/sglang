@@ -7,6 +7,8 @@ defaults T 1.0 / top_k 20 / top_p 0.95). Three pieces:
                rule: drop a token when the mass before it exceeds top_p), Gumbel-max (log1p noise) over the
                survivors, then the linear chain accept of every request; one program, seed = device counter.
 A key is (order-preserving FP32 bits << 32) | (0xFFFFFFFF - token id): larger value first, smaller id on ties."""
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -125,6 +127,95 @@ def shard_top20(x, start, state, validx=None, chunks=None, block=1024, cap=128, 
     return out
 
 
+@triton.jit
+def _shard_top20_v2_kernel(
+    x_ptr, stride, S, start, cand_ptr, meta_ptr, mscr_ptr, ticket_ptr, out_ptr, val_ptr, idx_ptr,
+    K: tl.constexpr, KP: tl.constexpr, SPAN: tl.constexpr, NB: tl.constexpr, CAP: tl.constexpr, CC: tl.constexpr,
+    MCAP: tl.constexpr, FLOOR: tl.constexpr, VALIDX: tl.constexpr,
+):
+    # GLUE1 v2: one load per chunk, unsorted candidates (>= the chunk's tau) + tau; the row's last CTA keeps the
+    # candidates >= max tau (>= K elements are >= it, so the row's top K are among them) and sorts <= MCAP of them.
+    row = tl.program_id(0).to(tl.int64)
+    c = tl.program_id(1)
+    nc = tl.num_programs(1)
+    cols = c * SPAN + tl.arange(0, SPAN)
+    valid = cols < S
+    x = tl.load(x_ptr + row * stride + cols, mask=valid, other=float("-inf")).to(tl.float32)
+    bm = tl.max(tl.reshape(x, [SPAN // NB, NB]), axis=0)
+    ls = tl.sort(bm, descending=True)
+    tau = tl.max(tl.where(tl.arange(0, NB) == K - 1, ls, float("-inf")), axis=0)
+    m = (x >= tau) & valid
+    cnt = tl.sum(m.to(tl.int32), axis=0)
+    base = (row * nc + c) * CAP
+    kk = tl.arange(0, KP)
+    if cnt <= CAP:
+        pos = tl.cumsum(m.to(tl.int32), axis=0) - 1
+        tl.store(cand_ptr + base + pos, _key(x, start + cols), mask=m)
+        cnt_o = cnt
+        tau_o = tau
+    else:
+        # rare (ties at tau): the chunk's exact top K; tau = its K-th value (K elements are >= it)
+        top = _first(tl.sort(tl.where(valid, _key(x, start + cols), FLOOR), descending=True), SPAN, KP)
+        tl.store(cand_ptr + base + kk, top, mask=kk < K)
+        cnt_o = cnt * 0 + K
+        tau_o = _key_val(tl.max(tl.where(kk == K - 1, top, FLOOR), axis=0))
+    tl.store(meta_ptr + (row * nc + c) * 2, cnt_o)
+    tl.store(meta_ptr + (row * nc + c) * 2 + 1, tau_o.to(tl.int32, bitcast=True))
+    tl.debug_barrier()
+    t = tl.atomic_add(ticket_ptr + row, 1, sem="acq_rel", scope="gpu")
+    if t == nc - 1:
+        tl.store(ticket_ptr + row, 0)
+        ci = tl.arange(0, CC)
+        cm = ci < nc
+        cn = tl.load(meta_ptr + (row * nc + ci) * 2, mask=cm, other=0, volatile=True)
+        tb = tl.load(meta_ptr + (row * nc + ci) * 2 + 1, mask=cm, other=-8388608, volatile=True)
+        T = tl.max(tb.to(tl.float32, bitcast=True), axis=0)
+        kc = tl.arange(0, CAP)
+        msk = cm[:, None] & (kc[None, :] < cn[:, None])
+        ck = tl.load(cand_ptr + (row * nc + ci[:, None]) * CAP + kc[None, :], mask=msk, other=FLOOR, volatile=True)
+        keep = msk & (_key_val(ck) >= T)
+        fk = tl.reshape(ck, [CC * CAP])
+        fm = tl.reshape(keep, [CC * CAP])
+        n2 = tl.sum(fm.to(tl.int32), axis=0)
+        if n2 <= MCAP:
+            p2 = tl.cumsum(fm.to(tl.int32), axis=0) - 1
+            tl.store(mscr_ptr + row * MCAP + p2, fk, mask=fm)
+            tl.debug_barrier()
+            mi = tl.arange(0, MCAP)
+            mk = tl.load(mscr_ptr + row * MCAP + mi, mask=mi < n2, other=FLOOR)
+            rt = _first(tl.sort(mk, descending=True), MCAP, KP)
+        else:
+            rt = _first(tl.sort(tl.where(fm, fk, FLOOR), descending=True), CC * CAP, KP)
+        rt = tl.where(kk < K, rt, FLOOR)
+        tl.store(out_ptr + row * KP + kk, rt)
+        if VALIDX:
+            tl.store(val_ptr + row * K + kk, _key_val(rt), mask=kk < K)
+            tl.store(idx_ptr + row * K + kk, (4294967295 - (rt & 4294967295)).to(tl.int32), mask=kk < K)
+
+
+def shard_top20_v2(x, start, state, validx=None, span=2048, cap=64, nb=128, mcap=64, num_warps=4):
+    """shard_top20 with the same output bits (GLUE1 SGLANG_Q38_TOP20_V2): chunks of `span` loaded once, no
+    per-chunk sort, a filtered merge."""
+    rows, S = x.shape
+    chunks = triton.cdiv(S, span)
+    need = rows * chunks
+    if state["scr"].numel() < need * cap:
+        state["scr"] = torch.empty(need * cap, dtype=torch.int64, device=x.device)
+    if state["part"].numel() < rows * mcap + need:  # merge scratch [rows, mcap] + meta at the end
+        state["part"] = torch.empty(rows * mcap + need, dtype=torch.int64, device=x.device)
+    if state["ticket"].numel() < rows:
+        state["ticket"] = torch.zeros(rows, dtype=torch.int32, device=x.device)
+    meta = state["part"].view(torch.int32)[-need * 2:]  # [rows * chunks, 2] (count, tau bits) at the buffer end
+    out = torch.empty((rows, KP), dtype=torch.int64, device=x.device)
+    v, i = validx if validx is not None else (out, out)
+    _shard_top20_v2_kernel[(rows, chunks)](
+        x, x.stride(0), S, start, state["scr"], meta, state["part"], state["ticket"], out, v, i,
+        K=20, KP=KP, SPAN=span, NB=nb, CAP=cap, CC=max(2, triton.next_power_of_2(chunks)), MCAP=mcap, FLOOR=FLOOR,
+        VALIDX=validx is not None, num_warps=num_warps,
+    )
+    return out
+
+
 def new_state(device, max_rows=0, max_chunks=64):
     # sized up front: a buffer grown under a CUDA graph capture would be freed into the graph's pool
     need = max_rows * max_chunks
@@ -214,7 +305,7 @@ def _final_kernel(
     cand_ptr, predict_ptr, accept_ptr, num_ptr, alen_ptr, bs,
     G: tl.constexpr, NK: tl.constexpr, K: tl.constexpr, W: tl.constexpr, WB: tl.constexpr,
     BR: tl.constexpr, BB: tl.constexpr, VALIDX: tl.constexpr, ACCEPT: tl.constexpr, FLOOR: tl.constexpr,
-    fticket_ptr,
+    fticket_ptr, amax_ptr=None, AMAX: tl.constexpr = False,
 ):
     seed = tl.load(seed_ptr)
     pos = tl.arange(0, NK)
@@ -235,6 +326,9 @@ def _final_kernel(
         ks = tl.sort(kk, dim=1, descending=True)
         v = _key_val(ks)
         tid = 4294967295 - (ks & 4294967295)
+        if AMAX:
+            # GLUE1: column 0 of the row's merged keys is its argmax (larger value, then smaller id)
+            tl.store(amax_ptr + r, tl.sum(tl.where(pos[None, :] == 0, tid, 0), axis=1), mask=rm)
         t = tl.load(temp_ptr + r // W, mask=rm, other=1.0)
         tk = tl.minimum(tl.load(topk_ptr + r // W, mask=rm, other=K), K)
         tp = tl.load(topp_ptr + r // W, mask=rm, other=1.0)
@@ -276,7 +370,8 @@ def _final_kernel(
             tl.store(alen_ptr + b, (num + 1).to(tl.int32), mask=bm)
 
 
-def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4, cand=None, outs=None, W=4):
+def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4, cand=None, outs=None, W=4,
+          amax=None):
     """Per row: the global top-20 of keys [rows, G*KP] (or per-rank candidates cval/cid [G, rows, 20]), the
     top-k/top-p/T sample; with cand [bs, W] and outs (predict, accept_index, num, accept_lens) the linear
     chain accept. temps/topks/topps are per request ([rows // W])."""
@@ -295,7 +390,8 @@ def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4,
         z if validx else keys, cval if validx else z, cid if validx else z, rows, temps, topks, topps,
         state["seed"], target, cand if acc else z, p, a, n, al, bs,
         G=G, NK=nk, K=20, W=W, WB=triton.next_power_of_2(W), BR=br, BB=16,
-        VALIDX=validx, ACCEPT=acc, FLOOR=FLOOR, fticket_ptr=state["fticket"], num_warps=4,
+        VALIDX=validx, ACCEPT=acc, FLOOR=FLOOR, fticket_ptr=state["fticket"],
+        amax_ptr=amax if amax is not None else z, AMAX=amax is not None, num_warps=4,
     )
     return target
 
@@ -306,10 +402,11 @@ _gather = None  # KeyGather; False when unavailable
 _state = None
 
 
-def race_target_tokens(logits, shard, sampling_info, width, tp_group):
+def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None):
     """[rows] target tokens sampled with every request's T / top_k (<= 20) / top_p from the vocabulary
     shards, the same on every rank (exchanged top-20 keys, one shared device seed); None when the
-    exchange is unavailable (first call under a graph capture, no symmetric memory)."""
+    exchange is unavailable (first call under a graph capture, no symmetric memory). amax [rows] int64
+    (GLUE1): also written with each row's argmax over the whole vocabulary, from the same keys."""
     global _gather, _state
     rows, world = logits.shape[0], tp_group.world_size
     if not 0 < rows <= MAX_ROWS or world & (world - 1):
@@ -332,6 +429,7 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group):
             _gather = False
     if _gather is False:
         return None
-    keys = shard_top20(logits[:, : shard.valid], shard.start, _state)
+    top20 = shard_top20_v2 if os.environ.get("SGLANG_Q38_TOP20_V2", "0") == "1" else shard_top20
+    keys = top20(logits[:, : shard.valid], shard.start, _state)
     return final(rows, sampling_info.temperatures.view(-1), sampling_info.top_ks, sampling_info.top_ps,
-                 _state, keys=_gather(keys), G=tp_group.world_size, W=width)
+                 _state, keys=_gather(keys), G=tp_group.world_size, W=width, amax=amax)

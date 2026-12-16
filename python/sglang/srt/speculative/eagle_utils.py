@@ -645,6 +645,17 @@ def _sharded_sampling_applies(
     )
 
 
+def _race_argmax_on() -> bool:
+    # GLUE1: only the synthetic real-draft-token mode reads a bonus argmax after a race sample
+    from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN, SIMULATE_ACC_TOKEN_MODE
+
+    return (
+        os.environ.get("SGLANG_Q38_RACE_ARGMAX", "0") == "1"
+        and SIMULATE_ACC_LEN > 0
+        and SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
+    )
+
+
 def _race_sampling_on() -> bool:
     # GB300 TEP verify: sampled top_k <= 20 rows race on the vocabulary shards.
     from sglang.srt.layers.dp_attention import is_sm103_tep
@@ -730,7 +741,7 @@ def eagle_sample(
     vocab_shard = (
         logits_output.next_token_logits_vocab_shard if _SHARDED_VERIFY else None
     )
-    race_target = None
+    race_target = race_amax = None
     if (
         vocab_shard is not None
         and _race_sampling_on()
@@ -748,13 +759,22 @@ def eagle_sample(
     ):
         from sglang.srt.speculative.sharded_topk_race import race_target_tokens
 
+        # GLUE1 SGLANG_Q38_RACE_ARGMAX (read per call): the synthetic-acceptance bonus argmax comes from the
+        # race's exchanged top-20 keys (written by its final kernel) instead of a second key pass and NCCL gather
+        if _race_argmax_on():
+            race_amax = torch.empty(
+                next_token_logits.shape[0], dtype=torch.int64, device=device
+            )
         race_target = race_target_tokens(
             next_token_logits,
             vocab_shard,
             sampling_info,
             verify_input.draft_token_num,
             get_parallel().tp_group,
+            amax=race_amax,
         )
+        if race_target is None:
+            race_amax = None
     if (
         vocab_shard is not None
         and race_target is None
@@ -1210,9 +1230,12 @@ def eagle_sample(
 
             # Use target argmax as the synthetic bonus for non-greedy requests.
             if target_predict is None or sparse_bonus_argmax or vocab_shard is not None:
-                target_predict = _target_argmax(
-                    next_token_logits, vocab_shard, topk_ids
-                ).reshape(bs, verify_input.draft_token_num)
+                if race_amax is not None and topk_ids is None:
+                    target_predict = race_amax.reshape(bs, verify_input.draft_token_num)
+                else:
+                    target_predict = _target_argmax(
+                        next_token_logits, vocab_shard, topk_ids
+                    ).reshape(bs, verify_input.draft_token_num)
         if chain:
             accept_lens, accept_index = _chain_accept(
                 predict=predict,
