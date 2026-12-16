@@ -313,22 +313,16 @@ def test_rank_counts_retain_source_rank_and_sum_recorded_steps():
             torch.testing.assert_close(value, expected)
             return torch.cat((value, value * 2), dim=dim)
 
-    accumulator = object.__new__(_StatAccumulator)
-    # Each recorded step is buffered already converted to logical experts.
-    logical = torch.tensor([[[4, 6]], [[12, 14]]], dtype=torch.int32)
-    accumulator._logical_count_of_buffered_step = SimpleNamespace(
-        get_all=lambda: logical
-    )
-    accumulator._expert_location_metadata = SimpleNamespace(
-        num_layers=1,
-        num_logical_experts=2,
-        physical_to_logical_map=torch.tensor([[0, 1, 0, 1]]),
-    )
-    accumulator._first_dump = False
-    accumulator._rank = 0
-    accumulator._get_global_average_utilization_rate = lambda: None
     with (
+        get_context().override_server_args(
+            device="cpu",
+            tp_size=2,
+            ep_size=2,
+            expert_distribution_recorder_buffer_size=2,
+            expert_balancedness_report_mode="off",
+        ),
         get_context().parallel.override(moe_ep_group=Group()),
+        patch.object(torch.get_device_module(), "empty_cache", create=True),
         patch(
             "sglang.srt.eplb.expert_distribution._keeps_per_source_rank_statistics",
             return_value=True,
@@ -338,6 +332,11 @@ def test_rank_counts_retain_source_rank_and_sum_recorded_steps():
             side_effect=AssertionError("rank counts must not be reduced"),
         ),
     ):
+        accumulator = _StatAccumulator(metadata([], layers=(0,)), rank=0)
+        for step, counts in enumerate(([1, 2, 3, 4], [5, 6, 7, 8])):
+            accumulator.append(
+                step, "primary", {"global_physical_count": torch.tensor([counts])}, {}
+            )
         output = accumulator.dump("object")
     torch.testing.assert_close(
         output["logical_count"], torch.stack((expected, expected * 2))
@@ -499,14 +498,12 @@ def test_unsupported_coupled_configuration_fails_early(overrides, message):
 
 @pytest.mark.parametrize("per_layer", [False, True])
 def test_per_layer_refresh_replaces_the_periodic_rebalance(per_layer):
+    from evenmoe import MoELoadBalancer
+
     from sglang.srt.eplb.layer_refresh import LayerPlacementRefresher
     from sglang.srt.model_executor import model_runner as model_runner_module
 
-    runner = object.__new__(model_runner_module.ModelRunner)
-    runner.is_draft_worker = False
-    runner.model_config = object()
-    from evenmoe import MoELoadBalancer
-
+    runner = SimpleNamespace(is_draft_worker=False, model_config=object())
     # The balancer's default L1 comes from --eplb-algorithm for every pipeline;
     # only the routing pipeline decides whether placement refreshes per layer.
     runner.moe_load_balancer = MoELoadBalancer.from_algorithm(
@@ -522,7 +519,7 @@ def test_per_layer_refresh_replaces_the_periodic_rebalance(per_layer):
         context.resources.override(mlb_placement_refresh=None),
         patch.object(model_runner_module, "EPLBManager") as manager_cls,
     ):
-        runner.maybe_init_eplb_manager()
+        model_runner_module.ModelRunner.maybe_init_eplb_manager(runner)
         refresh = context.resources.mlb_placement_refresh
     if per_layer:
         # No periodic rebalance runs, so no EPLBManager starts the recorder.
