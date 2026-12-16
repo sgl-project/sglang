@@ -48,7 +48,8 @@ promised by the spec, shape the code:
 - ``zePhysicalMemCreate`` succeeds well past the card's capacity -- 256 GiB on a
   24 GiB B60 -- so a successful create is not a capacity check. It answers
   ERROR_OUT_OF_DEVICE_MEMORY from 512 GiB up to 16 TiB, and above 16 TiB calls
-  abort(); ``create`` refuses that range rather than letting the process die.
+  abort(); ``create`` and ``from_dma_buf`` refuse that range rather than letting
+  the process die.
 - One physical handle carries one live mapping: a second ``zeVirtualMemMap`` of
   the same handle, to any address, answers ZE_RESULT_ERROR_INVALID_ARGUMENT
   until the first range is unmapped. A non-zero ``physical_offset`` is fine, and
@@ -60,6 +61,7 @@ promised by the spec, shape the code:
 from __future__ import annotations
 
 import ctypes
+import functools
 import logging
 import os
 import threading
@@ -87,6 +89,8 @@ ZE_STRUCTURE_TYPE_PHYSICAL_MEM_PROPERTIES = 0x00020040
 ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF = 1 << 1
 
 ZE_PHYSICAL_MEM_FLAG_ALLOCATE_ON_DEVICE = 1 << 0
+
+ZE_DEVICE_TYPE_GPU = 1
 
 ACCESS_NONE = 0
 ACCESS_READWRITE = 1
@@ -288,9 +292,17 @@ class _Driver:
                 raise ZeVmmError("no Level Zero driver found")
             drivers = (_VP * count.value)()
             check("zeDriverGet", lib.zeDriverGet(ctypes.byref(count), drivers))
-            driver = drivers[0]
-
-            devices = self._enumerate_devices(lib, driver)
+            # The loader lists every Level Zero driver on the host, and a non-GPU
+            # one (an NPU, say) can come first.
+            for driver in drivers[: count.value]:
+                devices = self._enumerate_devices(lib, driver)
+                if devices:
+                    break
+            else:
+                raise ZeVmmError(
+                    f"none of the {count.value} Level Zero driver(s) exposes a "
+                    f"GPU device"
+                )
 
             desc = _ContextDesc(ZE_STRUCTURE_TYPE_CONTEXT_DESC, None, 0)
             context = _VP()
@@ -308,10 +320,11 @@ class _Driver:
 
     @staticmethod
     def _enumerate_devices(lib: ctypes.CDLL, driver) -> Dict[bytes, int]:
+        """The driver's GPU devices by UUID; empty when it has none."""
         count = ctypes.c_uint32(0)
         check("zeDeviceGet", lib.zeDeviceGet(_VP(driver), ctypes.byref(count), None))
         if count.value == 0:
-            raise ZeVmmError("Level Zero driver reports no devices")
+            return {}
         handles = (_VP * count.value)()
         check("zeDeviceGet", lib.zeDeviceGet(_VP(driver), ctypes.byref(count), handles))
         devices = {}
@@ -321,7 +334,8 @@ class _Driver:
                 "zeDeviceGetProperties",
                 lib.zeDeviceGetProperties(_VP(handles[i]), ctypes.byref(props)),
             )
-            devices[bytes(props.uuid)] = handles[i]
+            if props.type == ZE_DEVICE_TYPE_GPU:
+                devices[bytes(props.uuid)] = handles[i]
         return devices
 
     @property
@@ -559,6 +573,11 @@ class PhysicalMemory:
             raise ValueError(f"fd must be non-negative, got {fd}")
         if size <= 0:
             raise ValueError(f"size must be positive, got {size}")
+        if size > _PHYSICAL_MEM_MAX_BYTES:
+            raise ValueError(
+                f"size {size} exceeds {_PHYSICAL_MEM_MAX_BYTES}, above which "
+                f"this driver aborts the process instead of returning an error"
+            )
         lib = _driver.lib
         page_size = query_page_size(size, device_index=device_index)
         _as_size_t("size", size)
@@ -857,8 +876,14 @@ def vmm_unsupported_reason(*, device_index: int = 0) -> Optional[str]:
     """``None`` when VMM works, otherwise why it does not.
 
     Probes rather than inspecting versions, because the loader exports every VMM
-    symbol whether or not the driver behind it implements them.
+    symbol whether or not the driver behind it implements them. Cached per
+    device: every XpuVmmDriver asks, and the answer cannot change in a process.
     """
+    return _probe_vmm(device_index)
+
+
+@functools.lru_cache(maxsize=None)
+def _probe_vmm(device_index: int) -> Optional[str]:
     try:
         page_size = query_page_size(1 << 20, device_index=device_index)
         physical = PhysicalMemory.create(

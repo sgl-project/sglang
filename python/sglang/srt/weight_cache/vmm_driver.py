@@ -354,14 +354,15 @@ class XpuReservation:
         except BaseException:
             self.driver.release(physical)
             raise
+        self._physicals.append(physical)
         return physical
 
     def map_existing(self, offset, size, handle):
         # The import side lets ZeVmmError through: transport.py unwinds the
         # whole reservation around this call, and the driver's own message
-        # already names the failing Level Zero entry point.
+        # already names the failing Level Zero entry point. As on HIP, the
+        # handle stays the caller's to release.
         self._reservation.map(handle, offset=offset, size=size, access=self._access)
-        self._physicals.append(handle)
 
     def _free_bytes(self):
         """Free device memory for the map-failure message, or "unknown".

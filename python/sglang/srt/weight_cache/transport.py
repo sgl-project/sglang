@@ -384,6 +384,8 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         self._max_alloc_bytes = max_alloc_bytes
         self._reservation = None  # VmmReservation holding every allocation
         self._handles: List[Any] = []  # daemon: retained handles to export
+        # Engine: imported handles a mapping does not hold, released by close().
+        self._imported_handles: List[Any] = []
         self._alloc_sizes: List[int] = []
         self._alloc_offsets: List[int] = []  # allocation starts in the reservation
         # Engine: one storage per slot, so aliases share it.
@@ -653,7 +655,7 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
         else:
             # Level Zero: the handle is the thing keeping the dma-buf alive, so
             # it is retained until close(), which releases it after unmapping.
-            self._handles = handles
+            self._imported_handles = handles
         self._reservation = reservation
         self._alloc_sizes = list(sizes)
         self._alloc_offsets = offsets
@@ -684,13 +686,17 @@ class VmmFdTransportBackend(WeightCacheTransportBackend):
 
     def close(self) -> None:
         """Unmap every allocation and free the address range; the daemon also
-        releases its allocation handles. Tensors built on these mappings must
-        not be used afterwards."""
+        releases its allocation handles, and the engine the imported handles it
+        retained. Tensors built on these mappings must not be used afterwards."""
         self._storages.clear()
         self._handles = []
+        imported, self._imported_handles = self._imported_handles, []
         reservation, self._reservation = self._reservation, None
-        if reservation is not None:
-            reservation.close()
+        try:
+            if reservation is not None:
+                reservation.close()
+        finally:
+            self._release_imported(imported)
 
 
 def resolve_daemon_transport(requested: Optional[str]) -> str:

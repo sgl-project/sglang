@@ -1323,14 +1323,25 @@ class TestImportedHandleOwnership(CustomTestCase):
     def test_a_mapping_that_holds_a_reference_frees_the_import_handles(self):
         backend, driver = self._import(True)
         self.assertEqual(driver.released, ["handle-7", "handle-8"])
-        self.assertEqual(backend._handles, [])
+        self.assertEqual(backend._imported_handles, [])
         self.assertIsNotNone(backend._reservation)
 
     def test_a_mapping_that_holds_none_keeps_them_for_the_mapping(self):
         backend, driver = self._import(False)
         self.assertEqual(driver.released, [])
-        self.assertEqual(backend._handles, ["handle-7", "handle-8"])
+        self.assertEqual(backend._imported_handles, ["handle-7", "handle-8"])
         self.assertIsNotNone(backend._reservation)
+
+    def test_close_releases_retained_handles_once_after_unmapping(self):
+        backend, driver = self._import(False)
+        released = []
+        driver.release = lambda handle: released.append(
+            (handle, driver.reservation.closed)
+        )
+        backend.close()
+        backend.close()
+        self.assertEqual(released, [("handle-7", True), ("handle-8", True)])
+        self.assertEqual(backend._imported_handles, [])
 
     def test_a_failed_map_frees_the_import_handles_either_way(self):
         """Nothing is mapped, so nothing can be holding them."""
@@ -1340,7 +1351,7 @@ class TestImportedHandleOwnership(CustomTestCase):
                 self.assertEqual(driver.released, ["handle-7", "handle-8"])
                 self.assertTrue(driver.reservation.closed)
                 self.assertIsNone(backend._reservation)
-                self.assertEqual(backend._handles, [])
+                self.assertEqual(backend._imported_handles, [])
 
 
 if __name__ == "__main__":

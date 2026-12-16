@@ -83,6 +83,7 @@ class _FakePhysical:
         self.device_index = device_index
         self.exportable = exportable
         self.closed = False
+        self.close_calls = 0
         self.mapped_refs = 0
         # The driver hands out the same fd every time and dups it per caller.
         self._dma_buf_fd = dma_buf_fd
@@ -97,6 +98,7 @@ class _FakePhysical:
     def close(self):
         if self.mapped_refs:
             raise ZeVmmError("refusing to destroy a mapped physical allocation")
+        self.close_calls += 1
         self.closed = True
 
 
@@ -431,6 +433,17 @@ class TestDaemonExport(CustomTestCase):
                     os.close(fd)
             backend.close()
 
+    def test_close_releases_each_packed_allocation_once(self):
+        with _level_zero() as fake:
+            backend = _backend(fake, max_alloc_bytes=PAGE_SIZE)
+            backend.prepare_export(
+                _state(a=torch.ones(PAGE_SIZE // 4), b=torch.ones(PAGE_SIZE // 4))
+            )
+            self.assertFalse(any(p.closed for p in fake.physicals))
+            backend.close()
+            backend.close()
+        self.assertEqual([p.close_calls for p in fake.physicals], [1, 1])
+
 
 @contextlib.contextmanager
 def _exported_allocations(count=2, **kwargs):
@@ -498,9 +511,10 @@ class TestEngineImport(CustomTestCase):
             with self.assertRaises(ZeVmmError):
                 client._map_imported(fds, sizes)
             self.assertEqual(len(fake.imported), 2)
-            self.assertTrue(all(p.closed for p in fake.imported))
+            self.assertEqual([p.close_calls for p in fake.imported], [1, 1])
             self.assertTrue(fake.reservations[-1].closed)
             self.assertIsNone(client._reservation)
+            self.assertEqual(client._imported_handles, [])
 
     def test_a_successful_import_retains_the_handles_that_keep_the_buffer_alive(self):
         """On Level Zero the importer's own physical handle is what keeps the
@@ -509,14 +523,28 @@ class TestEngineImport(CustomTestCase):
         with _exported_allocations(2) as (fake, sizes, fds):
             client = _backend(fake)
             client._map_imported(fds, sizes)
-            self.assertEqual(client._handles, fake.imported)
+            self.assertEqual(client._imported_handles, fake.imported)
+            self.assertEqual(client._handles, [])
             self.assertFalse(any(p.closed for p in fake.imported))
             self.assertEqual(client._alloc_offsets, [0, PAGE_SIZE])
             with self.assertRaisesRegex(RuntimeError, "already holds a mapping"):
                 client._map_imported(fds, sizes)
             client.close()
+            client.close()
             self.assertTrue(fake.reservations[-1].closed)
-            self.assertTrue(all(p.closed for p in fake.imported))
+            self.assertEqual([p.close_calls for p in fake.imported], [1, 1])
+            self.assertEqual(client._imported_handles, [])
+
+    def test_the_reservation_leaves_an_imported_handle_to_its_caller(self):
+        with _level_zero() as fake:
+            driver = _xpu_driver(fake)
+            physical = fake.PhysicalMemory.create(PAGE_SIZE, device_index=0)
+            reservation = driver.reserve(PAGE_SIZE, 0, 0, PAGE_SIZE, importing=True)
+            reservation.map_existing(0, PAGE_SIZE, physical)
+            reservation.close()
+            self.assertFalse(physical.closed)
+            self.assertEqual(physical.mapped_refs, 0)
+            physical.close()
 
     def test_the_imported_fds_stay_the_callers_to_close(self):
         """from_dma_buf imports a dup, so the backend must leave the received
