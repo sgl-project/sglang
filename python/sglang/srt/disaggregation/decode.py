@@ -1778,8 +1778,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         self._resolve_pending_reqs()
         self._update_handshake_waiters(None, pp_good_rids, pp_bad_rids)
-        if self.late_placement is not None:
-            self.late_placement.forward_failures()
         rids_to_check = set(pp_good_rids) | set(pp_bad_rids) if is_pp_mode else None
         if not self.queue:
             # Nothing to preallocate: skip the capacity budgets below.
@@ -4782,6 +4780,11 @@ class SchedulerDisaggregationDecodeMixin:
         # Before the retraction gate below, so a deferred publish never waits on it.
         self.disagg_decode_prealloc_queue.publish_pending_destinations()
         self.disagg_decode_transfer_queue.publish_pending_metadata()
+        # Late DP placement: also before the gate, since the rank that took a
+        # handed-back request holds its KV until prefill's failure reaches it.
+        late_placement = self.disagg_decode_prealloc_queue.late_placement
+        if late_placement is not None:
+            late_placement.forward_failures()
 
         # try to resume retracted requests if there are enough space for another `num_reserved_decode_tokens` decode steps
         self.disagg_decode_prealloc_queue.move_resumed(self.waiting_queue)
