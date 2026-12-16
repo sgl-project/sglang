@@ -2,14 +2,15 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 
 from sglang.srt.disaggregation.mooncake import npu_registration as reg
 from sglang.srt.disaggregation.mooncake.buffers import BufferKeys
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
-from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
+from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport, Registration
+from sglang.srt.disaggregation.transport.base import Status
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -74,6 +75,83 @@ class TestAscendRegistration(CustomTestCase):
         with self.assertRaises(ValueError):
             reg.registration_region(0, 20)
 
+    @patch.object(reg, "registration_region", return_value=(100, 1000))
+    def test_separate_batches_keep_surviving_view_writable(self, _):
+        first, second = BufferKeys.for_buffers([100, 180], [], []).kv
+        short = Registration(first, 100, 40, 0)
+        long = Registration(second, 180, 20, 0)
+        for order in ((short, long), (long, short)):
+            for released, survivor in (order, order[::-1]):
+                with self.subTest(initial=order[0].ptr, released=released.ptr):
+                    engine = Mock()
+                    engine.batch_deregister.return_value = 0
+                    engine.batch_transfer_sync.return_value = 0
+                    transport = MooncakeTransport(engine=engine)
+                    for view in order:
+                        transport.register_all([view], register_allocation_spans=True)
+                    expected = []
+                    if order[0] is short:
+                        expected = [
+                            call.batch_register([100], [40]),
+                            call.batch_deregister([100]),
+                        ]
+                    expected.append(call.batch_register([100], [100]))
+                    transport.deregister([released.key])
+                    self.assertEqual(engine.mock_calls, expected)
+                    engine.reset_mock()
+                    remote = transport.import_registration(
+                        session_id="peer", bases={survivor.key: 500}
+                    )
+                    handle = transport.write(
+                        remote,
+                        survivor.key,
+                        survivor.key,
+                        np.array([[2, 4, 8]], dtype=np.uint64),
+                    )
+                    self.assertEqual(transport.status(handle).status, Status.DONE)
+                    self.assertEqual(
+                        engine.batch_transfer_sync.call_args.args[1:4],
+                        ([survivor.ptr + 2], [504], [8]),
+                    )
+                    transport.close()
+                    engine.batch_deregister.assert_called_once_with([100])
+
+    @patch.object(reg, "registration_region", return_value=(100, 1000))
+    def test_failed_growth_restores_original_registration(self, _):
+        first, second = BufferKeys.for_buffers([100, 180], [], []).kv
+        engine = Mock()
+        engine.batch_deregister.return_value = 0
+        engine.batch_register.side_effect = [
+            None,
+            RuntimeError("growth rejected"),
+            None,
+        ]
+        transport = MooncakeTransport(engine=engine)
+        transport.register_all(
+            [Registration(first, 100, 40, 0)], register_allocation_spans=True
+        )
+        with self.assertRaisesRegex(RuntimeError, "growth rejected"):
+            transport.register_all(
+                [Registration(second, 180, 20, 0)], register_allocation_spans=True
+            )
+        engine.batch_register.assert_called_with([100], [40])
+        engine.reset_mock()
+        transport.deregister([first])
+        engine.batch_deregister.assert_called_once_with([100])
+
+    def test_failed_deregister_can_be_retried(self):
+        key = BufferKeys.for_buffers([100], [], []).kv[0]
+        engine = Mock()
+        engine.batch_deregister.side_effect = [-1, 0]
+        transport = MooncakeTransport(engine=engine)
+        transport.register(key, 100, 40, 0)
+        with self.assertRaisesRegex(RuntimeError, "Failed to deregister"):
+            transport.deregister([key])
+        transport.close()
+        self.assertEqual(
+            engine.batch_deregister.call_args_list, [call([100]), call([100])]
+        )
+
     def test_manager_deduplicates_registration_without_rewriting_views(self):
         class RegistrationManager:
             _kv_args_registrations = MooncakeKVManager._kv_args_registrations
@@ -94,6 +172,7 @@ class TestAscendRegistration(CustomTestCase):
         )
         first, second = manager._local_keys.kv
         engine = Mock()
+        engine.batch_deregister.return_value = 0
         engine.batch_transfer_sync.return_value = 0
         manager.transport = MooncakeTransport(engine=engine)
         with (

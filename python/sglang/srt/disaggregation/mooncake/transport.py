@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Sequence
 
 import msgspec
 import numpy as np
@@ -51,9 +51,10 @@ class MooncakeTransport(Transport):
     def __init__(self, *, engine):
         # Shared with HiCache, the encoder and elastic EP: close() never destroys it.
         self._engine = engine
-        # (ptr, length) each key is registered with. Keys sharing a region share
-        # one engine registration: double registration fails in the engine.
-        self._registrations: Dict[BufferKey, Tuple[int, int]] = {}
+        # Mooncake unregisters by base address, even when different batches
+        # of views require different lengths for the same allocation.
+        self._bases: Dict[BufferKey, int] = {}
+        self._lengths: Dict[int, int] = {}
         # Offsets in Copy are relative to the original view, even when multiple
         # views share a larger physical registration.
         self._view_ptrs: Dict[BufferKey, int] = {}
@@ -74,7 +75,10 @@ class MooncakeTransport(Transport):
         register_allocation_spans: bool = False,
     ) -> None:
         """Register in one batch_register call: Ascend's MemFabric merges
-        overlapping 2 MiB aligned ranges only within one batch."""
+        overlapping 2 MiB aligned ranges only within one batch. Growing a
+        live span replaces it, so local and peer transfers using that
+        allocation must be quiescent, just as for deregister().
+        """
         views = [(r.ptr, r.length) for r in registrations if r.length]
         if register_allocation_spans:
             from sglang.srt.disaggregation.mooncake.npu_registration import (
@@ -84,40 +88,56 @@ class MooncakeTransport(Transport):
             regions = registration_spans(views)
         else:
             regions = {view: view for view in views}
-        self.deregister(
-            [
-                r.key
-                for r in registrations
-                if r.key in self._registrations
-                and self._registrations[r.key] != regions.get((r.ptr, r.length))
-            ]
-        )
-        # Identical registrations share one engine entry. A zero-row layer
-        # keeps its key in the wire layout and has no engine registration.
-        existing = set(self._registrations.values())
-        new_regions = [
-            region
-            for region in dict.fromkeys(regions.values())
-            if region not in existing
-        ]
-        if new_regions:
-            ptrs, lens = zip(*new_regions)
-            self._engine.batch_register(list(ptrs), list(lens))
+        bases = self._bases.copy()
+        lengths = self._lengths.copy()
+        for r in registrations:
+            if not r.length:
+                # A zero-row layer has a wire key but no engine registration.
+                bases.pop(r.key, None)
+                continue
+            base, length = regions[(r.ptr, r.length)]
+            bases[r.key] = base
+            lengths[base] = max(lengths.get(base, 0), length)
+
+        self._update_registrations(bases, lengths)
         for r in registrations:
             if r.length:
-                self._registrations[r.key] = regions[(r.ptr, r.length)]
                 self._view_ptrs[r.key] = r.ptr
+            else:
+                self._view_ptrs.pop(r.key, None)
 
     def deregister(self, keys: Sequence[BufferKey]) -> None:
         """Unregister `keys`, preserving regions still held by other keys."""
-        released_regions = set()
+        bases = self._bases.copy()
         for key in keys:
-            if key in self._registrations:
-                released_regions.add(self._registrations.pop(key))
-                del self._view_ptrs[key]
-        unused_regions = released_regions - set(self._registrations.values())
-        if unused_regions:
-            self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
+            bases.pop(key, None)
+        self._update_registrations(bases, self._lengths)
+        for key in keys:
+            self._view_ptrs.pop(key, None)
+
+    def _update_registrations(
+        self, bases: Dict[BufferKey, int], lengths: Dict[int, int]
+    ) -> None:
+        # Keep the larger span until its last key goes away. A shorter view
+        # can reuse it without disturbing the existing registration.
+        live = set(bases.values())
+        lengths = {base: size for base, size in lengths.items() if base in live}
+        remove = [b for b, size in self._lengths.items() if lengths.get(b) != size]
+        add = [b for b, size in lengths.items() if self._lengths.get(b) != size]
+        if remove and self._engine.batch_deregister(remove) != 0:
+            raise RuntimeError("Failed to deregister Mooncake memory")
+        if add:
+            try:
+                self._engine.batch_register(add, [lengths[b] for b in add])
+            except Exception:
+                if remove:
+                    self._engine.batch_register(
+                        remove, [self._lengths[b] for b in remove]
+                    )
+                raise
+
+        self._bases = bases
+        self._lengths = lengths
 
     def import_registration(
         self, *, session_id: str, bases: Dict[BufferKey, int]
@@ -171,4 +191,4 @@ class MooncakeTransport(Transport):
         return self._engine.send_probe(session_id)
 
     def close(self) -> None:
-        self.deregister(list(self._registrations))
+        self.deregister(list(self._bases))
