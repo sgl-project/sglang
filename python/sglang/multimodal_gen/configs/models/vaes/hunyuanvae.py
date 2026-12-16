@@ -43,3 +43,31 @@ class HunyuanVAEConfig(VAEConfig):
 
     def auto_parallel_decode_prefers_spatial_shard(self) -> bool:
         return True
+
+
+@dataclass
+class HunyuanVideo15VAEArchConfig(VAEArchConfig):
+    in_channels: int = 3
+    out_channels: int = 3
+    latent_channels: int = 32
+    block_out_channels: tuple[int, ...] = (128, 256, 512, 1024, 1024)
+    layers_per_block: int = 2
+    spatial_compression_ratio: int = 16
+    temporal_compression_ratio: int = 4
+    downsample_match_channel: bool = True
+    upsample_match_channel: bool = True
+    scaling_factor: float = 1.03682
+
+
+@dataclass
+class HunyuanVideo15VAEConfig(VAEConfig):
+    arch_config: VAEArchConfig = field(default_factory=HunyuanVideo15VAEArchConfig)
+
+    # The reference decodes in 256 px spatial tiles with a 0.125 overlap and
+    # never tiles in time.
+    tile_sample_min_height: int = 256
+    tile_sample_min_width: int = 256
+    tile_sample_stride_height: int = 224
+    tile_sample_stride_width: int = 224
+    use_temporal_tiling: bool = False
+    parallel_decode_mode: str = "tiled"

@@ -2300,6 +2300,7 @@ mod tests {
                 server_args: args,
                 chat_formatter: Some(super::super::ChatFormatter::KimiK3),
                 generate_hook: None,
+                generate_body_hook: None,
                 openai_chat: None,
             });
             let responder = tokio::spawn(async move {
