@@ -20,9 +20,12 @@ def is_preemptible(req: Req, *, quantum_tokens: int, max_per_req: int) -> bool:
     # so releasing it frees nothing.
     if req.session is not None and req.session.streaming:
         return False
-    # Resume relies on checkpointing decoded KV.
-    if req.skip_radix_cache_insert or (
-        req.reasoning_tokens > 0 and get_serving().strip_thinking_cache
+    # Resume relies on checkpointing decoded KV; the checkpoint of a bidir
+    # request stops at its bidirectional prefix.
+    if (
+        req.skip_radix_cache_insert
+        or req.bidir_prefix_len >= 0
+        or (req.reasoning_tokens > 0 and get_serving().strip_thinking_cache)
     ):
         return False
     if req.num_preemptions >= max_per_req:

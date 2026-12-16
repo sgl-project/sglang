@@ -137,23 +137,26 @@ class TestIsPreemptible(CustomTestCase):
 
     def test_decode_preemption_requires_cacheable_output_kv(self):
         """A released decode must be able to reuse its output KV on resume."""
-        for skip_insert, reasoning_tokens, strip_thinking, eligible in (
-            (True, 0, False, False),
-            (False, 4, True, False),
-            (False, 4, False, True),
-            (False, 0, True, True),
+        for skip_insert, reasoning_tokens, strip_thinking, bidir_len, eligible in (
+            (True, 0, False, -1, False),
+            (False, 4, True, -1, False),
+            (False, 4, False, -1, True),
+            (False, 0, True, -1, True),
+            (False, 0, False, 0, False),
         ):
             with (
                 self.subTest(
                     skip_insert=skip_insert,
                     reasoning_tokens=reasoning_tokens,
                     strip_thinking=strip_thinking,
+                    bidir_len=bidir_len,
                 ),
                 get_context().override_server_args(strip_thinking_cache=strip_thinking),
             ):
                 req = _running("r", input_len=PAGE, output_len=8)
                 req.skip_radix_cache_insert = skip_insert
                 req.reasoning_tokens = reasoning_tokens
+                req.bidir_prefix_len = bidir_len
                 self.assertEqual(
                     is_preemptible(req, quantum_tokens=4, max_per_req=2), eligible
                 )
