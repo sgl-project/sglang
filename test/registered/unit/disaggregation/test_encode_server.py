@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import grpc
+import msgspec
+import zmq
 import numpy as np
 import torch
 
@@ -18,6 +20,9 @@ from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessResult,
 )
 from sglang.srt.disaggregation.encoder.receiver import EmbeddingData
+from sglang.srt.disaggregation.encoder import wire
+from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
+from sglang.srt.utils.media_wire import encode_media, MediaDecoder
 from sglang.srt.disaggregation.encoder.runtime import (
     _DP_RELEASE_AFTER_ENCODE,
     DPDispatcher,
@@ -40,6 +45,44 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+
+
+class TestEncoderMessagePack(CustomTestCase):
+    def test_auxiliary_audio_and_error(self):
+        with patch("pickle.dumps", side_effect=AssertionError), patch("pickle.loads", side_effect=AssertionError):
+            part = EmbeddingData("r", 1, 0, torch.tensor([[1, 2, 3]]), Modality.VIDEO,
+                embedding=torch.ones(6, 4), video_audio_embedding=torch.arange(8).reshape(2, 4))
+            part._mr_ptr = 123
+            frame = zmq.Frame(part.encode_metadata())
+            decoded = EmbeddingData.decode_metadata(frame)
+            self.assertIsNone(decoded.embedding)
+            self.assertIsNone(decoded._mr_ptr)
+            self.assertEqual(decoded.shape, [6, 4])
+            self.assertEqual(decoded.dtype, torch.float32)
+            self.assertTrue(torch.equal(decoded.video_audio_embedding, part.video_audio_embedding))
+            error = EmbeddingData("r", 1, 0, None, Modality.IMAGE, error_msg="missing", error_code=400)
+            restored = EmbeddingData.decode_metadata(error.encode_metadata())
+            self.assertEqual((restored.error_msg, restored.error_code), ("missing", 400))
+
+    def test_reject_bad_metadata(self):
+        part = EmbeddingData("r", 1, 0, None, Modality.IMAGE, embedding=torch.ones(6, 4))
+        fields = MediaDecoder((Modality,)).decode(part.encode_metadata())
+        for change in ({"part_idx": 1}, {"_mr_ptr": 123}, {"embedding": None}, {"shape": [-1, 4]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                EmbeddingData.decode_metadata(encode_media({**fields, **change}))
+        with self.assertRaises(ValueError):
+            EmbeddingData.decode_metadata(encode_media({}))
+        with self.assertRaises(msgspec.DecodeError):
+            EmbeddingData.decode_metadata(b"not a message")
+
+    def test_profile_dispatch(self):
+        sock = Mock()
+        wire.sock_send(sock, {"profile_req": ProfileReq(num_steps=2)})
+        sock.recv = AsyncMock(return_value=sock.send.call_args.args[0])
+        req = asyncio.run(wire.async_sock_recv(sock))["profile_req"]
+        self.assertIsInstance(req, ProfileReq)
+        self.assertEqual(req.req_type, ProfileReqType.START_PROFILE)
+        self.assertEqual(req.num_steps, 2)
 
 
 class TestEncoderDPErrorHandling(CustomTestCase):

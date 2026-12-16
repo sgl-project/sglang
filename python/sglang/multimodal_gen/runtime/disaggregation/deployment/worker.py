@@ -31,13 +31,13 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     request_types,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_world_group
-from sglang.srt.utils.media_collectives import gather_values
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     resolve_sampling_params_cls,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.observability.trace import TraceNullContext
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = init_logger(__name__)
 

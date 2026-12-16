@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Diffusion request and result data carried over the media MessagePack wire."""
 
-from dataclasses import is_dataclass,fields
-from hashlib import blake2s
+from dataclasses import fields, is_dataclass
 from enum import Enum
 from functools import lru_cache
+from hashlib import blake2s
 from typing import get_args, get_type_hints
 
 import msgspec
@@ -117,21 +117,28 @@ def local_types(sampling_params_cls=SamplingParams):
 def _input_defaults(cls):
     # Only immutable constants are shared. Changing a default invalidates older
     # snapshots instead of silently altering results during a rolling upgrade.
-    defaults={f.name:f.default for f in fields(cls)
-              if f.init and type(f.default) in (str,bool,float,int,type(None))}
-    signature=blake2s(msgspec.msgpack.encode(defaults),digest_size=8).digest()
-    return defaults,signature
+    defaults = {
+        f.name: f.default
+        for f in fields(cls)
+        if f.init and type(f.default) in (str, bool, float, int, type(None))
+    }
+    signature = blake2s(msgspec.msgpack.encode(defaults), digest_size=8).digest()
+    return defaults, signature
 
 
 class RequestEncoder(MediaEncoder):
     def pack_record(self, obj):
-        cls=type(obj)
-        if cls is Req or issubclass(cls,SamplingParams):
-            defaults,signature=_input_defaults(cls)
-            state=vars(obj)
-            if defaults.keys()<=state.keys():
-                delta={k:self.pack(v) for k,v in state.items() if defaults.get(k,...) is not v}
-                return ["input",_name(cls),signature,delta]
+        cls = type(obj)
+        if cls is Req or issubclass(cls, SamplingParams):
+            defaults, signature = _input_defaults(cls)
+            state = vars(obj)
+            if defaults.keys() <= state.keys():
+                delta = {
+                    k: self.pack(v)
+                    for k, v in state.items()
+                    if defaults.get(k, ...) is not v
+                }
+                return ["input", _name(cls), signature, delta]
         if type(obj) is TraceReqContext:
             return ["trace", self.pack(obj.__getstate__())]
         if type(obj) is TraceNullContext:
@@ -167,17 +174,17 @@ class RequestDecoder(MediaDecoder):
                 image.putpalette(palette)
             return image
         if self.is_input:
-            if tag=="input":
-                name,signature,delta=args
-                cls=self.types.get(name)
-                if cls is None or not (cls is Req or issubclass(cls,SamplingParams)):
+            if tag == "input":
+                name, signature, delta = args
+                cls = self.types.get(name)
+                if cls is None or not (cls is Req or issubclass(cls, SamplingParams)):
                     raise ValueError("Unexpected media record")
-                defaults,expected=_input_defaults(cls)
-                if signature!=expected or type(delta) is not dict:
+                defaults, expected = _input_defaults(cls)
+                if signature != expected or type(delta) is not dict:
                     raise ValueError("Incompatible request defaults")
-                values=self.unpack(delta)
-                self._check_fields(cls,values)
-                obj=object.__new__(cls)
+                values = self.unpack(delta)
+                self._check_fields(cls, values)
+                obj = object.__new__(cls)
                 vars(obj).update(defaults)
                 vars(obj).update(values)
                 return obj
@@ -200,8 +207,11 @@ class RequestDecoder(MediaDecoder):
         return super().unpack_special(tag, args)
 
     @staticmethod
-    def _check_fields(cls,data):
-        if any(type(k) is not str or k.startswith("__") or callable(vars(cls).get(k)) for k in data):
+    def _check_fields(cls, data):
+        if any(
+            type(k) is not str or k.startswith("__") or callable(vars(cls).get(k))
+            for k in data
+        ):
             raise ValueError("Invalid request attribute")
 
     def restore(self, cls, data):
@@ -213,7 +223,7 @@ class RequestDecoder(MediaDecoder):
             return metrics
         if cls is Req or issubclass(cls, SamplingParams):
             # Models can attach per-request data in addition to declared fields.
-            self._check_fields(cls,data)
+            self._check_fields(cls, data)
             obj = object.__new__(cls)
             vars(obj).update(data)
             return obj

@@ -505,17 +505,10 @@ class EmbeddingData:
     @classmethod
     def decode_metadata(cls, payload):
         fields = MediaDecoder((Modality,)).decode(payload)
-        if type(fields) is not dict or not fields.keys() <= {
-            "req_id",
-            "num_parts",
-            "part_idx",
-            "grid_dim",
-            "modality",
+        required = {"req_id", "num_parts", "part_idx", "grid_dim", "modality", "dtype", "shape", "error_msg", "error_code"}
+        if type(fields) is not dict or not required <= fields.keys() <= {
+            *required,
             "send_time",
-            "dtype",
-            "shape",
-            "error_msg",
-            "error_code",
             *_GENERAL_VIDEO_META_ATTRS,
             *_GENERAL_IMAGE_META_ATTRS,
             *_MIMO_VIDEO_AUDIO_META_ATTRS,
@@ -2452,8 +2445,8 @@ class MMReceiverBase(ABC):
         if self.tp_size <= 1 or self.tp_group is None:
             return
 
-        gathered = gather_errors(self.tp_group,
-            (waiting_req.error_msg, waiting_req.error_code)
+        gathered = gather_errors(
+            self.tp_group, (waiting_req.error_msg, waiting_req.error_code)
         )
         best_msg = waiting_req.error_msg
         best_code = waiting_req.error_code
@@ -2563,7 +2556,7 @@ class MMReceiverBase(ABC):
                 rank_errors = (
                     [local_error]
                     if self.tp_size <= 1
-                    else gather_errors(self.tp_group,local_error)
+                    else gather_errors(self.tp_group, local_error)
                 )
                 failed_ranks = [
                     rank for rank, error in enumerate(rank_errors) if error is not None

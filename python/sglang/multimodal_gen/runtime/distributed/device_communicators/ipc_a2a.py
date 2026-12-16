@@ -22,12 +22,12 @@ import torch.distributed as dist
 
 from sglang.kernels.ops.communication.ipc_a2a import load_ipc_a2a_sync
 from sglang.multimodal_gen import envs
-from sglang.srt.utils.media_collectives import gather_values
 from sglang.multimodal_gen.runtime.distributed.rank_wire import (
     broadcast_values,
     export_peer_tensor,
     open_peer_tensor,
 )
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = logging.getLogger(__name__)
 

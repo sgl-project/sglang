@@ -35,7 +35,6 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_mult
     _member_devices,
     _StreamMemOps,
 )
-from sglang.srt.utils.media_collectives import gather_values
 from sglang.multimodal_gen.runtime.distributed.rank_wire import (
     export_peer_tensor,
     open_peer_tensor,
@@ -46,6 +45,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.device_errors import is_out_of_memory_error
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = logging.getLogger(__name__)
 

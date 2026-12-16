@@ -130,12 +130,14 @@ class MediaEncoder:
 
 @lru_cache(maxsize=256)
 def _registry(types):
-    return {_name(cls):cls for cls in types}
+    return {_name(cls): cls for cls in types}
 
 
 class MediaDecoder:
     def __init__(self, types=()):
-        self.types = _registry(types if isinstance(types,(tuple,frozenset)) else tuple(types))
+        self.types = _registry(
+            types if isinstance(types, (tuple, frozenset)) else tuple(types)
+        )
         self._memo = {}
 
     def decode(self, payload):

@@ -4,10 +4,10 @@
 from dataclasses import dataclass
 
 import torch
-from sglang.srt.utils.media_collectives import _device,gather_values
 import torch.distributed as dist
 from torch.multiprocessing.reductions import rebuild_cuda_tensor, reduce_tensor
 
+from sglang.srt.utils.media_collectives import _device, gather_values
 from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 
 

@@ -29,11 +29,11 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_sp_world_size,
     model_parallel_is_initialized,
 )
-from sglang.srt.utils.media_collectives import gather_values
 from sglang.multimodal_gen.runtime.distributed.utils import all_gather_single
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
     LayerwiseOffloadableModuleMixin,
 )
+from sglang.srt.utils.media_collectives import gather_values
 
 
 @lru_cache(maxsize=1)

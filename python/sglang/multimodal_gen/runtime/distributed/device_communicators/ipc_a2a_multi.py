@@ -35,11 +35,11 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a impo
     _Unsupported,
     ipc_shareable_zeros,
 )
-from sglang.srt.utils.media_collectives import gather_values
 from sglang.multimodal_gen.runtime.distributed.rank_wire import (
     export_peer_tensor,
     open_peer_tensor,
 )
+from sglang.srt.utils.media_collectives import gather_values
 
 logger = logging.getLogger(__name__)
 

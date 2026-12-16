@@ -38,7 +38,6 @@ from sglang.multimodal_gen.configs.models.vaes.minimax_h3_video import (
     MiniMaxH3VideoVAEArchConfig,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_replica_group
-from sglang.srt.utils.media_collectives import gather_values
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
     MINIMAX_H3_DEFAULT_REFERENCE_RESIZE_MODE,
@@ -51,6 +50,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.utils.process import local_media_subprocess_env
 from sglang.srt.multimodal.media_budget import MAX_DECODED_BYTES, check_decoded_bytes
+from sglang.srt.utils.media_collectives import gather_values
 
 MINIMAX_H3_REFERENCE_IMAGE_SHORT_EDGE = 2048
 MINIMAX_H3_REFERENCE_IMAGE_MULTIPLE = 32

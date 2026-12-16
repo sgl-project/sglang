@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Size-prefixed MessagePack data exchanged using tensor collectives."""
+
 import torch
 import torch.distributed as dist
+
 from sglang.srt.utils.media_wire import MediaDecoder, encode_media
+
 
 def _device(group):
     if dist.get_backend(group) == "gloo":
@@ -31,8 +34,7 @@ def gather_values(output, value, group, dst=None):
         ]
 
 
-
-def gather_errors(group,value):
-    output=[None]*group.world_size
-    gather_values(output,value,group.cpu_group)
+def gather_errors(group, value):
+    output = [None] * group.world_size
+    gather_values(output, value, group.cpu_group)
     return output

@@ -25,7 +25,6 @@ from sglang.kernels.ops.diffusion import (
 from sglang.multimodal_gen.configs.models.decoders.ltx_2_5_diffusion_decoder import (
     LTX25DiffusionDecoderConfig,
 )
-from sglang.srt.utils.media_collectives import gather_values
 from sglang.multimodal_gen.runtime.layers.visual_embedding import (
     timestep_embedding,
 )
@@ -34,6 +33,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.utils.media_collectives import gather_values
 
 _is_cuda = current_platform.is_cuda()
 

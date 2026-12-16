@@ -12,8 +12,8 @@ from types import FunctionType, SimpleNamespace
 
 import msgspec
 import torch
-
 from diffusers.image_processor import VaeImageProcessor
+
 from sglang.multimodal_gen.configs.pipeline_configs.pi05 import _DEFAULT_TOKENIZER_NAME
 from sglang.srt.utils.media_wire import MediaDecoder, MediaEncoder
 
@@ -33,7 +33,7 @@ class ConfigEncoder(MediaEncoder):
         if type(obj) is type(_DEFAULT_TOKENIZER_NAME):
             return ["default_tokenizer"]
         if type(obj) is VaeImageProcessor:
-            return ["vae_processor",self.pack(dict(obj.config))]
+            return ["vae_processor", self.pack(dict(obj.config))]
         if isinstance(obj, Enum):
             self.register(type(obj))
         if isinstance(obj, (type, FunctionType)):
@@ -77,9 +77,9 @@ class ConfigDecoder(MediaDecoder):
         )
 
     def unpack_special(self, tag, args):
-        if tag=="default_tokenizer":
+        if tag == "default_tokenizer":
             return _DEFAULT_TOKENIZER_NAME
-        if tag=="vae_processor":
+        if tag == "vae_processor":
             return VaeImageProcessor.from_config(self.unpack(args[0]))
         if tag == "binding":
             return self.bindings[args[0]]

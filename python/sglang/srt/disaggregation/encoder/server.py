@@ -1317,8 +1317,8 @@ class MMEncoder:
             return statuses
 
         errors = (
-            gather_errors(tp_group,
-                str(local_error) if local_error is not None else None
+            gather_errors(
+                tp_group, str(local_error) if local_error is not None else None
             )
             if tp_group.world_size > 1
             else [str(local_error)]
