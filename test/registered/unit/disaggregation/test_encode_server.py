@@ -129,7 +129,7 @@ class TestVideoDecoderCleanup(CustomTestCase):
             started = asyncio.Queue()
             release = threading.Event()
 
-            def decode(reader, *, video_config, retry_on_cpu_after_gpu_oom):
+            def decode(reader, **kwargs):
                 loop.call_soon_threadsafe(started.put_nowait, reader.name)
                 if not release.wait(timeout=5):
                     raise TimeoutError("timed out waiting to release fake decoder")
@@ -194,7 +194,7 @@ class TestVideoDecoderCleanup(CustomTestCase):
             started = asyncio.Queue()
             release = threading.Event()
 
-            def decode(reader, *, video_config, retry_on_cpu_after_gpu_oom):
+            def decode(reader, **kwargs):
                 loop.call_soon_threadsafe(started.put_nowait, reader.index)
                 if not release.wait(timeout=5):
                     raise TimeoutError("timed out waiting to release fake decoder")
@@ -234,7 +234,7 @@ class TestVideoDecoderCleanup(CustomTestCase):
             started = asyncio.Queue()
             release = threading.Event()
 
-            def decode(reader, *, video_config, retry_on_cpu_after_gpu_oom):
+            def decode(reader, **kwargs):
                 loop.call_soon_threadsafe(started.put_nowait, reader.index)
                 if not release.wait(timeout=5):
                     raise TimeoutError("timed out waiting to release fake decoder")
