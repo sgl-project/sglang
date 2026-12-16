@@ -573,6 +573,24 @@ class TestDiffusionBCGPadding(unittest.TestCase):
         with runner.transformer.register_forward_hook(lambda *_: None):
             self.assertEqual(runner._input_policy(), ((), ()))
 
+    def test_exact_shape_requires_matching_model_and_inputs(self):
+        class HunyuanVideo15Transformer3DModel(torch.nn.Module):
+            pass
+
+        kwargs = {
+            "encoder_hidden_states": torch.ones(1, 19, 8),
+            "encoder_attention_mask": torch.ones(1, 19, dtype=torch.bool),
+        }
+        pad = self.stage._bcg_pad_prompt_kwargs
+        with self._patch_buckets(64):
+            self.assertIs(
+                pad(kwargs, current_model=HunyuanVideo15Transformer3DModel()), kwargs
+            )
+            # without txt_ids, LongCat follows the generic masked prompt path
+            out = pad(kwargs, current_model=self.longcat_model)
+            self.assertEqual(out["encoder_hidden_states"].shape, (1, 64, 8))
+            self.assertFalse(out["encoder_attention_mask"][:, 19:].any())
+
     def test_longcat_keeps_its_fixed_512_token_prompt_shape(self):
         kwargs = {
             "hidden_states": torch.zeros(1, 4096, 64),

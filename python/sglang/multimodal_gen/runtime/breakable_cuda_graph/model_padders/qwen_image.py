@@ -41,9 +41,8 @@ def is_qwen_transformer(current_model: Any, call_kwargs: dict) -> bool:
 def pad_qwen_prompt_kwargs(
     call_kwargs: dict, current_model: Any, buckets: tuple[int, ...]
 ) -> dict:
-    ehs = call_kwargs.get("encoder_hidden_states")
-    ehs_tensor = bcg_utils.first_tensor(ehs)
-    if not torch.is_tensor(ehs_tensor) or ehs_tensor.dim() < 2:
+    ehs_tensor = bcg_utils.first_tensor(call_kwargs.get("encoder_hidden_states"))
+    if ehs_tensor is None or ehs_tensor.dim() < 2:
         return call_kwargs
 
     seq = ehs_tensor.shape[1]
@@ -53,33 +52,23 @@ def pad_qwen_prompt_kwargs(
 
     out = dict(call_kwargs)
     if seq < bucket:
-        out["encoder_hidden_states"] = bcg_utils.pad_nested_dim(
-            ehs, dim=1, source=seq, target=bucket
-        )
-        if (
-            "encoder_hidden_states_2" in out
-            and out["encoder_hidden_states_2"] is not None
-        ):
-            out["encoder_hidden_states_2"] = bcg_utils.pad_nested_dim(
-                out["encoder_hidden_states_2"], dim=1, source=seq, target=bucket
-            )
+        for key in ("encoder_hidden_states", "encoder_hidden_states_2"):
+            if out.get(key) is not None:
+                out[key] = bcg_utils.pad_nested_dim(
+                    out[key], dim=1, source=seq, target=bucket
+                )
 
-    mask = out.get("encoder_hidden_states_mask")
-    if mask is None:
-        mask = torch.ones(
+    if out.get("encoder_hidden_states_mask") is None:
+        out["encoder_hidden_states_mask"] = torch.ones(
             ehs_tensor.shape[:2],
             device=ehs_tensor.device,
             dtype=torch.bool,
         )
-    if mask is not None:
-        out["encoder_hidden_states_mask"] = bcg_utils.pad_nested_dim(
-            mask, dim=1, source=seq, target=bucket
-        )
-
-    if "encoder_attention_mask" in out and out["encoder_attention_mask"] is not None:
-        out["encoder_attention_mask"] = bcg_utils.pad_nested_dim(
-            out["encoder_attention_mask"], dim=1, source=seq, target=bucket
-        )
+    for key in ("encoder_hidden_states_mask", "encoder_attention_mask"):
+        if out.get(key) is not None:
+            out[key] = bcg_utils.pad_nested_dim(
+                out[key], dim=1, source=seq, target=bucket
+            )
 
     # the real and the complex RoPE caches both carry the text length on dim 0
     for key in ("freqs_cis", "freqs_complex"):

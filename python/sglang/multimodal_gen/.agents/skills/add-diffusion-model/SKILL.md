@@ -185,10 +185,10 @@ validated checkpoints; a model outside it stays enabled and logs
    mapped to the lowercase repo names of its checkpoints, without the
    organization; a config selected only by `--pipeline-class-name` maps to
    `None`
-2. a prompt padder under `runtime/breakable_cuda_graph/model_padders/`, added
-   to the imports in `_ensure_model_padders_registered`
-   (`runtime/breakable_cuda_graph/prompt_padding.py`); a padder module that is
-   not imported there never registers
+2. a prompt padding policy. For models that only need their incoming shape
+   preserved, extend `runtime/breakable_cuda_graph/model_padders/exact_shape.py`.
+   For a custom padder or warmup hook, register it in a dedicated module and
+   import that module in `_ensure_model_padders_registered` in `prompt_padding.py`.
 
 The padder is model semantics, not a shape utility. Reuse
 `pad_masked_prompt_kwargs` only when the model already consumes a real mask and
