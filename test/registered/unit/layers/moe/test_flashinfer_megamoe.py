@@ -212,6 +212,86 @@ def test_megamoe_tuning_failure_destroys_temporary_layer(monkeypatch, failure):
     )
 
 
+def test_megamoe_startup_tuning_accepts_ep_subgroup(monkeypatch):
+    module, forward, tensors, mega, calls = _profile_fixture(
+        monkeypatch, world_size=2, num_tokens=2
+    )
+    ep_group = object()
+    forward.bootstrap = types.SimpleNamespace(
+        world_size=2, rank=1, process_group=ep_group
+    )
+    broadcasts = []
+
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        dist, "get_world_size", lambda group=None: 2 if group is ep_group else 4
+    )
+    monkeypatch.setattr(
+        dist, "get_rank", lambda group=None: 1 if group is ep_group else 3
+    )
+
+    def fake_broadcast(values, group=None, group_src=0):
+        broadcasts.append((group, group_src))
+        if values[0] is None:
+            values[0] = {"mma_tiler_mnk": [256, 64, 128]}
+
+    monkeypatch.setattr(dist, "broadcast_object_list", fake_broadcast)
+
+    dp_attention = types.ModuleType("sglang.srt.layers.dp_attention")
+    dp_attention.get_dp_global_num_tokens = lambda: [2, 2]
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.dp_attention", dp_attention)
+
+    created = []
+    mega.create_workspace = lambda capacity, knobs=None: (
+        created.append((capacity, knobs)) or f"ws_{capacity}"
+    )
+    mega.warmup = lambda inputs, workspace=None: None
+
+    with module.megamoe_autotune_context(
+        decode_num_tokens=2, prefill_num_tokens=4, managed=False
+    ):
+        output = forward(mega, tensors)
+
+    assert output is tensors.hidden_states
+    assert created == [
+        (1, {"mma_tiler_mnk": (256, 64, 128)}),
+        (2, {"mma_tiler_mnk": (256, 64, 128)}),
+        (4, {"mma_tiler_mnk": (256, 64, 128)}),
+    ]
+    assert broadcasts == [(ep_group, 0)] * 3
+    assert calls == [(tensors, "ws_2")]
+
+
+@pytest.mark.parametrize(
+    "has_group,group_world,group_rank",
+    [(True, 4, 1), (True, 2, 0), (False, 4, 1)],
+)
+def test_megamoe_startup_tuning_rejects_ep_group_mismatch(
+    monkeypatch, has_group, group_world, group_rank
+):
+    module, forward, tensors, mega, _ = _profile_fixture(
+        monkeypatch, world_size=2, num_tokens=2
+    )
+    ep_group = object() if has_group else None
+    forward.bootstrap = types.SimpleNamespace(
+        world_size=2, rank=1, process_group=ep_group
+    )
+
+    import torch.distributed as dist
+
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_world_size", lambda group=None: group_world)
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: group_rank)
+
+    with module.megamoe_autotune_context(
+        decode_num_tokens=2, prefill_num_tokens=4, managed=False
+    ):
+        with pytest.raises(RuntimeError, match="EP process group"):
+            forward(mega, tensors)
+
+
 def test_adapter_keeps_router_ids_int32(monkeypatch):
     module = _load_megamoe_module(monkeypatch)
 
