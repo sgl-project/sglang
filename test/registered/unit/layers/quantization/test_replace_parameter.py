@@ -12,7 +12,7 @@ import unittest
 import torch
 import torch.nn as nn
 
-from sglang.srt.layers.parameter import ModelWeightParameter
+from sglang.srt.layers.parameter import ModelWeightParameter, RowvLLMParameter
 from sglang.srt.layers.quantization.utils import replace_parameter
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -21,6 +21,11 @@ register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 def _dummy_weight_loader(*args, **kwargs):
     return None
+
+
+def _default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor):
+    assert param.size() == loaded_weight.size()
+    param.data.copy_(loaded_weight)
 
 
 def _make_model_weight_parameter(data, loader=_dummy_weight_loader):
@@ -79,11 +84,9 @@ class TestReplaceParameter(unittest.TestCase):
 
     def test_parameter_subclass_reload_keeps_storage_and_normalizes(self):
         mod = nn.Module()
-        loader = _dummy_weight_loader
         old = _make_model_weight_parameter(
-            torch.arange(12, dtype=torch.float32).reshape(3, 4), loader
+            torch.arange(12, dtype=torch.float32).reshape(3, 4), _dummy_weight_loader
         )
-        old.custom_marker = "keep"
         mod.register_parameter("weight", old)
         old_ptr = old.data_ptr()
         old_storage_ptr = old.untyped_storage().data_ptr()
@@ -96,16 +99,19 @@ class TestReplaceParameter(unittest.TestCase):
         self.assertEqual(mod.weight.data_ptr(), old_ptr)
         self.assertEqual(mod.weight.untyped_storage().data_ptr(), old_storage_ptr)
         torch.testing.assert_close(mod.weight, new, rtol=0, atol=0)
-        self.assertIs(mod.weight.weight_loader, loader)
-        self.assertEqual(mod.weight.input_dim, 1)
-        self.assertEqual(mod.weight.output_dim, 0)
-        self.assertEqual(mod.weight.custom_marker, "keep")
+        # Do not attach BasevLLMParameter's weight_loader onto a plain Parameter
+        # that lacks subclass methods (e.g. load_row_parallel_weight).
+        self.assertFalse(hasattr(mod.weight, "weight_loader"))
 
-    def test_parameter_subclass_relayout_normalizes_and_keeps_attrs(self):
+    def test_parameter_subclass_relayout_normalizes_without_dangling_loader(self):
+        def _v2_like_weight_loader(param, loaded_weight):
+            param.load_row_parallel_weight(loaded_weight, tp_rank=0)
+
         mod = nn.Module()
-        loader = _dummy_weight_loader
-        old = _make_model_weight_parameter(
-            torch.arange(6, dtype=torch.float32).reshape(3, 2), loader
+        old = RowvLLMParameter(
+            data=torch.arange(6, dtype=torch.float32).reshape(3, 2),
+            input_dim=1,
+            weight_loader=_v2_like_weight_loader,
         )
         mod.register_parameter("weight", old)
         old_ptr = old.data_ptr()
@@ -123,9 +129,39 @@ class TestReplaceParameter(unittest.TestCase):
         self.assertEqual(mod.weight.untyped_storage().nbytes(), old_nbytes)
         self.assertEqual(tuple(mod.weight.shape), (2, 3))
         torch.testing.assert_close(mod.weight, expected, rtol=0, atol=0)
-        self.assertIs(mod.weight.weight_loader, loader)
-        self.assertEqual(mod.weight.input_dim, 1)
-        self.assertEqual(mod.weight.output_dim, 0)
+        self.assertFalse(hasattr(mod.weight, "weight_loader"))
+
+        # Subsequent fallback lookup must resolve to _default_weight_loader and
+        # reload cleanly instead of invoking weight_loader_v2 on a plain Parameter.
+        loader = getattr(mod.weight, "weight_loader", _default_weight_loader)
+        self.assertIs(loader, _default_weight_loader)
+        reloaded = expected + 7
+        loader(mod.weight, reloaded)
+        torch.testing.assert_close(mod.weight, reloaded, rtol=0, atol=0)
+
+    def test_plain_parameter_inplace_paths_preserve_object_and_attrs(self):
+        mod = nn.Module()
+        old = nn.Parameter(
+            torch.arange(6, dtype=torch.float32).reshape(3, 2), requires_grad=False
+        )
+        old.weight_loader = _default_weight_loader
+        mod.register_parameter("weight", old)
+        old_ptr = old.data_ptr()
+
+        # Exact-layout in-place update keeps object and attributes
+        same = torch.arange(6, dtype=torch.float32).reshape(3, 2) + 10
+        replace_parameter(mod, "weight", same)
+        self.assertIs(mod.weight, old)
+        self.assertEqual(mod.weight.data_ptr(), old_ptr)
+        self.assertIs(mod.weight.weight_loader, _default_weight_loader)
+
+        # Same-byte re-layout in-place update keeps object and attributes
+        transposed = same.detach().t().contiguous()
+        replace_parameter(mod, "weight", transposed)
+        self.assertIs(mod.weight, old)
+        self.assertEqual(mod.weight.data_ptr(), old_ptr)
+        self.assertEqual(tuple(mod.weight.shape), (2, 3))
+        self.assertIs(mod.weight.weight_loader, _default_weight_loader)
 
     def test_relayout_same_bytes_transpose_keeps_data_ptr(self):
         mod = nn.Module()

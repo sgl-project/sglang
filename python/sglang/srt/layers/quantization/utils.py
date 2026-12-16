@@ -289,25 +289,12 @@ def _update_in_own_storage(
 def _register_plain_parameter(
     mod: torch.nn.Module,
     name: str,
-    old: torch.Tensor,
     data: torch.Tensor,
 ) -> None:
-    """Register a plain Parameter and preserve attributes from ``old``."""
+    """Register ``data`` as a plain ``torch.nn.Parameter`` for ``torch.compile``."""
     if isinstance(data, torch.nn.Parameter):
         data = data.data
-    param = torch.nn.Parameter(data, requires_grad=False)
-    if isinstance(old, torch.Tensor):
-        for attr_name, attr_value in getattr(old, "__dict__", {}).items():
-            setattr(param, attr_name, attr_value)
-        # Attributes exposed via properties on Parameter subclasses (e.g.
-        # BasevLLMParameter.weight_loader) are not in __dict__; preserve them.
-        for cls in type(old).__mro__:
-            if cls in (torch.nn.Parameter, torch.Tensor, object):
-                break
-            for attr_name, descriptor in cls.__dict__.items():
-                if isinstance(descriptor, property) and hasattr(old, attr_name):
-                    setattr(param, attr_name, getattr(old, attr_name))
-    mod.register_parameter(name, param)
+    mod.register_parameter(name, torch.nn.Parameter(data, requires_grad=False))
 
 
 # Adapted from https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/utils/layer_utils.py
@@ -334,7 +321,7 @@ def replace_parameter(
             if type(old) is not torch.nn.Parameter:
                 # Keep torch.compile compatibility by re-registering as a
                 # plain Parameter sharing old's storage.
-                _register_plain_parameter(mod, name, old, old.data)
+                _register_plain_parameter(mod, name, old.data)
             return
 
         # Re-layout / requantization (same or smaller bytes): keep old's
@@ -342,16 +329,20 @@ def replace_parameter(
         view = _update_in_own_storage(old, new)
         if view is not None:
             if type(old) is torch.nn.Parameter:
+                if old.requires_grad and not (
+                    view.is_floating_point() or view.is_complex()
+                ):
+                    old.requires_grad_(False)
                 old.data = view
             else:
-                _register_plain_parameter(mod, name, old, view)
+                _register_plain_parameter(mod, name, view)
             return
 
     # Fallback re-register parameter, convert to Parameter if necessary
     # this not only ensures we don't register a tensor as a parameter, but
     # also ensures that all parameter subclasses get re-registered as
     # parameters for `torch.compile` compatibility
-    _register_plain_parameter(mod, name, old, new)
+    _register_plain_parameter(mod, name, new)
 
 
 def override_config(config: QuantizationConfig, prefix: str):
