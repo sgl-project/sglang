@@ -105,9 +105,11 @@ class Device(msgspec.Struct):
         "the cyclic garbage kept frozen, costs one full-GC pause over the whole long-lived "
         "heap, and can trigger the --gc-warning-threshold-secs warning. This value is "
         "therefore also the full-pass period: choose one past warm-up whose batches span "
-        "minutes, since a small value means frequent full-GC pauses. A cache flush or PD role "
-        "switch unfreezes the heap, runs one full collection and freezes it again while the "
-        "queues are empty. Each rank counts its own launched batches. Set to 0 to disable.",
+        "minutes, since a small value means frequent full-GC pauses. Each full pass walks the "
+        "whole heap, frozen startup objects included, so it costs much more than a young "
+        "freeze. A cache flush or PD role switch unfreezes the heap, runs one full collection "
+        "and freezes it again while the queues are empty. Each rank counts its own launched "
+        "batches. Set to 0 to disable.",
     ] = 0
     gc_freeze_every_batches: A[
         int,
