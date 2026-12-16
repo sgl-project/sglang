@@ -233,7 +233,8 @@ class WeightUpdater:
                     (
                         f"ModelExpress already serves version {weight_version}, so it "
                         "reloaded nothing, and an earlier failed load left the weights "
-                        f"invalid: {invalid} Refit another version to reload them."
+                        "invalid. Refit another version to reload them. "
+                        f"Earlier error: {invalid}"
                     ),
                 )
         success, message = _combine_tp_results(success, message)

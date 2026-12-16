@@ -504,7 +504,11 @@ def test_only_a_reload_clears_an_earlier_invalid_weights_marker(serving):
         # An already-installed version writes nothing, so it repairs nothing,
         # and reporting success would let the next forward end the server.
         assert success is False
-        assert "disk rollback failed" in message
+        assert message == (
+            "ModelExpress already serves version 2, so it reloaded nothing, and "
+            "an earlier failed load left the weights invalid. Refit another "
+            "version to reload them. Earlier error: disk rollback failed"
+        )
         assert updater.get_model()._weights_invalid_error == "disk rollback failed"
     else:
         assert (success, message) == (True, "")
@@ -633,6 +637,32 @@ def test_tp_reports_remote_failure_after_local_update_and_cleanup(monkeypatch):
     assert "rank 1 apply failed" in message
     assert reports == [(True, ""), (True, "")]
     # A reload that another rank did not finish repairs nothing.
+    assert updater.get_model()._weights_invalid_error == "disk rollback failed"
+
+
+def test_tp_reports_a_no_op_refit_of_invalid_weights_as_failed(monkeypatch):
+    generator = Generator()
+    generator.serving_version = "2"
+    updater = model_updater(generator)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+
+    reports = []
+
+    def gather(results, local, group):
+        reports.append(local)
+        results[:] = [(True, ""), local]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    updater.get_model()._weights_invalid_error = "disk rollback failed"
+    success, message = updater.update_weights_from_modelexpress("2")
+
+    # The rejection is reported to the other ranks, so the entry rank cannot
+    # record the version while this rank still carries the marker.
+    assert reports[0] == (True, "")
+    assert reports[1][0] is False
+    assert "Earlier error: disk rollback failed" in reports[1][1]
+    assert success is False
     assert updater.get_model()._weights_invalid_error == "disk rollback failed"
 
 
