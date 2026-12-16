@@ -191,6 +191,8 @@ class TestResolveMHADraftKVRing(CustomTestCase):
 
     def test_mha_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
+            "dcp": _mha_args(dcp_size=8),
+            "dp attention": _mha_args(attn_dp_size=2),
             "dcp pd": _mha_args(dcp_size=8, disaggregation_mode="decode"),
             "attn cp": _mha_args(attn_cp_size=2),
             "dp attention pd": _mha_args(attn_dp_size=2, disaggregation_mode="decode"),
@@ -277,6 +279,12 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
             self.assertEqual(
                 self._resolve(_dspark_args(ml4), ml4), (True, "trtllm_mha")
             )
+            for flags in (dict(dcp_size=2), dict(attn_dp_size=2)):
+                with self.subTest(**flags):
+                    self.assertEqual(
+                        self._resolve(_dspark_args(ml4, **flags), ml4),
+                        (True, "trtllm_mha"),
+                    )
         # Asked for, it also runs under PD.
         with _switch(True):
             self.assertEqual(
@@ -289,8 +297,16 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
         ml4 = _ml4_config()
         cases = {
             "switched off": (False, _dspark_args(ml4), True),
-            "dcp pd": (None, _dspark_args(ml4, dcp_size=2, disaggregation_mode="decode"), True),
-            "dp attention pd": (None, _dspark_args(ml4, attn_dp_size=2, disaggregation_mode="decode"), True),
+            "dcp pd": (
+                None,
+                _dspark_args(ml4, dcp_size=2, disaggregation_mode="decode"),
+                True,
+            ),
+            "dp attention pd": (
+                None,
+                _dspark_args(ml4, attn_dp_size=2, disaggregation_mode="decode"),
+                True,
+            ),
             "not sm100": (None, _dspark_args(ml4), False),
             "flashinfer": (
                 None,
@@ -311,7 +327,9 @@ class TestResolveDSparkDraftKVRing(CustomTestCase):
                     self._resolve(args, None, sm100=sm100), (False, backend)
                 )
         with _switch(True), self.assertRaisesRegex(ValueError, "context-parallel"):
-            self._resolve(_dspark_args(ml4, dcp_size=2, disaggregation_mode="decode"), None)
+            self._resolve(
+                _dspark_args(ml4, dcp_size=2, disaggregation_mode="decode"), None
+            )
         with _switch(True), self.assertRaisesRegex(ValueError, "SM100"):
             self._resolve(_dspark_args(ml4), None, sm100=False)
 

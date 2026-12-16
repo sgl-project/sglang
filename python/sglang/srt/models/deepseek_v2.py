@@ -2478,6 +2478,9 @@ class DeepseekV2AttentionMLA(
             self.use_dsa
             and is_mistral_large_4(config)
             and get_parallel().attn_dcp_size > 1
+            and envs.SGLANG_ENABLE_DSA_DCP_FUSED_TOPK.get()
+            and not envs.SGLANG_DSA_TOPK_BROADCAST.get()
+            and not get_exec().features.enable_return_indexer_topk
         ):
             from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
 

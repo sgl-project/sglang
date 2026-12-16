@@ -3332,11 +3332,11 @@ class KVCacheConfigurator:
         ):
             return 0
         from sglang.srt.speculative.dflash_draft_ring import (
+            draft_kv_ring_is_paged,
             draft_kv_ring_pool_rows_from_config,
         )
 
         max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
-        from sglang.srt.speculative.dflash_draft_ring import draft_kv_ring_is_paged
 
         draft_hf_config = self.spec_aux_config.draft_model_config.hf_config
         page_size = (

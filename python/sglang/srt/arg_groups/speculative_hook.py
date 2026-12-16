@@ -1393,6 +1393,7 @@ def _resolve_dspark_draft_kv_ring(server_args: ServerArgs) -> None:
         else _draft_kv_ring_unsupported_reason(
             cfg,
             draft_backend=draft_backend,
+            ml4_dspark=True,
             load_draft_hf_config=lambda: normalize_dspark_draft_hf_config(
                 _load_draft_hf_config(cfg)
             ),
@@ -1422,6 +1423,7 @@ def _draft_kv_ring_unsupported_reason(
     *,
     draft_backend: Optional[str],
     load_draft_hf_config: Callable[[], Any],
+    ml4_dspark: bool = False,
 ) -> Optional[str]:
     from sglang.srt.speculative.dflash_draft_ring import (
         draft_kv_ring_unsupported_reason,
@@ -1430,6 +1432,7 @@ def _draft_kv_ring_unsupported_reason(
     return draft_kv_ring_unsupported_reason(
         load_draft_hf_config,
         draft_backend=draft_backend,
+        ml4_dspark=ml4_dspark,
         disaggregation_mode=cfg.disaggregation_mode,
         disaggregation_transfer_backend=cfg.disaggregation_transfer_backend,
         disaggregation_decode_host_receive_threshold=(

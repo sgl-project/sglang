@@ -69,6 +69,7 @@ def draft_kv_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: Optional[str],
+    ml4_dspark: bool = False,
     disaggregation_mode: str = "null",
     disaggregation_transfer_backend: str = "mooncake",
     disaggregation_decode_host_receive_threshold: float = 1.0,
@@ -98,6 +99,7 @@ def draft_kv_ring_unsupported_reason(
         return _mha_ring_unsupported_reason(
             load_draft_hf_config,
             draft_backend=draft_backend,
+            ml4_dspark=ml4_dspark,
             disaggregation_mode=disaggregation_mode,
             dcp_size=dcp_size,
             attn_cp_size=attn_cp_size,
@@ -135,6 +137,7 @@ def _mha_ring_unsupported_reason(
     load_draft_hf_config: Callable[[], Any],
     *,
     draft_backend: str,
+    ml4_dspark: bool,
     disaggregation_mode: str,
     dcp_size: int,
     attn_cp_size: int,
@@ -145,8 +148,8 @@ def _mha_ring_unsupported_reason(
 ) -> Optional[str]:
     if not is_cuda:
         return f"draft backend {draft_backend!r} reads a paged ring only on CUDA"
-    if dcp_size > 1 and disaggregation_mode != "null":
-        return "an MHA draft's ring has no context-parallel PD transfer layout"
+    if dcp_size > 1 and (not ml4_dspark or disaggregation_mode != "null"):
+        return "an MHA draft's ring has no supported context-parallel layout"
     # Under CP-TP group sharing the draft runs plain TP over the CP group
     # (draft_attn_parallel_group), and a PD prefill pairs CP rank r with decode
     # TP rank r, so its ring rows hold the head shard a TP decode's ring holds.
@@ -157,8 +160,8 @@ def _mha_ring_unsupported_reason(
             "an MHA draft's ring has no context-parallel layout outside a "
             "CP-TP group-sharing PD prefill"
         )
-    if enable_dp_attention and disaggregation_mode != "null":
-        return "an MHA draft's ring is not supported with DP attention under PD"
+    if enable_dp_attention and (not ml4_dspark or disaggregation_mode != "null"):
+        return "an MHA draft's ring is not supported with DP attention in this configuration"
     if draft_window_size is not None:
         return "--speculative-draft-window-size keeps its own compact draft table"
 
