@@ -208,6 +208,26 @@ CapabilityRequirement.MLU = CapabilityRequirement(device=DeviceType.MLU)
 CapabilityRequirement.CPU = CapabilityRequirement(device=DeviceType.CPU)
 
 CUDA_ONLY: FrozenSet[CapabilityRequirement] = frozenset({CapabilityRequirement.CUDA})
+HIP_ONLY: FrozenSet[CapabilityRequirement] = frozenset({CapabilityRequirement.HIP})
+CUDA_OR_HIP = CUDA_ONLY | HIP_ONLY
+
+# Keep exact SMs, bounded families and open-ended minimums distinct.
+CUDA_SM89_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))})
+CUDA_SM90_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0))})
+CUDA_SM100_PLUS = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))})
+CUDA_SM90_ONLY = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))})
+CUDA_SM103_ONLY = frozenset(
+    {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
+)
+CUDA_SM100_OR_SM103 = frozenset(
+    CapabilityRequirement.cuda(min_sm=sm, max_sm=sm) for sm in ((10, 0), (10, 3))
+)
+CUDA_SM100_TO_SM103 = frozenset(
+    {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}
+)
+CUDA_SM9X_SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))})
+CUDA_SM10X = frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))})
+CUDA_SM12X = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 9))})
 
 
 def capabilities_satisfied(
