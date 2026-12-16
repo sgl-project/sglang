@@ -229,16 +229,22 @@ python3 -m sglang.auto_tune.all_reduce_tuner \
   --sizes 2048 4096 8192 12288 16384 24576 32768 40960 49152 65536 98304 131072 196608 262144 393216 524288 786432 1048576 1572864 2097152 3145728 4194304 6291456 8388608 12582912 16777216 25165824 33554432 50331648 67108864 100663296 134217728 201326592 268435456 \
   --skip aiter.dist.device_communicators.communicator_cuda.CudaCommunicator \
   --skip aiter.dist.device_communicators.base_device_communicator.DeviceCommunicatorBase \
+  --skip aiter.dist.device_communicators.flydsl_backends.FlyDSLQuickAllReduce \
+  --skip aiter.ops.flydsl.quick_allreduce.QuickAllReduceInt4 \
   --aiter-dir /sgl-workspace/aiter \
   --sglang-dir /sgl-workspace/sglang/python \
   --modes graph \
-  --n-rounds 3 \
-  --n-iter 128 \
+  --n-rounds 4 \
+  --n-iter 256 \
   --allow-lossy \
-  --output-dir /workspace/tune_tp8_graph
+  --output-dir /workspace/tune_tp8_n256_r4_graph
 ```
 
-**Why the two AITER wrappers are skipped here.** Neither is a kernel. `CudaCommunicator` is the dispatcher that owns the others: its `all_reduce` takes the first of Gluon, quick reduce, custom all-reduce, symmetric memory and pynccl whose gate accepts the tensor. `DeviceCommunicatorBase` is its base class, whose `all_reduce` is plain `torch.distributed.all_reduce` on the device group, so it times the same RCCL transport the two `PyNcclCommunicator` entries already cover, through one more layer of PyTorch. Left in, the dispatcher wins the sizes where the stock order is already the best choice, and the table then names "whatever the order picks" instead of a kernel: a champion the server cannot improve on, and a row that hides which kernel actually ran. Skipping both makes every row a named kernel, which is what a table meant for the server should hold. Leave `CudaCommunicator` in when the question is the opposite one, whether any single kernel beats the stock order at a size.
+**Why these four AITER classes are skipped here.** None of them is a kernel of its own. `CudaCommunicator` is the dispatcher that owns the others: its `all_reduce` takes the first of Gluon, quick reduce, custom all-reduce, symmetric memory and pynccl whose gate accepts the tensor. `DeviceCommunicatorBase` is its base class, whose `all_reduce` is plain `torch.distributed.all_reduce` on the device group, so it times the same RCCL transport the two `PyNcclCommunicator` entries already cover, through one more layer of PyTorch. Left in, the dispatcher wins the sizes where the stock order is already the best choice, and the table then names "whatever the order picks" instead of a kernel: a champion the server cannot improve on, and a row that hides which kernel actually ran. Skipping both makes every row a named kernel, which is what a table meant for the server should hold. Leave `CudaCommunicator` in when the question is the opposite one, whether any single kernel beats the stock order at a size.
+
+`FlyDSLQuickAllReduce` and `QuickAllReduceInt4` are the other two: both reach `FlyQuickAllReduce`, so at one algorithm and one codec the three time the same binary to within 0.2% and the champion flips between them for no reason. `QuickAllReduceInt4` only changes two defaults for vLLM, and `FlyDSLQuickAllReduce` adds the policy's schedule choice and a floor on top of the engine. Keeping the engine alone leaves one FlyDSL row per size.
+
+None of this is a default: the tuner skips nothing on its own, and the four names above are the choice this example makes. Another question wants another list — put the communicators back to ask whether a single kernel beats the stock order, or skip something else entirely.
 
 
 ```bash
