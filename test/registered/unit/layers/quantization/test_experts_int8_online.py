@@ -69,8 +69,179 @@ class ExpertsInt8OnlineQuantTest(CustomTestCase):
         config = ExpertsInt8Config({})
         self.assertIn("experts_int8", QUANTIZATION_CHOICES)
         self.assertEqual(config.get_name(), "experts_int8")
+        self.assertEqual(config.get_supported_act_dtypes(), [torch.bfloat16])
         self.assertFalse(config.can_fuse_shared_expert())
         self.assertIsNone(config.get_quant_method(object(), "unused"))
+
+    def test_fp16_rejected_by_model_loader_before_weight_loading(self):
+        from sglang.srt.model_loader import loader as model_loader
+        from sglang.srt.runtime_context import reset_context
+
+        class DummyModel:
+            packed_modules_mapping = {}
+            remap_prefix = None
+
+        reset_context()
+        self.addCleanup(reset_context)
+        config = ExpertsInt8Config({})
+        model_config = SimpleNamespace(quantization="experts_int8", dtype=torch.float16)
+        with (
+            patch.object(model_loader, "_is_npu", False),
+            patch.object(model_loader, "get_device_capability", return_value=(8, 0)),
+            patch.object(
+                model_loader, "get_model_architecture", return_value=(DummyModel, "")
+            ),
+            patch.object(model_loader, "get_quant_config", return_value=config),
+            self.assertRaisesRegex(
+                ValueError,
+                "torch.float16 is not supported for quantization method experts_int8",
+            ),
+        ):
+            model_loader._get_quantization_config(model_config, Mock())
+
+        model_config.dtype = torch.bfloat16
+        with (
+            patch.object(model_loader, "_is_npu", False),
+            patch.object(model_loader, "get_device_capability", return_value=(8, 0)),
+            patch.object(
+                model_loader, "get_model_architecture", return_value=(DummyModel, "")
+            ),
+            patch.object(model_loader, "get_quant_config", return_value=config),
+        ):
+            self.assertIs(
+                model_loader._get_quantization_config(model_config, Mock()), config
+            )
+
+    def _make_real_moe_loader(self, *, use_weight_loader_fused):
+        from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
+        from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
+        from sglang.srt.server_args import ServerArgs
+
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                device="cpu",
+                tp_size=1,
+                ep_size=1,
+                moe_runner_backend="triton",
+            ),
+            role="test",
+            ranks=SpawnRanks(world_rank=0),
+        )
+        with torch.device("cpu"):
+            layer = FusedMoE(
+                num_experts=1,
+                top_k=1,
+                hidden_size=8,
+                intermediate_size=8,
+                layer_id=0,
+                quant_config=ExpertsInt8Config({}),
+                params_dtype=torch.bfloat16,
+                uses_expert_location=False,
+                use_weight_loader_fused=use_weight_loader_fused,
+                prefix="model.layers.0.mlp.experts",
+            )
+        self.assertIsInstance(layer.quant_method, UnquantizedFusedMoEMethod)
+        self.assertTrue(layer.quant_method.online_int8)
+        layer.w13_weight.data.fill_(7.0)
+        layer.w2_weight.data.fill_(7.0)
+        return layer
+
+    @staticmethod
+    def _expert_weight_loader_call(layer, weight_name, dtype, *, fused):
+        if weight_name == "w13_weight":
+            if fused:
+                loaded = torch.arange(16 * 8, dtype=torch.int8).reshape(1, 16, 8)
+                loaded = loaded.to(dtype)
+                return (
+                    layer.w13_weight,
+                    loaded,
+                    "model.layers.0.mlp.experts.w13_weight",
+                    "w13",
+                )
+            loaded = torch.arange(8 * 8, dtype=torch.int8).reshape(8, 8).to(dtype)
+            return (
+                layer.w13_weight,
+                loaded,
+                "model.layers.0.mlp.experts.0.gate_proj.weight",
+                "w1",
+                0,
+            )
+
+        if fused:
+            loaded = torch.arange(8 * 8, dtype=torch.int8).reshape(1, 8, 8).to(dtype)
+            return (
+                layer.w2_weight,
+                loaded,
+                "model.layers.0.mlp.experts.w2_weight",
+                "w2",
+            )
+        loaded = torch.arange(8 * 8, dtype=torch.int8).reshape(8, 8).to(dtype)
+        return (
+            layer.w2_weight,
+            loaded,
+            "model.layers.0.mlp.experts.0.down_proj.weight",
+            "w2",
+            0,
+        )
+
+    def test_non_bf16_checkpoint_rejected_by_real_loader_before_copy(self):
+        for fused in (False, True):
+            for weight_name in ("w13_weight", "w2_weight"):
+                for source_dtype in (torch.int8, torch.float16, torch.float32):
+                    with self.subTest(
+                        fused=fused,
+                        weight_name=weight_name,
+                        source_dtype=source_dtype,
+                    ):
+                        layer = self._make_real_moe_loader(
+                            use_weight_loader_fused=fused
+                        )
+                        param = getattr(layer, weight_name)
+                        before = param.detach().clone()
+                        call = self._expert_weight_loader_call(
+                            layer, weight_name, source_dtype, fused=fused
+                        )
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            "experts_int8 requires BF16 expert weights before "
+                            f"loading; got {source_dtype}",
+                        ):
+                            if fused:
+                                layer.weight_loader_fused(*call)
+                            else:
+                                param.weight_loader(*call)
+                        self.assertEqual(param.dtype, torch.bfloat16)
+                        self.assertTrue(torch.equal(param, before))
+
+    def test_bf16_checkpoint_passes_real_loader(self):
+        for fused in (False, True):
+            for weight_name in ("w13_weight", "w2_weight"):
+                with self.subTest(fused=fused, weight_name=weight_name):
+                    layer = self._make_real_moe_loader(use_weight_loader_fused=fused)
+                    param = getattr(layer, weight_name)
+                    call = self._expert_weight_loader_call(
+                        layer, weight_name, torch.bfloat16, fused=fused
+                    )
+                    loaded = call[1]
+                    if fused:
+                        layer.weight_loader_fused(*call)
+                    else:
+                        param.weight_loader(*call)
+                    self.assertEqual(param.dtype, torch.bfloat16)
+                    if fused:
+                        expected = loaded
+                    elif weight_name == "w13_weight":
+                        expected = loaded
+                        actual = param.data[0, : loaded.shape[0]]
+                    else:
+                        expected = loaded
+                        actual = param.data[0]
+                    if fused:
+                        actual = param.data
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
     def test_linear_and_moe_dispatch(self):
         from sglang.srt.layers.linear import LinearBase

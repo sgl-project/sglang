@@ -143,6 +143,10 @@ class ExpertsInt8Config(W8A8Int8Config):
     def get_name(cls) -> str:
         return "experts_int8"
 
+    @classmethod
+    def get_supported_act_dtypes(cls) -> List[torch.dtype]:
+        return [torch.bfloat16]
+
     def can_fuse_shared_expert(self) -> bool:
         return False
 

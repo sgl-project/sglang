@@ -1581,6 +1581,18 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             and getattr(layer, "w2_weight_scale", None) is not None
         )
 
+    def validate_online_int8_weight_for_load(
+        self, loaded_weight: torch.Tensor, weight_name: str
+    ) -> None:
+        """Check checkpoint dtype before the MoE loader narrows or copies it."""
+        if self.online_int8 and loaded_weight.dtype != torch.bfloat16:
+            raise ValueError(
+                "experts_int8 requires BF16 expert weights before loading; "
+                f"got {loaded_weight.dtype} for {weight_name}. Use a BF16 "
+                "checkpoint; pre-quantized expert weights are not supported "
+                "by experts_int8."
+            )
+
     def _validate_online_int8(self, layer: torch.nn.Module) -> None:
         runner_backend = self.get_moe_runner_backend(layer)
         if not (
