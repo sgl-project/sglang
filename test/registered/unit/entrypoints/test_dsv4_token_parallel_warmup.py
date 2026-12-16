@@ -15,7 +15,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 class _FakeTokenizerManager:
     def __init__(self, chunked_prefill_size, context_len):
         self.server_args = SimpleNamespace(chunked_prefill_size=chunked_prefill_size)
-        self.context_len = context_len
+        self.model_config = SimpleNamespace(context_len=context_len)
         self.prompt_lens = []
 
     async def generate_request(self, req, _request):

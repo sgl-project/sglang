@@ -213,7 +213,7 @@ async def dsv4_token_parallel(
 ):
     chunk = tokenizer_manager.server_args.chunked_prefill_size or 0
     min_rows = envs.SGLANG_DSV4_TOKEN_PARALLEL_MIN_TOKENS.get()
-    context_len = tokenizer_manager.context_len
+    context_len = tokenizer_manager.model_config.context_len
     if chunk <= 0:
         logger.info("dsv4 token-parallel warm-up skipped: chunked prefill is off")
         return
