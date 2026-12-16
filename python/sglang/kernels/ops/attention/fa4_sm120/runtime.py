@@ -1513,6 +1513,7 @@ class Sm120ForwardHost(Sm120ForwardPolicy):
                 None,
                 None,
                 None,
+                int(max_seqlen_q) if max_seqlen_q is not None else 0,
             )
         return out, None
 

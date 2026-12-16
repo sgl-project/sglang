@@ -856,6 +856,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
             qhead_per_kvhead_packgqa=(
                 self.qhead_per_kvhead if const_expr(self.pack_gqa) else 1
             ),
+            num_n_blocks_per_split=self.num_n_blocks_per_split,
         )
         SeqlenInfoCls = partial(
             SeqlenInfoQK.create,
@@ -1921,7 +1922,7 @@ class FlashAttentionForwardSm90(FlashAttentionForwardBase):
                 m_block=m_block,
                 thr_mma=thr_mma_qk,
                 mask_causal=self.is_causal,
-                mask_local=self.is_local,
+                mask_local=self.is_local and self.mask_mod is None,
                 aux_data=aux_data,
                 fastdiv_mods=fastdiv_mods,
             )

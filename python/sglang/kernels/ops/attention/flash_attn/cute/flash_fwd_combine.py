@@ -31,6 +31,7 @@ class FlashAttentionForwardCombine:
         num_threads: int = 256,
         stages: int = 4,
         use_pdl: bool = False,
+        skip_single_split: bool = False,
     ):
         """
         Forward combine kernel for split attention computation.
@@ -55,6 +56,7 @@ class FlashAttentionForwardCombine:
         self.is_even_k = head_dim % k_block_size == 0
         self.stages = stages
         self.use_pdl = use_pdl
+        self.skip_single_split = skip_single_split
 
     @staticmethod
     def can_implement(
@@ -81,6 +83,17 @@ class FlashAttentionForwardCombine:
         if max_splits > 256:
             return False
         if (tile_m * max_splits) % num_threads != 0:
+            return False
+        async_copy_elems = 128 // dtype_partial.width
+        k_block_gmem = (
+            128
+            if k_block_size % 128 == 0
+            else (64 if k_block_size % 64 == 0 else 32)
+        )
+        gmem_threads_per_row = k_block_gmem // async_copy_elems
+        if gmem_threads_per_row <= 0 or num_threads % gmem_threads_per_row != 0:
+            return False
+        if tile_m < num_threads // gmem_threads_per_row:
             return False
         return True
 
@@ -213,6 +226,7 @@ class FlashAttentionForwardCombine:
         num_splits_dynamic_ptr: Optional[cute.Tensor] = None,
         varlen_batch_idx: Optional[cute.Tensor] = None,
         semaphore_to_reset: Optional[cute.Tensor] = None,
+        max_seqlen_q: Int32 = Int32(0),
         # Always keep stream as the last parameter (EnvStream: obtained implicitly via TVM FFI).
         stream: cuda.CUstream = None,
     ):
@@ -314,9 +328,14 @@ class FlashAttentionForwardCombine:
         # Create FastDivmodDivisor objects for efficient division
         seqlen_divmod = FastDivmodDivisor(seqlen)
         head_divmod = FastDivmodDivisor(num_head)
+        grid_seqlen = (
+            seqlen
+            if const_expr(cu_seqlens is None)
+            else (max_seqlen_q if max_seqlen_q > 0 else seqlen)
+        )
 
         grid_dim = (
-            cute.ceil_div(seqlen * num_head, self.tile_m),
+            cute.ceil_div(grid_seqlen * num_head, self.tile_m),
             cute.ceil_div(self.head_dim, self.k_block_size),
             batch_size,
         )
@@ -404,9 +423,16 @@ class FlashAttentionForwardCombine:
                     cute.arch.griddepcontrol_wait()
                 semaphore_to_reset[0] = 0
 
-        # Get number of splits (use maybe_virtual_batch for per-batch-slot splits)
+        # Get number of splits (use maybe_virtual_batch for per-batch-slot splits),
+        # clamped to [0, allocated partial_splits] so fixed-chunk callers never OOB.
         num_splits = (
-            num_splits_dynamic_ptr[maybe_virtual_batch]
+            cutlass.max(
+                Int32(0),
+                cutlass.min(
+                    num_splits_dynamic_ptr[maybe_virtual_batch],
+                    mLSE_partial.shape[1],
+                ),
+            )
             if const_expr(num_splits_dynamic_ptr is not None)
             else mLSE_partial.shape[1]
         )
@@ -424,8 +450,11 @@ class FlashAttentionForwardCombine:
         num_head = mO_partial.shape[3]
         max_idx = seqlen * num_head
 
-        # Early exit for single split if dynamic
-        if (const_expr(num_splits_dynamic_ptr is None) or num_splits > 1) and (
+        # Early exit for single split only when the producer wrote direct output
+        if (
+            const_expr(num_splits_dynamic_ptr is None)
+            or (num_splits != 1 if const_expr(self.skip_single_split) else True)
+        ) and (
             const_expr(not varlen) or m_block * self.tile_m < max_idx
         ):
             # Wait for dependent grids (e.g., the main attention kernel that produces O_partial/LSE_partial)
@@ -470,7 +499,11 @@ class FlashAttentionForwardCombine:
                             )
                         else:
                             tLSEsLSE[None, s, m].fill(-Float32.inf)
-                # Don't need to zero out the rest of the LSEs, as we will not write the output to gmem
+                else:
+                    for s in cutlass.range(
+                        cute.size(tLSEcLSE, mode=[1]), unroll_full=True
+                    ):
+                        tLSEsLSE[None, s, m].fill(-Float32.inf)
             cute.arch.cp_async_commit_group()
 
             # ===============================
@@ -647,12 +680,13 @@ class FlashAttentionForwardCombine:
 
             cute.arch.sync_threads()
 
-            # Get max valid split for this thread
+            # Get max valid split for this thread, bounded by active num_splits
             thr_max_valid_split = sMaxValidSplit[tOcO[0, 0, 0][0]]
             for m in cutlass.range(1, cute.size(tOcO, mode=[1]), unroll_full=True):
                 thr_max_valid_split = max(
                     thr_max_valid_split, sMaxValidSplit[tOcO[0, m, 0][0]]
                 )
+            thr_max_valid_split = cutlass.min(thr_max_valid_split, num_splits - 1)
 
             tOrO_partial = cute.make_rmem_tensor_like(tOsO_partial[None, None, None, 0])
             tOrO = cute.make_rmem_tensor_like(tOrO_partial, Float32)
@@ -727,6 +761,8 @@ class FlashAttentionForwardCombine:
                                 rO[None, m, k],
                                 mO_cur_copy[None, k_idx],
                             )
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def load_O_partial(

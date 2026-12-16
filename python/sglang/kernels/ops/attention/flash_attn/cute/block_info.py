@@ -23,6 +23,7 @@ class BlockInfo:
     window_size_right: Optional[Int32] = None
     qhead_per_kvhead_packgqa: cutlass.Constexpr[int] = 1
     batch_invariant: cutlass.Constexpr[bool] = False
+    num_n_blocks_per_split: cutlass.Constexpr[Optional[int]] = None
 
     @cute.jit
     def get_n_idx_left_right(
@@ -87,13 +88,26 @@ class BlockInfo:
             n_idx_left = n_idx - self.window_size_left
             n_block_min = cutlass.max(n_idx_left // tile_n, 0)
         if cutlass.const_expr(self.is_split_kv and not absolute):
-            num_n_blocks_per_split = (
-                Int32(0)
-                if n_block_max <= n_block_min
-                else (n_block_max - n_block_min + num_splits - 1) // num_splits
-            )
-            n_block_min = n_block_min + split_idx * num_n_blocks_per_split
-            n_block_max = cutlass.min(n_block_min + num_n_blocks_per_split, n_block_max)
+            if cutlass.const_expr(self.num_n_blocks_per_split is not None):
+                if split_idx >= num_splits:
+                    n_block_max = n_block_min
+                else:
+                    n_block_min = n_block_min + split_idx * self.num_n_blocks_per_split
+                    if split_idx < num_splits - 1:
+                        n_block_max = cutlass.min(
+                            n_block_min + self.num_n_blocks_per_split, n_block_max
+                        )
+            else:
+                if split_idx >= num_splits:
+                    n_block_max = n_block_min
+                else:
+                    total_n = cutlass.max(n_block_max - n_block_min, Int32(0))
+                    base = total_n // num_splits
+                    rem = total_n - base * num_splits
+                    start_off = split_idx * base + cutlass.min(split_idx, rem)
+                    span = base + (Int32(1) if split_idx < rem else Int32(0))
+                    n_block_min = n_block_min + start_off
+                    n_block_max = n_block_min + span
         return n_block_min, n_block_max
 
     @cute.jit

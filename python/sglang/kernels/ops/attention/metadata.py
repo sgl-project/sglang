@@ -71,6 +71,251 @@ def prepare_tree_spec_metadata(
 
 
 @triton.jit
+def _prepare_static_suffix_spec_metadata_kernel(
+    req_to_token,
+    req_indices,
+    seq_lens,
+    static_suffix_mask,
+    page_table,
+    cache_seqlens,
+    req_stride_0,
+    req_stride_1,
+    req_idx_stride,
+    seq_len_stride,
+    mask_stride,
+    mask_col_stride,
+    table_stride_0,
+    table_stride_1,
+    cache_len_stride,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    batch, token = row // WIDTH, row % WIDTH
+    cols = tl.arange(0, BLOCK)
+    seq_len = tl.load(seq_lens + batch * seq_len_stride).to(tl.int64)
+    req = tl.load(req_indices + batch * req_idx_stride).to(tl.int64)
+    valid = tl.load(
+        static_suffix_mask + token * mask_stride + cols * mask_col_stride,
+        cols < WIDTH,
+        0,
+    ).to(tl.int32)
+    rank = tl.cumsum(valid)
+    count = tl.sum(valid, 0)
+    destination = tl.where(valid != 0, rank - 1, count + cols - rank)
+    slots = tl.load(
+        req_to_token + req * req_stride_0 + (seq_len + cols) * req_stride_1,
+        cols < WIDTH,
+        0,
+    )
+    tl.store(
+        page_table + row * table_stride_0 + destination * table_stride_1,
+        slots,
+        cols < WIDTH,
+    )
+    tl.store(cache_seqlens + row * cache_len_stride, count)
+
+
+def prepare_static_suffix_spec_metadata(
+    req_to_token: torch.Tensor,
+    req_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    static_suffix_mask: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+):
+    """Build per-query suffix slots and lengths from a static [W, W] mask."""
+    width = page_table.shape[1]
+    assert static_suffix_mask.ndim == 2 and static_suffix_mask.shape == (width, width)
+    if page_table.shape[0] == 0 or width == 0:
+        return
+    _prepare_static_suffix_spec_metadata_kernel[(page_table.shape[0],)](
+        req_to_token,
+        req_indices,
+        seq_lens,
+        static_suffix_mask,
+        page_table,
+        cache_seqlens,
+        req_to_token.stride(0),
+        req_to_token.stride(1),
+        req_indices.stride(0),
+        seq_lens.stride(0),
+        static_suffix_mask.stride(0),
+        static_suffix_mask.stride(1),
+        page_table.stride(0),
+        page_table.stride(1),
+        cache_seqlens.stride(0),
+        WIDTH=width,
+        BLOCK=triton.next_power_of_2(width),
+        num_warps=4,
+    )
+
+
+@triton.jit
+def _prepare_tidar_swa_spec_page_table_kernel(
+    dst_ptr,
+    dst_seqlens_ptr,
+    src_prefix_ptr,
+    src_suffix_ptr,
+    prefix_lens_ptr,
+    suffix_lens_ptr,
+    pos_offsets_ptr,
+    suffix_key_pos_ptr,
+    dst_stride_m,
+    dst_stride_n,
+    dst_seqlens_stride,
+    prefix_stride_m,
+    prefix_stride_n,
+    suffix_stride_m,
+    suffix_stride_n,
+    prefix_lens_stride,
+    suffix_lens_stride,
+    pos_offsets_stride,
+    suffix_key_pos_stride_0,
+    suffix_key_pos_stride_1,
+    sliding_window_size,
+    DST_WIDTH: tl.constexpr,
+    LEN_PREFIX: tl.constexpr,
+    LEN_SUFFIX: tl.constexpr,
+    WIDTH_Q: tl.constexpr,
+    HAS_SUFFIX_KEY_POS: tl.constexpr,
+    SUFFIX_BLOCK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    batch = row // WIDTH_Q
+    token = row % WIDTH_Q
+
+    prefix_len = tl.load(prefix_lens_ptr + batch * prefix_lens_stride).to(tl.int32)
+    suffix_len = tl.load(suffix_lens_ptr + row * suffix_lens_stride).to(tl.int32)
+    pos_off = tl.load(pos_offsets_ptr + token * pos_offsets_stride).to(tl.int32)
+    query_pos = prefix_len + pos_off
+    raw_win_start = tl.maximum(0, query_pos - sliding_window_size)
+    win_start = tl.minimum(raw_win_start, prefix_len)
+    kept_prefix = prefix_len - win_start
+
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    p_col = win_start + offs_n
+    p_mask = (offs_n < kept_prefix) & (offs_n < DST_WIDTH) & (p_col < LEN_PREFIX)
+    p_val = tl.load(
+        src_prefix_ptr + batch * prefix_stride_m + p_col * prefix_stride_n,
+        mask=p_mask,
+        other=0,
+    )
+    tl.store(
+        dst_ptr + row * dst_stride_m + offs_n * dst_stride_n,
+        p_val,
+        mask=p_mask,
+    )
+
+    if pid_n == 0:
+        s_cols = tl.arange(0, SUFFIX_BLOCK)
+        s_valid = (s_cols < suffix_len) & (s_cols < LEN_SUFFIX)
+        if HAS_SUFFIX_KEY_POS:
+            s_key_off = tl.load(
+                suffix_key_pos_ptr
+                + token * suffix_key_pos_stride_0
+                + s_cols * suffix_key_pos_stride_1,
+                mask=s_valid,
+                other=-1,
+            ).to(tl.int32)
+        else:
+            s_key_off = tl.load(
+                pos_offsets_ptr + s_cols * pos_offsets_stride,
+                mask=s_valid & (s_cols < WIDTH_Q),
+                other=-1,
+            ).to(tl.int32)
+        s_key_abs = prefix_len + s_key_off
+        s_keep = (
+            s_valid
+            & (s_key_abs >= raw_win_start)
+            & (s_key_abs <= (query_pos + sliding_window_size))
+        )
+        s_rank = tl.cumsum(s_keep.to(tl.int32), axis=0) - 1
+        kept_suffix = tl.sum(s_keep.to(tl.int32), axis=0)
+        tl.store(
+            dst_seqlens_ptr + row * dst_seqlens_stride,
+            tl.minimum(kept_prefix + kept_suffix, DST_WIDTH),
+        )
+
+        s_val = tl.load(
+            src_suffix_ptr + row * suffix_stride_m + s_cols * suffix_stride_n,
+            mask=s_keep,
+            other=0,
+        )
+        dst_col = kept_prefix + s_rank
+        tl.store(
+            dst_ptr + row * dst_stride_m + dst_col * dst_stride_n,
+            s_val,
+            mask=s_keep & (dst_col < DST_WIDTH),
+        )
+
+
+def prepare_tidar_swa_spec_page_table_triton(
+    page_table_dst: torch.Tensor,
+    cache_seqlens_dst: torch.Tensor,
+    page_table_prefix: torch.Tensor,
+    page_table_suffix: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    suffix_lens: torch.Tensor,
+    pos_offsets: torch.Tensor,
+    sliding_window_size: int,
+    suffix_key_pos_offsets: Optional[torch.Tensor] = None,
+):
+    """Pack bounded per-query SWA prefix window and visible suffix slots.
+
+    Pass ``suffix_key_pos_offsets`` in compacted suffix column order whenever a
+    branching mask compacts non-prefix key positions. Omitting it assumes each
+    compacted column ``c`` corresponds sequentially to ``pos_offsets[c]``.
+    """
+    bs_expand = suffix_lens.numel()
+    width_q = pos_offsets.numel()
+    assert bs_expand == prefix_lens.numel() * width_q
+    if bs_expand == 0 or width_q == 0:
+        return
+    has_suffix_key_pos = suffix_key_pos_offsets is not None
+    key_pos_arg = suffix_key_pos_offsets if has_suffix_key_pos else pos_offsets
+    key_pos_stride_0 = suffix_key_pos_offsets.stride(0) if has_suffix_key_pos else 0
+    key_pos_stride_1 = suffix_key_pos_offsets.stride(1) if has_suffix_key_pos else 0
+    len_suffix = page_table_suffix.shape[1]
+    suffix_block = max(1, triton.next_power_of_2(max(1, len_suffix)))
+    block_n = 256
+    grid = (bs_expand, max(1, triton.cdiv(page_table_dst.shape[1], block_n)))
+    _prepare_tidar_swa_spec_page_table_kernel[grid](
+        page_table_dst,
+        cache_seqlens_dst,
+        page_table_prefix,
+        page_table_suffix,
+        prefix_lens,
+        suffix_lens,
+        pos_offsets,
+        key_pos_arg,
+        page_table_dst.stride(0),
+        page_table_dst.stride(1),
+        cache_seqlens_dst.stride(0),
+        page_table_prefix.stride(0),
+        page_table_prefix.stride(1),
+        page_table_suffix.stride(0),
+        page_table_suffix.stride(1),
+        prefix_lens.stride(0),
+        suffix_lens.stride(0),
+        pos_offsets.stride(0),
+        key_pos_stride_0,
+        key_pos_stride_1,
+        int(sliding_window_size),
+        DST_WIDTH=page_table_dst.shape[1],
+        LEN_PREFIX=page_table_prefix.shape[1],
+        LEN_SUFFIX=len_suffix,
+        WIDTH_Q=width_q,
+        HAS_SUFFIX_KEY_POS=has_suffix_key_pos,
+        SUFFIX_BLOCK=suffix_block,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+
+
+@triton.jit
 def get_num_kv_splits_triton(
     num_kv_splits_ptr,
     seq_lens_ptr,
