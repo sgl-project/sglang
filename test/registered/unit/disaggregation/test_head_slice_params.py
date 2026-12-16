@@ -239,10 +239,10 @@ class TestPageRowHeadSlice(CustomTestCase):
                 kv=kv_args.kv_data_ptrs,
                 peer_kv=[dst.ctypes.data],
                 layout=peer_layout(
-                    dst_kv_item_lens=[dst_row],
-                    dst_kv_layer_ids=[0],
-                    dst_tp_rank=dst_rank,
-                    dst_attn_tp_size=dst_tp,
+                    kv_item_lens=[dst_row],
+                    kv_layer_ids=[0],
+                    tp_rank=dst_rank,
+                    attn_tp_size=dst_tp,
                 ),
             )
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:

@@ -8,8 +8,10 @@ from sglang.srt.disaggregation.mooncake.transport import MooncakeRemoteBuffers
 
 
 class MooncakePeer(Peer, frozen=True, eq=False):
-    """A Mooncake decode registration; `name` is its mooncake session id."""
+    """A Mooncake decode registration."""
 
+    # The decode's Mooncake session id; legacy room messages name the decode by it.
+    session_id: str
     remote: MooncakeRemoteBuffers
     keys: BufferKeys
     # Registration cleared the state strides; skip the per-transfer check.

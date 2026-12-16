@@ -157,7 +157,7 @@ class TestSendKvcache(CustomTestCase):
 
     def _manager(self, *, custom_mem_pool=False):
         peer = SimpleNamespace(
-            name="sess",
+            session_id="sess",
             keys=SimpleNamespace(kv=["peer-0", "peer-1"]),
             layout=peer_layout(),
         )

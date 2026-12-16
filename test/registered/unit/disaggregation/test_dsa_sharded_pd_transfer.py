@@ -70,11 +70,9 @@ def _manager(rank, size, sources, destinations):
         return 0
 
     layout = peer_layout(
-        dst_state_item_lens=[
-            [_INDEX_PAGE_BYTES if len(x) else 0 for x in destinations]
-        ],
-        dst_state_dim_per_tensor=[[]],
-        dst_state_layer_ids=[[]],
+        state_item_lens=[[_INDEX_PAGE_BYTES if len(x) else 0 for x in destinations]],
+        state_dim_per_tensor=[[]],
+        state_layer_ids=[[]],
     )
     peers = attach_mooncake_transport(
         mgr,

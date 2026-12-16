@@ -226,21 +226,22 @@ def engine_writes(fn):
 def peer_layout(**fields) -> PeerLayout:
     """A decode's PeerLayout: an empty TP1 layout with `fields` overriding it."""
     empty = dict(
-        dst_tp_rank=0,
-        dst_attn_tp_size=1,
-        dst_kv_item_len=0,
-        dst_state_item_lens=[],
-        dst_state_dim_per_tensor=[],
-        dst_kv_layer_ids=[],
-        dst_state_layer_ids=[],
+        tp_rank=0,
+        attn_tp_size=1,
+        kv_item_len=0,
+        state_item_lens=[],
+        state_dim_per_tensor=[],
+        kv_layer_ids=[],
+        state_layer_ids=[],
     )
     return PeerLayout(**{**empty, **fields})
 
 
 def mooncake_peer(
     transport,
-    name,
+    session_id,
     *,
+    addr=("127.0.0.1", 1234),
     kv=(),
     aux=(),
     state=(),
@@ -252,17 +253,18 @@ def mooncake_peer(
     at the given base addresses."""
     ptrs = (list(kv), list(aux), [list(s) for s in state])
     keys = BufferKeys.for_buffers(*ptrs)
-    import_keys = keys.flat()
+    export_keys = keys.flat()
     bases = [ptr for _, ptr in keys.pair(*ptrs)]
     if staging:
-        import_keys.append(PEER_STAGING_KEY)
+        export_keys.append(PEER_STAGING_KEY)
         bases.append(staging)
     return MooncakePeer(
-        name=name,
+        addr=addr,
+        session_id=session_id,
         remote=transport.import_buffers(
-            MooncakeExport(session_id=name, bases=bases), import_keys
+            MooncakeExport(session_id=session_id, bases=bases), export_keys
         ),
-        rejection=None,
+        layout_rejection=None,
         layout=layout if layout is not None else peer_layout(),
         dcp_token_item_lens=dcp_token_item_lens,
         keys=keys,

@@ -1241,7 +1241,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
             infos = {}
             for layers in peer_layers:
                 peer = Mock()
-                peer.layout.dst_kv_layer_ids = layers
+                peer.layout.kv_layer_ids = layers
                 peer.keys.kv = [0] * (
                     2 * len(layers) if num_dst_ptrs is None else num_dst_ptrs
                 )

@@ -6,7 +6,7 @@ Peer and plans transfers from its PeerLayout; the Transport sees only `remote`.
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import msgspec
 
@@ -18,22 +18,22 @@ class PeerLayout(msgspec.Struct, frozen=True):
     buffer geometry, never addresses. Lists are parallel to the decode's
     buffers of each kind; state lists are parallel to its state_types."""
 
-    dst_tp_rank: int
-    dst_attn_tp_size: int
-    dst_kv_item_len: int
-    dst_state_item_lens: List[List[int]]
-    dst_state_dim_per_tensor: List[List[int]]
-    dst_kv_layer_ids: List[int]
-    dst_state_layer_ids: List[List[int]]
-    dst_dcp_size: int = 1
-    dst_dcp_rank: int = 0
-    dst_draft_rows_dcp_collapsed: bool = False
-    dst_kv_item_lens: List[int] = []
-    dst_aux_item_lens: Optional[List[int]] = None
+    tp_rank: int
+    attn_tp_size: int
+    kv_item_len: int
+    state_item_lens: List[List[int]]
+    state_dim_per_tensor: List[List[int]]
+    kv_layer_ids: List[int]
+    state_layer_ids: List[List[int]]
+    dcp_size: int = 1
+    dcp_rank: int = 0
+    draft_rows_dcp_collapsed: bool = False
+    kv_item_lens: List[int] = []
+    aux_item_lens: Optional[List[int]] = None
     # Zero when the decode has no staging ring.
     staging_total_size: int = 0
     # Staging slots stay [all K, all V] after draft buffers alter the KV order;
-    # older peers leave this empty and callers fall back to dst_kv_layer_ids.
+    # older peers leave this empty and callers fall back to kv_layer_ids.
     staging_slot_layer_ids: List[int] = []
     # The receiver's registered draft-entry count. None when the peer predates
     # the field; a PP>1 sender stage without a draft runner cannot derive the
@@ -41,7 +41,7 @@ class PeerLayout(msgspec.Struct, frozen=True):
     num_draft_entries: Optional[int] = None
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
-    dst_needs_full_draft_kv: bool = True
+    needs_full_draft_kv: bool = True
 
 
 class Peer(msgspec.Struct, frozen=True, eq=False):
@@ -52,12 +52,13 @@ class Peer(msgspec.Struct, frozen=True, eq=False):
     send paths read from the registration.
     """
 
-    # The name the decode's room messages carry; resolved to the Peer on arrival.
-    name: str
+    # The decode rank's reply (host, port), from its REGISTER.
+    addr: Tuple[str, int]
     # The import result; the only part passed to the Transport.
     remote: RemoteBuffers
-    # Layout-check result; only a re-registration lifts it.
-    rejection: Optional[str]
+    # Why the layout check rejected this registration; only a re-registration
+    # lifts it.
+    layout_rejection: Optional[str]
     layout: PeerLayout
     # Per-entry token widths when the decode's DCP layout needs a relayout.
     dcp_token_item_lens: Optional[List[int]]

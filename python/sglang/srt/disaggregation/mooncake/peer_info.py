@@ -4,7 +4,7 @@ produce and consume these; handlers never see frames."""
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import msgspec
 import numpy as np
@@ -48,7 +48,11 @@ class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
     layout: PeerLayout
 
     @property
-    def name(self) -> str:
+    def addr(self) -> Tuple[str, int]:
+        return (self.endpoint, self.dst_port)
+
+    @property
+    def session_id(self) -> str:
         return self.export.session_id
 
     @property
@@ -56,5 +60,7 @@ class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
         return self.layout.staging_total_size > 0
 
     @property
-    def import_keys(self) -> List[MooncakeBufferKey]:
+    def export_keys(self) -> List[MooncakeBufferKey]:
+        """One key per export base, in the export's order: KV, aux, each state
+        type's, then the staging ring when the decode has one."""
         return self.keys.flat() + ([PEER_STAGING_KEY] if self.has_staging else [])

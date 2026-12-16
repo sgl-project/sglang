@@ -152,7 +152,7 @@ class TestAscendHybridLayerSplitSend(CustomTestCase):
             kv=conn.kv_args.kv_data_ptrs,
             peer_kv=dst_ptrs,
             sessions=("decode",),
-            layout=peer_layout(dst_kv_layer_ids=[3, 7, 11, 15, 19] * 2),
+            layout=peer_layout(kv_layer_ids=[3, 7, 11, 15, 19] * 2),
         )
         with (
             patch(

@@ -65,8 +65,8 @@ class TestNpuIndependentIndexerState(CustomTestCase):
             peer_state=dst_state_ptrs,
             sessions=("decode",),
             layout=peer_layout(
-                dst_state_item_lens=[[32768] * 4 + [512] * 4],
-                dst_state_layer_ids=[[0, 1, 2, 3] * 2],
+                state_item_lens=[[32768] * 4 + [512] * 4],
+                state_layer_ids=[[0, 1, 2, 3] * 2],
             ),
             # Only its presence matters here: it marks a DCP-relayout peer.
             dcp_token_item_lens=[1] if relayout else None,
@@ -149,13 +149,11 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                     keys=BufferKeys.for_buffers(dst_kv_ptrs, [], []),
                     export=MooncakeExport(session_id="decode", bases=dst_kv_ptrs),
                     layout=peer_layout(
-                        dst_dcp_size=2,
-                        dst_dcp_rank=0,
-                        dst_kv_layer_ids=(
-                            [0, 1, 2, 3] * 2 + [7, 7] if layer_ids else []
-                        ),
-                        dst_kv_item_len=32,
-                        dst_kv_item_lens=[32] * 4 + [16] * 4 + [64, 32],
+                        dcp_size=2,
+                        dcp_rank=0,
+                        kv_layer_ids=([0, 1, 2, 3] * 2 + [7, 7] if layer_ids else []),
+                        kv_item_len=32,
+                        kv_item_lens=[32] * 4 + [16] * 4 + [64, 32],
                     ),
                 )
                 peer = self._import(mgr, registration, is_npu)

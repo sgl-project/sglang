@@ -122,9 +122,9 @@ class AscendKVManager(MooncakeKVManager):
         dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None,
     ):
         layout = peer.layout
-        dst_layer_ids = layout.dst_kv_layer_ids
-        dst_kv_item_len = layout.dst_kv_item_len
-        dst_attn_tp_size = layout.dst_attn_tp_size
+        dst_layer_ids = layout.kv_layer_ids
+        dst_kv_item_len = layout.kv_item_len
+        dst_attn_tp_size = layout.attn_tp_size
         if dst_device_kv_indices is not None:
             raise NotImplementedError(
                 "Ascend PD transfer does not support HiSparse "

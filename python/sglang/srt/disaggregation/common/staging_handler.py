@@ -832,7 +832,7 @@ class PrefillStagingStrategy:
         except Exception as e:
             raise RuntimeError(
                 f"[Staging] KV transfer via staging buffer failed: {e}. "
-                f"session={peer.name}"
+                f"decode={peer.addr}"
             ) from e
 
 

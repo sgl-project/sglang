@@ -60,34 +60,34 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         raise ValueError(
             f"REGISTER has a negative staging size: {layout.staging_total_size}"
         )
-    if len(info.export.bases) != len(info.import_keys):
+    if len(info.export.bases) != len(info.export_keys):
         raise ValueError(
             f"REGISTER exports {len(info.export.bases)} buffers, "
-            f"its keys say {len(info.import_keys)}"
+            f"its keys say {len(info.export_keys)}"
         )
     register = WireRegister(
         host=info.endpoint,
         port=info.dst_port,
         export=0,
-        tp_rank=layout.dst_tp_rank,
-        attn_tp_size=layout.dst_attn_tp_size,
-        kv_item_len=layout.dst_kv_item_len,
+        tp_rank=layout.tp_rank,
+        attn_tp_size=layout.attn_tp_size,
+        kv_item_len=layout.kv_item_len,
         num_kv_buffers=len(info.keys.kv),
         num_aux_buffers=len(info.keys.aux),
         num_state_buffers=[len(keys) for keys in info.keys.state],
-        kv_item_lens=list(layout.dst_kv_item_lens),
+        kv_item_lens=list(layout.kv_item_lens),
         aux_item_lens=(
-            None if layout.dst_aux_item_lens is None else list(layout.dst_aux_item_lens)
+            None if layout.aux_item_lens is None else list(layout.aux_item_lens)
         ),
-        state_item_lens=[list(lens) for lens in layout.dst_state_item_lens],
-        state_dim_per_tensor=[list(dims) for dims in layout.dst_state_dim_per_tensor],
-        kv_layer_ids=list(layout.dst_kv_layer_ids),
-        state_layer_ids=[list(ids) for ids in layout.dst_state_layer_ids],
-        dcp_size=layout.dst_dcp_size,
-        dcp_rank=layout.dst_dcp_rank,
-        draft_rows_dcp_collapsed=layout.dst_draft_rows_dcp_collapsed,
+        state_item_lens=[list(lens) for lens in layout.state_item_lens],
+        state_dim_per_tensor=[list(dims) for dims in layout.state_dim_per_tensor],
+        kv_layer_ids=list(layout.kv_layer_ids),
+        state_layer_ids=[list(ids) for ids in layout.state_layer_ids],
+        dcp_size=layout.dcp_size,
+        dcp_rank=layout.dcp_rank,
+        draft_rows_dcp_collapsed=layout.draft_rows_dcp_collapsed,
         num_draft_entries=layout.num_draft_entries,
-        needs_full_draft_kv=layout.dst_needs_full_draft_kv,
+        needs_full_draft_kv=layout.needs_full_draft_kv,
         staging_total_size=layout.staging_total_size,
         staging_slot_layer_ids=layout.staging_slot_layer_ids,
     )
@@ -106,25 +106,23 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         keys=BufferKeys.for_buffers(bases.kv, bases.aux, bases.state),
         export=export,
         layout=PeerLayout(
-            dst_aux_item_lens=(
+            aux_item_lens=(
                 None if register.aux_item_lens is None else list(register.aux_item_lens)
             ),
-            dst_tp_rank=register.tp_rank,
-            dst_attn_tp_size=register.attn_tp_size,
-            dst_kv_item_len=register.kv_item_len,
-            dst_state_item_lens=[list(lens) for lens in register.state_item_lens],
-            dst_state_dim_per_tensor=[
-                list(dims) for dims in register.state_dim_per_tensor
-            ],
-            dst_kv_layer_ids=list(register.kv_layer_ids),
-            dst_state_layer_ids=[list(ids) for ids in register.state_layer_ids],
+            tp_rank=register.tp_rank,
+            attn_tp_size=register.attn_tp_size,
+            kv_item_len=register.kv_item_len,
+            state_item_lens=[list(lens) for lens in register.state_item_lens],
+            state_dim_per_tensor=[list(dims) for dims in register.state_dim_per_tensor],
+            kv_layer_ids=list(register.kv_layer_ids),
+            state_layer_ids=[list(ids) for ids in register.state_layer_ids],
             staging_total_size=register.staging_total_size,
-            dst_dcp_size=register.dcp_size,
-            dst_dcp_rank=register.dcp_rank,
-            dst_kv_item_lens=list(register.kv_item_lens),
-            dst_draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
+            dcp_size=register.dcp_size,
+            dcp_rank=register.dcp_rank,
+            kv_item_lens=list(register.kv_item_lens),
+            draft_rows_dcp_collapsed=register.draft_rows_dcp_collapsed,
             num_draft_entries=register.num_draft_entries,
-            dst_needs_full_draft_kv=register.needs_full_draft_kv,
+            needs_full_draft_kv=register.needs_full_draft_kv,
             staging_slot_layer_ids=register.staging_slot_layer_ids,
         ),
     )

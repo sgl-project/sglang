@@ -467,18 +467,29 @@ class TestReceiverControlMessages(CustomTestCase):
                     continue
                 if backend == "nixl":
                     info = nixl_legacy.parse_register(frames[1:])
+                    reported = (
+                        info.dst_aux_item_lens,
+                        info.dst_kv_item_lens,
+                        info.dst_state_item_lens,
+                        info.dst_draft_rows_dcp_collapsed,
+                    )
                 else:
                     info = mooncake_legacy.parse_register(frames).layout
-                self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
-                self.assertEqual(info.dst_kv_item_lens, [16])
-                self.assertEqual(info.dst_state_item_lens, [[32]])
-                self.assertTrue(info.dst_draft_rows_dcp_collapsed)
+                    reported = (
+                        info.aux_item_lens,
+                        info.kv_item_lens,
+                        info.state_item_lens,
+                        info.draft_rows_dcp_collapsed,
+                    )
+                self.assertEqual(
+                    reported, ([64] if exchange else None, [16], [[32]], True)
+                )
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
                     legacy_info = mooncake_legacy.parse_register(frames[:-2]).layout
                     self.assertIsNone(legacy_info.num_draft_entries)
-                    self.assertEqual(legacy_info.dst_kv_item_lens, [16])
+                    self.assertEqual(legacy_info.kv_item_lens, [16])
                     with_draft = mooncake_legacy.parse_register(
                         frames[:-2] + [b"1"]
                     ).layout

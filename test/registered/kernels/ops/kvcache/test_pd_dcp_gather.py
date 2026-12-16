@@ -150,15 +150,15 @@ class TestPdDcpGather(CustomTestCase):
                     staging=[pack.get_ptr()],
                     peer_kv=[x.data_ptr() for x in destinations],
                     layout=peer_layout(
-                        dst_dcp_size=4,
-                        dst_dcp_rank=rank,
-                        dst_kv_layer_ids=layers,
-                        dst_kv_item_lens=[
+                        dcp_size=4,
+                        dcp_rank=rank,
+                        kv_layer_ids=layers,
+                        kv_item_lens=[
                             page * w * (4 if e >= 4 else 1)
                             for e, w in enumerate(widths)
                         ],
-                        dst_tp_rank=rank,
-                        dst_attn_tp_size=4,
+                        tp_rank=rank,
+                        attn_tp_size=4,
                     ),
                     dcp_token_item_lens=[x.shape[1] for x in sources],
                 )

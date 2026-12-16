@@ -318,9 +318,9 @@ class TestMiniMaxStateTransfer(CustomTestCase):
                         peer_state=[[dst.ctypes.data]],
                         sessions=("cpu",),
                         layout=peer_layout(
-                            dst_state_item_lens=[[dst.itemsize]],
-                            dst_state_dim_per_tensor=[[]],
-                            dst_state_layer_ids=[[]],
+                            state_item_lens=[[dst.itemsize]],
+                            state_dim_per_tensor=[[]],
+                            state_layer_ids=[[]],
                         ),
                     )
                     manager.pp_size = manager.attn_tp_size = 1
@@ -398,9 +398,9 @@ class TestMiniMaxStateTransfer(CustomTestCase):
                     src_ids,
                     dst_layers,
                     peer_layout(
-                        dst_state_item_lens=[[dst_layers[0].itemsize] * len(dst_ids)],
-                        dst_state_dim_per_tensor=[[]],
-                        dst_state_layer_ids=[dst_ids],
+                        state_item_lens=[[dst_layers[0].itemsize] * len(dst_ids)],
+                        state_dim_per_tensor=[[]],
+                        state_layer_ids=[dst_ids],
                     ),
                 )
                 ret = manager.maybe_send_extra(
@@ -428,9 +428,9 @@ class TestMiniMaxStateTransfer(CustomTestCase):
             [2, 3],
             dst_layers,
             peer_layout(
-                dst_state_item_lens=[[4] * 4],
-                dst_state_dim_per_tensor=[[]],
-                dst_state_layer_ids=[[]],
+                state_item_lens=[[4] * 4],
+                state_dim_per_tensor=[[]],
+                state_layer_ids=[[]],
             ),
         )
         with self.assertRaisesRegex(RuntimeError, "Layer metadata"):
@@ -552,17 +552,17 @@ class TestDcpDraftHeadTransfer(unittest.TestCase):
                     kv=[10000, 100000, 200000],
                     peer_kv=[1000000, 2000000, 3000000, 4000000],
                     layout=peer_layout(
-                        dst_dcp_size=dst_tp,
-                        dst_dcp_rank=dst_rank,
-                        dst_kv_layer_ids=[3, 47, 93, 93],
-                        dst_kv_item_lens=[
+                        dcp_size=dst_tp,
+                        dcp_rank=dst_rank,
+                        kv_layer_ids=[3, 47, 93, 93],
+                        kv_item_lens=[
                             page_size * 8,
                             page_size * 8,
                             page_size * dst_tp * dst_width,
                             page_size * dst_tp * dst_width,
                         ],
-                        dst_tp_rank=dst_rank,
-                        dst_attn_tp_size=dst_tp,
+                        tp_rank=dst_rank,
+                        attn_tp_size=dst_tp,
                     ),
                     dcp_token_item_lens=[8, src_width, src_width],
                 )
@@ -668,9 +668,9 @@ class TestDcpCollapsedDraftPack(CustomTestCase):
             staging=[500000],
             peer_kv=[1000000, 2000000],
             layout=peer_layout(
-                dst_dcp_size=dcp,
-                dst_dcp_rank=1,
-                dst_draft_rows_dcp_collapsed=True,
+                dcp_size=dcp,
+                dcp_rank=1,
+                draft_rows_dcp_collapsed=True,
             ),
             dcp_token_item_lens=[width, width],
         )
@@ -777,9 +777,9 @@ class TestDcpDsaIndexKTransfer(unittest.TestCase):
                     peer_kv=[1000000],
                     peer_state=[[5000000, 6000000]],
                     layout=peer_layout(
-                        dst_state_item_lens=[[page_bytes, page_bytes]],
-                        dst_dcp_size=dcp,
-                        dst_dcp_rank=dst_rank,
+                        state_item_lens=[[page_bytes, page_bytes]],
+                        dcp_size=dcp,
+                        dcp_rank=dst_rank,
                     ),
                     dcp_token_item_lens=[8],
                 )["session"]
@@ -870,7 +870,7 @@ class TestDcpPackLifetime(CustomTestCase):
             kv=[1000, 2000],
             staging=[1000],
             peer_kv=[5000, 6000],
-            layout=peer_layout(dst_dcp_size=2, dst_dcp_rank=0),
+            layout=peer_layout(dcp_size=2, dcp_rank=0),
             dcp_token_item_lens=[1, 1],
         )
         with (
@@ -977,10 +977,10 @@ class TestMooncakeEarlySend(CustomTestCase):
             sessions=("peer",),
             dcp_token_item_lens=[16] if dcp else None,
             layout=peer_layout(
-                dst_dcp_size=2 if dcp else 1,
-                dst_kv_layer_ids=[0],
-                dst_kv_item_len=16,
-                dst_aux_item_lens=[16],
+                dcp_size=2 if dcp else 1,
+                kv_layer_ids=[0],
+                kv_item_len=16,
+                aux_item_lens=[16],
             ),
         )
         manager.transfer_infos = {room: {peers["peer"]: req} for room in rooms}

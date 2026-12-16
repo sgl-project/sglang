@@ -96,30 +96,28 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         _LEGACY_REGISTER_ROOM,
         info.endpoint.encode("ascii"),
         _ascii(info.dst_port),
-        info.name.encode("ascii"),
+        info.session_id.encode("ascii"),
         _pack_u64s(kv),
         _pack_u64s(aux),
         # Always sent, empty unless the decode exchanges aux item lengths.
-        b""
-        if layout.dst_aux_item_lens is None
-        else _pack_u64s(layout.dst_aux_item_lens),
+        b"" if layout.aux_item_lens is None else _pack_u64s(layout.aux_item_lens),
         pack_int_lists(state, "Q"),
-        _ascii(layout.dst_tp_rank),
-        _ascii(layout.dst_attn_tp_size),
-        _ascii(layout.dst_kv_item_len),
-        pack_int_lists(layout.dst_state_item_lens, "I"),
-        pack_int_lists(layout.dst_state_dim_per_tensor, "I"),
-        struct.pack(f"{len(layout.dst_kv_layer_ids)}I", *layout.dst_kv_layer_ids),
-        pack_int_lists(layout.dst_state_layer_ids, "I"),
+        _ascii(layout.tp_rank),
+        _ascii(layout.attn_tp_size),
+        _ascii(layout.kv_item_len),
+        pack_int_lists(layout.state_item_lens, "I"),
+        pack_int_lists(layout.state_dim_per_tensor, "I"),
+        struct.pack(f"{len(layout.kv_layer_ids)}I", *layout.kv_layer_ids),
+        pack_int_lists(layout.state_layer_ids, "I"),
         struct.pack("Q", info.export.bases[-1]) if staging else b"",
         _ascii(layout.staging_total_size) if staging else b"",
-        _ascii(layout.dst_dcp_size),
-        _ascii(layout.dst_dcp_rank),
+        _ascii(layout.dcp_size),
+        _ascii(layout.dcp_rank),
         _pack_u64s(layout.staging_slot_layer_ids),
-        _pack_u64s(layout.dst_kv_item_lens),
-        b"1" if layout.dst_draft_rows_dcp_collapsed else b"0",
+        _pack_u64s(layout.kv_item_lens),
+        b"1" if layout.draft_rows_dcp_collapsed else b"0",
         b"" if layout.num_draft_entries is None else _ascii(layout.num_draft_entries),
-        b"1" if layout.dst_needs_full_draft_kv else b"0",
+        b"1" if layout.needs_full_draft_kv else b"0",
     ]
 
 
@@ -145,29 +143,29 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         keys=BufferKeys.for_buffers(kv, aux, state),
         export=MooncakeExport(session_id=msg[3].decode("ascii"), bases=bases),
         layout=PeerLayout(
-            dst_aux_item_lens=_unpack_u64s(msg[6]) if msg[6] else None,
-            dst_tp_rank=int(msg[8].decode("ascii")),
-            dst_attn_tp_size=int(msg[9].decode("ascii")),
-            dst_kv_item_len=int(msg[10].decode("ascii")),
-            dst_state_item_lens=unpack_int_lists(msg[11], "I") if len(msg) > 11 else [],
-            dst_state_dim_per_tensor=(
+            aux_item_lens=_unpack_u64s(msg[6]) if msg[6] else None,
+            tp_rank=int(msg[8].decode("ascii")),
+            attn_tp_size=int(msg[9].decode("ascii")),
+            kv_item_len=int(msg[10].decode("ascii")),
+            state_item_lens=unpack_int_lists(msg[11], "I") if len(msg) > 11 else [],
+            state_dim_per_tensor=(
                 unpack_int_lists(msg[12], "I") if len(msg) > 12 else []
             ),
-            dst_kv_layer_ids=(
+            kv_layer_ids=(
                 list(struct.unpack(f"{len(msg[13]) // 4}I", msg[13]))
                 if len(msg) > 13 and msg[13]
                 else []
             ),
-            dst_state_layer_ids=(
+            state_layer_ids=(
                 unpack_int_lists(msg[14], "I") if len(msg) > 14 and msg[14] else []
             ),
             staging_total_size=staging_total_size,
-            dst_dcp_size=_int_or(msg, 17, 1),
-            dst_dcp_rank=_int_or(msg, 18, 0),
-            dst_kv_item_lens=_unpack_u64s(msg[20]) if len(msg) > 20 and msg[20] else [],
-            dst_draft_rows_dcp_collapsed=len(msg) > 21 and msg[21] == b"1",
+            dcp_size=_int_or(msg, 17, 1),
+            dcp_rank=_int_or(msg, 18, 0),
+            kv_item_lens=_unpack_u64s(msg[20]) if len(msg) > 20 and msg[20] else [],
+            draft_rows_dcp_collapsed=len(msg) > 21 and msg[21] == b"1",
             num_draft_entries=_int_or(msg, 22, None),
-            dst_needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
+            needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
             staging_slot_layer_ids=_unpack_u64s(msg[19])
             if len(msg) > 19 and msg[19]
             else [],
