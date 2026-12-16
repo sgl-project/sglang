@@ -36,6 +36,7 @@ struct Compress2DecodeParams {
   const int64_t* __restrict__ req;         // [num_tokens], req_pool_idx per token
   const void* __restrict__ raw_out_loc;    // [num_tokens] LocT, the FULL slot; 0 marks a padded row
   uint8_t* __restrict__ kvcache;           // [npages, kPageBytes] uint8
+  bf16_t* __restrict__ finished_output;    // optional [num_tokens, kHeadDim], before persistent KV quantization
   fast_mod_div_u32_t ring_size;            // Positions per request slot in the pair-state ring.
   float eps;
 };
@@ -76,7 +77,8 @@ template <
     typename PosT,
     typename LocT,
     deepseek_v4::KVLayout kLayout,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kNativeOutput>
 __global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(const Compress2DecodeParams params) {
   using namespace device;
   using deepseek_v4::KVLayout;
@@ -255,6 +257,19 @@ __global__ __launch_bounds__(kHeadDim / kC2VecSize) void flash_c2_decode_kernel(
     }
   }
 
+  if constexpr (kNativeOutput) {
+    // Emit exactly the original fused compressor's post-RoPE/per-16 fake-
+    // quantized values. Pair-state publication and pre-RoPE index latents
+    // above remain identical; the persistent native store is a later kernel.
+    bf16_vec_t finished;
+#pragma unroll
+    for (uint32_t i = 0; i < kVecSize / 2; ++i) {
+      finished[i] = cast<bf16x2_t>(fp32x2_t{staged[i * 2 + 0], staged[i * 2 + 1]});
+    }
+    finished.store(params.finished_output + static_cast<int64_t>(row) * kHeadDim, tx);
+    return;
+  }
+
   // `raw_out_loc / ratio`; ratio 2 makes it a shift.
   const auto kv_row = Paged::row(params.kvcache, out_loc);
 
@@ -326,15 +341,22 @@ __global__ __launch_bounds__(kHeadDim / 2) void c2_prefill_store_kernel(
   buf.store(params.kv_state + dst_row * kStride, threadIdx.x);
 }
 
-template <int64_t kHeadDim, int64_t kRopeDim, uint32_t kPageSize, deepseek_v4::KVLayout kLayout, bool kUsePDL>
+template <
+    int64_t kHeadDim,
+    int64_t kRopeDim,
+    uint32_t kPageSize,
+    deepseek_v4::KVLayout kLayout,
+    bool kUsePDL,
+    bool kNativeOutput = false>
 struct FlashCompress2Kernel {
   static constexpr uint32_t kBlockSize = kHeadDim / kC2VecSize;
   static constexpr int32_t kPageBits = std::bit_width(kPageSize) - 1;
   static constexpr int64_t kPageBytes = deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
   static_assert(kLayout != deepseek_v4::KVLayout::V4 || kPageBytes == host::div_ceil(584ll * kPageSize, 576) * 576);
+  static_assert(!kNativeOutput || kLayout == deepseek_v4::KVLayout::V4);
   template <C2Mode kMode, typename PosT, typename LocT>
   static constexpr auto kernel =
-      flash_c2_decode_kernel<kMode, kHeadDim, kRopeDim, kPageBits, PosT, LocT, kLayout, kUsePDL>;
+      flash_c2_decode_kernel<kMode, kHeadDim, kRopeDim, kPageBits, PosT, LocT, kLayout, kUsePDL, kNativeOutput>;
   template <typename PosT, typename LocT>
   static constexpr auto store_kernel = c2_prefill_store_kernel<kHeadDim, PosT, LocT, kUsePDL>;
 
@@ -479,7 +501,11 @@ struct FlashCompress2Kernel {
     TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().with_device(device_).verify(freqs_cis);
     // The pool allocates the buffer as uint8 and hands it out viewed as its
     // fp8 dtype (`get_extra_key_buffer`); both are one byte per element.
-    TensorMatcher({-1, kPageBytes}).with_dtype<uint8_t, fp8_e4m3_t>().with_device(device_).verify(kvcache);
+    if constexpr (kNativeOutput) {
+      TensorMatcher({N, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(kvcache);
+    } else {
+      TensorMatcher({-1, kPageBytes}).with_dtype<uint8_t, fp8_e4m3_t>().with_device(device_).verify(kvcache);
+    }
 
     const auto num_tokens = static_cast<uint32_t>(N.unwrap());
     if (num_tokens == 0) return;
@@ -497,7 +523,8 @@ struct FlashCompress2Kernel {
         .positions = positions.data_ptr(),
         .req = static_cast<const int64_t*>(req.data_ptr()),
         .raw_out_loc = raw_out_loc.data_ptr(),
-        .kvcache = static_cast<uint8_t*>(kvcache.data_ptr()),
+        .kvcache = kNativeOutput ? nullptr : static_cast<uint8_t*>(kvcache.data_ptr()),
+        .finished_output = kNativeOutput ? static_cast<bf16_t*>(kvcache.data_ptr()) : nullptr,
         .ring_size = static_cast<fast_mod_div_u32_t>(ring_size),
         .eps = eps,
     };

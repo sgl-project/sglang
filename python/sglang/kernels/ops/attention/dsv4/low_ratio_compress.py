@@ -31,13 +31,24 @@ if TYPE_CHECKING:
 
 
 @cache_once
-def _jit_c1_module(head_dim: int, rope_dim: int, page_size: int, layout: KVLayout):
+def _jit_c1_module(
+    head_dim: int,
+    rope_dim: int,
+    page_size: int,
+    layout: KVLayout,
+    native_output: bool = False,
+):
+    if native_output and layout is not KVLayout.V4:
+        raise ValueError(
+            "Native finished rows preserve the admitted V4 compressor math"
+        )
     args = make_cpp_args(
         head_dim,
         rope_dim,
         page_size,
         layout.cpp_name,
         is_arch_support_pdl(),
+        native_output,
     )
     return load_jit(
         make_name("c1_decode"),
@@ -56,11 +67,12 @@ def c1_decode_norm_rope_store(
     out_loc: torch.Tensor,
     eps: float,
     freqs_cis: torch.Tensor,
-    k_cache: torch.Tensor,
+    k_cache: Optional[torch.Tensor],
     *,
     page_size: int,
     layout: Union[KVLayout, str] = KVLayout.V4,
     out: Optional[torch.Tensor] = None,
+    finished: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """RMSNorm ``kv_input`` and write the main KV slot, in a single launch.
 
@@ -85,6 +97,10 @@ def c1_decode_norm_rope_store(
                    stores the e2m1 codes themselves, rounding once.
     :param out: ``[num_tokens, head_dim]`` bf16 destination for the pre-RoPE
                 latent. Pass a persistent buffer under CUDA graphs.
+    :param finished: optional BF16 ``[num_tokens, head_dim]`` destination for
+                     the original kernel's post-RoPE, intrinsic per-16 fake-
+                     quantized values. With this output, ``k_cache`` must be
+                     None: no legacy KV pool is allocated or written.
     :return: ``out``, the pre-RoPE post-norm latent.
     """
     num_tokens, head_dim = kv_input.shape
@@ -92,7 +108,11 @@ def c1_decode_norm_rope_store(
         out = kv_input.new_empty((num_tokens, head_dim))
 
     layout = KVLayout.parse(layout)
-    module = _jit_c1_module(head_dim, freqs_cis.shape[-1], page_size, layout)
+    if (finished is None) == (k_cache is None):
+        raise ValueError("Provide exactly one of k_cache and finished")
+    module = _jit_c1_module(
+        head_dim, freqs_cis.shape[-1], page_size, layout, finished is not None
+    )
     module.decode_fusion(
         kv_input,
         out,
@@ -101,7 +121,11 @@ def c1_decode_norm_rope_store(
         positions,
         out_loc,
         # HIP's fp8_e4m3_t is uint8_t, so the kernel matches the fp8 pool as bytes
-        k_cache.view(torch.uint8) if is_hip_runtime() else k_cache,
+        finished
+        if finished is not None
+        else k_cache.view(torch.uint8)
+        if is_hip_runtime()
+        else k_cache,
         float(eps),
     )
     return out
@@ -113,13 +137,19 @@ def _jit_c2_module(
     rope_dim: int,
     page_size: int,
     layout: KVLayout,
+    native_output: bool = False,
 ) -> Module:
+    if native_output and layout is not KVLayout.V4:
+        raise ValueError(
+            "Native finished rows preserve the admitted V4 compressor math"
+        )
     args = make_cpp_args(
         head_dim,
         rope_dim,
         page_size,
         layout.cpp_name,
         is_arch_support_pdl(),
+        native_output,
     )
     return load_jit(
         make_name("c2"),
@@ -141,13 +171,14 @@ def c2_decode_norm_rope_store(
     raw_out_loc: torch.Tensor,
     eps: float,
     freqs_cis: torch.Tensor,
-    k_cache: torch.Tensor,
+    k_cache: Optional[torch.Tensor],
     *,
     page_size: int,
     ring_size: int,
     draft_len: int = 1,
     layout: Union[KVLayout, str] = KVLayout.V4,
     out: Optional[torch.Tensor] = None,
+    finished: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Pair-pool ``kv_input`` against ``kv_state``, RMSNorm, and write the main KV slot.
 
@@ -168,6 +199,8 @@ def c2_decode_norm_rope_store(
     :param layout: the pool's :class:`KVLayout`. The fp8 layouts (``V4``,
                    ``V41``) store the fp4 fake-quantized value; ``V41_FP4``
                    stores the e2m1 codes themselves, rounding once.
+    :param finished: as in :func:`c1_decode_norm_rope_store`, emit the original
+                     post-RoPE/intrinsic-quant BF16 rows instead of legacy KV.
     """
     num_tokens, fused_dim = kv_input.shape
     head_dim = fused_dim // 2
@@ -175,7 +208,11 @@ def c2_decode_norm_rope_store(
         out = kv_input.new_empty((num_tokens, head_dim), dtype=torch.bfloat16)
 
     layout = KVLayout.parse(layout)
-    module = _jit_c2_module(head_dim, freqs_cis.shape[-1], page_size, layout)
+    if (finished is None) == (k_cache is None):
+        raise ValueError("Provide exactly one of k_cache and finished")
+    module = _jit_c2_module(
+        head_dim, freqs_cis.shape[-1], page_size, layout, finished is not None
+    )
     module.decode_fusion(
         kv_input,
         kv_state,
@@ -187,7 +224,11 @@ def c2_decode_norm_rope_store(
         eps,
         freqs_cis,
         # HIP's fp8_e4m3_t is uint8_t, so the kernel matches the fp8 pool as bytes
-        k_cache.view(torch.uint8) if is_hip_runtime() else k_cache,
+        finished
+        if finished is not None
+        else k_cache.view(torch.uint8)
+        if is_hip_runtime()
+        else k_cache,
         ring_size,
         draft_len,
     )
@@ -203,7 +244,7 @@ def c2_prefill_norm_rope_store(
     raw_out_loc: torch.Tensor,
     eps: float,
     freqs_cis: torch.Tensor,
-    k_cache: torch.Tensor,
+    k_cache: Optional[torch.Tensor],
     extend_start_loc: torch.Tensor,
     extend_seq_lens: torch.Tensor,
     *,
@@ -211,6 +252,7 @@ def c2_prefill_norm_rope_store(
     ring_size: int,
     layout: Union[KVLayout, str] = KVLayout.V4,
     out: Optional[torch.Tensor] = None,
+    finished: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """:func:`c2_decode_norm_rope_store` for an extend batch, then the ring write-back.
 
@@ -231,7 +273,11 @@ def c2_prefill_norm_rope_store(
         out = kv_input.new_empty((num_tokens, head_dim), dtype=torch.bfloat16)
 
     layout = KVLayout.parse(layout)
-    module = _jit_c2_module(head_dim, freqs_cis.shape[-1], page_size, layout)
+    if (finished is None) == (k_cache is None):
+        raise ValueError("Provide exactly one of k_cache and finished")
+    module = _jit_c2_module(
+        head_dim, freqs_cis.shape[-1], page_size, layout, finished is not None
+    )
     module.prefill_fusion(
         kv_input,
         kv_state,
@@ -243,7 +289,11 @@ def c2_prefill_norm_rope_store(
         eps,
         freqs_cis,
         # HIP's fp8_e4m3_t is uint8_t, so the kernel matches the fp8 pool as bytes
-        k_cache.view(torch.uint8) if is_hip_runtime() else k_cache,
+        finished
+        if finished is not None
+        else k_cache.view(torch.uint8)
+        if is_hip_runtime()
+        else k_cache,
         ring_size,
         extend_start_loc,
         extend_seq_lens,
