@@ -4,6 +4,8 @@
 
 With first-done-first-out (FDFO) scheduling each forward advances a block by one denoising step. On CUDA, eligible LowConfidence and JointThreshold requests can use one-step overlap. The scheduler can submit a successor before the host reads the previous result when a mutable mask guarantees another forward. Otherwise that row waits and independent rows may still run.
 
+![CPU and GPU timelines showing when an FDFO row can advance before the CPU processes its previous result](fdfo-overlap.svg)
+
 For a CPU check of row ordering, completion and final KV refresh, run these commands from the repository root with SGLang installed.
 
 ```sh

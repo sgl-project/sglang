@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="698" viewBox="0 0 760 698" role="img" aria-labelledby="title desc">
+  <title id="title">One-step FDFO overlap</title>
+  <desc id="desc">Without overlap, the GPU waits while the CPU handles result N and submits the next step. With overlap, the scheduler can queue N+1 early for a row that must run again. GPU tokens and optional algorithm state follow the block across batch reordering. A row that might finish waits for its own completion flag.</desc>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; font-size: 18px; fill: #162d46 }
+    .title { font-size: 28px; font-weight: 700 }
+    .heading { font-size: 21px; font-weight: 700 }
+    .label { font-size: 17px; fill: #475e74; font-weight: 700 }
+    .muted { font-size: 16px; fill: #496278 }
+    .bar { font-weight: 700; fill: #fff; text-anchor: middle }
+    .wait { fill: #445d73; text-anchor: middle }
+    .cpu { fill: #2857b8 }
+    .gpu { fill: #006d64 }
+    .rule { stroke: #d4dfea; stroke-width: 1.5 }
+    .guide { stroke: #8ca1b5; stroke-width: 1.5; stroke-dasharray: 4 4 }
+  </style>
+
+  <rect x="1" y="1" width="758" height="696" rx="16" fill="#fff" stroke="#d4dfea" stroke-width="2"/>
+  <text class="title" x="28" y="44">One-step FDFO overlap</text>
+  <text class="muted" x="732" y="42" text-anchor="end">Illustrative timing</text>
+  <path class="rule" d="M28 63H732"/>
+  <text class="heading" x="28" y="99">Without overlap</text>
+  <text class="muted" x="581" y="97">Time</text>
+  <path d="M628 91H730m-8-6 8 6-8 6" stroke="#668098" stroke-width="2" fill="none"/>
+
+  <!-- Step N starts at x=96. Its result is ready at x=286 on both timelines. -->
+  <text class="label" x="28" y="147">CPU</text>
+  <rect x="96" y="119" width="188" height="44" rx="6" fill="#edf2f7"/>
+  <text class="wait" x="190" y="147">Wait for N</text>
+  <rect class="cpu" x="288" y="119" width="118" height="44" rx="6"/>
+  <text class="bar" x="347" y="147">Handle N</text>
+  <rect class="cpu" x="410" y="119" width="130" height="44" rx="6"/>
+  <text class="bar" x="475" y="147">Queue N+1</text>
+  <path class="rule" d="M545 141H732"/>
+  <text class="label" x="28" y="200">GPU</text>
+  <rect class="gpu" x="96" y="172" width="188" height="44" rx="6"/>
+  <text class="bar" x="190" y="200">Step N</text>
+  <rect x="288" y="172" width="252" height="44" rx="6" fill="#fff0d9"/>
+  <text x="414" y="200" text-anchor="middle" style="fill:#904500;font-weight:700">GPU idle</text>
+  <rect class="gpu" x="544" y="172" width="188" height="44" rx="6"/>
+  <text class="bar" x="638" y="200">Step N+1</text>
+  <path class="guide" d="M286 108V226M542 108V226"/>
+
+  <text class="heading" x="28" y="262">With overlap</text>
+  <text class="muted" x="732" y="260" text-anchor="end">Same two GPU steps</text>
+  <text class="label" x="28" y="309">CPU</text>
+  <path class="rule" d="M96 303H150M410 303H732"/>
+  <rect class="cpu" x="154" y="281" width="130" height="44" rx="6"/>
+  <text class="bar" x="219" y="309">Queue N+1</text>
+  <rect class="cpu" x="288" y="281" width="118" height="44" rx="6"/>
+  <text class="bar" x="347" y="309">Handle N</text>
+  <text class="label" x="28" y="362">GPU</text>
+  <rect class="gpu" x="96" y="334" width="188" height="44" rx="6"/>
+  <text class="bar" x="190" y="362">Step N</text>
+  <rect class="gpu" x="288" y="334" width="188" height="44" rx="6"/>
+  <text class="bar" x="382" y="362">Step N+1</text>
+  <path class="guide" d="M286 270V388M478 326V389M732 326V389"/>
+  <path d="M489 363H721m-225-5-7 5 7 5m218-10 7 5-7 5" fill="none" stroke="#006d64" stroke-width="2"/>
+  <text x="605" y="351" text-anchor="middle" style="fill:#006d64;font-weight:700">Earlier finish</text>
+
+  <path class="rule" d="M28 407H732"/>
+  <text class="heading" x="28" y="443">Can this row queue N+1 early?</text>
+  <rect x="28" y="463" width="344" height="130" rx="10" fill="#e9f6f3"/>
+  <text x="46" y="494" style="font-weight:700;fill:#005e55">Mutable mask in the input to N</text>
+  <text x="46" y="525">Another forward is required.</text>
+  <text x="46" y="552">Queue N+1 using the block’s</text>
+  <text x="46" y="576">GPU tokens and state.</text>
+  <rect x="388" y="463" width="344" height="130" rx="10" fill="#edf2fa"/>
+  <text x="406" y="494" style="font-weight:700;fill:#20499e">The block might finish</text>
+  <text x="406" y="525">Wait for this row’s result.</text>
+  <text x="406" y="552">Other rows can run. Commit</text>
+  <text x="406" y="576">only when the KV is ready.</text>
+  <text x="28" y="629" style="font-weight:700">What follows the block when rows move?</text>
+  <text x="28" y="657">LowConfidence carries token IDs. JointThreshold also carries the prompt</text>
+  <text x="28" y="680">mask, post-edit count and finished flag.</text>
+</svg>
