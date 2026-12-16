@@ -2119,15 +2119,8 @@ class LowRatioCompressAscendBackendMixin:
             out = {}
             for ratio in (0, *self._dsv41_low_ratios()):
                 key = "win_metadata" if ratio == 0 else f"c{ratio}a_metadata"
-                metadata = _dsv41_a3_ops().metadata(
-                    self._dsv4_q_head_num,
-                    1,
-                    self._dsv4_head_dim,
-                    batch_size=forward_batch.batch_size,
-                    has_ori_kv=True,
-                    has_cmp_kv=ratio > 0,
-                    cmp_topk=self._dsv4_index_topk if ratio else 0,
-                    **self._dsv41_a3_attention_kwargs(forward_batch, ratio),
+                metadata = self._dsv41_smla_schedule(
+                    forward_batch, ratio, forward_batch.batch_size, fm
                 )
                 buf = fm.kernel_metadata.get(key)
                 if buf is not None:
@@ -2197,6 +2190,18 @@ class LowRatioCompressAscendBackendMixin:
         if mode is not None and mode.is_target_verify():
             return fm.actual_seq_lengths_kv.to(torch.int32)
         return forward_batch.seq_lens.to(torch.int32)
+
+    def _dsv41_smla_schedule(self, forward_batch, ratio, batch_size, metadata):
+        return _dsv41_a3_ops().metadata(
+            self._dsv4_q_head_num,
+            1,
+            self._dsv4_head_dim,
+            batch_size=batch_size,
+            has_ori_kv=True,
+            has_cmp_kv=ratio > 0,
+            cmp_topk=self._dsv4_index_topk if ratio else 0,
+            **self._dsv41_a3_attention_kwargs(forward_batch, ratio, metadata=metadata),
+        )
 
     def _dsv41_a3_attention_kwargs(self, forward_batch, ratio, *, metadata=None):
         # Unlike MQSMLA, the BF16 A3 kernel derives causal windows and the
@@ -2567,18 +2572,7 @@ class LowRatioCompressAscendBackendMixin:
                 key = f"kernel_metadata_{attention_type}"
                 # Warmup/capture uses this table before the first replay
                 # refresh; an all-zero allocation is not a valid schedule.
-                probe = _dsv41_a3_ops().metadata(
-                    self._dsv4_q_head_num,
-                    1,
-                    self._dsv4_head_dim,
-                    batch_size=bs,
-                    has_ori_kv=True,
-                    has_cmp_kv=ratio > 0,
-                    cmp_topk=self._dsv4_index_topk if ratio else 0,
-                    **self._dsv41_a3_attention_kwargs(
-                        probe_batch, ratio, metadata=metadata
-                    ),
-                )
+                probe = self._dsv41_smla_schedule(probe_batch, ratio, bs, metadata)
                 buf = self.graph_metadata.get(key)
                 if buf is None or buf.shape != probe.shape:
                     buf = torch.zeros_like(probe)
@@ -2975,6 +2969,9 @@ class DeepseekV4AscendAttnBackend(
             getattr(model_runner, "is_draft_worker", False)
             and self._is_dspark_algorithm
         )
+        # BF16 sparse MLA accepts per-rank Q heads; the packed 950 kernel
+        # requires its physical head width for both Q and attention sinks.
+        self.supports_unpadded_dsv41_q = not is_npu_arch35()
         self._is_dsv41_a3_dspark_draft = (
             self._is_dspark_draft_worker
             and self._dsv4_is_v41_model
