@@ -1311,6 +1311,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             phase_full_weight_transition_components["request:untracked"] = ()
         metrics = req.metrics
         stage_duration_ms = {}
+        profile_to_component_stage = {}
         if metrics is not None:
             profile_to_component_stage = {
                 stage._active_profile_stage_name(): stage._component_stage_name()
@@ -1341,7 +1342,12 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     phase_full_weight_transition_components
                 ),
                 layerwise_layer_uses=layerwise_layer_uses or {},
-                layerwise_layer_uses_by_stage=layerwise_layer_uses_by_stage or {},
+                layerwise_layer_uses_by_stage={
+                    profile_to_component_stage.get(stage_name, stage_name): uses
+                    for stage_name, uses in (
+                        layerwise_layer_uses_by_stage or {}
+                    ).items()
+                },
                 num_inference_steps=num_inference_steps,
                 total_duration_ms=(
                     float(metrics.total_duration_ms) if metrics is not None else 0.0
@@ -1350,14 +1356,23 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 step_duration_ms=(tuple(metrics.steps) if metrics is not None else ()),
                 step_duration_ms_by_stage=(
                     {
-                        stage_name: tuple(durations)
+                        profile_to_component_stage.get(stage_name, stage_name): tuple(
+                            durations
+                        )
                         for stage_name, durations in metrics.steps_by_stage.items()
                     }
                     if metrics is not None
                     else {}
                 ),
                 stage_iterations=(
-                    dict(metrics.stage_iterations) if metrics is not None else {}
+                    {
+                        profile_to_component_stage.get(
+                            stage_name, stage_name
+                        ): iterations
+                        for stage_name, iterations in metrics.stage_iterations.items()
+                    }
+                    if metrics is not None
+                    else {}
                 ),
             )
         )
