@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutDenoisingEnv,
     RolloutDitTrajectory,
     RolloutTrajectoryData,
+    concat_rollout_trajectory_data,
 )
 
 
@@ -321,6 +322,52 @@ class TestBuildResponse(unittest.TestCase):
         self.assertEqual(g0.shape, (1, 8, 8))
         self.assertEqual(g1.shape, (1, 8, 8))
         self.assertFalse(torch.equal(g0, g1))
+
+    def test_batch_conditioning_preserves_shared_rope_and_selects_metadata(self):
+        # sequence length equals batch size: shape alone cannot identify batch rows
+        rope = torch.arange(8).reshape(2, 4)
+        cond = {
+            "freqs_cis": ((rope, rope), (rope, rope)),
+            "freqs_complex": (rope, rope),
+            "img_shapes": [[(1, 2, 3)], [(1, 3, 2)]],
+            "txt_seq_lens": [5, 7],
+            "prompt_embeds": torch.arange(6).reshape(2, 3),
+        }
+        batch = OutputBatch(
+            output=torch.randn(2, 1, 8, 8),
+            rollout_trajectory_data=RolloutTrajectoryData(
+                denoising_env=RolloutDenoisingEnv(pos_cond_kwargs=cond)
+            ),
+        )
+        for i, response in enumerate(_build_response("r", "p", 0, True, batch)):
+            out = _maybe_deserialize(response.denoising_env["pos_cond_kwargs"])
+            torch.testing.assert_close(out["freqs_cis"][1][0], rope)
+            torch.testing.assert_close(out["freqs_complex"][0], rope)
+            torch.testing.assert_close(out["prompt_embeds"], cond["prompt_embeds"][i])
+            self.assertEqual(out["txt_seq_lens"], [cond["txt_seq_lens"][i]])
+            self.assertEqual(out["img_shapes"], [[list(cond["img_shapes"][i][0])]])
+
+    def test_ragged_captions_round_trip_as_one_list_entry_per_output(self):
+        captions = [torch.full((n, 4), n) for n in (2, 5)]
+        entries = [
+            RolloutTrajectoryData(
+                denoising_env=RolloutDenoisingEnv(
+                    pos_cond_kwargs={
+                        "encoder_hidden_states": [caption],
+                        "caption_valid_lens": torch.tensor([len(caption)]),
+                    }
+                )
+            )
+            for caption in captions
+        ]
+        batch = OutputBatch(
+            output=torch.randn(2, 3, 4, 4),
+            rollout_trajectory_data=concat_rollout_trajectory_data(entries),
+        )
+        for i, response in enumerate(_build_response("r", "p", 0, True, batch)):
+            out = _maybe_deserialize(response.denoising_env["pos_cond_kwargs"])
+            torch.testing.assert_close(out["encoder_hidden_states"], [captions[i]])
+            self.assertEqual(out["caption_valid_lens"].item(), len(captions[i]))
 
     def test_batch_dit_timesteps_on_each_row_one_serialize(self):
         B, T, D = 2, 4, 3
