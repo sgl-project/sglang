@@ -1102,7 +1102,10 @@ class OpenAIServingChat(OpenAIServingBase):
 
                         delta = choice.get("delta") or {}
                         chunk_logprobs = choice.get("logprobs")
-                        if not delta:
+                        # StreamDelta always serializes reasoning_content, so a
+                        # delta carrying nothing reaches us as
+                        # {"reasoning_content": null} on every wire but K3.
+                        if not any(value is not None for value in delta.values()):
                             # The child flushes logprobs it could not attach to
                             # a content chunk as a frame of its own; forward it
                             # only behind text the caller actually saw, never

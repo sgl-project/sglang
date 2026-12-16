@@ -23,6 +23,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     WebSearchOptions,
 )
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.search.base import SearchClientError
 from sglang.srt.entrypoints.search.epochal_client import EpochalClient
 from sglang.srt.entrypoints.search.web_tools import (
@@ -129,6 +130,9 @@ async def run_web_tool(backend, tool_name, arguments, *, config=None, budget=Non
 
 
 def _sse(frame: dict) -> str:
+    # StreamDelta always serializes reasoning_content, so every real child frame
+    # carries the key, null when the step had nothing to report.
+    delta = {"reasoning_content": None, **(frame.get("delta") or {})}
     payload = {
         "id": "child",
         "object": "chat.completion.chunk",
@@ -137,7 +141,7 @@ def _sse(frame: dict) -> str:
         "choices": [
             {
                 "index": 0,
-                "delta": frame.get("delta") or {},
+                "delta": delta,
                 "logprobs": frame.get("logprobs"),
                 "finish_reason": frame.get("finish_reason"),
             }
@@ -911,10 +915,29 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(content_frames[0]["usage"]["completion_tokens"], 1)
 
     async def test_streaming_forwards_a_standalone_logprobs_frame(self):
-        """With a parser on, the child flushes logprobs in a frame of its own."""
+        """With a parser on, the child flushes logprobs in a frame of its own.
+
+        That flush carries no text, but StreamDelta still serializes
+        reasoning_content, so the frame reaches the loop with a non-empty
+        delta of nothing but nulls and used to be dropped as a text frame.
+        """
         chat = self._make_chat_serving(Mock())
         text_logprobs = {"content": [{"token": "hi", "logprob": -0.5}]}
         hidden_logprobs = {"content": [{"token": "web_search", "logprob": -0.1}]}
+        # Pin the stub to the shape the production encoder really emits.
+        self.assertEqual(
+            json.loads(_sse({"logprobs": text_logprobs})[6:])["choices"][0]["delta"],
+            json.loads(
+                build_sse_content(
+                    omit_null_reasoning=False,
+                    chunk_id="child",
+                    created=0,
+                    model="x",
+                    index=0,
+                    logprobs=text_logprobs,
+                )[6:]
+            )["choices"][0]["delta"],
+        )
         chat._generate_chat_stream = _child_stream(
             [
                 [
