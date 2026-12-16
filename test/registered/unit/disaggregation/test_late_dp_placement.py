@@ -153,6 +153,16 @@ class TestLatePlacementBroker(CustomTestCase):
         # Handled once; the rid is no longer tracked.
         self.assertEqual(broker.on_placement_msg(failed, [0, 1]), [])
 
+    def test_multimodal_request_stays_on_its_home_rank(self):
+        """Its features can sit in shared memory the home rank already unlinked, so
+        the controller keeps no copy to send elsewhere."""
+        broker = LatePlacementBroker(2)
+        mm_req = msgspec.structs.replace(_gen_req(), mm_inputs=SimpleNamespace())
+        self.assertFalse(late_dp_placement.eligible_for_late_placement(mm_req))
+        self.assertTrue(late_dp_placement.eligible_for_late_placement(_gen_req()))
+        broker.remember(mm_req)
+        self.assertEqual(broker.num_pending(), 0)
+
     def test_abort_before_placement_follows_the_request_to_its_rank(self):
         """A client abort broadcast while the request moves between ranks misses
         it; the placed rank gets the abort right after the request."""
@@ -381,10 +391,11 @@ class _Queue(list):
         return list(self)
 
 
-def _decode_req(*, late_placed=False, rebootstrap=False, fake=False):
+def _decode_req(*, late_placed=False, rebootstrap=False, fake=False, eligible=True):
     req = MagicMock(
         rid="r",
         decode_late_placed=late_placed,
+        decode_late_placement_eligible=eligible,
         bootstrap_host=FAKE_BOOTSTRAP_HOST if fake else "prefill",
     )
     return DecodeRequest(req=req, kv_receiver=MagicMock(), is_rebootstrap=rebootstrap)
@@ -405,8 +416,9 @@ class TestDecodeReadinessHandBack(CustomTestCase):
             DecodePreallocQueue._update_handshake_waiters(fake)
 
     def test_readiness_hands_back_only_fresh_unplaced_requests(self):
-        """Warmup and health-check requests never reach the controller's book, so
-        handing them back would lose them."""
+        """Warmup and health-check requests, and requests not eligible for late
+        placement, never reach the controller's book, so handing them back would
+        lose them."""
         for enabled in (True, False):
             with self.subTest(enabled=enabled):
                 reqs = [
@@ -414,6 +426,7 @@ class TestDecodeReadinessHandBack(CustomTestCase):
                     _decode_req(late_placed=True),
                     _decode_req(rebootstrap=True),
                     _decode_req(fake=True),
+                    _decode_req(eligible=False),
                 ]
                 late = DecodeLatePlacement(
                     address="tcp://127.0.0.1:1", dp_rank=0, is_sender=False
@@ -421,7 +434,7 @@ class TestDecodeReadinessHandBack(CustomTestCase):
                 self._waiters(reqs, late if enabled else None)
                 self.assertEqual(
                     [(r.ready_to_place, r.waiting_for_input) for r in reqs],
-                    [(enabled, not enabled)] + [(False, True)] * 3,
+                    [(enabled, not enabled)] + [(False, True)] * 4,
                 )
 
     def test_only_a_placement_skips_bootstrap(self):
