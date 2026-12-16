@@ -284,6 +284,29 @@ class TestNPUIndexerPool(CustomTestCase):
             )
             self.assertEqual(scatter.call_args.args[2].shape, (1, 1, 128))
 
+    def test_v41_a3_int8_rows_and_padding(self):
+        from sglang.srt.environ import envs
+
+        with (
+            patch.object(pool_mod, "is_npu_arch35", return_value=False),
+            envs.SGLANG_NPU_DSV41_A3_INT8_INDEXER.override(True),
+        ):
+            pool = self._make(DSV41NPUIndexerPool)
+            pool.set_index_k_scale(
+                0,
+                torch.tensor([-1, 0, 2]),
+                torch.full((3, 128), -7, dtype=torch.int8),
+                torch.tensor([1, 2, 3], dtype=torch.float16),
+            )
+            k = pool.get_index_k(0)
+            scale = pool.get_index_scale(0)
+            self.assertEqual((k.dtype, scale.dtype), (torch.int8, torch.float16))
+            self.assertEqual(k[0, 0].count_nonzero().item(), 0)
+            self.assertTrue(torch.all(k[0, 2] == -7))
+            self.assertEqual(scale[0, :3].flatten().tolist(), [0, 0, 3])
+            self.assertEqual(len(pool.contiguous_page_row_buffers()), 4)
+            self.assertEqual(k[0, 0].nbytes + scale[0, 0].nbytes, 130)
+
     def test_v41_a3_bf16_write_and_scale_guard(self):
         with patch.object(pool_mod, "is_npu_arch35", return_value=False):
             pool = self._make(DSV41NPUIndexerPool, use_fp4_indexer=False)

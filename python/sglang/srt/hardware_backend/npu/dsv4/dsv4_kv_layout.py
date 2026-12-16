@@ -14,6 +14,8 @@ import enum
 
 import torch
 
+from sglang.srt.environ import envs
+
 
 def get_a3_c2_state_bank_count(num_req_slots: int) -> int:
     from sglang.srt.layers.dp_attention import get_eager_max_batch_size
@@ -25,7 +27,7 @@ def get_a3_c2_state_bank_count(num_req_slots: int) -> int:
 class NPUDSV4KVLayout(str, enum.Enum):
     V4_BF16 = "v4_bf16"
     V4_FP8 = "v4_fp8"
-    # A3 uses the same unquantized row for SWA and C1/C2, with BF16 index K.
+    # A3 uses the same unquantized row for SWA and C1/C2, with optional INT8 index K.
     V41_BF16 = "v41_bf16"
     V41_SWA_FP8 = "v41_fp8"
     V41_CMP_FP4 = "v41_fp4"
@@ -116,6 +118,8 @@ class NPUDSV4KVLayout(str, enum.Enum):
         e8m0 per 32 values.
         """
         if self is NPUDSV4KVLayout.V41_BF16:
+            if envs.SGLANG_NPU_DSV41_A3_INT8_INDEXER.get():
+                return head_dim, 1, torch.int8, torch.float16
             return head_dim, 0, torch.bfloat16, torch.float32
         if self in (NPUDSV4KVLayout.V41_SWA_FP8, NPUDSV4KVLayout.V41_CMP_FP4):
             assert head_dim % 32 == 0, head_dim

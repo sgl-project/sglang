@@ -1597,12 +1597,15 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         }
 
         self.num_layers_total = len(self.stage_compress_ratios)
-        # Low-ratio pools use BF16 rows on A3 and packed FP4 rows elsewhere.
+        # Low-ratio index rows default to BF16 on A3 and packed FP4 elsewhere.
         self.low_ratio_index_bytes = get_dsv4_indexer_bytes_per_token(
             self.indexer_head_dim,
             use_fp4_indexer=not self._npu_low_ratio_bf16,
             use_bf16_indexer=self._npu_low_ratio_bf16,
         )
+        if self._npu_low_ratio_bf16 and envs.SGLANG_NPU_DSV41_A3_INT8_INDEXER.get():
+            # One INT8 row and one FP16 scale, matching the A3 V4.1 index pool.
+            self.low_ratio_index_bytes = self.indexer_head_dim + torch.float16.itemsize
 
         if row_bytes is not None:
             self.kv_bytes, self.indexer_bytes_per_token = row_bytes

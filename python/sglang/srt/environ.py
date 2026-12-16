@@ -1386,6 +1386,8 @@ class Envs:
     # ===================================================================
     # Ascend NPU
     # ===================================================================
+    # Requires the A3 CANN 9.2 candidate-mode vendor in sgl-kernel-npu.
+    SGLANG_NPU_DSV41_A3_INT8_INDEXER = EnvBool(False)
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC

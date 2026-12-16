@@ -383,7 +383,7 @@ class NPUDeepSeekV4IndexerPool(DeepSeekV4IndexerPool):
 
 
 class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
-    """NPU DeepSeek-V4.1 index K: BF16 on A3, packed FP4 on A5.
+    """NPU DeepSeek-V4.1 index K: BF16 or INT8 on A3, packed FP4 on A5.
 
     ``indexer_prologue_k_dsl`` consumes two separate PA_ND buffers::
 
@@ -410,14 +410,19 @@ class DSV41NPUIndexerPool(NPUDeepSeekV4IndexerPool):
         return layout.indexer_kv_info(self.index_head_dim)
 
     def contiguous_page_row_buffers(self) -> List[torch.Tensor]:
-        if is_npu_arch35():
+        if is_npu_arch35() or self.index_k_buffer[0].dtype == torch.int8:
             return super().contiguous_page_row_buffers()
         return [buf.view(torch.uint8).flatten(1) for buf in self.index_k_buffer]
 
     def set_index_k_scale(self, layer_id, loc, index_k, index_k_scale):
         if is_npu_arch35():
             return super().set_index_k_scale(layer_id, loc, index_k, index_k_scale)
-        assert index_k_scale is None, "A3 V4.1 index K is unquantized BF16"
+        scale = self.index_scale_buffer[layer_id]
+        if scale.numel():
+            assert index_k_scale is not None, "A3 INT8 index K requires FP16 scales"
+            _write_dsv41_bf16_rows(scale, loc, index_k_scale.reshape(-1, 1))
+        else:
+            assert index_k_scale is None, "A3 V4.1 index K is unquantized BF16"
         _write_dsv41_bf16_rows(self.index_k_buffer[layer_id], loc, index_k)
 
 

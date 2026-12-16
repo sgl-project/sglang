@@ -968,6 +968,85 @@ class TestGraphBuffers(CustomTestCase):
                         metadata, bs, width, "cpu", num_tokens=bs * width
                     )
 
+    def test_a3_int8_verify_refreshes_qli_in_place(self):
+        backend = _low_ratio_backend(ratios=(2,))
+        _seed_graph_index_page_tables(backend, bs=1, cols=2)
+        fm = backend.forward_metadata
+        fm.actual_seq_lengths_q_pa = torch.tensor([0, 2], dtype=torch.int32)
+        fm.actual_seq_lengths_kv = torch.tensor([9], dtype=torch.int32)
+        batch = SimpleNamespace(
+            batch_size=1,
+            seq_lens=torch.tensor([7]),
+            forward_mode=SimpleNamespace(is_target_verify=lambda: True),
+        )
+
+        def schedule(*args, seqused_k, cmp_residual_k, **kwargs):
+            self.assertNotIn("block_table", kwargs)
+            return torch.cat((seqused_k, cmp_residual_k))
+
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+            dsv4_backend.envs.SGLANG_NPU_DSV41_A3_INT8_INDEXER.override(True),
+            patch.object(dsv4_backend, "_dsv41_a3_ops") as mla,
+            patch.object(dsv4_backend, "_dsv41_a3_int8_ops") as qli,
+        ):
+            mla.return_value.metadata.return_value = torch.zeros(8, dtype=torch.int32)
+            qli.return_value.indexer_metadata = schedule
+            backend._init_dsv41_graph_metadata(fm, 1, 2, "cpu", 2, forward_batch=batch)
+            table = fm.kernel_metadata["c2a_qli_metadata"]
+            self.assertEqual(table.tolist(), [4, 1])
+            fm.actual_seq_lengths_kv.fill_(12)
+            backend.init_forward_metadata_in_graph(batch)
+            self.assertEqual(table.tolist(), [6, 0])
+
+    def test_a3_int8_candidate_and_ordinary_causal_topk(self):
+        backend = _low_ratio_backend(ratios=(2,))
+        backend._dsv4_index_topk = 4
+        fm = backend.forward_metadata
+        fm.actual_seq_lengths_q_pa = torch.tensor([0, 2], dtype=torch.int32)
+        fm.c2_index_page_table = torch.tensor([[0]], dtype=torch.int32)
+        fm.kernel_metadata = {"c2a_qli_metadata": torch.zeros(8, dtype=torch.int32)}
+        pool = backend.token_to_kv_pool
+        pool.get_index_k = lambda _: torch.zeros((1, 64, 1, 128), dtype=torch.int8)
+        pool.get_index_scale = lambda _: torch.ones((1, 64, 1, 1), dtype=torch.float16)
+        layer = SimpleNamespace(
+            layer_id=0,
+            compress_ratio=2,
+            indexer=SimpleNamespace(
+                index_head_dim=128,
+                candidate_topk_blocks=2048,
+                candidate_block_size=8,
+            ),
+        )
+        q = torch.zeros((2, 32, 128), dtype=torch.int8)
+        scale = torch.ones((2, 32), dtype=torch.float16)
+        batch = SimpleNamespace(seq_lens=torch.tensor([6]))
+        args = (layer, None, q, torch.tensor([4, 5]), batch)
+        blocks = torch.zeros((2, 1, 2048), dtype=torch.int32)
+        modes = []
+
+        def indexer(q, k, w, qs, ks, topk, quant_mode, **kwargs):
+            self.assertEqual(ks.shape, k.shape[:-1])
+            modes.append(kwargs["candidate_mode"])
+            if modes[-1] == 2:
+                self.assertIs(kwargs["candidate_topk_index"], blocks)
+            return torch.tensor([[2, 1, -1, 0]] * 2, dtype=torch.int32), None, blocks
+
+        with (
+            patch.object(dsv4_backend, "is_npu_arch35", return_value=False),
+            patch.object(backend, "_dsv41_index_q", return_value=(q, scale, scale)),
+            patch.object(dsv4_backend, "_dsv41_a3_int8_ops") as ops,
+        ):
+            ops.return_value.indexer = indexer
+            source, fm.dsv41_candidate_blocks = backend._dsv41_index_full_topk(
+                *args, candidate=True
+            )
+            consumer = backend._dsv41_index_qsli_topk(*args)
+            ordinary, _ = backend._dsv41_index_full_topk(*args)
+            self.assertEqual(modes, [1, 2, 3])
+            for result in (source, consumer, ordinary):
+                self.assertEqual(result.tolist(), [[0, 1, -1, -1], [0, 1, 2, -1]])
+
     def test_a3_graph_metadata_sizes_dynamically_and_updates_in_place(self):
         for meta_len in (1024, 2048):
             with self.subTest(meta_len=meta_len):
