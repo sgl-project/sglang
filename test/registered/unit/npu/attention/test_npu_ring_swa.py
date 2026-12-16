@@ -73,6 +73,25 @@ class TestRingRegionAllocator(CustomTestCase):
         self.assertEqual(regions.available_tokens(), 63 * PAGE)
         self.assertEqual(regions.free, [(1, 64)])
 
+    def test_requires_a_page_besides_the_reserved_zero_page(self):
+        """Without page 0 reserved, padded rows could overwrite a real run."""
+        with self.assertRaises(ValueError):
+            self._allocator(pages=1)
+
+    def test_free_tokens_releases_each_run_by_its_base_only(self):
+        """Only a run base token releases the whole run."""
+        regions = self._allocator()
+        first = regions.alloc(1000)  # 9 pages
+        second = regions.alloc(1000)
+        # Inner/ring slots are not base tokens and must leave the runs alive.
+        regions.free_tokens(
+            torch.tensor([first + 1, first + 3 * PAGE, second + PAGE + 17])
+        )
+        self.assertEqual(regions.available_tokens(), (64 - 1 - 18) * PAGE)
+        regions.free_tokens(torch.tensor([first, second]))
+        self.assertEqual(regions.available_tokens(), 63 * PAGE)
+        self.assertEqual(regions.free, [(1, 64)])
+
 
 class TestRingSlots(CustomTestCase):
     def test_extend_locs_stay_linear_inside_each_region(self):
@@ -110,6 +129,25 @@ class TestRingSlots(CustomTestCase):
                 region_base + 10,
                 region_base + 11,
             ],
+        )
+
+    def test_write_slots_accept_an_already_wrapped_slot(self):
+        """Ring mapping is idempotent, so out_cache_loc can already be a slot."""
+        region_base = 2 * PAGE
+        wrapped = ring_write_slots(
+            cache_loc=torch.tensor([region_base + 20]),
+            region_base=torch.tensor([region_base]),
+            prompt_lens=torch.tensor([10]),
+            window=4,
+        )
+        self.assertEqual(
+            ring_write_slots(
+                cache_loc=wrapped,
+                region_base=torch.tensor([region_base]),
+                prompt_lens=torch.tensor([10]),
+                window=4,
+            ).tolist(),
+            wrapped.tolist(),
         )
 
     def test_attn_len_saturates_at_prompt_plus_window(self):

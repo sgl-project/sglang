@@ -919,8 +919,11 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         regions = getattr(self, "_uocr_ring_regions", None)
         if regions is not None:
             # The ring mode hands out per-request runs and never pops the page
-            # free list, so release the run instead of individual slots.
-            regions.free_run(int(free_index.min()))
+            # free list, so release each touched run instead of individual slots.
+            if self.free_group is not None:
+                self.free_group.append(self._copy_for_free_group(free_index))
+            else:
+                regions.free_tokens(free_index)
             return
         if self.free_group is None:
             self.swa_attn_allocator.free(free_index[free_index > 0])
@@ -933,7 +936,10 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             return
         regions = getattr(self, "_uocr_ring_regions", None)
         if regions is not None:
-            regions.free_run(int(free_index.min()))
+            if self.free_group is not None:
+                self.free_group.append(self._copy_for_free_group(free_index))
+            else:
+                regions.free_tokens(free_index)
             return
         if self.free_group is None:
             self.swa_attn_allocator.free(free_index[free_index > 0])
@@ -941,6 +947,16 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             self.free_group.append(self._copy_for_free_group(free_index))
 
     def free_swa_segment(self, free_index: torch.Tensor, *, start_pos: int):
+        if free_index.numel() == 0:
+            return
+        regions = getattr(self, "_uocr_ring_regions", None)
+        if regions is not None:
+            if start_pos == 0:
+                if self.free_group is not None:
+                    self.free_group.append(self._copy_for_free_group(free_index))
+                else:
+                    regions.free_run(int(free_index[0]))
+            return
         self.free_swa(free_index)
 
     def free_full(self, free_index: torch.Tensor):
@@ -949,6 +965,19 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         return
 
     def free_segment(self, free_index: torch.Tensor, *, start_pos: int):
+        if free_index.numel() == 0:
+            return
+        regions = getattr(self, "_uocr_ring_regions", None)
+        if regions is not None:
+            # A ring request owns one whole region; release it only when the
+            # request's row is released from position 0, never on a partial
+            # segment (over-allocation, window trimming, ...).
+            if start_pos == 0:
+                if self.free_group is not None:
+                    self.free_group.append(self._copy_for_free_group(free_index))
+                else:
+                    regions.free_run(int(free_index[0]))
+            return
         # Single pool: the parent's split into an SWA and a full half would
         # release the same slots twice.
         self.free(free_index)

@@ -1119,8 +1119,8 @@ class TestInitCudaGraphState(CustomTestCase):
         self.assertIn("block_tables_swa", backend.graph_metadata)
         self.assertIn("swa_mask", backend.graph_metadata)
         self.assertIn("swa_indices", backend.graph_metadata)
-        # Mask width must equal the page-table capacity the captured FIA call
-        # reads: pages * page_size, so it is rounded down from total_context_len.
+        # The graph buffers share the block table's width, pages * page_size,
+        # so the token bound is rounded down to a whole number of pages.
         self.assertEqual(
             backend.graph_metadata["swa_indices"].shape,
             (((128 + 15) // 16) * 16,),

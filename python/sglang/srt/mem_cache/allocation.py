@@ -20,7 +20,7 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_write_dsv4_extend,
 )
 from sglang.srt.hardware_backend.npu.ring_swa import extend_locs as ring_extend_locs
-from sglang.srt.hardware_backend.npu.ring_swa import ring_swa_requested
+from sglang.srt.hardware_backend.npu.ring_swa import ring_write_slots
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     _ceil_group_count,
@@ -40,7 +40,6 @@ from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (
     attention_backends,
-    get_memory,
     get_parallel,
     get_schedule,
 )
@@ -449,20 +448,10 @@ def _prefix_last_locs(
     return last_locs
 
 
-_UOCR_RING_MODEL_TYPES = ("unlimited-ocr", "unlimited_ocr")
-
-
 def _ring_window(batch: ScheduleBatch) -> Optional[int]:
     """Sliding window when per-request prompt+ring regions are in play."""
-    if not ring_swa_requested():
-        return None
-    if not get_memory().disable_radix_cache:
-        # Prefix sharing would put prompt pages outside the private region.
-        return None
-    hf_config = batch.model_config.hf_config
-    if hf_config.model_type not in _UOCR_RING_MODEL_TYPES:
-        return None
-    return getattr(hf_config, "sliding_window_size", None)
+    regions = getattr(batch.token_to_kv_pool_allocator, "_uocr_ring_regions", None)
+    return None if regions is None else regions.window
 
 
 def _ring_regions(allocator):
@@ -874,7 +863,19 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
         bases = batch.req_to_token_pool.req_to_token[batch.req_pool_indices, 0].to(
             torch.int64
         )
-        out_cache_loc = bases + seq_lens_gpu
+        prompt_lens = torch.tensor(
+            [len(req.origin_input_ids) for req in batch.reqs],
+            dtype=torch.int64,
+            device=seq_lens_gpu.device,
+        )
+        # Store the physical ring slot, not the unbounded base + position, so
+        # row values (and frees) stay inside the request's own region.
+        out_cache_loc = ring_write_slots(
+            cache_loc=bases + seq_lens_gpu,
+            region_base=bases,
+            prompt_lens=prompt_lens,
+            window=ring_window,
+        )
     elif _alloc_page_size(batch) == 1:
         # Non-paged allocation
         out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)

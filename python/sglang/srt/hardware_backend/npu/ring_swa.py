@@ -40,7 +40,12 @@ class RingRegionAllocator(msgspec.Struct):
     def __post_init__(self) -> None:
         # Page 0 is the padded decode row's write target (its out_cache_loc is
         # zeroed), matching the paged allocators, which never hand out page 0.
-        first_page = 1 if self.total_pages > 1 else 0
+        if self.total_pages <= 1:
+            raise ValueError(
+                "ring SWA requires at least two KV pages "
+                f"(got total_pages={self.total_pages})"
+            )
+        first_page = 1
         self.free = [(first_page, self.total_pages)]
         self.runs = {}
         self.base_by_row = {}
@@ -67,6 +72,8 @@ class RingRegionAllocator(msgspec.Struct):
 
     def free_run(self, token: int) -> None:
         """Release the run whose base is ``token`` (no-op if already released)."""
+        if token % self.page_size:
+            return
         base_page = token // self.page_size
         pages = self.runs.pop(base_page, None)
         if pages is None:
@@ -91,6 +98,22 @@ class RingRegionAllocator(msgspec.Struct):
             merged.append((start, end))
         self.free = merged
         self.free_pages += pages
+
+    def free_tokens(self, free_index) -> None:
+        """Release every run whose base token appears in ``free_index``.
+
+        Ring rows store wrapped slots inside the request's own run, so a base
+        token identifies exactly one run. A partial segment that contains no
+        base token leaves its run to the request's final release.
+        """
+        if free_index is None or free_index.numel() == 0:
+            return
+        for token in free_index.tolist():
+            token = int(token)
+            if token % self.page_size:
+                continue
+            if token // self.page_size in self.runs:
+                self.free_run(token)
 
     def available_tokens(self) -> int:
         return self.free_pages * self.page_size

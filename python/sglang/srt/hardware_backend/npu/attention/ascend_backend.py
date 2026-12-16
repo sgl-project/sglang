@@ -186,6 +186,11 @@ class ForwardMetadata:
 
     # swa attention mask for graph mode decode
     swa_mask: Optional[torch.Tensor] = None
+    # Host-side reference lengths for one decode, computed once per forward.
+    reference_lens_decode: Optional[torch.Tensor] = None
+    # Eager extend is a re-prefill that appends generated tokens and must use
+    # the reference-aware native SDPA path.
+    reference_extend_sdpa: bool = False
 
     # prefix cache
     prefix_lens: Optional[torch.Tensor] = None
@@ -506,7 +511,9 @@ class AscendAttnBackend(AttentionBackend):
             self.reference_lens_dev = torch.zeros(
                 num_rows, dtype=torch.int64, device=self.device
             )
-            self.base_dev = torch.zeros_like(self.reference_lens_dev)
+            # -1 marks a row that has not been synced from an extend yet;
+            # _ring_graph_locs treats such rows as padding.
+            self.base_dev = torch.full_like(self.reference_lens_dev, -1)
             # Shared by the layers of one captured forward.
             self._ring_loc_cache = None
         self.graph_mode = False
@@ -991,21 +998,24 @@ class AscendAttnBackend(AttentionBackend):
         if forward_batch.seq_lens_cpu is not None:
             self.forward_metadata.seq_lens_cpu_int = forward_batch.seq_lens_cpu.int()
 
-        if self.ring_swa and forward_batch.forward_mode.is_decode_or_idle():
-            # Ring layout: attention never reads past prompt + window.
+        if self.prefill_aware_swa and forward_batch.forward_mode.is_decode_or_idle():
             prompt_lens = self.reference_lens[
                 forward_batch.req_pool_indices.cpu().long()
             ]
-            if self.forward_metadata.seq_lens_cpu_int is not None:
-                self.forward_metadata.seq_lens_cpu_int = torch.minimum(
-                    self.forward_metadata.seq_lens_cpu_int,
-                    prompt_lens.int() + self.sliding_window_size,
-                )
-            if self.forward_metadata.seq_lens is not None:
-                self.forward_metadata.seq_lens = torch.minimum(
-                    self.forward_metadata.seq_lens,
-                    prompt_lens.to(self.device).int() + self.sliding_window_size,
-                )
+            if self.ring_swa:
+                # Ring layout: attention never reads past prompt + window.
+                if self.forward_metadata.seq_lens_cpu_int is not None:
+                    self.forward_metadata.seq_lens_cpu_int = torch.minimum(
+                        self.forward_metadata.seq_lens_cpu_int,
+                        prompt_lens.int() + self.sliding_window_size,
+                    )
+                if self.forward_metadata.seq_lens is not None:
+                    self.forward_metadata.seq_lens = torch.minimum(
+                        self.forward_metadata.seq_lens,
+                        prompt_lens.to(self.device).int() + self.sliding_window_size,
+                    )
+            else:
+                self.forward_metadata.reference_lens_decode = prompt_lens
 
         if (
             not forward_batch.forward_mode.is_draft_extend_v2()
@@ -1230,17 +1240,35 @@ class AscendAttnBackend(AttentionBackend):
             and not self.ring_swa
             and forward_batch.forward_mode.is_decode_or_idle()
         ):
+            references = self.forward_metadata.reference_lens_decode
+            if references is None:
+                references = self.reference_lens[
+                    forward_batch.req_pool_indices.cpu().long()
+                ]
             positions = torch.arange(
                 self.forward_metadata.block_tables.shape[1] * self.page_size,
                 device=self.device,
             )
             self.forward_metadata.swa_mask = reference_swa_decode_mask(
                 self.forward_metadata.seq_lens,
-                self.reference_lens[forward_batch.req_pool_indices.cpu().long()].to(
-                    self.device
-                ),
+                references.to(self.device),
                 positions,
                 self.sliding_window_size,
+            )
+
+        if (
+            self.prefill_aware_swa
+            and not self.ring_swa
+            and forward_batch.forward_mode.is_extend()
+            and forward_batch.reference_lens_cpu is not None
+            and forward_batch.seq_lens_cpu is not None
+        ):
+            self.forward_metadata.reference_extend_sdpa = any(
+                seq_len > prompt_len
+                for seq_len, prompt_len in zip(
+                    forward_batch.seq_lens_cpu.tolist(),
+                    forward_batch.reference_lens_cpu,
+                )
             )
 
     def _create_forward_metadata(self) -> ForwardMetadata:
@@ -1389,6 +1417,7 @@ class AscendAttnBackend(AttentionBackend):
             # SWA mask: True = masked out (don't attend), False = attend.
             # Pre-allocated at max size, sliced per batch size during capture,
             # content updated via copy_() during replay.
+            # The width is the page-table capacity FIA reads, for any page size.
             self.graph_metadata["swa_mask"] = torch.ones(
                 (max_bs, 1, (total_context_len // self.page_size) * self.page_size),
                 dtype=torch.bool,
@@ -1553,6 +1582,7 @@ class AscendAttnBackend(AttentionBackend):
         """Ring write slot and visible KV length, from the graph's static buffers."""
         n = forward_batch.out_cache_loc.shape[0]
         key = (
+            id(forward_batch),
             n,
             forward_batch.out_cache_loc.data_ptr(),
             forward_batch.seq_lens.data_ptr(),
@@ -1563,16 +1593,19 @@ class AscendAttnBackend(AttentionBackend):
         rows = forward_batch.req_pool_indices[:n]
         lens = forward_batch.seq_lens[:n]
         prompt = self.reference_lens_dev[rows]
+        base = self.base_dev[rows]
         slots = ring_write_slots(
             cache_loc=forward_batch.out_cache_loc[:n],
-            region_base=self.base_dev[rows],
+            region_base=base,
             prompt_lens=prompt,
             window=self.sliding_window_size,
         )
-        slots = torch.where(lens > 0, slots, torch.zeros_like(slots))
+        valid = (lens > 0) & (prompt > 0) & (base >= 0)
+        slots = torch.where(valid, slots, torch.zeros_like(slots))
         visible = attn_len(
             prompt_lens=prompt, seq_lens=lens, window=self.sliding_window_size
         )
+        visible = torch.where(valid, visible, torch.zeros_like(visible))
         self._ring_loc_cache = (key, slots, visible)
         return slots, visible
 
@@ -3037,13 +3070,7 @@ class AscendAttnBackend(AttentionBackend):
             if (
                 self.prefill_aware_swa
                 and not self.ring_swa
-                and any(
-                    seq_len > prompt_len
-                    for seq_len, prompt_len in zip(
-                        forward_batch.seq_lens_cpu.tolist(),
-                        forward_batch.reference_lens_cpu,
-                    )
-                )
+                and self.forward_metadata.reference_extend_sdpa
             ):
                 query = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
                 output = q.new_empty(
@@ -5000,6 +5027,11 @@ class AscendAttnBackend(AttentionBackend):
                 output = q.new_empty(
                     (num_tokens, layer.tp_q_head_num, layer.v_head_dim)
                 )
+                references = self.forward_metadata.reference_lens_decode
+                if references is None:
+                    references = self.reference_lens[
+                        forward_batch.req_pool_indices.cpu().long()
+                    ]
                 self.native_attn.run_sdpa_forward_decode(
                     query,
                     output,
@@ -5011,9 +5043,7 @@ class AscendAttnBackend(AttentionBackend):
                     scaling=layer.scaling,
                     enable_gqa=layer.tp_q_head_num != layer.tp_k_head_num,
                     sliding_window_size=self.sliding_window_size,
-                    reference_lens=self.reference_lens[
-                        forward_batch.req_pool_indices.cpu().long()
-                    ],
+                    reference_lens=references,
                     logit_cap=layer.logit_cap,
                     logit_capping_method=layer.logit_capping_method,
                 )
