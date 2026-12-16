@@ -1046,10 +1046,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             return indexer_metadata, None
         from sglang.srt.hardware_backend.npu.attention.qsa import prepare_qsa_metadata
 
-        selection, attention = prepare_qsa_metadata(
+        npu_qsa, npu_attention = prepare_qsa_metadata(
             self, indexer_metadata, batch, mode, spec_info
         )
-        return msgspec.structs.replace(indexer_metadata, npu_qsa=selection), attention
+        return msgspec.structs.replace(indexer_metadata, npu_qsa=npu_qsa), npu_attention
 
     def init_forward_metadata(self, forward_batch):
         if self._cp_kv_pending is not None:
@@ -1889,11 +1889,11 @@ class QwenSparseAttnBackend(AttentionBackend):
         if _is_npu or not q.is_cuda:
             metadata = self._resolve_metadata(forward_batch)
             if _is_npu and self._uses_block_indices(topk_indices):
-                plan = metadata.npu_attention
-                if plan is not None:
+                npu_attention = metadata.npu_attention
+                if npu_attention is not None:
                     # [NPU QSA block path] Pass block IDs to the FIA/GBSA prefill plan.
                     cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
-                    output = plan.attend(
+                    output = npu_attention.attend(
                         q, cache.key(), cache.value(), topk_indices, layer.scaling
                     )
                     return self._pad_extend_output(output, num_output_rows)
@@ -2480,10 +2480,14 @@ class QwenSparseAttnBackend(AttentionBackend):
         k_buffer = pool.layer_router.read(layer.layer_id).key()
         v_buffer = pool.layer_router.read(layer.layer_id).value()
         metadata = self._resolve_metadata(forward_batch)
-        plan = metadata.npu_attention
-        if _is_npu and self._uses_block_indices(topk_indices) and plan is not None:
+        npu_attention = metadata.npu_attention
+        if (
+            _is_npu
+            and self._uses_block_indices(topk_indices)
+            and npu_attention is not None
+        ):
             # [NPU QSA block path] GBSA reads block IDs directly for decode and verify.
-            return plan.attend(
+            return npu_attention.attend(
                 q, k_buffer, v_buffer, topk_indices, layer.scaling
             ).flatten(1)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
