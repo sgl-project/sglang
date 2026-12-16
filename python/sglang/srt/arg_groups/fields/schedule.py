@@ -120,7 +120,7 @@ class Schedule(msgspec.Struct):
     ] = None
     prefill_pace_min_forward_tokens: A[
         Optional[int],
-        "In prefill forwards of at least this much compute, each CUDA graph launch first waits until fewer than 6 earlier launches of such forwards are unfinished on its stream, so the scheduler thread does not park in the driver for a whole long forward. Compute is counted in token equivalents: a new token counts 1 plus its attention over the context, weighed by the model's attention FLOPs against the rest of its FLOPs per token. Needs SGLANG_ENABLE_CUDA_GRAPH_DEDUP=1 and a captured breakable prefill CUDA graph; not with the CUDA graph memory saver. Unset: no pacing.",
+        "In prefill forwards of at least this much compute, each CUDA graph launch first waits until fewer than 6 earlier launches of such forwards are unfinished on its stream, so the scheduler thread does not park in the driver for a whole long forward. Compute is counted in token equivalents: a new token counts 1 plus its attention over the context, weighed by the model's attention FLOPs against the rest of its FLOPs per token; linear-attention layers do not count as attending. Supported config classes: Llama, Mistral, Qwen2, Qwen3, Qwen3.5, Qwen2-MoE, Qwen3-MoE, Qwen3-Next, Mixtral, gpt-oss, DeepSeek-V2, DeepSeek-V3 and Muse Spark; others fail at startup. Needs SGLANG_ENABLE_CUDA_GRAPH_DEDUP=1 and a captured breakable prefill CUDA graph; not with the CUDA graph memory saver. Unset: no pacing.",
     ] = None
     prefill_chunk_share_min_tokens: A[
         int,
