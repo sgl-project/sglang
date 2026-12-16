@@ -89,6 +89,14 @@ _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED",
 # Default off, read once: MTP draft decode steps on an FP8 pool read the borrowed selection
 # straight from the pool (qsa/pool_decode.k14_mtp_lookup_pool_decode) instead of pack + trtllm.
 _K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
+# QSA4 (default off, q38_ab keys): K14 also at TEP (attention TP 4); K14F: the BF16 k/v cast rides the K14 write and
+# the output gate rides its merge (byte-equal to the stock casts / fused_sigmoid_mul).
+_QSA4_K14_TEP = os.environ.get("SGLANG_QSA4_K14_TEP", "0") == "1"
+_QSA4_K14F = os.environ.get("SGLANG_QSA4_K14F", "0") == "1"
+
+
+def _k14_tp_ok() -> bool:
+    return get_parallel().tp_size == 1 or (_QSA4_K14_TEP and is_sm103_tep())
 # L44, default off, read once: the verify/draft fallback hands BF16 K/V to _qsa_fused_kv_prepare, which
 # casts them while it writes the pool and packs (bitwise the stock k.to/v.to), saving two torch casts a layer.
 _L44_KV_CAST_IN_PREPARE = os.environ.get("SGLANG_Q38_QSA_KV_CAST_IN_PREPARE", "0") == "1"
@@ -1138,7 +1146,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise RuntimeError(
                 "QSA backend requires a ModelRunner to initialize CUDA graph state"
             )
-        if is_sm103_tep() and qsa_pool_decode.FUSED_FP8_KV_WRITE:
+        if is_sm103_tep() and (qsa_pool_decode.FUSED_FP8_KV_WRITE or _QSA4_K14F):
             # The cast-write check must run before capture, or the stock casts stay in the graph.
             pool = self.token_to_kv_pool or getattr(self.runner, "token_to_kv_pool", None)
             mapping = getattr(pool, "full_attention_layer_id_mapping", None)
@@ -2074,7 +2082,15 @@ class QwenSparseAttnBackend(AttentionBackend):
                 _L44_ELFOLD
                 and _L44_KV_CAST_IN_PREPARE
                 and forward_batch.forward_mode.is_decode()
-                and not (_K14_MTP_POOL_DECODE and get_parallel().tp_size == 1)
+                and not (_K14_MTP_POOL_DECODE and _k14_tp_ok())
+            )
+            or (
+                _QSA4_K14F
+                and _K14_MTP_POOL_DECODE
+                and forward_batch.forward_mode.is_decode()
+                and isinstance(indices, DeferredMtpSparseIndices)
+                and not kv_prestored
+                and _k14_tp_ok()
             ),
         )
         if prefix is None:
@@ -2265,9 +2281,18 @@ class QwenSparseAttnBackend(AttentionBackend):
                     union, q, k, v, kc, vc, loc, layer, forward_batch, metadata,
                     indices, width, kv_prestored,
                 )
-        if k.dtype != kc.dtype and not (  # SGLANG_QSA_FUSED_FP8_KV_WRITE deferred them: the stock casts
+        k14 = (
+            _K14_MTP_POOL_DECODE
+            and mode.is_decode()
+            and isinstance(indices, DeferredMtpSparseIndices)
+            and _k14_tp_ok()
+            and is_sm100_supported()
+            and not kv_prestored
+            and qsa_pool_decode.k14_admits(rows, kc, q, width)
+        )
+        if k.dtype != kc.dtype and not (k14 and _QSA4_K14F) and not (  # deferred casts: the stock casts
             _L44_KV_CAST_IN_PREPARE
-            and not (_K14_MTP_POOL_DECODE and mode.is_decode() and get_parallel().tp_size == 1)
+            and not (_K14_MTP_POOL_DECODE and mode.is_decode() and _k14_tp_ok())
             and k.stride(-1) == v.stride(-1) == 1
             and (k.dim() == 2 or k.stride(-2) == v.stride(-2) == kc.shape[-1])
         ):
@@ -2275,24 +2300,32 @@ class QwenSparseAttnBackend(AttentionBackend):
             v = v.to(vc.dtype)
         if _L44_ELFOLD and k.dtype != kc.dtype and mode.is_decode():
             _l44_elfold_once("cast", rows)
-        if (
-            _K14_MTP_POOL_DECODE
-            and mode.is_decode()
-            and isinstance(indices, DeferredMtpSparseIndices)
-            and get_parallel().tp_size == 1
-            and is_sm100_supported()
-            and not kv_prestored
-            and qsa_pool_decode.k14_admits(rows, kc, q, width)
-        ):
+        if k14:
             # MTP draft decode read straight from the FP8 pool (no packed copy).
             row_requests = metadata.row_req_pool_indices
             if row_requests is None:
                 row_requests = forward_batch.req_pool_indices
+            merge_gate = None
+            if (
+                _QSA4_K14F
+                and output_gate is not None
+                and output_gate.dtype == torch.bfloat16
+                and output_gate.shape[0] == rows
+                and output_gate.stride(-1) == 1
+                and output_gate.numel() == rows * layer.tp_q_head_num * layer.head_dim
+            ):
+                merge_gate = output_gate.view(rows, layer.tp_q_head_num, layer.head_dim)
             _log_qsa_mtp_batched_once("K14 MTP pool decode", rows)
-            return qsa_pool_decode.k14_mtp_lookup_pool_decode(
+            if _QSA4_K14_TEP and get_parallel().tp_size != 1:
+                _log_qsa_mtp_batched_once(
+                    "QSA4 K14 TEP cast=%s gate=%s" % (k.dtype != kc.dtype, merge_gate is not None), rows)
+            output = qsa_pool_decode.k14_mtp_lookup_pool_decode(
                 q, kc, vc, k, v, loc, self.req_to_token_pool.req_to_token, row_requests,
-                indices, metadata.sequence_lengths, layer.scaling,
+                indices, metadata.sequence_lengths, layer.scaling, gate=merge_gate,
             )
+            if merge_gate is not None:
+                return output, True
+            return output
         return self._forward_trtllm_sparse(
             q.reshape(rows, layer.tp_q_head_num, layer.head_dim),
             kc,
@@ -3610,6 +3643,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if save_kv_cache:
             fused_output = self._try_fused_kv_attention(
                 q, k, v, layer, forward_batch, topk_indices,
+                output_gate=kwargs.get("q38_output_gate") if _QSA4_K14F else None,
                 kv_prestored=bool(kwargs.get("q38_kv_prestored", False)),
             )
             if fused_output is not None:

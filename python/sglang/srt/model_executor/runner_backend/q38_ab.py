@@ -87,6 +87,11 @@ KEYS = {
                                     lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_QSAF_STAGE1": [(_QI, "_QSAF_STAGE1", _b()), (_S1, "ENABLED", _b())],
     "SGLANG_QSA4_FS": [(_QI, "_QSA4_FS", _b())],  # QSA4: fold + rows4 score in one launch (TEP verify)
+    # QSA4: K14 MTP draft decode at TEP, and its fused cast + gate form
+    "SGLANG_K14_MTP_POOL_DECODE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_K14_MTP_POOL_DECODE", _b())],
+    "SGLANG_QSA4_K14_TEP": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_K14_TEP", _b())],
+    "SGLANG_QSA4_K14F": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_K14F", _b()),
+                         ("sglang.srt.models.qwen4_exp", "_QSA4_K14F", _b())],
     "SGLANG_Q38_QSAF_STAGE1_REQ": [(_QI, "_QSAF_STAGE1_REQ", lambda v: tuple(
         int(x) for x in ((v if v is not None else "") or "0-1048576").split("-")))],
     "SGLANG_Q38_QSAF_STAGE1_KC_MULT": [(_S1, "KC_MULT", lambda v: float(("3" if v is None else v) or 3))],

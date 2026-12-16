@@ -603,7 +603,7 @@ def _k14_write_kv_count(
     K, V, NK, NV, LOC, NK_STRIDE, NV_STRIDE, IDX, LREQ, CAPTURED_LEN, LQPOS, LENGTH, COUNTS,
     MAP, REQ, SLOTS, MAP_STRIDE,
     H: tl.constexpr, D: tl.constexpr, T: tl.constexpr, TAIL: tl.constexpr, BT: tl.constexpr,
-    USE_PDL: tl.constexpr, SLOT_TABLE: tl.constexpr, COMPACT: tl.constexpr = False,
+    USE_PDL: tl.constexpr, SLOT_TABLE: tl.constexpr, COMPACT: tl.constexpr = False, CAST: tl.constexpr = False,
 ):
     # COMPACT (draft-extend selected rows): IDX is the rows' own [rows, T] token positions; the slot
     # table holds exactly the valid tokens (the union path's attended set) and COUNTS their number.
@@ -619,6 +619,9 @@ def _k14_write_kv_count(
     if not COMPACT:
         k = tl.load(NK + row.to(tl.int64) * NK_STRIDE + head * D + d)
         v = tl.load(NV + row.to(tl.int64) * NV_STRIDE + head * D + d)
+        if CAST:  # BF16 k/v_new: _qsa_write_new_kv_e4m3's cast (write_new_kv_e4m3_ok checked it on this device)
+            k = k.to(tl.float32).to(K.dtype.element_ty)
+            v = v.to(tl.float32).to(V.dtype.element_ty)
         tl.store(K + slot * H * D + head * D + d, k, mask=slot != 0)
         tl.store(V + slot * H * D + head * D + d, v, mask=slot != 0)
     if head == 0:
@@ -732,10 +735,11 @@ def k14_admits(rows, k_cache, q, width) -> bool:
 
 def k14_mtp_lookup_pool_decode(
     q, k_cache, v_cache, k_new, v_new, loc, req_to_token, row_requests, lookup, sequence_lens, scale,
-    out=None, waves=4.0, bn=64, num_warps=4, num_stages=4, pdl=True, slot_table=True,
+    out=None, waves=4.0, bn=64, num_warps=4, num_stages=4, pdl=True, slot_table=True, gate=None,
 ):
     """q [rows, QH*256] or [rows, QH, 256] bf16; k/v_cache [slots, H, 256] e4m3; k/v_new [rows, H, 256]
-    (already e4m3); lookup: DeferredMtpSparseIndices. Returns [rows, QH*256] bf16.
+    (e4m3, or bf16 cast in the write); lookup: DeferredMtpSparseIndices; gate: optional [rows, QH, 256] bf16 output
+    gate applied in the merge (fused_sigmoid_mul's arithmetic). Returns [rows, QH*256] bf16.
     Defaults (waves 4, BN 64, 4 stages, slot table) are tuned for 48-80 rows."""
     rows = loc.numel()
     kv_heads, dim = k_cache.shape[1], k_cache.shape[2]
@@ -755,13 +759,15 @@ def k14_mtp_lookup_pool_decode(
     m_buf, l_buf, acc_buf, counts, slots = _k14_buffers(q.device, nparts, gp, dim, rows, T)
     nk = k_new.reshape(rows, kv_heads * dim)
     nv = v_new.reshape(rows, kv_heads * dim)
-    assert nk.stride(-1) == 1 and nv.stride(-1) == 1 and nk.dtype == k_cache.dtype
+    cast = nk.dtype != k_cache.dtype
+    assert nk.stride(-1) == 1 and nv.stride(-1) == 1 and nv.dtype == nk.dtype
+    assert not cast or (nk.dtype == torch.bfloat16 and k_cache.dtype == torch.float8_e4m3fn)
     pdl_kw = {"launch_pdl": True} if pdl else {}
     _k14_write_kv_count[(rows, kv_heads)](
         k_cache, v_cache, nk, nv, loc, nk.stride(0), nv.stride(0),
         lookup.indices, lookup.requests, lookup.captured_len, lookup.positions, sequence_lens, counts,
         req_to_token, row_requests, slots, req_to_token.stride(0),
-        kv_heads, dim, T, tail, triton.next_power_of_2(T), pdl, slot_table, num_warps=8, **pdl_kw,
+        kv_heads, dim, T, tail, triton.next_power_of_2(T), pdl, slot_table, CAST=cast, num_warps=8, **pdl_kw,
     )
     _k14_pool_lookup_splitk[(rows, kv_heads, splits)](
         q3, k_cache, v_cache, loc, req_to_token, row_requests,
@@ -771,9 +777,12 @@ def k14_mtp_lookup_pool_decode(
         num_warps=num_warps, num_stages=num_stages, **pdl_kw,
     )
     sb = min(16, triton.next_power_of_2(splits))
+    gate_kw = {}
+    if gate is not None:
+        gate_kw = dict(GATE=gate, GATE_STRIDE_ROW=gate.stride(0), GATE_STRIDE_HEAD=gate.stride(1), HAS_GATE=True)
     _qsa_pool_merge[(rows * qh,)](
         m_buf, l_buf, acc_buf, out, out.stride(0), kv_heads, dim, gq, gp, splits, sb, pdl,
-        num_warps=2, **pdl_kw,
+        num_warps=2, **gate_kw, **pdl_kw,
     )
     return out
 
