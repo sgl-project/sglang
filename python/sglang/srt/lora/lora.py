@@ -36,6 +36,7 @@ from sglang.srt.lora.lora_config import (
     get_lora_leaf_names,
     get_normalized_target_modules,
 )
+from sglang.srt.lora.utils import get_hidden_dim
 from sglang.srt.model_loader.loader import DefaultModelLoader
 
 # Matches both per-expert keys ("...experts.0.<module>...") and shared-outer
@@ -304,36 +305,30 @@ class LoRAAdapter(nn.Module):
                 f"LoRA adapter {self.uid} targets {sorted(target_module)} without "
                 "v_proj, but the base model fuses them into qkv_proj."
             )
-        # Standalone q_proj models (e.g. Mistral Large 4 MLA) have no k_proj/v_proj to fuse.
-        if target_module == {"q_proj"}:
-            return
 
         for weight_name in weight_names:
-            # We assume every lora adaptor should contain lora modules for q_proj
-            if "q_proj" in weight_name:
-                q_name = weight_name
-                k_name = weight_name.replace("q_proj", "k_proj")
-                v_name = weight_name.replace("q_proj", "v_proj")
-                qkv_name = weight_name.replace("q_proj", "qkv_proj")
-
-                # If k_proj doesn't have lora, initialize it to zero
-                k_proj_weight = (
-                    weights[k_name]
-                    if "k_proj" in target_module
-                    else torch.zeros_like(weights[v_name])
+            # Keyed on v_proj, so a standalone q_proj (Mistral Large 4 MLA) stays unpacked.
+            if ".v_proj." in weight_name:
+                v_name = weight_name
+                v = weights.pop(v_name)
+                k = weights.pop(v_name.replace(".v_proj.", ".k_proj."), None)
+                q = weights.pop(v_name.replace(".v_proj.", ".q_proj."), None)
+                # A missing q or k slice is zero, so only the targeted slices update.
+                if k is None:
+                    k = torch.zeros_like(v)
+                if q is None and "lora_A" in v_name:
+                    q = torch.zeros_like(v)
+                elif q is None:
+                    _, qkv_dim = get_hidden_dim(
+                        "qkv_proj",
+                        self.base_hf_config,
+                        self.base_model,
+                        get_layer_id(v_name),
+                    )
+                    q = v.new_zeros(qkv_dim - k.shape[0] - v.shape[0], v.shape[1])
+                weights[v_name.replace(".v_proj.", ".qkv_proj.")] = torch.cat(
+                    (q, k, v), 0
                 )
-                weights[qkv_name] = torch.cat(
-                    (
-                        weights[q_name],
-                        k_proj_weight,
-                        weights[v_name],
-                    ),
-                    0,
-                )
-                weights.pop(q_name)
-                if "k_proj" in target_module:
-                    weights.pop(k_name)
-                weights.pop(v_name)
             elif "qkv_proj" in weight_name:
                 # If qkv_proj is already stacked, we normalize it following the SGL convention.
                 qkv_name = weight_name

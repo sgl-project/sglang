@@ -12,6 +12,7 @@ from sglang.srt.lora.lora import LoRAAdapter
 from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_manager import LoRAManager
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
+from sglang.srt.lora.torch_ops.lora_ops import sgemm_lora_a_fwd, sgemm_lora_b_fwd
 from sglang.srt.lora.utils import auto_detect_lora_target_modules, get_hidden_dim
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.models.pixtral import PixtralForConditionalGeneration
@@ -212,6 +213,67 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         tensors[k_key.replace("lora_A", "lora_B")] = torch.randn(1024, 16)
         with self.assertRaisesRegex(ValueError, "fuses them into qkv_proj"):
             load(_DummyLlama())
+
+    def test_v_proj_only_adapter_packs_into_qkv_proj(self):
+        """A v_proj-only adapter on a fused qkv_proj applies exactly its V delta,
+        with zero Q and K slices."""
+        hidden, r, q_dim, kv_dim = 16, 2, 16, 8
+        prefix = "base_model.model.model.layers.0.self_attn."
+        v_a, v_b = torch.randn(r, hidden), torch.randn(kv_dim, r)
+        adapter = LoRAAdapter(
+            uid="v_only",
+            config=LoRAConfig.from_dict(
+                dict(
+                    peft_type="LORA",
+                    r=r,
+                    lora_alpha=r,
+                    target_modules=r".*\.self_attn\.v_proj$",
+                )
+            ),
+            base_hf_config=SimpleNamespace(
+                num_hidden_layers=1,
+                hidden_size=hidden,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=4,
+            ),
+            load_config=None,
+            lora_backend=None,
+            base_model=_DummyLlama(),
+        )
+        adapter.initialize_weights_from_tensors(
+            {prefix + "v_proj.lora_A.weight": v_a, prefix + "v_proj.lora_B.weight": v_b}
+        )
+        weights = adapter.layers[0].weights
+        qkv_a = weights.pop(prefix + "qkv_proj.lora_A.weight")
+        qkv_b = weights.pop(prefix + "qkv_proj.lora_B.weight")
+        self.assertEqual(weights, {})
+        torch.testing.assert_close(qkv_a, torch.cat((torch.zeros(2 * r, hidden), v_a)))
+        torch.testing.assert_close(
+            qkv_b, torch.cat((torch.zeros(q_dim + kv_dim, r), v_b))
+        )
+
+        x = torch.randn(3, hidden)
+        batch = dict(
+            weight_indices=torch.tensor([0]),
+            seg_len_tensor=torch.tensor([3]),
+            lora_ranks=torch.tensor([r]),
+        )
+        delta = sgemm_lora_b_fwd(
+            sgemm_lora_a_fwd(
+                x,
+                qkv_a[None],
+                scaling_tensor=torch.tensor([1.0]),
+                num_slices=3,
+                **batch,
+            ),
+            qkv_b[None],
+            slice_offsets=torch.tensor([0, q_dim, q_dim + kv_dim, q_dim + 2 * kv_dim]),
+            **batch,
+        )
+        expected = torch.zeros(3, q_dim + 2 * kv_dim)
+        expected[:, q_dim + kv_dim :] = x @ v_a.T @ v_b.T
+        torch.testing.assert_close(delta, expected)
 
     def test_regex_resolves_attention_slices_of_a_fused_qkv_proj(self):
         self.assertEqual(
