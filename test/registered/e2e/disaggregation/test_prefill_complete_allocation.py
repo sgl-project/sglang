@@ -416,7 +416,7 @@ class TestJustInTimeAllocation(_PrefillCompleteServer):
         self._flush_when_idle()
         prompt = "The capital of France is Paris. " * 400
         forward_sleep = 0.3
-        requests.post(
+        admin_post(
             self.prefill_url + "/slow_down",
             json={"forward_sleep_time": forward_sleep},
             timeout=10,
@@ -438,7 +438,7 @@ class TestJustInTimeAllocation(_PrefillCompleteServer):
                     time.sleep(0.02)
                 slow = future.result(timeout=60)
         finally:
-            requests.post(
+            admin_post(
                 self.prefill_url + "/slow_down",
                 json={"forward_sleep_time": 0.0},
                 timeout=10,
