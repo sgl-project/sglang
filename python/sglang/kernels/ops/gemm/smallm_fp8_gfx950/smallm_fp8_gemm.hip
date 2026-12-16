@@ -150,3 +150,8 @@ SMALLM_FP8_GEMM(1, 1, 8, 8, 0)   // TP2 K = 4096, N = 4096, M <= 8
 SMALLM_FP8_GEMM(1, 1, 8, 8, 1)   // TP2 K = 4096, N = 4096, M <= 16
 SMALLM_FP8_GEMM(2, 1, 4, 16, 0)  // TP2 K = 4096, N = 4096, 17 <= M <= 40
 SMALLM_FP8_GEMM(3, 1, 4, 16, 0)
+// MiniMax-M3.1 TP4 rowwise-fp8 dense projections (MINIMAX_M31_SHAPES in __init__.py, SGLANG_SMALLM_FP8_GEMM).
+// Arguments are (MT = ceil(max M / 16), NT, STEPS, WAVES, XLDS); MT = 1 here, i.e. max M <= 16.
+SMALLM_FP8_GEMM(1, 1, 12, 8, 1)  // K = 6144, N = 2560 / 1280, M 1..8
+SMALLM_FP8_GEMM(1, 1, 8, 12, 1)  // K = 6144, N = 2560 / 1280 M 9..12, N = 1536 M 12..16
+SMALLM_FP8_GEMM(1, 2, 2, 6, 0)   // K = 768, N = 6144, M 4
