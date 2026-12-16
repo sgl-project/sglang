@@ -2884,6 +2884,7 @@ class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
             enable_hisparse=False,
             enable_prefill_cp=False,
             attn_cp_size=1,
+            dcp_size=1,
             enable_encoder_swa_bounded_replay=False,
             enable_decoder_swa_bounded_replay=False,
         )
@@ -2911,6 +2912,7 @@ class TestDeepSeekV4Bf16CacheValidation(CustomTestCase):
         ("HiSparse", dict(enable_hisparse=True)),
         ("context parallel", dict(enable_prefill_cp=True)),
         ("context parallel", dict(attn_cp_size=2)),
+        ("context parallel", dict(dcp_size=2)),
     )
 
     def test_supported_configurations_pass(self):

@@ -427,6 +427,42 @@ class TestNexN3LocalCheckpoint(CustomTestCase):
         theta, params = _public_rope()
         self.assertEqual(get_rope_config(config), (theta, {**params, "factor": 32}))
 
+    def test_compress_rope_type_must_be_yarn(self):
+        """The runtime builds YaRN tables for the compressed layers whatever type the
+        config names, so another type must fail at load, from the nested or the flat
+        schema and from the checkpoint or an override. transformers reads an absent
+        type as "default", which YaRN only equals at factor 1."""
+        flat = dict(
+            rope_scaling=dict(PUBLIC_V4_YARN),
+            rope_theta=10000.0,
+            compress_rope_theta=160000.0,
+        )
+        for nested, source, key in itertools.product(
+            (True, False), ("checkpoint", "override"), ("type", "rope_type")
+        ):
+            values = _checkpoint(**({} if nested else flat))
+            rope = {"compress": {key: "linear"}} if nested else {key: "linear"}
+            overrides = {}
+            if source == "override":
+                overrides["rope_scaling"] = rope
+            elif nested:
+                values["rope_scaling"]["compress"].update(rope["compress"])
+            else:
+                values["rope_scaling"].update(rope)
+            with (
+                self.subTest(nested=nested, source=source, key=key),
+                self.assertRaisesRegex(ValueError, f"rope_scaling {key}='linear'"),
+            ):
+                self._load(values, model_override_args=overrides)
+
+        untyped = _checkpoint()
+        for key in ("type", "rope_type"):
+            del untyped["rope_scaling"]["compress"][key]
+        with self.assertRaisesRegex(ValueError, "type='default' with factor=16"):
+            self._load(untyped)
+        untyped["rope_scaling"]["compress"]["factor"] = 1.0
+        self.assertEqual(self._load(untyped).rope_parameters["rope_type"], "default")
+
     def test_checkpoint_without_head_dims_keeps_its_rotary_factors(self):
         """A checkpoint giving neither head dim resolves to the runtime's 64 of 512,
         which the minimal configs' released 0.125 agrees with; they must still load."""

@@ -169,6 +169,19 @@ def _check_compress_attention_factor(*, settings: dict, factor: float) -> None:
         )
 
 
+def _check_compress_rope_type(rope: dict) -> None:
+    # The compressed layers always run YaRN tables, which are plain RoPE at factor 1.
+    factor = rope.get("factor", 1.0)
+    for key in ("type", "rope_type"):
+        rope_type = rope.get(key, "yarn")
+        if rope_type == "yarn" or (rope_type == "default" and factor == 1):
+            continue
+        raise ValueError(
+            f"Unsupported nex_n3 config: compressed rope_scaling {key}={rope_type!r} "
+            f"with factor={factor!r}; the DeepSeek-V4 runtime only implements 'yarn'"
+        )
+
+
 def _effective_rope_factor(*, overrides: dict, loaded: dict) -> float:
     # get_config merges a rope dict override into the loaded one; 1.0 is the
     # runtime's default factor.
@@ -351,7 +364,8 @@ def normalize_nex_n3_overrides(overrides: dict, *, config: NexN3Config) -> dict:
 
 def check_nex_n3_rotary(config: NexN3Config) -> None:
     # get_config calls this once the overrides are assigned,
-    # so the factors are judged on the head dims the runtime reads.
+    # so the RoPE type and the factors are judged on the values the runtime reads.
+    _check_compress_rope_type(config.rope_parameters or {})
     head_dims = {
         "qk_rope_head_dim": config.qk_rope_head_dim,
         "head_dim": config.head_dim,

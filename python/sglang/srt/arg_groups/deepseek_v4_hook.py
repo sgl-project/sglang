@@ -396,7 +396,7 @@ def _features_on_fp8_cache_rows(cfg) -> list[str]:
         features.append("HiCache / host offload")
     if cfg.enable_hisparse:
         features.append("HiSparse")
-    if cfg.enable_prefill_cp or cfg.attn_cp_size > 1:
+    if cfg.enable_prefill_cp or cfg.attn_cp_size > 1 or cfg.dcp_size > 1:
         features.append("context parallel")
     return features
 
