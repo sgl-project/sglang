@@ -15,7 +15,9 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
+    Mamba2Metadata,
 )
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
@@ -248,7 +250,103 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
 
 
 class AscendMamba2AttnBackend(AscendMambaAttnBackendBase):
-    pass
+    def __init__(self, model_runner: ModelRunner):
+        super().__init__(model_runner)
+        # NPU conv_state layout is [layers, pool, K-1, D]; base class reads
+        # conv_states_shape[-1] as the rolling window length (K-1).
+        raw_shape = self.state_pool.mamba_cache.conv[0].shape
+        self.conv_states_shape = (*raw_shape[:-2], raw_shape[-1], raw_shape[-2])
+
+    def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        super().init_cuda_graph_state(max_bs, max_num_tokens)
+        self.mamba_track_indices_buf = torch.zeros(
+            (max_bs,), dtype=torch.int64, device=self.device
+        )
+
+    def _capture_metadata(self, bs, req_pool_indices, forward_mode, spec_info):
+        meta = super()._capture_metadata(bs, req_pool_indices, forward_mode, spec_info)
+        if self.mamba_track_indices_buf is not None:
+            meta.mamba_track_indices = self.mamba_track_indices_buf[:bs]
+        return meta
+
+    def _replay_metadata(
+        self,
+        bs,
+        req_pool_indices,
+        forward_mode,
+        spec_info,
+        seq_lens_cpu,
+        num_padding=None,
+        in_capture=False,
+        mamba_track_indices=None,
+        ragged_verify_layout=None,
+        *args,
+        **kwargs,
+    ):
+        meta = super()._replay_metadata(
+            bs,
+            req_pool_indices,
+            forward_mode,
+            spec_info,
+            seq_lens_cpu,
+            num_padding=num_padding,
+            in_capture=in_capture,
+            mamba_track_indices=mamba_track_indices,
+            ragged_verify_layout=ragged_verify_layout,
+            *args,
+            **kwargs,
+        )
+        pad_n = (
+            0
+            if seq_lens_cpu is None
+            else int(
+                torch.count_nonzero(
+                    seq_lens_cpu == self.get_cuda_graph_seq_len_fill_value()
+                )
+            )
+        )
+        if pad_n > 0:
+            self.state_indices_list[bs - 1][bs - pad_n :] = self.pad_slot_id
+        if mamba_track_indices is not None and self.mamba_track_indices_buf is not None:
+            track_buf = self.mamba_track_indices_buf[:bs]
+            track_buf.copy_(self._translate_mamba_indices(mamba_track_indices[:bs]))
+            meta.mamba_track_indices = track_buf
+        return meta
+
+    def init_forward_metadata_out_graph(
+        self,
+        forward_batch: ForwardBatch,
+        in_capture: bool = False,
+    ):
+        metadata = self._replay_metadata(
+            forward_batch.batch_size,
+            forward_batch.req_pool_indices,
+            forward_batch.forward_mode,
+            forward_batch.spec_info,
+            forward_batch.seq_lens_cpu if not in_capture else None,
+            num_padding=(
+                0 if in_capture else getattr(forward_batch, "num_padding", None)
+            ),
+            in_capture=in_capture,
+            mamba_track_indices=getattr(forward_batch, "mamba_track_indices", None),
+            ragged_verify_layout=forward_batch.ragged_verify_layout,
+        )
+        spec_info = forward_batch.spec_info
+        draft_token_num = spec_info.draft_token_num if spec_info is not None else 1
+        self.forward_metadata = Mamba2Metadata.prepare_decode(
+            metadata,
+            forward_batch.seq_lens,
+            is_target_verify=forward_batch.forward_mode.is_target_verify(),
+            draft_token_num=draft_token_num,
+        )
+
+    def init_forward_metadata(self, forward_batch: ForwardBatch):
+        metadata = self._forward_metadata(forward_batch)
+        self.forward_metadata = Mamba2Metadata.prepare_mixed(
+            metadata,
+            self.mamba_chunk_size,
+            forward_batch,
+        )
 
 
 class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):

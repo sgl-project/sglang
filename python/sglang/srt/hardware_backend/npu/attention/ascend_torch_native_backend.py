@@ -178,15 +178,28 @@ class AscendTorchNativeAttnBackend:
                 per_req_key = per_req_key.to(per_req_query.dtype)
                 per_req_value = per_req_value.to(per_req_query.dtype)
 
+            swa_attn_mask = None
+            if is_swa_self_attn and causal and redundant_len > sliding_window_size + 1:
+                q_pos = torch.arange(redundant_len, device=per_req_query.device)[
+                    :, None
+                ]
+                k_pos = torch.arange(redundant_len, device=per_req_query.device)[
+                    None, :
+                ]
+                swa_attn_mask = (q_pos >= k_pos) & (
+                    (q_pos - k_pos) <= sliding_window_size
+                )
+
             if logit_cap > 0:
                 per_req_out_redundant = (
                     self.scaled_dot_product_attention_with_softcapping(
                         per_req_query_redundant.unsqueeze(0),
                         per_req_key.unsqueeze(0),
                         per_req_value.unsqueeze(0),
+                        attn_mask=swa_attn_mask,
                         enable_gqa=enable_gqa,
                         scale=scaling,
-                        is_causal=causal,
+                        is_causal=causal and swa_attn_mask is None,
                         logit_cap=logit_cap,
                         logit_capping_method=logit_capping_method,
                     )
@@ -199,9 +212,10 @@ class AscendTorchNativeAttnBackend:
                         per_req_query_redundant.unsqueeze(0),
                         per_req_key.unsqueeze(0),
                         per_req_value.unsqueeze(0),
+                        attn_mask=swa_attn_mask,
                         enable_gqa=enable_gqa,
                         scale=scaling,
-                        is_causal=causal,
+                        is_causal=causal and swa_attn_mask is None,
                     )
                     .squeeze(0)
                     .movedim(query.dim() - 2, 0)
