@@ -407,15 +407,22 @@ def flydsl_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return gemm_a16w16(x, weight, dtype=out_dtype, **launch)
 
 
-def rowmajor_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
-    """``x @ W.T`` (BF16 out) reading the stored row-major ``W [n, k]``."""
+def rowmajor_gemm(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """``x @ W.T`` (BF16 out) reading the stored row-major ``W [n, k]``. ``out`` (contiguous BF16 ``[m, n]``) is
+    written and returned instead of a fresh tensor, except by the FlyDSL launch, which returns its own."""
     if flydsl_gemm_applies(x, weight, torch.bfloat16):
         return flydsl_gemm(x, weight)
-    p = rowmajor_gemm_partials(x, weight)
+    p = rowmajor_gemm_partials(x, weight, out=out)
     if p.dtype == torch.bfloat16:
         return p
     m, n = p.shape[1:]
-    y = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+    y = (
+        out
+        if out is not None
+        else torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+    )
     b, w = _sum_block(m * n)
     _sum_partials[(triton.cdiv(m * n, b),)](p, y, m * n, p.shape[0], b, num_warps=w)
     return y
@@ -427,18 +434,23 @@ def rowmajor_gemm_partials_split(m: int, n: int, k: int) -> int:
     return cfg[2] if cfg else 1
 
 
-def rowmajor_gemm_partials(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def rowmajor_gemm_partials(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor | None = None
+) -> torch.Tensor:
     """FP32 split-K partials ``[SK, m, n]`` of ``x @ W.T`` for a consumer that sums them itself, or the BF16
-    product ``[m, n]`` when the tuned launch does not split K."""
+    product ``[m, n]`` when the tuned launch does not split K (written into ``out`` when given)."""
     m, k = x.shape
     n = weight.shape[0]
     bm = _bm(m)
     bn, bk, sk, warps, stages = ROW_MAJOR[(n, k, bm)]
-    p = (
-        torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
-        if sk == 1
-        else torch.empty((sk, m, n), device=x.device, dtype=torch.float32)
-    )
+    if sk == 1:
+        p = (
+            out
+            if out is not None
+            else torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+        )
+    else:
+        p = torch.empty((sk, m, n), device=x.device, dtype=torch.float32)
     _rowmajor_partial[(n // bn, sk)](
         x,
         weight,
