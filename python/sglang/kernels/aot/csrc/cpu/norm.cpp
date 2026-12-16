@@ -1470,6 +1470,7 @@ template <typename scalar_t>
 void fused_ar_norm_kernel_impl(
     scalar_t* __restrict__ input,
     scalar_t* __restrict__ residual,
+    scalar_t* __restrict__ scratch,
     const NormParams& post,
     const NormParams& pre,
     int64_t row_start,
@@ -1477,18 +1478,25 @@ void fused_ar_norm_kernel_impl(
     const char* const* sources,
     int world_size) {
   const int64_t d = post.D;
+  const int64_t scratch_stride = (sources ? 2 : 1) * d;
+
   at::parallel_for(0, rows, 0, [&](int64_t begin, int64_t end) {
-    std::vector<scalar_t> scratch((sources ? 2 : 1) * d);
-    auto* post_norm = scratch.data();
+    const int tid = at::get_thread_num();
+
+    scalar_t* post_norm = scratch + tid * scratch_stride;
+
     for (int64_t i = begin; i < end; ++i) {
       const int64_t offset = (row_start + i) * d;
       const scalar_t* reduced = input + offset;
+
       if (sources) {
-        auto* tmp = scratch.data() + d;
+        scalar_t* tmp = post_norm + d;
         reduce_sum(tmp, sources, i * d, d, world_size);
         reduced = tmp;
       }
+
       NormReduceGeneric<NormMode::RMSNorm, scalar_t, false>::apply(post_norm, reduced, nullptr, nullptr, post, d);
+
       NormReduceGeneric<NormMode::RMSNorm, scalar_t, true>::apply(
           input + offset, post_norm, nullptr, residual + offset, pre, d);
     }
@@ -1509,10 +1517,29 @@ void gemma4_ar_norm_rows(
     const char* const* sources,
     int world_size) {
   using scalar_t = at::BFloat16;
+
+  if (rows == 0) {
+    return;
+  }
+
   NormParams post{input, static_cast<float>(post_eps)};
   post.weight = post_weight.data_ptr();
+
   NormParams pre{input, static_cast<float>(pre_eps)};
   pre.weight = pre_weight.data_ptr();
+
+  const int64_t scratch_stride = (sources ? 2 : 1) * post.D;
+
+  auto scratch = at::empty({at::get_num_threads(), scratch_stride}, input.options());
+
   fused_ar_norm_kernel_impl<scalar_t>(
-      input.data_ptr<scalar_t>(), residual.data_ptr<scalar_t>(), post, pre, row_start, rows, sources, world_size);
+      input.data_ptr<scalar_t>(),
+      residual.data_ptr<scalar_t>(),
+      scratch.data_ptr<scalar_t>(),
+      post,
+      pre,
+      row_start,
+      rows,
+      sources,
+      world_size);
 }

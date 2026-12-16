@@ -768,21 +768,23 @@ void shm_allreduce_gemma_norm_cpu(
   if (ctx->group_size > 1 && use_symmetric && d % 32 == 0 && row_bytes <= capacity) {
     const int64_t chunk_rows = capacity / row_bytes;
     auto* base = reinterpret_cast<char*>(input.data_ptr<at::BFloat16>());
-    std::vector<const char*> sources(ctx->group_size);
     for (int64_t first = 0; first < input.size(0); first += chunk_rows) {
       const int64_t rows = std::min(chunk_rows, input.size(0) - first);
       auto* local = base + first * row_bytes;
       int& current = ctx->symmetric_current_buffer;
       char** buffers = large_symmetric ? ctx->distributed_buffer[current] : ctx->symmetric_buffer[current];
       symmetric_publish_chunk(ctx, buffers, local, rows * row_bytes);
-      for (int rank = 0; rank < ctx->group_size; ++rank) {
-        sources[rank] = buffers[rank];
-      }
+      const char* const* sources = buffers;
+      const char* tp2_sources[2];
+
       if (large_symmetric) {
-        sources[ctx->group_rank] = local;
+        tp2_sources[0] = buffers[0];
+        tp2_sources[1] = buffers[1];
+        tp2_sources[ctx->group_rank] = local;
+        sources = tp2_sources;
       }
       gemma4_ar_norm_rows(
-          input, residual, post_weight, pre_weight, post_eps, pre_eps, first, rows, sources.data(), ctx->group_size);
+          input, residual, post_weight, pre_weight, post_eps, pre_eps, first, rows, sources, ctx->group_size);
       current = 1 - current;
     }
     return;
