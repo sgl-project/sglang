@@ -222,7 +222,7 @@ rank, the tuple contains just the local batch. The root
 broadcasts the duration to every worker in the enclosing TP group. The step
 waits for the latest input transfer and preceding forward across those workers.
 Grouped ML bundles use global MoE work and per-rank attention features. Replay and
-legacy ML bundles use the largest local estimate. AISimulate passes one scheduled-request
+rank-local ML bundles use the largest local estimate. AISimulate passes one scheduled-request
 descriptor per rank to the SDK's `estimate_forward_pass_time_ms`, including
 empty ranks and each request's extend and past-KV lengths. For attention DP,
 omit `predictor.workload_distribution` to use the SDK's native distribution.
@@ -477,6 +477,8 @@ and synchronized batch steps from a real SGLang server. Then use
 [train_ml_time_predictor](src/sglang_simulator/tools/train_ml_time_predictor/README.md) to train a
 batch or grouped-step latency model. Installing the package provides `sglang-simulator-collect`
 and `sglang-simulator-train`, including a small collected training example.
+For [attention DP](src/sglang_simulator/tools/train_ml_time_predictor/README.md#attention-dp),
+collect both balanced and uneven rank loads. The trainer writes `latency_model_dp.pkl`.
 
 ## Prefill-decode disaggregation
 
