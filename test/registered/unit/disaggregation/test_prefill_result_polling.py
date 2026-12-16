@@ -1290,7 +1290,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
             )
         )
 
-        def enabled(is_mla=False, state_types=(), tree_cache=None):
+        def enabled(is_mla=False, is_hybrid_mla=False, state_types=(), tree_cache=None):
             stage = _PPEarlySendScheduler(is_last_rank=False)
             stage.tree_cache = (
                 UnifiedRadixCache.__new__(UnifiedRadixCache)
@@ -1300,6 +1300,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
             stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
                 kv_manager=SimpleNamespace(
                     is_mla_backend=is_mla,
+                    is_hybrid_mla_backend=is_hybrid_mla,
                     kv_args=SimpleNamespace(state_types=list(state_types)),
                 )
             )
@@ -1324,14 +1325,20 @@ class TestPPPrefillEarlySend(CustomTestCase):
         ):
             with self.subTest(cache_type=type(cache).__name__):
                 self.assertFalse(enabled(tree_cache=cache))
-        # Layouts no token-exact check covered keep the result path.
-        self.assertFalse(enabled(is_mla=True))
-        for state_type in (StateType.SWA, StateType.DSA, StateType.MAMBA):
-            with self.subTest(state_type=state_type):
-                self.assertEqual(
-                    enabled(state_types=[state_type]),
-                    state_type in _PP_PD_EARLY_SEND_STATE_TYPES,
-                )
+        self.assertTrue(enabled(is_mla=True))
+        # Layouts no token-exact check covered keep the result path: MLA KV beside
+        # Mamba state, and of the transferred state all but Mamba's.
+        self.assertFalse(enabled(is_hybrid_mla=True, state_types=[StateType.MAMBA]))
+        self.assertEqual(_PP_PD_EARLY_SEND_STATE_TYPES, {StateType.MAMBA})
+        for state_types, expected in (
+            ([StateType.MAMBA], True),
+            ([StateType.SWA], False),
+            ([StateType.DSA], False),
+            ([StateType.MAMBA, StateType.SWA], False),
+            ([StateType.MAMBA, StateType.DSA], False),
+        ):
+            with self.subTest(state_types=state_types):
+                self.assertEqual(enabled(state_types=state_types), expected)
 
     def test_flush_before_a_result_waits_only_for_that_results_forward(self):
         # The result of forward 5 is next: its sends must go out first, while the
@@ -1562,9 +1569,10 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.enable_staging = False
         self.enable_unified_cache_external_linker = False
         self.kv_checksum_computer = None
-        # MLA: a layout the early-send gate leaves on the result path.
+        # MLA KV beside no state. The early send admits it; the tests turn it off.
         self.kv_manager = SimpleNamespace(
             is_mla_backend=True,
+            is_hybrid_mla_backend=False,
             kv_args=SimpleNamespace(state_types=[], state_sub_pools=[]),
             kv_shard_size=1,
             enable_all_cp_ranks_for_transfer=False,
@@ -1821,6 +1829,8 @@ class TestPPResultSend(CustomTestCase):
 
         with (
             published_topology(**topology),
+            # The sends under test are the result path's, not the early send's.
+            envs.SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND.override(False),
             patch(
                 "sglang.srt.disaggregation.prefill._uses_write_through_cache",
                 uses_write_through,

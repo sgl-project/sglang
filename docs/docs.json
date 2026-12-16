@@ -347,7 +347,11 @@
     },
     {
       "source": "/developer_guide/bench_serving.html",
-      "destination": "/docs/developer_guide/bench_serving"
+      "destination": "/docs/developer_guide/server_traffic"
+    },
+    {
+      "source": "/docs/developer_guide/bench_serving",
+      "destination": "/docs/developer_guide/server_traffic"
     },
     {
       "source": "/developer_guide/benchmark_and_profiling.html",
@@ -395,7 +399,11 @@
     },
     {
       "source": "/diffusion/compatibility_matrix.html",
-      "destination": "/docs/sglang-diffusion/compatibility_matrix"
+      "destination": "/cookbook/diffusion/intro"
+    },
+    {
+      "source": "/docs/sglang-diffusion/compatibility_matrix",
+      "destination": "/cookbook/diffusion/intro"
     },
     {
       "source": "/diffusion/contributing.html",
@@ -958,6 +966,7 @@
             "icon": "book-open",
             "pages": [
               "docs/basic_usage/overview",
+              "docs/basic_usage/cli_guide",
               "docs/basic_usage/send_request",
               {
                 "group": "OpenAI-Compatible APIs",
@@ -1104,7 +1113,7 @@
                 "group": "Benchmarking",
                 "pages": [
                   "docs/developer_guide/benchmark_and_profiling",
-                  "docs/developer_guide/bench_serving"
+                  "docs/developer_guide/server_traffic"
                 ]
               },
               "docs/developer_guide/evaluating_new_models",
@@ -1301,8 +1310,7 @@
         "tab": "Cookbook",
         "groups": [
           {
-            "group": "Cookbook",
-            "icon": "book",
+            "group": "Overview",
             "pages": [
               "cookbook/intro",
               {
@@ -1636,6 +1644,12 @@
                       "cookbook/autoregressive/Xiaomi/MiMo-V2.5",
                       "cookbook/autoregressive/Xiaomi/MiMo-V2-Flash"
                     ]
+                  },
+                  {
+                    "group": "Zyphra",
+                    "pages": [
+                      "cookbook/autoregressive/Zyphra/Zaya1.5"
+                    ]
                   }
                 ]
               },
@@ -1801,6 +1815,7 @@
                     "pages": [
                       "cookbook/diffusion/Tencent/Hunyuan3D-2",
                       "cookbook/diffusion/Tencent/HunyuanImage3",
+                      "cookbook/diffusion/Tencent/HunyuanVideo-1.5",
                       "cookbook/diffusion/HY-Nomas/HY-Nomas"
                     ]
                   },
@@ -1819,28 +1834,28 @@
                     ]
                   }
                 ]
-              },
-              {
-                "group": "Browse",
-                "pages": [
-                  "cookbook/browse/by-modality",
-                  "cookbook/browse/by-use-case"
-                ]
-              },
-              {
-                "group": "SpecBundle",
-                "pages": [
-                  "cookbook/specbundle/supported_models",
-                  "cookbook/specbundle/specbundle_usage"
-                ]
-              },
-              {
-                "group": "Benchmarks",
-                "pages": [
-                  "cookbook/base/benchmarks/autoregressive_model_benchmark",
-                  "cookbook/base/benchmarks/diffusion_model_benchmark"
-                ]
               }
+            ]
+          },
+          {
+            "group": "SpecBundle",
+            "pages": [
+              "cookbook/specbundle/supported_models",
+              "cookbook/specbundle/specbundle_usage"
+            ]
+          },
+          {
+            "group": "Benchmarks",
+            "pages": [
+              "cookbook/base/benchmarks/autoregressive_model_benchmark",
+              "cookbook/base/benchmarks/diffusion_model_benchmark"
+            ]
+          },
+          {
+            "group": "Browse Models",
+            "pages": [
+              "cookbook/browse/by-modality",
+              "cookbook/browse/by-use-case"
             ]
           }
         ]
@@ -1854,15 +1869,6 @@
             "pages": [
               "docs/sglang-diffusion/index",
               "docs/sglang-diffusion/installation",
-              "docs/sglang-diffusion/compatibility_matrix",
-              {
-                "group": "Disaggregated serving",
-                "pages": [
-                  "docs/sglang-diffusion/disaggregation",
-                  "docs/sglang-diffusion/disaggregation/stage-deployments",
-                  "docs/sglang-diffusion/disaggregation/stage-contracts"
-                ]
-              },
               {
                 "group": "Usage",
                 "pages": [
@@ -1873,6 +1879,14 @@
                   "docs/sglang-diffusion/models_with_ar",
                   "docs/sglang-diffusion/models_with_pe",
                   "docs/sglang-diffusion/api/post_processing"
+                ]
+              },
+              {
+                "group": "Disaggregated serving",
+                "pages": [
+                  "docs/sglang-diffusion/disaggregation",
+                  "docs/sglang-diffusion/disaggregation/stage-deployments",
+                  "docs/sglang-diffusion/disaggregation/stage-contracts"
                 ]
               },
               {

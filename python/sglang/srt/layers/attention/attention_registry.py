@@ -639,26 +639,19 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     ShortConvAttnBackend,
                 )
 
-                linear_attn_backend = ShortConvAttnBackend(runner)
+                linear_attn_backend = ShortConvAttnBackend(
+                    runner,
+                    torch_indexing=isinstance(
+                        mamba2_config(runner.model_config), ZayaConfig
+                    ),
+                )
                 hybrid_backend_cls = ShortConvHybridAttnBackend
             else:
                 linear_attn_backend = Mamba2AttnBackend(runner)
-        elif kimi_linear_config(runner.model_config) is not None:
-            if _is_npu:
-                from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
-                    AscendKDAAttnBackend,
-                    AscendKDAHybridLinearAttnBackend,
-                )
-
-                linear_attn_backend = _create_linear_attention_backend(
-                    runner, AscendKDAAttnBackend
-                )
-                hybrid_backend_cls = AscendKDAHybridLinearAttnBackend
-            else:
-                linear_attn_backend = _create_linear_attention_backend(
-                    runner, KDAAttnBackend
-                )
-        elif glm5_next_config(runner.model_config) is not None:
+        elif (
+            kimi_linear_config(runner.model_config) is not None
+            or glm5_next_config(runner.model_config) is not None
+        ):
             if _is_npu:
                 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
                     AscendKDAAttnBackend,
@@ -679,6 +672,10 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
             spec_result = get_linear_attn_config(runner.model_config.hf_config)
             if spec_result is not None:
                 spec, cfg = spec_result
+                if spec.full_attn_backend_factory_name is not None:
+                    full_attn_backend = import_backend_class(
+                        spec.full_attn_backend_factory_name
+                    )(runner, full_attn_backend)
                 BackendClass = import_backend_class(spec.backend_class_name)
                 linear_attn_backend = _create_linear_attention_backend(
                     runner, BackendClass
