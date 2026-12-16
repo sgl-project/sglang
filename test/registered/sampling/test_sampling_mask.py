@@ -26,6 +26,7 @@ from sglang.srt.sampling.sampling_batch_info import (
     SamplingBatchInfo,
     SamplingFacts,
 )
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.sampling.sampling_pipeline import _adjust_after_watermark
 from sglang.srt.utils import is_hip, kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -443,6 +444,52 @@ class TestSamplingMaskCapture(CustomTestCase):
                     rtol=0,
                     atol=0,
                     equal_nan=True,
+                )
+
+    def test_pytorch_single_mask_row_packs_token_id_storage(self):
+        vocab_size = 64
+        cap = 8
+        self.sampler.sampling_mask_max_tokens = cap
+        weights = torch.arange(1, vocab_size + 1, dtype=torch.float32)
+        probs = (weights / weights.sum()).repeat(2, 1)
+        for other_top_k, capture_width in (
+            (16, 16),
+            (TOP_K_ALL, vocab_size),
+        ):
+            with self.subTest(other_top_k=other_top_k):
+                info = SimpleNamespace(
+                    sampling_seeds=None,
+                    facts=SamplingFacts.from_top_ks(
+                        4, other_top_k, need_top_p=False, need_min_p=False
+                    ),
+                    top_ks=torch.tensor([4, other_top_k], dtype=torch.int32),
+                    top_ps=torch.ones(2),
+                    min_ps=torch.zeros(2),
+                    sampling_mask_batch_indices=torch.tensor([0]),
+                )
+                with patch.object(
+                    sampler_module,
+                    "get_exec",
+                    return_value=SimpleNamespace(
+                        kernel=SimpleNamespace(sampling_backend="pytorch")
+                    ),
+                ):
+                    sampled, capture = self.sampler._sample_from_probs(
+                        probs.clone(), info, torch.zeros(2, dtype=torch.int64), False
+                    )
+                self.assertEqual(capture.token_ids.shape, (1, capture_width))
+                self.assertTrue(capture.token_ids[:, :cap].is_contiguous())
+
+                output = self.sampler._build_sampling_mask_output(
+                    sampled, capture, support_capture_indices=torch.tensor([0])
+                )
+                self.assertEqual(output.statuses.tolist(), [SamplingMaskStatus.OK])
+                self.assertEqual(output.lengths.tolist(), [4])
+                torch.testing.assert_close(output.token_ids, capture.token_ids[:, :cap])
+                self.assertTrue(output.token_ids.is_contiguous())
+                self.assertEqual(
+                    output.token_ids.untyped_storage().nbytes(),
+                    cap * output.token_ids.element_size(),
                 )
 
     def test_pytorch_capture_compacts_requested_rows(self):

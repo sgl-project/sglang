@@ -652,7 +652,14 @@ class Sampler(nn.Module):
             packed_token_ids = packed_positions.to(torch.int32)
         else:
             # The PyTorch producer already sorts weights and IDs together.
-            packed_token_ids = token_ids[:, :packed_size].contiguous()
+            packed_token_ids = token_ids[:, :packed_size]
+            # A single-row prefix can be contiguous and still retain the full row.
+            if packed_size < token_ids.shape[-1] and packed_token_ids.is_contiguous():
+                packed_token_ids = packed_token_ids.clone(
+                    memory_format=torch.contiguous_format
+                )
+            else:
+                packed_token_ids = packed_token_ids.contiguous()
             packed_weights = weights[:, :packed_size]
 
         support_logprobs = None
