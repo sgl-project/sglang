@@ -94,6 +94,7 @@ def _build_server_args(
         "prefill": ext.DisaggregationMode.Prefill,
         "decode": ext.DisaggregationMode.Decode,
     }[get_disagg().disaggregation_mode]
+    kv_event_block_size = scheduler.page_size * get_parallel().dcp_size
     deployment_info = {
         "disaggregation_bootstrap_port": get_disagg().disaggregation_bootstrap_port,
         "node_rank": get_parallel().node_rank,
@@ -129,7 +130,11 @@ def _build_server_args(
         # initialized KV publisher directly instead of calling get_init_info()
         # on a partially initialized scheduler.
         "kv_event_sources": scheduler.kv_events_publisher.local_kv_event_sources(
-            scheduler.page_size * get_parallel().dcp_size
+            kv_event_block_size
+        ),
+        # Private to this process: the listener reports only the gRPC stream.
+        "kv_event_relay": scheduler.kv_events_publisher.local_kv_event_relay(
+            kv_event_block_size
         ),
         # Every Rust listener of the deployment (`RustServer.gather_server_endpoints`).
         "rust_server_endpoints": scheduler.rust_server_endpoints,
@@ -181,6 +186,7 @@ def _build_server_args(
         enable_cache_report=get_serving().enable_cache_report,
         tokenizer_worker_num=get_serving().tokenizer_worker_num,
         detokenizer_worker_num=get_serving().detokenizer_worker_num,
+        tokenizer_backend=get_serving().tokenizer_backend,
         skip_tokenizer_init=get_serving().skip_tokenizer_init,
         skip_server_warmup=get_serving().skip_server_warmup,
         vlm_warmup_image_base64=vlm_warmup_image_base64,
