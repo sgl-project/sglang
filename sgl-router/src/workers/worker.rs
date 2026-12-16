@@ -55,6 +55,8 @@ pub struct EngineProfile {
     pub supports_inline_system: bool,
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
+    /// A PD decode engine accepts metadata-only `sglang-image-size://` URIs.
+    pub supports_pd_decode_image_sizes: bool,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -66,6 +68,7 @@ impl From<WireProtocol> for EngineProfile {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            supports_pd_decode_image_sizes: false,
         }
     }
 }
@@ -268,6 +271,7 @@ pub struct Worker {
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
     prefill_answers_alone: bool,
+    supports_pd_decode_image_sizes: bool,
 }
 
 impl Worker {
@@ -290,6 +294,7 @@ impl Worker {
             grpc_port,
             supports_inline_system,
             prefill_answers_alone,
+            supports_pd_decode_image_sizes,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -322,6 +327,7 @@ impl Worker {
             openai,
             supports_inline_system,
             prefill_answers_alone,
+            supports_pd_decode_image_sizes,
         }
     }
 
@@ -345,6 +351,12 @@ impl Worker {
     /// itself, as reported by its `/server_info`.
     pub fn prefill_answers_alone(&self) -> bool {
         self.prefill_answers_alone
+    }
+
+    /// Whether this PD decode engine accepts metadata-only `sglang-image-size://`
+    /// URIs instead of full image payloads, as reported by its `/server_info`.
+    pub fn supports_pd_decode_image_sizes(&self) -> bool {
+        self.supports_pd_decode_image_sizes
     }
 
     pub fn services(&self) -> BTreeSet<String> {
