@@ -1881,7 +1881,16 @@ def test_failed_disable_does_not_retry_failed_courier(monkeypatch):
 
     def fail_load():
         manager._mapped_courier = SimpleNamespace(
-            pending=lambda index: True, collect=collect, close=lambda: None
+            pending=lambda index: True,
+            collect=collect,
+            close=lambda: None,
+            stats={
+                "layers": 0,
+                "direct_read_bytes": 0,
+                "cached_layers": 0,
+                "probes": 0,
+                "probe_fraction_sum": 0.0,
+            },
         )
         manager._courier_inflight.add(1)
         raise RuntimeError("original allocation failure")
