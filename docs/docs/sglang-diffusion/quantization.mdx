@@ -268,7 +268,8 @@ a supported LingBot World realtime pipeline:
 
 ```bash
 pip install "sglang[diffusion,diffusion-qvg]"
-pip install --no-deps quant-videogen==0.1.0
+# From the SGLang checkout, with uv installed in PATH:
+python scripts/install_quant_videogen.py
 
 sglang serve \
   --model-path robbyant/lingbot-world-fast-diffusers \
