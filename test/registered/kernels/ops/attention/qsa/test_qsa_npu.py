@@ -170,7 +170,7 @@ def test_qsa_tp_prefill_selection_matches_unsharded(monkeypatch):
 def test_qsa_verify_ring_preserves_previous_key(width):
     from sglang.srt.hardware_backend.npu.attention.qsa import (
         NPUQSAIndexerMetadata,
-        store_ring,
+        store_pending_ring,
     )
     from sglang.srt.layers.attention.qsa.graph_metadata import launch_graph_metadata
     from sglang.srt.layers.attention.qsa.metadata import build_group_ring_slots
@@ -230,7 +230,7 @@ def test_qsa_verify_ring_preserves_previous_key(width):
         rope[slot].fill_(pos)
     positions = torch.arange(prefix, prefix + num_rows, device="npu")
     token_k = positions.bfloat16().view(-1, 1, 1).expand(-1, 1, 128).contiguous()
-    store_ring(pool, 0, indexer.pending_ring_slots, token_k, positions)
+    store_pending_ring(pool, 0, indexer.pending_ring_slots, token_k, positions)
     assert indexer.pending_ring_slots[width:].tolist() == [0] * width
     # Check every complete block, including the one that started before verify.
     expected = [[100, 101, 102, 103]]

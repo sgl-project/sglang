@@ -438,12 +438,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         self.qsa_profile = parse_qsa_profile(config)
         if _is_npu:
             from sglang.srt.hardware_backend.npu.attention.qsa_config import (
-                supports_qsa_block_attention,
+                supports_npu_qsa_block_path,
             )
 
             self.use_npu_qsa_block_path = (
                 self.qsa_profile is not None
-                and supports_qsa_block_attention(self.qsa_profile)
+                and supports_npu_qsa_block_path(self.qsa_profile)
             )
         req_pool = getattr(runner, "req_to_token_pool", None)
         self.compress_ratio = (
@@ -1044,9 +1044,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             or not indexer_metadata.token_to_batch_idx.numel()
         ):
             return indexer_metadata, None
-        from sglang.srt.hardware_backend.npu.attention.qsa import prepare_qsa_metadata
+        from sglang.srt.hardware_backend.npu.attention.qsa import (
+            build_indexer_and_attention_metadata,
+        )
 
-        npu_qsa, npu_attention = prepare_qsa_metadata(
+        npu_qsa, npu_attention = build_indexer_and_attention_metadata(
             self, indexer_metadata, batch, mode, spec_info
         )
         return msgspec.structs.replace(indexer_metadata, npu_qsa=npu_qsa), npu_attention
@@ -1892,12 +1894,12 @@ class QwenSparseAttnBackend(AttentionBackend):
                 npu_attention = metadata.npu_attention
                 if npu_attention is not None:
                     from sglang.srt.hardware_backend.npu.attention.qsa import (
-                        forward_qsa,
+                        forward_npu_qsa_block_path,
                     )
 
                     # [NPU QSA block path] Pass block IDs to the FIA/GBSA prefill plan.
                     cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
-                    output = forward_qsa(
+                    output = forward_npu_qsa_block_path(
                         q,
                         cache.key(),
                         cache.value(),
@@ -2495,10 +2497,12 @@ class QwenSparseAttnBackend(AttentionBackend):
             and self._uses_block_indices(topk_indices)
             and npu_attention is not None
         ):
-            from sglang.srt.hardware_backend.npu.attention.qsa import forward_qsa
+            from sglang.srt.hardware_backend.npu.attention.qsa import (
+                forward_npu_qsa_block_path,
+            )
 
             # [NPU QSA block path] GBSA reads block IDs directly for decode and verify.
-            return forward_qsa(
+            return forward_npu_qsa_block_path(
                 q, k_buffer, v_buffer, topk_indices, layer.scaling, npu_attention
             ).flatten(1)
         topk_indices = self._expand_block_indices(topk_indices, metadata)

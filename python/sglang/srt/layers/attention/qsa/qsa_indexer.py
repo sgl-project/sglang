@@ -229,10 +229,12 @@ class QSAIndexer(MultiPlatformOp):
             q_raw = qk[:, :q_width]
 
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.attention.qsa import norm_rope
+            from sglang.srt.hardware_backend.npu.attention.qsa import (
+                try_fused_norm_rope,
+            )
 
             # [NPU QSA block path] Fuse Q normalization and RoPE for each token.
-            q = norm_rope(
+            q = try_fused_norm_rope(
                 q_raw.reshape(-1, self.index_n_heads, self.index_head_dim),
                 positions,
                 self.q_layernorm,
@@ -254,10 +256,12 @@ class QSAIndexer(MultiPlatformOp):
         self, compressed_keys: torch.Tensor, block_positions: torch.Tensor
     ) -> torch.Tensor:
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.attention.qsa import norm_rope
+            from sglang.srt.hardware_backend.npu.attention.qsa import (
+                try_fused_norm_rope,
+            )
 
             # [NPU QSA block path] Apply RoPE to each pooled key at the block's start.
-            k = norm_rope(
+            k = try_fused_norm_rope(
                 compressed_keys.reshape(-1, self.index_kv_heads, self.index_head_dim),
                 block_positions,
                 self.k_layernorm,
@@ -375,10 +379,12 @@ class QSAIndexer(MultiPlatformOp):
                 # qsa_store_cache_rows requires keys to match the cache dtype.
                 and token_k.dtype == pool.index_state_dtype
             ):
-                from sglang.srt.hardware_backend.npu.attention.qsa import store_ring
+                from sglang.srt.hardware_backend.npu.attention.qsa import (
+                    store_pending_ring,
+                )
 
                 # [NPU QSA block path] Save pending keys and positions once.
-                store_ring(
+                store_pending_ring(
                     pool,
                     self.layer_id,
                     state_slots[: token_k.size(0)],

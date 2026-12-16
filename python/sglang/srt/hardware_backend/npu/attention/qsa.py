@@ -50,7 +50,7 @@ _PADDING_PAGE_ID = 0
 _INVALID_BLOCK_ID = -1
 
 
-def norm_rope(tensor, rope_positions, norm, rotary):
+def try_fused_norm_rope(tensor, rope_positions, norm, rotary):
     """Normalize and rotate indexer Q or K in one call, or return None to fall back."""
     if not (
         # The fused rotation uses NeoX pairs and interleaves axes for image positions.
@@ -112,9 +112,9 @@ class GBSAMetadata:
         )
         self.heads = heads
         self.max_query = max_query
-        self.schedule = self.build()
+        self.schedule = self._build_schedule()
 
-    def build(self):
+    def _build_schedule(self):
         """Split GBSA work across cores based on the block count for each query."""
         return attention.generic_block_sparse_attention_metadata(
             self.block_ids_template,
@@ -133,7 +133,7 @@ class GBSAMetadata:
             self.profile.block_topk
         )
         self.schedule_counts.copy_(schedule_counts)
-        self.schedule.copy_(self.build())
+        self.schedule.copy_(self._build_schedule())
 
 
 def _gbsa(q, k, v, blocks, scale, metadata: GBSAMetadata):
@@ -158,7 +158,7 @@ def _gbsa(q, k, v, blocks, scale, metadata: GBSAMetadata):
 
 
 @lru_cache(maxsize=1)
-def _fia_workspace(device, stream, block_topk):
+def _get_fia_mask_workspace(device, stream, block_topk):
     """Reuse the buffer that holds FIA's attention mask on this stream."""
     update_width = round_up(block_topk + _FIA_TAIL_UPDATE_SLOTS, _FIA_UPDATE_ALIGNMENT)
     return attention.QSAFIAMaskWorkspace(
@@ -192,7 +192,7 @@ def _fia(q, k, v, blocks, visible, pages, length, scale, out):
             visible[tile_rows],
             length,
             mask_width,
-            _fia_workspace(
+            _get_fia_mask_workspace(
                 q.device, torch.npu.current_stream(q.device), blocks.size(-1)
             ),
         )
@@ -310,7 +310,9 @@ def _lightning_indexer(index_q, compressed_k, metadata: LightningIndexerMetadata
     return blocks
 
 
-def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
+def build_indexer_and_attention_metadata(
+    backend, indexer_metadata, batch, mode, spec_info
+):
     """Prepare the indexer and attention inputs from the same batch.
 
     A and B have 300 and 320 cached tokens. Each new token is one query.
@@ -538,7 +540,7 @@ class NPUQSAIndexerMetadata:
             )
 
 
-def store_ring(pool, layer_id, state_slots, token_k, rope_positions):
+def store_pending_ring(pool, layer_id, state_slots, token_k, rope_positions):
     """Keep token keys and positions until their four-token block is complete."""
     from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
 
@@ -618,7 +620,9 @@ class NPUQSAAttentionMetadata:
                     )
 
 
-def forward_qsa(q, k, v, blocks, scale, metadata: NPUQSAAttentionMetadata):
+def forward_npu_qsa_block_path(
+    q, k, v, blocks, scale, metadata: NPUQSAAttentionMetadata
+):
     """Run each group's attention kernel and return results in query order."""
     k = k.view(-1, metadata.page_size, *k.shape[-2:])
     v = v.view(-1, metadata.page_size, *v.shape[-2:])

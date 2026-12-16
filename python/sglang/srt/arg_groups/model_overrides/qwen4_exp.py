@@ -94,10 +94,10 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
         overrides["page_size"] = 64
         if get_platform().is_npu:
             from sglang.srt.hardware_backend.npu.attention.qsa_config import (
-                supports_qsa_block_attention,
+                supports_npu_qsa_block_path,
             )
 
-            if supports_qsa_block_attention(profile):
+            if supports_npu_qsa_block_path(profile):
                 overrides["page_size"] = 128
         logger.info(
             "Setting page size to %d for compressed QSA "
