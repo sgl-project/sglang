@@ -271,6 +271,33 @@ class TestEncoderCacheIdentity(CustomTestCase):
         self.assertTrue(all(a != b for a, b in zip(changed, keys())))
 
 
+class TestEncoderAudioEmbeddingDim(CustomTestCase):
+    @staticmethod
+    def _audio_dim(audio_config, model):
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.model_config = SimpleNamespace(
+            hidden_size=4096,
+            hf_config=SimpleNamespace(audio_config=audio_config),
+        )
+        encoder.model = model
+        return encoder._infer_embedding_dims()[Modality.AUDIO]
+
+    def test_projected_audio_has_the_language_hidden_size(self):
+        # Qwen2-Audio: a 1280-wide tower, projected to the language model.
+        model = SimpleNamespace(multi_modal_projector=object())
+        self.assertEqual(self._audio_dim(SimpleNamespace(d_model=1280), model), 4096)
+
+    def test_output_dim_takes_precedence(self):
+        model = SimpleNamespace(multi_modal_projector=object())
+        audio_config = SimpleNamespace(d_model=1280, output_dim=3584)
+        self.assertEqual(self._audio_dim(audio_config, model), 3584)
+
+    def test_tower_without_a_projector_keeps_d_model(self):
+        self.assertEqual(
+            self._audio_dim(SimpleNamespace(d_model=1280), SimpleNamespace()), 1280
+        )
+
+
 class TestEncoderMetaRegistry(CustomTestCase):
     def test_stale_releases_do_not_block_each_other(self):
         async def run():
