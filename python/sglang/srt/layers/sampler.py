@@ -23,6 +23,7 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.logprob_processor import (
     OutputLogprobProcessor,
 )
+from sglang.srt.layers.sampling_renorm import request_top_p_renorm
 from sglang.srt.runtime_context import get_exec, get_parallel, get_server_args
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
@@ -396,7 +397,12 @@ class Sampler(nn.Module):
                     # the identity when no row asks for it, so skip it rather than
                     # allocating a full [B, V] copy that changes nothing.
                     if sampling_info.facts.need_top_p:
-                        probs = top_p_renorm_prob(probs, sampling_info.top_ps)
+                        probs = request_top_p_renorm(
+                            probs,
+                            sampling_info.top_ps,
+                            sampling_info,
+                            top_p_renorm_prob,
+                        )
                     if sampling_info.facts.need_top_k:
                         probs = top_k_renorm_prob(probs, sampling_info.top_ks)
                     batch_next_token_ids = min_p_sampling_from_probs(
@@ -445,8 +451,12 @@ class Sampler(nn.Module):
                                 capture_probs, capture_top_ks
                             )
                         if sampling_info.facts.need_top_p:
-                            top_p_probs = top_p_renorm_prob(
-                                capture_probs, capture_top_ps
+                            top_p_probs = request_top_p_renorm(
+                                capture_probs,
+                                capture_top_ps,
+                                sampling_info,
+                                top_p_renorm_prob,
+                                capture_indices=capture_rows,
                             )
                             if filtered_probs is capture_probs:
                                 filtered_probs = top_p_probs
