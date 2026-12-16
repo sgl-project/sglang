@@ -28,6 +28,17 @@ class _FakeTokenizerManager:
         self.answers = answers
         self.probes = []
         self.cancelled = False
+        self.minted = []
+        self.finished = []
+
+    def create_health_check_rid(self):
+        rid = f"{HEALTH_CHECK_RID_PREFIX}_{len(self.minted)}"
+        self.minted.append(rid)
+        return rid
+
+    def finish_health_check(self, rid):
+        self.finished.append(rid)
+        self.rid_to_state.pop(rid, None)
 
     async def generate_request(self, obj, request=None):
         self.probes.append(obj)
@@ -68,7 +79,10 @@ class TestRunGenerationProbe(CustomTestCase):
         self.assertTrue(self._run(tm))
         self.assertEqual(tm.rid_to_state, {})
         self.assertTrue(tm.cancelled)
-        self.assertTrue(tm.probes[0].rid.startswith(HEALTH_CHECK_RID_PREFIX))
+        # The rid is the one the manager minted, which it admits once, and the
+        # manager is told the probe is done.
+        self.assertEqual([probe.rid for probe in tm.probes], tm.minted)
+        self.assertEqual(tm.finished, tm.minted)
 
     def test_unanswered_probe_times_out_and_cleans_up(self):
         """A probe left in rid_to_state would count as an in-flight request and
@@ -77,6 +91,7 @@ class TestRunGenerationProbe(CustomTestCase):
         self.assertFalse(self._run(tm))
         self.assertEqual(tm.rid_to_state, {})
         self.assertTrue(tm.cancelled)
+        self.assertEqual(tm.finished, tm.minted)
 
 
 class TestProbeRequest(CustomTestCase):

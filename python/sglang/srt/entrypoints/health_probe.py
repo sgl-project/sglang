@@ -2,12 +2,10 @@
 
 import asyncio
 import time
-import uuid
 from typing import Optional, Union
 
 import fastapi
 
-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.runtime_context import get_disagg
@@ -45,9 +43,8 @@ async def run_generation_probe(
     Any message from the scheduler counts: a busy scheduler acknowledges the
     probe instead of running it.
     """
-    # uuid keeps rids unique across tokenizer workers (a bare time.time() can
-    # collide, and colliding rids overwrite each other's detokenize state).
-    rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+    # The manager admits the health-check prefix only on a rid it minted.
+    rid = tokenizer_manager.create_health_check_rid()
     probe = _build_probe_request(is_generation=tokenizer_manager.is_generation, rid=rid)
 
     async def gen():
@@ -64,4 +61,4 @@ async def run_generation_probe(
         return False
     finally:
         task.cancel()
-        tokenizer_manager.rid_to_state.pop(rid, None)
+        tokenizer_manager.finish_health_check(rid)
