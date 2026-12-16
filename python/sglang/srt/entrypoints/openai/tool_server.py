@@ -39,13 +39,31 @@ def trim_schema(schema: dict) -> dict:
         # into "type": ["type-1", "type-2"]
         # if there's more than 1 types, also remove "null" type as Harmony will
         # just ignore it
-        types = [
-            type_dict["type"]
+        if all(
+            isinstance(type_dict, dict) and "type" in type_dict
             for type_dict in schema["anyOf"]
-            if type_dict["type"] != "null"
-        ]
-        schema["type"] = types
-        del schema["anyOf"]
+        ):
+            types = [
+                type_dict["type"]
+                for type_dict in schema["anyOf"]
+                if type_dict["type"] != "null"
+            ]
+            schema["type"] = types
+            del schema["anyOf"]
+        else:
+            # Branches without "type" (e.g. {"$ref": "#/$defs/Location"}
+            # from an optional nested Pydantic model, const/enum, nested
+            # combinators) cannot collapse into a type list; indexing
+            # ["type"] on them raised KeyError and crashed MCP startup.
+            # Keep the anyOf, dropping only the null branch Harmony
+            # ignores, and trim each remaining branch recursively.
+            schema["anyOf"] = [
+                trim_schema(type_dict) if isinstance(type_dict, dict) else type_dict
+                for type_dict in schema["anyOf"]
+                if not (
+                    isinstance(type_dict, dict) and type_dict.get("type") == "null"
+                )
+            ]
     if "properties" in schema:
         schema["properties"] = {
             k: trim_schema(v) for k, v in schema["properties"].items()
