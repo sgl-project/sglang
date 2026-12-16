@@ -7,6 +7,7 @@ CPU only, the GPU, the timing and the process group are replaced:
 """
 
 import contextlib
+import csv
 import io
 import os
 import tempfile
@@ -14,7 +15,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import pandas as pd
 import torch
 from sglang.auto_tune import all_reduce_worker as worker
 from sglang.auto_tune.round import COLUMNS, csv_files, read_meta, read_notes
@@ -300,10 +300,12 @@ class MainTest(CustomTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             files, _ = self.run_main(tmp, [row(1, 1.0, 1.5), row(3, 2.0, 2.5)])
             self.assertEqual(len(files), 1)
-            frame = pd.read_csv(files[0][2])
-            self.assertEqual(tuple(frame.columns), COLUMNS)
-            self.assertEqual(len(frame), 2 * 2)
-            self.assertEqual(set(frame["round"]), {2})
+            with open(files[0][2], newline="") as fh:
+                reader = csv.DictReader(fh)
+                rows = list(reader)
+                self.assertEqual(tuple(reader.fieldnames), COLUMNS)
+            self.assertEqual(len(rows), 2 * 2)
+            self.assertEqual({written["round"] for written in rows}, {"2"})
             self.assertEqual(read_meta(files[0][2]), {"tp_size": "2"})
 
     def test_a_graph_run_says_whether_the_class_captured_in_a_scope_of_its_own(self):
