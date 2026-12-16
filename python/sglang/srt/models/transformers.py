@@ -82,11 +82,9 @@ def can_enable_torch_compile(config: PretrainedConfig) -> bool:
             return False
     rope_params = getattr(text_config, "rope_parameters", None)
     if isinstance(rope_params, dict):
-        if isinstance(next(iter(rope_params.values()), None), dict):
-            return not any(
-                rp.get("rope_type") == "dynamic" for rp in rope_params.values()
-            )
-        if rope_params.get("rope_type") == "dynamic":
+        # Flat, or per layer type with None for layer types without RoPE.
+        layer_params = [rp for rp in rope_params.values() if isinstance(rp, dict)]
+        if any(rp.get("rope_type") == "dynamic" for rp in (rope_params, *layer_params)):
             return False
     return True
 
