@@ -827,6 +827,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         self.init_pd_decode_mm_feature_support()
 
         # Initialize tokenizer and multimodalprocessor
+        from sglang.srt.entrypoints.uvicorn_worker_spawn import worker_gpu
+
+        self.isolated_media_gpu = worker_gpu
         self._media_server_args = self._get_media_server_args()
         self.init_tokenizer_and_processor()
 
