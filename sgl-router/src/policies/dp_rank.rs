@@ -154,6 +154,7 @@ mod tests {
             grpc_port: None,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            supports_pd_decode_image_sizes: false,
         };
         Worker::with_cb_config(spec, None, profile)
     }

@@ -87,6 +87,9 @@ pub struct ServerInfo {
     /// Whether a prefill engine answers a request for at most one token with
     /// no decode; `false` when `/server_info` predates the field or did not answer.
     pub prefill_answers_alone: bool,
+    /// Whether a PD decode engine accepts metadata-only `sglang-image-size://`
+    /// URIs in place of full image payloads; `false` when absent.
+    pub supports_pd_decode_image_sizes: bool,
 }
 
 /// PD classification derived from a worker's `/server_info` response.
@@ -220,6 +223,7 @@ impl WorkerIntrospector {
             }),
             supports_inline_system: parsed.supports_inline_system,
             prefill_answers_alone: parsed.prefill_answers_alone,
+            supports_pd_decode_image_sizes: parsed.supports_pd_decode_image_sizes,
         }
     }
 
@@ -451,6 +455,9 @@ struct ServerInfoBody {
     /// Set by engines that answer a hostless one-token PD prefill request.
     #[serde(default)]
     prefill_answers_alone: bool,
+    /// Set by PD decode engines that accept `sglang-image-size://` URIs.
+    #[serde(default)]
+    supports_pd_decode_image_sizes: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -912,6 +919,19 @@ mod tests {
             let (url, _shutdown) = spawn_fake_worker(body).await;
             let info = fast_introspector().fetch(&url).await;
             assert_eq!(info.prefill_answers_alone, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_reads_supports_pd_decode_image_sizes() {
+        for (body, want) in [
+            (json!({"supports_pd_decode_image_sizes": true}), true),
+            (json!({"supports_pd_decode_image_sizes": false}), false),
+            (json!({}), false),
+        ] {
+            let (url, _shutdown) = spawn_fake_worker(body).await;
+            let info = fast_introspector().fetch(&url).await;
+            assert_eq!(info.supports_pd_decode_image_sizes, want);
         }
     }
 

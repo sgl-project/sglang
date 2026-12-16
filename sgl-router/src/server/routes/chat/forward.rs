@@ -365,10 +365,15 @@ async fn dispatch_once<T: Transport>(
                 ),
                 decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy)),
             );
+            let decode_body = if decode.supports_pd_decode_image_sizes() {
+                super::decode_image_sizes::rewrite_decode_body_image_sizes(&body)
+            } else {
+                None
+            };
             let decode_leg = Leg::new(
                 dp_aware,
                 headers,
-                &body,
+                decode_body.as_ref().unwrap_or(&body),
                 &additions,
                 decode_rank,
                 prefill_rank,

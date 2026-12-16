@@ -263,6 +263,7 @@ fn router_ctx_with(
             grpc_port,
             supports_inline_system: false,
             prefill_answers_alone: false,
+            supports_pd_decode_image_sizes: false,
         };
         registry
             .add_with_cb(spec, Some(Default::default()), profile)
