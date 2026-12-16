@@ -11,6 +11,7 @@ from torch import nn
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.lora.layers import BaseLayerWithLoRA
 from sglang.srt.models import inkling
+from sglang.srt.models.inkling_common import util
 from sglang.srt.models.inkling_common.moe import InklingSharedFusedMoE
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
@@ -151,7 +152,11 @@ def load_per_expert(model, routed, *, changed=False, contiguous=False, offset=0)
     return expected_w13, expected_w2
 
 
-def load_fused(model, routed, shared, *, changed=False, offset=0):
+class _OnlineQuantMethod(nn.Module):
+    """Stands in for a quantized routed method such as Fp8MoEMethod."""
+
+
+def load_fused(model, routed, shared, *, changed=False, offset=0, quantized=False):
     weights = []
     expected = []
     for kind, module, experts in (
@@ -199,10 +204,19 @@ def load_fused(model, routed, shared, *, changed=False, offset=0):
         local_w2 = w2[first : first + local].chunk(module.moe_tp_size, dim=2)[rank]
         expected.append((module, local_w13, local_w2))
     weights.append(("model.llm.layers.999.mlp.experts.w13_weight", weights[0][1]))
+    # Routed experts leave moe_tp_forward under LoRA, or with a quantized method
+    # (online FP8 loads bf16 w13): both need the [gate || up] layout.
+    lora = not quantized
     with (
         loading_scope(changed),
-        patch.object(inkling, "lora_compatible_layout_enabled", return_value=True),
+        patch.object(inkling, "lora_compatible_layout_enabled", return_value=lora),
+        patch.object(util, "lora_compatible_layout_enabled", return_value=lora),
         patch.object(inkling, "use_inkling_shared_fused_moe", return_value=True),
+        (
+            patch.object(routed, "quant_method", _OnlineQuantMethod())
+            if quantized
+            else nullcontext()
+        ),
     ):
         loaded = model.load_weights(weights)
     assert loaded == {
@@ -246,11 +260,17 @@ class TestInklingMoeLoaderLayout(CustomTestCase):
                             offset=offset,
                         )
                 if not wrapped:
-                    model, routed, shared = build_model()
-                    for offset in (0, 7):
-                        load_fused(
-                            model, routed, shared, changed=changed, offset=offset
-                        )
+                    for quantized in (False, True):
+                        model, routed, shared = build_model()
+                        for offset in (0, 7):
+                            load_fused(
+                                model,
+                                routed,
+                                shared,
+                                changed=changed,
+                                offset=offset,
+                                quantized=quantized,
+                            )
 
     def test_native_expert_loaders_after_scope_exit(self):
         self.check_layouts(changed=True)

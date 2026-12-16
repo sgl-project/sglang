@@ -38,7 +38,6 @@ from sglang.srt.layers.moe.topk import PackedTopKOutput, StandardTopKOutput
 from sglang.srt.layers.moe.utils import RoutingMethodType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp4_utils import get_fp4_gemm_runner_backend
-from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
@@ -53,8 +52,8 @@ from sglang.srt.models.inkling_common.kernels.comm import (
     symm_mem_all_reduce,
 )
 from sglang.srt.models.inkling_common.util import (
-    bf16_routed_uses_stock_fused_moe,
     lora_compatible_layout_enabled,
+    routed_uses_moe_tp_forward,
     use_inkling_shared_fused_moe,
 )
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel
@@ -860,9 +859,7 @@ class InklingMoE(nn.Module):
                 get_moe_runner_backend().is_aiter()
                 or get_moe_runner_backend().is_auto()
             )
-            and isinstance(self.experts.quant_method, UnquantizedFusedMoEMethod)
-            and not lora_compatible_layout_enabled()
-            and not bf16_routed_uses_stock_fused_moe(self.quant_config)
+            and routed_uses_moe_tp_forward(self.experts.quant_method, self.quant_config)
         ):
             self.experts._skip_aiter_moe_shuffle = True
 
@@ -918,13 +915,21 @@ class InklingMoE(nn.Module):
             )
         )
 
-        # Packed topk is for the stock SRT apply path: quantized layers, or bf16 on the
-        # trtllm_routed runner (unquantized ckpts only — a quantized ckpt's excluded
-        # bf16 layers resolve to the triton runner, which needs standard topk).
-        # moe_tp_forward and MoE-LoRA also need standard topk (LoRA packs internally).
-        self.gate.emit_packed_topk = not lora_compatible_layout_enabled() and (
-            not isinstance(self.experts.quant_method, UnquantizedFusedMoEMethod)
-            or bf16_routed_uses_stock_fused_moe(self.quant_config)
+        # Packed topk only for runners that read it (TRT-LLM, Marlin); others such as
+        # triton (e.g. online FP8 on Hopper) need standard topk. moe_tp_forward and
+        # MoE-LoRA also need standard topk (LoRA packs internally).
+        runner = self.experts.runner_backend
+        self.gate.emit_packed_topk = (
+            not lora_compatible_layout_enabled()
+            and not routed_uses_moe_tp_forward(
+                self.experts.quant_method, self.quant_config
+            )
+            and runner is not None
+            and (
+                runner.is_flashinfer_trtllm()
+                or runner.is_flashinfer_trtllm_routed()
+                or runner.is_marlin()
+            )
         )
 
     def _forward_routed(
@@ -934,11 +939,7 @@ class InklingMoE(nn.Module):
         topk_ids: torch.Tensor,
         packed_topk_ids: torch.Tensor | None,
     ) -> torch.Tensor:
-        if (
-            isinstance(self.experts.quant_method, UnquantizedFusedMoEMethod)
-            and not lora_compatible_layout_enabled()
-            and not bf16_routed_uses_stock_fused_moe(self.quant_config)
-        ):
+        if routed_uses_moe_tp_forward(self.experts.quant_method, self.quant_config):
             # Preserve the Inkling triton grouped-GEMM for the unquantized (bf16) path; the
             # FusedMoE still owns the w13/w2 weights created by the unquantized method.
             # Skipped under --enable-lora (moe_tp_forward would drop the routed LoRA
