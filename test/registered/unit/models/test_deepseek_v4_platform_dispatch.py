@@ -41,6 +41,7 @@ class TestPlatformDispatch(unittest.TestCase):
         layer = deepseek_v4.MqaAttentionBase.__new__(deepseek_v4.MqaAttentionBase)
         torch.nn.Module.__init__(layer)
         layer.n_heads = 64
+        layer.is_dsv41 = True
         with (
             patch.object(deepseek_v4, "get_platform", return_value=platform),
             patch.object(backend_mod, "get_platform", return_value=platform),
@@ -95,6 +96,7 @@ class TestPlatformDispatch(unittest.TestCase):
         layer = deepseek_v4.MqaAttentionBase.__new__(deepseek_v4.MqaAttentionBase)
         torch.nn.Module.__init__(layer)
         layer.n_heads = 64
+        layer.is_dsv41 = True
         layer.n_local_heads = 16
         layer.attn_tp_size = 4
         batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND, attn_cp_metadata=None)
