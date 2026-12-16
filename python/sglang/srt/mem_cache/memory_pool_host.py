@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
+from functools import partial
 from typing import Optional
 
 import torch
@@ -76,6 +78,7 @@ from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4StateBufferInfo
 from sglang.srt.mem_cache.pool_host import HostKVCache
 from sglang.srt.mem_cache.pool_host.base import (
     _WRITE_BACK_STAGING_PAGE_CHUNK,
+    HostToDeviceLayerLoader,
     host_memory_preflight,
     synchronized,
 )
@@ -196,6 +199,9 @@ class LogicalHostPool:
         self, device_pool, host_indices, device_indices, io_backend
     ):
         pass
+
+    def make_host_to_device_layer_loader(self) -> HostToDeviceLayerLoader:
+        return self.load_to_device_per_layer_physical
 
     def load_to_device_per_layer_physical(
         self,
@@ -379,8 +385,27 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         )
         self.can_use_jit = False
         self.can_use_write_back_jit = False
+        # Only Ascend paged buffers have the [pages, slots, 1, dim] shape.
+        self._ascend_dev_views = []
+        self._ascend_host_views = []
+        if (
+            _is_npu
+            and self.layout in ("layer_first", "page_first")
+            and all(buf.ndim == 4 for buf in device_buffers)
+        ):
+            self._ascend_dev_views = [buf.unsqueeze(0) for buf in device_buffers]
+            self._ascend_host_views = [
+                self._host_page_view(i) for i in range(self.layer_num)
+            ]
+            self._ascend_empty_device = torch.empty(0, device=self.gpu_device)
+            self._ascend_empty_host = torch.empty(0, device="cpu")
         self._init_write_back_staging_buffers()
         self.clear()
+
+    def destroy(self) -> None:
+        self._ascend_host_views.clear()
+        self._ascend_dev_views.clear()
+        super().destroy()
 
     def _init_write_back_staging_buffers(self):
         self.staging_buffer = None
@@ -428,11 +453,9 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
     def _to_page_indices(self, indices: torch.Tensor) -> torch.Tensor:
         return indices.reshape(-1, self.slot_page_size)[:, 0] // self.slot_page_size
 
-    def _to_page_slots(
-        self, indices: torch.Tensor, slots_per_page: int
-    ) -> torch.Tensor:
-        """Expand logical page indices into one page's token slots."""
-        rows = self._to_page_indices(indices)
+    @staticmethod
+    def _expand_rows(rows: torch.Tensor, slots_per_page: int) -> torch.Tensor:
+        """Expand physical page rows into Ascend token slots."""
         offsets = torch.arange(slots_per_page, dtype=rows.dtype, device=rows.device)
         return (rows[:, None] * slots_per_page + offsets).reshape(-1)
 
@@ -583,25 +606,24 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 dst_indices=host_rows,
                 page_size=1,
             )
-        elif io_backend == "kernel_ascend":
+        elif io_backend == "kernel_ascend" and self._ascend_dev_views:
             # HiCache keeps KV-derived pools in the FULL logical coordinate
             # space. Ascend consumes one full page's slots, so translate the
             # already resolved page rows only at this backend boundary.
             page_slots = int(self.device_buffers[0].shape[1])
-            page_device_indices = self._to_page_slots(device_indices, page_slots)
-            page_host_indices = self._to_page_slots(host_indices, page_slots)
+            page_device_indices = self._expand_rows(device_rows, page_slots)
+            page_host_indices = self._expand_rows(host_rows, page_slots)
             for l in range(self.layer_num):
-                dev_view = self.device_buffers[l].unsqueeze(0)
-                # dev_view: [1, dev_pages, page_slots, 1, kv_dim]
-                host_view = self._host_page_view(l)
+                dev_view = self._ascend_dev_views[l]
+                host_view = self._ascend_host_views[l]
                 if self.layout == "layer_first":
                     transfer_kv_all_layer_kv_split(
                         device_indices=page_device_indices,
                         host_indices=page_host_indices,
                         device_k=dev_view,
                         host_k=host_view,
-                        device_v=torch.empty(0, device=dev_view.device),
-                        host_v=torch.empty(0, device="cpu"),
+                        device_v=self._ascend_empty_device,
+                        host_v=self._ascend_empty_host,
                         page_size=page_slots,
                         impl="auto",
                     )
@@ -611,8 +633,8 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                         host_indices=page_host_indices,
                         device_k=dev_view,
                         host_k=host_view,
-                        device_v=torch.empty(0, device=dev_view.device),
-                        host_v=torch.empty(0, device="cpu"),
+                        device_v=self._ascend_empty_device,
+                        host_v=self._ascend_empty_host,
                         page_size=page_slots,
                         host_layer_start=0,
                         impl="auto",
@@ -622,6 +644,79 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
             raise ValueError(
                 f"Unsupported V4 paged host layout/backend: {self.layout}/{io_backend}"
             )
+
+    def make_host_to_device_layer_loader(self) -> HostToDeviceLayerLoader:
+        if not self._ascend_dev_views:
+            return super().make_host_to_device_layer_loader()
+
+        load_page: Callable[[int], None] | None = None
+
+        def load(
+            device_pool,
+            host_indices,
+            device_indices,
+            layer_id,
+            io_backend,
+            *,
+            is_draft: bool = False,
+        ) -> None:
+            nonlocal load_page
+            if load_page is None:
+                if (
+                    io_backend != "kernel_ascend"
+                    or not self._has_transfer_indices(host_indices, device_indices)
+                    or host_indices.numel() % self.slot_page_size
+                ):
+                    return self.load_to_device_per_layer_physical(
+                        device_pool,
+                        host_indices,
+                        device_indices,
+                        layer_id,
+                        io_backend,
+                        is_draft=is_draft,
+                    )
+                # All mapped layers share physical rows, but their widths can differ.
+                load_page = partial(
+                    self._load_h2d_layer_ascend,
+                    self._to_page_indices(host_indices),
+                    self._to_page_indices(device_indices),
+                    {},
+                )
+            load_page(layer_id)
+
+        return load
+
+    def _load_h2d_layer_ascend(
+        self,
+        host_rows: torch.Tensor,
+        device_rows: torch.Tensor,
+        page_slot_cache: dict[int, tuple[torch.Tensor, torch.Tensor]],
+        layer_id: int,
+    ) -> None:
+        page_slots = self.device_buffers[layer_id].shape[1]
+        if page_slots not in page_slot_cache:
+            page_slot_cache[page_slots] = (
+                self._expand_rows(device_rows, page_slots),
+                self._expand_rows(host_rows, page_slots),
+            )
+        page_device_indices, page_host_indices = page_slot_cache[page_slots]
+        copy = (
+            transfer_kv_per_layer_kv_split
+            if self.layout == "layer_first"
+            else transfer_kv_per_layer_kv_split_pf_lf
+        )
+        copy(
+            device_indices=page_device_indices,
+            host_indices=page_host_indices,
+            device_k=self._ascend_dev_views[layer_id],
+            host_k=self._ascend_host_views[layer_id],
+            device_v=self._ascend_empty_device,
+            host_v=self._ascend_empty_host,
+            page_size=page_slots,
+            device_layer_id=0,
+            host_layer_id=0,
+            impl="auto",
+        )
 
     def load_to_device_per_layer(
         self,
@@ -688,41 +783,8 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
                 layer_id=layer_id,
                 page_size=1,
             )
-        elif io_backend == "kernel_ascend":
-            # NPU whole-page H2D via Ascend dim-exchange op, for layer_id only.
-            page_slots = int(self.device_buffers[layer_id].shape[1])
-            page_device_indices = self._to_page_slots(device_indices, page_slots)
-            page_host_indices = self._to_page_slots(host_indices, page_slots)
-            dev_view = self.device_buffers[layer_id].unsqueeze(0)
-            # dev_view: [1, dev_pages, page_slots, 1, kv_dim]
-            host_view = self._host_page_view(layer_id)
-            if self.layout == "layer_first":
-                transfer_kv_per_layer_kv_split(
-                    device_indices=page_device_indices,
-                    host_indices=page_host_indices,
-                    device_k=dev_view,
-                    host_k=host_view,
-                    device_v=torch.empty(0, device=dev_view.device),
-                    host_v=torch.empty(0, device="cpu"),
-                    page_size=page_slots,
-                    device_layer_id=0,
-                    host_layer_id=0,
-                    impl="auto",
-                )
-            else:
-                transfer_kv_per_layer_kv_split_pf_lf(
-                    device_indices=page_device_indices,
-                    host_indices=page_host_indices,
-                    device_k=dev_view,
-                    host_k=host_view,
-                    device_v=torch.empty(0, device=dev_view.device),
-                    host_v=torch.empty(0, device="cpu"),
-                    page_size=page_slots,
-                    device_layer_id=0,
-                    host_layer_id=0,
-                    impl="auto",
-                )
-
+        elif io_backend == "kernel_ascend" and self._ascend_dev_views:
+            self._load_h2d_layer_ascend(host_rows, device_rows, {}, layer_id)
         else:
             raise ValueError(
                 f"Unsupported V4 paged host layout/backend: {self.layout}/{io_backend}"
