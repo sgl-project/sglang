@@ -198,6 +198,49 @@ class NPUW8A8Int8DynamicLinearMethod(_NPULinearMethodBase):
         return out
 
 
+def _dequantize_npu_mxfp8_weight_into(
+    weight_t: torch.Tensor,
+    scale_t: torch.Tensor,
+    out: torch.Tensor,
+    *,
+    chunk_rows: int = 1024,
+) -> None:
+    """Dequantize packed NPU MXFP8 weight/scale in row chunks into ``out`` ``[out, in]``.
+
+    ``weight_t`` has layout ``[in, out]`` (transposed view of ``[out, in]`` FP8
+    E4M3FN) and ``scale_t`` has layout ``[in // 64, out, 2]`` (transposed view of
+    paired uint8 E8M0 exponents, one per 32 input elements). Row-chunked in-place
+    decoding bounds peak temporary FP32 memory during reload, and every finite
+    MXFP8 value is exact in BF16 so untouched layers round-trip cleanly across
+    partial updates.
+    """
+    out_dim, in_dim = out.shape
+    num_blocks = in_dim // MXFP8_BLOCK_SIZE
+    w_rows = weight_t.transpose(0, 1)
+    s_rows = scale_t.transpose(0, 1)
+    with torch.inference_mode():
+        for r0 in range(0, out_dim, chunk_rows):
+            r1 = min(r0 + chunk_rows, out_dim)
+            n_rows = r1 - r0
+            q_f32 = w_rows[r0:r1].to(torch.float32)
+            s_u8 = (
+                s_rows[r0:r1]
+                .contiguous()
+                .view(torch.uint8)
+                .reshape(n_rows, -1)[:, :num_blocks]
+            )
+            s_i32 = s_u8.to(torch.int32)
+            # E8M0 exponent bias is 127: s in [1, 254] maps to FP32 exponent bits
+            # (s << 23); s == 0 is 2**-127 (half of 2**-126); s == 255 is NaN.
+            scale_f32 = (s_i32.clamp(1, 254) << 23).view(torch.float32)
+            scale_f32 = torch.where(s_i32 == 0, scale_f32 * 0.5, scale_f32)
+            scale_f32 = torch.where(s_i32 == 255, float("nan"), scale_f32)
+            q_f32.reshape(n_rows, num_blocks, MXFP8_BLOCK_SIZE).mul_(
+                scale_f32.unsqueeze(-1)
+            )
+            out[r0:r1].copy_(q_f32.to(out.dtype))
+
+
 class NPUMXFP8LinearMethod(_NPULinearMethodBase):
     """NPU MXFP8 linear method for LLM (SRT) models.
 
@@ -227,6 +270,41 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
             **extra_weight_attrs,
         )
 
+    @staticmethod
+    def _install_packed_weights(
+        layer: torch.nn.Module, qw: torch.Tensor, w_scale: torch.Tensor
+    ) -> None:
+        qw_t = qw.transpose(0, 1)
+        ws_t = w_scale.transpose(0, 1)
+        packed_w = getattr(layer, "_npu_mxfp8_packed_weight_buf", None)
+        packed_s = getattr(layer, "_npu_mxfp8_packed_scale_buf", None)
+        if (
+            packed_w is not None
+            and packed_s is not None
+            and packed_w.shape == qw_t.shape
+            and packed_w.stride() == qw_t.stride()
+            and packed_w.dtype == qw_t.dtype
+            and packed_w.device == qw_t.device
+            and packed_s.shape == ws_t.shape
+            and packed_s.stride() == ws_t.stride()
+            and packed_s.dtype == ws_t.dtype
+            and packed_s.device == ws_t.device
+        ):
+            # Refresh graph-bound packed weight/scale buffers in place via their
+            # contiguous [out, in] views, preserving data_ptr() and stride().
+            with torch.inference_mode():
+                packed_w.transpose(0, 1).copy_(qw)
+                packed_s.transpose(0, 1).copy_(w_scale)
+            layer.weight = Parameter(packed_w, requires_grad=False)
+            layer.weight_scale_inv = Parameter(packed_s, requires_grad=False)
+        else:
+            layer.weight = Parameter(qw_t, requires_grad=False)
+            layer.weight_scale_inv = Parameter(ws_t, requires_grad=False)
+        if hasattr(layer, "_npu_mxfp8_packed_weight_buf"):
+            delattr(layer, "_npu_mxfp8_packed_weight_buf")
+        if hasattr(layer, "_npu_mxfp8_packed_scale_buf"):
+            delattr(layer, "_npu_mxfp8_packed_scale_buf")
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if (
             hasattr(layer, "weight_scale_inv")
@@ -245,10 +323,7 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
                 scale_data = F.pad(scale_data, (0, 1), mode="constant", value=0)
                 k_dim += 1
             scale = scale_data.reshape(n_dim, k_dim // 2, 2)
-            layer.weight = Parameter(weight.transpose(0, 1), requires_grad=False)
-            layer.weight_scale_inv = Parameter(
-                scale.transpose(0, 1), requires_grad=False
-            )
+            self._install_packed_weights(layer, weight, scale)
             # weight_scale is now folded into weight_scale_inv (which keeps the
             # underlying storage alive via its view); drop the stale parameter so
             # it doesn't linger in named_parameters() / state_dict().
@@ -270,10 +345,7 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
             qw, w_scale = npu_quant_ops.dynamic_mx_quant(
                 weight, dst_type=torch.float8_e4m3fn
             )
-            layer.weight = Parameter(qw.transpose(0, 1), requires_grad=False)
-            layer.weight_scale_inv = Parameter(
-                w_scale.transpose(0, 1), requires_grad=False
-            )
+            self._install_packed_weights(layer, qw, w_scale)
 
         # Both paths produce weight [in, out] and weight_scale_inv [in//64, out,
         # 2] as strided transpose views — DO NOT call .contiguous(). The matmul
@@ -283,19 +355,49 @@ class NPUMXFP8LinearMethod(_NPULinearMethodBase):
         # physically reorders to [in, out] row-major, making the inner-loop stride
         # equal to out and tanking HBM bandwidth.
 
-        # Cache FP32 bias once to avoid a per-forward dtype conversion + alloc.
-        cache_linear_bias_fp32(layer)
+        # Cache FP32 bias once to avoid a per-forward dtype conversion + alloc,
+        # updating in place when reloading into an existing graph-bound buffer.
+        existing_bias_fp32 = getattr(layer, "bias_fp32", None)
+        if (
+            getattr(layer, "bias", None) is not None
+            and layer.bias.dtype != torch.float32
+            and existing_bias_fp32 is not None
+            and existing_bias_fp32.shape == layer.bias.shape
+            and existing_bias_fp32.device == layer.bias.device
+            and existing_bias_fp32.dtype == torch.float32
+        ):
+            with torch.inference_mode():
+                existing_bias_fp32.copy_(layer.bias.data.to(torch.float32))
+        else:
+            cache_linear_bias_fp32(layer)
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         meta = getattr(layer, "_npu_mxfp8_online_restore_meta", None)
         if meta is None:
             return
         orig_shape, orig_dtype, orig_attrs = meta
-        device = layer.weight.device
-        restored = Parameter(
-            torch.empty(orig_shape, dtype=orig_dtype, device=device),
-            requires_grad=False,
+        if (
+            tuple(layer.weight.shape) == orig_shape
+            and layer.weight.dtype == orig_dtype
+            and not hasattr(layer, "weight_scale_inv")
+        ):
+            # Already restored (e.g. rollback retry after a failed load); keep
+            # any stashed graph-bound packed buffers intact.
+            return
+        packed_w = layer.weight.data
+        packed_s = (
+            layer.weight_scale_inv.data
+            if hasattr(layer, "weight_scale_inv")
+            else None
         )
+        restored_data = torch.empty(
+            orig_shape, dtype=orig_dtype, device=packed_w.device
+        )
+        if packed_w.dtype == torch.float8_e4m3fn and packed_s is not None:
+            layer._npu_mxfp8_packed_weight_buf = packed_w
+            layer._npu_mxfp8_packed_scale_buf = packed_s
+            _dequantize_npu_mxfp8_weight_into(packed_w, packed_s, restored_data)
+        restored = Parameter(restored_data, requires_grad=False)
         for attr_name, attr_val in orig_attrs.items():
             setattr(restored, attr_name, attr_val)
         layer.weight = restored

@@ -240,8 +240,10 @@ class VerifyStep(msgspec.Struct, frozen=True):
             gathered = logits_output.gather_vocab_shard()
             if gathered.dtype != torch.float32:
                 # Promote native 16-bit verify logits to FP32 before in-place
-                # penalty, bias, grammar, or NaN-sanitize stages.
+                # penalty, bias, grammar, or NaN-sanitize stages, and publish
+                # the promoted unwatermarked tensor back for VerifyStep.commit().
                 gathered = gathered.float()
+                logits_output.next_token_logits = gathered
             logits, sampling_info = self._run_stages(
                 gathered,
                 grammar_mask=grammar_mask,

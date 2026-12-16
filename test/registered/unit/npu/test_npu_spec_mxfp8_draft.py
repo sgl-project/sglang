@@ -127,10 +127,13 @@ class TestNpuMxfp8LmHeadModeParsing(unittest.TestCase):
 
         def fake_run_stages(self_step, logits, **kwargs):
             seen_dtypes.append(logits.dtype)
+            # Simulate an in-place logit bias adjustment before watermark.
+            logits.add_(1.5)
             return logits, self_step.batch.sampling_info
 
         for dt in (torch.bfloat16, torch.float16):
             native_logits = torch.randn(4, 16, dtype=dt)
+            orig_snapshot = native_logits.clone()
             logits_output = SimpleNamespace(
                 next_token_logits=native_logits,
                 gather_vocab_shard=lambda t=native_logits: t,
@@ -149,6 +152,54 @@ class TestNpuMxfp8LmHeadModeParsing(unittest.TestCase):
             with mock.patch.object(VerifyStep, "_run_stages", fake_run_stages):
                 out_logits, _ = step.adjust(logits_output, host_tree=None, barrier=None)
             self.assertEqual(out_logits.dtype, torch.float32)
+            # Promoted adjusted logits must be published back to logits_output
+            # so VerifyStep.commit() computes logprobs with those adjustments,
+            # without mutating the original graph-captured 16-bit buffer.
+            self.assertIs(logits_output.next_token_logits, out_logits)
+            self.assertTrue(torch.equal(native_logits, orig_snapshot))
+            self.assertTrue(
+                torch.allclose(
+                    logits_output.next_token_logits, orig_snapshot.float() + 1.5
+                )
+            )
+
+        # When watermark returns a separate copy, logits_output.next_token_logits
+        # must keep the promoted, adjusted, unwatermarked tensor for logprobs.
+        bf16_wm = torch.randn(4, 16, dtype=torch.bfloat16)
+        bf16_wm_orig = bf16_wm.clone()
+        logits_output_wm = SimpleNamespace(
+            next_token_logits=bf16_wm,
+            gather_vocab_shard=lambda: bf16_wm,
+        )
+
+        def fake_run_stages_wm(self_step, logits, **kwargs):
+            logits.add_(2.0)
+            return logits + 10.0, self_step.batch.sampling_info
+
+        batch_wm = SimpleNamespace(
+            sampling_info=SimpleNamespace(
+                facts=SimpleNamespace(
+                    grammar=False,
+                    custom_logit_processor=False,
+                    edits_logits=True,
+                )
+            ),
+            forward_mode=SimpleNamespace(is_idle=lambda: False),
+        )
+        step_wm = VerifyStep(batch=batch_wm, rows=SimpleNamespace(), watermark=None)
+        with mock.patch.object(VerifyStep, "_run_stages", fake_run_stages_wm):
+            wm_verify_logits, _ = step_wm.adjust(
+                logits_output_wm, host_tree=None, barrier=None
+            )
+        self.assertIsNot(logits_output_wm.next_token_logits, wm_verify_logits)
+        self.assertEqual(logits_output_wm.next_token_logits.dtype, torch.float32)
+        self.assertTrue(
+            torch.allclose(
+                logits_output_wm.next_token_logits, bf16_wm_orig.float() + 2.0
+            )
+        )
+        self.assertTrue(torch.allclose(wm_verify_logits, bf16_wm_orig.float() + 12.0))
+        self.assertTrue(torch.equal(bf16_wm, bf16_wm_orig))
 
         self.assertEqual(seen_dtypes, [torch.float32, torch.float32])
 
@@ -202,38 +253,149 @@ class TestNpuMxfp8LmHeadModeParsing(unittest.TestCase):
         sentinel_loader = lambda param, loaded, shard_id=None: None
 
         class _DummyLinear(LinearBase):
-            def __init__(self):
+            def __init__(self, init_val: float, with_bias: bool = False):
                 nn.Module.__init__(self)
                 self.quant_method = UnquantizedLinearMethod()
                 self.weight = nn.Parameter(
-                    torch.randn(128, 64, dtype=torch.bfloat16), requires_grad=False
+                    torch.full((128, 64), init_val, dtype=torch.bfloat16),
+                    requires_grad=False,
                 )
                 self.weight.weight_loader = sentinel_loader
-                self.bias = None
+                self.bias = (
+                    nn.Parameter(
+                        torch.full((128,), init_val, dtype=torch.bfloat16),
+                        requires_grad=False,
+                    )
+                    if with_bias
+                    else None
+                )
 
-        layer = _DummyLinear()
-
-        def fake_process(self_qm, mod):
-            mod.weight = nn.Parameter(
-                torch.zeros(64, 128, dtype=torch.float8_e4m3fn), requires_grad=False
+        def fake_mx_quant(weight, dst_type=torch.float8_e4m3fn):
+            # Exact power-of-2 block scale (scale=1.0 -> E8M0 exponent 127)
+            # for values representable in E4M3FN.
+            qw = weight.to(dst_type).contiguous()
+            ws = torch.full(
+                (weight.shape[0], weight.shape[1] // 64, 2),
+                127,
+                dtype=torch.uint8,
+                device=weight.device,
             )
-            mod.weight_scale_inv = nn.Parameter(
-                torch.zeros(1, 128, 2, dtype=torch.uint8), requires_grad=False
-            )
+            return qw, ws
 
-        with mock.patch.object(
-            lm_mod.NPUMXFP8LinearMethod, "process_weights_after_loading", fake_process
+        untouched_layer = _DummyLinear(1.5, with_bias=True)
+        updated_layer = _DummyLinear(2.0, with_bias=True)
+
+        fake_quant_ops = SimpleNamespace(dynamic_mx_quant=fake_mx_quant)
+        with (
+            mock.patch.object(lm_mod, "npu_quant_ops", fake_quant_ops, create=True),
+            mock.patch.object(
+                torch.Tensor, "is_npu", property(lambda _s: True), create=True
+            ),
         ):
-            self.assertTrue(lm_mod._try_convert_linear_base_to_mxfp8(layer))
+            self.assertTrue(lm_mod._try_convert_linear_base_to_mxfp8(untouched_layer))
+            self.assertTrue(lm_mod._try_convert_linear_base_to_mxfp8(updated_layer))
 
-        self.assertEqual(tuple(layer.weight.shape), (64, 128))
-        self.assertTrue(hasattr(layer, "weight_scale_inv"))
+            self.assertEqual(tuple(untouched_layer.weight.shape), (64, 128))
+            self.assertTrue(hasattr(untouched_layer, "weight_scale_inv"))
 
-        layer.quant_method.restore_weights_before_loading(layer)
-        self.assertEqual(tuple(layer.weight.shape), (128, 64))
-        self.assertEqual(layer.weight.dtype, torch.bfloat16)
-        self.assertIs(layer.weight.weight_loader, sentinel_loader)
-        self.assertFalse(hasattr(layer, "weight_scale_inv"))
+            # Record graph-bound addresses and strides before reload.
+            untouched_w_ptr = untouched_layer.weight.data_ptr()
+            untouched_w_stride = untouched_layer.weight.stride()
+            untouched_s_ptr = untouched_layer.weight_scale_inv.data_ptr()
+            untouched_s_stride = untouched_layer.weight_scale_inv.stride()
+            untouched_b_ptr = untouched_layer.bias_fp32.data_ptr()
+            untouched_q_before = (
+                untouched_layer.weight.transpose(0, 1).to(torch.float32).clone()
+            )
+
+            updated_w_ptr = updated_layer.weight.data_ptr()
+            updated_w_stride = updated_layer.weight.stride()
+            updated_s_ptr = updated_layer.weight_scale_inv.data_ptr()
+            updated_s_stride = updated_layer.weight_scale_inv.stride()
+            updated_b_ptr = updated_layer.bias_fp32.data_ptr()
+
+            # Begin partial weight update: restore both layers (and verify
+            # idempotency when restore is invoked twice on rollback retry).
+            untouched_layer.quant_method.restore_weights_before_loading(untouched_layer)
+            untouched_layer.quant_method.restore_weights_before_loading(untouched_layer)
+            updated_layer.quant_method.restore_weights_before_loading(updated_layer)
+
+            self.assertEqual(tuple(untouched_layer.weight.shape), (128, 64))
+            self.assertEqual(untouched_layer.weight.dtype, torch.bfloat16)
+            self.assertFalse(untouched_layer.weight.is_inference())
+            self.assertIs(untouched_layer.weight.weight_loader, sentinel_loader)
+            self.assertFalse(hasattr(untouched_layer, "weight_scale_inv"))
+            # Restored buffer is initialized from dequantized weights, not garbage.
+            self.assertTrue(
+                torch.equal(
+                    untouched_layer.weight.data,
+                    torch.full((128, 64), 1.5, dtype=torch.bfloat16),
+                )
+            )
+
+            # Update only updated_layer; leave untouched_layer untouched.
+            updated_layer.weight.data.fill_(3.0)
+            updated_layer.bias.data.fill_(3.0)
+
+            # End weight update: postprocess both layers.
+            untouched_layer.quant_method.process_weights_after_loading(untouched_layer)
+            updated_layer.quant_method.process_weights_after_loading(updated_layer)
+
+            # Untouched layer keeps original weights and graph-bound buffer addresses.
+            self.assertEqual(untouched_layer.weight.data_ptr(), untouched_w_ptr)
+            self.assertEqual(untouched_layer.weight.stride(), untouched_w_stride)
+            self.assertEqual(
+                untouched_layer.weight_scale_inv.data_ptr(), untouched_s_ptr
+            )
+            self.assertEqual(
+                untouched_layer.weight_scale_inv.stride(), untouched_s_stride
+            )
+            self.assertEqual(untouched_layer.bias_fp32.data_ptr(), untouched_b_ptr)
+            self.assertTrue(
+                torch.equal(
+                    untouched_layer.weight.transpose(0, 1).to(torch.float32),
+                    untouched_q_before,
+                )
+            )
+
+            # Updated layer reflects new weights/bias while preserving graph-bound buffers.
+            self.assertEqual(updated_layer.weight.data_ptr(), updated_w_ptr)
+            self.assertEqual(updated_layer.weight.stride(), updated_w_stride)
+            self.assertEqual(updated_layer.weight_scale_inv.data_ptr(), updated_s_ptr)
+            self.assertEqual(updated_layer.weight_scale_inv.stride(), updated_s_stride)
+            self.assertEqual(updated_layer.bias_fp32.data_ptr(), updated_b_ptr)
+            self.assertTrue(
+                torch.equal(
+                    updated_layer.weight.transpose(0, 1).to(torch.float32),
+                    torch.full((128, 64), 3.0, dtype=torch.float32),
+                )
+            )
+            self.assertTrue(
+                torch.equal(
+                    updated_layer.bias_fp32.data,
+                    torch.full((128,), 3.0, dtype=torch.float32),
+                )
+            )
+
+            # Packed buffers created under torch.inference_mode() must also
+            # restore into mutable staging tensors and refresh in place cleanly.
+            with torch.inference_mode():
+                infer_layer = _DummyLinear(1.0)
+                self.assertTrue(lm_mod._try_convert_linear_base_to_mxfp8(infer_layer))
+                infer_w_ptr = infer_layer.weight.data_ptr()
+                infer_s_ptr = infer_layer.weight_scale_inv.data_ptr()
+            infer_layer.quant_method.restore_weights_before_loading(infer_layer)
+            self.assertFalse(infer_layer.weight.is_inference())
+            infer_layer.weight.data.fill_(2.5)
+            infer_layer.quant_method.process_weights_after_loading(infer_layer)
+            self.assertEqual(infer_layer.weight.data_ptr(), infer_w_ptr)
+            self.assertEqual(infer_layer.weight_scale_inv.data_ptr(), infer_s_ptr)
+            self.assertTrue(
+                torch.equal(
+                    infer_layer.weight.transpose(0, 1).to(torch.float32),
+                    torch.full((128, 64), 2.5, dtype=torch.float32),
+                )
+            )
 
         # DFlash fusion guards must reject shapes not divisible by MXFP8 block alignment.
         with mock.patch.object(dflash_mod, "_is_npu", True):
@@ -1000,6 +1162,85 @@ class TestNpuSpecMxfp8Draft950(unittest.TestCase):
             keep_native=False,
         )
         self.assertEqual(out_fp32.dtype, torch.float32)
+
+    def test_partial_draft_weight_reload_preserves_untouched_and_graph_buffers(self):
+        from sglang.srt.hardware_backend.npu.quantization import (
+            linear_method_npu as lm_mod,
+        )
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        class _NPULinear(LinearBase):
+            def __init__(self, w: torch.Tensor):
+                nn.Module.__init__(self)
+                self.quant_method = UnquantizedLinearMethod()
+                self.weight = nn.Parameter(w, requires_grad=False)
+                self.bias = None
+
+        torch.manual_seed(77)
+        x = torch.randn(16, 256, dtype=torch.bfloat16, device="npu") * 0.2
+        w_keep = torch.randn(128, 256, dtype=torch.bfloat16, device="npu") * 0.2
+        w_upd1 = torch.randn(128, 256, dtype=torch.bfloat16, device="npu") * 0.2
+        w_upd2 = torch.randn(128, 256, dtype=torch.bfloat16, device="npu") * 0.2
+
+        keep_layer = _NPULinear(w_keep.clone())
+        upd_layer = _NPULinear(w_upd1.clone())
+        self.assertTrue(lm_mod._try_convert_linear_base_to_mxfp8(keep_layer))
+        self.assertTrue(lm_mod._try_convert_linear_base_to_mxfp8(upd_layer))
+
+        keep_w_ptr = keep_layer.weight.data_ptr()
+        keep_s_ptr = keep_layer.weight_scale_inv.data_ptr()
+        keep_w_bytes = keep_layer.weight.transpose(0, 1).view(torch.uint8).clone()
+        keep_s_bytes = (
+            keep_layer.weight_scale_inv.transpose(0, 1).view(torch.uint8).clone()
+        )
+        keep_out_before = keep_layer.quant_method.apply(keep_layer, x).clone()
+
+        upd_w_ptr = upd_layer.weight.data_ptr()
+        upd_s_ptr = upd_layer.weight_scale_inv.data_ptr()
+
+        # Partial update: restore both layers (exercising multi-chunk row
+        # dequantization with non-divisible chunk_rows=48 on 128 rows),
+        # overwrite only upd_layer, and postprocess both.
+        keep_layer.quant_method.restore_weights_before_loading(keep_layer)
+        upd_layer.quant_method.restore_weights_before_loading(upd_layer)
+        chunked_out = torch.empty_like(keep_layer.weight.data)
+        lm_mod._dequantize_npu_mxfp8_weight_into(
+            keep_layer._npu_mxfp8_packed_weight_buf,
+            keep_layer._npu_mxfp8_packed_scale_buf,
+            chunked_out,
+            chunk_rows=48,
+        )
+        self.assertTrue(torch.equal(chunked_out, keep_layer.weight.data))
+        upd_layer.weight.data.copy_(w_upd2)
+        keep_layer.quant_method.process_weights_after_loading(keep_layer)
+        upd_layer.quant_method.process_weights_after_loading(upd_layer)
+
+        # Untouched layer is bit-exact and keeps its graph-bound device pointers.
+        self.assertEqual(keep_layer.weight.data_ptr(), keep_w_ptr)
+        self.assertEqual(keep_layer.weight_scale_inv.data_ptr(), keep_s_ptr)
+        self.assertTrue(
+            torch.equal(
+                keep_layer.weight.transpose(0, 1).view(torch.uint8), keep_w_bytes
+            )
+        )
+        self.assertTrue(
+            torch.equal(
+                keep_layer.weight_scale_inv.transpose(0, 1).view(torch.uint8),
+                keep_s_bytes,
+            )
+        )
+        keep_out_after = keep_layer.quant_method.apply(keep_layer, x)
+        self.assertTrue(torch.equal(keep_out_after, keep_out_before))
+
+        # Updated layer preserves device pointers and matches a freshly quantized ref.
+        self.assertEqual(upd_layer.weight.data_ptr(), upd_w_ptr)
+        self.assertEqual(upd_layer.weight_scale_inv.data_ptr(), upd_s_ptr)
+        ref_layer = _NPULinear(w_upd2.clone())
+        self.assertTrue(lm_mod._try_convert_linear_base_to_mxfp8(ref_layer))
+        upd_out = upd_layer.quant_method.apply(upd_layer, x)
+        ref_out = ref_layer.quant_method.apply(ref_layer, x)
+        self.assertTrue(torch.equal(upd_out, ref_out))
 
 
 if __name__ == "__main__":
