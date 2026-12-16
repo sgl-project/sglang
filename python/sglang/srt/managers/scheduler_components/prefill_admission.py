@@ -750,23 +750,28 @@ class PrefillAdder:
     ) -> int:
         if self.memory_budget.prices_by_demand:
             return self._get_dllm_remain_tokens_by_demand(req, reuses_kv=reuses_kv)
+        if not self.dllm_config.requires_separate_context_encoding:
+            # A fixed-width denoise row cannot be truncated. A revisit only
+            # consumes compute, even when no fresh KV pages are available.
+            if self.rem_dllm_tokens < self.dllm_block_size:
+                return 0
+            if not reuses_kv and self.rem_total_tokens < self.ceil_paged_tokens(
+                self.dllm_block_size
+            ):
+                return 0
+            return self.dllm_block_size
         _rem_tokens = min(self.rem_dllm_tokens, int(self.rem_total_tokens))
-        if not (
-            self.dllm_config.requires_separate_context_encoding
-            and req is not None
-            and req.is_dllm_prefill()
-        ):
+        if req is None or not req.is_dllm_prefill():
             _rem_tokens = min(_rem_tokens, self.dllm_block_size)
         if _rem_tokens <= 0:
             _rem_tokens = self.rem_dllm_tokens
 
-        if self.dllm_config.requires_separate_context_encoding:
-            _rem_tokens = min(_rem_tokens, int(self.cur_rem_tokens) - self.page_size)
-            if self.is_hybrid_swa:
-                _rem_tokens = min(
-                    _rem_tokens,
-                    int(self.memory_budget.remaining_window_tokens) - self.page_size,
-                )
+        _rem_tokens = min(_rem_tokens, int(self.cur_rem_tokens) - self.page_size)
+        if self.is_hybrid_swa:
+            _rem_tokens = min(
+                _rem_tokens,
+                int(self.memory_budget.remaining_window_tokens) - self.page_size,
+            )
         return _rem_tokens
 
     def _get_dllm_remain_tokens_by_demand(
@@ -817,9 +822,9 @@ class PrefillAdder:
             trunc_len = min(limit, remaining)
         else:
             trunc_len = (
-                min(self.rem_dllm_tokens, self.dllm_block_size)
-                // self.page_size
-                * self.page_size
+                self.dllm_block_size
+                if self.rem_dllm_tokens >= self.dllm_block_size
+                else 0
             )
 
         return trunc_len
@@ -864,7 +869,10 @@ class PrefillAdder:
         reuses_kv = (
             bool(req.dllm_incomplete_ids)
             and req.kv.holds_kv
-            and self.memory_budget.prices_by_demand
+            and (
+                self.memory_budget.prices_by_demand
+                or not self.dllm_config.requires_separate_context_encoding
+            )
         )
         if (
             self.memory_budget.prices_by_demand
@@ -872,8 +880,8 @@ class PrefillAdder:
             and not self.tree_cache.supports_prefix_sharing()
         ):
             # The extend retires the window rows behind its prefix before it
-            # allocates (`ScheduleBatch.maybe_evict_swa`, dLLM runs without
-            # overlap); retire them first, so the block is priced on what it holds.
+            # allocates (`ScheduleBatch.maybe_evict_swa`). Retire them first,
+            # so the block is priced on what it holds.
             retire_window(req, req.prefix_len, self.tree_cache)
         _rem_tokens = self._get_dllm_remain_tokens(req, reuses_kv=reuses_kv)
 
@@ -882,7 +890,11 @@ class PrefillAdder:
 
         # Truncate input length to available tokens and update request metadata
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        if (
+        if req.dllm_incomplete_ids:
+            # An overlapped mixed block may still have trailing synthetic
+            # masks in fill_ids. Its retained KV covers just the current row.
+            cand_extend_input_len = len(req.dllm_incomplete_ids)
+        elif (
             self.dllm_config.requires_separate_context_encoding
             and req.is_dllm_prefill()
         ):
@@ -932,7 +944,10 @@ class PrefillAdder:
             reuses_kv=reuses_kv,
         )
 
-        if self.memory_budget.prices_by_demand:
+        if (
+            self.memory_budget.prices_by_demand
+            or not self.dllm_config.requires_separate_context_encoding
+        ):
             # Only compute stops the pass: each next request prices its own
             # demand, and a retained block takes no fresh rows.
             exhausted = self.rem_dllm_tokens <= 0

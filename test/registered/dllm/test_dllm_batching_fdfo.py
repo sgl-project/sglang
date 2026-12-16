@@ -6,7 +6,9 @@ register_amd_ci(est_time=330, suite="extra-a-test-1-gpu-large-amd")
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.utils import kill_process_tree
+import requests
+
+from sglang.srt.utils import is_hip
 from sglang.test.run_eval import run_eval
 from sglang.test.send_one import BenchArgs, send_one_prompt
 from sglang.test.test_utils import (
@@ -16,6 +18,7 @@ from sglang.test.test_utils import (
     is_in_amd_ci,
     is_in_ci,
     popen_launch_server,
+    terminate_and_kill_process_tree,
     write_github_step_summary,
 )
 
@@ -57,7 +60,37 @@ class TestBatchingFDFO(CustomTestCase):
 
     @classmethod
     def tearDownClass(cls):
-        kill_process_tree(cls.process.pid)
+        if hasattr(cls, "process") and cls.process:
+            terminate_and_kill_process_tree(cls.process)
+
+    def test_overlap_block_boundaries(self):
+        response = requests.get(self.base_url + "/server_info", timeout=10)
+        response.raise_for_status()
+        state = response.json()["internal_states"][0]
+        self.assertEqual(state["disable_overlap_schedule"], is_hip())
+
+        # Exercise aligned, partial and multi-block prompts, then replay them
+        # against the warm cache. A literal mask inside the prompt is immutable.
+        prompts = [[12] * 32, [13] * 30 + [156895], [14] * 65]
+        for _ in range(2):
+            response = requests.post(
+                self.base_url + "/generate",
+                json={
+                    "input_ids": prompts,
+                    "sampling_params": {
+                        "temperature": 0,
+                        "ignore_eos": True,
+                        "max_new_tokens": 33,
+                    },
+                },
+                timeout=120,
+            )
+            response.raise_for_status()
+            results = response.json()
+            self.assertEqual(len(results), len(prompts))
+            for result in results:
+                self.assertEqual(result["meta_info"]["completion_tokens"], 33)
+                self.assertNotIn(156895, result["output_ids"])
 
     def test_gsm8k(self):
         args = SimpleNamespace(
@@ -92,8 +125,7 @@ class TestBatchingFDFO(CustomTestCase):
             if is_in_amd_ci():
                 self.assertGreater(speed, 10)
             else:
-                # bs=1 dLLM decode is host-CPU bound (no overlap schedule, a sync
-                # per denoising step); relax for CI hosts with slower CPUs
+                # Keep the existing floor for CI hosts with slower CPUs.
                 self.assertGreater(speed, 200)
 
 

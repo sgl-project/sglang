@@ -58,6 +58,7 @@ class SchedulerDllmMixin:
         )
 
     def _abort_dllm_req(self: Scheduler, req: Req) -> None:
+        req.dllm_block = None
         self.request_retirer.abort(req)
         logger.debug(f"Abort dLLM queued request. {req.rid=}")
 
@@ -113,11 +114,6 @@ class SchedulerDllmMixin:
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
-        # Commits every row without a membership check, so no step may be in
-        # flight when a request leaves; server args turn overlap off for dLLM.
-        assert not get_schedule().launches_before_result, (
-            "dLLM requires overlap scheduling off"
-        )
         if result.copy_done is not None:
             result.copy_done.synchronize()
 
@@ -138,17 +134,26 @@ class SchedulerDllmMixin:
             return
 
         fdfo_mode = self.dllm_config.first_done_first_out_mode
-        assert not fdfo_mode or result.accept_length_per_req_cpu is not None, (
-            "FDFO dLLM result is missing accept lengths."
-        )
+        blocks = result.dllm_blocks
+        assert (
+            not fdfo_mode
+            or blocks is not None
+            or result.accept_length_per_req_cpu is not None
+        ), "FDFO dLLM result is missing accept lengths."
 
-        # FDFO also commits unresolved blocks so their KV can be reused.
+        # FDFO retains unfinished blocks for KV reuse. Only a completed block
+        # can be appended to the output.
         if fdfo_mode or result.next_token_ids:
             block_size = self.dllm_config.block_size
             algo_states = result.dllm_algo_state
+            rows = result.next_token_ids
+            if blocks is not None:
+                rows = rows.tolist()
+                block_done = result.dllm_block_done.tolist()
 
             self.token_to_kv_pool_allocator.free_group_begin()
             release_ops: List[Callable[[], None]] = []
+            stream_reqs = batch.reqs if blocks is None else []
             for idx in range(batch.batch_size()):
                 req = batch.reqs[idx]
 
@@ -168,10 +173,14 @@ class SchedulerDllmMixin:
                     self._finish_dllm_request_if_needed(req, release_ops)
                     continue
 
-                next_token_ids = result.next_token_ids[idx]
+                next_token_ids = rows[idx]
                 assert len(next_token_ids) == block_size
 
-                if result.accept_length_per_req_cpu[idx] == 0:
+                if blocks is not None:
+                    if not blocks[idx].consume(req, next_token_ids, block_done[idx]):
+                        continue
+                    stream_reqs.append(req)
+                elif result.accept_length_per_req_cpu[idx] == 0:
                     # Unresolved: keep partial state and KV for the next FDFO round.
                     req.dllm_incomplete_ids = array("q", next_token_ids)
                     req.dllm_algo_state = (
@@ -192,7 +201,8 @@ class SchedulerDllmMixin:
                     req.extend_end - block_size : req.extend_end
                 ] = array("q", next_token_ids)
 
-                len_input = len(req.origin_input_ids)
+                # A retracted request may also be re-encoding committed output.
+                len_input = req.seqlen
                 len_fill = req.extend_end
                 if len_fill <= len_input:
                     continue
@@ -205,13 +215,14 @@ class SchedulerDllmMixin:
                 req.update_finish_state(new_accepted_len=len(next_token_ids))
                 self._finish_dllm_request_if_needed(req, release_ops)
 
-            stream_then_release(
-                stream=lambda: self.output_streamer.stream_output(
-                    batch.reqs, batch.return_logprob
-                ),
-                reqs=batch.reqs,
-                release_ops=release_ops,
-            )
+            if stream_reqs:
+                stream_then_release(
+                    stream=lambda: self.output_streamer.stream_output(
+                        stream_reqs, batch.return_logprob
+                    ),
+                    reqs=stream_reqs,
+                    release_ops=release_ops,
+                )
             self.token_to_kv_pool_allocator.free_group_end()
 
         self.metrics_reporter.report_prefill_stats(
@@ -270,6 +281,7 @@ class SchedulerDllmMixin:
         fdfo_mode = self.dllm_config.first_done_first_out_mode
         if fdfo_mode and req.dllm_incomplete_ids:
             return
+        req.dllm_block = None
 
         if req.is_dllm_prefill():
             self.stash_chunked_request(req)
@@ -340,6 +352,15 @@ class SchedulerDllmMixin:
                 DllmReqPhase.INCOMING_PREFILL,
                 running_batch=running_batch,
             )
+            if not adder.can_run_list and get_schedule().launches_before_result:
+                # A blocked prefill must not starve a denoise or refresh that
+                # can free the very pages it needs.
+                retained = [
+                    req
+                    for req in self.dllm_manager.get_decode_requests()
+                    if req.dllm_block is not None
+                ]
+                self.process_dllm_staging_reqs(adder, retained)
             return (
                 ForwardMode.EXTEND
                 if self.dllm_config.requires_separate_context_encoding
@@ -461,6 +482,10 @@ class SchedulerDllmMixin:
         self: Scheduler, adder: PrefillAdder, reqs: List[Req]
     ) -> AddReqResult:
         """Process staging DLLM requests with resource allocation."""
+        if get_schedule().launches_before_result:
+            # Rows already holding their KV can still run when a fresh block
+            # would stop admission for lack of free pages.
+            reqs.sort(key=lambda req: req.dllm_block is None)
         for req in reqs:
             res = adder.add_dllm_staging_req(req)
             if res == AddReqResult.NO_TOKEN:
@@ -487,8 +512,13 @@ class DllmManager:
         return [req for req in self.waiting_queue if req.is_dllm_prefill()]
 
     def get_decode_requests(self) -> List[Req]:
-        """Get all decode requests from waiting queue."""
-        return [req for req in self.waiting_queue if not req.is_dllm_prefill()]
+        """Skip blocks awaiting handoff or a potentially final result."""
+        return [
+            req
+            for req in self.waiting_queue
+            if not req.is_dllm_prefill()
+            and (req.dllm_block is None or req.dllm_block.can_launch(req))
+        ]
 
     def add_waiting_reqs(self, reqs: List[Req]) -> None:
         """Move requests into the waiting queue, with a redundancy check."""
@@ -506,7 +536,16 @@ class DllmManager:
         return any(req.rid in existing_rids for req in reqs)
 
     def staged_reqs(self, last_batch: Optional[ScheduleBatch]) -> List[Req]:
-        """The requests the last round ran that are still waiting, in its order."""
+        """Return rows that need a KV handoff and input preparation."""
+        if get_schedule().launches_before_result:
+            # A refresh can finish while another batch is running, or on a
+            # drain tick with no launch. Retained rows keep their position,
+            # reservation and device tokens until the block is committed.
+            return [
+                req
+                for req in self.waiting_queue
+                if req.dllm_block is not None and req.dllm_block.done
+            ]
         if last_batch is None:
             return []
         return [req for req in last_batch.reqs if req in self.waiting_queue]

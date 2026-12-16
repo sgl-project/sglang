@@ -34,6 +34,7 @@ from sglang.srt.utils.device import is_cuda, is_pin_memory_available
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
+    from sglang.srt.dllm.overlap import DllmBlock
     from sglang.srt.managers.async_d2h_copy_worker import HostCopyDone
     from sglang.srt.managers.auxiliary_output import (
         DeviceAuxiliaryOutput,
@@ -126,6 +127,10 @@ class GenerationBatchResult:
     # FDFO dLLM batching: per-request accepted block length and carried algo state.
     accept_length_per_req_cpu: Optional[List[int]] = None
     dllm_algo_state: Optional[List[Any]] = None
+    # Block identities at launch. The corresponding token tensor is copied
+    # independently, so the next forward can consume its device rows.
+    dllm_blocks: Optional[tuple[DllmBlock, ...]] = None
+    dllm_block_done: Optional[torch.Tensor] = None
     can_run_cuda_graph: bool = False
 
     # PP skip output comm: True when output send/recv was skipped and
@@ -233,7 +238,9 @@ class GenerationBatchResult:
         """True when this iter produced next tokens (sampled, or a beam placeholder);
         False when none were produced this rank/split (a non-last PP rank or a
         non-final prefill split)."""
-        return isinstance(self.next_token_ids, torch.Tensor)
+        return self.dllm_blocks is None and isinstance(
+            self.next_token_ids, torch.Tensor
+        )
 
     def get_num_generated_tokens(self, batch_size: int) -> int:
         return self.num_correct_drafts + batch_size * self.num_non_draft_tokens_per_req
@@ -268,6 +275,8 @@ class GenerationBatchResult:
                 self.logits_output.hidden_states
             )
         self.next_token_ids = _async_d2h(self.next_token_ids)
+        if self.dllm_block_done is not None:
+            self.dllm_block_done = _async_d2h(self.dllm_block_done)
 
         if self.accept_lens is not None:
             self.accept_lens = _async_d2h(self.accept_lens)

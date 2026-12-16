@@ -1,0 +1,435 @@
+"""Exercise device steps one launch ahead of host result consumption."""
+
+import unittest
+from array import array
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import torch
+
+from sglang.srt.arg_groups.model_override_base import resolved_view
+from sglang.srt.arg_groups.overrides import _dllm_overlap_disable
+from sglang.srt.dllm.algorithm.base import DeviceStepAlgorithm
+from sglang.srt.dllm.algorithm.joint_threshold import JointThreshold
+from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
+from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
+from sglang.srt.dllm.overlap import resolve_dllm_inputs
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
+)
+from sglang.srt.managers.tp_worker import TpModelWorker
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, override_platform
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.server_args import ServerArgs
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+
+
+class TestFdfoOverlap(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            get_context().override_server_args(
+                disable_overlap_schedule=False, pp_size=1
+            )
+        )
+        self.config = DllmConfig("LowConfidence", {}, 4, 15, 8, True)
+        self.scheduler = SchedulerDllmMixin()
+        self.scheduler.dllm_config = self.config
+        self.scheduler.model_config = SimpleNamespace(context_len=64)
+        self.scheduler.metrics_reporter = Mock(num_generated_tokens=0)
+        self.scheduler.token_to_kv_pool_allocator = Mock()
+        self.scheduler.output_streamer = Mock()
+        self.scheduler.request_retirer = Mock()
+        self.scheduler.stash_chunked_request = Mock()
+        self.manager = DllmManager(self.config, self.scheduler._abort_dllm_req)
+        self.worker = SimpleNamespace(
+            dllm_algorithm=LowConfidence(self.config), model_runner=Mock()
+        )
+
+    def req(self, prompt, *, output=(), limit=32):
+        req = Req(
+            rid=str(len(self.manager.waiting_queue)),
+            origin_input_text="",
+            origin_input_ids=array("q", prompt),
+            sampling_params=SamplingParams(max_new_tokens=limit, temperature=0),
+            vocab_size=16,
+            dllm_config=self.config,
+        )
+        req.sampling_params.normalize(None)
+        req.output_ids.extend(output)
+        req.init_next_round_input()
+        self.manager.add_waiting_reqs([req])
+        return req
+
+    def launch(self, reqs, prediction=7, *, one_token=False):
+        for req in reqs:
+            req.extend_end = req.prefix_len + 4
+        batch = ScheduleBatch(
+            reqs=reqs,
+            device="cpu",
+            dllm_config=self.config,
+            model_config=SimpleNamespace(is_encoder_decoder=False, vocab_size=16),
+        )
+        indices = torch.arange(len(reqs))
+        with patch(
+            "sglang.srt.managers.schedule_batch.alloc_for_extend",
+            return_value=(torch.arange(len(reqs) * 4), indices, indices),
+        ):
+            batch.prepare_for_extend()
+        self.assertEqual(batch.forward_mode, ForwardMode.DLLM_EXTEND)
+        self.assertEqual(
+            batch.prefill_input_ids_cpu is None,
+            all(r.dllm_block is not None for r in reqs),
+        )
+        batch.add_inflight_step()
+        resolve_dllm_inputs(batch)
+        mask = None
+        if any(r.dllm_has_literal_mask for r in reqs):
+            mask = torch.tensor(
+                [[i + r.prefix_len < r.seqlen for i in range(4)] for r in reqs]
+            )
+        forward = SimpleNamespace(
+            batch_size=len(reqs), input_ids=batch.input_ids, dllm_prompt_mask=mask
+        )
+        logits = torch.zeros(len(reqs) * 4, 16)
+        logits[:, prediction] = 1 if one_token else 20
+        self.worker.model_runner.forward.return_value = SimpleNamespace(
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=None, full_logits=logits
+            ),
+            can_run_graph=True,
+        )
+        with patch.object(
+            torch.Tensor, "tolist", side_effect=AssertionError("early D2H")
+        ):
+            result = TpModelWorker._forward_batch_generation_dllm(
+                self.worker, forward, batch
+            )
+        self.assertFalse(result.has_sampled_token_ids)
+        result.copy_done = Mock()
+        result.copy_to_cpu(return_logprob=False, return_hidden_states=False)
+        result.copy_done.record.assert_called_once()
+        snapshot = batch.copy()
+        self.assertTrue(snapshot.is_dllm())
+        return snapshot, result
+
+    def consume(self, step):
+        batch, result = step
+        self.scheduler.process_batch_result_dllm(batch, result)
+        result.copy_done.synchronize.assert_called_once()
+        batch.drop_inflight_step()
+
+    def handoff(self, req):
+        self.scheduler.finish_dllm_forward(req)
+        req.prefix_len = req.extend_end
+        req.init_next_round_input()
+
+    def test_overlap_gate(self):
+        args = dict(
+            dllm_algorithm="LowConfidence",
+            dllm_fdfo=True,
+            disable_overlap_schedule=False,
+            attn_dp_size=1,
+            speculative_algorithm=None,
+            device="cuda",
+        )
+
+        def resolve(**changes):
+            view = resolved_view(ServerArgs(model_path="dummy", **(args | changes)))
+            return _dllm_overlap_disable(view)
+
+        with override_platform(is_cuda=True):
+            self.assertEqual(resolve(), {})
+            self.assertEqual(resolve(dllm_algorithm="JointThreshold"), {})
+            self.assertEqual(resolve(disable_overlap_schedule=True), {})
+            for changed in (
+                dict(dllm_algorithm="JointThresholdInDel"),
+                dict(dllm_algorithm="Gemma4Renoise"),
+                dict(dllm_fdfo=False),
+                dict(device="cpu"),
+                dict(attn_dp_size=2, tp_size=2),
+                dict(speculative_algorithm="EAGLE"),
+            ):
+                with self.subTest(changed=changed):
+                    self.assertEqual(
+                        resolve(**changed), {"disable_overlap_schedule": True}
+                    )
+        with override_platform(is_cuda=False):
+            self.assertTrue(resolve()["disable_overlap_schedule"])
+
+    def use_joint(self, **options):
+        self.config.algorithm = "JointThreshold"
+        self.config.algorithm_config = options
+        self.worker.dllm_algorithm = JointThreshold(self.config)
+
+    def test_device_step_without_lookahead_proof(self):
+        class TwoSteps(DeviceStepAlgorithm):
+            def init_device_state(self, forward_batch):
+                return {
+                    "steps": forward_batch.input_ids.new_zeros(forward_batch.batch_size)
+                }
+
+            def step_device(self, forward_batch, full_logits, state):
+                ids = forward_batch.input_ids
+                ids.masked_fill_(ids == self.mask_id, 7)
+                state["steps"].add_(1)
+                return state["steps"] == 2
+
+        # A new algorithm can omit can_lookahead. The default must still let
+        # unrelated requests run while waiting for this row's result.
+        self.worker.dllm_algorithm = TwoSteps(self.config)
+        req = self.req([1])
+        first = self.launch([req])
+        other = self.req([2])
+        self.assertEqual(self.manager.get_decode_requests(), [other])
+        self.consume(first)
+        mixed = self.launch([other, req])
+        self.assertFalse(self.manager.get_decode_requests())
+        self.consume(mixed)
+        self.assertEqual(list(req.output_ids), [7, 7, 7])
+        self.assertFalse(other.output_ids)
+        self.consume(self.launch([other]))
+        self.assertEqual(list(other.output_ids), [7, 7, 7])
+
+    def test_joint_device_step_also_runs_without_overlap(self):
+        # With an edit budget of one, changing logits on the third forward
+        # must leave the second forward's tokens intact in both host loops.
+        for fdfo in (True, False):
+            with self.subTest(fdfo=fdfo):
+                self.config.first_done_first_out_mode = fdfo
+                self.use_joint(vectorized_decoding=True, max_post_edit_steps=1)
+                algorithm = self.worker.dllm_algorithm
+                forward = SimpleNamespace(
+                    batch_size=1,
+                    input_ids=torch.tensor([1, 15, 15, 15]),
+                    dllm_prompt_mask=None,
+                )
+                outputs = []
+                for prediction in (7, 8, 9):
+                    logits = torch.zeros(4, 16)
+                    logits[:, prediction] = 20
+                    outputs.append(
+                        SimpleNamespace(
+                            logits_output=LogitsProcessorOutput(
+                                next_token_logits=None, full_logits=logits
+                            ),
+                            can_run_graph=False,
+                        )
+                    )
+                runner = Mock()
+                runner.forward.side_effect = outputs
+                if fdfo:
+                    states = None
+                    for expected in (0, 0, 4):
+                        _, rows, accepted, states, _ = algorithm.run(
+                            runner, forward, states
+                        )
+                        self.assertEqual(accepted, [expected])
+                    self.assertEqual(rows, [[1, 8, 8, 8]])
+                    self.assertEqual(states, [None])
+                else:
+                    _, rows, _, _, _ = algorithm.run(runner, forward)
+                    self.assertEqual(rows[0].tolist(), [8, 8, 8])
+                self.assertEqual(runner.forward.call_count, 3)
+
+    def test_joint_waits_for_post_edit_convergence(self):
+        self.use_joint()
+        req = self.req([1])
+        first = self.launch([req])
+        self.assertEqual(self.manager.get_decode_requests(), [req])
+        edit = self.launch([req], 8)
+        self.assertEqual(first[1].next_token_ids.tolist(), [[1, 7, 7, 7]])
+        self.assertEqual(first[1].dllm_block_done.tolist(), [False])
+        self.consume(first)
+        # No masks remain, but the second forward can still edit tokens.
+        self.assertFalse(self.manager.get_decode_requests())
+        self.assertEqual(edit[1].next_token_ids.tolist(), [[1, 8, 8, 8]])
+        self.consume(edit)
+        self.assertFalse(req.output_ids)
+        self.assertEqual(self.manager.get_decode_requests(), [req])
+        final = self.launch([req], 8)
+        self.assertFalse(self.manager.get_decode_requests())
+        self.consume(final)
+        self.assertEqual(list(req.output_ids), [8, 8, 8])
+        self.assertFalse(self.manager.get_decode_requests())
+        self.assertEqual(self.manager.staged_reqs(None), [req])
+        self.scheduler.output_streamer.stream_output.assert_called_once()
+
+    def test_joint_budget_and_prompt_mask_follow_reordered_rows(self):
+        self.use_joint(max_post_edit_steps=1)
+        old = self.req([1])
+        first = self.launch([old])
+        edit = self.launch([old], 8)
+        self.consume(first)
+        self.consume(edit)
+        fresh = self.req([15, 3])
+        mixed = self.launch([fresh, old], 9)
+        self.assertEqual(mixed[1].dllm_block_done.tolist(), [False, True])
+        self.assertEqual(old.dllm_block.state["post_edit_steps"].item(), 2)
+        self.assertEqual(fresh.dllm_block.state["post_edit_steps"].item(), 0)
+        self.assertEqual(self.manager.get_decode_requests(), [fresh])
+        next_edit = self.launch([fresh], 10)
+        # The next launch must not mutate the result waiting to be copied.
+        self.assertEqual(
+            mixed[1].next_token_ids.tolist(), [[15, 3, 9, 9], [1, 8, 8, 8]]
+        )
+        self.consume(mixed)
+        self.assertEqual(list(old.output_ids), [8, 8, 8])
+        self.assertFalse(fresh.output_ids)
+        self.consume(next_edit)
+        self.consume(self.launch([fresh], 11))
+        self.assertEqual(list(fresh.output_ids), [10, 10])
+        self.assertEqual(list(fresh.full_untruncated_fill_ids[:4]), [15, 3, 10, 10])
+
+    def test_joint_edit_can_reintroduce_masks(self):
+        self.use_joint()
+        req = self.req([15, 1])
+        fill = self.launch([req])
+        edit = self.launch([req], 15)
+        self.consume(fill)
+        self.assertTrue(req.dllm_block.may_finish)
+        self.consume(edit)
+        self.assertFalse(req.dllm_block.may_finish)
+        refill = self.launch([req], 8)
+        self.assertEqual(self.manager.get_decode_requests(), [req])
+        final = self.launch([req], 8)
+        self.consume(refill)
+        self.consume(final)
+        self.assertEqual(list(req.output_ids), [8, 8])
+
+    def test_reorder_and_refresh_with_a_slow_neighbor(self):
+        fast = self.req([15, 3, 1])
+        slow = self.req([2])
+        step1 = self.launch([fast, slow], one_token=True)
+        step2 = self.launch([slow, fast], 8, one_token=True)
+        self.assertEqual(
+            step1[1].next_token_ids.tolist(), [[15, 3, 1, 7], [2, 7, 15, 15]]
+        )
+        self.assertEqual(
+            step2[1].next_token_ids.tolist(), [[2, 7, 8, 15], [15, 3, 1, 7]]
+        )
+        self.consume(step1)
+        self.assertEqual(self.manager.get_decode_requests(), [slow])
+        self.assertFalse(fast.output_ids)
+        self.assertFalse(self.manager.staged_reqs(step2[0]))
+        step3 = self.launch([slow], 9)
+        self.consume(step2)
+        self.assertEqual(list(fast.output_ids), [7])
+        self.assertEqual(self.manager.staged_reqs(step3[0]), [fast])
+        self.handoff(fast)
+        self.assertFalse(self.manager.staged_reqs(step3[0]))
+        self.assertEqual(fast.dllm_block_offset, 4)
+        step4 = self.launch([fast, slow], 10)
+        self.assertEqual(step4[1].next_token_ids.tolist(), [[10] * 4, [2, 7, 8, 9]])
+        self.consume(step3)
+        self.assertEqual(self.manager.get_decode_requests(), [fast])
+        self.consume(step4)
+        self.assertEqual(list(slow.output_ids), [7, 8, 9])
+        self.assertEqual(self.manager.staged_reqs(None), [slow])
+        self.assertEqual(self.scheduler.metrics_reporter.num_generated_tokens, 4)
+        self.assertEqual(self.scheduler.output_streamer.stream_output.call_count, 2)
+
+    def test_prompt_handoff_and_replayed_output(self):
+        req = self.req([1, 15], output=[3, 4, 15, 6])
+        prompt = self.launch([req])
+        self.assertEqual(self.manager.staged_reqs(prompt[0]), [req])
+        self.handoff(req)
+        generate = self.launch([req])
+        self.consume(prompt)
+        self.assertEqual(list(req.output_ids), [3, 4, 15, 6])
+        # A prefill can delay this row. Even with no launch ahead, it still
+        # needs its refresh exactly once before the block can be committed.
+        self.consume(generate)
+        self.assertEqual(self.manager.get_decode_requests(), [req])
+        refresh = self.launch([req], 9)
+        self.assertEqual(self.manager.get_decode_requests(), [])
+        self.consume(refresh)
+        self.assertEqual(list(req.output_ids), [3, 4, 15, 6, 7, 7])
+        self.assertEqual(self.manager.staged_reqs(None), [req])
+        self.scheduler.output_streamer.stream_output.assert_called_once()
+
+    def test_abort_retract_and_late_result(self):
+        abort = self.req([1])
+        retract = self.req([2])
+        first = self.launch([abort, retract])
+        self.scheduler._abort_dllm_req(abort)
+        retract.reset_for_retract()
+        retract.init_next_round_input()
+        replacement = self.launch([retract], 9)
+        self.consume(first)
+        self.assertFalse(abort.output_ids)
+        self.assertFalse(retract.dllm_block.may_finish)
+        self.assertEqual(replacement[1].next_token_ids.tolist(), [[2, 9, 9, 9]])
+        self.scheduler.output_streamer.stream_output.assert_not_called()
+        self.scheduler.request_retirer.release.assert_not_called()
+        self.consume(replacement)
+        self.assertTrue(retract.dllm_block.may_finish)
+
+    def test_revisit_can_run_when_a_new_block_would_be_truncated(self):
+        fresh = self.req([1])
+        retained = self.req([2])
+        self.launch([retained], one_token=True)
+        retained.kv.req_pool_idx = 1
+        adder = PrefillAdder.__new__(PrefillAdder)
+        adder.dllm_config = self.config
+        adder.dllm_block_size = 4
+        adder.rem_dllm_tokens = 8
+        adder.page_size = 1
+        adder.memory_budget = Mock(
+            prices_by_demand=False, remaining_total=3, has_state_slots=False
+        )
+        adder.can_run_list = []
+        adder._update_prefill_budget = Mock()
+        result = self.scheduler.process_dllm_staging_reqs(adder, [fresh, retained])
+        self.assertEqual(result, AddReqResult.NO_TOKEN)
+        self.assertEqual(adder.can_run_list, [retained])
+        self.assertEqual(retained.extend_len, 4)
+        self.assertTrue(adder._update_prefill_budget.call_args.kwargs["reuses_kv"])
+        adder.memory_budget.remaining_total = 4
+        self.assertEqual(adder.add_dllm_staging_req(fresh), AddReqResult.CONTINUE)
+        self.assertEqual(fresh.extend_len, 4)
+
+    def test_release_after_final_refresh_only(self):
+        req = self.req([2], limit=2)
+        gen = self.launch([req])
+        refresh = self.launch([req])
+        self.consume(gen)
+        self.scheduler.request_retirer.release.assert_not_called()
+        self.consume(refresh)
+        self.assertTrue(req.finished())
+        self.assertEqual(req.finished_len, 2)
+        self.assertFalse(refresh[1].dllm_blocks[0].consume(req, [2, 7, 7, 7], True))
+        self.scheduler.request_retirer.release.assert_called_once_with(
+            req, checkpoint=True
+        )
+
+    def test_blocked_prefill_does_not_prevent_refresh(self):
+        req = self.req([1])
+        self.consume(self.launch([req]))
+        self.assertTrue(req.dllm_block.may_finish)
+        prefill = self.req([2] * 8)
+        self.scheduler.dllm_manager = self.manager
+        adder = Mock(can_run_list=[])
+
+        def admit(row):
+            if row is prefill:
+                return AddReqResult.NO_TOKEN
+            adder.can_run_list.append(row)
+            return AddReqResult.CONTINUE
+
+        adder.add_dllm_staging_req.side_effect = admit
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [req])
+
+
+if __name__ == "__main__":
+    unittest.main()
