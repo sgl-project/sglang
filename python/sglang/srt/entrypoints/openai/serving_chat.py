@@ -94,7 +94,10 @@ from sglang.srt.entrypoints.openai.serving_base import (
     OpenAIServingBase,
     request_chat_template_error,
 )
-from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+from sglang.srt.entrypoints.openai.sse_utils import (
+    ClosingStreamingResponse,
+    build_sse_content,
+)
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
     cached_tokens_details_from_dict,
@@ -122,6 +125,7 @@ from sglang.srt.entrypoints.search.web_tools import (
     execute_web_tool_calls,
     extract_chat_web_tool_config,
     split_web_tool_calls,
+    web_turn_asked_for_tools,
 )
 from sglang.srt.environ import envs
 from sglang.srt.function_call.core_types import ToolCallItem, ToolCallParseError
@@ -198,15 +202,6 @@ _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
 _QWEN4_THINK_START_TOKEN = "<think>"
 _QWEN4_THINK_END_TOKEN = "</think>"
-
-
-def _web_turn_asked_for_tools(finish_reason: str | None) -> bool:
-    """Whether a turn ended by asking for the tool calls it emitted.
-
-    An aborted or truncated turn can carry a complete-looking call the model
-    never committed to, so its built-in calls are suppressed instead of run.
-    """
-    return finish_reason in ("tool_calls", "stop")
 
 
 class _WebSearchUsage(msgspec.Struct):
@@ -287,21 +282,6 @@ class _WebSearchUsage(msgspec.Struct):
             audio_tokens=self.audio_tokens,
             video_tokens=self.video_tokens,
         )
-
-
-class _ClosingStreamingResponse(StreamingResponse):
-    """Close the body iterator however streaming ends.
-
-    Starlette leaves the iterator suspended when a send fails, and on ASGI
-    spec >= 2.4 it also skips the background task, so nothing would abort the
-    request until the generator is garbage collected.
-    """
-
-    async def stream_response(self, send) -> None:
-        try:
-            await super().stream_response(send)
-        finally:
-            await self.body_iterator.aclose()
 
 
 def _incomplete_tool_call_indices(parser) -> set[int]:
@@ -919,7 +899,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 break
             if (
                 allow_builtins
-                and _web_turn_asked_for_tools(choice.finish_reason)
+                and web_turn_asked_for_tools(choice.finish_reason)
                 and not out_of_tokens
                 and not client_calls
             ):
@@ -983,7 +963,7 @@ class OpenAIServingChat(OpenAIServingBase):
             finally:
                 await generator.aclose()
 
-        return _ClosingStreamingResponse(
+        return ClosingStreamingResponse(
             prepend_first_chunk(), media_type="text/event-stream"
         )
 
@@ -1163,7 +1143,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     break
                 if (
                     allow_builtins
-                    and _web_turn_asked_for_tools(turn_finish_reason)
+                    and web_turn_asked_for_tools(turn_finish_reason)
                     and not out_of_tokens
                     and not has_client_calls
                 ):
@@ -1180,7 +1160,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     continue
                 # A turn the engine cut short keeps the reason it was cut
                 # short for; only a turn that asked for its calls reports them.
-                if _web_turn_asked_for_tools(turn_finish_reason):
+                if web_turn_asked_for_tools(turn_finish_reason):
                     if has_client_calls:
                         final_finish_reason = "tool_calls"
                     elif turn_finish_reason == "tool_calls":
@@ -3632,7 +3612,7 @@ class OpenAIServingChat(OpenAIServingBase):
             finally:
                 await generator.aclose()
 
-        return _ClosingStreamingResponse(
+        return ClosingStreamingResponse(
             prepend_first_chunk(),
             media_type="text/event-stream",
             # The first chunk is out, so the wire has seen the first engine event.

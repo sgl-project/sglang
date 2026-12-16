@@ -18,6 +18,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+
 from sglang.srt.entrypoints.openai.protocol import PDRoutingFields
 
 
@@ -144,6 +145,8 @@ class SearchResultBlock(BaseModel):
 
 
 class ServerToolUseBlock(BaseModel):
+    """A web tool call the server ran itself, reported to the caller."""
+
     type: Literal["server_tool_use"] = "server_tool_use"
     id: str
     name: str
@@ -153,6 +156,7 @@ class ServerToolUseBlock(BaseModel):
 class WebSearchToolResultBlock(BaseModel):
     type: Literal["web_search_tool_result"] = "web_search_tool_result"
     tool_use_id: str
+    # A list of ``web_search_result`` items, or one error object.
     content: Union[list[dict[str, Any]], dict[str, Any]]
 
 
@@ -234,23 +238,26 @@ class AnthropicWebSearchTool(BaseModel):
     name: Literal["web_search"] = "web_search"
     description: Optional[str] = None
     defer_loading: Optional[bool] = None
-    max_uses: Optional[int] = None
+    max_uses: Optional[int] = Field(default=None, ge=1)
     allowed_domains: Optional[list[str]] = None
     blocked_domains: Optional[list[str]] = None
     user_location: Optional[dict[str, Any]] = None
 
 
 class AnthropicWebFetchTool(BaseModel):
-    """Anthropic ``web_fetch_*`` server tool family."""
+    """Anthropic ``web_fetch_*`` server tool family.
+
+    Declared on its own, it allows page fetching without web search.
+    """
 
     type: str = Field(pattern=r"^web_fetch_\d{8}$")
     name: Literal["web_fetch"] = "web_fetch"
     description: Optional[str] = None
     defer_loading: Optional[bool] = None
-    max_uses: Optional[int] = None
+    max_uses: Optional[int] = Field(default=None, ge=1)
     allowed_domains: Optional[list[str]] = None
     blocked_domains: Optional[list[str]] = None
-    max_content_tokens: Optional[int] = None
+    max_content_tokens: Optional[int] = Field(default=None, ge=1)
 
 
 class AnthropicComputerTool(BaseModel):
