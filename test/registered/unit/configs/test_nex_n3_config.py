@@ -79,9 +79,30 @@ RELEASED_MAIN = {
 }
 RELEASED_HEAD_DIMS = {"qk_rope_head_dim": 64, "head_dim": 512}
 
+# The layout fields ModelConfig reads on top of NEX_N3.
+KV_LAYOUT = {
+    "sliding_window": 128,
+    "index_head_dim": 128,
+    "compress_ratios": [0, 0] + [4, 128] * 20 + [4],
+}
+
+# RoPE of a checkpoint already in the flat V4 schema.
+FLAT_V4_ROPE = {
+    "rope_scaling": PUBLIC_V4_YARN,
+    "rope_theta": 10000.0,
+    "compress_rope_theta": 160000.0,
+}
+
 
 def _checkpoint(**overrides):
     return copy.deepcopy({**NEX_N3, **overrides})
+
+
+def _rope_checkpoint(*, nested, **compress):
+    values = _checkpoint(**KV_LAYOUT, **({} if nested else FLAT_V4_ROPE))
+    rope = values["rope_scaling"]
+    (rope["compress"] if nested else rope).update(compress)
+    return values
 
 
 def _public_rope():
@@ -416,52 +437,81 @@ class TestNexN3LocalCheckpoint(CustomTestCase):
         """A checkpoint already in the flat V4 schema declares no scale keys and runs
         its compressed YaRN at unit magnitude for any factor, so neither its load nor
         a nested compress.factor override may reach the attention-factor check."""
-        values = _checkpoint(
-            rope_scaling=dict(PUBLIC_V4_YARN),
-            rope_theta=10000.0,
-            compress_rope_theta=160000.0,
-        )
+        values = _checkpoint(**FLAT_V4_ROPE)
         _assert_runtime_schema(self, self._load(values))
         rope = {"compress": {"factor": 32}}
         config = self._load(values, model_override_args={"rope_scaling": rope})
         theta, params = _public_rope()
         self.assertEqual(get_rope_config(config), (theta, {**params, "factor": 32}))
 
+    def _resolve_rope(self, values, override=None):
+        path = Path(tempfile.mkdtemp(dir=self.path))
+        (path / "config.json").write_text(json.dumps(values))
+        # Startup hooks read the checkpoint this way before ModelConfig is built.
+        get_config(str(path), trust_remote_code=False)
+        overrides = {} if override is None else {"rope_scaling": override}
+        model = ModelConfig(
+            str(path),
+            trust_remote_code=False,
+            model_override_args=json.dumps(overrides),
+        )
+        return model.hf_config.rope_parameters
+
     def test_compress_rope_type_must_be_yarn(self):
         """The runtime builds YaRN tables for the compressed layers whatever type the
-        config names, so another type must fail at load, from the nested or the flat
-        schema and from the checkpoint or an override. transformers reads an absent
-        type as "default", which YaRN only equals at factor 1."""
-        flat = dict(
-            rope_scaling=dict(PUBLIC_V4_YARN),
-            rope_theta=10000.0,
-            compress_rope_theta=160000.0,
-        )
-        for nested, source, key in itertools.product(
-            (True, False), ("checkpoint", "override"), ("type", "rope_type")
+        config names, so serving another type must fail, under either alias, from the
+        nested or the flat schema and from the checkpoint or an override. An absent
+        type loads as "default", which YaRN only equals at factor 1."""
+        linear = ({"type": "linear"}, {"rope_type": "linear"})
+        conflicting = {"type": "yarn", "rope_type": "linear"}
+        for nested, (source, given) in itertools.product(
+            (True, False),
+            (
+                *itertools.product(("checkpoint", "override"), linear),
+                ("override", conflicting),
+            ),
         ):
-            values = _checkpoint(**({} if nested else flat))
-            rope = {"compress": {key: "linear"}} if nested else {key: "linear"}
-            overrides = {}
-            if source == "override":
-                overrides["rope_scaling"] = rope
-            elif nested:
-                values["rope_scaling"]["compress"].update(rope["compress"])
+            if source == "checkpoint":
+                values, override = _rope_checkpoint(nested=nested, **given), None
             else:
-                values["rope_scaling"].update(rope)
+                values = _rope_checkpoint(nested=nested)
+                override = {"compress": given} if nested else given
             with (
-                self.subTest(nested=nested, source=source, key=key),
-                self.assertRaisesRegex(ValueError, f"rope_scaling {key}='linear'"),
+                self.subTest(nested=nested, source=source, given=given),
+                self.assertRaisesRegex(ValueError, "type='linear' with factor=16"),
             ):
-                self._load(values, model_override_args=overrides)
+                self._resolve_rope(values, override)
 
-        untyped = _checkpoint()
+        untyped = _rope_checkpoint(nested=True)
         for key in ("type", "rope_type"):
             del untyped["rope_scaling"]["compress"][key]
         with self.assertRaisesRegex(ValueError, "type='default' with factor=16"):
-            self._load(untyped)
+            self._resolve_rope(untyped)
         untyped["rope_scaling"]["compress"]["factor"] = 1.0
-        self.assertEqual(self._load(untyped).rope_parameters["rope_type"], "default")
+        self.assertEqual(self._resolve_rope(untyped)["rope_type"], "default")
+
+    def test_override_corrects_the_compress_rope_type(self):
+        """An override may correct the checkpoint's type, so the startup read without
+        it must not fail, and one naming a single alias must replace both, or the
+        checkpoint's other alias would still fail the corrected config."""
+        yarn = {"type": "yarn", "rope_type": "yarn"}
+        for nested, (loaded_type, loaded_factor), keys in itertools.product(
+            (True, False),
+            (("default", 1.0), ("linear", 16)),
+            (("type",), ("rope_type",), ("type", "rope_type")),
+        ):
+            values = _rope_checkpoint(
+                nested=nested,
+                type=loaded_type,
+                rope_type=loaded_type,
+                factor=loaded_factor,
+            )
+            override = {"factor": 16, **{key: yarn[key] for key in keys}}
+            with self.subTest(nested=nested, loaded_type=loaded_type, keys=keys):
+                rope = self._resolve_rope(
+                    values, {"compress": override} if nested else override
+                )
+                self.assertEqual({**rope, **yarn, "factor": 16}, rope)
 
     def test_checkpoint_without_head_dims_keeps_its_rotary_factors(self):
         """A checkpoint giving neither head dim resolves to the runtime's 64 of 512,
@@ -485,12 +535,7 @@ class TestNexN3LocalCheckpoint(CustomTestCase):
 
 class TestNexN3DraftModel(CustomTestCase):
     def _draft_config(self, algorithm, **overrides):
-        values = _checkpoint(
-            sliding_window=128,
-            index_head_dim=128,
-            compress_ratios=[0, 0] + [4, 128] * 20 + [4],
-            **overrides,
-        )
+        values = _checkpoint(**KV_LAYOUT, **overrides)
         with tempfile.TemporaryDirectory() as path:
             Path(path, "config.json").write_text(json.dumps(values))
             return ModelConfig(

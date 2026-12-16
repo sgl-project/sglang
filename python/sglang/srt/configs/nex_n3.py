@@ -17,10 +17,10 @@ _SUPPORTED_SWITCHES = {
     "enable_attnres": False,
     "enable_hyper_connection": True,
 }
+_ROPE_TYPE_ALIASES = ("type", "rope_type")
 # The V4 flat rope_scaling keys; the runtime reads nothing else of the compress branch.
 _FLAT_ROPE_KEYS = (
-    "type",
-    "rope_type",
+    *_ROPE_TYPE_ALIASES,
     "factor",
     "original_max_position_embeddings",
     "beta_fast",
@@ -169,19 +169,6 @@ def _check_compress_attention_factor(*, settings: dict, factor: float) -> None:
         )
 
 
-def _check_compress_rope_type(rope: dict) -> None:
-    # The compressed layers always run YaRN tables, which are plain RoPE at factor 1.
-    factor = rope.get("factor", 1.0)
-    for key in ("type", "rope_type"):
-        rope_type = rope.get(key, "yarn")
-        if rope_type == "yarn" or (rope_type == "default" and factor == 1):
-            continue
-        raise ValueError(
-            f"Unsupported nex_n3 config: compressed rope_scaling {key}={rope_type!r} "
-            f"with factor={factor!r}; the DeepSeek-V4 runtime only implements 'yarn'"
-        )
-
-
 def _effective_rope_factor(*, overrides: dict, loaded: dict) -> float:
     # get_config merges a rope dict override into the loaded one; 1.0 is the
     # runtime's default factor.
@@ -252,6 +239,18 @@ def _flatten_rope(values: dict) -> None:
         values["compress_rope_theta"] = compress["rope_theta"]
     values.pop("rope_parameters", None)
     values["rope_scaling"] = flat
+
+
+def _sync_rope_type_aliases(values: dict) -> None:
+    # A loaded config holds both aliases, so after get_config's merge
+    # the one an override leaves out would still name the checkpoint's type.
+    for key in ("rope_scaling", "rope_parameters"):
+        rope = values.get(key)
+        if not isinstance(rope, dict):
+            continue
+        given = [rope[alias] for alias in _ROPE_TYPE_ALIASES if alias in rope]
+        if len(given) == 1:
+            values[key] = {**rope, **dict.fromkeys(_ROPE_TYPE_ALIASES, given[0])}
 
 
 def _resolve_architectures(values: dict) -> None:
@@ -352,6 +351,7 @@ def normalize_nex_n3_overrides(overrides: dict, *, config: NexN3Config) -> dict:
     given = _given_branch_rope(_nested_rope(overrides))
     settings = _merge_branch_rope(loaded=config.branch_rope_settings, override=given)
     values = normalize_nex_n3_config(overrides)
+    _sync_rope_type_aliases(values)
     _check_compress_attention_factor(
         settings=settings,
         factor=_effective_rope_factor(overrides=values, loaded=config.rope_parameters),
@@ -364,8 +364,7 @@ def normalize_nex_n3_overrides(overrides: dict, *, config: NexN3Config) -> dict:
 
 def check_nex_n3_rotary(config: NexN3Config) -> None:
     # get_config calls this once the overrides are assigned,
-    # so the RoPE type and the factors are judged on the values the runtime reads.
-    _check_compress_rope_type(config.rope_parameters or {})
+    # so the factors are judged on the head dims the runtime reads.
     head_dims = {
         "qk_rope_head_dim": config.qk_rope_head_dim,
         "head_dim": config.head_dim,
@@ -381,6 +380,20 @@ def check_nex_n3_rotary(config: NexN3Config) -> None:
         rope_dim=config.qk_rope_head_dim,
         head_dim=config.head_dim,
     )
+
+
+def check_nex_n3_compress_rope_type(config: NexN3Config) -> None:
+    # The compressed layers always run YaRN tables, which are plain RoPE at factor 1.
+    rope = config.rope_parameters or {}
+    factor = rope.get("factor", 1.0)
+    for key in _ROPE_TYPE_ALIASES:
+        rope_type = rope.get(key, "yarn")
+        if rope_type == "yarn" or (rope_type == "default" and factor == 1):
+            continue
+        raise ValueError(
+            f"Unsupported nex_n3 config: compressed rope_scaling {key}={rope_type!r} "
+            f"with factor={factor!r}; the DeepSeek-V4 runtime only implements 'yarn'"
+        )
 
 
 def nex_n3_draft_architecture(

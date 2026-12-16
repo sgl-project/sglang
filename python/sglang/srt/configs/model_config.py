@@ -46,6 +46,11 @@ from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
 )
+from sglang.srt.configs.nex_n3 import (
+    NexN3Config,
+    check_nex_n3_compress_rope_type,
+    nex_n3_draft_architecture,
+)
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -885,6 +890,10 @@ class ModelConfig:
             self.hf_config.indexer_rope_interleave = getattr(
                 self.hf_config, "rope_interleave", True
             )
+        if isinstance(self.hf_config, NexN3Config):
+            # Not in get_config: startup hooks call it without the JSON overrides,
+            # which may be what corrects the checkpoint's type.
+            check_nex_n3_compress_rope_type(self.hf_config)
         self.pointer_head = None
         base = POINTER_ADAPTER_BASES.get((self.model_path, revision))
         if base is not None:
@@ -1462,8 +1471,6 @@ class ModelConfig:
                     self.quantization = None
 
         if is_draft_model and self.hf_config.architectures[0] == "NexN3ForCausalLM":
-            from sglang.srt.configs.nex_n3 import nex_n3_draft_architecture
-
             self.hf_config.architectures[0] = nex_n3_draft_architecture(
                 self.hf_config, speculative_algorithm=self.speculative_algorithm
             )
