@@ -143,6 +143,8 @@ class _Gfx1250Case(CustomTestCase):
         # The first term is the platform and short-circuits everything else;
         # patch it so the remaining terms are reachable off gfx1250.
         self.patch_attr(forward_mla_rocm, "_use_gfx1250_fused_mla_rope", True)
+        # Pin the gfx942/gfx95 fused path off too, or a ROCm host takes it.
+        self.patch_attr(forward_mla_rocm, "_use_aiter_fused_mla_rope", False)
         self.use_pool(SimpleNamespace(dtype=torch.bfloat16))
 
     def patch_attr(self, target, name, value):
