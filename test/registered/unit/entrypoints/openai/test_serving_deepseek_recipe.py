@@ -234,6 +234,32 @@ class TestHandlerRequestSemantics(CustomTestCase):
             (None, " world"),
         )
 
+    def test_disabled_tools_do_not_leak_dsml(self):
+        """A generated call under tool_choice=none never becomes assistant text."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        tools = [{"type": "function", "function": {"name": "get_weather"}}]
+        text = "Checking." + _dsml_call("get_weather", city="Paris")
+        _, content, calls = self._parse(chat, text, tools=tools, tool_choice="none")
+        self.assertIsNone(calls)
+        self.assertEqual(content, "Checking.")
+
+        request = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "hi"}],
+            tools=tools,
+            tool_choice="none",
+        )
+        parser = chat._encoding_output()._new_output_parser(request)
+        streamed = ""
+        for token in self.tokenizer.encode(text, add_special_tokens=False):
+            delta = parser.feed([token])
+            self.assertFalse(delta.tool_calls)
+            streamed += delta.content
+        delta = parser.finish([], {"type": "stop"})
+        self.assertFalse(delta.tool_calls)
+        self.assertEqual(streamed + delta.content, "Checking.")
+
     def test_logprob_bytes_are_the_token_bytes(self):
         """The vocabulary is byte-level even though its first ids are special tokens,
         also behind fastokens' backend, whose decoder carries no type, and when the
