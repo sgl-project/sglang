@@ -230,26 +230,38 @@ class MistralDSparkMLADraftModel(DFlashDraftModel):
                 weight_loader(param, loaded_weight, shard)
             loaded_shards.setdefault(target, set()).add(shard)
 
-        missing = []
-        for name in params_dict:
-            if name.startswith(_HEAD_PREFIXES + _TARGET_PREFIXES):
-                continue
-            shards = loaded_shards.get(name, set())
-            if None in shards:
-                continue
-            module = modules.get(name.rpartition(".")[0])
-            if isinstance(module, MergedColumnParallelLinear):
-                missing += [
-                    f"{name}[shard {i}]"
-                    for i in range(len(module.output_sizes))
-                    if i not in shards
-                ]
-            elif not shards:
-                missing.append(name)
+        missing = _missing_draft_weights(
+            params=params_dict, modules=modules, loaded_shards=loaded_shards
+        )
         if missing:
             raise ValueError(
                 f"MLA DSpark draft checkpoint is missing weights: {missing}."
             )
+
+
+def _missing_draft_weights(
+    *,
+    params: dict[str, nn.Parameter],
+    modules: dict[str, nn.Module],
+    loaded_shards: dict[str, set[Optional[int]]],
+) -> list[str]:
+    missing = []
+    for name in params:
+        if name.startswith(_HEAD_PREFIXES + _TARGET_PREFIXES):
+            continue
+        shards = loaded_shards.get(name, set())
+        if None in shards:
+            continue
+        module = modules.get(name.rpartition(".")[0])
+        if isinstance(module, MergedColumnParallelLinear):
+            missing += [
+                f"{name}[shard {i}]"
+                for i in range(len(module.output_sizes))
+                if i not in shards
+            ]
+        elif not shards:
+            missing.append(name)
+    return missing
 
 
 def _checkpoint_shape(

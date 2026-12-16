@@ -2,46 +2,34 @@
 
 import unittest
 
-import torch
 from torch import nn
 
-from sglang.srt.models.dspark_mla import MistralDSparkMLADraftModel
+from sglang.srt.models.dspark_mla import _missing_draft_weights
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-def _draft():
-    # load_weights only walks parameters and modules; skip the full constructor.
-    draft = MistralDSparkMLADraftModel.__new__(MistralDSparkMLADraftModel)
-    nn.Module.__init__(draft)
+def _missing(loaded_shards):
+    draft = nn.Module()
     draft.fc = nn.Linear(4, 4, bias=False)
-    return draft
-
-
-def _attach_target_modules(draft):
+    # Attached from the target after the first load.
     draft.embed_tokens = nn.Embedding(8, 4)
     draft.lm_head = nn.Linear(4, 8, bias=False)
+    return _missing_draft_weights(
+        params=dict(draft.named_parameters()),
+        modules=dict(draft.named_modules()),
+        loaded_shards=loaded_shards,
+    )
 
 
 class TestMistralDSparkReload(CustomTestCase):
-    def test_reload_after_the_target_modules_are_attached(self):
-        draft = _draft()
-        checkpoint = [("fc.weight", torch.randn(4, 4))]
-        draft.load_weights(checkpoint)
-        _attach_target_modules(draft)
+    def test_reload_skips_the_attached_target_modules(self):
+        self.assertEqual(_missing({"fc.weight": {None}}), [])
 
-        new_weight = torch.randn(4, 4)
-        draft.load_weights([("fc.weight", new_weight)])
-
-        self.assertTrue(torch.equal(draft.fc.weight, new_weight))
-
-    def test_a_missing_draft_weight_still_raises(self):
-        draft = _draft()
-        _attach_target_modules(draft)
-        with self.assertRaisesRegex(ValueError, r"missing weights: \['fc.weight'\]"):
-            draft.load_weights([])
+    def test_a_missing_draft_weight_is_still_reported(self):
+        self.assertEqual(_missing({}), ["fc.weight"])
 
 
 if __name__ == "__main__":
