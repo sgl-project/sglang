@@ -53,9 +53,7 @@ register_op(
 register_op(
     "layernorm.mhc_post_combine_norm_sm103",
     KernelBackend.JIT,
-    capabilities=frozenset(
-        {CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3))}
-    ),
+    capabilities=spec.CUDA_SM103_ONLY,
     target="sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103:mhc_post_combine_norm_decode_sm103",
 )
 
