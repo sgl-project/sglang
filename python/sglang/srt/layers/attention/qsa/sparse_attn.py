@@ -275,12 +275,12 @@ def _sparse_gqa_chunk_prefill(
         keys = tl.load(
             k_base + token[None, :] * sk_n + offs_d[:, None] * sk_d,
             mask=valid[None, :],
-            other=0,
+            other=0.0,
         )
         values = tl.load(
             v_base + token[:, None] * sv_n + offs_d[None, :] * sv_d,
             mask=valid[:, None],
-            other=0,
+            other=0.0,
         )
         if FP8_BYTES:
             keys = e4m3_from_byte(keys)
@@ -380,8 +380,8 @@ def _pack_qsa_prefill_kv(
             tl.load(v_scales + sf, valid, 0),
         )
     else:
-        keys = tl.load(k + slot * SK0 + head * SK1 + dim * SK2, valid, 0)
-        values = tl.load(v + slot * SV0 + head * SV1 + dim * SV2, valid, 0)
+        keys = tl.load(k + slot * SK0 + head * SK1 + dim * SK2, valid, 0.0)
+        values = tl.load(v + slot * SV0 + head * SV1 + dim * SV2, valid, 0.0)
         if FP8_BYTES:
             keys = e4m3_from_byte(keys)
             values = e4m3_from_byte(values)
@@ -1045,8 +1045,8 @@ def _compact_kv(
             tl.load(v_scales + sf, mask=load_mask, other=0),
         )
     else:
-        keys = tl.load(k + src, mask=load_mask, other=0)
-        values = tl.load(v + src, mask=load_mask, other=0)
+        keys = tl.load(k + src, mask=load_mask, other=0.0)
+        values = tl.load(v + src, mask=load_mask, other=0.0)
         if FP8_BYTES:
             keys = e4m3_from_byte(keys)
             values = e4m3_from_byte(values)
