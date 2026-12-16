@@ -377,6 +377,64 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
         with patch.object(memory_pool, "_is_npu", False):
             pool.fence_for_dispatch()  # must not raise or touch streams
 
+    def test_npu_ready_word_failure_drains_copy_before_releasing_lease(self):
+        from contextlib import nullcontext
+
+        from sglang.srt.multimodal.transport import memory_pool
+        from sglang.srt.multimodal.transport.memory_pool import (
+            StreamOrderedMmFeaturePool,
+        )
+
+        pool = object.__new__(StreamOrderedMmFeaturePool)
+        pool.byte_tensor = torch.zeros(256 + 512, dtype=torch.uint8)
+        pool.base_address = pool.byte_tensor.data_ptr()
+        pool.device_id = 0
+        pool.consumer_count = 1
+        pool.control_words_per_slot = 2
+        pool.transport_name = "NPU IPC"
+        pool.data_start = 256
+        pool._available_ranges = [(256, 768)]
+        pool._available_slots = [0]
+        pool._slot_generations = [0]
+        pool._occupied = {}
+        pool._copy_streams = {}
+        pool._lock = threading.Lock()
+
+        events = []
+        stream = MagicMock()
+        stream.synchronize.side_effect = lambda: events.append(
+            ("synchronize", len(pool._occupied))
+        )
+        release = pool._release_locked
+
+        def record_release(lease):
+            events.append(("release", len(pool._occupied)))
+            release(lease)
+
+        pool._release_locked = record_release
+        device_module = SimpleNamespace(
+            device=lambda *_: nullcontext(),
+            current_stream=lambda *_: stream,
+        )
+        source = torch.arange(4, dtype=torch.float32)
+        with (
+            patch.object(memory_pool, "_is_npu", True),
+            patch.object(memory_pool, "_DEVICE_TYPE", "cpu"),
+            patch.object(memory_pool, "get_device_module", return_value=device_module),
+            patch.object(
+                memory_pool,
+                "stream_write_value",
+                side_effect=RuntimeError("ready-word write failed"),
+            ),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "ready-word write failed"):
+                pool.copy_tensor(source)
+
+        self.assertEqual(events, [("synchronize", 1), ("release", 1)])
+        self.assertEqual(pool._occupied, {})
+        self.assertEqual(pool._available_ranges, [(256, 768)])
+        self.assertEqual(pool._available_slots, [0])
+
     def test_reused_pool_slot_gets_new_generation(self):
         from sglang.srt.multimodal.transport.memory_pool import (
             StreamOrderedMmFeaturePool,

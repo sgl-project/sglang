@@ -446,6 +446,10 @@ class StreamOrderedMmFeaturePool:
                     with self._lock:
                         self._copy_streams[stream.npu_stream] = stream
         except Exception:
+            if _is_npu:
+                # copy_() may still be in flight; drain it before lease reuse.
+                with get_device_module().device(self.device_id):
+                    get_device_module().current_stream(self.device_id).synchronize()
             with self._lock:
                 self._release_locked(lease)
                 self._merge_ranges_locked()
