@@ -16,6 +16,51 @@ from sglang.test.test_utils import CustomTestCase
 register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 _DEVICE = "cuda"
+_REMAP_KERNEL_NAME = "_map_topk_ids_to_local_experts_kernel"
+
+
+def _make_triton_launch_observer(launches: list[str]):
+    """Build a Triton launch_enter_hook callback compatible with Triton LazyDict."""
+
+    def _on_launch(metadata) -> None:
+        data = metadata if isinstance(metadata, dict) else metadata.get()
+        launches.append(data["name"])
+
+    return _on_launch
+
+
+class TestTritonLaunchObserver(CustomTestCase):
+    def test_launch_observer_with_real_triton_lazy_dict(self):
+        from triton.compiler.compiler import LazyDict
+
+        launches: list[str] = []
+        on_launch = _make_triton_launch_observer(launches)
+        launch_hook = triton.knobs.runtime.launch_enter_hook
+        launch_hook.add(on_launch)
+        try:
+            remap_meta = LazyDict(
+                {"name": _REMAP_KERNEL_NAME, "function": None, "stream": 0}
+            )
+            remap_meta.add(lambda tag: {"extra": tag}, ("remap",))
+            launch_hook(remap_meta)
+            self.assertEqual(launches, [_REMAP_KERNEL_NAME])
+
+            launches.clear()
+            unrelated_meta = LazyDict(
+                {"name": "unrelated_triton_kernel", "function": None, "stream": 0}
+            )
+            launch_hook(unrelated_meta)
+            self.assertEqual(launches, ["unrelated_triton_kernel"])
+            self.assertNotEqual(launches, [_REMAP_KERNEL_NAME])
+            self.assertNotIn(_REMAP_KERNEL_NAME, launches)
+        finally:
+            launch_hook.remove(on_launch)
+
+        launches.clear()
+        launch_hook(
+            LazyDict({"name": _REMAP_KERNEL_NAME, "function": None, "stream": 0})
+        )
+        self.assertEqual(launches, [])
 
 
 @unittest.skipUnless(
@@ -207,12 +252,9 @@ class TestStandardDispatcherMapLocalExperts(CustomTestCase):
         )
 
         launches: list[str] = []
-
-        def _on_launch(metadata):
-            launches.append(metadata.get("name"))
-
+        on_launch = _make_triton_launch_observer(launches)
         launch_hook = triton.knobs.runtime.launch_enter_hook
-        launch_hook.add(_on_launch)
+        launch_hook.add(on_launch)
         try:
             with patch.object(
                 standard_mod,
@@ -238,7 +280,7 @@ class TestStandardDispatcherMapLocalExperts(CustomTestCase):
                     _map_topk_ids_to_local_experts_kernel.device_caches[device_idx][0]
                 )
                 self.assertEqual(wrapped_triton.call_count, 1)
-                self.assertEqual(launches, ["_map_topk_ids_to_local_experts_kernel"])
+                self.assertEqual(launches, [_REMAP_KERNEL_NAME])
                 self.assertEqual(cache_after, cache_before + 1)
                 self.assertTrue(out_contig.topk_output.topk_ids.is_cuda)
                 self.assertEqual(out_contig.topk_output.topk_ids.dtype, torch.int32)
@@ -296,7 +338,7 @@ class TestStandardDispatcherMapLocalExperts(CustomTestCase):
                     )
                 )
         finally:
-            launch_hook.remove(_on_launch)
+            launch_hook.remove(on_launch)
 
 
 if __name__ == "__main__":
