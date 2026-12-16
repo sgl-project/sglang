@@ -218,7 +218,7 @@ export const KimiK3MambaRatioCalculator = () => {
   const chipStyle = {
     display: "inline-flex",
     alignItems: "center",
-    padding: "4.5px 9px 3.5px",
+    padding: "4px 9px",
     border: `1px solid ${colors.ctrlBorder}`,
     borderRadius: "6px",
     background: colors.input,
@@ -240,7 +240,7 @@ export const KimiK3MambaRatioCalculator = () => {
   const codeBoxStyle = {
     flex: "1 1 auto",
     minWidth: 0,
-    padding: 0,
+    padding: "1px 0 0",
     margin: 0,
     border: 0,
     background: "transparent",
@@ -248,7 +248,7 @@ export const KimiK3MambaRatioCalculator = () => {
     fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     fontSize: "12px",
     fontWeight: 400,
-    lineHeight: 1.5,
+    lineHeight: 1.35,
     whiteSpace: "pre",
     overflowX: "auto",
   };
@@ -260,16 +260,17 @@ export const KimiK3MambaRatioCalculator = () => {
     flexShrink: 0,
     minHeight: "26px",
     padding: "4px 9px",
-    border: `1px solid ${colors.ctrlBorder}`,
+    borderWidth: "1px",
+    borderStyle: "solid",
     borderRadius: "5px",
-    background: colors.input,
-    color: colors.text,
     fontSize: "12px",
     fontWeight: 500,
     lineHeight: 1,
     cursor: "pointer",
     whiteSpace: "nowrap",
   };
+  const copyStackStyle = { display: "inline-grid", alignItems: "center", justifyItems: "center" };
+  const copyLayerStyle = { gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px" };
 
   const specLabel = !specOn
     ? "NOSPEC"
@@ -393,17 +394,21 @@ export const KimiK3MambaRatioCalculator = () => {
               onClick={copyFlag}
               style={copyBtnStyle}
             >
-              {copied ? (
-                <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                  <polyline points="20 6 9 17 4 12" />
-                </svg>
-              ) : (
-                <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                  <rect x="9" y="9" width="13" height="13" rx="2" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                </svg>
-              )}
-              <span>{copied ? "Copied" : "Copy"}</span>
+              <span style={copyStackStyle}>
+                <span style={{ ...copyLayerStyle, visibility: copied ? "hidden" : "visible" }} aria-hidden={copied || undefined}>
+                  <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <rect x="9" y="9" width="13" height="13" rx="2" />
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                  </svg>
+                  <span>Copy</span>
+                </span>
+                <span style={{ ...copyLayerStyle, visibility: copied ? "visible" : "hidden" }} aria-hidden={!copied || undefined}>
+                  <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <polyline points="20 6 9 17 4 12" />
+                  </svg>
+                  <span>Copied</span>
+                </span>
+              </span>
             </button>
           </div>
         </div>

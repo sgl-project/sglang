@@ -125,7 +125,7 @@ test("Deployment and Playground makeStyles enforce neutral dark palette, aligned
       assert.equal(styles.modalFooterCode.padding, undefined);
       assert.equal(styles.formGrid.display, "grid");
       assert.equal(styles.modalActionGrid.gridAutoColumns, "1fr");
-      assert.equal(styles.primaryBtn.border, "1px solid #D45D44");
+      assert.equal(styles.primaryBtn.border, "1px solid #C54E36");
       assert.equal(styles.modalActionBtn.padding, styles.primaryBtn.padding);
       assert.equal(styles.modalActionBtn.fontSize, styles.primaryBtn.fontSize);
     }
@@ -487,7 +487,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(legacyCss, /\.sg-command-visualizer \.sg-command-input:focus-visible/);
   assert.match(legacyCss, /:where\(\.sg-command-visualizer-tab, \.sg-recipe-rating-btn\):focus-visible\s*\{[^}]*z-index:\s*1;/);
 
-  assert.match(cssSource, /:where\(#navbar, #sidebar, #content-area, #content-side-layout, \.sg-command-visualizer, \.sgc-dir, \.sgc-recipe-tags\),\s*:where\(#navbar, #sidebar, #content-area, #content-side-layout, \.sg-command-visualizer, \.sgc-dir\) :where\(button, select, option, input, textarea\)\s*\{[^}]*text-rendering:\s*geometricPrecision;[^}]*font-kerning:\s*normal;[^}]*font-feature-settings:\s*"kern" 1;[^}]*font-optical-sizing:\s*none;/);
+  assert.match(cssSource, /:where\(#navbar, #sidebar-content, #navigation-items, #mobile-nav, #content-area, #content-side-layout, \.sg-command-visualizer, \.sgc-dir, \.sgc-recipe-tags\),\s*:where\(#navbar, #sidebar-content, #navigation-items, #mobile-nav, #content-area, #content-side-layout, \.sg-command-visualizer, \.sgc-dir\) :where\(button, select, option, input, textarea\)\s*\{[^}]*text-rendering:\s*geometricPrecision;[^}]*font-kerning:\s*normal;[^}]*font-feature-settings:\s*"kern" 1;[^}]*font-optical-sizing:\s*none;/);
   assert.match(cssSource, /:where\(pre, code, kbd, samp, \.katex, \.katex \*\)\s*\{[^}]*text-rendering:\s*auto;/);
   assert.match(cssSource, /body:has\(\.sg-modal-backdrop\) #navbar\s*\{[^}]*z-index:\s*1;/);
   assert.match(cssSource, /body:has\(\.sg-modal-backdrop\) #content-area\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*60;/);
@@ -498,13 +498,13 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sgc-dir-row > \.sgc-dir-pills\s*\{\s*display:\s*none;\s*\}[\s\S]*\.sgc-dir-mobile-select\s*\{[^}]*display:\s*block;[^}]*padding:\s*10px 34px 6px 12px;/);
   assert.match(cssSource, /@media \(max-width: 640px\) and \(pointer: coarse\)\s*\{\s*\.sgc-dir-mobile-select\s*\{\s*min-height:\s*44px;\s*\}\s*\}/);
   assert.match(cssSource, /\.sg-command-visualizer:not\(\.sgd-command-builder\) :not\(pre\) > code\s*\{[^}]*padding:\s*1px 4px;/);
-  assert.match(cssSource, /\.sg-command-visualizer:not\(\.sgd-command-builder\) input\[type="checkbox"\]\s*\{[^}]*margin-top:\s*2px !important;/);
+  assert.match(cssSource, /\.sg-command-visualizer:not\(\.sgd-command-builder\) input\[type="checkbox"\]\s*\{[^}]*margin-top:\s*0 !important;/);
   assert.match(cssSource, /\.sgc-tag-more-wrap\[data-dismissed="true"\] \.sgc-tag-more-pop-wrap\s*\{\s*transition:\s*none;\s*\}/);
   assert.match(cssSource, /\.sg-modal-body\)/);
   assert.doesNotMatch(cssSource, /\.sgc-model-grid--compact/);
   assert.match(cssSource, /\.sgc-dir-search:focus-visible\s*\{[^}]*outline:\s*none;[^}]*box-shadow:/);
   assert.match(cssSource, /\.sgc-model-card-tags\s*\{[^}]*flex-wrap:\s*nowrap;/);
-  assert.match(cssSource, /\.sgc-model-tag\s*\{[^}]*padding:\s*1px 7px 0;[^}]*font-size:\s*11px;[^}]*line-height:\s*normal;/);
+  assert.match(cssSource, /\.sgc-model-tag\s*\{[^}]*padding:\s*0 7px;[^}]*font-size:\s*11px;[^}]*line-height:\s*1;/);
   assert.match(cssSource, /\.sgc-model-tag:focus-visible\s*\{[^}]*outline:\s*none;[^}]*border-color:\s*#D45D44;/);
   assert.doesNotMatch(cssSource, /\.sgc-tag-more-btn:focus-visible\s*\{[^}]*outline:/);
   assert.match(cssSource, /\.sgc-model-item:has\([^{]+\)\s*\{[^}]*z-index:\s*20;/);
@@ -541,7 +541,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.doesNotMatch(axStyles, /#1f2937|#111827|#374151|⧉|🔗|⚠️/);
   assert.match(axStyles, /className="not-prose sg-command-visualizer sg-agentx"/);
   assert.match(axStyles, /winBar:\s*\{[^}]*alignItems:\s*"flex-start"/);
-  assert.match(axStyles, /segNum:\s*\(on\)\s*=>\s*\(\{[^}]*padding:\s*"1\.5px 0 0"/);
+  assert.match(axStyles, /segNum:\s*\(on\)\s*=>\s*\(\{[^}]*padding:\s*0/);
   assert.match(axStyles, /const cleanAgentxText = /);
   assert.match(axStyles, /className="sg-agentx-card"/);
 

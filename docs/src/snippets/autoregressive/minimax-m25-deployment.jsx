@@ -624,7 +624,7 @@ export const MiniMaxM25Deployment = () => {
       {isAscend(values) && (
         <>
           <p style={{ margin: '4px 12px', fontSize: '12px', lineHeight: '1.5' }}>
-            Card count and parsers are fixed by this preset. Enabled indicates parser configuration; tool calling has not been validated.
+            Card count and parsers are fixed by this preset. Enabled indicates parser configuration, and tool calling has not been validated.
           </p>
           <details style={{ ...cardStyle, display: 'block' }}>
             <summary style={{ cursor: 'pointer', fontWeight: 600 }}>Deployment paths{values.hardware === 'a3' ? ' and network' : ''}</summary>

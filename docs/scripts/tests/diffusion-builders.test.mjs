@@ -769,7 +769,7 @@ test("diffusion builder and bare bash blocks enforce neutral palette, edge align
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]\s*\{[^}]*padding-top:\s*36px;[^}]*overflow:\s*hidden;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]::before\s*\{[^}]*content:\s*"Command";[^}]*height:\s*36px;[^}]*box-sizing:\s*border-box;[^}]*font-size:\s*12px;[^}]*font-weight:\s*500;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-component-part="code-block-root"\]\s*\{[^}]*--code-padding-right:\s*16px;[^}]*border-top-left-radius:\s*0;[^}]*border-top-right-radius:\s*0;/);
-  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-floating-buttons="true"\]\s*\{[^}]*top:\s*4\.5px;[^}]*right:\s*12px;[^}]*z-index:\s*2;/);
+  assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \[data-floating-buttons="true"\]\s*\{[^}]*top:\s*5px;[^}]*right:\s*12px;[^}]*z-index:\s*2;/);
   assert.doesNotMatch(bashCss, /display:\s*none|visibility:\s*hidden/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\] > \.code-block-fade-overlay\s*\{[^}]*top:\s*36px;[^}]*bottom:\s*0;[^}]*height:\s*auto;[^}]*width:\s*48px;[^}]*border-top-right-radius:\s*0;[^}]*opacity:\s*0;/);
   assert.match(bashCss, /\.code-block\[data-has-floating-buttons\]\[language="shellscript"\]:has\(> \[data-component-part="code-block-root"\]\[data-overflow-x-end\]\) > \.code-block-fade-overlay\s*\{[^}]*opacity:\s*1;/);

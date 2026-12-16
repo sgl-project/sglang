@@ -2260,7 +2260,6 @@ export const Playground = ({ config }) => {
     card: {
       padding: "8px 12px",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderLeft: `3px solid ${isDark ? "#FDBA74" : "#FB923C"}`,
       borderRadius: "4px",
       background: isDark ? "#242424" : "#fff",
       minWidth: 0,
@@ -2272,7 +2271,6 @@ export const Playground = ({ config }) => {
       padding: "8px 12px",
       borderRadius: "4px",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderLeft: "3px solid #10b981",
       background: isDark ? "#242424" : "#fff",
       color: isDark ? "#ededed" : "#171717",
       fontSize: "12px",
@@ -2291,7 +2289,7 @@ export const Playground = ({ config }) => {
     baseStripSummary: {
       display: "inline-flex", alignItems: "center",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      fontSize: "11px", lineHeight: "1.2",
+      fontSize: "11px", fontWeight: 500, lineHeight: "1.2",
       minHeight: "23px",
       padding: "3px 8px",
       borderRadius: "5px",
@@ -2316,7 +2314,7 @@ export const Playground = ({ config }) => {
     },
     axisTitle: {
       fontSize: "12px", fontWeight: 700,
-      color: isDark ? "#FDBA74" : "#C2410C",
+      color: isDark ? "#ededed" : "#171717",
       letterSpacing: "0.02em",
       minWidth: "100px",
       maxWidth: "100%",
@@ -2333,7 +2331,7 @@ export const Playground = ({ config }) => {
       overflowWrap: "anywhere",
     },
     select: {
-      padding: "4px 26px 4px 10px",
+      padding: "5px 26px 4px 10px",
       minWidth: "68px",
       maxWidth: "100%",
       boxSizing: "border-box",
@@ -2357,6 +2355,9 @@ export const Playground = ({ config }) => {
     },
     chipRow: { display: "flex", flexWrap: "wrap", gap: "6px", flex: 1, minWidth: 0 },
     chip: {
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
       padding: "4px 10px",
       borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px",
@@ -2373,9 +2374,9 @@ export const Playground = ({ config }) => {
     },
     // Terracotta matches _deployment.jsx's selected button.
     chipChecked: {
-      background: "#D45D44", color: "white", borderColor: "#D45D44",
+      background: "#C54E36", color: "white", borderColor: "#C54E36",
     },
-    chipDisabled: { cursor: "not-allowed", opacity: 0.4 },
+    chipDisabled: { cursor: "not-allowed", opacity: isDark ? 0.42 : 0.52 },
     commandWrap: {
       position: "relative",
       background: isDark ? "#181818" : "#f5f5f5",
@@ -2403,9 +2404,9 @@ export const Playground = ({ config }) => {
     axisNote: {
       margin: "6px 0 0", padding: "6px 10px", borderRadius: "6px",
       fontSize: "11px", lineHeight: "1.65",
-      background: isDark ? "#78350f" : "#fef3c7",
+      background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
       color: isDark ? "#fde68a" : "#92400e",
-      border: `1px solid ${isDark ? "#92400e" : "#fcd34d"}`,
+      border: `1px solid ${isDark ? "rgba(245, 158, 11, 0.28)" : "#fcd34d"}`,
     },
     // Amber callout under the playground command when the effective (post-
     // override) command turns speculative decoding on without setting
@@ -2413,9 +2414,9 @@ export const Playground = ({ config }) => {
     mtpWarn: {
       margin: "8px 12px", padding: "8px 12px", borderRadius: "8px",
       fontSize: "12px", lineHeight: "1.65",
-      background: isDark ? "#78350f" : "#fef3c7",
+      background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
       color: isDark ? "#fde68a" : "#92400e",
-      border: `1px solid ${isDark ? "#92400e" : "#fcd34d"}`,
+      border: `1px solid ${isDark ? "rgba(245, 158, 11, 0.28)" : "#fcd34d"}`,
     },
     diffLineUnchanged: { display: "block" },
     diffLineAdded: {
@@ -2427,10 +2428,8 @@ export const Playground = ({ config }) => {
     },
     diffLineRemoved: {
       display: "block",
-      background: isDark ? "rgba(239,68,68,0.10)" : "rgba(239,68,68,0.10)",
+      background: isDark ? "rgba(239,68,68,0.12)" : "rgba(239,68,68,0.10)",
       color: isDark ? "#fca5a5" : "#991b1b",
-      textDecoration: "line-through",
-      opacity: 0.7,
       borderLeft: `3px solid #ef4444`,
       paddingLeft: "8px", marginLeft: "-8px",
     },
@@ -2446,6 +2445,7 @@ export const Playground = ({ config }) => {
     }),
     badgeDot: (verified) => ({
       width: "8px", height: "8px", borderRadius: "50%",
+      transform: "translateY(-0.5px)",
       background: verified ? "#10b981" : "#f59e0b",
     }),
     iconButton: {
@@ -2567,14 +2567,14 @@ export const Playground = ({ config }) => {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      padding: "6.5px 14px 5.5px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
+      padding: "7px 14px 5px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      padding: "6.5px 14px 5.5px",
-      background: "#D45D44",
+      padding: "7px 14px 5px",
+      background: "#C54E36",
       color: "white",
-      border: "1px solid #D45D44", borderRadius: "6px", cursor: "pointer",
+      border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
       fontSize: "13px", fontWeight: 500, lineHeight: "1.4",
     },
     matchedHint: {
@@ -3026,6 +3026,7 @@ export const Playground = ({ config }) => {
     setModal(null);
   };
   const handleCopy = () => {
+    if (!playgroundCommand) return;
     navigator.clipboard.writeText(playgroundCommand);
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
@@ -3297,18 +3298,22 @@ export const Playground = ({ config }) => {
   // 12. JSX render
   // ==========================================================================
   if (baseCell && baseCell.pd && baseCell.pdMode === "router") return (
-    <div style={s.baseStrip}>
-      Select Prefill or Decode in the Deployment panel to tune that worker.
-      The Router tab contains the shared frontend command.
+    <div style={s.container} className="not-prose sg-command-visualizer" data-sg-playground="true">
+      <div style={{ ...s.baseStrip, display: "block", lineHeight: "1.55" }}>
+        Select Prefill or Decode in the Deployment panel to tune that worker.
+        The Router tab contains the shared frontend command.
+      </div>
     </div>
   );
   // A redirect cell's flags are a pointer, not a launch command, so there is
   // nothing to compose on top of it; show the same banner as the Deploy panel.
   if (baseCell && baseCell.redirect) return (
-    <div style={s.baseStrip}>
-      ⚠️ {baseCell.warn
-        ? renderWarn(baseCell.warn)
-        : "This platform is not configured through the Playground."}
+    <div style={s.container} className="not-prose sg-command-visualizer" data-sg-playground="true">
+      <div style={{ ...s.baseStrip, display: "block", lineHeight: "1.55" }}>
+        ⚠️ {baseCell.warn
+          ? renderWarn(baseCell.warn)
+          : "This platform is not configured through the Playground."}
+      </div>
     </div>
   );
   return (
@@ -3402,7 +3407,7 @@ export const Playground = ({ config }) => {
             <div className="sg-cmd-head-left" style={s.headerLeft}>
               <div style={s.badge(playgroundVerified)}>
                 <span style={s.badgeDot(playgroundVerified)} />
-                {playgroundVerified ? "Verified" : "Not Verified"}
+                <span style={{ transform: "translateY(0.5px)" }}>{playgroundVerified ? "Verified" : "Not Verified"}</span>
               </div>
               {/* Sibling-cell match: offer to switch the Deployment panel's base to it. */}
               {matchedSiblingCell && (
@@ -3447,7 +3452,8 @@ export const Playground = ({ config }) => {
                 type="button"
                 className="sg-command-action-btn"
                 data-copied={copied ? "true" : undefined}
-                style={s.iconButton}
+                disabled={!playgroundCommand}
+                style={{ ...s.iconButton, ...(!playgroundCommand ? { opacity: 0.45, cursor: "not-allowed" } : {}) }}
                 onClick={handleCopy}
               >
                 {renderCopyLabel(copied)}
@@ -3718,13 +3724,13 @@ export const Playground = ({ config }) => {
                   }}>
                     <span className="sg-cmd-diff-inner">
                       {[...rems, ...adds].map((d, i) => (
-                        <div
+                        <span
                           key={i}
                           style={d.kind === "added" ? s.diffLineAdded : s.diffLineRemoved}
                         >
                           {d.kind === "added" ? "+ " : "- "}
                           {d.line.replace(/^\s*/, "")}
-                        </div>
+                        </span>
                       ))}
                     </span>
                   </pre>
@@ -3797,6 +3803,7 @@ export const Playground = ({ config }) => {
                 <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}>Cancel</button>
                 <a
                   href={submitReady ? submitUrl : undefined}
+                  aria-disabled={!submitReady ? "true" : undefined}
                   target="_blank" rel="noopener noreferrer"
                   onClick={(e) => { if (!submitReady) e.preventDefault(); else setModal(null); }}
                   style={{

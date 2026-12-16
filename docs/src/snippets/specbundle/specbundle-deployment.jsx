@@ -127,8 +127,8 @@ export const SpecBundleDeployment = () => {
   const contentStyle = { flex: 1 };
   const itemsStyle = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '6px', alignItems: 'stretch' };
   const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '5px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : 'inherit' };
-  const checkedStyle = { background: '#D45D44', color: 'white', borderColor: '#D45D44' };
-  const subtitleStyle = { display: 'block', fontSize: '9px', marginTop: '1px', lineHeight: '1.1', opacity: 0.7 };
+  const checkedStyle = { background: '#C54E36', color: 'white', borderColor: '#C54E36' };
+  const subtitleStyle = { display: 'block', fontSize: '10.5px', marginTop: '1px', lineHeight: '1.2', opacity: 1 };
   const inputGroupStyle = { display: 'flex', flexDirection: 'column', gap: '8px' };
   const inputRowStyle = { display: 'flex', alignItems: 'flex-start', gap: '12px' };
   const inputLabelStyle = { fontSize: '13px', fontWeight: '500', minWidth: '180px', flexShrink: 0, color: isDark ? '#ededed' : 'inherit', paddingTop: '8px' };
@@ -184,7 +184,7 @@ export const SpecBundleDeployment = () => {
                           onChange={(e) => handleCheckboxChange(item.id, e.target.checked)}
                           style={{ width: '16px', height: '16px', cursor: 'pointer' }}
                         />
-                        <span style={{ fontSize: '13px', color: isDark ? '#ededed' : 'inherit' }}>Enabled</span>
+                        <span style={{ fontSize: '13px', lineHeight: '1', transform: 'translateY(0.5px)', color: isDark ? '#ededed' : 'inherit' }}>Enabled</span>
                       </label>
                     ) : (
                       <input

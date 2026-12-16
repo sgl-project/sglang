@@ -305,15 +305,15 @@ export const AgentX = ({ data: input }) => {
     if (b.kind === "mooncake-master") return "Start once on $MOONCAKE_MASTER_IP before the workers.";
     if (b.kind === "mooncake-store") {
       const ports = b.ports || [];
-      const per = ports.length > 1 ? `, one instance per port (${ports.join(", ")}; change --port)` : "";
+      const per = ports.length > 1 ? `, one instance per port (${ports.join(", ")}, change --port)` : "";
       // srt-slurm's store-infra instances (InfX #4695) run on a node with no worker, adding its DRAM to the store.
       return b.placement === "infra"
-        ? `Start on ${b.count_nodes || 1} separate node(s) that run no worker${per}; they add that node's host memory to the store.`
+        ? `Start on ${b.count_nodes || 1} separate node(s) that run no worker${per}. They add that node's host memory to the store.`
         : `Start on each of the ${b.count_nodes || 1} ${b.placement === "prefill" ? "prefill" : "decode"} node(s)${per}.`;
     }
-    if (b.kind === "dynamo-frontend") return (b.count > 1 ? `SA ran ${b.count} frontends on separate nodes behind nginx (previous tab; port 8180 each, nginx on 8000). One frontend on port 8000 also works.` : "Start once; clients connect to port 8000.") + " It finds the workers through etcd, so it can start before them.";
+    if (b.kind === "dynamo-frontend") return (b.count > 1 ? `SA ran ${b.count} frontends on separate nodes behind nginx (previous tab, port 8180 each, nginx on 8000). One frontend on port 8000 also works.` : "Start once. Clients connect to port 8000.") + " It finds the workers through etcd, so it can start before them.";
     if (b.kind === "nginx") return "Optional scale-out in front of the frontends (next tab): hashes each session onto one frontend and listens on port 8000, with nginx.conf (below) in the working directory.";
-    if (b.kind === "sgl-router") return "Start once after the workers; clients connect to port 8000.";
+    if (b.kind === "sgl-router") return "Start once after the workers. Clients connect to port 8000.";
     return "";
   };
   const noteText = (S) => ({
@@ -323,7 +323,7 @@ export const AgentX = ({ data: input }) => {
     "nixl-libfabric": <><code style={S.code}>SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC</code> reflects SemiAnalysis's AWS-EFA B300 cluster. On InfiniBand, leave it unset to use NIXL's default UCX backend.</>,
     "ib-devices": <>Set <code style={S.code}>IB_DEVICES</code> to your node's RDMA NICs (comma-separated, e.g. <code style={S.code}>mlx5_0,mlx5_1</code>).</>,
     "mooncake-segment": <><code style={S.code}>MOONCAKE_GLOBAL_SEGMENT_SIZE</code> is the host DRAM each worker process contributes to the Mooncake store. Size it to your host memory.</>,
-    "engram-group-store": <><code style={S.code}>group_store</code> in <code style={S.code}>--engram-config</code> must be an empty directory that every worker of the Engram group can see (a shared filesystem across nodes), new for each deployment. SemiAnalysis used a fresh directory under its job log mount; replace <code style={S.code}>/path/to/shared/engram-group-store</code>.</>,
+    "engram-group-store": <><code style={S.code}>group_store</code> in <code style={S.code}>--engram-config</code> must be an empty directory that every worker of the Engram group can see (a shared filesystem across nodes), new for each deployment. SemiAnalysis used a fresh directory under its job log mount. Replace <code style={S.code}>/path/to/shared/engram-group-store</code>.</>,
     "sgl-router": <>The router command here is the recorded router flags translated to <code style={S.code}>sgl-router</code>, as the AgentX test harness launches it. Its <code style={S.code}>cache_aware</code> policy learns prefixes only from the workers' KV events, so the workers that hold the cache add <code style={S.code}>--kv-events-config</code> and <code style={S.code}>--load-publish-endpoint auto</code>.</>,
   });
   const notesFor = (blocks) => {
@@ -587,7 +587,7 @@ export const AgentX = ({ data: input }) => {
   const cleanAgentxText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
   const renderAgentxIcon = (kind) => {
     const props = { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
-    if (kind === "check") return <svg {...props} width={12} height={12}><polyline points="20 6 9 17 4 12" /></svg>;
+    if (kind === "check") return <svg {...props} width={12} height={12} style={{ flexShrink: 0, display: "block", transform: "translateY(0.5px)" }}><polyline points="20 6 9 17 4 12" /></svg>;
     if (kind === "copy") return <svg {...props}><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>;
     if (kind === "copyAll") return <svg {...props}><rect x="8" y="8" width="13" height="13" rx="2" /><path d="M4 14V4a2 2 0 0 1 2-2h10" /><line x1="12" y1="12" x2="17" y2="12" /><line x1="12" y1="16" x2="17" y2="16" /></svg>;
     return <svg {...props}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></svg>;
@@ -602,29 +602,29 @@ export const AgentX = ({ data: input }) => {
     title: { fontSize: "12px", fontWeight: 600, lineHeight: 1.25, minWidth: "108px", flexShrink: 0, paddingTop: "6px", color: ink },
     chips: { display: "flex", flexWrap: "wrap", gap: "6px", flex: 1, minWidth: 0 },
     chip: (on, singleOpt) => (singleOpt ? {
-      display: "inline-flex", alignItems: "center", gap: "6px", minHeight: "28px", padding: "6px 10px 4px",
+      display: "inline-flex", alignItems: "center", gap: "6px", minHeight: "28px", padding: "5px 10px",
       border: `1px solid ${ctrlBorder}`, borderRadius: "6px", cursor: "default",
       fontSize: "12px", fontWeight: 500, background: isDark ? "#181818" : "#fafafa", color: ink,
       textAlign: "left", lineHeight: 1,
     } : {
       display: "inline-flex", flexDirection: "column", alignItems: "flex-start", gap: "2px",
-      padding: "5px 10px", border: `1px solid ${on ? accent : ctrlBorder}`, borderRadius: "6px",
+      padding: "4px 10px", borderWidth: "1px", borderStyle: "solid", borderRadius: "6px",
       cursor: "pointer", fontSize: "12px", fontWeight: 500,
-      background: on ? accent : isDark ? "#181818" : "#ffffff",
-      color: on ? "#ffffff" : ink, textAlign: "left", lineHeight: 1.25,
+      ...(on ? { background: "#C54E36", borderColor: "#C54E36", color: "#ffffff" } : {}),
+      textAlign: "left", lineHeight: 1.25,
     }),
     deployChip: (on) => ({
       display: "flex", flexDirection: "column", alignItems: "flex-start", gap: "2px",
-      width: "100%", padding: "7px 11px", border: `1px solid ${on ? accent : ctrlBorder}`,
+      width: "100%", padding: "6px 11px", borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px", cursor: "pointer", fontSize: "12px", fontWeight: 500,
-      background: on ? accent : isDark ? "#181818" : "#ffffff",
-      color: on ? "#ffffff" : ink, textAlign: "left", lineHeight: 1.35,
+      ...(on ? { background: "#C54E36", borderColor: "#C54E36", color: "#ffffff" } : {}),
+      textAlign: "left", lineHeight: 1.35,
     }),
     chipLabel: { display: "inline-flex", alignItems: "center", gap: "5px", lineHeight: 1.25 },
-    staticDot: { width: "6px", height: "6px", borderRadius: "999px", background: accent, flexShrink: 0, transform: "translateY(-0.5px)" },
+    staticDot: { width: "6px", height: "6px", borderRadius: "999px", background: accent, flexShrink: 0 },
     sub: (on) => ({
       display: "block", fontSize: "11px", fontWeight: 400, lineHeight: 1.35,
-      color: on ? "rgba(255, 255, 255, 0.86)" : muted,
+      color: on ? "rgba(255, 255, 255, 0.95)" : muted,
     }),
     badge: (kind) => {
       const palette = {
@@ -666,27 +666,29 @@ export const AgentX = ({ data: input }) => {
     },
     segTab: (on) => ({
       display: "inline-flex", alignItems: "center", gap: "6px",
-      minHeight: "28px", padding: "6px 10px 4px", fontSize: "12px", fontWeight: on ? 600 : 500, lineHeight: 1,
-      border: `1px solid ${on ? accent : "transparent"}`, borderRadius: "6px", cursor: "pointer",
+      minHeight: "28px", padding: "5px 10px", fontSize: "12px", fontWeight: on ? 600 : 500, lineHeight: 1,
+      borderWidth: "1px", borderStyle: "solid", borderColor: on ? "#C54E36" : "transparent",
+      borderRadius: "6px", cursor: "pointer",
       whiteSpace: "nowrap", flexShrink: 0, boxSizing: "border-box",
-      background: on ? accent : "transparent",
-      color: on ? "#ffffff" : muted,
+      ...(on ? { background: "#C54E36", color: "#ffffff" } : {}),
     }),
     segNum: (on) => ({
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      width: "16px", height: "16px", padding: "1.5px 0 0", boxSizing: "border-box",
+      width: "16px", height: "16px", padding: 0, boxSizing: "border-box",
       borderRadius: "4px", flexShrink: 0,
       fontSize: "10.5px", fontWeight: 700, lineHeight: 1,
-      background: on ? "rgba(255, 255, 255, 0.22)" : isDark ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.07)",
-      color: on ? "#ffffff" : muted,
+      background: on ? "rgba(0, 0, 0, 0.22)" : isDark ? "rgba(255, 255, 255, 0.08)" : "rgba(0, 0, 0, 0.07)",
+      color: on ? "#ffffff" : isDark ? muted : "#525252",
     }),
     winActions: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "6px", flexShrink: 0 },
     winButton: {
       display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
       minHeight: "26px", fontSize: "12px", fontWeight: 500, lineHeight: 1, padding: "4px 9px",
-      border: `1px solid ${ctrlBorder}`, borderRadius: "6px", cursor: "pointer", boxSizing: "border-box",
-      background: isDark ? "#181818" : "#ffffff", color: ink, whiteSpace: "nowrap",
+      borderWidth: "1px", borderStyle: "solid", borderRadius: "6px", cursor: "pointer", boxSizing: "border-box",
+      whiteSpace: "nowrap",
     },
+    copyStack: { display: "inline-grid", alignItems: "center", justifyItems: "center" },
+    copyLayer: { gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px" },
     comment: { padding: "10px 14px 2px", fontFamily: mono, fontSize: "11px", lineHeight: 1.55, color: muted },
     secHead: {
       display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
@@ -700,8 +702,7 @@ export const AgentX = ({ data: input }) => {
     miniButton: {
       display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px",
       minHeight: "22px", fontSize: "11px", fontWeight: 500, lineHeight: 1, padding: "2px 8px",
-      border: `1px solid ${ctrlBorder}`, borderRadius: "5px", cursor: "pointer",
-      background: isDark ? "#242424" : "#ffffff", color: ink,
+      borderWidth: "1px", borderStyle: "solid", borderRadius: "5px", cursor: "pointer",
     },
     pre: {
       padding: "8px 14px 12px", margin: 0, background: "transparent",
@@ -831,7 +832,7 @@ export const AgentX = ({ data: input }) => {
                 value={t}
                 disabled={!ok}
                 title={ok ? "" : cell.kv.unavailable[t]}
-                style={{ ...S.chip(on, false), ...(ok ? {} : { opacity: 0.4, cursor: "not-allowed" }) }}
+                style={{ ...S.chip(on, false), ...(ok ? {} : { opacity: isDark ? 0.42 : 0.52, cursor: "not-allowed" }) }}
                 onClick={() => ok && pick(setKvChoice)(t)}
               >
                 <span style={S.chipLabel}>
@@ -898,9 +899,9 @@ export const AgentX = ({ data: input }) => {
           <ul style={S.list}>
             <li>Derived from the verified launch ({routerLabel[cell.submitted]}, {KV_LABEL[point.kv].toLowerCase()}). {T.notRun || "SemiAnalysis did not run this combination"}.</li>
             {router !== cell.submitted && (
-              <li>Router: re-rendered with {router === "dynamo" ? "srt-slurm's Dynamo frontend" : "sgl-router"}. Engine flags are unchanged; only the launcher, routing and router-specific flags differ.</li>
+              <li>Router: re-rendered with {router === "dynamo" ? "srt-slurm's Dynamo frontend" : "sgl-router"}. Engine flags are unchanged, and only the launcher, routing, and router-specific flags differ.</li>
             )}
-            {kv !== point.kv && kv === "none" && <li>KV offload: removed; only the GPU KV cache is used.</li>}
+            {kv !== point.kv && kv === "none" && <li>KV offload: removed, so only the GPU KV cache is used.</li>}
             {kv !== point.kv && kv === "hicache" && (
               <li>KV offload: HiCache settings from the verified <code style={S.code}>{cell.kv.hicache.donor}</code> launch{cell.kv.hicache.donorRef === "main" ? " on InferenceX main" : ""} ({cell.kv.hicache.donorHardware.toUpperCase()}), applied to the workers that hold the prefix cache ({blocks.some((b) => b.role === "prefill") ? "prefill" : "aggregated"}).</li>
             )}
@@ -949,8 +950,16 @@ export const AgentX = ({ data: input }) => {
               style={S.winButton}
               onClick={() => copy(single ? blockText[0] : tabText(tabs.find((t) => t.id === activeTab)), "tab")}
             >
-              {renderAgentxIcon(copied === "tab" ? "check" : "copy")}
-              <span>{copyLabel("tab", "Copy")}</span>
+              <span style={S.copyStack}>
+                <span style={{ ...S.copyLayer, visibility: copied === "tab" ? "hidden" : "visible" }} aria-hidden={copied === "tab" || undefined}>
+                  {renderAgentxIcon("copy")}
+                  <span>Copy</span>
+                </span>
+                <span style={{ ...S.copyLayer, visibility: copied === "tab" ? "visible" : "hidden" }} aria-hidden={copied !== "tab" || undefined}>
+                  {renderAgentxIcon("check")}
+                  <span>Copied</span>
+                </span>
+              </span>
             </button>
             <button
               type="button"
@@ -959,8 +968,16 @@ export const AgentX = ({ data: input }) => {
               style={S.winButton}
               onClick={() => copy(copyAllText, "all")}
             >
-              {renderAgentxIcon(copied === "all" ? "check" : "copyAll")}
-              <span>{copyLabel("all", "Copy all")}</span>
+              <span style={S.copyStack}>
+                <span style={{ ...S.copyLayer, visibility: copied === "all" ? "hidden" : "visible" }} aria-hidden={copied === "all" || undefined}>
+                  {renderAgentxIcon("copyAll")}
+                  <span>Copy all</span>
+                </span>
+                <span style={{ ...S.copyLayer, visibility: copied === "all" ? "visible" : "hidden" }} aria-hidden={copied !== "all" || undefined}>
+                  {renderAgentxIcon("check")}
+                  <span>Copied</span>
+                </span>
+              </span>
             </button>
             <button
               type="button"
@@ -970,8 +987,16 @@ export const AgentX = ({ data: input }) => {
               title="Copy a link that opens this page with this selection"
               onClick={() => { setLinked(true); copy(`${window.location.origin}${window.location.pathname}?${query}`, "link"); }}
             >
-              {renderAgentxIcon(copied === "link" ? "check" : "link")}
-              <span>{copyLabel("link", "Copy link")}</span>
+              <span style={S.copyStack}>
+                <span style={{ ...S.copyLayer, visibility: copied === "link" ? "hidden" : "visible" }} aria-hidden={copied === "link" || undefined}>
+                  {renderAgentxIcon("link")}
+                  <span>Copy link</span>
+                </span>
+                <span style={{ ...S.copyLayer, visibility: copied === "link" ? "visible" : "hidden" }} aria-hidden={copied !== "link" || undefined}>
+                  {renderAgentxIcon("check")}
+                  <span>Copied</span>
+                </span>
+              </span>
             </button>
           </div>
         </div>
@@ -981,14 +1006,17 @@ export const AgentX = ({ data: input }) => {
               <button
                 key={t.id}
                 type="button"
+                className="sg-command-visualizer-tab"
                 value={t.id}
                 role="tab"
                 aria-selected={activeTab === t.id}
                 style={S.segTab(activeTab === t.id)}
                 onClick={() => pick(setTab)(t.slug)}
               >
-                <span style={S.segNum(activeTab === t.id)}>{i + 1}</span>
-                <span>{t.label}</span>
+                <span style={S.segNum(activeTab === t.id)}>
+                  <span style={{ display: "block", lineHeight: 1, fontWeight: 700, transform: "translateY(0.5px)" }}>{i + 1}</span>
+                </span>
+                <span style={{ transform: "translateY(0.5px)" }}>{t.label}</span>
               </button>
             ))}
           </div>
@@ -1006,8 +1034,16 @@ export const AgentX = ({ data: input }) => {
                   style={S.miniButton}
                   onClick={() => copy(text, id)}
                 >
-                  {renderAgentxIcon(copied === id ? "check" : "copy")}
-                  <span>{copyLabel(id, "Copy")}</span>
+                  <span style={S.copyStack}>
+                    <span style={{ ...S.copyLayer, gap: "4px", visibility: copied === id ? "hidden" : "visible" }} aria-hidden={copied === id || undefined}>
+                      {renderAgentxIcon("copy")}
+                      <span>Copy</span>
+                    </span>
+                    <span style={{ ...S.copyLayer, gap: "4px", visibility: copied === id ? "visible" : "hidden" }} aria-hidden={copied !== id || undefined}>
+                      {renderAgentxIcon("check")}
+                      <span>Copied</span>
+                    </span>
+                  </span>
                 </button>
               </div>
               <pre style={S.pre} className={className}>{text}</pre>

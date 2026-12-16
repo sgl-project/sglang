@@ -192,7 +192,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     card: {
       padding: "8px 12px",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderLeft: `3px solid ${isDark ? "#E85D4D" : "#D45D44"}`,
       borderRadius: "4px",
       display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px",
       background: isDark ? "#242424" : "#fff",
@@ -200,7 +199,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     cardColumn: {
       padding: "8px 12px",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderLeft: `3px solid ${isDark ? "#E85D4D" : "#D45D44"}`,
       borderRadius: "4px",
       display: "flex", flexDirection: "column", gap: "6px",
       background: isDark ? "#242424" : "#fff",
@@ -268,8 +266,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       fontWeight: "500", fontSize: "12px", lineHeight: "1.3",
       userSelect: "none", textAlign: "left",
     },
-    checked: { background: "#D45D44", color: "white", borderColor: "#D45D44" },
-    disabled: { cursor: "not-allowed", opacity: 0.4 },
+    checked: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
+    disabled: { cursor: "not-allowed", opacity: isDark ? 0.42 : 0.52 },
     hwSubtitle: {
       fontSize: "10.5px", fontWeight: 400, lineHeight: "1.25",
       fontVariantNumeric: "tabular-nums",
@@ -313,7 +311,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     ratingButton: (vote, active, busy) => ({
       display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
-      padding: "4px 9px 2px",
+      padding: "3px 9px",
       border: "none",
       borderRadius: vote === "up" ? "5px 0 0 5px" : "0 5px 5px 0",
       ...(active
@@ -344,9 +342,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     mtpWarn: {
       margin: "8px 12px", padding: "8px 12px", borderRadius: "8px",
       fontSize: "12px", lineHeight: "1.65",
-      background: isDark ? "#78350f" : "#fef3c7",
+      background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
       color: isDark ? "#fde68a" : "#92400e",
-      border: `1px solid ${isDark ? "#92400e" : "#fcd34d"}`,
+      border: `1px solid ${isDark ? "rgba(245, 158, 11, 0.28)" : "#fcd34d"}`,
     },
     // Takes either a boolean (legacy `cell.verified`) or a status id — see
     // VERIFY_LABEL / verifyStatusOf in section 3.
@@ -369,6 +367,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }),
     badgeDot: (status) => ({
       width: "8px", height: "8px", borderRadius: "50%",
+      transform: "translateY(-0.5px)",
       background: { verified: "#10b981", "in-progress": "#3b82f6", unverified: "#f59e0b" }[
         verifyStatusOf(status)
       ],
@@ -493,19 +492,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      padding: "6.5px 14px 5.5px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
+      padding: "7px 14px 5px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      padding: "6.5px 14px 5.5px", background: "#D45D44", color: "white",
-      border: "1px solid #D45D44", borderRadius: "6px", cursor: "pointer",
+      padding: "7px 14px 5px", background: "#C54E36", color: "white",
+      border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
       fontSize: "13px", fontWeight: 500, lineHeight: "1.4",
     },
 
     benchCard: {
       padding: "8px 12px",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
-      borderLeft: `3px solid ${isDark ? "#E85D4D" : "#D45D44"}`,
       borderRadius: "4px",
       background: isDark ? "#242424" : "#fff",
       display: "flex", flexDirection: "column", gap: "8px",
@@ -533,14 +531,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       margin: "2px 0 8px",
     },
     benchChip: {
-      padding: "2px 10px", fontSize: "12px", cursor: "pointer",
+      display: "inline-flex", alignItems: "center", justifyContent: "center",
+      height: "24px", padding: "0 9px", boxSizing: "border-box",
+      fontSize: "12px", lineHeight: 1, cursor: "pointer",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
       borderRadius: "6px",
       background: isDark ? "#181818" : "#fff",
       color: isDark ? "#ededed" : "#262626",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     },
-    benchChipActive: { background: "#D45D44", color: "white", borderColor: "#D45D44" },
+    benchChipActive: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
     benchBlock: {
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       borderRadius: "6px",
@@ -575,7 +575,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     benchLegend: {
       fontSize: "10px", fontStyle: "italic",
-      color: isDark ? "#737373" : "#a3a3a3",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
       marginTop: "6px",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     },
@@ -663,7 +663,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       whiteSpace: "nowrap",
     },
     benchTableValueMissing: {
-      color: isDark ? "#737373" : "#a3a3a3",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
   });
 
@@ -1853,7 +1853,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
     if (name === "up") {
       return (
-        <svg {...svgProps} style={{ display: "block", flexShrink: 0, transform: "translateY(-1.5px)" }}>
+        <svg {...svgProps} style={{ display: "block", flexShrink: 0, transform: "translateY(-0.5px)" }}>
           <path d="M7 10v12" />
           <path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
         </svg>
@@ -1861,7 +1861,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     if (name === "down") {
       return (
-        <svg {...svgProps} style={{ display: "block", flexShrink: 0, transform: "translateY(0.5px)" }}>
+        <svg {...svgProps} style={{ display: "block", flexShrink: 0, transform: "translateY(-0.5px)" }}>
           <path d="M17 14V2" />
           <path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z" />
         </svg>
@@ -2342,7 +2342,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         <input type="radio" checked={checked} disabled={disabled} readOnly style={{ display: "none" }} />
         <span>{typeof item.label === "string" ? item.label.replace(/\s*\u00b7\s*/g, ", ") : item.label}</span>
         {item.subtitle && (
-          <small style={{ ...s.hwSubtitle, ...(checked ? { color: "rgba(255,255,255,0.82)" } : {}) }}>
+          <small style={{ ...s.hwSubtitle, ...(checked ? { color: "rgba(255,255,255,0.95)" } : {}) }}>
             {typeof item.subtitle === "string" ? item.subtitle.replace(/\s*\u00b7\s*/g, ", ") : item.subtitle}
           </small>
         )}
@@ -2406,10 +2406,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       && Number(sel.gpus_per_node) === recommendedRecipe.gpus_per_node
       && sel.topology_mode === "auto"
       && serveDims.every((dim) => {
+        if (typeof dim.showWhen === "function" && !dim.showWhen(sel)) return true;
         const expected = recommendedRecipe[dim.id] ?? dim.default;
-        if (dim.id === "attention") return sel.attention === "platform";
-        return expected === undefined || sel[dim.id] === expected
-          || (dim.id === "placement" && sel[dim.id] === "auto");
+        return expected === undefined
+          || String(sel[dim.id]) === String(expected)
+          || (sel[dim.id] === "auto" && (dim.id === "placement" || dim.default === "auto"));
       });
 
     const restoreRecommendedRecipe = () => {
@@ -2424,11 +2425,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         tp_size: recommendedRecipe.tp_size,
         ulysses_degree: recommendedRecipe.ulysses_degree,
         ring_degree: recommendedRecipe.ring_degree,
-        placement: recommendedRecipe.placement || "auto",
-        attention: "platform",
-        precision: "native",
-        encoder: recommendedRecipe.encoder || "auto",
-        execution: recommendedRecipe.execution || "eager",
+        ...(serveDims.some((dim) => dim.id === "placement")
+          ? { placement: recommendedRecipe.placement || "auto" }
+          : {}),
       })));
     };
 
@@ -2469,25 +2468,52 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       );
     };
 
-    const renderBuilderDimension = (dim) => (
-      <section className="sgd-builder-section sgd-builder-row-section" key={dim.id}>
-        <div className="sgd-builder-section-heading">
-          <span>{dim.title}</span>
-          {dim.description && <small>{cleanBuilderText(dim.description)}</small>}
-        </div>
-        <div className="sgd-builder-row-body">
-          <div
-            className="sgd-builder-choice-grid"
-            data-has-subtitles={visibleOptions(dim, sel).some((option) => Boolean(option.subtitle)) ? "true" : "false"}
-          >
-            {visibleOptions(dim, sel).map((option) => renderBuilderChoice(option, dim))}
+    const renderBuilderDimension = (dim) => {
+      const currentOption = selectedOption(dim);
+      const dimDesc = cleanBuilderText(dim.description);
+      const optionDesc = cleanBuilderText(currentOption?.description);
+      const showOptionDesc = Boolean(optionDesc && optionDesc !== dimDesc);
+      return (
+        <section className="sgd-builder-section sgd-builder-row-section" key={dim.id}>
+          <div className="sgd-builder-section-heading">
+            <span>{dim.title}</span>
           </div>
-          {blockedNote && blockedNote.dim === dim.id && (
-            <p className="sgd-builder-blocked-note" role="status">{blockedNote.reason}</p>
-          )}
-        </div>
-      </section>
-    );
+          <div className="sgd-builder-row-body">
+            <div
+              className="sgd-builder-choice-grid"
+              data-has-subtitles={visibleOptions(dim, sel).some((option) => Boolean(option.subtitle)) ? "true" : "false"}
+            >
+              {visibleOptions(dim, sel).map((option) => renderBuilderChoice(option, dim))}
+            </div>
+            {blockedNote && blockedNote.dim === dim.id && (
+              <p className="sgd-builder-blocked-note" role="status">{blockedNote.reason}</p>
+            )}
+            {(dimDesc || showOptionDesc || dim.learnMore || dim.docsHref) && (
+              <div className="sgd-builder-row-note">
+                {dimDesc && <p>{dimDesc}</p>}
+                {showOptionDesc && <p>{optionDesc}</p>}
+                {(dim.learnMore || dim.docsHref) && (
+                  <div className="sgd-builder-row-links">
+                    {dim.learnMore && (
+                      <a href={dim.learnMore}>
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6" /><line x1="4" y1="12" x2="16" y2="12" /><line x1="4" y1="18" x2="11" y2="18" /></svg>
+                        Learn more
+                      </a>
+                    )}
+                    {dim.docsHref && (
+                      <a href={dim.docsHref}>
+                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>
+                        SGLang docs
+                      </a>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      );
+    };
 
     const renderStepper = (key, label, detail) => {
       const bounds = commandBuilder.resource?.limits?.[key] || { min: 1, max: 8 };
@@ -2669,41 +2695,50 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             )}
           </div>
           <div className="sgd-builder-row-body">
-            {dim.kind === "number" ? (
-              <div className="sgd-builder-stepper-field sgd-builder-stepper-field--inline">
-                <div>
-                  <span>{dim.unit ?? "outputs"}</span>
+            {dim.kind === "number" ? (() => {
+              const unitText = dim.unit ?? "outputs";
+              const wideStepper = Number(dim.max) >= 10000;
+              return (
+                <div
+                  className="sgd-builder-stepper-field sgd-builder-stepper-field--inline"
+                  data-has-unit={unitText ? "true" : "false"}
+                >
+                  {unitText && (
+                    <div>
+                      <span>{unitText}</span>
+                    </div>
+                  )}
+                  <div className="sgd-builder-stepper" data-wide={wideStepper ? "true" : undefined} aria-label={dim.title}>
+                    <button
+                      type="button"
+                      aria-label={`Decrease ${dim.title}`}
+                      disabled={Number(sel[dim.id]) <= dim.min}
+                      onClick={() => setSel((prev) => ({
+                        ...prev,
+                        [dim.id]: Math.max(dim.min, Number(prev[dim.id]) - 1),
+                      }))}
+                    >−</button>
+                    {renderBuilderNumberInput({
+                      identity: `${dim.id}-${sel[dim.id]}`,
+                      value: sel[dim.id],
+                      min: dim.min,
+                      max: dim.max,
+                      label: dim.title,
+                      onCommit: (value) => setSel((prev) => ({ ...prev, [dim.id]: value })),
+                    })}
+                    <button
+                      type="button"
+                      aria-label={`Increase ${dim.title}`}
+                      disabled={Number(sel[dim.id]) >= dim.max}
+                      onClick={() => setSel((prev) => ({
+                        ...prev,
+                        [dim.id]: Math.min(dim.max, Number(prev[dim.id]) + 1),
+                      }))}
+                    >+</button>
+                  </div>
                 </div>
-                <div className="sgd-builder-stepper" aria-label={dim.title}>
-                  <button
-                    type="button"
-                    aria-label={`Decrease ${dim.title}`}
-                    disabled={Number(sel[dim.id]) <= dim.min}
-                    onClick={() => setSel((prev) => ({
-                      ...prev,
-                      [dim.id]: Math.max(dim.min, Number(prev[dim.id]) - 1),
-                    }))}
-                  >−</button>
-                  {renderBuilderNumberInput({
-                    identity: `${dim.id}-${sel[dim.id]}`,
-                    value: sel[dim.id],
-                    min: dim.min,
-                    max: dim.max,
-                    label: dim.title,
-                    onCommit: (value) => setSel((prev) => ({ ...prev, [dim.id]: value })),
-                  })}
-                  <button
-                    type="button"
-                    aria-label={`Increase ${dim.title}`}
-                    disabled={Number(sel[dim.id]) >= dim.max}
-                    onClick={() => setSel((prev) => ({
-                      ...prev,
-                      [dim.id]: Math.min(dim.max, Number(prev[dim.id]) + 1),
-                    }))}
-                  >+</button>
-                </div>
-              </div>
-            ) : (
+              );
+            })() : (
               <div className="sgd-builder-choice-grid" data-has-subtitles={hasSubtitles ? "true" : "false"}>
                 {options.map((option) => renderBuilderChoice(option, dim))}
               </div>
@@ -2777,7 +2812,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           data-emphasized={emphasized ? "true" : "false"}
         >
           <header>
-            <div className="sgd-builder-output-index">{serve ? "1" : "2"}</div>
+            <div className="sgd-builder-output-index"><span>{serve ? "1" : "2"}</span></div>
             <div className="sgd-builder-output-title">
               <strong>{serve ? "Serve" : "Request"}</strong>
               <span>
@@ -2797,7 +2832,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 onClick={serve ? handleCopy : copyCurl}
               >
                 <svg className="sgd-builder-copy-glyph" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2.5" /><path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" /></svg>
-                <svg className="sgd-builder-copy-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
+                <svg className="sgd-builder-copy-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M19.5 6 8.5 17l-5-5" /></svg>
               </button>
             </div>
           </header>
@@ -2840,7 +2875,20 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             </div>
           )}
           <div className="sgd-builder-code">
-            <pre className={expanded ? "is-expanded" : ""}><code>{text}</code></pre>
+            <pre
+              className={expanded ? "is-expanded" : ""}
+              ref={(el) => {
+                if (!el || !el.parentElement) return;
+                const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+                el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
+              }}
+              onScroll={(e) => {
+                const el = e.currentTarget;
+                if (!el.parentElement) return;
+                const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
+                el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
+              }}
+            ><code>{text}</code></pre>
           </div>
           {invalid && <div className="sgd-builder-output-error">{errors[0]}</div>}
           <footer>
@@ -3001,11 +3049,21 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                       }}
                       data-fixed="true"
                     >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                        <span style={s.fixedChoiceDot} aria-hidden="true" />
-                        <span>{typeof opts[0].label === "string" ? opts[0].label.replace(/\s*\u00b7\s*/g, ", ") : opts[0].label}</span>
-                      </span>
-                      {opts[0].subtitle && <small style={s.hwSubtitle}>{typeof opts[0].subtitle === "string" ? opts[0].subtitle.replace(/\s*\u00b7\s*/g, ", ") : opts[0].subtitle}</small>}
+                      {stackRow ? (
+                        <>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
+                            <span style={s.fixedChoiceDot} aria-hidden="true" />
+                            <span>{typeof opts[0].label === "string" ? opts[0].label.replace(/\s*\u00b7\s*/g, ", ") : opts[0].label}</span>
+                          </span>
+                          {opts[0].subtitle && <small style={s.hwSubtitle}>{typeof opts[0].subtitle === "string" ? opts[0].subtitle.replace(/\s*\u00b7\s*/g, ", ") : opts[0].subtitle}</small>}
+                        </>
+                      ) : (
+                        <>
+                          <span style={s.fixedChoiceDot} aria-hidden="true" />
+                          <span>{typeof opts[0].label === "string" ? opts[0].label.replace(/\s*\u00b7\s*/g, ", ") : opts[0].label}</span>
+                          {opts[0].subtitle && <small style={s.hwSubtitle}>{typeof opts[0].subtitle === "string" ? opts[0].subtitle.replace(/\s*\u00b7\s*/g, ", ") : opts[0].subtitle}</small>}
+                        </>
+                      )}
                     </span>
                   ) : (
                     opts.map((item) => renderButton(item, d.id, sel[d.id], stackRow))
@@ -3018,8 +3076,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       )}
 
       {/* Command box */}
-      <div className="sg-dep-cmd-card" style={s.card}>
-        <div className="sg-dep-cmd-title" style={s.title}>Command:</div>
+      <div className="sg-dep-cmd-card" style={{ ...s.card, alignItems: "flex-start" }}>
+        <div className="sg-dep-cmd-title" style={{ ...s.title, paddingTop: "8px" }}>Command</div>
         <div style={s.commandWrap}>
           {cell && cell.redirect ? (
             cell.warn && <div style={s.mtpWarn}>⚠️ {renderWarn(cell.warn)}</div>
@@ -3028,7 +3086,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               <div className="sg-cmd-head-left" style={s.headerLeft}>
                 <div style={s.badge(verifyStatus)}>
                   <span style={s.badgeDot(verifyStatus)} />
-                  {VERIFY_LABEL[verifyStatus]}
+                  <span style={{ transform: "translateY(0.5px)" }}>{VERIFY_LABEL[verifyStatus]}</span>
                 </div>
                 <div style={s.runModeWrap} role="tablist" aria-label="Output format">
                   {runModes.map((mode, index) => (
