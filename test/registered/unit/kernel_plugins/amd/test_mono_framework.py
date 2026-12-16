@@ -142,8 +142,6 @@ def install(
     gpu = SimpleNamespace(multi_processor_count=256, gpu_subslice_count=256)
     with (
         patch.object(binding, "_backend", return_value=backend),
-        # only the XPU backend takes the XPU branches of the binding
-        patch.object(binding, "_xpu_monokernel_on", return_value=backend == "xpu"),
         patch.object(binding, "_device_module", return_value=torch.cuda),
         patch.object(binding, "device_isa", return_value="gfx950"),
         patch.object(binding, "_gather_tp", **gather),
@@ -413,12 +411,7 @@ class TestMonokernelFramework(CustomTestCase):
             (BACKEND, "normal", "mono"),
             ("xpu", "mono", "normal"),
         ):
-            with (
-                self.subTest(backend=backend),
-                patch.object(
-                    binding, "_xpu_monokernel_on", return_value=backend == "xpu"
-                ),
-            ):
+            with self.subTest(backend=backend):
                 registry.register(
                     backend=backend,
                     architecture="Draft",
@@ -450,12 +443,7 @@ class TestMonokernelFramework(CustomTestCase):
         )
         self.addCleanup(reset_context)
         for backend, want in ((BACKEND, "normal"), ("xpu", "mono")):
-            with (
-                self.subTest(backend=backend),
-                patch.object(
-                    binding, "_xpu_monokernel_on", return_value=backend == "xpu"
-                ),
-            ):
+            with self.subTest(backend=backend):
                 registry.register(
                     backend=backend,
                     architecture="Draft",

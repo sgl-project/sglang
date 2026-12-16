@@ -75,6 +75,7 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
         backend = _Backend()
         backend.needs_cpu_seq_lens = False  # the XPU monokernel's setting
         backend.page_size = 64
+        backend.max_kv_len = width * 64 + 17  # the bound never exceeds the pool's rows
         backend.is_encoder_decoder = False
         backend.use_sliding_window_kv_pool = False
         metadata = SimpleNamespace(
@@ -114,6 +115,17 @@ class TestXpuBackendHostSeqLens(unittest.TestCase):
         # the refresh rewrites every page the table holds
         pages = -(-metadata.max_seq_len_k // backend.page_size)
         self.assertEqual(pages, width)
+        # a pool row shorter than the table's last page bounds it
+        backend.max_kv_len = width * 64 - 5
+        backend._set_decode_page_metadata.reset_mock()
+        with (
+            patch.object(
+                torch.Tensor, "item", side_effect=AssertionError("device read")
+            ),
+            self.assertRaisesRegex(RuntimeError, "stop"),
+        ):
+            backend._init_full_cg_decode_metadata(batch, in_capture=False)
+        self.assertEqual(metadata.max_seq_len_k, width * 64 - 5)
 
     def test_graph_replay_without_the_monokernel_keeps_the_device_read(self):
         """Without the XPU monokernel (needs_cpu_seq_lens stays True) a replay that

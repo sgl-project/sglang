@@ -1997,7 +1997,9 @@ class XPUAttentionBackend(AttentionBackend):
             # captured kernels, which fixed their bounds at capture; the page-table
             # refresh below needs only a bound on the pages to rewrite. The table's
             # width (in pages) bounds the length without a device read.
-            metadata.max_seq_len_k = metadata.page_table.shape[1] * self.page_size
+            metadata.max_seq_len_k = min(
+                metadata.page_table.shape[1] * self.page_size, self.max_kv_len
+            )
 
         # target-verify and draft-extend pack multiple query rows per request;
         # rebuild cu_seqlens_q as a strided ramp (0, q, 2q, ...). Plain/draft
