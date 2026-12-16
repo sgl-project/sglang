@@ -112,6 +112,33 @@ if _use_aiter_lm_head:
     from aiter.tuned_gemm import tgemm
 
 
+def minimax_gfx950_lm_head(
+    hidden: torch.Tensor, lm_head: nn.Module, out: Optional[torch.Tensor] = None
+) -> Optional[torch.Tensor]:
+    """Use the shared MiniMax BF16 tile only at measured decode widths."""
+    packed = getattr(lm_head, "_minimax_gfx950_weight", None)
+    if (
+        packed is None
+        or hidden.ndim != 2
+        or not 0 < hidden.shape[0] <= 16
+        or hidden.shape[1] != 6144
+        or hidden.dtype != torch.bfloat16
+        or hidden.device != packed.device
+        or not hidden.is_contiguous()
+    ):
+        return None
+    if out is not None and (
+        out.dtype != torch.bfloat16
+        or out.device != hidden.device
+        or out.shape != (hidden.shape[0], 50016)
+        or not out.is_contiguous()
+    ):
+        out = None
+    from amd_kernels.gemm.bf16_n50016_k6144 import bf16_gemm_n50016_k6144
+
+    return bf16_gemm_n50016_k6144(hidden, packed, out=out, shuffled=True)
+
+
 def _aiter_lm_head_ok(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool:
     return (
         _use_aiter_lm_head
@@ -1910,6 +1937,15 @@ class LogitsProcessor(nn.Module):
                 logits = torch.matmul(
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
+            elif (
+                is_hip()
+                and embedding_bias is None
+                and (
+                    packed_logits := minimax_gfx950_lm_head(hidden_states, lm_head, out)
+                )
+                is not None
+            ):
+                logits = packed_logits
             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:

@@ -36,6 +36,32 @@ _FP8_KV_DTYPES = (
 )
 
 
+def prepare_lm_head(lm_head) -> None:
+    """Keep one tiled copy for decode on the module shared with DSpark.
+
+    Leave the registered parameter row-major for prefill, logprobs and weight
+    export. Refresh the buffer in place on reload so captured addresses survive.
+    """
+    weight = getattr(lm_head, "weight", None)
+    if (
+        weight is None
+        or not weight.is_cuda
+        or weight.shape != (50016, 6144)
+        or weight.dtype != torch.bfloat16
+        or not weight.is_contiguous()
+        or getattr(lm_head, "bias", None) is not None
+    ):
+        return
+    from amd_kernels.gemm.bf16_n50016_k6144 import shuffle_weight
+
+    packed = shuffle_weight(weight.detach())
+    prev = getattr(lm_head, "_minimax_gfx950_weight", None)
+    if prev is None:
+        lm_head.register_buffer("_minimax_gfx950_weight", packed, persistent=False)
+    else:
+        prev.copy_(packed)
+
+
 def init_attention(attn) -> None:
     """The ROCm state of MiniMaxM3Attention.__init__."""
     # HiSparse stores through a slot translation the fused cache store skips

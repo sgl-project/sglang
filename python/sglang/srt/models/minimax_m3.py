@@ -301,6 +301,8 @@ class _FusedQKVIndexProj(nn.Module):
 
 def prepare_minimax_m3_weights(model: nn.Module) -> None:
     """Pack the projections and optional experts while weights are row-major."""
+    if _is_gfx95_supported and envs.SGLANG_MINIMAX_M3_AMD_LM_HEAD.get():
+        _hip.prepare_lm_head(getattr(model, "lm_head", None))
     use_amd_moe = _is_gfx95_supported and envs.SGLANG_MINIMAX_M3_AMD_MOE.get()
     for module in model.modules():
         if isinstance(module, MiniMaxM3Attention):

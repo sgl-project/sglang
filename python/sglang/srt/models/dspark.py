@@ -18,7 +18,10 @@ from sglang.srt.distributed.device_communicators.triton_symm_mem_ag import (
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.layers.linear import ReplicatedLinear
-from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+from sglang.srt.layers.logits_processor import (
+    minimax_gfx950_lm_head,
+    should_apply_lm_head_quant_method,
+)
 from sglang.srt.layers.quantization.unquant import (
     sm12x_bf16_lm_head,
     sm12x_bf16_lm_head_applies,
@@ -162,6 +165,10 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         ):
             return _mxfp8_lm_head_matmul(hidden, lm_head)
     hidden = hidden.to(weight.dtype)
+    if torch.version.hip is not None:
+        logits = minimax_gfx950_lm_head(hidden, lm_head)
+        if logits is not None:
+            return logits
     if sm12x_bf16_lm_head_applies(x=hidden, weight=weight):
         return sm12x_bf16_lm_head(x=hidden, weight=weight)
     return torch.matmul(hidden, weight.T)
