@@ -55,8 +55,9 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
     autotune_dummy_run_ctx,
     maybe_flashinfer_autotune_extend,
     run_flashinfer_autotune_forward,
-    should_run_flashinfer_autotune,
+    should_run_flashinfer_tuning_pass,
 )
+from sglang.srt.multimodal.vision_warmup import warmup_vision_encoder
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
@@ -291,7 +292,7 @@ class BaseRunner(ABC):
 
             prewarm_gdn_prefill_kernels(attn_backend=mr.attn_backend, model=mr.model)
 
-        if should_run_flashinfer_autotune(self.model_runner):
+        if should_run_flashinfer_tuning_pass(self.model_runner):
             buffers, batch_size = self._autotune_buffers()
             assert buffers is not None, (
                 "_autotune_buffers() must return a reusable buffer set for autotune"
@@ -312,6 +313,15 @@ class BaseRunner(ABC):
             )
 
             pp_parallel_deep_gemm_warmup(self)
+
+        self._warmup_vision_encoder()
+
+    def _warmup_vision_encoder(self) -> None:
+        mr = self.model_runner
+        # A decode node never runs the vision tower.
+        if mr.is_draft_worker or get_disagg().disaggregation_mode == "decode":
+            return
+        warmup_vision_encoder(mr.model)
 
     def _pre_initialize_flashinfer_allreduce_workspace(self):
         """Allocate flashinfer allreduce workspaces; must run before CG capture

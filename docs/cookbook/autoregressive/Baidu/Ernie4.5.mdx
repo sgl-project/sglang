@@ -3,7 +3,10 @@ title: Ernie4.5
 metatags:
     description: "Deploy Ernie4.5 with SGLang - community contribution guide for Baidu's Ernie 4.5 model deployment."
 modalities: [text]
+capabilities: [moe]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a></div>
 
 import { Ernie45Deployment } from '/src/snippets/autoregressive/ernie-45-deployment.jsx';
 
