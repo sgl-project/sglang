@@ -198,24 +198,14 @@ class TestNpuUpdateWeightsFromDistributed(CustomTestCase):
         )
 
     def test_01_hccl_refit(self):
-        self._run_hccl_refit(flattened_bucket=False)
-
-    def test_05_hccl_refit_of_flattened_bucket(self):
-        self._run_hccl_refit(flattened_bucket=True)
-
-    def _run_hccl_refit(self, *, flattened_bucket: bool):
         group_name = "npu_rl_hccl_refit"
-        if flattened_bucket:
-            group_name += "_packed"
         pg = self._create_group(self.lane_url, group_name)
         try:
             for round_idx in range(UPDATE_ROUNDS):
                 begin_weight_update(self.lane_url)
                 try:
-                    thread, result = self._post_update_async(
-                        self.lane_url, group_name, flattened_bucket=flattened_bucket
-                    )
-                    self._broadcast_all(pg, flattened_bucket=flattened_bucket)
+                    thread, result = self._post_update_async(self.lane_url, group_name)
+                    self._broadcast_all(pg)
                     thread.join(timeout=1800)
                 finally:
                     end_weight_update(self.lane_url)

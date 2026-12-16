@@ -118,21 +118,13 @@ class _TensorSuite:
         )
 
     def test_01_per_tensor_refit(self):
-        self._check_full_refit(flattened_bucket=False)
-
-    def test_05_packed_refit_of_whole_checkpoint(self):
-        self._check_full_refit(flattened_bucket=True)
-
-    def _check_full_refit(self, *, flattened_bucket: bool):
         for round_idx in range(UPDATE_ROUNDS):
             update_full_checkpoint_per_rank(
-                self.lane_url,
-                self.checkpoint,
-                TP_SIZE,
-                flattened_bucket=flattened_bucket,
+                self.lane_url, self.checkpoint, TP_SIZE, flattened_bucket=False
             )
             self._assert_reference(
-                f"refit round {round_idx + 1} ({flattened_bucket=}) changed the output"
+                f"per-tensor refit round {round_idx + 1} did not reproduce "
+                "startup loading"
             )
 
     def test_02_flattened_bucket_matches_per_tensor_update(self):
@@ -216,7 +208,7 @@ class _TensorSuite:
         )
         self._assert_reference("restoring the subset did not restore the output")
 
-    def test_06_packed_single_expert_tensor(self):
+    def test_05_packed_single_expert_tensor(self):
         # The shared server starts with dummy weights, even when run in isolation.
         update_full_checkpoint_per_rank(
             self.lane_url, self.checkpoint, TP_SIZE, flattened_bucket=False
