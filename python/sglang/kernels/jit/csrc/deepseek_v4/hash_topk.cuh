@@ -27,14 +27,17 @@ struct MoEHashTopKParams {
   uint32_t num_routed_experts;
   uint32_t num_shared_experts;
   float routed_scaling_factor;
+  const int32_t* dp_live_rows;
+  uint32_t rows_per_rank;
 };
 
-template <bool kUsePDL>
+template <bool kUsePDL, bool kDpSlots>
 __global__ void moe_hash_topk_fused(const MoEHashTopKParams __grid_constant__ params) {
   using namespace device;
   const auto& [
     router_logits, input_id, tid2eid, topk_ids, topk_weights, // pointers
-    num_tokens, topk, num_routed_experts, num_shared_experts, routed_scaling_factor] =
+    num_tokens, topk, num_routed_experts, num_shared_experts, routed_scaling_factor,
+    dp_live_rows, rows_per_rank] =
       params;
 
   const uint32_t topk_fused = topk + num_shared_experts;
@@ -46,6 +49,18 @@ __global__ void moe_hash_topk_fused(const MoEHashTopKParams __grid_constant__ pa
   const auto token_id = input_id[warp_id];
 
   PDLWaitPrimary<kUsePDL>();
+
+  if constexpr (kDpSlots) {
+    if (static_cast<int32_t>(warp_id % rows_per_rank) >= dp_live_rows[warp_id / rows_per_rank]) {
+      if (lane_id < topk_fused) {
+        const auto output_offset = warp_id * topk_fused + lane_id;
+        topk_ids[output_offset] = -1;
+        topk_weights[output_offset] = 0.0f;
+      }
+      PDLTriggerSecondary<kUsePDL>();
+      return;
+    }
+  }
 
   float routed_weight = 0.0f;
   int32_t expert_id = 0;
@@ -89,9 +104,9 @@ __global__ void mask_topk_ids_padded_region(const TopKParams __grid_constant__ p
   device::PDLTriggerSecondary<true>();
 }
 
-template <bool kUsePDL>
+template <bool kUsePDL, bool kDpSlots = false>
 struct HashTopKKernel {
-  static constexpr auto kernel = moe_hash_topk_fused<kUsePDL>;
+  static constexpr auto kernel = moe_hash_topk_fused<kUsePDL, kDpSlots>;
 
   static void
   run(const tvm::ffi::TensorView router_logits,
@@ -100,6 +115,18 @@ struct HashTopKKernel {
       const tvm::ffi::TensorView topk_weights,
       const tvm::ffi::TensorView topk_ids,
       float routed_scaling_factor) {
+    run_with_dp_rows(router_logits, input_id, tid2eid, topk_weights, topk_ids, routed_scaling_factor, {});
+  }
+
+  static void
+  run_with_dp_rows(
+      const tvm::ffi::TensorView router_logits,
+      const tvm::ffi::TensorView input_id,
+      const tvm::ffi::TensorView tid2eid,
+      const tvm::ffi::TensorView topk_weights,
+      const tvm::ffi::TensorView topk_ids,
+      float routed_scaling_factor,
+      tvm::ffi::Optional<tvm::ffi::TensorView> dp_live_rows) {
     using namespace host;
 
     auto N = SymbolicSize{"num_tokens"};
@@ -136,6 +163,16 @@ struct HashTopKKernel {
     RuntimeCheck(topk <= topk_fused, "HashTopKKernel requires topk <= topk_fused");
     RuntimeCheck(topk_fused <= device::kWarpThreads, "HashTopKKernel requires topk_fused <= warp size");
 
+    const int32_t* live_rows = nullptr;
+    uint32_t rows_per_rank = 0;
+    if constexpr (kDpSlots) {
+      auto ranks = SymbolicSize{"ranks"};
+      TensorMatcher({ranks}).with_dtype<int32_t>().with_device(device).verify(dp_live_rows.value());
+      RuntimeCheck(ranks.unwrap() > 0 && num_tokens % ranks.unwrap() == 0, "Expected equal-sized DP slots");
+      if (num_tokens == 0) return;
+      rows_per_rank = num_tokens / ranks.unwrap();
+      live_rows = static_cast<const int32_t*>(dp_live_rows.value().data_ptr());
+    }
     const auto params = MoEHashTopKParams{
         .router_logits = static_cast<const float*>(router_logits.data_ptr()),
         .input_id = static_cast<const int64_t*>(input_id.data_ptr()),
@@ -147,6 +184,8 @@ struct HashTopKKernel {
         .num_routed_experts = static_cast<uint32_t>(E.unwrap()),
         .num_shared_experts = shared_experts,
         .routed_scaling_factor = routed_scaling_factor,
+        .dp_live_rows = live_rows,
+        .rows_per_rank = rows_per_rank,
     };
     const auto kBlockSize = 128u;
     const auto kNumWarps = kBlockSize / device::kWarpThreads;

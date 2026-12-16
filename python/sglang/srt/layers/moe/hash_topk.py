@@ -15,12 +15,14 @@ from sglang.srt.eplb.expert_location_dispatch import (
 )
 from sglang.srt.layers.moe.topk import (
     _RENORMALIZE_SUM_EPSILON,
+    DpPadMaskedTopKOutput,
     StandardTopKOutput,
     TopKConfig,
     _mask_topk_ids_padded_region,
     _mask_topk_ids_padded_region_to_int64,
     _sail_topk_ids_need_int64_masking,
     _zero_topk_weights_padded_region,
+    fused_dp_route_counts,
     remap_topk_for_per_rank_shared_slots,
     resolve_routing_inputs,
 )
@@ -243,11 +245,23 @@ class HashTopK(nn.Module):
             f"{input_ids.shape=} {hidden_states.shape=} {router_logits.shape=}"
         )
 
+        dp_live_rows = None
         if _is_xpu:
             topk_weights, topk_ids = self._forward_xpu(router_logits, input_ids)
         elif envs.SGLANG_OPT_USE_FUSED_HASH_TOPK.get():
             from sglang.kernels.ops.moe.dsv4 import hash_topk
 
+            dp_live_rows = fused_dp_route_counts(
+                self.score_func, self.shared_experts, expert_location_dispatch_info
+            )
+            if dp_live_rows is not None:
+                # The separate scale must leave a dropped weight at positive zero.
+                scale = self.routed_scaling_factor
+                if self.waterfill_balancer is not None or (
+                    self.apply_routed_scaling_factor_on_output
+                    and not 0 < scale <= torch.finfo(torch.float32).max
+                ):
+                    dp_live_rows = None
             topk_weights, topk_ids = hash_topk(
                 router_logits=router_logits,
                 input_ids=input_ids,
@@ -255,6 +269,7 @@ class HashTopK(nn.Module):
                 num_fused_shared_experts=self.num_shared_topk_slots,
                 routed_scaling_factor=self.routed_scaling_factor,
                 scoring_func=self.score_func,
+                dp_live_rows=dp_live_rows,
             )
         else:
             topk_weights, topk_ids = self._forward_torch(router_logits, input_ids)
@@ -331,6 +346,11 @@ class HashTopK(nn.Module):
         get_global_expert_distribution_recorder().on_select_experts(
             topk_ids=recorder_topk_ids
         )
+        if dp_live_rows is not None:
+            # The global scalar above masks IDs only. A DP hole also has zero weight.
+            return DpPadMaskedTopKOutput(
+                topk_weights, topk_ids, router_logits, dp_live_rows
+            )
         topk_output = StandardTopKOutput(
             topk_weights=topk_weights, topk_ids=topk_ids, router_logits=router_logits
         )

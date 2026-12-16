@@ -29,6 +29,39 @@ if _is_cuda:
 _CUDA_SMALL_BATCH_MAX_BUCKETS = 64
 
 
+def _allocate_alignment(topk_ids, num_experts, block_size, count_words=1):
+    numel = topk_ids.numel()
+    capacity = min(numel * block_size, numel + (num_experts + 1) * (block_size - 1))
+    # The CUDA align kernel pads sorted_ids with int4 stores.
+    capacity = triton.cdiv(capacity, 4) * 4
+    options = dict(dtype=torch.int32, device=topk_ids.device)
+    return (
+        torch.empty(capacity, **options),
+        torch.empty(triton.cdiv(capacity, block_size), **options),
+        torch.empty(count_words, **options),
+    )
+
+
+def maybe_align_32_16(topk_ids: torch.Tensor, num_experts: int):
+    """Build both indexed layouts from one histogram for bounded decode shapes."""
+    if (
+        not _is_cuda
+        or not topk_ids.is_cuda
+        or not topk_ids.is_contiguous()
+        or topk_ids.dtype not in (torch.int32, torch.int64)
+        or not 0 < topk_ids.numel() <= 8192
+        or not 0 < num_experts <= 1023
+        or _SGLANG_EXPERIMENTAL_LORA_OPTI
+    ):
+        return None
+    from sglang.kernels.ops.moe.moe_align_pair import moe_align_32_16
+
+    w13 = _allocate_alignment(topk_ids, num_experts, 32)
+    w2 = _allocate_alignment(topk_ids, num_experts, 16)
+    moe_align_32_16(topk_ids, num_experts, w13, w2)
+    return w13, w2
+
+
 def moe_align_block_size(
     topk_ids: torch.Tensor,
     block_size: int,
@@ -112,25 +145,10 @@ def moe_align_block_size(
             )
     # ===== END TO BE REFACTORED ====
 
-    if topk_ids.numel() < num_experts + 1:
-        max_num_tokens_padded = topk_ids.numel() * block_size
-    else:
-        max_num_tokens_padded = topk_ids.numel() + (num_experts + 1) * (block_size - 1)
-    # The align kernel pads sorted_ids with int4 stores.
-    max_num_tokens_padded = (max_num_tokens_padded + 3) // 4 * 4
-
-    sorted_ids = torch.empty(
-        (max_num_tokens_padded,), dtype=torch.int32, device=topk_ids.device
+    sorted_ids, expert_ids, num_tokens_post_pad = _allocate_alignment(
+        topk_ids, num_experts, block_size, 2 if return_inactive_prefix_count else 1
     )
-    max_num_m_blocks = triton.cdiv(max_num_tokens_padded, block_size)
-    expert_ids = torch.empty(
-        (max_num_m_blocks,), dtype=torch.int32, device=topk_ids.device
-    )
-    num_tokens_post_pad = torch.empty(
-        (2 if return_inactive_prefix_count else 1,),
-        dtype=torch.int32,
-        device=topk_ids.device,
-    )
+    max_num_tokens_padded = sorted_ids.numel()
 
     # In EP, expert_ids for filtered experts are -1. We have num_experts + 1 ids in total.
     cumsum_buffer = torch.empty(

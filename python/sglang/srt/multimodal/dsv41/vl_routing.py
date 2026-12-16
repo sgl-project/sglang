@@ -1,16 +1,17 @@
 import torch
 import torch.nn.functional as F
-
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location_dispatch import transform_select_experts_inputs
 from sglang.srt.layers.moe.topk import (
     _RENORMALIZE_SUM_EPSILON,
+    DpPadMaskedTopKOutput,
     StandardTopKOutput,
     StandardTopKOutputPacked,
     _mask_topk_ids_padded_region,
     _post_process_topk_ids,
     _zero_topk_weights_padded_region,
     apply_routing_simulation,
+    fused_dp_route_counts,
     routing_simulation_enabled,
 )
 from sglang.srt.layers.moe.utils import (
@@ -61,6 +62,9 @@ def vision_topk(
                 (logits.shape[0], config.top_k), dtype=torch.int32, device=logits.device
             )
 
+        dp_live_rows = fused_dp_route_counts(
+            config.scoring_func, config.shared_experts, expert_location_dispatch_info
+        )
         weights, indices = moe_fused_gate(
             logits,
             correction_bias,
@@ -76,6 +80,7 @@ def vision_topk(
             apply_routed_scaling_factor_on_output=config.apply_routed_scaling_factor_on_output,
             num_token_non_padded=num_token_non_padded,
             packed_out=packed_topk,
+            dp_real_rows=dp_live_rows,
             sqrtsoftplus_log1p=True,
         )
         weights, indices = _finish_vision_topk(
@@ -89,6 +94,8 @@ def vision_topk(
         )
         if packed_topk is not None:
             return StandardTopKOutputPacked(weights, indices, logits, packed_topk)
+        if dp_live_rows is not None:
+            return DpPadMaskedTopKOutput(weights, indices, logits, dp_live_rows)
         return StandardTopKOutput(weights, indices, logits)
     scores = F.softplus(logits.float()).sqrt()
     if input_ids is None:

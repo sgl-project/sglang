@@ -2348,6 +2348,10 @@ class Envs:
     SGLANG_OPT_DSV41_SM90 = EnvBool(False)
     SGLANG_OPT_DSV41_SM90_DISABLE = EnvTuple(())
     SGLANG_OPT_DSV41_SM90_LOSSY = EnvTuple(())
+    SGLANG_OPT_DSV41_H20_SILU_ROW_QUANT_FAST = EnvBool(False)
+    SGLANG_OPT_DSV41_MHC_STATS_REG_REUSE = EnvBool(False)
+    SGLANG_OPT_DSV41_SHARE_HUMMING_HIST = EnvBool(False)
+    SGLANG_OPT_DSV41_FUSE_PAD_SENTINELS = EnvBool(False)
 
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
@@ -2953,6 +2957,10 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
 
+    # SM90 FlashMLA ghost-row skipping and decode hot-path micro-hygiene
+    SGLANG_OPT_DSV41_DECODE_MICRO_HYGIENE = EnvBool(False)
+    # Humming SM90 SASS-scheduled MoE kernel overlay (bitwise exact on H20 / H20-3e)
+    SGLANG_OPT_DSV41_H20_HUMMING_SURGEON_V25 = EnvBool(False)
 
 envs = Envs()
 EnvField._allow_set_name = False

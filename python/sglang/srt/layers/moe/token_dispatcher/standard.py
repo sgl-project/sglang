@@ -9,6 +9,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 )
 from sglang.srt.environ import envs as _envs
 from sglang.srt.layers.dp_attention import (
+    dp_moe_pad_rows_enabled,
     get_dp_global_num_tokens,
     get_local_dp_buffer,
     is_allocation_symmetric,
@@ -24,12 +25,12 @@ from sglang.srt.layers.moe.token_dispatcher.base import (
     DispatchOutput,
     DispatchOutputFormat,
 )
-from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutput, TopKOutputChecker
+from sglang.srt.layers.moe.topk import DpPadMaskedTopKOutput, StandardTopKOutput, TopKOutput, TopKOutputChecker
 from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
-from sglang.srt.runtime_context import get_lora, get_parallel
+from sglang.srt.runtime_context import get_forward, get_lora, get_parallel
 from sglang.srt.utils.device import get_device, is_hip
 
 _MASK_DP_PAD_MOE = _envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
@@ -294,6 +295,27 @@ class StandardDispatcher(BaseDispatcher):
                     if _MASK_DP_PAD_MOE and is_dp_max_padding():
                         mask_dp_pad_moe_topk_ids(topk_ids_local)
                     topk_output = topk_output._replace(topk_ids=topk_ids_local)
+
+        live_rows = get_forward().dp_moe_live_rows
+        counts = get_forward().dp_moe_request_counts
+        if live_rows is not None and dp_moe_pad_rows_enabled():
+            assert self.moe_ep_size == 1
+            assert TopKOutputChecker.format_is_standard(topk_output)
+            if not (
+                isinstance(topk_output, DpPadMaskedTopKOutput)
+                and getattr(topk_output, "dp_live_rows", None) is live_rows
+            ):
+                from sglang.kernels.ops.moe.dsv4_dp_route import mask_dp_pad_routes_
+
+                mask_dp_pad_routes_(
+                    topk_output.topk_weights, topk_output.topk_ids, live_rows
+                )
+        elif counts is not None:
+            from sglang.kernels.ops.moe.dsv4_dp_route import mask_dp_idle_routes_
+
+            assert self.moe_ep_size == 1
+            assert TopKOutputChecker.format_is_standard(topk_output)
+            mask_dp_idle_routes_(topk_output.topk_weights, topk_output.topk_ids, counts)
 
         return StandardDispatchOutput(
             hidden_states=hidden_states,

@@ -34,13 +34,18 @@ def _jit_mask_topk_cast_to_i64_module():
 
 
 @cache_once
-def _jit_hash_topk_module():
+def _jit_hash_topk_module(dp_slots: bool = False):
     args = make_cpp_args(is_arch_support_pdl())
+    target = (
+        f"HashTopKKernel<{args}, true>::run_with_dp_rows"
+        if dp_slots
+        else f"HashTopKKernel<{args}>::run"
+    )
     return load_jit(
-        make_name("hash_topk"),
+        make_name("hash_topk_dp_slots" if dp_slots else "hash_topk"),
         *args,
         cuda_files=["deepseek_v4/hash_topk.cuh"],
-        cuda_wrappers=[("hash_topk", f"HashTopKKernel<{args}>::run")],
+        cuda_wrappers=[("hash_topk", target)],
     )
 
 
@@ -111,9 +116,13 @@ def hash_topk(
     num_fused_shared_experts: int = 0,
     routed_scaling_factor: float = 1.0,
     scoring_func: str = "sqrtsoftplus",
+    *,
+    dp_live_rows: torch.Tensor | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     assert scoring_func == "sqrtsoftplus"
     if is_hip_runtime():
+        if dp_live_rows is not None:
+            raise ValueError("hash_topk DP slot masking requires CUDA")
         from sglang.kernels.ops.moe.triton_hash_topk import hash_topk_triton
 
         return hash_topk_triton(
@@ -134,15 +143,25 @@ def hash_topk(
         topk_weights = torch.empty(
             (num_tokens, topk_fused), dtype=torch.float32, device=router_logits.device
         )
-        module = _jit_hash_topk_module()
-        module.hash_topk(
-            router_logits,
-            input_ids,
-            tid2eid,
-            topk_weights,
-            topk_ids,
-            routed_scaling_factor,
-        )
+        if dp_live_rows is None:
+            _jit_hash_topk_module().hash_topk(
+                router_logits,
+                input_ids,
+                tid2eid,
+                topk_weights,
+                topk_ids,
+                routed_scaling_factor,
+            )
+        else:
+            _jit_hash_topk_module(dp_slots=True).hash_topk(
+                router_logits,
+                input_ids,
+                tid2eid,
+                topk_weights,
+                topk_ids,
+                routed_scaling_factor,
+                dp_live_rows,
+            )
         return topk_weights, topk_ids
 
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 
@@ -934,6 +935,14 @@ def mask_zero_hidden_moe_topk_ids(
         TOPK=topk,
         BLOCK=triton.next_power_of_2(topk),
         num_warps=2,
+    )
+
+
+def dp_moe_pad_rows_enabled() -> bool:
+    # This switch also controls replay refresh of dp_moe_live_rows.
+    return (
+        envs.SGLANG_OPT_DSV41_SM90.get()
+        and os.environ.get("SGLANG_OPT_DSV41_DP_MOE_MASK_PAD_ROWS", "1") != "0"
     )
 
 

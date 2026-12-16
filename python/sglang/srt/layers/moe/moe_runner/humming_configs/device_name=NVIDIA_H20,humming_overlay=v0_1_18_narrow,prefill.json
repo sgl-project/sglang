@@ -1,0 +1,28 @@
+{
+ "meta": {"device": "NVIDIA H20", "humming": "0.1.18 + sglang header overlay v0_1_18_narrow", "generator": "96GB NVIDIA H20 CUDA-graph cold-L2 prefill sweep, FP32 accumulation, no stream-K, bitwise-verified.", "roles": "prefill"},
+ "tables": {
+  "E=384,w13=576x5120,w2=5120x320,a=float8e4m3/g0,b=float4e2m1/float8e8m0/g32,gemm=indexed": {
+   "w13": [
+    [0, 6, {"block_shape": [8, 64, 512], "mma_type": "wgmma", "num_ctas_per_sm": 1, "num_sms": 78, "num_stages": 4, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [8, 16, 128]}],
+    [6, 42, {"block_shape": [8, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 3, "num_sms": 234, "num_stages": 6, "producer_stage_unroll": 2, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [8, 16, 128]}],
+    [42, 60, {"block_shape": [8, 64, 256], "mma_type": "wgmma", "num_ctas_per_sm": 2, "num_sms": 78, "num_stages": 7, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [8, 16, 128]}],
+    [60, 546, {"block_shape": [8, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 3, "num_sms": 234, "num_stages": 6, "producer_stage_unroll": 2, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [8, 16, 128]}],
+    [546, 942, {"block_shape": [16, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 3, "num_sms": 1024, "num_stages": 6, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [16, 16, 128]}],
+    [942, 1332, {"block_shape": [16, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 2, "num_sms": 2048, "num_stages": 6, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [16, 16, 128]}],
+    [1332, 1884, {"block_shape": [32, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 2, "num_sms": 1024, "num_stages": 4, "producer_stage_unroll": 1, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [32, 16, 128]}],
+    [1884, 3762, {"block_shape": [32, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 2, "num_sms": 1024, "num_stages": 4, "producer_stage_unroll": 1, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [32, 16, 128]}],
+    [3762, 10644, {"block_shape": [32, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 2, "num_sms": 1024, "num_stages": 4, "producer_stage_unroll": 1, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [32, 16, 128]}],
+    [10644, 15048, {"block_shape": [32, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 2, "num_sms": 1024, "num_stages": 4, "producer_stage_unroll": 1, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [32, 16, 128]}],
+    [15048, 42564, {"block_shape": [64, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 4, "num_sms": 1024, "num_stages": 4, "output_chunk_rows": 0, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [64, 16, 128], "wgmma_split_issue_wait": false}],
+    [42564, 85134, {"block_shape": [64, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 4, "num_sms": 2048, "num_stages": 3, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [64, 16, 128]}],
+    [85134, 1073741824, {"block_shape": [64, 64, 128], "mma_type": "wgmma", "num_ctas_per_sm": 4, "num_sms": 2048, "num_stages": 4, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [64, 16, 128], "wgmma_split_issue_wait": true}]
+   ],
+   "w2": [
+    [0, 546, {"block_shape": [8, 256, 64], "mma_type": "wgmma", "num_ctas_per_sm": 4, "num_sms": 156, "num_stages": 5, "smem_reuse_mode": "last_stage", "use_f16_accum": false, "use_stream_k": false, "warp_shape": [8, 64, 64], "wgmma_split_issue_wait": true}],
+    [546, 1332, {"block_shape": [16, 256, 64], "mma_type": "wgmma", "num_ctas_per_sm": 4, "num_sms": 468, "num_stages": 5, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [16, 64, 64]}],
+    [1332, 36864, {"block_shape": [32, 128, 64], "mma_type": "wgmma", "num_ctas_per_sm": 6, "num_sms": 1024, "num_stages": 5, "output_chunk_rows": 0, "use_f16_accum": false, "use_stream_k": false, "warp_shape": [32, 32, 64], "wgmma_split_issue_wait": false}],
+    [36864, 1073741824, {"block_shape": [64, 128, 64], "mma_type": "wgmma", "num_ctas_per_sm": 4, "num_sms": 2048, "num_stages": 6, "output_chunk_rows": 32, "use_f16_accum": false, "use_stream_k": false, "use_tma_b": false, "warp_shape": [64, 32, 64], "wgmma_split_issue_wait": true}]
+   ]
+  }
+ }
+}

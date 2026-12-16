@@ -22,8 +22,18 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
+import os
 from functools import partial
-from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    NamedTuple,
+    Optional,
+    Tuple,
+    TypeAlias,
+    Union,
+)
 
 import msgspec
 import torch
@@ -44,6 +54,7 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.communication import ar_fusion
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
@@ -123,6 +134,45 @@ HcTriplet = Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 MHC_POST_MULT_VALUE = 2.0
 
 
+class Sm90HcRows(msgspec.Struct, frozen=True):
+    """Row thresholds of the DeepSeek-V4.1 SM90 mHC path (`HcConfig.sm90`). Each
+    picks between kernels that write the same bits, so it moves only time; a
+    None minimum never takes the kernel."""
+
+    partial_v2_min: Optional[int]
+    partial_wgmma_min: Optional[int]
+    stats_stream_max: int
+    combine_norm_min: Optional[int]
+    post_combine_norm_min: Optional[int]
+    post_split_h_max: int
+
+
+# Measured on H20 at the V4.1 shapes (hidden 5120, hc_mult 4); kernels on Triton 3.8.
+_SM90_ROWS_H20 = Sm90HcRows(
+    partial_v2_min=2,
+    partial_wgmma_min=128,
+    stats_stream_max=384,
+    combine_norm_min=1024,
+    post_combine_norm_min=2048,
+    post_split_h_max=384,
+)
+_SM90_ROWS = {"NVIDIA H20": _SM90_ROWS_H20, "NVIDIA H20-3e": _SM90_ROWS_H20}
+# Untuned SM90 parts: the production partial, upstream's 64-row stats stream and
+# split-h post, and no norm folds.
+_SM90_ROWS_DEFAULT = Sm90HcRows(
+    partial_v2_min=None,
+    partial_wgmma_min=None,
+    stats_stream_max=64,
+    combine_norm_min=None,
+    post_combine_norm_min=None,
+    post_split_h_max=64,
+)
+
+
+def sm90_hc_rows(device_name: str) -> Sm90HcRows:
+    return _SM90_ROWS.get(device_name, _SM90_ROWS_DEFAULT)
+
+
 class HcConfig(NamedTuple):
     """Everything about a layer's mHC that is fixed for the model's lifetime."""
 
@@ -133,6 +183,9 @@ class HcConfig(NamedTuple):
     hidden: int
     pre_from_prev: bool
     cp_prefill: bool
+    # Set with dsv41_sm90_on("mhc"): exact tf32x3 stats with the TileLang sinkhorn
+    # and posts fused with the next collapse; None keeps the upstream kernels.
+    sm90: Optional[Sm90HcRows] = None
 
 
 class HcSubLayer(NamedTuple):
@@ -163,13 +216,26 @@ class HcQuantized(NamedTuple):
     """Normed, and already quantized for the sublayer's first projection."""
 
     rows: torch.Tensor
-    # An Mxfp8SwizzledInput (FlashInfer 128x4) or a DeepGEMM-packed (fp8, scale) pair.
+    # An Mxfp8SwizzledInput (FlashInfer 128x4), a DeepGEMM-packed (fp8, scale) pair,
+    # or a block-32 UE8M0 (fp8, fp32 MN-major scale) pair.
     pair: Tuple[torch.Tensor, torch.Tensor]
 
 
-HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized]
-"""The next sublayer's input, built by the previous post; a receiver skips step 2
-(and ``pre``) entirely. Always normed -- combine and norm travel together."""
+def _is_block32_ue8m0_pair(pair: Tuple[torch.Tensor, torch.Tensor]) -> bool:
+    # The MXFP8 layouts pack UE8M0 bytes (uint8 / int32); only block-32 scales are fp32.
+    return not isinstance(pair, Mxfp8SwizzledInput) and pair[1].dtype == torch.float32
+
+
+class HcCombined(NamedTuple):
+    """Summed but not normed (the SM90 fused post below the norm-fold rows); the
+    receiver applies its own norm."""
+
+    rows: torch.Tensor
+
+
+HcPreOutput: TypeAlias = Union[HcNormed, HcQuantized, HcCombined]
+"""The next sublayer's input, built by the previous post; a receiver skips the
+collapse (and ``pre``). Normed unless it is an `HcCombined`."""
 
 
 class AttnOutput(NamedTuple):
@@ -237,15 +303,21 @@ class HcState(msgspec.Struct):
 
     def take_rows(self, rows: Callable[[torch.Tensor], torch.Tensor]) -> HcState:
         """Keep only the rows ``rows`` selects -- the late-layer tail's narrowing.
-        A normed ``input`` and the ``stats`` are per row, so they are narrowed with
-        the residual; a quantized input is dropped (its MXFP8 scales are swizzled
-        per 128-row tile) and the next combine rebuilds it."""
+        A normed or combined ``input`` and the ``stats`` are per row, so they are
+        narrowed with the residual; a quantized input is dropped (its MXFP8 scales
+        are swizzled per 128-row tile) and the next combine rebuilds it. A block-32
+        pair is dropped alone (its scale columns are padded to the old row count);
+        its rows are narrowed like a normed input, as they were before the pair."""
         pre = None if self.pre is None else rows(self.pre)
         assert self.streams is not None
         if isinstance(self.streams, HcPending):  # HIP-only path
             return HcState(HcPending(*(rows(t) for t in self.streams)), pre)
         input = None
-        if isinstance(self.input, HcNormed):
+        if isinstance(self.input, (HcNormed, HcCombined)):
+            input = type(self.input)(rows(self.input.rows))
+        elif isinstance(self.input, HcQuantized) and _is_block32_ue8m0_pair(
+            self.input.pair
+        ):
             input = HcNormed(rows(self.input.rows))
         stats = None if self.stats is None else tuple(rows(t) for t in self.stats)
         return HcState(rows(self.streams), pre, input, stats)
@@ -260,13 +332,16 @@ class HcNextBoundary(NamedTuple):
     """What the next hyper-connection can take off this one's post; resolved after
     weights load. None where the seam is closed (last layer, Engram)."""
 
-    norm: RMSNorm
+    # None: the receiver takes the collapse as it is and applies no norm.
+    norm: Optional[RMSNorm]
     accepts_mxfp8: bool
     norm_fusable: bool
     hc: Optional[HcSubLayer] = None
     accepts_mxfp8_deepgemm: bool = False
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None
     extend: bool = False
+    # The sublayer's first projection takes block32_act_quant_ue8m0_mn_major's pair.
+    accepts_block32_ue8m0: bool = False
 
 
 def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
@@ -274,6 +349,26 @@ def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
         return False
     mode = forward_batch.forward_mode
     return mode.is_extend() and not mode.is_target_verify()
+
+
+def fused_block32_quant_on(cfg: HcConfig) -> bool:
+    """Whether the SM90 decode post may also quantize the next attention's input
+    (`_post_fusion_sm90`); the attention then says whether it takes the pair."""
+    return (
+        cfg.sm90 is not None
+        and dsv41_sm90_on("mhc")
+        and dsv41_sm90_on("fp8_gemm")
+        and os.environ.get("SGLANG_OPT_DSV41_SM90_MHC_FUSED_B32_QUANT", "1")
+        .strip()
+        .lower()
+        not in ("0", "false", "no", "off")
+        # Compiling, a bf16 block-32 linear takes its Triton GEMM and a pair does not.
+        and not torch._dynamo.is_compiling()
+    )
+
+
+# The V4.1 draft head: its input is the collapse of the last FFN's streams.
+HEAD_COLLAPSE = HcNextBoundary(norm=None, accepts_mxfp8=False, norm_fusable=False)
 
 
 def is_deferred_finalize(routed) -> bool:
@@ -306,6 +401,7 @@ def make_boundary(
     accepts_mxfp8_deepgemm: bool = False,
     mega_moe_input: Optional[Callable[[torch.Tensor], Any]] = None,
     extend: bool = False,
+    accepts_block32_ue8m0: bool = False,
 ) -> HcNextBoundary:
     """Can this hyper-connection's norm fold into the previous post, and does its
     sublayer take a pre-quantized input."""
@@ -324,6 +420,7 @@ def make_boundary(
         accepts_mxfp8_deepgemm=accepts_mxfp8_deepgemm,
         mega_moe_input=mega_moe_input,
         extend=extend,
+        accepts_block32_ue8m0=accepts_block32_ue8m0,
     )
 
 
@@ -338,6 +435,8 @@ def use_stats_stream(cfg: HcConfig, forward_batch: ForwardBatch, x: torch.Tensor
     decode_like = forward_batch.forward_mode.is_decode() or (
         forward_batch.forward_mode.is_target_verify() and x.shape[0] > 0
     )
+    if cfg.sm90 is not None:
+        return decode_like and 0 < x.shape[0] <= cfg.sm90.stats_stream_max
     return decode_like and (
         not get_platform().is_sm90
         or x.shape[0] == 1
@@ -352,7 +451,10 @@ def mix_stats(
     if stats_stream is None:
         return _mix_stats_impl(hc, x)
     main_stream = torch.cuda.current_stream()
-    x.record_stream(stats_stream)
+    # x is the residual, alive until the post that joins this stream; the SM90 path
+    # does not record it, which would pin every layer's residual in the graph pool.
+    if hc.cfg.sm90 is None:
+        x.record_stream(stats_stream)
     with torch.cuda.stream(stats_stream):
         coefficients = _mix_stats_impl(hc, x)
     for coefficient in coefficients:
@@ -392,6 +494,8 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     cfg = hc.cfg
 
     x_flat = x.flatten(1)
+    if cfg.sm90 is not None and x.shape[0] > 1 and x.dtype == torch.bfloat16:
+        return _mix_stats_sm90(hc, x_flat)
 
     from sglang.srt.batch_invariant_ops import (
         is_batch_invariant_mode_enabled,
@@ -497,6 +601,30 @@ def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
     return pre.squeeze(1), post.squeeze(1), comb.squeeze(1)
 
 
+def _mix_stats_sm90(hc: HcSubLayer, x_flat: torch.Tensor) -> HcTriplet:
+    """The multi-row triplet bitwise the split-K stats and the TileLang sinkhorn,
+    whatever the batch size (one row keeps the fused Triton sinkhorn above)."""
+    from sglang.kernels.ops.layernorm.mhc_mix_sm90 import (
+        hc_mix_stats_split_sinkhorn,
+        mhc_single_launch_enabled,
+    )
+
+    cfg = hc.cfg
+    return hc_mix_stats_split_sinkhorn(
+        x_flat,
+        hc.fn,
+        hc.scale,
+        hc.base,
+        cfg.mult,
+        cfg.sinkhorn_iters,
+        cfg.rms_eps,
+        cfg.eps,
+        v2_min_rows=cfg.sm90.partial_v2_min,
+        wgmma_min_rows=cfg.sm90.partial_wgmma_min,
+        single_launch=mhc_single_launch_enabled(),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Step 2 -- collapse the streams and normalize
 # ---------------------------------------------------------------------------
@@ -542,6 +670,8 @@ def combine(
         return shortcut.rows
     if isinstance(shortcut, HcNormed):
         return shortcut.rows
+    if isinstance(shortcut, HcCombined):
+        return hc.norm(shortcut.rows)
     return _combine(hc, state, quantized)
 
 
@@ -602,6 +732,8 @@ def _combine(
 
     if apply_pre is None:
         return norm(x[:, 0, :])
+    if cfg.sm90 is not None:
+        return _combine_sm90(cfg, norm, x, apply_pre)
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
     hopper_fused = (
@@ -640,6 +772,39 @@ def _combine(
     return norm(mhc_combine(x_flat, apply_pre, cfg.mult, x.dtype))
 
 
+def _sm90_norm_folds(norm: RMSNorm, rows: int, min_rows: Optional[int]) -> bool:
+    """Whether a fused collapse may apply ``norm`` itself: the kernels repeat the
+    FlashInfer RMSNorm that ``RMSNorm.forward_cuda`` runs for these weights."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    return (
+        min_rows is not None
+        and rows >= min_rows
+        and norm.weight.dtype == torch.bfloat16
+        and norm.weight.shape == (5120,)
+        and not norm.cast_x_before_out_mul
+        and norm.variance_size_override is None
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
+def _combine_sm90(
+    cfg: HcConfig, norm: RMSNorm, x: torch.Tensor, pre: torch.Tensor
+) -> torch.Tensor:
+    """``norm(mhc_combine(x, pre))``, in one launch from ``combine_norm_min`` rows."""
+    from sglang.kernels.ops.layernorm.mhc import mhc_combine
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm import (
+        can_use_mhc_combine_norm,
+        mhc_combine_norm,
+    )
+
+    if _sm90_norm_folds(
+        norm, x.shape[0], cfg.sm90.combine_norm_min
+    ) and can_use_mhc_combine_norm(x, pre, norm.weight):
+        return mhc_combine_norm(x, pre, norm.weight, norm.variance_epsilon)
+    return norm(mhc_combine(x.flatten(1), pre, cfg.mult, x.dtype))
+
+
 # ---------------------------------------------------------------------------
 # Step 4 -- rebuild the streams, optionally collapsing the next input too
 # ---------------------------------------------------------------------------
@@ -648,6 +813,28 @@ def _combine(
 def combine_premix(x: torch.Tensor, pre: torch.Tensor) -> torch.Tensor:
     """Collapse ``[T, mult, H]`` with a pre-mix, accumulating in FP32."""
     return (pre.unsqueeze(-1) * x.float()).sum(dim=1).to(x.dtype)
+
+
+def _fits_sm90_split_h(
+    cfg: HcConfig,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb: torch.Tensor,
+) -> bool:
+    """The rows above the upstream 64 that split-h takes on SM90; `mhc_post` also
+    accepts the strided operands `mhc_post_split_h` asserts away."""
+    return (
+        cfg.sm90 is not None
+        and x.shape[0] <= cfg.sm90.post_split_h_max
+        and x.shape[1] == 5120
+        and residual.shape == (x.shape[0], 4, 5120)
+        and x.dtype == residual.dtype == torch.bfloat16
+        and post_mix.dtype == comb.dtype == torch.float32
+        and post_mix.numel() == x.shape[0] * 4
+        and comb.shape == (x.shape[0], 4, 4)
+        and all(t.is_contiguous() for t in (x, residual, post_mix, comb))
+    )
 
 
 def post(
@@ -705,7 +892,10 @@ def post(
             and get_platform().is_sm90
             and cfg.mult == 4
             and cfg.hidden == 5120
-            and 1 <= x.shape[0] <= 64
+            and (
+                1 <= x.shape[0] <= 64
+                or _fits_sm90_split_h(cfg, x, residual, post_mix, comb)
+            )
         ):
             return mhc_post_split_h(x, residual, post_mix, comb)
 
@@ -856,6 +1046,19 @@ def _post_fusion(
     combine computes itself."""
     cfg = hc.cfg
     pre, post_mix, comb = coefficients
+    if cfg.sm90 is not None and next is not None and y.shape[0] > 0:
+        fused = _post_fusion_sm90(
+            cfg,
+            y,
+            residual,
+            coefficients,
+            next.norm,
+            # Decode and verify only: a padded extend attends its real rows alone
+            # and would quantize them again.
+            block32_quant=next.accepts_block32_ue8m0 and not next.extend,
+        )
+        if fused is not None:
+            return fused
     if (
         next is not None
         and next.norm_fusable
@@ -953,6 +1156,103 @@ def _post_fusion(
         )
         return HcState(updated, pre, HcNormed(normalized))
     return HcState(post(cfg, y, residual, post_mix, comb), pre)
+
+
+def _sm90_decode_post_folds(
+    cfg: HcConfig,
+    y: torch.Tensor,
+    residual: torch.Tensor,
+    coefficients: HcTriplet,
+    norm: Optional[RMSNorm],
+) -> bool:
+    """Whether the SM90 post of ``y`` is `mhc_post_combine_norm_decode`, folding
+    ``norm`` in; needs ``cfg.sm90``."""
+    pre, post_mix, comb = coefficients
+    return (
+        norm is not None
+        and 0 < y.shape[0] <= cfg.sm90.post_split_h_max
+        and cfg.pre_from_prev
+        and cfg.mult == 4
+        and cfg.hidden == 5120
+        and not cfg.cp_prefill
+        and dsv41_sm90_on("mhc")
+        and _sm90_norm_folds(norm, y.shape[0], 1)
+        and y.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and pre.dtype == torch.float32
+        and post_mix.dtype == torch.float32
+        and comb.dtype == torch.float32
+        and y.is_contiguous()
+        and residual.is_contiguous()
+        and pre.is_contiguous()
+        and post_mix.is_contiguous()
+        and comb.is_contiguous()
+        and norm.weight.is_contiguous()
+        and pre.shape == (y.shape[0], 4)
+        and post_mix.shape == (y.shape[0], 4)
+        and comb.shape == (y.shape[0], 4, 4)
+        and y.data_ptr() % 16 == 0
+        and residual.data_ptr() % 16 == 0
+        and norm.weight.data_ptr() % 16 == 0
+        and os.environ.get("SGLANG_OPT_DSV41_SM90_DECODE_POST_COMBINE_NORM", "1") != "0"
+    )
+
+
+def _post_fusion_sm90(
+    cfg: HcConfig,
+    y: torch.Tensor,
+    residual: torch.Tensor,
+    coefficients: HcTriplet,
+    norm: Optional[RMSNorm],
+    *,
+    block32_quant: bool = False,
+) -> Optional[HcState]:
+    """``post`` and the next sublayer's collapse in one launch, bitwise the two
+    apart; from ``post_combine_norm_min`` rows the next norm is folded in too.
+    ``block32_quant``: the decode launch also leaves the next attention's block-32
+    UE8M0 input, the pair its first projection would make of the normed rows."""
+    from sglang.kernels.ops.layernorm.mhc_post_combine import (
+        can_use_mhc_post_combine,
+        mhc_post_combine,
+    )
+    from sglang.kernels.ops.layernorm.mhc_post_combine_norm import (
+        can_use_mhc_post_combine_norm,
+        mhc_post_combine_norm,
+    )
+
+    pre, post_mix, comb = coefficients
+    # The fused kernels repeat the split-h / TileLang post that `post` runs here.
+    if (
+        envs.SGLANG_OPT_USE_FLASHINFER_MHC.get()
+        or not envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()
+        or not can_use_mhc_post_combine(y, residual, post_mix, comb, pre)
+    ):
+        return None
+    if _sm90_decode_post_folds(cfg, y, residual, coefficients, norm):
+        updated, normalized, q, scale = mhc_post_combine_norm_decode(
+            y,
+            residual,
+            post_mix,
+            comb,
+            pre,
+            norm.weight,
+            norm.variance_epsilon,
+            block32_quant=block32_quant,
+        )
+        if block32_quant:
+            return HcState(updated, pre, HcQuantized(normalized, (q, scale)))
+        return HcState(updated, pre, HcNormed(normalized))
+    if (
+        norm is not None
+        and _sm90_norm_folds(norm, y.shape[0], cfg.sm90.post_combine_norm_min)
+        and can_use_mhc_post_combine_norm(y, residual, post_mix, comb, pre, norm.weight)
+    ):
+        updated, normalized = mhc_post_combine_norm(
+            y, residual, post_mix, comb, pre, norm.weight, norm.variance_epsilon
+        )
+        return HcState(updated, pre, HcNormed(normalized))
+    updated, combined = mhc_post_combine(y, residual, post_mix, comb, pre)
+    return HcState(updated, pre, HcCombined(combined))
 
 
 def run_attn_post(

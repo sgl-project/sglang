@@ -219,6 +219,7 @@ _PHASE25_TRITON_KERNELS = [
     ("deepep_waterfill_kernels", "materialize_waterfill_dispatch_fused"),
     ("fill_padded_rows", "_fill_padded_rows"),
     ("moe_fused_mul_sum", "moe_fused_mul_sum"),
+    ("moe_fused_mul_sum", "moe_fused_mul_sum_scatter"),
 ]
 for _mod, _fn in _PHASE25_TRITON_KERNELS:
     register_kernel(
@@ -238,6 +239,15 @@ register_kernel(
         op="moe.moe_align_small_numel",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.moe_align_small_numel:moe_align_small_numel",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.moe_align_32_16",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.moe_align_pair:moe_align_32_16",
         capabilities=CUDA_ONLY,
     )
 )

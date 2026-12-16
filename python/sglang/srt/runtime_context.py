@@ -739,6 +739,8 @@ class ForwardFlags:
         # flashinfer_trtllm_bypass: deepseek dual-stream graph topk bypass.
         # defer_moe_finalize: next layer's fused collective absorbs the finalize.
         "mlp_reduce_scatter": False,
+        "dp_moe_request_counts": None,
+        "dp_moe_live_rows": None,
         "flashinfer_trtllm_bypass": False,
         "defer_moe_finalize": False,
         # Attention runs on a DP-local token batch. The MLP runs after the DP
@@ -772,6 +774,8 @@ class ForwardFlags:
             "prefill_graph_replay",
             "is_extend_in_batch",
             "mlp_reduce_scatter",
+            "dp_moe_request_counts",
+            "dp_moe_live_rows",
             "flashinfer_trtllm_bypass",
             "defer_moe_finalize",
             "lora_batch_layout",

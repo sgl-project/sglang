@@ -1,5 +1,6 @@
 import functools
 import importlib.util
+import os
 from typing import Optional
 
 import torch
@@ -155,4 +156,24 @@ def linear_bf16_fp32(
         deep_gemm_wrapper.gemm_nt_bf16bf16f32(x, y, z)
         return z
     else:
+        if (
+            y.dtype == torch.bfloat16
+            and y.shape == (384, 5120)
+            and current_arch().is_sm(9)
+            and os.environ.get("SGLANG_OPT_DSV41_SM90_GLUON_ROUTER", "1") != "0"
+        ):
+            from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+
+            if dsv41_sm90_on("moe"):
+                from sglang.kernels.ops.gemm.bf16_fp32_router_sm90 import (
+                    maybe_prewarm_sm90_gluon_router,
+                    select_sm90_gluon_router_tier,
+                    sm90_gluon_router_bf16_fp32,
+                )
+
+                maybe_prewarm_sm90_gluon_router(y)
+                if select_sm90_gluon_router_tier(x.shape[0]) is not None:
+                    out = sm90_gluon_router_bf16_fp32(x, y)
+                    if out is not None:
+                        return out
         return _linear_bf16_fp32_cublas(x, y)

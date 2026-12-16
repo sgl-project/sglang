@@ -52,7 +52,7 @@ from sglang.srt.eplb.expert_location_dispatch import (
     topk_ids_logical_to_physical,
     topk_ids_logical_to_physical_and_record,
 )
-from sglang.srt.layers.dp_attention import is_allocation_symmetric
+from sglang.srt.layers.dp_attention import dp_moe_pad_rows_enabled, is_allocation_symmetric
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     is_moe_input_scattered_across_dp_ranks,
@@ -393,6 +393,54 @@ class StandardTopKOutput(NamedTuple):
     @property
     def format(self) -> TopKOutputFormat:
         return TopKOutputFormat.STANDARD
+
+
+class DpPadMaskedTopKOutput(StandardTopKOutput):
+    """The final router wrote rank-slot sentinels using this forward's bounds."""
+
+    dp_live_rows: Optional[torch.Tensor]
+
+    def __new__(cls, weights, ids, logits, live_rows=None):
+        output = super().__new__(cls, weights, ids, logits)
+        output.dp_live_rows = live_rows
+        return output
+
+
+def dp_route_observes_pad_rows() -> bool:
+    return (
+        get_exec().moe.expert_distribution_recorder_mode is not None
+        or get_exec().features.enable_return_routed_experts
+        or get_global_experts_capturer() is not None
+        or is_expert_remapping_enabled()
+    )
+
+
+def fused_dp_route_counts(
+    scoring_func: str,
+    shared_experts: SharedExpertsConfig,
+    dispatch_info: Optional[ExpertLocationDispatchInfo],
+    routing_overridden: Optional[bool] = None,
+) -> Optional[torch.Tensor]:
+    if not envs.SGLANG_OPT_DSV41_FUSE_PAD_SENTINELS.get():
+        return None
+    rows = get_forward().dp_moe_live_rows
+    if (
+        rows is None
+        or torch.compiler.is_compiling()
+        or not dp_moe_pad_rows_enabled()
+        or not _fused_gate_masks_padded_rows(scoring_func)
+        or dispatch_info is not None
+        or (
+            routing_simulation_enabled()
+            if routing_overridden is None
+            else routing_overridden
+        )
+        or shared_experts.num_shared_topk_slots
+        or shared_experts.use_waterfill
+        or dp_route_observes_pad_rows()
+    ):
+        return None
+    return rows
 
 
 # Standard top-k output plus the FlashInfer routed-MoE packed ids that
@@ -3027,6 +3075,7 @@ def select_experts(
     # router where it can and by one mask launch after post-processing otherwise.
     dp_real_rows = _resolve_dp_real_rows() if _is_cuda else None
     dp_pad_rows = _DpPadRows(dp_real_rows) if dp_real_rows is not None else None
+    dp_live_rows = None
 
     simulate_uniform_experts = envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
     simulate_round_robin_experts = envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
@@ -3182,10 +3231,24 @@ def select_experts(
                     device=hidden_states.device,
                 )
                 _packed_kwargs = dict(packed_out=packed_topk)
+            dp_live_rows = fused_dp_route_counts(
+                scoring_func,
+                topk_config.shared_experts,
+                expert_location_dispatch_info,
+                routing_overridden,
+            )
+            dp_live_rows_fused = False
             if topk_config.sqrtsoftplus_log1p:
                 _packed_kwargs["sqrtsoftplus_log1p"] = True
             if _biased_topk is biased_topk_jit_kernel_impl:
                 _packed_kwargs.update(_dp_pad_rows_gate_kwargs(dp_pad_rows))
+                if (
+                    not _use_aiter
+                    and dp_live_rows is not None
+                    and "dp_real_rows" not in _packed_kwargs
+                ):
+                    _packed_kwargs["dp_real_rows"] = dp_live_rows
+                    dp_live_rows_fused = True
             if router_logits_partials is not None:
                 _packed_kwargs["router_logits_partials"] = router_logits_partials
                 if (
@@ -3337,6 +3400,8 @@ def select_experts(
         return StandardTopKOutputPacked(
             topk_weights, topk_ids, router_logits, packed_topk
         )
+    if dp_live_rows_fused:
+        return DpPadMaskedTopKOutput(topk_weights, topk_ids, router_logits, dp_live_rows)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)
 
 
