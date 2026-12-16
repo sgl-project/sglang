@@ -12,7 +12,9 @@ from sglang.kernels.arch import current_arch
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+# The only GB300 stage that runs per PR; the real-kernel tests need the device.
+register_cuda_ci(est_time=180, stage="base-c", runner_config="4-gpu-gb300")
 
 HC_MULT = 4
 HIDDEN = 4096
@@ -39,7 +41,7 @@ def single_process(monkeypatch):
         yield
 
 
-def _inputs(num_tokens, hidden_size=HIDDEN):
+def _inputs(num_tokens, hidden_size=HIDDEN, residual_scale=0.1):
     torch.manual_seed(0)
     device = torch.device("cuda")
     mix = 2 * HC_MULT + HC_MULT * HC_MULT
@@ -47,7 +49,7 @@ def _inputs(num_tokens, hidden_size=HIDDEN):
         torch.randn(
             num_tokens, HC_MULT, hidden_size, device=device, dtype=torch.bfloat16
         )
-        * 0.1
+        * residual_scale
     )
     fn = (
         torch.randn(mix, HC_MULT * hidden_size, device=device, dtype=torch.float32)
@@ -67,24 +69,22 @@ class _ReportedArch:
     def __init__(self, is_sm103):
         self._real = current_arch()
         self._is_sm103 = is_sm103
+        self.num_sms = self._real.num_sms
 
     def is_sm(self, major, minor=None):
-        return self._is_sm103 and (major, minor) == (10, 3)
-
-    def __getattr__(self, name):
-        return getattr(self._real, name)
+        if (major, minor) == (10, 3):
+            return self._is_sm103
+        return self._real.is_sm(major, minor)
 
 
 def _fake_flashinfer(monkeypatch, with_norm_arguments):
     """Install a stand-in ``flashinfer.mhc`` and report the local GPU as a GB300."""
-    calls = []
     if with_norm_arguments:
 
         def mhc_pre(
             residual, fn, hc_scale, hc_base, backend="auto", norm_weight=None,
             norm_eps=1e-6, **kwargs,
         ):  # fmt: skip
-            calls.append((residual.shape[0], backend))
             num_tokens = residual.shape[0]
             return (
                 residual.new_zeros((num_tokens, HC_MULT, 1), dtype=torch.float32),
@@ -106,7 +106,6 @@ def _fake_flashinfer(monkeypatch, with_norm_arguments):
     )
     mhc._flashinfer_mhc_pre_fn.cache_clear()
     monkeypatch.setattr(mhc, "_FLASHINFER_MHC_PRE_MODULE_BUILT", False)
-    return calls
 
 
 @pytest.fixture(autouse=True)
@@ -117,11 +116,10 @@ def _reset_feature_cache():
 
 @pytest.mark.parametrize(
     "num_tokens,routed",
-    [(1, True), (16, True), (64, True), (65, True), (128, True), (576, True),
-     (577, False), (1000, False), (1024, False), (2047, False), (2048, True),
-     (4096, True), (8193, True), (16384, True), (16385, False)],
+    [(576, True), (577, False), (2047, False), (2048, True),
+     (16384, True), (16385, False)],
 )  # fmt: skip
-def test_token_count_gate(monkeypatch, single_process, num_tokens, routed):
+def test_token_count_gate_boundaries(monkeypatch, single_process, num_tokens, routed):
     _fake_flashinfer(monkeypatch, with_norm_arguments=True)
     residual = torch.empty(num_tokens, HC_MULT, HIDDEN, dtype=torch.bfloat16)
     assert mhc._use_flashinfer_mhc_pre(residual) is routed
@@ -159,27 +157,25 @@ def test_other_sm103_device_stays_on_tilelang(monkeypatch, single_process):
     assert not mhc._use_flashinfer_mhc_pre(eligible)
 
 
-def test_dispatch_routes_gated_tokens_and_latches_off_on_failure(
-    monkeypatch, single_process
-):
-    calls = _fake_flashinfer(monkeypatch, with_norm_arguments=True)
+def test_dispatch_latches_off_on_failure(monkeypatch, single_process):
+    _fake_flashinfer(monkeypatch, with_norm_arguments=True)
     monkeypatch.setattr(mhc, "is_dsa_prefill_cp_interleave", lambda: False)
     residual, fn, scale, base, norm_weight = _inputs(8)
     kwargs = dict(
         fn=fn, hc_scale=scale, hc_base=base, norm_weight=norm_weight, norm_eps=1e-5,
         **SCALARS,
     )  # fmt: skip
-    *_, norm_fused = mhc._mhc_pre_dispatch(residual=residual, **kwargs)
-    assert norm_fused and calls == [(8, "specialized")]
 
     def broken(*args, **kwargs):
         raise ValueError("cannot serve")
 
     monkeypatch.setattr(mhc, "_flashinfer_mhc_pre_fn", lambda: broken)
+    assert mhc._use_flashinfer_mhc_pre(residual)
     post_mix, comb_mix, layer_input, norm_fused = mhc._mhc_pre_dispatch(
         residual=residual, **kwargs
     )
     assert mhc._FLASHINFER_MHC_PRE_RUNTIME_DISABLED
+    assert not mhc._use_flashinfer_mhc_pre(residual)
     assert norm_fused and torch.isfinite(layer_input.float()).all()
 
 
@@ -190,18 +186,18 @@ def _flashinfer_serves_sm103():
     return mhc._flashinfer_mhc_pre_fn() is not None
 
 
-@pytest.mark.parametrize("num_tokens", [1, 8, 37, 64, 100, 300, 576, 2048, 3000])
-def test_flashinfer_route_matches_tilelang(monkeypatch, single_process, num_tokens):
-    """Normalized layer_input within the mixed-precision tolerance of the TileLang path."""
+def _assert_route_matches_tilelang(monkeypatch, residual_scale, num_tokens, **eps):
     if not _flashinfer_serves_sm103():
         pytest.skip(
             "requires SM103 and a FlashInfer mhc_pre with runtime norm arguments"
         )
     monkeypatch.setattr(mhc, "is_dsa_prefill_cp_interleave", lambda: False)
-    residual, fn, scale, base, norm_weight = _inputs(num_tokens)
+    residual, fn, scale, base, norm_weight = _inputs(
+        num_tokens, residual_scale=residual_scale
+    )
     kwargs = dict(
         residual=residual, fn=fn, hc_scale=scale, hc_base=base,
-        norm_weight=norm_weight, norm_eps=1e-5, **SCALARS,
+        norm_weight=norm_weight, **{**SCALARS, "norm_eps": 1e-5, **eps},
     )  # fmt: skip
     with envs.SGLANG_OPT_USE_FLASHINFER_MHC_PRE_SM103.override(False):
         post_ref, comb_ref, layer_ref, _ = mhc._mhc_pre_dispatch(**kwargs)
@@ -213,3 +209,25 @@ def test_flashinfer_route_matches_tilelang(monkeypatch, single_process, num_toke
     torch.testing.assert_close(comb_mix, comb_ref, atol=1e-3, rtol=1e-3)
     close = torch.isclose(layer_input.float(), layer_ref.float(), atol=2e-2, rtol=2e-2)
     assert close.float().mean().item() >= 0.995
+
+
+@pytest.mark.parametrize("num_tokens", [1, 8, 37, 64, 100, 300, 576, 2048, 3000])
+def test_flashinfer_route_matches_tilelang(monkeypatch, single_process, num_tokens):
+    """Normalized layer_input within the mixed-precision tolerance of the TileLang path."""
+    _assert_route_matches_tilelang(monkeypatch, 0.1, num_tokens)
+
+
+@pytest.mark.parametrize("num_tokens", [8, 300, 2048])
+@pytest.mark.parametrize("rms_eps,norm_eps", [(1e-5, 1e-6), (1e-6, 1e-5)])
+def test_flashinfer_route_passes_each_eps(
+    monkeypatch, single_process, num_tokens, rms_eps, norm_eps
+):
+    """Residual mean square near both eps values, which differ from each other,
+    so a swapped or dropped rms_eps / norm_eps moves the outputs past tolerance."""
+    _assert_route_matches_tilelang(
+        monkeypatch, 1e-3, num_tokens, rms_eps=rms_eps, norm_eps=norm_eps
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

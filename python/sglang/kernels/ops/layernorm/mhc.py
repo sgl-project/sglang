@@ -129,6 +129,8 @@ def _try_aiter_mhc_post(
 # FlashInfer's limit. In between the two are within a few percent of each other,
 # so those stay on TileLang. Measured on GB300 only, so other SM103 devices
 # (B300) also stay on TileLang. Re-measure on a kernel change.
+# The token ranges were measured on GLM-5.3-Flash (glm5_next.py), the only model
+# that reaches this geometry today; re-measure for another hc_mult=4, 4096 model.
 _FLASHINFER_MHC_PRE_SMALL_MAX_TOKENS = 576
 _FLASHINFER_MHC_PRE_LARGE_MIN_TOKENS = 2048
 _FLASHINFER_MHC_PRE_MAX_TOKENS = 16384
@@ -204,8 +206,10 @@ def _try_flashinfer_mhc_pre(
         kwargs["norm_eps"] = norm_eps if norm_eps is not None else rms_eps
 
     try:
-        # Same allocation contract as the TileLang path: layer_input feeds the
-        # all-reduce, so it comes from the symmetric pool when that is in use.
+        # layer_input feeds the all-reduce, so it has to come from the symmetric
+        # pool when that is in use. FlashInfer allocates its own outputs, so the
+        # context covers the whole call and post_mix, comb and any scratch come
+        # from the pool too; the TileLang path allocates only layer_input there.
         with use_symmetric_memory(
             get_parallel().tp_group, disabled=not is_allocation_symmetric()
         ):
