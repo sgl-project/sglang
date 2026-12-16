@@ -95,7 +95,9 @@ pub(super) async fn select_workers(
             let uncached = uncached_tokens(ctx, bucket, &bucket_request)
                 .await
                 .map_err(|(stage, error)| selection_error(error, &request.model, Some(stage)))?;
-            if !bucket.admits_uncached(uncached) {
+            // No first-stage engine to choose: let the pick report it (503), so an
+            // outage is not mistaken for a request no bucket can take (400).
+            if let Some(uncached) = uncached.filter(|uncached| !bucket.admits_uncached(*uncached)) {
                 tracing::debug!(bucket = %bucket.id, uncached, max, "bucket above max_uncached_tokens");
                 gated = true;
                 continue;
@@ -144,12 +146,17 @@ pub(super) async fn select_workers(
 /// minus the deepest prefix of the longest one that an engine the pick may choose
 /// holds. The signal comes from that group's cache source through the request's
 /// memo. Without a signal (no tokens, index unavailable) nothing counts as cached;
-/// a query the index rejects fails, as it would in the group's pick.
+/// a query the index rejects fails, as it would in the group's pick. `None` when
+/// the pick has no first-stage engine to choose; then nothing is looked up.
 async fn uncached_tokens(
     ctx: &AppContext,
     bucket: &Bucket,
     request: &BucketRequest<'_>,
-) -> Result<u64, (Stage, PickError)> {
+) -> Result<Option<u64>, (Stage, PickError)> {
+    let urls = bucket.first_stage_urls(&ctx.registry, request);
+    if urls.is_empty() {
+        return Ok(None);
+    }
     let (group, stage) = bucket.first_stage();
     let signal = match (group.policy.cache_source(), request.prefix) {
         (Some(source), Some(memo)) => memo
@@ -158,13 +165,12 @@ async fn uncached_tokens(
             .map_err(|error| (stage, error))?,
         _ => None,
     };
-    let urls = bucket.first_stage_urls(&ctx.registry, request);
-    Ok(uncached_on(
+    Ok(Some(uncached_on(
         signal.as_deref(),
         &urls,
         request.input_tokens,
         request.total_input_tokens,
-    ))
+    )))
 }
 
 /// `total` prompt tokens minus the cached part of the longest prompt (`input`
