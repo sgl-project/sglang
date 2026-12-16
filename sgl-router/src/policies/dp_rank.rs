@@ -12,7 +12,6 @@
 //! feed, or the worker's ranks in turn.
 
 use crate::config::DpRankPolicy;
-use crate::discovery::WorkerMode;
 use crate::state::load_monitor::engine_reported_load::RankLoad;
 use crate::workers::{DpRankGuard, Worker};
 use sha2::{Digest, Sha256};
@@ -34,7 +33,7 @@ struct PrefillState {
     idle: BTreeSet<(Instant, Session)>,
 }
 
-/// Keep the total for feed outages. Each dispatch leaves `recent` only once,
+/// Keep the total until first byte. Each dispatch leaves `recent` only once,
 /// either when a snapshot covers it or when its prompt finishes.
 #[derive(Default)]
 struct RankWork {
@@ -50,29 +49,36 @@ impl RankWork {
         if self.snapshot.is_some_and(|last| last.at >= load.at) {
             return;
         }
-        self.snapshot = Some(load);
+        // A report received after dispatch may have been sampled before it.
+        // Only credit queue growth, once per token, against older dispatches.
+        let Some(previous) = self.snapshot.replace(load) else {
+            return;
+        };
+        let mut growth = load
+            .waiting_uncached
+            .unwrap()
+            .saturating_sub(previous.waiting_uncached.unwrap());
         while self
             .recent
             .first_key_value()
-            .is_some_and(|(&t, _)| t < load.at)
+            .is_some_and(|(&t, &tokens)| t < load.at && tokens <= growth)
         {
-            self.unreported -= self.recent.pop_first().unwrap().1;
+            let (_, tokens) = self.recent.pop_first().unwrap();
+            growth -= tokens;
+            self.unreported -= tokens;
         }
     }
 
-    fn pending(&self, complete: bool, pd: bool) -> u64 {
+    fn pending(&self, complete: bool) -> u64 {
         let Some(load) = self.snapshot.filter(|_| complete) else {
             return self.total;
         };
-        let waiting = load.waiting_uncached.unwrap();
-        let pending = waiting.saturating_add(self.unreported);
-        // A legacy queue can omit bootstrap prompts. Even a current publisher
-        // may send an idle reading while a dispatch is still in transit.
-        if pd && (!load.includes_bootstrap || waiting == 0) {
-            pending.max(self.total)
-        } else {
-            pending
-        }
+        // Queue growth can come from other routers, and legacy queues omit
+        // bootstrap prompts. Keep local work as a floor until first byte.
+        load.waiting_uncached
+            .unwrap()
+            .saturating_add(self.unreported)
+            .max(self.total)
     }
 }
 
@@ -132,8 +138,7 @@ pub(crate) enum PrefillKey<'a> {
 }
 
 impl PrefillBalance {
-    /// A snapshot replaces local reservations up to its receipt time. Without
-    /// a complete native feed, compare local work on every rank consistently.
+    /// Without a complete native feed, compare local work on every rank.
     pub(crate) fn reserve(
         &self,
         worker: &Worker,
@@ -185,11 +190,10 @@ impl PrefillBalance {
                 || worker.next_dp_rank_turn() % ranks as usize,
                 |id| (u64::from_be_bytes(id[..8].try_into().unwrap()) % u64::from(ranks)) as usize,
             );
-            let pd = worker.mode() == WorkerMode::Prefill;
             (0..ranks)
                 .min_by_key(|&r| {
                     let i = r as usize;
-                    let pending = state.ranks[i].pending(complete, pd);
+                    let pending = state.ranks[i].pending(complete);
                     (
                         pending.saturating_add(uncached[i]),
                         worker.dp_rank_inflight(r),
@@ -428,15 +432,42 @@ mod tests {
             num_reqs: 0,
             at: Instant::now(),
         };
-        let (rank, _long) = pick(&[], &[9000, 10000]);
+        let (rank, mut long) = pick(&[], &[9000, 10000]);
         assert_eq!(rank, 0);
         let loads = [reading(0, Some(0)), reading(1, Some(500))];
+        // A late idle report can miss the dispatch. Only first byte releases it here.
+        assert_eq!(pick(&loads, &[100, 100]).0, 1);
+        drop(long.prefill.as_mut().unwrap().prompt.take());
         assert_eq!(pick(&loads, &[100, 100]).0, 0);
         assert_eq!(pick(&loads, &[1000, 100]).0, 1);
         let (_, _new) = pick(&loads, &[2000, 2000]);
         assert_eq!(pick(&loads, &[100, 100]).0, 1);
         let partial = [reading(0, None), reading(1, Some(50000))];
         assert_eq!(pick(&partial, &[100, 100]).0, 1);
+    }
+
+    #[test]
+    fn prefill_keeps_dispatch_until_queue_growth_covers_it() {
+        let w = worker(2);
+        let pick = |waiting, other| {
+            let loads = [(0, waiting), (1, other)].map(|(rank, tokens)| RankLoad {
+                rank,
+                waiting_uncached: Some(tokens),
+                includes_bootstrap: true,
+                num_tokens: 0,
+                num_reqs: 0,
+                at: Instant::now(),
+            });
+            w.prefill_balance
+                .reserve(&w, None, Duration::ZERO, &loads, &[200, 200], None)
+        };
+        let (rank, _prompt) = pick(1000, 1100);
+        assert_eq!(rank, 0);
+        assert_eq!(pick(1000, 1100).0, 1);
+        // Once the queue grows by 200, charging the prompt twice would pick rank 1.
+        assert_eq!(pick(1200, 1300).0, 0);
+        // The queue may drain while the local prompt is still in transit.
+        assert_eq!(pick(0, 100).0, 1);
     }
 
     #[test]
