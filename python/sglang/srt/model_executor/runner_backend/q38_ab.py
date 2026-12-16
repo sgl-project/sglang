@@ -144,6 +144,8 @@ def _set(key, value):
         sys.modules[_S1]._PLANS.clear()  # plans hold KC (kc_for reads KC_MULT); workspaces are keyed by KC
     if key == "SGLANG_Q38_MID_ROWS_OUT_KS8" and _MR in sys.modules:
         sys.modules[_MR]._OUT = _ks8(_out0) if value == "1" else _out0
+    if key.startswith("SGLANG_Q38_HC_R1C_K") and _HC in sys.modules:
+        sys.modules[_HC]._logged.clear()  # R1C_HC_ENGAGED logs once per rows: once per arm at its capture
     if key == "SGLANG_Q38_MID_ROWS_INPROJ_CTA2" and _MR in sys.modules:
         sys.modules[_MR]._INPROJ = _cta2(_in0) if value == "1" else _in0
 
