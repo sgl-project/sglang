@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -10,6 +10,20 @@ import tvm_ffi
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 _MATCH_TYPE_MAP = {"BFS": 0, "PROB": 1}
+_INT32_MAX = (1 << 31) - 1
+
+
+def _validate_draft_token_num(draft_token_num: int) -> int:
+    if (
+        isinstance(draft_token_num, bool)
+        or not isinstance(draft_token_num, int)
+        or draft_token_num <= 0
+        or draft_token_num > _INT32_MAX
+    ):
+        raise ValueError(
+            f"draft_token_num must be a positive 32-bit integer, got {draft_token_num!r}."
+        )
+    return draft_token_num
 
 
 def _to_csr(batch_tokens: List[List[int]]) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -58,17 +72,23 @@ def get_ngram_corpus_cls():
                 raise ValueError(
                     f"Unknown match_type: '{match_type}'. Must be 'BFS' or 'PROB'."
                 )
+            d = _validate_draft_token_num(draft_token_num)
             self.__ffi_init__(
                 capacity,
                 max_trie_depth,
                 min_bfs_breadth,
                 max_bfs_breadth,
-                draft_token_num,
+                d,
                 mt,
                 external_sam_budget,
                 external_corpus_max_tokens,
             )
-            self._draft_token_num = draft_token_num
+            self._draft_token_num = d
+
+        def set_draft_token_num(self, draft_token_num: int) -> None:
+            d = _validate_draft_token_num(draft_token_num)
+            self.update_draft_token_num(d)  # type: ignore
+            self._draft_token_num = d
 
         def insert(self, batch_tokens: List[List[int]]) -> None:
             tokens_flat, offsets = _to_csr(batch_tokens)
@@ -79,19 +99,40 @@ def get_ngram_corpus_cls():
             state_ids: List[int],
             batch_tokens: List[List[int]],
             total_lens: List[int],
+            draft_token_num: Optional[int] = None,
         ) -> Tuple[np.ndarray, np.ndarray]:
             tokens_flat, offsets = _to_csr(batch_tokens)
             batch_size = len(batch_tokens)
-            d = self._draft_token_num
+            d = (
+                self._draft_token_num
+                if draft_token_num is None
+                else _validate_draft_token_num(draft_token_num)
+            )
 
             state_ids_t = torch.tensor(state_ids, dtype=torch.int64)
             total_lens_t = torch.tensor(total_lens, dtype=torch.int64)
             out_tokens = torch.zeros(batch_size * d, dtype=torch.int32)
             out_mask = torch.zeros(batch_size * d * d, dtype=torch.uint8)
 
-            self.batch_match_stateful(  # type: ignore
-                state_ids_t, tokens_flat, offsets, total_lens_t, out_tokens, out_mask
-            )
+            if draft_token_num is None:
+                self.batch_match_stateful(  # type: ignore
+                    state_ids_t,
+                    tokens_flat,
+                    offsets,
+                    total_lens_t,
+                    out_tokens,
+                    out_mask,
+                )
+            else:
+                self.batch_match_stateful_with_draft_num(  # type: ignore
+                    state_ids_t,
+                    tokens_flat,
+                    offsets,
+                    total_lens_t,
+                    out_tokens,
+                    out_mask,
+                    d,
+                )
 
             return out_tokens.numpy().astype(np.int64), out_mask.numpy().astype(
                 np.int64

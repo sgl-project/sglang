@@ -12,6 +12,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_schedule,
     get_spec,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils import is_cuda, is_hip, is_npu
 
@@ -208,11 +209,10 @@ class RelayPayload:
 
     @classmethod
     def from_ngram(cls, draft_input: NgramVerifyInput) -> RelayPayload:
+        stride = draft_input.accept_tokens_stride or draft_input.draft_token_num
         return cls(
             bonus_tokens=None,
-            accept_tokens=draft_input.accept_tokens.reshape(
-                -1, draft_input.draft_token_num
-            ),
+            accept_tokens=draft_input.accept_tokens.reshape(-1, stride),
             accept_lens=draft_input.accept_lens,
         )
 
@@ -516,12 +516,26 @@ class FutureMap:
         )
 
     def _maybe_init_ngram_bufs(self, payload: RelayPayload) -> None:
+        payload_width = payload.accept_tokens.shape[1]
         if self.accept_tokens_buf is not None:
+            if payload_width > self.accept_tokens_buf.shape[1]:
+                grown = torch.zeros(
+                    (self.req_pool_size, payload_width),
+                    dtype=self.accept_tokens_buf.dtype,
+                    device=self.device,
+                )
+                grown[:, : self.accept_tokens_buf.shape[1]] = self.accept_tokens_buf
+                self.accept_tokens_buf = grown
             return
+        try:
+            max_width = max_speculative_num_draft_tokens() or 0
+        except ValueError:
+            max_width = 0
+        buf_width = max(payload_width, max_width)
         # zeros, not empty: an unstashed row resolves to accept_len 0 (empty
         # splice at draft prep) instead of a garbage length.
         self.accept_tokens_buf = torch.zeros(
-            (self.req_pool_size, payload.accept_tokens.shape[1]),
+            (self.req_pool_size, buf_width),
             dtype=payload.accept_tokens.dtype,
             device=self.device,
         )
@@ -580,7 +594,9 @@ class FutureMap:
             indices = draft_input.future_indices
             if indices.shape[0] == 0:
                 return
-            draft_input.accept_tokens = self.accept_tokens_buf[indices].flatten()
+            gathered = self.accept_tokens_buf[indices]
+            draft_input.accept_tokens = gathered.flatten()
+            draft_input.accept_tokens_stride = gathered.shape[1]
             draft_input.accept_lens = self.accept_lens_buf[indices]
             return
         draft_input: EagleDraftInput = batch.spec_info
@@ -800,7 +816,11 @@ class FutureMap:
             return
         if self.spec_algo.is_ngram():
             self._maybe_init_ngram_bufs(payload)
-            self.accept_tokens_buf[indices] = payload.accept_tokens
+            width = payload.accept_tokens.shape[1]
+            if width == self.accept_tokens_buf.shape[1]:
+                self.accept_tokens_buf[indices] = payload.accept_tokens
+            else:
+                self.accept_tokens_buf[indices, :width] = payload.accept_tokens
             self.accept_lens_buf[indices] = payload.accept_lens
             return
         self._maybe_init_forward_bufs(payload)

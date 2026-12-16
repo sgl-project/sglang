@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 
 from collections.abc import Iterable, Sequence
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -94,14 +94,21 @@ class NgramCorpus:
         self._req_id_to_state_id.clear()
         self._next_state_id = 0
 
+    def set_draft_token_num(self, draft_token_num: int) -> None:
+        self._obj.set_draft_token_num(draft_token_num)
+        self.draft_token_num = draft_token_num
+
     def batch_get(
         self,
         req_ids: List[str],
         batch_tokens: List[List[int]],
         total_lens: List[int],
+        draft_token_num: Optional[int] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         state_ids = [self._get_state_id(rid) for rid in req_ids]
-        return self._obj.match_stateful(state_ids, batch_tokens, total_lens)
+        return self._obj.match_stateful(
+            state_ids, batch_tokens, total_lens, draft_token_num=draft_token_num
+        )
 
     def erase_match_state(self, req_ids: List[str]):
         state_ids = []

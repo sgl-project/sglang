@@ -1,0 +1,595 @@
+"""Unit tests for NGRAM adaptive speculative decoding worker and relay state."""
+
+from array import array
+import contextlib
+import json
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
+
+import numpy as np
+import torch
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+maybe_stub_sgl_kernel()
+
+from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
+from sglang.srt.managers.req import Req
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_context, get_exec, get_spec
+from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative import ngram_worker as nw
+from sglang.srt.speculative.adaptive_runtime_state import AdaptiveController
+from sglang.srt.speculative.adaptive_spec_params import AdaptiveSpeculativeParams
+from sglang.srt.speculative.ngram_info import NgramVerifyInput
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+
+def _make_stub_worker(
+    *,
+    initial_steps: int = 3,
+    candidate_steps: list[int] | None = None,
+    max_batch_size: int = 4,
+    has_decode_graph: bool = True,
+):
+    worker = object.__new__(nw.NGRAMWorker)
+    worker._additional_graph_memory_usage = {}
+    worker._additional_graph_time_usage = {}
+    worker.device = "cpu"
+    worker.gpu_id = 0
+    worker.max_batch_size = max_batch_size
+    worker.max_trie_depth = 8
+    worker.speculative_num_steps = initial_steps
+    worker.speculative_num_draft_tokens = initial_steps + 1
+    worker.draft_token_num = initial_steps + 1
+    worker.max_draft_token_num = (
+        max(candidate_steps) + 1 if candidate_steps else initial_steps + 1
+    )
+    worker._prev_decode_rids = set()
+    worker.staged_tree_parts = None
+    worker.prev_token_ids = []
+    worker.prev_accept_lens = []
+    worker.prev_token_stride = 0
+    worker._batch_views = {}
+    worker._has_target_decode_graph = has_decode_graph
+
+    worker.ngram_corpus = MagicMock()
+    worker.ngram_corpus.draft_token_num = worker.draft_token_num
+
+    init_backend = SimpleNamespace(name="init_backend")
+    init_runner = SimpleNamespace(name="init_runner") if has_decode_graph else None
+    runner_ids = SimpleNamespace(bind_and_verify_backends=Mock())
+    target_runner = SimpleNamespace(
+        device="cuda",
+        init_new_workspace=False,
+        attn_backend=init_backend,
+        decode_cuda_graph_runner=init_runner,
+        decode_cuda_graph_capture_bs=[1, 2, 4, 8] if has_decode_graph else [],
+        req_to_token_pool=SimpleNamespace(size=16),
+        prefill_attention_backend_str="triton",
+        decode_attention_backend_str="triton",
+        runner_ids=runner_ids,
+        _get_attention_backend=Mock(
+            side_effect=lambda **kwargs: SimpleNamespace(
+                steps=get_spec().speculative_num_steps,
+                draft_tokens=get_spec().speculative_num_draft_tokens,
+                init_new_workspace=kwargs.get("init_new_workspace"),
+            )
+        ),
+        _decode_cuda_graph_runner_cls=None,
+    )
+    worker._target_worker = SimpleNamespace(model_runner=target_runner)
+    worker.model_runner = target_runner
+    worker.adaptive_controller = None
+    return worker
+
+
+class TestNgramAdaptivePreallocatedBuffers(CustomTestCase):
+    def test_views_are_contiguous_and_share_max_tier_storage(self):
+        worker = _make_stub_worker(
+            initial_steps=3, candidate_steps=[0, 1, 3, 7], max_batch_size=4
+        )
+        worker.adaptive_controller = SimpleNamespace(candidate_steps=[0, 1, 3, 7])
+        worker._init_preallocated_tensors()
+
+        self.assertEqual(worker.max_draft_token_num, 8)
+        self.assertEqual(sorted(worker._batch_views.keys()), [1, 2, 4, 8])
+
+        backing_ptrs = (
+            worker.draft_tokens.data_ptr(),
+            worker.retrieve_indexes.data_ptr(),
+            worker.retrieve_next_token.data_ptr(),
+            worker.retrieve_next_sibling.data_ptr(),
+            worker.positions.data_ptr(),
+            worker.tree_mask.data_ptr(),
+        )
+
+        for d in (1, 2, 4, 8):
+            worker._activate_batch_views(d)
+            for bs in range(1, 5):
+                self.assertEqual(worker.draft_tokens_batch[bs].shape, (bs * d,))
+                self.assertEqual(worker.retrieve_indexes_batch[bs].shape, (bs, d))
+                self.assertEqual(worker.retrieve_next_token_batch[bs].shape, (bs, d))
+                self.assertEqual(worker.retrieve_next_sibling_batch[bs].shape, (bs, d))
+                self.assertEqual(worker.positions_batch[bs].shape, (bs * d,))
+                self.assertEqual(worker.tree_mask_batch[bs].shape, (bs * d * d,))
+
+                for tensor, expected_ptr in zip(
+                    (
+                        worker.draft_tokens_batch[bs],
+                        worker.retrieve_indexes_batch[bs],
+                        worker.retrieve_next_token_batch[bs],
+                        worker.retrieve_next_sibling_batch[bs],
+                        worker.positions_batch[bs],
+                        worker.tree_mask_batch[bs],
+                    ),
+                    backing_ptrs,
+                ):
+                    self.assertTrue(tensor.is_contiguous())
+                    self.assertEqual(tensor.data_ptr(), expected_ptr)
+
+        with self.assertRaises(ValueError):
+            worker._build_batch_views(9)
+        with self.assertRaises(ValueError):
+            worker._build_batch_views(0)
+
+
+class TestNgramAdaptiveRuntimeState(CustomTestCase):
+    @contextlib.contextmanager
+    def _mock_runtime(self, *, cuda_graph_bs, disable_graph=False):
+        cg_cfg = CudaGraphConfig(
+            decode=PhaseConfig(
+                backend=Backend.DISABLED if disable_graph else Backend.FULL,
+                bs=list(cuda_graph_bs) if cuda_graph_bs else [],
+            ),
+            prefill=PhaseConfig(backend=Backend.DISABLED),
+        )
+        platform = SimpleNamespace(
+            is_out_of_tree=Mock(return_value=False),
+            capabilities=SimpleNamespace(graph_capture=True),
+            get_graph_runner_cls=Mock(return_value=None),
+        )
+        captured_graphs = []
+
+        def _fake_graph_runner(
+            model_runner,
+            *,
+            attn_backend,
+            speculative_num_steps,
+            speculative_num_draft_tokens,
+        ):
+            runner = SimpleNamespace(
+                attn_backend=attn_backend,
+                speculative_num_steps=speculative_num_steps,
+                speculative_num_draft_tokens=speculative_num_draft_tokens,
+                captured_bs=list(get_exec().graph.cuda_graph_config.decode.bs),
+            )
+            captured_graphs.append(runner)
+            return runner
+
+        with (
+            get_context().override_server_args(
+                speculative_algorithm="NGRAM",
+                speculative_num_steps=3,
+                speculative_num_draft_tokens=4,
+                cuda_graph_config=cg_cfg,
+                cuda_graph_bs_decode=list(cuda_graph_bs) if cuda_graph_bs else None,
+                disable_cuda_graph=disable_graph,
+            ),
+            patch.object(nw, "get_available_gpu_memory", return_value=10.0),
+            patch.object(nw, "current_platform", platform),
+            patch.object(nw, "DecodeCudaGraphRunner", side_effect=_fake_graph_runner),
+            patch.object(nw, "log_info_on_rank0"),
+        ):
+            yield captured_graphs, cg_cfg
+
+    def test_init_cuda_graphs_prunes_bs_per_tier_and_swaps_atomically(self):
+        cfg_data = {
+            "1": {"candidate_steps": [1, 3, 7]},
+            "8": {"candidate_steps": [0, 1]},
+            "32": {"candidate_steps": [0]},
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(cfg_data, f)
+            f.flush()
+            worker = _make_stub_worker(
+                initial_steps=3,
+                candidate_steps=[0, 1, 3, 7],
+                max_batch_size=4,
+                has_decode_graph=True,
+            )
+            worker.adaptive_controller = AdaptiveController(
+                worker,
+                AdaptiveSpeculativeParams(initial_steps=3, cfg_path=f.name),
+            )
+            worker._init_preallocated_tensors()
+            worker.model_runner.decode_cuda_graph_capture_bs = [1, 2, 4, 8]
+
+            with self._mock_runtime(cuda_graph_bs=[1, 2, 4, 8]) as (
+                captured_graphs,
+                orig_cg_cfg,
+            ):
+                worker.init_cuda_graphs()
+
+                # Initial state (step=3) was registered; tiers 0, 1, 7 were built.
+                self.assertEqual(
+                    sorted(worker.adaptive_controller._states.keys()), [0, 1, 3, 7]
+                )
+                by_steps = {g.speculative_num_steps: g for g in captured_graphs}
+                self.assertEqual(by_steps[0].captured_bs, [8])
+                self.assertEqual(by_steps[1].captured_bs, [1, 2, 4, 8])
+                self.assertEqual(by_steps[7].captured_bs, [1, 2, 4])
+
+                # Config restored to original after capture loop.
+                self.assertEqual(
+                    get_exec().graph.cuda_graph_config.decode.bs,
+                    orig_cg_cfg.decode.bs,
+                )
+                self.assertEqual(get_spec().speculative_num_steps, 3)
+                self.assertEqual(get_spec().speculative_num_draft_tokens, 4)
+
+                # Bind-and-verify + backend strings stamped on every built backend.
+                self.assertEqual(
+                    worker.model_runner.runner_ids.bind_and_verify_backends.call_count,
+                    3,
+                )
+                for s in (0, 1, 7):
+                    st = worker.adaptive_controller._states[s]
+                    self.assertEqual(
+                        st.target_attn_backend.prefill_attention_backend_str, "triton"
+                    )
+                    self.assertEqual(
+                        st.target_attn_backend.decode_attention_backend_str, "triton"
+                    )
+
+                # Switch to steps=0 via batch routing (bs=8 -> slot 8 -> median 1; bs=32 -> 0).
+                worker.activate_step_by_batch(32)
+                self.assertEqual(worker.speculative_num_steps, 0)
+                self.assertEqual(worker.speculative_num_draft_tokens, 1)
+                self.assertEqual(worker.draft_token_num, 1)
+                self.assertEqual(worker.draft_tokens_batch[2].shape, (2,))
+                worker.ngram_corpus.set_draft_token_num.assert_called_with(1)
+                self.assertIs(
+                    worker.model_runner.attn_backend,
+                    worker.adaptive_controller._states[0].target_attn_backend,
+                )
+                self.assertIs(
+                    worker.model_runner.decode_cuda_graph_runner,
+                    worker.adaptive_controller._states[0].target_graph_runner,
+                )
+                self.assertEqual(get_spec().speculative_num_steps, 0)
+                self.assertEqual(get_spec().speculative_num_draft_tokens, 1)
+
+                # Switch to steps=7 directly.
+                worker.apply_runtime_state(worker.adaptive_controller._states[7])
+                self.assertEqual(worker.speculative_num_steps, 7)
+                self.assertEqual(worker.draft_token_num, 8)
+                self.assertEqual(worker.draft_tokens_batch[2].shape, (16,))
+                worker.ngram_corpus.set_draft_token_num.assert_called_with(8)
+
+    def test_empty_pruned_bs_skips_graph_capture_and_restores_config(self):
+        # BS=64 slot owns step=0, but max captured graph BS is 8 -> pruned_bs=[].
+        cfg_data = {
+            "1": {"candidate_steps": [3]},
+            "64": {"candidate_steps": [0]},
+        }
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump(cfg_data, f)
+            f.flush()
+            worker = _make_stub_worker(
+                initial_steps=3,
+                candidate_steps=[0, 3],
+                max_batch_size=4,
+                has_decode_graph=True,
+            )
+            worker.adaptive_controller = AdaptiveController(
+                worker,
+                AdaptiveSpeculativeParams(initial_steps=3, cfg_path=f.name),
+            )
+            worker._init_preallocated_tensors()
+            worker.model_runner.decode_cuda_graph_capture_bs = [1, 2, 4, 8]
+
+            with self._mock_runtime(cuda_graph_bs=[1, 2, 4, 8]) as (
+                captured_graphs,
+                orig_cg_cfg,
+            ):
+                worker.init_cuda_graphs()
+                self.assertEqual(captured_graphs, [])
+                self.assertIsNone(
+                    worker.adaptive_controller._states[0].target_graph_runner
+                )
+                self.assertEqual(
+                    get_exec().graph.cuda_graph_config.decode.backend,
+                    orig_cg_cfg.decode.backend,
+                )
+                self.assertEqual(
+                    get_exec().graph.cuda_graph_config.decode.bs,
+                    orig_cg_cfg.decode.bs,
+                )
+
+    def test_failed_build_restores_all_state_and_overrides(self):
+        worker = _make_stub_worker(
+            initial_steps=3, candidate_steps=[0, 3], has_decode_graph=True
+        )
+        with self._mock_runtime(cuda_graph_bs=[1, 2, 4]) as (_captured, orig_cg_cfg):
+            with patch.object(
+                nw, "DecodeCudaGraphRunner", side_effect=RuntimeError("capture boom")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "capture boom"):
+                    worker.build_adaptive_runtime_state(0, 1, cuda_graph_bs=[1, 2])
+
+            self.assertEqual(worker.speculative_num_steps, 3)
+            self.assertEqual(worker.speculative_num_draft_tokens, 4)
+            self.assertEqual(worker.draft_token_num, 4)
+            self.assertEqual(get_spec().speculative_num_steps, 3)
+            self.assertEqual(get_spec().speculative_num_draft_tokens, 4)
+            self.assertEqual(
+                get_exec().graph.cuda_graph_config.decode.bs, orig_cg_cfg.decode.bs
+            )
+            self.assertFalse(worker.model_runner.init_new_workspace)
+
+    def test_disabled_cuda_graph_builds_backends_without_graph_runners(self):
+        worker = _make_stub_worker(
+            initial_steps=3, candidate_steps=[0, 3], has_decode_graph=False
+        )
+        with self._mock_runtime(cuda_graph_bs=[], disable_graph=True) as (
+            captured_graphs,
+            _orig,
+        ):
+            state = worker.build_adaptive_runtime_state(0, 1, cuda_graph_bs=None)
+            self.assertIsNone(state.target_graph_runner)
+            self.assertIsNotNone(state.target_attn_backend)
+            self.assertEqual(captured_graphs, [])
+
+
+class TestNgramZeroStepBypass(CustomTestCase):
+    def _make_zero_step_worker(self):
+        worker = _make_stub_worker(
+            initial_steps=0, candidate_steps=[0, 3, 7], max_batch_size=4
+        )
+        worker.adaptive_controller = SimpleNamespace(candidate_steps=[0, 3, 7])
+        worker._init_preallocated_tensors()
+        return worker
+
+    def test_zero_step_skips_corpus_lookup_and_warms_corpus_across_stride_change(self):
+        worker = self._make_zero_step_worker()
+
+        req0 = Req("r0", "", array("q", [10, 11, 12]), SamplingParams())
+        req0.output_ids = array("q", [13])
+        req0.inflight_steps = 2  # overlap pending from a previous d=4 round
+
+        req1 = Req("r1", "", array("q", [20, 21]), SamplingParams())
+        req1.output_ids = array("q", [22])
+        req1.inflight_steps = 1  # non-overlap / already settled
+
+        # Previous round had stride=4 (e.g. d=4 -> switched to d=1); req0 accepted 3 tokens.
+        prev_spec_info = NgramVerifyInput(
+            draft_token_num=4,
+            accept_tokens_stride=4,
+            new_seq_lens=torch.tensor([4, 3], dtype=torch.int64),
+            accept_tokens=torch.tensor(
+                [14, 15, 16, 0, 99, 0, 0, 0], dtype=torch.int32
+            ),
+            accept_lens=torch.tensor([3, 1], dtype=torch.int32),
+        )
+        batch = SimpleNamespace(
+            reqs=[req0, req1],
+            forward_mode=ForwardMode.DECODE,
+            seq_lens=torch.tensor([7, 3], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([7, 3], dtype=torch.int64),
+            seq_lens_sum=10,
+            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
+            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((8, 32), dtype=torch.int32)),
+            spec_info=prev_spec_info,
+            input_ids=None,
+            out_cache_loc=None,
+        )
+
+        with (
+            patch.object(
+                nw,
+                "assign_extend_cache_locs_func",
+                return_value=torch.tensor([100, 200], dtype=torch.int64),
+            ) as mock_assign,
+            patch.object(nw, "prepare_mamba_track_for_verify"),
+        ):
+            worker._prepare_for_speculative_decoding(batch)
+
+        # Must NOT touch corpus synchronize or batch_get during steps == 0!
+        worker.ngram_corpus.synchronize.assert_not_called()
+        worker.ngram_corpus.batch_get.assert_not_called()
+
+        # Verify 1-node tree input rooted at exact last token of each request.
+        self.assertEqual(batch.forward_mode, ForwardMode.TARGET_VERIFY)
+        self.assertEqual(batch.input_ids.tolist(), [16, 22])
+        self.assertEqual(batch.spec_info.draft_token_num, 1)
+        self.assertEqual(batch.spec_info.max_tree_depth, 1)
+        self.assertEqual(batch.spec_info.positions.tolist(), [7, 3])
+        self.assertEqual(batch.spec_info.positions.data_ptr(), worker.positions.data_ptr())
+        self.assertEqual(batch.spec_info.retrieve_index.tolist(), [[0], [1]])
+        self.assertEqual(batch.spec_info.retrieve_next_token.tolist(), [[-1], [-1]])
+        self.assertEqual(batch.spec_info.retrieve_next_sibling.tolist(), [[-1], [-1]])
+        mock_assign.assert_called_once()
+        self.assertEqual(mock_assign.call_args.kwargs["draft_token_num"], 1)
+
+        # Host tree derivation for grammar works cleanly at draft_token_num=1.
+        mask, req_drafts = worker.staged_tree_parts
+        next_tok, next_sib = nw._derive_tree_links(mask, 2, 1)
+        self.assertEqual(next_tok.tolist(), [[-1], [-1]])
+        self.assertEqual(next_sib.tolist(), [[-1], [-1]])
+        self.assertEqual(req_drafts.tolist(), [16, 22])
+
+        # _update_ngram_corpus STILL feeds both requests' full tails (incl. spliced
+        # 3 tokens [14, 15, 16] from the previous d=4 round!) into NgramCorpus.
+        worker._update_ngram_corpus(batch)
+        worker.ngram_corpus.batch_put.assert_called_once_with(
+            [[10, 11, 12, 13, 14, 15, 16], [20, 21, 22]]
+        )
+
+    def test_static_ngram_with_zero_steps_does_not_bypass(self):
+        """Static NGRAM with draft_tokens < max_bfs_breadth has steps=0, d>1."""
+        worker = _make_stub_worker(initial_steps=0, candidate_steps=None, max_batch_size=4)
+        worker.speculative_num_steps = 0
+        worker.speculative_num_draft_tokens = 8
+        worker.draft_token_num = 8
+        worker.max_draft_token_num = 8
+        worker._init_preallocated_tensors()
+
+        drafts = np.arange(8, dtype=np.int64)
+        mask = np.eye(8, dtype=np.bool_).flatten()
+        worker.ngram_corpus.batch_get.return_value = (drafts, mask)
+
+        req = Req("static-r0", "", array("q", [1, 2, 3]), SamplingParams())
+        req.output_ids = array("q", [4])
+        req.inflight_steps = 1
+        batch = SimpleNamespace(
+            reqs=[req],
+            forward_mode=ForwardMode.DECODE,
+            seq_lens=torch.tensor([4], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([4], dtype=torch.int64),
+            seq_lens_sum=4,
+            req_pool_indices=torch.tensor([0], dtype=torch.int64),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.zeros((8, 32), dtype=torch.int32)
+            ),
+            spec_info=None,
+            input_ids=None,
+            out_cache_loc=None,
+        )
+
+        with (
+            patch.object(nw, "reconstruct_indices_from_tree_mask_func") as mock_recon,
+            patch.object(
+                nw,
+                "assign_extend_cache_locs_func",
+                return_value=torch.arange(8, dtype=torch.int64),
+            ) as mock_assign,
+            patch.object(nw, "prepare_mamba_track_for_verify"),
+        ):
+            worker._prepare_for_speculative_decoding(batch)
+
+        worker.ngram_corpus.synchronize.assert_called_once()
+        worker.ngram_corpus.batch_get.assert_called_once()
+        self.assertEqual(
+            worker.ngram_corpus.batch_get.call_args.kwargs["draft_token_num"], 8
+        )
+        mock_recon.assert_called_once()
+        self.assertEqual(mock_assign.call_args.kwargs["draft_token_num"], 8)
+        self.assertEqual(batch.spec_info.draft_token_num, 8)
+
+
+class TestNgramRelayAndVerifyInputStride(CustomTestCase):
+    def test_verify_input_merge_and_filter_across_mismatched_strides(self):
+        v_wide = NgramVerifyInput(
+            draft_token_num=4,
+            accept_tokens_stride=4,
+            new_seq_lens=torch.tensor([10, 20], dtype=torch.int64),
+            accept_tokens=torch.tensor(
+                [1, 2, 3, 4, 5, 6, 0, 0], dtype=torch.int32
+            ),
+            accept_lens=torch.tensor([4, 2], dtype=torch.int32),
+        )
+        v_narrow = NgramVerifyInput(
+            draft_token_num=1,
+            accept_tokens_stride=1,
+            new_seq_lens=torch.tensor([30], dtype=torch.int64),
+            accept_tokens=torch.tensor([7], dtype=torch.int32),
+            accept_lens=torch.tensor([1], dtype=torch.int32),
+        )
+
+        v_wide.merge_batch(v_narrow)
+        self.assertEqual(v_wide.accept_tokens_stride, 4)
+        self.assertEqual(
+            v_wide.accept_tokens.reshape(3, 4).tolist(),
+            [[1, 2, 3, 4], [5, 6, 0, 0], [7, 0, 0, 0]],
+        )
+        self.assertEqual(v_wide.accept_lens.tolist(), [4, 2, 1])
+
+        # Filter keeping row 0 (stride 4) and row 2 (originally stride 1).
+        v_wide.filter_batch(torch.tensor([0, 2], dtype=torch.int64))
+        self.assertEqual(
+            v_wide.accept_tokens.reshape(2, 4).tolist(),
+            [[1, 2, 3, 4], [7, 0, 0, 0]],
+        )
+        self.assertEqual(v_wide.accept_lens.tolist(), [4, 1])
+
+    def test_future_map_ngram_relay_handles_variable_tier_widths(self):
+        pool = SimpleNamespace(
+            req_to_token=torch.zeros((8, 16), dtype=torch.int32),
+            req_generation=torch.zeros((8,), dtype=torch.int64),
+        )
+        with get_context().override_server_args(
+            speculative_algorithm="NGRAM",
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=4,
+            max_speculative_num_draft_tokens=8,
+        ):
+            fmap = FutureMap(
+                device=torch.device("cpu"),
+                spec_algo=SpeculativeAlgorithm.NGRAM,
+                req_to_token_pool=pool,
+                needs_cpu_seq_lens=True,
+            )
+
+            # Stash tier d=4 for req slot 1 -> allocates buffer at max width 8!
+            inp4 = NgramVerifyInput(
+                draft_token_num=4,
+                accept_tokens_stride=4,
+                new_seq_lens=torch.tensor([5], dtype=torch.int64),
+                accept_tokens=torch.tensor([11, 12, 13, 0], dtype=torch.int32),
+                accept_lens=torch.tensor([3], dtype=torch.int32),
+            )
+            fmap.stash(torch.tensor([1], dtype=torch.int64), RelayPayload.from_ngram(inp4))
+            self.assertEqual(fmap.accept_tokens_buf.shape, (8, 8))
+
+            # Stash tier d=8 for req slot 2 (full width).
+            inp8 = NgramVerifyInput(
+                draft_token_num=8,
+                accept_tokens_stride=8,
+                new_seq_lens=torch.tensor([9], dtype=torch.int64),
+                accept_tokens=torch.tensor(
+                    [21, 22, 23, 24, 25, 26, 27, 28], dtype=torch.int32
+                ),
+                accept_lens=torch.tensor([6], dtype=torch.int32),
+            )
+            fmap.stash(torch.tensor([2], dtype=torch.int64), RelayPayload.from_ngram(inp8))
+
+            # Stash tier d=1 (steps == 0) for req slot 3.
+            inp1 = NgramVerifyInput(
+                draft_token_num=1,
+                accept_tokens_stride=1,
+                new_seq_lens=torch.tensor([4], dtype=torch.int64),
+                accept_tokens=torch.tensor([31], dtype=torch.int32),
+                accept_lens=torch.tensor([1], dtype=torch.int32),
+            )
+            fmap.stash(torch.tensor([3], dtype=torch.int64), RelayPayload.from_ngram(inp1))
+
+            # Resolve all three together into one mixed-history batch!
+            draft_input = NgramVerifyInput(
+                draft_token_num=4,
+                future_indices=torch.tensor([1, 2, 3], dtype=torch.int64),
+                new_seq_lens=torch.tensor([5, 9, 4], dtype=torch.int64),
+            )
+            batch = SimpleNamespace(spec_info=draft_input)
+            fmap._resolve_spec_extras(batch)
+
+            self.assertEqual(draft_input.accept_tokens_stride, 8)
+            rows = draft_input.accept_tokens.reshape(3, 8).tolist()
+            lens = draft_input.accept_lens.tolist()
+            self.assertEqual(lens, [3, 6, 1])
+            self.assertEqual(rows[0][: lens[0]], [11, 12, 13])
+            self.assertEqual(rows[1][: lens[1]], [21, 22, 23, 24, 25, 26])
+            self.assertEqual(rows[2][: lens[2]], [31])
+
+
+if __name__ == "__main__":
+    unittest.main()

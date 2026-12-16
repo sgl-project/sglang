@@ -1,10 +1,13 @@
 import json
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.srt.speculative.adaptive_spec_params import (
     AdaptiveSpeculativeParams,
     AdaptiveStepSlot,
+    adaptive_unsupported_reason,
     resolve_candidate_steps_from_config,
 )
 from sglang.test.ci.ci_register import register_cpu_ci, register_xpu_ci
@@ -287,6 +290,23 @@ class TestAdaptiveSpeculativeParams(CustomTestCase):
             with self.assertRaises(ValueError):
                 AdaptiveSpeculativeParams(initial_steps=3, cfg_path=f.name)
 
+    def test_invalid_config_edge_cases_raise(self):
+        invalid_configs = [
+            ["not", "a", "dict"],
+            {"0": {"candidate_steps": [1, 3]}},
+            {"1": "not_a_dict"},
+            {"1": {"candidate_steps": [True, 3]}},
+            {"1": {"candidate_steps": [-1, 3]}},
+            {"1": {"candidate_steps": []}},
+        ]
+        for bad_cfg in invalid_configs:
+            with self.subTest(bad_cfg=bad_cfg):
+                with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+                    json.dump(bad_cfg, f)
+                    f.flush()
+                    with self.assertRaises(ValueError):
+                        resolve_candidate_steps_from_config(cfg_path=f.name)
+
     def test_entry_hysteresis_overrides_global(self):
         with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
             json.dump(
@@ -380,6 +400,223 @@ class TestResolveCandidateSteps(CustomTestCase):
             f.flush()
             steps = resolve_candidate_steps_from_config(cfg_path=f.name)
         self.assertEqual(steps, [1, 3, 5, 7])
+
+
+class TestAdaptiveSupportAndNgramArgs(CustomTestCase):
+    def _fake_server_args(self, **overrides):
+        defaults = dict(
+            speculative_algorithm="NGRAM",
+            speculative_eagle_topk=None,
+            speculative_num_steps=None,
+            speculative_num_draft_tokens=None,
+            speculative_adaptive=True,
+            speculative_adaptive_config=None,
+            speculative_ngram_max_bfs_breadth=10,
+            speculative_ngram_external_corpus_path=None,
+            speculative_ngram_external_sam_budget=0,
+            speculative_ngram_external_corpus_max_tokens=10000000,
+            enable_multi_layer_eagle=False,
+            enable_two_batch_overlap=False,
+            enable_dp_attention=False,
+            dp_size=1,
+            device="cuda",
+            max_running_requests=None,
+            enable_mixed_chunk=True,
+            page_size=1,
+            attention_backend="triton",
+            enable_lora=False,
+        )
+        defaults.update(overrides)
+        return SimpleNamespace(**defaults)
+
+    def _run_unsupported_check(self, sa, *, attn_dp=False):
+        with (
+            patch(
+                "sglang.srt.speculative.adaptive_spec_params.resolving_view",
+                return_value=sa,
+            ),
+            patch(
+                "sglang.srt.speculative.adaptive_spec_params.resolved_view",
+                return_value=sa,
+            ),
+            patch(
+                "sglang.srt.speculative.adaptive_spec_params.attn_dp_enabled_of",
+                return_value=attn_dp,
+            ),
+            patch(
+                "sglang.srt.speculative.spec_info.SpeculativeAlgorithm.get_platform_worker_cls",
+                return_value=None,
+            ),
+        ):
+            return adaptive_unsupported_reason(sa)
+
+    def test_ngram_is_supported_even_with_multi_branch_topk(self):
+        sa = self._fake_server_args(
+            speculative_algorithm="NGRAM",
+            speculative_eagle_topk=10,
+            enable_multi_layer_eagle=True,
+        )
+        self.assertIsNone(self._run_unsupported_check(sa))
+
+    def test_eagle_still_requires_topk_1_and_single_layer(self):
+        sa_ok = self._fake_server_args(
+            speculative_algorithm="EAGLE3", speculative_eagle_topk=1
+        )
+        self.assertIsNone(self._run_unsupported_check(sa_ok))
+
+        sa_bad_topk = self._fake_server_args(
+            speculative_algorithm="EAGLE", speculative_eagle_topk=4
+        )
+        self.assertIn("topk=1", self._run_unsupported_check(sa_bad_topk))
+
+        sa_ml = self._fake_server_args(
+            speculative_algorithm="EAGLE3",
+            speculative_eagle_topk=1,
+            enable_multi_layer_eagle=True,
+        )
+        self.assertIn("multi_layer_eagle", self._run_unsupported_check(sa_ml))
+
+    def test_unsupported_algorithms_and_incompatible_features(self):
+        sa_dflash = self._fake_server_args(speculative_algorithm="DFLASH")
+        self.assertIn("EAGLE/EAGLE3/NGRAM", self._run_unsupported_check(sa_dflash))
+
+        sa_ngram = self._fake_server_args(speculative_algorithm="NGRAM")
+        self.assertIn("attention DP", self._run_unsupported_check(sa_ngram, attn_dp=True))
+
+        sa_tbo = self._fake_server_args(
+            speculative_algorithm="NGRAM", enable_two_batch_overlap=True
+        )
+        self.assertIn("two_batch_overlap", self._run_unsupported_check(sa_tbo))
+
+    def _run_ngram_resolution(self, sa):
+        from sglang.srt.arg_groups import speculative_hook
+
+        def _fake_declare(target, _source, **kwargs):
+            for k, v in kwargs.items():
+                setattr(target, k, v)
+
+        with (
+            patch.object(speculative_hook, "resolving_view", return_value=sa),
+            patch.object(speculative_hook, "resolved_view", return_value=sa),
+            patch.object(speculative_hook, "declare_resolution", side_effect=_fake_declare),
+            patch.object(speculative_hook, "attn_dp_enabled_of", return_value=False),
+            patch(
+                "sglang.srt.arg_groups.model_override_base.resolving_view",
+                return_value=sa,
+            ),
+        ):
+            speculative_hook._init_adaptive_speculative_params(sa)
+            speculative_hook._handle_ngram(sa)
+        return sa
+
+    def test_ngram_adaptive_default_and_draft_token_inference(self):
+        # Default config [0, 1, 3, 5, 7] -> median step 3, draft_tokens 4, topk 10.
+        sa = self._run_ngram_resolution(self._fake_server_args())
+        self.assertEqual(sa.speculative_num_steps, 3)
+        self.assertEqual(sa.speculative_num_draft_tokens, 4)
+        self.assertEqual(sa.speculative_eagle_topk, 10)
+
+        # Explicit --speculative-num-draft-tokens 8 infers steps=7.
+        sa8 = self._run_ngram_resolution(
+            self._fake_server_args(speculative_num_draft_tokens=8)
+        )
+        self.assertEqual(sa8.speculative_num_steps, 7)
+        self.assertEqual(sa8.speculative_num_draft_tokens, 8)
+        self.assertEqual(sa8.speculative_eagle_topk, 10)
+
+        # Explicit --speculative-num-steps 0 -> draft_tokens=1.
+        sa0 = self._run_ngram_resolution(
+            self._fake_server_args(speculative_num_steps=0)
+        )
+        self.assertEqual(sa0.speculative_num_steps, 0)
+        self.assertEqual(sa0.speculative_num_draft_tokens, 1)
+
+    def test_ngram_adaptive_custom_config_and_validation_errors(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
+            json.dump({"1": {"candidate_steps": [0, 3, 7, 15]}}, f)
+            f.flush()
+            sa = self._run_ngram_resolution(
+                self._fake_server_args(
+                    speculative_adaptive_config=f.name,
+                    speculative_num_draft_tokens=16,
+                )
+            )
+            self.assertEqual(sa.speculative_num_steps, 15)
+            self.assertEqual(sa.speculative_num_draft_tokens, 16)
+
+        # Invalid draft_token_num not in candidate_steps + 1.
+        with self.assertRaisesRegex(ValueError, "valid --speculative-num-draft-tokens"):
+            self._run_ngram_resolution(
+                self._fake_server_args(speculative_num_draft_tokens=16)
+            )
+
+        # Non-positive draft_token_num.
+        with self.assertRaisesRegex(ValueError, ">= 1"):
+            self._run_ngram_resolution(
+                self._fake_server_args(speculative_num_draft_tokens=0)
+            )
+
+        # Inconsistent steps and draft_token_num.
+        with self.assertRaisesRegex(ValueError, "speculative_num_steps \\+ 1"):
+            self._run_ngram_resolution(
+                self._fake_server_args(
+                    speculative_num_steps=3, speculative_num_draft_tokens=12
+                )
+            )
+
+    def test_ngram_adaptive_external_sam_budget_uses_max_tier(self):
+        # Default config has initial step=3 (draft=4) but max step=7 (max_draft=8).
+        # SAM budget=6 exceeds initial draft-1 (3) but fits max_draft-1 (7).
+        sa_ok = self._run_ngram_resolution(
+            self._fake_server_args(
+                speculative_ngram_external_corpus_path="/tmp/fake.jsonl",
+                speculative_ngram_external_sam_budget=6,
+            )
+        )
+        self.assertEqual(sa_ok.speculative_num_draft_tokens, 4)
+
+        with self.assertRaisesRegex(ValueError, "speculative_ngram_external_sam_budget"):
+            self._run_ngram_resolution(
+                self._fake_server_args(
+                    speculative_ngram_external_corpus_path="/tmp/fake.jsonl",
+                    speculative_ngram_external_sam_budget=8,
+                )
+            )
+
+    def test_lora_with_adaptive_ngram_is_rejected(self):
+        from sglang.srt.arg_groups import lora_hook
+
+        sa = self._fake_server_args(
+            speculative_algorithm="NGRAM",
+            speculative_adaptive=True,
+            enable_lora=True,
+        )
+        with patch.object(lora_hook, "resolving_view", return_value=sa):
+            with self.assertRaisesRegex(ValueError, "--speculative-adaptive"):
+                lora_hook.check_lora_speculative_compatibility(sa)
+
+    def test_ngram_decode_ahead_is_invariant_across_adaptive_steps(self):
+        from sglang.srt.mem_cache import allocation_sizing
+
+        for steps in (0, 1, 3, 7):
+            spec = SimpleNamespace(
+                speculative_algorithm="NGRAM",
+                speculative_num_steps=steps,
+                speculative_eagle_topk=10,
+                speculative_num_draft_tokens=steps + 1,
+            )
+            with (
+                patch.object(allocation_sizing, "get_spec", return_value=spec),
+                patch.object(
+                    allocation_sizing,
+                    "max_speculative_num_draft_tokens",
+                    return_value=8,
+                ),
+                patch.object(allocation_sizing, "get_alloc_page_size", return_value=1),
+            ):
+                # NGRAM has no draft KV: ahead must stay 2 * max_draft_tokens = 16
+                # regardless of active step or max_bfs_breadth=10.
+                self.assertEqual(allocation_sizing.get_decode_ahead(), 16)
 
 
 if __name__ == "__main__":

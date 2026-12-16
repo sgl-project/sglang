@@ -55,10 +55,10 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
 
     cfg = resolving_view(server_args)
 
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "NGRAM"):
         return (
             f"speculative_algorithm={cfg.speculative_algorithm} "
-            "(only EAGLE/EAGLE3 are supported)"
+            "(only EAGLE/EAGLE3/NGRAM are supported)"
         )
     platform_worker_cls = SpeculativeAlgorithm.from_string(
         cfg.speculative_algorithm
@@ -69,17 +69,24 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
             f"{platform_worker_cls.__name__} (only the built-in worker "
             "implements adaptive)"
         )
-    if cfg.speculative_eagle_topk is not None and cfg.speculative_eagle_topk != 1:
+    if (
+        cfg.speculative_algorithm in ("EAGLE", "EAGLE3")
+        and cfg.speculative_eagle_topk is not None
+        and cfg.speculative_eagle_topk != 1
+    ):
         return (
             f"speculative_eagle_topk={cfg.speculative_eagle_topk} "
-            "(only topk=1 is supported)"
+            "(only topk=1 is supported for EAGLE/EAGLE3)"
         )
     if attn_dp_enabled_of(resolved_view(server_args)):
         return (
             "attention DP is not supported "
             "(adaptive tier decisions are not synchronized across DP ranks)"
         )
-    if resolved_view(server_args).enable_multi_layer_eagle:
+    if (
+        cfg.speculative_algorithm in ("EAGLE", "EAGLE3")
+        and resolved_view(server_args).enable_multi_layer_eagle
+    ):
         return (
             "enable_multi_layer_eagle=True is not supported "
             "(MultiLayerEagleWorkerV2 does not implement adaptive)"
@@ -105,22 +112,40 @@ def _load_adaptive_config(
     else:
         cfg = DEFAULT_ADAPTIVE_CONFIG
 
+    if not isinstance(cfg, dict):
+        raise ValueError(
+            "speculative_adaptive_config must be a JSON object, "
+            f"got {type(cfg).__name__}"
+        )
+
     bs_entries: dict[int, dict] = {}
     for key, entry in cfg.items():
         if not key.isdigit():
             continue
 
+        bs_key = int(key)
+        if bs_key < 1:
+            raise ValueError(
+                f"BS key must be a positive integer string (>= '1'), got {key!r}"
+            )
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f"BS {key}: slot config must be a JSON object, "
+                f"got {type(entry).__name__}"
+            )
         steps = entry.get("candidate_steps")
         if (
             not isinstance(steps, list)
             or not steps
-            or not all(isinstance(s, int) and s >= 0 for s in steps)
+            or not all(
+                isinstance(s, int) and not isinstance(s, bool) and s >= 0 for s in steps
+            )
         ):
             raise ValueError(
                 f"BS {key}: candidate_steps must be a list of non-negative ints, "
                 f"got {steps!r}"
             )
-        bs_entries[int(key)] = entry
+        bs_entries[bs_key] = entry
 
     if not bs_entries:
         raise ValueError(
