@@ -109,6 +109,7 @@ class TestNPUMXFP8Fusion(CustomTestCase):
         # GemmaRMSNorm with SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM=1 must stay on plain path
         gemma = GemmaRMSNorm(64, eps=1e-6).to(torch.bfloat16)
         x_bf16 = torch.randn((4, 64), dtype=torch.bfloat16)
+        r_bf16 = torch.randn((4, 64), dtype=torch.bfloat16)
         with (
             patch.object(torch.ops, "npu", npu_ops, create=True),
             patch.object(
@@ -122,6 +123,115 @@ class TestNPUMXFP8Fusion(CustomTestCase):
         npu_ops.npu_rms_norm_dynamic_mx_quant.assert_not_called()
         mock_fwd.assert_called_once()
         self.assertIs(out_g, x_bf16)
+
+        # Global SGLANG_FORCE_FUSED_OP_BACKEND=torch must fall back to plain read
+        # for both RMSNorm and GemmaRMSNorm (with and without residual).
+        from sglang.kernels.fused_op import get_fused_op_backend, set_fused_op_backend
+        from sglang.kernels.spec import KernelBackend
+        from sglang.srt.layers.layernorm import RMSNorm
+
+        rms = RMSNorm(64, eps=1e-6).to(torch.bfloat16)
+        prev_forced = get_fused_op_backend()
+        set_fused_op_backend(KernelBackend.TORCH)
+        try:
+            with (
+                patch.object(torch.ops, "npu", npu_ops, create=True),
+                patch.object(
+                    gemma, "forward_native", wraps=gemma.forward_native
+                ) as mock_gemma_native,
+                patch.object(
+                    rms, "forward_native", wraps=rms.forward_native
+                ) as mock_rms_native,
+            ):
+                out_g_torch, res_g_torch = fn(gemma, x_bf16, r_bf16, None)
+                out_r_torch, res_r_torch = fn(rms, x_bf16, None, None)
+            npu_ops.npu_rms_norm_dynamic_mx_quant.assert_not_called()
+            npu_ops.npu_add_rms_norm_dynamic_mx_quant.assert_not_called()
+            mock_gemma_native.assert_called_once()
+            mock_rms_native.assert_called_once()
+            self.assertIsInstance(out_g_torch, torch.Tensor)
+            self.assertIsInstance(res_g_torch, torch.Tensor)
+            self.assertIsInstance(out_r_torch, torch.Tensor)
+            self.assertIs(res_r_torch, x_bf16)
+        finally:
+            set_fused_op_backend(prev_forced)
+
+        # Explicitly pinned forward_native norm must also stay on plain read
+        # (including while torch.compile swaps _forward_method).
+        gemma_pinned = GemmaRMSNorm(64, eps=1e-6).to(torch.bfloat16)
+        gemma_pinned._forward_method = gemma_pinned.forward_native
+        with (
+            patch.object(torch.ops, "npu", npu_ops, create=True),
+            patch.object(
+                gemma_pinned, "forward", return_value=(x_bf16, r_bf16)
+            ) as mock_pinned_fwd,
+        ):
+            out_p, res_p = fn(gemma_pinned, x_bf16, r_bf16, None)
+            gemma_pinned.enter_torch_compile(num_tokens=4)
+            try:
+                out_pc, res_pc = fn(gemma_pinned, x_bf16, r_bf16, None)
+            finally:
+                gemma_pinned.leave_torch_compile()
+        npu_ops.npu_add_rms_norm_dynamic_mx_quant.assert_not_called()
+        self.assertEqual(mock_pinned_fwd.call_count, 2)
+        self.assertIs(out_p, x_bf16)
+        self.assertIs(out_pc, x_bf16)
+        self.assertIs(res_p, r_bf16)
+        self.assertIs(res_pc, r_bf16)
+
+    def test_qwen3_5_online_mxfp8_declares_quantizing_ffn_readout(self):
+        from sglang.srt.layers.layer_boundary.residual.add_norm import (
+            NORM_QUANT_READOUT,
+            NORM_READOUT,
+            PLAIN_ADD,
+        )
+        from sglang.srt.models import qwen3_5
+
+        # Dense BF16 checkpoint with runtime online MXFP8 has quantization_config=None
+        # on the HF config; _qwen3_5_stage_facts must still declare NORM_QUANT_READOUT
+        # for FFN so quantized FFN reads do not hit NotImplementedError in NormReadout.
+        dense_online_cfg = SimpleNamespace(
+            model_type="qwen3_5_text",
+            hidden_size=128,
+            num_experts=None,
+            quantization_config=None,
+        )
+        with patch.object(
+            qwen3_5, "_npu_mxfp8_norm_quant_available", return_value=True
+        ):
+            attn_decl, ffn_decl = qwen3_5._qwen3_5_stage_facts(dense_online_cfg, 0)
+        self.assertIs(attn_decl.read, NORM_QUANT_READOUT)
+        self.assertIs(ffn_decl.read, NORM_QUANT_READOUT)
+
+        # Executing the declared readout with quant_format="npu_mxfp8" must succeed
+        # instead of raising NotImplementedError.
+        x = torch.randn((4, 128), dtype=torch.bfloat16)
+        r = torch.randn((4, 128), dtype=torch.bfloat16)
+        norm = SimpleNamespace(
+            weight=torch.ones(128, dtype=torch.bfloat16), variance_epsilon=1e-6
+        )
+        qx = torch.empty((4, 128), dtype=torch.float8_e4m3fn)
+        xs = torch.empty((4, 2, 2), dtype=torch.uint8)
+        npu_ops = MagicMock()
+        npu_ops.npu_add_rms_norm_dynamic_mx_quant.return_value = (qx, r, xs, None)
+        with patch.object(torch.ops, "npu", npu_ops, create=True):
+            out, res_out = ffn_decl.read.update_and_read(
+                PLAIN_ADD, x, r, norm, quant_format="npu_mxfp8"
+            )
+        self.assertEqual(out, (qx, xs))
+        self.assertIs(res_out, r)
+
+        # Belt-and-suspenders guard: plain NORM_READOUT boundaries report False.
+        self.assertTrue(
+            qwen3_5._boundary_supports_quant_read(
+                SimpleNamespace(declaration=SimpleNamespace(read=NORM_QUANT_READOUT))
+            )
+        )
+        self.assertFalse(
+            qwen3_5._boundary_supports_quant_read(
+                SimpleNamespace(declaration=SimpleNamespace(read=NORM_READOUT))
+            )
+        )
 
     def test_lora_wrapped_linear_disables_npu_mxfp8_readout(self):
         from sglang.srt.models import qwen3_5

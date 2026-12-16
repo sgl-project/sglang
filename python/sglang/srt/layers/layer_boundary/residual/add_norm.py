@@ -20,6 +20,8 @@ from typing import Optional
 
 import torch
 
+from sglang.kernels.fused_op import get_fused_op_backend
+from sglang.kernels.spec import KernelBackend
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.flashinfer_comm_fusion import (
@@ -266,13 +268,28 @@ def _update_and_read_residual_aiter_fp8_per_token(
     )
 
 
+def _norm_is_pinned_native(norm) -> bool:
+    norm_method = (
+        getattr(norm, "_original_forward_method", None)
+        if getattr(norm, "is_torch_compile", False)
+        else getattr(norm, "_forward_method", None)
+    )
+    native_method = getattr(norm, "forward_native", None)
+    return native_method is not None and norm_method == native_method
+
+
 def _update_and_read_residual_npu_mxfp8(
     norm, hidden_states, residual, post_residual_addition
 ):
     """Ascend 950 fused (add +) RMSNorm + dynamic MXFP8 quantization."""
-    if hidden_states.dtype != torch.bfloat16 or (
-        isinstance(norm, GemmaRMSNorm)
-        and envs.SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM.get()
+    if (
+        hidden_states.dtype != torch.bfloat16
+        or get_fused_op_backend() is KernelBackend.TORCH
+        or _norm_is_pinned_native(norm)
+        or (
+            isinstance(norm, GemmaRMSNorm)
+            and envs.SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM.get()
+        )
     ):
         return _update_and_read_residual_plain(
             norm, hidden_states, residual, post_residual_addition

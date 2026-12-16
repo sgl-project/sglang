@@ -279,7 +279,6 @@ def _qwen3_5_stage_facts(
         and hidden_size > 0
         and hidden_size % 64 == 0
         and _npu_mxfp8_norm_quant_available()
-        and getattr(config, "quantization_config", None) is not None
     )
     return (
         declare_attn(read=attn_read),
@@ -291,6 +290,13 @@ def _qwen3_5_stage_facts(
         if use_npu_mxfp8_read
         else declare_ffn(sparse=sparse, next_layer_sparse=sparse),
     )
+
+
+def _boundary_supports_quant_read(boundary) -> bool:
+    decl = getattr(boundary, "declaration", None)
+    if decl is None:
+        return True
+    return isinstance(getattr(decl, "read", None), NormQuantReadout)
 
 
 def _linear_uses_npu_mxfp8(linear: nn.Module) -> bool:
@@ -1275,6 +1281,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
             "npu_mxfp8"
             if self._ffn_npu_mxfp8
             and not hasattr(self.mlp.gate_up_proj, "base_layer")
+            and _boundary_supports_quant_read(self.ffn_boundary)
             and self.ffn_boundary.reads_quantized(forward_batch)
             else ""
         )
@@ -1725,6 +1732,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             if self._attn_npu_mxfp8
             and not hasattr(self.qkv_proj, "base_layer")
             and captured_last_layer_outputs is None
+            and _boundary_supports_quant_read(self.attn_boundary)
             and self.attn_boundary.reads_quantized(forward_batch)
             else ""
         )
@@ -1750,6 +1758,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             "npu_mxfp8"
             if self._ffn_npu_mxfp8
             and not hasattr(self.mlp.gate_up_proj, "base_layer")
+            and _boundary_supports_quant_read(self.ffn_boundary)
             and self.ffn_boundary.reads_quantized(forward_batch)
             else ""
         )
