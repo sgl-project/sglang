@@ -20,7 +20,7 @@ import math
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Union
 
 import msgspec
 from typing_extensions import Self
@@ -748,6 +748,7 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
     storage_staging_wait_s: Optional[float] = None
     _storage_prefetch_wait: Optional[PollTimer] = None
     _storage_staging_wait: Optional[PollTimer] = None
+    _prefill_admission_reasons: Optional[Set[str]] = None
 
     def to_output_time_stats(self) -> SchedulerOutputTimeStats:
         # Scheduler timestamps are recorded for every request, so the output
@@ -824,6 +825,23 @@ class SchedulerReqTimeStats(ReqTimeStatsBase):
         self.storage_staging_wait_s = None
         self._storage_prefetch_wait = None
         self._storage_staging_wait = None
+        self._prefill_admission_reasons = None
+
+    def record_admission_wait(self, reason: str, **counts: int) -> None:
+        """Emit a try_schedule event once per reason before the first forward pass."""
+        if self.forward_entry_time != 0.0 or not self.trace_ctx.tracing_enable:
+            return
+        if self._prefill_admission_reasons is None:
+            self._prefill_admission_reasons = set()
+        if reason in self._prefill_admission_reasons:
+            return
+        self._prefill_admission_reasons.add(reason)
+        self.trace_ctx.trace_event(
+            "try_schedule",
+            4,
+            convert_time_to_realtime_ns(time.perf_counter()),
+            {"reason": reason, **counts},
+        )
 
     def observe_storage_prefetch_ready(self, ready: bool):
         """Accumulate first blocked poll to the subsequent ready poll, per episode."""
