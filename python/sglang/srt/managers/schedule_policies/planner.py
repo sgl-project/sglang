@@ -245,9 +245,14 @@ class SchedulePlanner:
                 running_reqs=running_reqs,
             )
         elif isinstance(plan, QueueMatch):
-            temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, plan.leader_key
-            )
+            if plan.deduplicate:
+                temporary_deprioritized = self._compute_prefix_matches(
+                    waiting_queue, plan.leader_key
+                )
+            else:
+                for r in waiting_queue:
+                    self._match_for_ranking(r)
+                temporary_deprioritized = set()
             ranker.sort(
                 waiting_queue,
                 temporary_deprioritized,
@@ -391,7 +396,6 @@ class SchedulePlanner:
         leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
-        self._in_batch_prefix_tree.reset()
         # The waiting tree matches raw tokens, but the serving cache reuses whole pages.
         min_defer_prefix_len = ceil_align(
             IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD, self.tree_cache.page_size
@@ -403,8 +407,16 @@ class SchedulePlanner:
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
-            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+            if (
+                r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD
+                and len(prefix_ids) >= min_defer_prefix_len
+            ):
                 candidates.append((r, prefix_ids[:min_defer_prefix_len]))
+
+        if len(candidates) < 2:
+            return temporary_deprioritized
+
+        self._in_batch_prefix_tree.reset()
 
         if leader_key is not None:
             # The first of a shared-prefix group runs.
