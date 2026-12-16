@@ -100,7 +100,7 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
                 ring = get_draft_swa_ring_size(
                     self.sliding_window_size, draft_tokens, self.page_size
                 )
-                pages = (slots * ring + self.page_size + 1) // self.page_size
+                pages = pa_nd_num_pages(slots * ring, self.page_size)
                 dim, dtype = v4_layout.kv_info(
                     self.qk_nope_head_dim, self.qk_rope_head_dim
                 )
