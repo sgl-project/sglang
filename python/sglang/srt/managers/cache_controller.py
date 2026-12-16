@@ -569,6 +569,11 @@ class HiCacheController:
         for group in groups:
             torch.distributed.all_reduce(tensor, op=op, group=group)
 
+    @property
+    def next_prefetch_seq(self) -> int:
+        """Issue number of the next L3 lookup; a detach and attach keep it."""
+        return self._next_prefetch_seq
+
     def _start_storage_threads(self):
         """Start storage prefetch/backup threads and their queues.
 

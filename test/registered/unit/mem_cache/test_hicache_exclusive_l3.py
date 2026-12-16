@@ -530,7 +530,8 @@ class _Stage:
 
     def drain_all(self):
         """Tick until every lookup was drained (the settled ones included)."""
-        self.tick_until(lambda: not self.cache._settle._handles)
+        settle = self.cache._settle
+        self.tick_until(lambda: not settle._handles and not settle._settled)
 
     def assert_same_on_both_stages(self, value):
         values = [None, None]
@@ -679,12 +680,64 @@ def _pp_settle_without_exclusive_l3(stage):
     assert handle.rid not in stage.cache.storage_prefetch_retries._pending
 
 
+def _attach_file_backend(stage):
+    attached, message = stage.cache.attach_storage_backend(
+        "file",
+        storage_backend_extra_config_json=json.dumps({"prefetch_threshold": 2 * _PAGE}),
+    )
+    assert attached, message
+    assert stage.cc.query_ahead == (stage.rank == 0)
+
+
+def _pp_settle_after_reattach(stage):
+    """A detach turns settling off and an attach engages it again, the window
+    starting at the lookups issued before the detach: a miss after the attach
+    settles in the same tick on both stages, with no re-issue."""
+    cache, cc = stage.cache, stage.cc
+    before = stage.issue(_seq(50))
+    stage.admit([before])
+    stage.drain_all()
+    detached, message = cache.detach_storage_backend()
+    assert detached, message
+    assert cache._settle is None
+    _attach_file_backend(stage)
+    assert cache._settle.base == cc.next_prefetch_seq == 1, cache._settle.base
+    after = stage.issue(_seq(51))
+    stage.admit([after])
+    stage.drain_all()
+    stage.assert_same_on_both_stages(stage.settled)
+    assert [rid for _, rid in stage.settled] == [before.rid, after.rid], stage.settled
+    assert after.rid not in cache.storage_prefetch_retries._pending
+
+
+def _pp_settle_after_late_attach(stage):
+    """Launched with the flag and no storage backend: inactive, and an attach
+    engages it on every stage; a miss then settles in the same tick on both
+    stages, with no re-issue."""
+    cache = stage.cache
+    assert cache._settle is None
+    assert any(
+        "set but inactive" in line and "attaching a backend engages it" in line
+        for line in stage.lines
+    ), stage.lines
+    _attach_file_backend(stage)
+    assert cache._settle.base == 0, cache._settle.base
+    handle = stage.issue(_seq(50))
+    stage.admit([handle])
+    stage.drain_all()
+    stage.assert_same_on_both_stages(stage.settled)
+    assert [rid for _, rid in stage.settled] == [handle.rid], stage.settled
+    assert handle.rid not in cache.storage_prefetch_retries._pending
+
+
 _PP_SETTLE_SCENARIOS = (
     (_pp_flag_off, {}),
     (_pp_mixed_lookups, {"settle": True}),
     (_pp_window_overflow, {"settle": True}),
     (_pp_settled_handle_requery, {"settle": True}),
     (_pp_settle_without_exclusive_l3, {"settle": True, "exclusive": False}),
+    (_pp_settle_after_reattach, {"settle": True}),
+    (_pp_settle_after_late_attach, {"settle": True, "storage_backend": None}),
 )
 
 

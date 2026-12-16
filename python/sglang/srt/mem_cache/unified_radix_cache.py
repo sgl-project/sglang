@@ -856,10 +856,11 @@ class UnifiedRadixCache(BasePrefixCache):
             logger.warning(
                 "--enable-hicache-l3-settle-miss-at-pp0: set but inactive "
                 "(needs a storage backend with --hicache-host-memory-mode cache "
-                "and pipeline parallelism)"
+                "and pipeline parallelism; attaching a backend engages it)"
             )
             return
-        self._settle = SettleWindow()
+        # A runtime attach starts the window at the lookups issued so far.
+        self._settle = SettleWindow(base=cc.next_prefetch_seq)
         self._settle_reports = (
             self.tp_world_size == 1
             or torch.distributed.get_rank(group=self.tp_group) == 0
@@ -878,7 +879,10 @@ class UnifiedRadixCache(BasePrefixCache):
             return
         self._settle = None
         self.cache_controller.keeps_local_hits = False
-        logger.warning("HiCache L3 miss settling at PP0 off: storage detached.")
+        logger.warning(
+            "HiCache L3 miss settling at PP0 off: storage detached; attaching "
+            "a backend engages it again."
+        )
 
     def _exclusive_l3_inactive_reason(self) -> Optional[str]:
         if not (self.is_write_back and self.host_memory_mode == "cache"):
@@ -5202,6 +5206,13 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         if ok and get_memory().enable_hicache_exclusive_l3:
             self._resync_exclusive_l3()
+        if (
+            ok
+            and self._settle is None
+            and get_memory().enable_hicache_l3_settle_miss_at_pp0
+        ):
+            # The attach restarted the storage threads, PP0's query-ahead included.
+            self._init_l3_settle()
         return ok, message
 
     def detach_storage_backend(self) -> tuple[bool, str]:

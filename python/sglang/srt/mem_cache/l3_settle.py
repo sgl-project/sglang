@@ -71,10 +71,10 @@ class SettleWindow:
     It also holds this rank's lookups by issue number until their drain.
     """
 
-    def __init__(self, *, width: int = SETTLE_WINDOW):
+    def __init__(self, *, width: int = SETTLE_WINDOW, base: int = 0):
         self.width = width
         # Issue number of the first lookup without a relayed verdict.
-        self.base = 0
+        self.base = base
         self.counts = SettleCounts()
         self._reported = msgspec.structs.astuple(self.counts)
         self._reported_at = float("-inf")
