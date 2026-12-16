@@ -3,7 +3,7 @@
 set -eu
 source "$(dirname "$0")/env.sh"
 if [[ ${AFD_FULL_GRAPH:-0} == 1 ]]; then
-    export AFD_TRANSPORT=camp2p AFD_DECODE_GRAPH=1 AFD_FFN_GRAPH=1
+    export AFD_TRANSPORT=${AFD_TRANSPORT:-camp2p} AFD_DECODE_GRAPH=1 AFD_FFN_GRAPH=1
     export AFD_CHUNK_SIZE=${AFD_CHUNK_SIZE:-1024} AFD_CAM_TOKENS=${AFD_CAM_TOKENS:-512}
 elif [[ ${AFD_TRANSPORT:-async} == camp2p ]]; then
     export AFD_FFN_GRAPH=${AFD_FFN_GRAPH:-0}

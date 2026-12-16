@@ -18,7 +18,7 @@ by tensor address.  Capture therefore allocates one capacity-sized metadata
 object per token bucket and replay refreshes its contents in place.  Nothing
 in this module may replace a tensor object after capture.
 
-The default admits one request. CAMP2P can capture a separate attention
+The default admits one request. TP1 AFD can capture a separate attention
 variant for each request count, without padding the request axis.
 """
 
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 # Default for a backend capturing only one graph per token bucket.
 MAX_PREFILL_GRAPH_REQS = 1
 # Each additional request count captures another graph per token bucket.
-MAX_CAMP2P_PREFILL_GRAPH_REQS = 8
+MAX_AFD_PREFILL_GRAPH_REQS = 8
 
 
 def compress_capacity(num_tokens: int, ratio: int, max_reqs: int) -> int:

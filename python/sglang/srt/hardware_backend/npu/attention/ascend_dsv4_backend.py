@@ -23,7 +23,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     ForwardMetadata,
 )
 from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
-    MAX_CAMP2P_PREFILL_GRAPH_REQS,
+    MAX_AFD_PREFILL_GRAPH_REQS,
     MAX_PREFILL_GRAPH_REQS,
     Dsv4PrefillGraphMetadata,
 )
@@ -2999,15 +2999,15 @@ class DeepseekV4AscendAttnBackend(
         if self.use_captured_forward_metadata_for_breakable_cuda_graph:
             self.prefill_cuda_graph_max_batch_size = MAX_PREFILL_GRAPH_REQS
             afd_config = get_disagg().afd_config
-            if afd_config is not None:
+            if afd_config is not None and get_parallel().tp_size == 1:
                 from sglang.srt.hardware_backend.npu.afd.config import AFDConfig
 
-                if AFDConfig.parse(afd_config).transport == "camp2p":
+                if not AFDConfig.parse(afd_config).draft_layers:
                     # Each supported request count gets its own attention
                     # graph. Larger batches retain the eager path.
                     self.prefill_cuda_graph_max_batch_size = min(
                         get_schedule().prefill_max_requests or 1,
-                        MAX_CAMP2P_PREFILL_GRAPH_REQS,
+                        MAX_AFD_PREFILL_GRAPH_REQS,
                     )
                     self.prefill_cuda_graph_exact_batch_size = True
             logger.info(

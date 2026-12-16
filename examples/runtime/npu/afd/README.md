@@ -104,7 +104,7 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require layered Async CAM graphs. |
 | `AFD_FUSED_ACTIVATION` | 0 | Opt in to the A3 Triton clipped SwiGLU and per-token requantization for W8A8. |
 | `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. |
-| `AFD_FULL_GRAPH` | 0 | V4 TP1 CAMP2P preset for single-segment prefill, decode and FFN graph replay. |
+| `AFD_FULL_GRAPH` | 0 | V4 TP1 prefill, decode and FFN graphs. Defaults to CAMP2P. Set `AFD_TRANSPORT=async` for Async CAM. |
 | `AFD_PREFILL_MAX_REQUESTS` | 1 | Prefill requests per batch with `AFD_FULL_GRAPH=1`. Up to eight requests can replay together. |
 | `AFD_V41` | 0 | Use the text-only V4.1 Flash W4A8 configuration below. |
 | `AFD_DBO` | 0 | TP1 two-batch overlap without speculation. V4 Async CAM, V4 CAMP2P with FFN graphs and BF16 V2 also support decode graphs. |
@@ -200,7 +200,7 @@ For V4 graphs on A3, use TP1 and set the following in **all three shells** befor
 the shared FFN example above. Use the same options in both shells for mixed mode.
 
 ```bash
-export AFD_FULL_GRAPH=1 AFD_V4_ROUTE_ON_FFN=1
+export AFD_FULL_GRAPH=1 AFD_TRANSPORT=camp2p AFD_V4_ROUTE_ON_FFN=1
 export AFD_FUSED_ACTIVATION=1 AFD_HCCL_BUFFSIZE=512  # Flash W8A8
 ```
 
@@ -211,7 +211,8 @@ sqrtsoftplus gate as NPU attention, adding bias only to select experts.
 Attention still loads the gate parameters, skips their computation, and
 applies the routed scale once. Set `AFD_V4_ROUTE_ON_FFN=0` to keep routing on A.
 
-The preset enables CAMP2P, decode and FFN graphs, defaults to 1024 prefill
+The preset defaults to CAMP2P. It enables prefill, decode and FFN graphs,
+defaults to 1024 prefill
 tokens per chunk and 512 rows per CAM transaction, and passes
 `--prefill-max-requests 1` by default. Decode concurrency is independent.
 For short prompts, try `AFD_PREFILL_MAX_REQUESTS=4` on prefill. Each token
@@ -224,13 +225,25 @@ padding the request axis. Check for one segment and zero eager breaks per
 variant. Batches above eight requests or the largest token bucket run eagerly.
 Compare throughput and generated answers with the default on your workload.
 
-Use TP1, static EP, no speculation and `AFD_SUBMIT_BATCH_SIZE=1`.
+Use TP1, static EP and no speculation. CAMP2P requires `AFD_SUBMIT_BATCH_SIZE=1`.
 For P/D, enable DBO only on the decode worker. For mixed mode, leave
 DBO off when using the prefill graph.
 For eager prefill with graph decode and graph FFN, use
 `AFD_TRANSPORT=camp2p AFD_DECODE_GRAPH=1 AFD_FFN_GRAPH=1` without the preset.
 
-F captures the first complete sequence for each ordered list of source,
+For Async CAM keep routing on attention. The following settings work
+with a mixed V4 Flash W8A8 worker and a separate FFN service. Use the
+same configuration in both shells. Check the prefill logs for batches
+of one and two requests with `npu graph: True`. The FFN worker replays
+one transaction at a time and can submit several before synchronizing.
+
+```bash
+export AFD_FULL_GRAPH=1 AFD_TRANSPORT=async AFD_V4_ROUTE_ON_FFN=0
+export AFD_CHUNK_SIZE=512 AFD_CAM_TOKENS=512 AFD_PREFILL_MAX_REQUESTS=2
+export AFD_SUBMIT_BATCH_SIZE=8 AFD_FUSED_ACTIVATION=1 AFD_HCCL_BUFFSIZE=512
+```
+
+For CAMP2P, F captures the first complete sequence for each ordered list of source,
 row count and layer, then replays it with fresh A2E inputs. A 43-layer,
 1024-token bucket split at 512 has 86 transactions. The host orders the
 sequences outside the graph. Single eager headers and new sequences after
