@@ -71,6 +71,17 @@ import { benchmarks } from "/src/snippets/configs/meituan-longcat/longcat-2.0-be
   The B300 single-node recipe was validated end-to-end with CUDA graph capture enabled. H200, B200, and H20 are shown as 2-node recipes because LongCat-2.0-FP8 needs 16 ranks for those GPU memory profiles.
 </Note>
 
+### Ascend NPU MoE backend
+
+To use Ascend Ops with LongCat-2.0, replace `--moe-a2a-backend deepep` and any `--deepep-mode` setting in your NPU launch command with these flags.
+
+```bash
+--moe-a2a-backend ascend_ops \
+--moe-ascend-ops-config '{"prefill":"alltoallv","decode":"low_latency"}'
+```
+
+Prefill uses AllToAllV. Decode uses the `torch_npu` MC2 dispatch and combine operators with copy experts for LongCat's identity routes. End-to-end NPU validation is pending.
+
 ## Playground
 
 The Playground is where you experiment with **SGLang features beyond the verified matrix**. The Deploy panel above only emits combinations the SGLang team has signed off on; the Playground lets you turn on additional knobs on top of whichever cell the Deploy panel is currently showing.
