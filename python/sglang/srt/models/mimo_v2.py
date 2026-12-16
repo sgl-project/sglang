@@ -197,8 +197,7 @@ def _get_ckpt_qkv_shard_sizes(config, layer_name, ckpt_tp):
             return None
         layer_id = int(m.group(1))
 
-        pattern = getattr(config, "hybrid_layer_pattern", None)
-        is_swa = pattern is not None and pattern[layer_id] == 1
+        is_swa = config.hybrid_layer_pattern[layer_id] == 1
 
     if is_swa:
         nh = config.swa_num_attention_heads
