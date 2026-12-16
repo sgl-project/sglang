@@ -396,7 +396,7 @@ def _best_snippet(result: dict[str, Any]) -> str:
     highlights = result.get("highlights") or []
     if highlights:
         return "\n".join(str(h) for h in highlights if h)
-    for field_name in ("snippet", "summary", "text"):
+    for field_name in ("summary", "text"):
         value = result.get(field_name)
         if value:
             return str(value)
