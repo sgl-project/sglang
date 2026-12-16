@@ -20,11 +20,16 @@ This file uses multiple processes to handle requests and tokenization, reducing 
 """
 
 import asyncio
+import hashlib
+import hmac
 import logging
+import mmap
 import multiprocessing as multiprocessing
 import os
 import pickle
+import secrets
 import signal
+import struct
 import sys
 import threading
 import traceback
@@ -720,35 +725,94 @@ def get_main_process_id() -> int:
     return multiprocessing.current_process()._parent_pid
 
 
-def write_to_shared_memory(obj, name: str) -> shared_memory.SharedMemory:
-    """Write data to shared memory"""
-    serialized = pickle.dumps(obj)
-    size = len(serialized)
+# Launch args travel as pickle because ServerArgs carries resolution state
+# a JSON round trip wouldn't keep. A per-launch secret therefore does both
+# jobs a predictable segment name can't: it derives a name other engines
+# (including same-pid containers sharing /dev/shm) won't collide with, and
+# it authenticates the bytes before any worker unpickles them. The secret
+# reaches workers through the environment they inherit from the main
+# process. Segment layout: payload length, HMAC-SHA256, payload.
+_ARGS_LENGTH = struct.Struct("!Q")
+_ARGS_TAG_SIZE = hashlib.sha256().digest_size
+
+
+def _multi_tokenizer_args_name(main_pid: int, secret: bytes) -> str:
+    suffix = hmac.new(secret, b"segment name", hashlib.sha256).hexdigest()[:12]
+    # sgl_shm_<kind>_<pid>_<rand>, so stale_shm_cleanup still reclaims it.
+    # Kept short because macOS caps POSIX shared-memory names at 31 chars;
+    # the HMAC, not the suffix, is what authenticates the contents.
+    return f"sgl_shm_t_{main_pid}_{suffix}"
+
+
+def _multi_tokenizer_args_secret(main_pid: int) -> bytes:
+    value = envs.SGLANG_MULTI_TOKENIZER_ARGS_SECRET.get()
+    if not value:
+        raise RuntimeError(
+            "SGLANG_MULTI_TOKENIZER_ARGS_SECRET is not set; tokenizer workers "
+            "must be spawned by the engine's main process, which sets it"
+        )
+    pid, separator, encoded = value.partition(":")
     try:
-        # Try to open existing shared memory
-        shm = shared_memory.SharedMemory(name=name)
-        # If size is insufficient, close and recreate
-        if shm.size < size:
+        secret = bytes.fromhex(encoded)
+        matches = bool(separator) and int(pid) == main_pid
+    except ValueError:
+        matches, secret = False, b""
+    if not matches or len(secret) != 32:
+        raise RuntimeError(
+            f"SGLANG_MULTI_TOKENIZER_ARGS_SECRET does not belong to main "
+            f"process {main_pid}"
+        )
+    return secret
+
+
+def _read_untracked_shared_memory(name: str) -> bytes:
+    # The main process owns unlinking. Python <3.13 registers even read-only
+    # SharedMemory opens with resource_tracker (so exiting workers unlink the
+    # segment, and unregistering in-process drops the creator's entry).
+    if sys.version_info >= (3, 13) or os.name == "nt":
+        kwargs = {"track": False} if sys.version_info >= (3, 13) else {}
+        shm = shared_memory.SharedMemory(name=name, **kwargs)
+        try:
+            return bytes(shm.buf)
+        finally:
             shm.close()
-            shm.unlink()
-            shm = shared_memory.SharedMemory(create=True, size=size, name=name)
-    except FileNotFoundError:
-        # If not present, create new shared memory
-        shm = shared_memory.SharedMemory(create=True, size=size, name=name)
-
-    shm.buf[:size] = serialized
-    return shm
-
-
-def read_from_shared_memory(name: str) -> Any:
-    """Read data from shared memory"""
+    fd = shared_memory._posixshmem.shm_open(f"/{name.lstrip('/')}", os.O_RDONLY)
     try:
-        shm = shared_memory.SharedMemory(name=name)
-        data = pickle.loads(bytes(shm.buf))
-        shm.close()
-        return data
+        size = os.fstat(fd).st_size
+        if size == 0:
+            return b""
+        with mmap.mmap(fd, size, access=mmap.ACCESS_READ) as buf:
+            return bytes(buf)
+    finally:
+        os.close(fd)
+
+
+def read_from_shared_memory(main_pid: int) -> Any:
+    """Read and authenticate the launch args main process ``main_pid`` wrote."""
+    secret = _multi_tokenizer_args_secret(main_pid)
+    name = _multi_tokenizer_args_name(main_pid, secret)
+    try:
+        data = _read_untracked_shared_memory(name)
     except FileNotFoundError:
-        raise FileNotFoundError(f"Shared memory {name} not found")
+        raise FileNotFoundError(f"Shared memory {name} not found") from None
+
+    header_size = _ARGS_LENGTH.size + _ARGS_TAG_SIZE
+    if len(data) < header_size:
+        raise RuntimeError("Multi-tokenizer launch args are truncated")
+    (size,) = _ARGS_LENGTH.unpack(data[: _ARGS_LENGTH.size])
+    if size > len(data) - header_size:
+        raise RuntimeError("Multi-tokenizer launch args have the wrong length")
+    tag = data[_ARGS_LENGTH.size : header_size]
+    payload = data[header_size : header_size + size]
+    expected = hmac.new(
+        secret, data[: _ARGS_LENGTH.size] + payload, hashlib.sha256
+    ).digest()
+    if not hmac.compare_digest(tag, expected):
+        raise RuntimeError(
+            "Multi-tokenizer launch args failed authentication; refusing to "
+            "unpickle them"
+        )
+    return pickle.loads(payload)
 
 
 def write_data_for_multi_tokenizer(
@@ -756,13 +820,24 @@ def write_data_for_multi_tokenizer(
     server_args: ServerArgs,
     scheduler_info: Dict,
 ):
-    """Write args information to share memory for multi-tokenizer"""
-    # get main process ID
+    """Write authenticated launch args to shared memory for multi-tokenizer."""
     main_pid = get_main_process_id()
     current_pid = os.getpid()
     logger.info(f"main process ID: {main_pid}, current process ID: {current_pid}")
-    args = (port_args, server_args, scheduler_info)
-    args_shm = write_to_shared_memory(args, f"multi_tokenizer_args_{current_pid}")
-    args_shm.close()
-
+    secret = secrets.token_bytes(32)
+    payload = pickle.dumps((port_args, server_args, scheduler_info))
+    length = _ARGS_LENGTH.pack(len(payload))
+    tag = hmac.new(secret, length + payload, hashlib.sha256).digest()
+    data = length + tag + payload
+    args_shm = shared_memory.SharedMemory(
+        create=True,
+        size=len(data),
+        name=_multi_tokenizer_args_name(current_pid, secret),
+    )
+    try:
+        args_shm.buf[: len(data)] = data
+    finally:
+        args_shm.close()
+    # Only publish the secret once the segment workers will look for exists.
+    envs.SGLANG_MULTI_TOKENIZER_ARGS_SECRET.set(f"{current_pid}:{secret.hex()}")
     return args_shm
