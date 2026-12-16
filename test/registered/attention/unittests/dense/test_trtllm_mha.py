@@ -33,8 +33,8 @@ from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=16, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=23, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=33, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-large")
 
 
 @unittest.skipIf(
@@ -515,7 +515,7 @@ class TestTRTLLMMHADecodeGroupHoist(CustomTestCase):
         backend = types.SimpleNamespace(
             q_data_type=torch.bfloat16,
             workspace_buffer=None,
-            max_context_len=4096,
+            max_kv_len=4096,
             _multi_ctas_kv_counter_buffer=None,
             decode_seq_len_splits=4,
             decode_split_hoist=hoist,

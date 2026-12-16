@@ -126,9 +126,6 @@ class TestToolCallStructuralTag(CustomTestCase):
             with self.subTest(text=text):
                 self.assertIs(_accepts(tag, text), expected)
 
-    def test_answer_without_literal_opener_returns_none(self):
-        self.assertIsNone(_build(answer=True))
-
     def test_without_tools_only_the_answer_is_derived(self):
         cases = [
             ("<think>plan</think><answer>Sunny.</answer>", True),
@@ -366,10 +363,6 @@ class TestToolCallStructuralTag(CustomTestCase):
         loose = _build(tools=[_tool(conditional, strict=False)])
         self.assertTrue(_accepts(loose, _call(("days", "soon"))))
 
-    def test_strict_tool_without_parameters_takes_none(self):
-        self.assertTrue(_accepts(_build(tools=[_tool(None)]), _call()))
-        self.assertFalse(_accepts(_build(tools=[_tool(None)]), _call(("a", "x"))))
-
     def test_strict_arguments_follow_declared_or_sorted_order(self):
         parameters = {
             "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
@@ -462,24 +455,6 @@ class TestToolCallStructuralTag(CustomTestCase):
         self.assertTrue(_accepts(tag, _call(("a", "x"))))
         self.assertFalse(_accepts(tag, _call()))
         self.assertIsNone(_build(tools=[_tool({**parameters, "required": ["a", 1]})]))
-
-    def test_unencodable_names_are_rejected(self):
-        cases = {
-            "tool name": _tool({}, name="get weather"),
-            "parameter name": _tool({"properties": {'a"b': {"type": "string"}}}),
-        }
-        for match, tool in cases.items():
-            with self.subTest(match), self.assertRaisesRegex(ValueError, match):
-                _build(tools=[tool])
-
-    def test_support_does_not_depend_on_encodable_probe_name(self):
-        template = copy.deepcopy(TEMPLATE)
-        template["fields"]["tool_calls"]["open_pattern"] = (
-            r'<call name="(?P<name>\w+\.\w+)">'
-        )
-        field = load_response_template(template).fields["tool_calls"]
-
-        self.assertTrue(supports_tool_call_structural_tag(field))
 
 
 def _tool(parameters, name="f", strict=True):

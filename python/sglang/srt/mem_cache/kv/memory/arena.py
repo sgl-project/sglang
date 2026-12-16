@@ -16,18 +16,21 @@ lies past it.
 from __future__ import annotations
 
 import logging
-from typing import Dict, Sequence, Tuple
+from contextlib import nullcontext
+from typing import Dict, Optional, Sequence, Tuple
 
 import msgspec
 import torch
 
 from sglang.kernels.ops.kvcache.copy_pages import copy_pages
-from sglang.kernels.ops.kvcache.zero_pages import zero_pages
+from sglang.kernels.ops.kvcache.zero_pages import bind_zero_pages, zero_pages
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.plan import KVStoragePlan
 from sglang.srt.mem_cache.kv_vmm_backing import KvVmmBufferOwner
 from sglang.srt.mem_cache.memory_pool import KvBufferDesc
+from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
+from sglang.srt.utils import is_cuda
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 logger = logging.getLogger(__name__)
@@ -44,10 +47,17 @@ class ArenaBand(msgspec.Struct, frozen=True, kw_only=True):
     grow_direction: str  # "up" | "down" | "float"
     # Units handed out zeroed, for layouts whose readers load whole pages.
     zero_on_handout: bool
+    # Copies of a request's tokens take their whole units.
+    copies_whole_units: bool = False
 
     @property
     def unit_bytes(self) -> int:
         return self.entry_bytes * self.unit_entries
+
+
+def _whole_units(band: ArenaBand, total_bytes: int) -> int:
+    """The entries of ``band``'s whole units in ``total_bytes``."""
+    return total_bytes // band.unit_bytes * band.unit_entries
 
 
 def plan_bands(plan: KVStoragePlan) -> Tuple[ArenaBand, ...]:
@@ -59,9 +69,15 @@ def plan_bands(plan: KVStoragePlan) -> Tuple[ArenaBand, ...]:
             unit_entries=s.unit,
             grow_direction=s.spec.grow_direction,
             zero_on_handout=s.spec.zero_units_on_handout,
+            copies_whole_units=s.spec.copies_whole_units,
         )
         for s in plan.sub_pools
     )
+
+
+def poison(raw: torch.Tensor) -> None:
+    """Fill bytes with the SGLANG_DEBUG_POISON_POOL pattern (bf16 NaNs)."""
+    raw.view(torch.int16).fill_(0x7FC1)
 
 
 class KVArena:
@@ -95,7 +111,7 @@ class KVArena:
         self.backed_after_capture = backed_after_capture
         self._sink = sink_bytes
         self._vmm_owner = None
-        self.page_parts = {}
+        self.custom_mem_pool = None
 
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
@@ -131,7 +147,23 @@ class KVArena:
                 self._vmm_owner.ensure_prefix(self._sink)
                 self.accessible_bytes = self._sink
             else:
-                self.raw = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+                # Mooncake MNNVL peer writes require cuMemCreate fabric allocations.
+                enable_custom_mem_pool, custom_mem_pool, _ = (
+                    maybe_init_custom_mem_pool(device=device)
+                    if is_cuda()
+                    else (False, None, None)
+                )
+                with (
+                    torch.cuda.use_mem_pool(custom_mem_pool)
+                    if enable_custom_mem_pool
+                    else nullcontext()
+                ):
+                    self.raw = torch.empty(
+                        total_bytes, dtype=torch.uint8, device=device
+                    )
+                self.custom_mem_pool = (
+                    custom_mem_pool if enable_custom_mem_pool else None
+                )
                 self.accessible_bytes = total_bytes
         self._initialize(self.raw[: self.accessible_bytes])
 
@@ -150,7 +182,7 @@ class KVArena:
                     f"{first_entry}. Increase total_bytes."
                 )
             self._extent[band.name] = num_entries
-            self._num_entries[band.name] = num_entries
+            self._num_entries[band.name] = _whole_units(band, total_bytes)
             self._first_entry[band.name] = first_entry
 
         logger.info(
@@ -178,7 +210,7 @@ class KVArena:
         if envs.SGLANG_DEBUG_POISON_POOL.get():
             # Debug: bf16-NaN-fill so NaN-unsafe reads of never-written bytes
             # fail deterministically.
-            raw.view(torch.int16).fill_(0x7FC1)
+            poison(raw)
             raw[: self._sink].zero_()
             logger.warning(
                 "[unified-memory-pool] POISONED: backed arena bytes filled with "
@@ -193,8 +225,15 @@ class KVArena:
         return self._by_name[name]
 
     def num_entries(self, name: str) -> int:
-        """The band's entries in the backed bytes (entry 0 included)."""
+        """The band's entries in the whole units of the backed bytes (entry 0
+        included): a trailing partial unit holds no allocatable page, so
+        neither the allocator nor any capacity counts it."""
         return self._num_entries[name]
+
+    @property
+    def sink_bytes(self) -> int:
+        """The leading bytes every band keeps as its sink."""
+        return self._sink
 
     def first_entry(self, name: str) -> int:
         """The band's first entry past the sink."""
@@ -223,8 +262,6 @@ class KVArena:
             self._extent[name] // band.unit_entries,
             band.unit_bytes,
         )
-        if name in self.page_parts:
-            self.page_parts[name].copy_rows(dst, src)
 
     def zero_units(self, name: str, units: torch.Tensor) -> None:
         """Zero whole units (physical unit ids) of one band."""
@@ -235,8 +272,33 @@ class KVArena:
             self._extent[name] // band.unit_entries,
             band.unit_bytes,
         )
-        if name in self.page_parts:
-            self.page_parts[name].reset_rows(units)
+
+    def bind_zero_units(
+        self,
+        name: str,
+        virtual_units: torch.Tensor,
+        v2p: torch.Tensor,
+        p2v: torch.Tensor,
+        *,
+        start: Optional[int] = None,
+        units: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Bind ``virtual_units`` to physical units of one band in its tables
+        ``v2p``/``p2v`` and zero those units as `zero_units` does, the bind
+        and the zeroing in one launch. The physical units are ``units``, or the
+        ascending run from ``start``; returns them."""
+        band = self._by_name[name]
+        units = bind_zero_pages(
+            self.raw,
+            virtual_units,
+            v2p,
+            p2v,
+            num_pages=self._extent[name] // band.unit_entries,
+            page_bytes=band.unit_bytes,
+            start_page=start,
+            pages=units,
+        )
+        return units
 
     # -- backing --
 
@@ -263,5 +325,5 @@ class KVArena:
         self.total_bytes = total_bytes
         self.accessible_bytes = total_bytes
         self._num_entries = {
-            band.name: total_bytes // band.entry_bytes for band in self.bands
+            band.name: _whole_units(band, total_bytes) for band in self.bands
         }

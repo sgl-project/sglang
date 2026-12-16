@@ -1,8 +1,13 @@
 """Layer-normalization kernels."""
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import _register_op, register_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
+    CUDA_SM10X,
+    CUDA_SM12X,
+    CUDA_SM90_ONLY,
+    CUDA_SM100_PLUS,
+    HIP_ONLY,
     CapabilityRequirement,
     KernelBackend,
     KernelSpec,
@@ -17,13 +22,7 @@ _PHASE25_KERNELS = [
     ("hy4_ihc", "fused_hy4_ihc_post", "triton"),
 ]
 for _mod, _fn, _bk in _PHASE25_KERNELS:
-    register_kernel(
-        KernelSpec(
-            op=f"layernorm.{_fn}",
-            backend=KernelBackend(_bk),
-            target=f"sglang.kernels.ops.layernorm.{_mod}:{_fn}",
-        )
-    )
+    _register_op(f"layernorm.{_fn}", KernelBackend(_bk), module=_mod)
 del _mod, _fn, _bk
 
 # Fused hyper-connection combine / norm kernels for small speculative batches.
@@ -34,66 +33,50 @@ _HC_NORM_KERNELS = [
     ("rmsnorm_mxfp8", "rmsnorm_mxfp8"),
 ]
 for _mod, _fn in _HC_NORM_KERNELS:
-    register_kernel(
-        KernelSpec(
-            op=f"layernorm.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.layernorm.{_mod}:{_fn}",
-        )
-    )
+    _register_op(f"layernorm.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
 for _fn in ("fused_dual_residual_rmsnorm", "fused_rmsnorm"):
-    register_kernel(
-        KernelSpec(
-            op=f"layernorm.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.layernorm.fused_rmsnorm:{_fn}",
-        )
-    )
+    _register_op(f"layernorm.{_fn}", KernelBackend.TRITON, module="fused_rmsnorm")
 del _fn
 
 
 # Public entry points inventoried by logical operator group (RFC #29630).
 # The rmsnorm family: one JIT template for plain / fused residual-add / fp8 per-tensor quant.
 for _fn in ("rmsnorm", "fused_add_rmsnorm", "rmsnorm_quant", "fused_add_rmsnorm_quant"):
-    register_kernel(
-        KernelSpec(
-            op=f"layernorm.{_fn}",
-            backend=KernelBackend.JIT,
-            target=f"sglang.kernels.ops.layernorm.norm:{_fn}",
-            capabilities=CUDA_ONLY,
-        )
+    _register_op(
+        f"layernorm.{_fn}", KernelBackend.JIT, module="norm", capabilities=CUDA_ONLY
     )
 del _fn
 
-register_kernel(
-    KernelSpec(
-        op="layernorm.grouped_gemma_rmsnorm",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.layernorm.grouped_gemma_rmsnorm:grouped_gemma_rmsnorm",
-        capabilities=CUDA_ONLY,
-    )
+_register_op(
+    "layernorm.grouped_gemma_rmsnorm", KernelBackend.JIT, capabilities=CUDA_ONLY
+)
+_register_op(
+    "layernorm.rmsnorm_fanout",
+    KernelBackend.CUTE_DSL,
+    capabilities=CUDA_SM10X,
 )
 
+# One dispatcher: the generic two-launch kernels, the SM90 single-pass kernels
+# (hy4_ihc_single_pass) with single_pass=True, and the thread-block-cluster kernel
+# (hy4_ihc_cluster) for small token counts with cluster=True.
+_register_op("layernorm.hy4_ihc_post_pre_norm", KernelBackend.TRITON, module="hy4_ihc")
 register_kernel(
     KernelSpec(
-        op="layernorm.rmsnorm_fanout",
-        backend=KernelBackend.CUTE_DSL,
-        target="sglang.kernels.ops.layernorm.rmsnorm_fanout:rmsnorm_fanout",
+        op="layernorm.hy4_ihc_post_pre_norm",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.layernorm.hy4_ihc_cluster:hy4_ihc_cluster",
         capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 9))}
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 3))}
         ),
     )
 )
 
-register_kernel(
-    KernelSpec(
-        op="layernorm.mhc_post_combine_norm_decode",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.layernorm.mhc_post_combine_norm_decode:mhc_post_combine_norm_decode",
-        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
-    )
+_register_op(
+    "layernorm.mhc_post_combine_norm_decode",
+    KernelBackend.JIT,
+    capabilities=CUDA_SM100_PLUS,
 )
 
 # Muse Spark and Beam fused norms. The per-layer ops are inventoried through
@@ -132,13 +115,40 @@ for _op, _target, _backends in (
         )
 del _op, _target, _backends, _bk
 
-register_kernel(
-    KernelSpec(
-        op="layernorm.fused_kda_output_quant",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.layernorm.fused_kda_output_quant:fused_kda_output_quant",
-        capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
-        ),
+# gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
+for _op, _target in (
+    (
+        "layernorm.tlx_norm_residual_norm",
+        "sglang.kernels.ops.layernorm.tlx:norm_residual_norm",
+    ),
+    ("layernorm.tlx_rmsnorm", "sglang.kernels.ops.layernorm.tlx_rmsnorm:rmsnorm"),
+):
+    register_kernel(
+        KernelSpec(
+            op=_op,
+            backend=KernelBackend.TLX,
+            target=_target,
+            capabilities=HIP_ONLY,
+        )
     )
+del _op, _target
+
+_register_op(
+    "layernorm.fused_kda_output_quant",
+    KernelBackend.TRITON,
+    capabilities=CUDA_SM90_ONLY,
 )
+for _fn in (
+    "attn_res_norm_bf16",
+    "loop_pre_attn_rmsnorm",
+    "loop_pre_mlp_rmsnorm",
+):
+    register_kernel(
+        KernelSpec(
+            op=f"layernorm.inkling2_{_fn}_sm120",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.layernorm.inkling2_norm_ctrl_sm120:{_fn}",
+            capabilities=CUDA_SM12X,
+        )
+    )
+del _fn

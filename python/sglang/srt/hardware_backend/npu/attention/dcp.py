@@ -75,6 +75,11 @@ def gather_mla_dsa_q_npu(q_nope, q_rope, *, fuse_layout, is_target_verify):
     return all_gather_q_for_mla_decode(q_nope, q_rope, fuse_layout=fuse_layout)
 
 
+def _dcp_stats_to_lse(softmax_max, softmax_sum):
+    lse = softmax_max.float() + torch.log(softmax_sum.float())
+    return lse.permute(1, 0, 2).reshape(lse.shape[1], lse.shape[0] * lse.shape[2])
+
+
 def _merge_padded_dcp_output(output, lse, group):
     # SFA statistics cover real rows, while DP may pad the outer output tensor.
     padded_rows, real_rows = output.shape[0], lse.shape[0]
@@ -150,10 +155,7 @@ def forward_mla_attention_npu(
                 and attn_output.shape[0] > 0
             )
             if not fuse_stats:
-                lse = softmax_max.float() + torch.log(softmax_sum.float())
-                lse = lse.permute(1, 0, 2).reshape(
-                    lse.shape[1], lse.shape[0] * lse.shape[2]
-                )
+                lse = _dcp_stats_to_lse(softmax_max, softmax_sum)
                 attn_output = _merge_padded_dcp_output(attn_output, lse, group)
                 return attn_output.view(-1, module.num_local_heads, module.kv_lora_rank)
             lse_or_max = softmax_max.permute(1, 0, 2).reshape(attn_output.shape[:2])

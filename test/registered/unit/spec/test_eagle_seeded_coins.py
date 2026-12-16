@@ -18,10 +18,11 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.speculative.eagle_utils import _seeded_verify_coins, _verify_coins
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 DRAFT_TOKEN_NUM = 4
 
@@ -29,7 +30,7 @@ DRAFT_TOKEN_NUM = 4
 def _coins(seeds, seq_lens):
     device = "cuda"
     return _seeded_verify_coins(
-        sampling_seed=torch.tensor(seeds, device=device, dtype=torch.int64),
+        sampling_seeds=torch.tensor(seeds, device=device, dtype=torch.int64),
         seq_lens=torch.tensor(seq_lens, device=device, dtype=torch.int64),
         draft_token_num=DRAFT_TOKEN_NUM,
         device=device,
@@ -90,7 +91,7 @@ class TestSeededVerifyCoins(CustomTestCase):
     def test_unseeded_requests_keep_torch_rand(self):
         device = "cuda"
         kwargs = dict(
-            sampling_info=SimpleNamespace(sampling_seed=None),
+            sampling_info=SimpleNamespace(sampling_seeds=None),
             seq_lens=torch.tensor([3, 4, 5], device=device, dtype=torch.int64),
             draft_token_num=DRAFT_TOKEN_NUM,
             candidates=torch.zeros(
@@ -117,7 +118,7 @@ class TestSeededVerifyCoins(CustomTestCase):
         seeds = torch.tensor([12345, 67890], device=device, dtype=torch.int64)
         seq_lens = torch.tensor([7, 9], device=device, dtype=torch.int64)
         coins, final = _verify_coins(
-            sampling_info=SimpleNamespace(sampling_seed=seeds),
+            sampling_info=SimpleNamespace(sampling_seeds=seeds),
             seq_lens=seq_lens,
             draft_token_num=DRAFT_TOKEN_NUM,
             candidates=torch.zeros(
@@ -126,7 +127,7 @@ class TestSeededVerifyCoins(CustomTestCase):
             device=device,
         )
         expected_coins, expected_final = _seeded_verify_coins(
-            sampling_seed=seeds,
+            sampling_seeds=seeds,
             seq_lens=seq_lens,
             draft_token_num=DRAFT_TOKEN_NUM,
             device=device,

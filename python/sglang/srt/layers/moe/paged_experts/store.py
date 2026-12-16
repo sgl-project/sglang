@@ -4,6 +4,7 @@ fill it."""
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import ctypes
 import functools
 import logging
@@ -13,7 +14,17 @@ import os
 import sys
 import threading
 import weakref
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import (
+    AbstractSet,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import torch
 
@@ -57,6 +68,27 @@ def _unregister(data_ptr: int) -> None:
         logger.warning("Paged experts: cudaHostUnregister failed (error %d)", rc)
 
 
+def pinned_host(shape, dtype: torch.dtype) -> torch.Tensor:
+    """Page-locked host memory for the current accelerator: exact-size registered shared
+    memory (``_pin_until_freed``) on CUDA and ROCm; elsewhere the host allocator sglang's
+    host KV pools use for that device (``ALLOC_MEMORY_FUNCS``)."""
+    device = accelerator_type()
+    if device in ("cuda", "hip"):
+        return _pin_until_freed(shape, dtype)
+    from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
+
+    return ALLOC_MEMORY_FUNCS[device](
+        dims=tuple(shape), dtype=dtype, device="cpu", pin_memory=True, allocator=None
+    )
+
+
+def accelerator_type() -> str:
+    """The current accelerator's device type (cuda, also on ROCm; npu, xpu, ...)."""
+    accelerator = getattr(torch, "accelerator", None)
+    current = accelerator.current_accelerator() if accelerator is not None else None
+    return current.type if current is not None else "cuda"
+
+
 RowsLike = Dict[str, Tuple[Tuple[int, ...], torch.dtype]]
 
 
@@ -85,7 +117,17 @@ class HostExpertStore:
     def _alloc(self, shape, dtype: torch.dtype) -> torch.Tensor:
         if math.prod(shape) == 0:
             return torch.empty(shape, dtype=dtype, device="cpu")
-        return _pin_until_freed(shape, dtype)
+        return pinned_host(shape, dtype)
+
+    @contextlib.contextmanager
+    def host_planned(self):
+        """Around the planning and the waves of a host-planned step."""
+        yield
+
+    def in_host_rows(self) -> AbstractSet[int]:
+        """The experts in host rows, for a store that reads the others from disk (inside
+        ``host_planned``); empty for a store that holds every expert."""
+        return frozenset()
 
     def page_in(self, layer, loads: Sequence[Tuple[int, int]]) -> None:
         """Copy each ``(expert, slot)`` pair's expert, of every paged tensor, into its slot."""
@@ -121,12 +163,28 @@ class HostExpertStore:
             for v in (hosts, gpus, sizes)
         ]
 
-    def gather(self, src: torch.Tensor, dst: torch.Tensor, count: torch.Tensor) -> None:
+    def bind(self, layer, device_planned: bool) -> None:
+        """Prepare the transfers once the layer's tensors are final; with
+        ``device_planned``, steps are also decided on the GPU (``gather``)."""
+        if device_planned:
+            self.bind_device_gather(layer)
+
+    def gather(
+        self,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        count: torch.Tensor,
+        blocks: int = 256,
+    ) -> None:
         """Copy expert ``src[i]`` into GPU slot ``dst[i]`` for ``i < count[0]``, with every
-        index read on the GPU (a device-planned step): capturable in a CUDA graph."""
+        index read on the GPU (a device-planned step): capturable in a CUDA graph. ``blocks``:
+        the copy's grid (narrow beside compute)."""
         from sglang.kernels.ops.moe.paged_experts import paged_experts_gather
 
-        paged_experts_gather(*self._gather_args, src, dst, count)
+        paged_experts_gather(*self._gather_args, src, dst, count, blocks=blocks)
+
+    def resolve_pending(self) -> None:
+        """Finish what the last ``gather`` left to the host."""
 
 
 class ExpertLoads:

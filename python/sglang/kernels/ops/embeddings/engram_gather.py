@@ -7,9 +7,17 @@ output is bf16 computed as fp32(row) * 2**(exp - 127) then rounded once, which i
 the arithmetic of the torch lookup it replaces.
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
+
+from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_from_byte,
+    fp8_loads_from_bytes,
+)
 
 # e8m0 has no zero: the exponent byte 0 encodes 2**-127.
 _E8M0_ZERO = 2.0**-127
@@ -26,6 +34,7 @@ def _dequant_rows(
     BLK: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
+    FP8_FROM_BYTES: tl.constexpr,
 ):
     # Dequantized fp32 values at columns `offs` of table rows `row`, whose payload
     # and e8m0 scales start at byte addresses `w_base` and `s_base`. MXFP4 rows
@@ -43,6 +52,14 @@ def _dequant_rows(
         bits = tl.where(m >= 2, (m + 252) << 22, m * (252 << 22))
         # Set the sign bit: before Triton 3.8, -x is 0 - x, which turns -0 into +0.
         vals = (bits | ((nib & 0x8) << 28)).to(tl.float32, bitcast=True)
+    elif FP8_FROM_BYTES:
+        vals = e4m3_from_byte(
+            tl.load(
+                w_base.to(tl.pointer_type(tl.uint8)) + row * DIM + offs,
+                mask=mask,
+                other=0,
+            )
+        )
     else:
         vals = tl.load(
             w_base.to(tl.pointer_type(tl.float8e4nv)) + row * DIM + offs,
@@ -71,6 +88,58 @@ def unpack_mxfp4_rows(packed: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
+def _engram_gather(
+    w_ptr,
+    s_ptr,
+    ids_ptr,
+    dst_ptr,
+    out_ptr,
+    row_lo,
+    row_hi,
+    n,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    ROWS: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    HAS_DST: tl.constexpr,
+    MXFP4: tl.constexpr,
+    FP8_FROM_BYTES: tl.constexpr,
+):
+    # The body of both gather kernels below. ROWS rows per program, so the
+    # dependent loads of a row (id, payload, scales) overlap with those of the
+    # program's other rows.
+    row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    valid = row < n
+    idx = tl.load(ids_ptr + row, mask=valid, other=0).to(tl.int64)
+    dst = tl.load(dst_ptr + row, mask=valid, other=0).to(tl.int64) if HAS_DST else row
+    # The table holds rows [row_lo, row_hi); an id outside it is not read and
+    # comes out as zeros, which is what the sharded all-reduce sums.
+    owned = valid & (idx >= row_lo) & (idx < row_hi)
+    local = tl.where(owned, idx - row_lo, 0)
+    offs = tl.arange(0, DIM)
+    vals = _dequant_rows(
+        w_ptr.to(tl.int64),
+        s_ptr.to(tl.int64),
+        local[:, None],
+        offs[None, :],
+        owned[:, None],
+        DIM,
+        BLK,
+        E8M0_ZERO,
+        MXFP4,
+        FP8_FROM_BYTES,
+    )
+    out = tl.where(owned[:, None], vals, 0.0)
+    tl.store(
+        out_ptr + dst[:, None] * DIM + offs[None, :],
+        out.to(tl.bfloat16),
+        mask=valid[:, None],
+    )
+
+
+# Two kernels with the same arguments, so the native fp8 launch binds exactly
+# what it did before the byte path existed: no extra argument or constexpr.
+@triton.jit
 def _engram_gather_kernel(
     w_ptr,
     s_ptr,
@@ -79,33 +148,83 @@ def _engram_gather_kernel(
     out_ptr,
     row_lo,
     row_hi,
+    n,
     DIM: tl.constexpr,
     BLK: tl.constexpr,
+    ROWS: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     HAS_DST: tl.constexpr,
     MXFP4: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    idx = tl.load(ids_ptr + row).to(tl.int64)
-    dst = tl.load(dst_ptr + row).to(tl.int64) if HAS_DST else row
-    # The table holds rows [row_lo, row_hi); an id outside it is not read and
-    # comes out as zeros, which is what the sharded all-reduce sums.
-    owned = (idx >= row_lo) & (idx < row_hi)
-    local = tl.where(owned, idx - row_lo, 0)
-    offs = tl.arange(0, DIM)
-    vals = _dequant_rows(
-        w_ptr.to(tl.int64),
-        s_ptr.to(tl.int64),
-        local,
-        offs,
-        owned,
+    _engram_gather(
+        w_ptr,
+        s_ptr,
+        ids_ptr,
+        dst_ptr,
+        out_ptr,
+        row_lo,
+        row_hi,
+        n,
         DIM,
         BLK,
+        ROWS,
         E8M0_ZERO,
+        HAS_DST,
         MXFP4,
+        False,
     )
-    out = tl.where(owned, vals, 0.0)
-    tl.store(out_ptr + dst * DIM + offs, out.to(tl.bfloat16))
+
+
+@triton.jit
+def _engram_gather_bytes_kernel(
+    w_ptr,
+    s_ptr,
+    ids_ptr,
+    dst_ptr,
+    out_ptr,
+    row_lo,
+    row_hi,
+    n,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    ROWS: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    HAS_DST: tl.constexpr,
+    MXFP4: tl.constexpr,
+):
+    # GPUs without FP8 types (before SM89): e4m3 rows are decoded from bytes.
+    _engram_gather(
+        w_ptr,
+        s_ptr,
+        ids_ptr,
+        dst_ptr,
+        out_ptr,
+        row_lo,
+        row_hi,
+        n,
+        DIM,
+        BLK,
+        ROWS,
+        E8M0_ZERO,
+        HAS_DST,
+        MXFP4,
+        True,
+    )
+
+
+@functools.cache
+def _gather_kernel() -> triton.JITFunction:
+    """The local gather's kernel, picked once: bytes before SM89."""
+    if fp8_loads_from_bytes():
+        return _engram_gather_bytes_kernel
+    return _engram_gather_kernel
+
+
+def _gather_rows_per_program() -> int:
+    """Rows per program of the local gather: 16 on SM103 and SM107, where one row
+    per program is bound by its chain of dependent loads; 1 on GPUs not measured."""
+    cuda = current_arch().cuda
+    return 16 if cuda is not None and cuda.capability in ((10, 3), (10, 7)) else 1
 
 
 def engram_gather(
@@ -144,7 +263,8 @@ def engram_gather(
         dst = None
         if sort_ids:
             ids, dst = torch.sort(ids)
-        _engram_gather_kernel[(n,)](
+        rows = _gather_rows_per_program()
+        _gather_kernel()[(triton.cdiv(n, rows),)](
             weight_ptr,
             scale_ptr,
             ids,
@@ -152,8 +272,10 @@ def engram_gather(
             out,
             row_lo,
             row_hi,
+            n,
             DIM=dim,
             BLK=block_size,
+            ROWS=rows,
             E8M0_ZERO=_E8M0_ZERO,
             HAS_DST=dst is not None,
             MXFP4=mxfp4,

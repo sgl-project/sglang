@@ -13,19 +13,21 @@ use axum::{
 };
 use futures::StreamExt;
 use sglang_processor::ChatFormatterOptions;
+use sglang_processor::openai::OPENAI_MAX_N;
 use std::sync::Arc;
 
-mod chat;
+pub(crate) mod chat;
 mod completions;
 mod lowered;
 mod models;
-mod pd_routing;
+pub(crate) mod pd_routing;
+pub(crate) mod score;
 mod template;
 mod tokenize;
-mod tools;
+pub(crate) mod tools;
 
 pub(super) use lowered::OpenAiChat;
-pub(super) use template::{ChatFormatter, ChatTemplateKwargs};
+pub(crate) use template::{ChatFormatter, ChatTemplateKwargs};
 
 use super::app::AppState;
 use crate::api_server::core::{CoreError, CoreEvent, CoreOutput, ReceivedAs};
@@ -33,6 +35,9 @@ use crate::api_server::handlers::CoreCall;
 use crate::message::config::ServerArgs;
 use crate::message::request::GenerateRequest;
 use crate::utils::response::error_response;
+use sglang_processor::dynamo_protocols::types::CreateChatCompletionRequest;
+
+use crate::message::request::RenderedChat;
 
 const MAX_OPENAI_CHOICES: usize = 4096;
 
@@ -42,7 +47,19 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .merge(models::routes())
         .merge(completions::routes())
         .merge(chat::routes())
+        .merge(score::routes())
         .merge(tokenize::routes())
+}
+
+/// Render `request`'s messages with the served chat template, for the other
+/// chat-shaped frontends (Ollama) that share the OpenAI adapter's formatter.
+pub(crate) fn render_chat_prompt(
+    formatter: &ChatFormatter,
+    request: &CreateChatCompletionRequest,
+    defaults: &ChatTemplateKwargs,
+) -> Result<RenderedChat, String> {
+    let body = serde_json::to_value(request).map_err(|error| error.to_string())?;
+    template::render_chat(formatter, body, request, defaults).map_err(|error| error.to_string())
 }
 
 /// Resolve the chat formatter, or `None` to disable the OpenAI chat-completions
@@ -50,7 +67,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 /// encodes); the formatter needs at most `tokenizer_config.json` — a built-in
 /// `--chat-template` name or a model-path-inferred legacy template resolve
 /// without it, so its absence must not disable chat.
-pub(super) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatter> {
+pub(crate) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatter> {
     // Chat needs the tokenizer pool behind it: under `skip_tokenizer_init`
     // there is none (text cannot be submitted), so chat is disabled.
     if server_args.skip_tokenizer_init || server_args.tokenizer_path.is_empty() {
@@ -89,12 +106,12 @@ fn unix_seconds() -> u64 {
         .unwrap_or(0)
 }
 
-fn unix_seconds_u32() -> u32 {
+pub(crate) fn unix_seconds_u32() -> u32 {
     u32::try_from(unix_seconds()).unwrap_or(u32::MAX)
 }
 
 /// The OpenAI error payload.
-pub(super) fn error_payload(code: StatusCode, message: impl Into<String>) -> serde_json::Value {
+pub(crate) fn error_payload(code: StatusCode, message: impl Into<String>) -> serde_json::Value {
     let message = message.into();
     let error_type = if code == StatusCode::UNAUTHORIZED {
         "AuthenticationError"
@@ -116,14 +133,14 @@ pub(super) fn error_payload(code: StatusCode, message: impl Into<String>) -> ser
 
 /// Form an OpenAI error response: unary → `code` plus the JSON `body`,
 /// streaming → 200 with one SSE error frame + `[DONE]`.
-pub(super) fn openai_error(code: StatusCode, message: impl Into<String>, stream: bool) -> Response {
+pub(crate) fn openai_error(code: StatusCode, message: impl Into<String>, stream: bool) -> Response {
     error_response(code, error_payload(code, message), stream)
 }
 
 /// Drain one submitted request to its terminal output, fold frames, and map
 /// semantic failures / truncation to `(status, message)` for the OpenAI error
 /// shape. The call owns cancellation and disarms itself.
-async fn collect_output(mut call: CoreCall) -> Result<CoreOutput, (StatusCode, String)> {
+pub(super) async fn collect_output(mut call: CoreCall) -> Result<CoreOutput, (StatusCode, String)> {
     let mut accumulated = CoreOutput::default();
     let output = loop {
         match call.recv().await {
@@ -148,7 +165,8 @@ async fn collect_output(mut call: CoreCall) -> Result<CoreOutput, (StatusCode, S
 }
 
 /// A JSON request body as `Json` extracts it (the same rejections), with its
-/// bytes when the request log logs OpenAI requests as the client sent them.
+/// bytes once read: [`n_error`] reads them, and the request log logs OpenAI
+/// requests as the client sent them.
 pub(super) struct LoggedJson<T> {
     pub(super) body: Result<Json<T>, JsonRejection>,
     pub(super) raw: Option<Bytes>,
@@ -162,7 +180,7 @@ impl<T: serde::de::DeserializeOwned> FromRequest<Arc<AppState>> for LoggedJson<T
         state: &Arc<AppState>,
     ) -> Result<Self, Self::Rejection> {
         // `Json` refuses a body that is not JSON before reading it.
-        if !state.core.logs_openai_requests() || !json_content_type(request.headers()) {
+        if !json_content_type(request.headers()) {
             let body = Json::from_request(request, state).await;
             return Ok(Self { body, raw: None });
         }
@@ -177,8 +195,8 @@ impl<T: serde::de::DeserializeOwned> FromRequest<Arc<AppState>> for LoggedJson<T
         };
         let body = Json::from_bytes(&raw);
         Ok(Self {
-            raw: body.is_ok().then_some(raw),
             body,
+            raw: Some(raw),
         })
     }
 }
@@ -240,16 +258,16 @@ fn indexed_decode_stream(
     .boxed()
 }
 
-/// Content-part keys that carry media; images first.
+/// Content-part keys that carry media: images, video, then audio and files.
 const MEDIA_KEYS: [&str; 5] = ["image_url", "video_url", "input_audio", "audio_url", "file"];
 
-fn contains_media(value: &serde_json::Value) -> bool {
+pub(crate) fn contains_media(value: &serde_json::Value) -> bool {
     contains_any_key(value, &MEDIA_KEYS)
 }
 
-/// Media the multimodal pipeline does not take yet: anything but images.
-fn contains_non_image_media(value: &serde_json::Value) -> bool {
-    contains_any_key(value, &MEDIA_KEYS[1..])
+/// Media the multimodal pipeline does not take yet: audio and files.
+fn contains_audio_or_file(value: &serde_json::Value) -> bool {
+    contains_any_key(value, &MEDIA_KEYS[2..])
 }
 
 fn contains_any_key(value: &serde_json::Value, keys: &[&str]) -> bool {
@@ -282,5 +300,69 @@ fn model_error(model: &str, served_model_name: &str) -> Option<String> {
     })
 }
 
+/// Python's request-model refusal of `n` outside `[1, OPENAI_MAX_N]`, or `null`.
+/// Reads raw JSON because `u8` cannot hold every value; long integers decode as `f64`, as in orjson.
+fn n_error(body: &[u8]) -> Option<String> {
+    // Skipped strings are not checked for UTF-8, so check the whole body.
+    let body = std::str::from_utf8(body).ok()?;
+    let BodyN(n) = serde_json::from_str(body).ok()?;
+    let n = n?.get();
+    if n == "null" {
+        return Some("n must be an integer".to_owned());
+    }
+    // serde_json reads a long integer as `f64` and fails past its range.
+    let n = serde_json::from_str::<f64>(n).ok()?;
+    if n.fract() != 0.0 {
+        None
+    } else if n < 1.0 {
+        Some("n must be at least 1".to_owned())
+    } else if n > OPENAI_MAX_N as f64 {
+        Some(format!("n must be at most {OPENAI_MAX_N}"))
+    } else {
+        None
+    }
+}
+
+/// A JSON object's last `n` member, as orjson keeps it, as its JSON text;
+/// the other members are skipped. `BodyRank` in `dp_relay.rs` is the same
+/// visitor over `routed_dp_rank`.
+struct BodyN<'a>(Option<&'a serde_json::value::RawValue>);
+
+impl<'de> serde::Deserialize<'de> for BodyN<'de> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members;
+        impl<'de> serde::de::Visitor<'de> for Members {
+            type Value = BodyN<'de>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<BodyN<'de>, A::Error> {
+                let mut n = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "n" {
+                        n = Some(map.next_value()?);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(BodyN(n))
+            }
+        }
+        deserializer.deserialize_map(Members)
+    }
+}
+
+/// Python's `validate_n`, which runs once the request is logged: `n` within
+/// `SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ`, which a negative `cap` disables.
+fn batch_n_error(n: u64, cap: i64) -> Option<String> {
+    let exceeds = u64::try_from(cap).is_ok_and(|cap| n > cap);
+    exceeds.then(|| format!("n must be an integer in [1, {cap}], got {n}."))
+}
+
 #[cfg(test)]
-mod test_utils;
+pub(crate) mod test_utils;
