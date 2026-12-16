@@ -221,26 +221,27 @@ use uTLX's TDM API names, explicit AMD LDS allocation layouts, and a standalone
 dense wrapper with the original shape/schedule selection.
 
 The ROCm Dockerfile builds this configuration with Triton 3.9.0 and uTLX
-`035dafa07009`, temporarily cherry-picking
+`c3bfc0538e64`, which includes the merged
 [triton-ext #220](https://github.com/triton-lang/triton-ext/pull/220),
 [#221](https://github.com/triton-lang/triton-ext/pull/221), and
 [#222](https://github.com/triton-lang/triton-ext/pull/222). These fix descriptor
 construction, update result types, and descriptor/LDS layout consistency.
-The kernel uses standard descriptor APIs and does not disable the descriptor
-pass or add frontend compatibility patches. Once the fixes land, advance
-`UTLX_COMMIT` and remove `UTLX_CHERRY_PICK_COMMITS`.
+No uTLX cherry-picks are needed. The kernel uses standard descriptor APIs
+and does not disable the descriptor pass or add frontend compatibility patches.
 
-Build from the `docker/` directory, using this PR's Git revision as `SGL_BRANCH`:
+Build from the repository root, using this PR's Git revision as `SGL_BRANCH`.
+Pin AITER to the measured revision when reproducing the reported comparison:
 
 ```bash
-docker build -f rocm.Dockerfile \
+docker build -f docker/rocm.Dockerfile \
   --build-arg GPU_ARCH=gfx1250-rocm1010 --build-arg BUILD_UTLX=1 \
   --build-arg SGL_REPO=https://github.com/suryajasper/sglang.git \
   --build-arg SGL_BRANCH=gfx1250-tlx-mm-integration \
+  --build-arg AITER_COMMIT=6114346367b0c467cb70c9580fa1d4194321c962 \
   -t sglang-flux2-utlx .
 ```
 
-`UTLX_COMMIT` and `UTLX_CHERRY_PICK_COMMITS` pin the tested extension sources;
+`UTLX_COMMIT` pins the extension sources, identical to the tested combination;
 the image builds the plugin against its own configured Triton. The image also
 sets `HIP_FORCE_DEV_KERNARG=1`. The combined configuration passes the ten-shape
 GEMM suite and real-input checks through full-model FLUX.2 inference.
