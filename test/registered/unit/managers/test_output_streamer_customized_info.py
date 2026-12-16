@@ -109,7 +109,7 @@ class _FakeReq(FakeReq):
         self.cached_tokens_storage = 0
         self.retraction_count = 0
         self.request_stats_retraction_count = None
-        self.time_stats = None
+        self.time_stats = SchedulerReqTimeStats()
         self.return_hidden_states = False
         self.return_routed_experts = False
         self.return_indexer_topk = False
@@ -553,19 +553,33 @@ class TestOutputStreamerRequestStats(unittest.TestCase):
         observability.start()
         self.addCleanup(observability.stop)
 
-    def test_request_stats_carry_time_stats_only_with_metrics_on(self):
+    def test_time_stats_sent_only_on_rows_that_consume_them(self):
+        """With metrics on, every stats row carries the timing snapshot,
+        as the tokenizer merges it into each row's meta_info. With metrics
+        off, only the finished row carries it: the tokenizer merges the
+        timings only there, so the first row and the first row after each
+        retraction omit a snapshot it would skip. Embedding rows never
+        carry time stats."""
         timed = SchedulerReqTimeStats(enable_metrics=True)
         timed.queue_duration_s = 0.25
+        untimed = SchedulerReqTimeStats()
+        untimed.queue_duration_s = 0.25
 
-        def time_stats(enable_metrics, req_time_stats):
-            self._set_metrics(enable_metrics)
-            req = _FakeReq("r", [1])
+        def time_stats(req_time_stats, finished=False, is_generation=True):
+            req = _FakeReq("r", [1], finished=finished)
             req.time_stats = req_time_stats
-            return _streamer([]).build_request_stats(req).time_stats
+            return (
+                _streamer([], is_generation=is_generation)
+                .build_request_stats(req)
+                .time_stats
+            )
 
-        self.assertEqual(time_stats(True, timed), timed.to_output_time_stats())
-        self.assertIsNone(time_stats(True, SchedulerReqTimeStats()))
-        self.assertIsNone(time_stats(False, timed))
+        self.assertEqual(time_stats(timed), timed.to_output_time_stats())
+        self.assertIsNone(time_stats(untimed))
+        self.assertEqual(
+            time_stats(untimed, finished=True), untimed.to_output_time_stats()
+        )
+        self.assertIsNone(time_stats(timed, finished=True, is_generation=False))
 
     def test_request_stats_go_out_on_first_output_retraction_and_finish(self):
         """A request's stats go out with its first output, with the first
@@ -589,6 +603,7 @@ class TestOutputStreamerRequestStats(unittest.TestCase):
             (first.prompt_tokens, first.cached_tokens, first.retraction_count),
             (3, 2, 0),
         )
+        self.assertIsNotNone(first.time_stats)
         self.assertIsNone(output())
 
         req.reset_for_retract()
@@ -807,15 +822,16 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
     def test_rust_frames_carry_finished_requests_stats(self):
         """A finished request's frame carries the `meta_info` keys Python's
         TokenizerManager derives from scheduler state, in its order: the
-        retraction count, the scheduler's timings with metrics on (realtime
-        stamps), and the speculative stats with speculative decoding; a
-        running request's carries none. None of the keys is one the api.v1
-        schema writes."""
+        retraction count, the scheduler's timings (realtime stamps, with or
+        without metrics on), and the speculative stats with speculative
+        decoding; a running request's carries none. None of the keys is one
+        the api.v1 schema writes."""
         with patch(
             "sglang.srt.observability.req_time_stats.global_diff_realtime_monotonic",
             1_760_000_000.0,
         ):
             stats = self._stats_sent(metrics=True, speculative=True)
+            stats_no_metrics = self._stats_sent(metrics=False, speculative=False)
         expected = {
             "num_retractions": 2,
             "storage_prefetch_wait": 0.5,
@@ -835,8 +851,16 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
         self.assertFalse(set(stats[1]) & set(GenerateMetaInfo.__struct_fields__))
 
         self.assertEqual(
-            self._stats_sent(metrics=False, speculative=False),
-            {1: {"num_retractions": 2}},
+            stats_no_metrics,
+            {
+                1: {
+                    "num_retractions": 2,
+                    "storage_prefetch_wait": 0.5,
+                    "forward_entry_time": 1_760_000_100.25,
+                    "prefill_finished_time": 1_760_000_100.75,
+                    "queue_time": 0.125,
+                }
+            },
         )
 
 
