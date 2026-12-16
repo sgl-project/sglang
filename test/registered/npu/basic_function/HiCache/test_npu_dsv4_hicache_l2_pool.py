@@ -9,6 +9,7 @@ import torch
 from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+from sglang.srt.mem_cache.memory_pool_host import DeepSeekV4PagedHostPool
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -16,6 +17,32 @@ register_npu_ci(est_time=10, suite="extra-b-test-1-npu-a3")
 
 
 class TestDSV4PoolAssembly(CustomTestCase):
+    def test_fused_index_host_view_copies_one_full_page_row(self):
+        # Two index pages of 64 slots form one FULL transfer item.
+        width = 2 * 64 * 68
+        for layout in ("layer_first", "page_first"):
+            with self.subTest(layout=layout):
+                raw = torch.zeros(3, 2, width, dtype=torch.uint8)
+                host = DeepSeekV4PagedHostPool.__new__(DeepSeekV4PagedHostPool)
+                host.layout = layout
+                host.num_host_pages = 3
+                host.kv_buffer = (
+                    raw.transpose(0, 1).contiguous() if layout == "layer_first" else raw
+                )
+                host.device_buffers = [
+                    torch.zeros(3, width, dtype=torch.uint8) for _ in range(2)
+                ]
+                host.device_buffers[1][2].fill_(17)
+                src = host._ascend_device_page_view(1)
+                dst = host._host_page_view(1)
+                self.assertEqual(src.shape, (3, 1, 1, width))
+                if layout == "layer_first":
+                    dst[0, 1].copy_(src[2])
+                else:
+                    dst[1, 0].copy_(src[2])
+                self.assertTrue((host.kv_buffer[1, 1] == 17).all())
+                self.assertEqual(host.kv_buffer.count_nonzero().item(), width)
+
     def test_npu_indexer_registers_k_and_scale_as_separate_host_pools(self):
         k_buffer = [torch.empty((2, 32, 1, 4), dtype=torch.int8)]
         scale_buffer = [torch.empty((2, 32, 1, 1), dtype=torch.float16)]
