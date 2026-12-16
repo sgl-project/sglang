@@ -12,7 +12,10 @@ from sglang.srt.hardware_backend.mlu.attention.metadata import (
     get_graph_page_table_builder,
 )
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
-from sglang.srt.layers.attention.graph_utils import _attention_on_real_rows
+from sglang.srt.layers.attention.graph_utils import (
+    _attention_on_real_rows,
+    _new_attention_output,
+)
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.runtime_context import get_spec
@@ -93,10 +96,54 @@ class MLUAttentionBackend(AttentionBackend):
                 else self.forward_metadata.block_tables.shape[0]
             )
             if 0 < num_tokens < q.shape[0]:
+                if is_verify and not kwargs.get("return_lse"):
+                    return self._forward_padded_verify(
+                        q,
+                        k,
+                        v,
+                        layer,
+                        forward_batch,
+                        num_tokens,
+                        save_kv_cache,
+                        **kwargs,
+                    )
                 return _attention_on_real_rows(
                     layer, num_tokens, q, k, v, forward_batch, save_kv_cache, **kwargs
                 )
         return super().forward(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
+
+    def _forward_padded_verify(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
+        layer: RadixAttention,
+        forward_batch: "ForwardBatch",
+        num_tokens: int,
+        save_kv_cache: bool,
+        **kwargs,
+    ) -> torch.Tensor:
+        # Both native verify paths write directly into the live output rows.
+        output = _new_attention_output(layer, q, v)
+        cache_loc = forward_batch.out_cache_loc
+        attn_output = forward_batch._attn_output
+        try:
+            forward_batch.out_cache_loc = cache_loc[:num_tokens]
+            forward_batch._attn_output = output[:num_tokens]
+            self.forward_extend(
+                q[:num_tokens],
+                k[:num_tokens] if k is not None else None,
+                v[:num_tokens] if v is not None else None,
+                layer,
+                forward_batch,
+                save_kv_cache=save_kv_cache,
+                **kwargs,
+            )
+        finally:
+            forward_batch._attn_output = attn_output
+            forward_batch.out_cache_loc = cache_loc
+        output[num_tokens:].zero_()
+        return output.view(q.shape[0], -1)
 
     @cached_property
     def verify_mask(self) -> VerifyMask | None:
