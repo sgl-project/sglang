@@ -1002,7 +1002,10 @@ def registers_plain_block_scales(token_to_kv_pool) -> bool:
 
     return isinstance(token_to_kv_pool, MHATokenToKVPoolMXFP8) or (
         type(token_to_kv_pool) is MHATokenToKVPool
-        and token_to_kv_pool.k_scale_buffer is not None
+        and (
+            token_to_kv_pool.k_scale_buffer is not None
+            or token_to_kv_pool.native_k_scale_buffer is not None
+        )
     )
 
 
@@ -1069,7 +1072,7 @@ def _static_state_entries(
 
     if registers_plain_block_scales(token_to_kv_pool):
         # Block scales travel with the quantized payload they describe
-        # (MXFP8 and the per-token FP4 recipes).
+        # (MXFP8, the per-token FP4 recipes and native NVFP4).
         add(
             StateType.BLOCK_SCALE,
             *token_to_kv_pool.get_kv_scale_buf_infos(),

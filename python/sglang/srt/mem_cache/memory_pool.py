@@ -2805,16 +2805,26 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         )
 
     def get_kv_scale_buf_infos(self):
-        """(ptrs, lens, item_lens) for per-token KV scale buffers, k then v.
+        """(ptrs, lens, item_lens) for KV scale buffers, k then v, per-token then
+        native NVFP4.
 
-        Same convention as the MXFP8 flat layout: one row per token slot, so a
-        page's scales are ``page_size`` consecutive rows.
+        Per-token scales keep one row per token slot, as the MXFP8 flat layout
+        does, so a page's scales are ``page_size`` consecutive rows. Native
+        TRT-LLM NVFP4 scales keep one row per page.
         """
-        tensors = self.k_scale_buffer + self.v_scale_buffer
-        ptrs = [t.data_ptr() for t in tensors]
-        lens = [t.nbytes for t in tensors]
-        item_lens = [t[0].nbytes * self.page_size for t in tensors]
-        return ptrs, lens, item_lens
+        tensors, item_lens = [], []
+        for bufs, rows_per_page in (
+            (self.k_scale_buffer, self.page_size),
+            (self.v_scale_buffer, self.page_size),
+            (self.native_k_scale_buffer, 1),
+            (self.native_v_scale_buffer, 1),
+        ):
+            if bufs is None:
+                continue
+            for t in bufs:
+                tensors.append(t)
+                item_lens.append(t[0].nbytes * rows_per_page)
+        return [t.data_ptr() for t in tensors], [t.nbytes for t in tensors], item_lens
 
     def _mha_scale_buffers(self):
         from sglang.srt.mem_cache.device_pool_info import KVScaleBuffers, KVScaleLayout
