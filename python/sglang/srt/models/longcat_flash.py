@@ -512,6 +512,12 @@ class LongcatFlashDecoderLayer(nn.Module):
                     "LongCat fused MLA quantization requires local NPU MLAProlog"
                 )
 
+        if getattr(config, "longcat_overlap_indexer", False):
+            if not self.fuse_mla_mxfp8 or self.alt_stream is None:
+                raise ValueError("Indexer overlap requires multi-stream MXFP8 MLAProlog")
+            for attention in self.self_attn:
+                attention._longcat_prolog_stream = get_stream("longcat_mla_prolog")
+
         self.fuse_ffn_mxfp8 = getattr(config, "longcat_npu_fuse_ffn_mxfp8", False)
         if self.fuse_ffn_mxfp8:
             if not _is_npu:
