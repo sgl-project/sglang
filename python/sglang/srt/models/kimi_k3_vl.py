@@ -428,6 +428,9 @@ class MoonViTEncoderLayer(nn.Module):
             implementation_backends = (attention_backend,)
         self.attention_backend_impls: dict[str, nn.Module] = {
             backend: QKV_BACKEND_IMPL[backend](
+                head_dim=self.hidden_size_per_attention_head,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_heads,
                 use_data_parallel=True,
                 workspace_buffer=attention_workspace,
             )
