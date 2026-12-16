@@ -326,7 +326,7 @@ __global__ void __launch_bounds__(kThreads, 1) decode_kernel(const __grid_consta
       device::ptx::bar_sync(1 + w, 128);
       if (issuer) {
         tcgen05::fence_after_thread_sync();
-        if (lane == 0) {
+        if (device::warp::elect_one_lane()) {
           // Two chained K=16 UMMAs from zero per 32-k chunk (u >> 1), each chunk into its own 16 D columns.
 #pragma unroll
           for (int u = 0; u < 8; ++u) {
