@@ -206,3 +206,21 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__]))
+
+
+@pytest.mark.parametrize("image_path", [None, ["file:///a.png", "file:///b.png"]])
+def test_minimax_h3_request_plan_round_trip(image_path):
+    from sglang.multimodal_gen.configs.sample.minimax_h3_image import (
+        MiniMaxH3ImageSamplingParams,
+    )
+
+    params = MiniMaxH3ImageSamplingParams(
+        prompt="a lake", image_path=image_path, width=1024, height=768
+    )
+    req = Req(sampling_params=params)
+    params.apply_request_extra(req)
+    plan = req.extra["minimax_h3_resolved_plan"]
+    restored = decode_message(encode_message([req]), local_types(type(params)))[0]
+    assert restored.extra["minimax_h3_resolved_plan"] == plan
+    with pytest.raises(ValueError, match="Unexpected media record"):
+        decode_message(encode_message(plan), local_types(SamplingParams))

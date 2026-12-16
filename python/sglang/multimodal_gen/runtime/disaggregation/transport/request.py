@@ -92,6 +92,7 @@ def request_types(sampling_params_cls=SamplingParams):
         SkipSoftmaxParams,
     }
     pending = [SamplingParams, sampling_params_cls, TeaCacheParams, SpectrumParams]
+    pending.extend(getattr(sampling_params_cls, "request_extra_types", ()))
     seen = set()
     while pending:
         annotation = pending.pop()
