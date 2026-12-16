@@ -125,12 +125,19 @@ class RealtimeSessionCache:
                 e,
             )
 
-    def release(self, session_id: str) -> bool:
+    def _remove_session(self, session_id: str) -> bool:
         self._expires_at.pop(session_id, None)
         self._sizes.pop(session_id, None)
         session = self._sessions.pop(session_id, None)
-        released = session is not None
         self._dispose_session(session_id, session)
+        return session is not None
+
+    def expire_actions(self, ids: list[str]) -> int:
+        """Apply the leader's eviction list without logging each ID on every rank."""
+        return sum(self._remove_session(key) for key in ids)
+
+    def release(self, session_id: str) -> bool:
+        released = self._remove_session(session_id)
         logger.info(
             "Realtime session release: session_id=%s released=%s",
             session_id,

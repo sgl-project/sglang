@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import pickle
 import threading
 import uuid
@@ -38,12 +39,13 @@ from sglang.multimodal_gen.runtime.server_warmup import (
 from sglang.srt.utils.network import get_free_port
 
 
-def test_idle_action_expiry_uses_one_replica_decision(monkeypatch):
+def test_idle_action_expiry_uses_one_replica_decision(monkeypatch, caplog):
     from sglang.multimodal_gen.runtime.managers import scheduler as scheduler_module
     from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 
     def make_rank(rank):
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.dp_replica = 1
         scheduler.receiver = MagicMock() if rank == 0 else None
         scheduler._socket_lock = threading.Lock()
         scheduler.server_args = SimpleNamespace(
@@ -61,7 +63,7 @@ def test_idle_action_expiry_uses_one_replica_decision(monkeypatch):
         cache = worker._realtime_sessions = RealtimeSessionCache(
             action_idle_timeout_s=10
         )
-        for key in ("action/idle", "action/queued"):
+        for key in ("action/idle", "action/idle2", "action/queued"):
             req = Req(sampling_params=SamplingParams(prompt="test"))
             req.realtime_session_id = key
             req.extra["action_session"] = True
@@ -75,6 +77,7 @@ def test_idle_action_expiry_uses_one_replica_decision(monkeypatch):
     leader.receiver.recv_multipart.side_effect = zmq.Again()
     leader.worker._realtime_sessions._expires_at = {
         "action/idle": 0,
+        "action/idle2": 0,
         "action/queued": 0,
     }
     wire = []
@@ -86,11 +89,24 @@ def test_idle_action_expiry_uses_one_replica_decision(monkeypatch):
         return pickle.loads(wire.pop())
 
     monkeypatch.setattr(scheduler_module, "broadcast_pyobj", broadcast)
+    # A DP leader need not be global or local rank zero.
+    monkeypatch.setenv("RANK", "2")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    caplog.set_level(logging.INFO, logger=scheduler_module.logger.name)
+    assert leader.recv_reqs() == []
+    message = "Action session eviction: reason=idle_ttl dp_replica=1 count=2"
+    assert message in caplog.messages
+    monkeypatch.setenv("RANK", "3")
+    monkeypatch.setenv("LOCAL_RANK", "3")
+    assert peer.recv_reqs() == []
     for scheduler in (leader, peer):
-        assert scheduler.recv_reqs() == []
         cache = scheduler.worker._realtime_sessions
         assert not cache.release("action/idle")
+        assert not cache.release("action/idle2")
         assert cache.release("action/queued")
+        assert scheduler.recv_reqs() == []
+    # No duplicate report from the peer, explicit releases or the next empty poll.
+    assert [m for m in caplog.messages if "idle_ttl" in m] == [message]
 
 
 @pytest.mark.parametrize("client_type", [SchedulerClient, AsyncSchedulerClient])

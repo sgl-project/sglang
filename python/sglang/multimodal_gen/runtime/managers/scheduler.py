@@ -1599,7 +1599,16 @@ class Scheduler(
         assert recv_reqs is not None
         if recv_reqs and isinstance(recv_reqs[-1][1], _ExpireActionSessions):
             _, expiry = recv_reqs.pop()
-            self.worker.expire_action_sessions(expiry.ids)
+            removed = self.worker.expire_action_sessions(expiry.ids)
+            if self.receiver is not None and removed:
+                # Each DP replica has its own leader, including nonzero global ranks.
+                logger.info(
+                    "Action session eviction: reason=idle_ttl dp_replica=%d count=%d",
+                    self.dp_replica,
+                    removed,
+                    main_process_only=False,
+                    local_main_process_only=False,
+                )
 
         return recv_reqs
 

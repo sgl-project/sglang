@@ -74,6 +74,21 @@ def test_lru_and_rejected_batch_leave_no_stale_timers(clock):
     assert cache.expired_actions(20, set()) == ["action/b"]
 
 
+def test_expiry_counts_only_removed_sessions_and_skips_release_logs(clock, monkeypatch):
+    cache = session.RealtimeSessionCache(max_sessions=2, action_idle_timeout_s=1)
+    info = Mock()
+    monkeypatch.setattr(session.logger, "info", info)
+    commit(cache, "lru")
+    commit(cache, "deleted")
+    commit(cache, "expired")
+    assert cache.release("action/deleted")
+    info.assert_called_once()
+    assert cache.expire_actions(["action/lru", "action/deleted", "action/expired"]) == 1
+    assert cache.expire_actions(["action/expired"]) == 0
+    assert cache.next_action_expiry() is None
+    info.assert_called_once()
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_expired_session_releases_cuda_storage(clock):
     cache = session.RealtimeSessionCache(action_idle_timeout_s=1, max_bytes=2**22)
@@ -87,7 +102,6 @@ def test_expired_session_releases_cuda_storage(clock):
     cache.commit_actions([req])
     del req
     assert torch.cuda.memory_allocated() >= before + 2**20
-    for key in cache.expired_actions(1, set()):
-        cache.release(key)
+    assert cache.expire_actions(cache.expired_actions(1, set())) == 1
     torch.cuda.synchronize()
     assert torch.cuda.memory_allocated() <= before

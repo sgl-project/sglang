@@ -368,10 +368,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     def expired_actions(self, now: float, queued: set[str]) -> list[str]:
         return self._realtime_sessions.expired_actions(now, queued)
 
-    def expire_action_sessions(self, ids: list[str]) -> None:
+    def expire_action_sessions(self, ids: list[str]) -> int:
         # Drop retained state without flushing the allocator between requests.
-        for session_id in ids:
-            self._realtime_sessions.release(session_id)
+        return self._realtime_sessions.expire_actions(ids)
 
     def release_realtime_session(self, session_id: str) -> OutputBatch:
         """release the session of a realtime connection"""
