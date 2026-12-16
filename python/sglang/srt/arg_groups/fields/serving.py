@@ -232,6 +232,10 @@ class Serving(msgspec.Struct):
         bool,
         "Skip caching reasoning-model output (thinking + answer) in the radix tree on finish; keep only the prompt prefix. Opt-in: changes cache contents.",
     ] = False
+    radix_cache_prompt_only: A[
+        bool,
+        "Cache only the prompt of each finished request in the radix tree; free the KV of its output on finish. For clients that send back a recorded transcript rather than the sampled tokens, so a later turn never matches the output. Opt-in: changes cache contents.",
+    ] = False
     enable_strict_thinking: A[
         Optional[bool],
         Arg(
