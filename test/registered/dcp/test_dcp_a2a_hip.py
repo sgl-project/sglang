@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from sglang.kernels.ops.attention.dsa import dcp_a2a_hip
+from sglang.kernels.ops.communication import dcp_a2a_hip
 from sglang.srt.layers.attention.dsa import dcp_a2a_comm_hip
 from sglang.test.ci.ci_register import register_cpu_ci
 
