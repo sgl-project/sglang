@@ -16,8 +16,9 @@
 import gc
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
+from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend import breakable_cuda_graph_backend as bcg
 from sglang.srt.model_executor.runner_backend.cuda_graph_dedup_mixin import (
@@ -59,7 +60,30 @@ class TestBreakableCudaGraphRelease(CustomTestCase):
         # Stand in for the GPU work while exercising the real session and cleanup.
         with backend.capture_session(object()):
             backend._graphs[self.shape] = graph if graph is not None else Mock()
+            backend._outputs[self.shape] = None
         return backend._pool
+
+    def test_replay_skips_holders_but_rejects_active_borrow(self):
+        holders = MagicMock()
+        holders.__bool__.side_effect = AssertionError("checked holders during replay")
+        for cls in (FullCudaGraphBackend, bcg.BreakableCudaGraphBackend):
+            backend = cls(self.runner)
+            graph = Mock()
+            self.capture(backend, graph)
+            with (
+                self.subTest(backend=cls),
+                envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(True),
+                patch.object(pool, "is_cuda", return_value=True),
+                get_resources().override(graph_memory_pool_holders=holders),
+            ):
+                backend.replay(self.shape, None)
+                with (
+                    pool.graph_pool_user_scope("borrow"),
+                    self.assertRaisesRegex(RuntimeError, "already has live user"),
+                ):
+                    backend.replay(self.shape, None)
+                graph.replay.assert_called_once()
+            backend.cleanup()
 
     def test_prefill_shares_decode_pool_until_last_cleanup(self):
         decode = FullCudaGraphBackend(self.runner)

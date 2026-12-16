@@ -99,8 +99,11 @@ def set_graph_pool_borrow_runs(runs: list[tuple[int, int]]) -> None:
     _log_graph_pool_borrow_capacity(state.static_runs)
 
 
-def get_global_graph_memory_pool() -> Optional[Any]:
+def get_global_graph_memory_pool(*, for_replay: bool = False) -> Optional[Any]:
     resources = get_resources()
+    # The replaying backend itself keeps the pool alive.
+    if for_replay:
+        return resources.graph_memory_pool
     holders = resources.graph_memory_pool_holders
     # A borrower can be the first reader after the last backend was collected.
     if holders is not None and not holders:
@@ -197,7 +200,7 @@ class GraphPoolPrecarve:
         logger.info("Graph pool pre-carved: %.2f GB", self.nbytes / 2**30)
 
 
-def graph_pool_borrow_enabled() -> bool:
+def graph_pool_borrow_enabled(*, for_replay: bool = False) -> bool:
     state = _get_graph_pool_borrow_state()
     if (
         state.disabled_reason is not None
@@ -207,7 +210,7 @@ def graph_pool_borrow_enabled() -> bool:
         return False
     if state.static_runs is not None:
         return len(state.static_runs) > 0
-    return get_global_graph_memory_pool() is not None
+    return get_global_graph_memory_pool(for_replay=for_replay) is not None
 
 
 def prewarm_graph_pool_borrow() -> None:
@@ -238,7 +241,7 @@ def graph_pool_user_scope(user: str) -> Iterator[None]:
 
 @contextmanager
 def graph_pool_replay_scope() -> Iterator[None]:
-    if not graph_pool_borrow_enabled():
+    if not graph_pool_borrow_enabled(for_replay=True):
         yield
         return
     with graph_pool_user_scope("CUDA graph"):
