@@ -110,6 +110,11 @@ KEYS = {
     "SGLANG_Q38_GDN_FRONT_SPLITK_TP1": [],
     "SGLANG_Q38_GDN_FRONT_SPLITK_MIN_ROWS": [],
     "SGLANG_Q38_GDN_FRONT_SPLITK_STAGES": [],
+    # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
+    "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],
+    "SGLANG_Q38_MTP_FC_ROUTE": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_FC_ROUTE", _b())],
+    # LLHC1 HC island (q38fn-rubin-llhc1-mk): the combine sites test _LLHC1_ISLAND per call
+    "SGLANG_LLHC1_ISLAND": [("sglang.srt.layers.hyperconnection", "_LLHC1_ISLAND", _b())],
     # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
     "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
     "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
@@ -117,6 +122,7 @@ KEYS = {
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load",
+            "SGLANG_Q38_TP1_LOWM_ROUTES": "the TP1 keys are installed and checked against stock at load",
             "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on"}
 
 _cur = 0
