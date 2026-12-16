@@ -560,5 +560,90 @@ class TestNvFp4MoeBackends(CustomTestCase):
             self.assertLess(abs(norm_ratio - 2.5), 0.05)
 
 
+class TestFlashInferCutlassRoutedScalingFactor(CustomTestCase):
+    def test_unit_routed_scaling_factor_skips_mul(self):
+        """routed_scaling_factor == 1.0 must skip the no-op output.mul_ launch."""
+        from sglang.srt.layers.moe.moe_runner import flashinfer_cutlass as runner
+
+        quant_info = SimpleNamespace(apply_routed_scaling_factor=True)
+        spy_out = mock.MagicMock(spec=torch.Tensor)
+        runner._maybe_apply_routed_scaling_factor(
+            spy_out, quant_info, SimpleNamespace(routed_scaling_factor=1.0)
+        )
+        spy_out.mul_.assert_not_called()
+
+        out = torch.ones((2, 4), dtype=torch.bfloat16, device="cpu")
+        runner._maybe_apply_routed_scaling_factor(
+            out, quant_info, SimpleNamespace(routed_scaling_factor=2.5)
+        )
+        torch.testing.assert_close(out, torch.full_like(out, 2.5))
+
+    def test_flashinfer_a2a_skips_runner_post_scaling(self):
+        """FlashInfer A2A paths leave routed_scaling_factor to model combine."""
+        from sglang.srt.layers.moe.moe_runner import flashinfer_cutlass as runner
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
+            FlashinferDispatchOutput,
+        )
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        layer = SimpleNamespace(
+            moe_tp_size=1, moe_tp_rank=0, moe_ep_size=4, moe_ep_rank=0
+        )
+        config = MoeRunnerConfig(layer=layer, routed_scaling_factor=2.5)
+        quant_info = runner.FlashInferCutlassMoeQuantInfo(
+            quant_type="fp4",
+            w13_weight=torch.empty((0,), dtype=torch.int64, device="cpu"),
+            w2_weight=torch.empty((0,), dtype=torch.int64, device="cpu"),
+            quant_scales=[torch.empty((0,), dtype=torch.int32, device="cpu")] * 6,
+            apply_routed_scaling_factor=True,
+        )
+        hidden = torch.zeros((2, 128), dtype=torch.bfloat16, device="cpu")
+        topk = StandardTopKOutput(
+            torch.ones((2, 1), device="cpu"),
+            torch.zeros((2, 1), dtype=torch.int32, device="cpu"),
+            None,
+        )
+
+        def kernel(**kwargs):
+            kwargs["output"].fill_(1.0)
+            return (kwargs["output"],)
+
+        with (
+            get_context().override_server_args(model_path="dummy"),
+            get_parallel().override(tp_group=None),
+            mock.patch.object(
+                runner, "_flashinfer_cutlass_fused_moe", return_value=(kernel, None)
+            ),
+            mock.patch.object(runner, "_activation_type", return_value=None),
+        ):
+            none_out = runner.fused_experts_none_to_flashinfer_cutlass(
+                StandardDispatchOutput(hidden, None, topk), quant_info, config
+            )
+            torch.testing.assert_close(
+                none_out.hidden_states, torch.full_like(hidden, 2.5)
+            )
+
+            workspace = torch.empty_like(hidden)
+            a2a_decode_out = runner.fused_experts_flashinfer_to_flashinfer_cutlass(
+                FlashinferDispatchOutput(hidden, None, topk, workspace),
+                quant_info,
+                config,
+            )
+            torch.testing.assert_close(
+                a2a_decode_out.hidden_states, torch.ones_like(hidden)
+            )
+
+            a2a_prefill_out = runner.fused_experts_flashinfer_to_flashinfer_cutlass(
+                StandardDispatchOutput(hidden, None, topk), quant_info, config
+            )
+            torch.testing.assert_close(
+                a2a_prefill_out.hidden_states, torch.ones_like(hidden)
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

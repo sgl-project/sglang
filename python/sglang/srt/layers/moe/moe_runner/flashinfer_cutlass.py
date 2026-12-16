@@ -214,6 +214,7 @@ def _maybe_apply_routed_scaling_factor(
     if (
         quant_info.apply_routed_scaling_factor
         and runner_config.routed_scaling_factor is not None
+        and runner_config.routed_scaling_factor != 1.0
     ):
         output.mul_(runner_config.routed_scaling_factor)
     return output
@@ -302,6 +303,7 @@ def _run_flashinfer_cutlass(
     runner_config: MoeRunnerConfig,
     output: Optional[torch.Tensor] = None,
     enable_alltoall: bool = False,
+    apply_routed_scaling_factor: bool = True,
 ) -> torch.Tensor:
     flashinfer_cutlass_fused_moe, _ = _flashinfer_cutlass_fused_moe()
 
@@ -338,7 +340,9 @@ def _run_flashinfer_cutlass(
             use_mtp=_sm120_mtp_mma_supported() and not _flashinfer_autotune_active(),
         )
         if result is not None:
-            return _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
+            if apply_routed_scaling_factor:
+                _maybe_apply_routed_scaling_factor(result, quant_info, runner_config)
+            return result
     if quant_info.pair_w2_weight is not None:
         raise RuntimeError("A paired NVFP4 weight reached an unsupported MoE path")
 
@@ -392,7 +396,9 @@ def _run_flashinfer_cutlass(
         use_fused_finalize=envs.SGLANG_FLASHINFER_MOE_FUSED_FINALIZE.get(),
     )[0]
 
-    return _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
+    if apply_routed_scaling_factor and not enable_alltoall:
+        _maybe_apply_routed_scaling_factor(output, quant_info, runner_config)
+    return output
 
 
 @register_fused_func("none", "flashinfer_cutlass")
@@ -424,18 +430,28 @@ def fused_experts_flashinfer_to_flashinfer_cutlass(
     from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
         FlashinferCombineInput,
     )
-    from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
-
-    # All-gather prefill must use ordinary expert execution and reduce-scatter
-    # combine, without the decode A2A workspace or kernel layout.
-    if isinstance(dispatch_output, StandardDispatchOutput):
-        return fused_experts_none_to_flashinfer_cutlass(
-            dispatch_output, quant_info, runner_config
-        )
+    from sglang.srt.layers.moe.token_dispatcher.standard import (
+        StandardCombineInput,
+        StandardDispatchOutput,
+    )
 
     assert isinstance(quant_info, FlashInferCutlassMoeQuantInfo), (
         f"Unexpected quant_info type for flashinfer_cutlass: {type(quant_info)}"
     )
+
+    # All-gather prefill must use ordinary expert execution and reduce-scatter
+    # combine, without the decode A2A workspace or kernel layout. Under the
+    # FlashInfer A2A backend, model-level combine applies routed_scaling_factor
+    # when it is not fused in top-k, so skip runner-side post-scaling on both
+    # AG prefill and decode A2A.
+    if isinstance(dispatch_output, StandardDispatchOutput):
+        output = _run_flashinfer_cutlass(
+            dispatch_output=dispatch_output,
+            quant_info=quant_info,
+            runner_config=runner_config,
+            apply_routed_scaling_factor=False,
+        )
+        return StandardCombineInput(hidden_states=output)
 
     output = _run_flashinfer_cutlass(
         dispatch_output=dispatch_output,
@@ -443,6 +459,7 @@ def fused_experts_flashinfer_to_flashinfer_cutlass(
         runner_config=runner_config,
         output=dispatch_output.moe_output,
         enable_alltoall=True,
+        apply_routed_scaling_factor=False,
     )
     return FlashinferCombineInput(hidden_states=output)
 
