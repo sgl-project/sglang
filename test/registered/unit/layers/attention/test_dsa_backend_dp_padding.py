@@ -21,7 +21,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _routed(pool):
@@ -179,7 +179,9 @@ class TestDSABackendDPPadding(CustomTestCase):
             use_fused_topk=True,
             hisparse_coordinator=None,
             dsa_index_kpool=1,
-            forward_metadata=SimpleNamespace(max_seq_len_k=64),
+            forward_metadata=SimpleNamespace(
+                max_seq_len_k=64, dcp_gathered_prefill=False
+            ),
             token_to_kv_pool=_routed(
                 SimpleNamespace(
                     get_key_buffer=lambda _: torch.zeros(64, 1, 3),

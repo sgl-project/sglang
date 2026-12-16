@@ -1,5 +1,6 @@
 //! Model-specific SGLang behaviour around Dynamo's formatters.
 
+mod beam;
 mod deepseek_v4;
 mod glm53;
 mod kimi_k25;
@@ -11,6 +12,7 @@ mod schema_types;
 mod step3p5;
 mod template_context;
 
+pub(super) use self::beam::{is_beam, render as render_beam};
 pub use self::deepseek_v4::DeepSeekTokenizer;
 pub(super) use self::deepseek_v4::render as render_deepseek_v4;
 pub(crate) use self::deepseek_v4::thinking as deepseek_v4_thinking;

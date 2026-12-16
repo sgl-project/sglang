@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.sampling.verify_accept import VerifyAccept
+    from sglang.srt.sampling.verify_rows import VerifyRows
 
 
 class SynthIDRows(msgspec.Struct, frozen=True):
@@ -200,9 +201,7 @@ class SynthIDEngine:
             allow_fused_sample=self.allow_fused_sample,
         )
 
-    def bind_verify(
-        self, rows: Optional[SynthIDRows], *, full_mask: bool
-    ) -> Optional[SynthIDVerify]:
+    def bind_verify(self, rows: Optional[SynthIDRows]) -> Optional[SynthIDVerify]:
         if rows is None:
             return None
         return SynthIDVerify(self.watermark, rows)
@@ -322,9 +321,6 @@ class SynthIDSample(SampleWatermark):
 
 
 class SynthIDVerify(VerifyWatermark):
-    """``check_server_args`` requires rejection sampling, which allows only
-    topk=1 drafts, so each row's draft is a chain whatever ``custom_mask`` holds."""
-
     def __init__(self, watermark: SynthIDWatermark, rows: SynthIDRows) -> None:
         self.watermark = watermark
         self.rows = rows
@@ -339,10 +335,7 @@ class SynthIDVerify(VerifyWatermark):
         *,
         sampling_info: SamplingBatchInfo,
         req_pool_indices: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        positions: torch.Tensor,
-        draft_token_num: int,
-        custom_mask: Optional[torch.Tensor],
+        verify_rows: VerifyRows,
         keep_logits: bool,
     ) -> torch.Tensor:
         if keep_logits:
@@ -355,9 +348,9 @@ class SynthIDVerify(VerifyWatermark):
             logits,
             rows.take(sampling_info.temperatures),
             rows.take(req_pool_indices),
-            rows.take(draft_tokens.reshape(-1, draft_token_num)),
+            rows.take(verify_rows.draft_tokens),
             request_rows=rows.take_index,
-            filter_probs=_request_filter(sampling_info, rows, width=draft_token_num),
+            filter_probs=_request_filter(sampling_info, rows, width=verify_rows.width),
         )
         return logits
 
@@ -389,19 +382,28 @@ def check_server_args(cfg: ResolvingConfig) -> None:
         )
     if cfg.speculative_algorithm is None:
         return
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+    if cfg.speculative_algorithm in ("EAGLE", "EAGLE3"):
+        if (
+            cfg.speculative_eagle_topk != 1
+            or cfg.speculative_accept_threshold_single != 1.0
+            or cfg.speculative_accept_threshold_acc != 1.0
+        ):
+            raise ValueError(
+                "SynthID with EAGLE or EAGLE3 requires --speculative-eagle-topk 1 "
+                "and acceptance thresholds of 1"
+            )
+    elif not algorithm.supports_watermark_block_verify():
         raise ValueError(
-            "--watermark-algorithm synthid supports speculative decoding only "
-            f"with EAGLE or EAGLE3, got {cfg.speculative_algorithm!r}"
+            f"--watermark-algorithm synthid does not support speculative algorithm {algorithm.name}"
         )
-    # Rejection sampling emits from the watermarked target distribution
-    # whatever the draft proposes, from whichever vocabulary.
-    if not cfg.speculative_use_rejection_sampling:
-        raise ValueError(
-            "--watermark-algorithm synthid with speculative decoding requires "
-            "--speculative-use-rejection-sampling"
-        )
-    if cfg.speculative_num_draft_tokens > MAX_CHAIN_WIDTH:
+    from sglang.srt.arg_groups.model_override_base import record_of
+    from sglang.srt.arg_groups.overrides import max_speculative_num_draft_tokens
+
+    max_draft_tokens = max_speculative_num_draft_tokens(record_of(cfg))
+    if max_draft_tokens is None or max_draft_tokens > MAX_CHAIN_WIDTH:
         raise ValueError(
             "--watermark-algorithm synthid supports at most "
             f"{MAX_CHAIN_WIDTH} --speculative-num-draft-tokens"
