@@ -93,7 +93,7 @@ def test_a_request_gets_the_same_probs_alone_and_in_a_batch():
 
 
 @pytest.mark.parametrize(
-    "stage", [None, "need_min_p", "logit_bias", "custom_logit_processor"]
+    "stage", [None, "need_min_p", "watermark", "logit_bias", "custom_logit_processor"]
 )
 def test_logit_editing_stages_keep_the_dense_path(stage):
     facts = SamplingFacts(need_top_k=True, **({stage: True} if stage else {}))

@@ -690,11 +690,13 @@ def _can_use_sparse_rejection_target_probs(
     sampling_info: SamplingBatchInfo,
 ) -> bool:
     # A logit bias or custom logit processor can tie more logits at the k-th value
-    # than the sparse window holds.
+    # than the sparse window holds, and min-p or a watermark needs dense renorm
+    # stages the window path does not run.
     facts = sampling_info.facts
     return (
         max_top_k is not None
         and not facts.need_min_p
+        and not facts.watermark
         and not facts.logit_bias
         and not facts.custom_logit_processor
     )
