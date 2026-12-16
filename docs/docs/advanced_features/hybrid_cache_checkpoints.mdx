@@ -26,7 +26,7 @@ Models with both sliding-window and linear-attention layers keep checkpointing e
 
 ## Prompt-end checkpoints (opt-in)
 
-`--enable-hybrid-cache-prompt-end-checkpoint` adds one checkpoint at level 2: where each request's prompt ends. It is off by default. A PD prefill worker always keeps this checkpoint; the option keeps it on other workers too.
+`--enable-hybrid-cache-prompt-end-checkpoint` adds one checkpoint at level 2: where each request's prompt ends. It is off by default. A PD prefill worker always keeps this checkpoint; the option keeps it on other workers too. `--strip-thinking-cache` keeps it on a unified server too: the finish keys a reasoning request at its prompt, and its tracked states have moved past the prompt by then.
 
 - **Why it helps multi-turn chat.** A chat's next turn usually diverges from the previous request just before that request's prompt ends, because the chat template renders the previous reply differently from how it was generated (for example, without its reasoning or the generation prompt). The request-end checkpoint lies past that point, so the next turn resumes from an older checkpoint and recomputes the rest. Level 3 already keeps the prompt-end state.
 - **What it costs.**

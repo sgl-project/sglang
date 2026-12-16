@@ -138,6 +138,8 @@ def build_fixture(
         enable_hybrid_cache_prompt_end_checkpoint=(
             cfg.enable_hybrid_cache_prompt_end_checkpoint
         ),
+        strip_thinking_cache=cfg.strip_thinking_cache,
+        disaggregation_mode=cfg.disaggregation_mode,
     )
     # The dummy HF config cannot supply mamba_cache_chunk_size, so preset
     # FLA_CHUNK_SIZE.

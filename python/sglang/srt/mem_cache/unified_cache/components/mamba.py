@@ -50,7 +50,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec
+from sglang.srt.runtime_context import get_disagg, get_exec, get_serving
 
 if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
@@ -103,8 +103,14 @@ class MambaComponent(TreeComponent):
         )
         self.mamba_max_states_per_path = get_exec().mamba.mamba_path_state_cap
         self.checkpoints_level = get_exec().mamba.hybrid_cache_checkpoints_level
+        # --strip-thinking-cache keys a finished reasoning request at its prompt,
+        # and its tracked states have moved past the prompt by then.
         self.publishes_prompt_end = (
             get_exec().mamba.enable_hybrid_cache_prompt_end_checkpoint
+            or (
+                get_serving().strip_thinking_cache
+                and get_disagg().disaggregation_mode == "null"
+            )
         )
         # --radix-eviction-policy state_cost: None keeps the LRU walk.
         self.state_cost = (

@@ -37,6 +37,8 @@ class CacheConfig:
     int8_mamba_ckpt_size: Optional[int] = None
     hybrid_cache_checkpoints_level: int = 3
     enable_hybrid_cache_prompt_end_checkpoint: bool = False
+    strip_thinking_cache: bool = False
+    disaggregation_mode: str = "null"
 
     kv_size: int = 256
     max_num_reqs: int = 10

@@ -274,6 +274,23 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     self.assertEqual(req.kv.mamba_last_track_seqlen, len(PROMPT))
                 cache.sanity_check()
 
+    def test_strip_thinking_publishes_the_prompt_end_on_a_unified_server(self):
+        """Under --strip-thinking-cache a finish keeps only the prompt, so a unified
+        server publishes the prompt end while it runs; a PD decode worker does not."""
+        for mode, published in (("null", True), ("decode", False)):
+            with self.subTest(mode=mode):
+                cache, allocator, pool = _build(
+                    2, strip_thinking_cache=True, disaggregation_mode=mode
+                )
+                req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+                cache.checkpoint(req, up_to=len(PROMPT))
+                self.assertEqual(
+                    _cached_len(cache, PROMPT), len(PROMPT) if published else 0
+                )
+                if published:
+                    cache.unlock(req.lock)
+                cache.sanity_check()
+
     def test_level2_pd_decode_prebuilt_publishes_no_prompt_end(self):
         """With the prompt-end checkpoint on, a PD decode worker's prebuilt request
         still publishes nothing: it receives the prompt's live state but no

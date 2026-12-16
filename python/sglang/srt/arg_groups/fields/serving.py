@@ -230,7 +230,7 @@ class Serving(msgspec.Struct):
     ] = None
     strip_thinking_cache: A[
         bool,
-        "Skip caching reasoning-model output (thinking + answer) in the radix tree on finish; keep only the prompt prefix. Opt-in: changes cache contents.",
+        "Skip caching reasoning-model output (thinking + answer) in the radix tree on finish; keep only the prompt prefix. Opt-in: changes cache contents. On a unified server it also keeps the prompt-end checkpoint of a hybrid model, as --enable-hybrid-cache-prompt-end-checkpoint does.",
     ] = False
     enable_strict_thinking: A[
         Optional[bool],
