@@ -684,7 +684,7 @@ class AscendAttnBackend(AttentionBackend):
         req_pool_indices: torch.Tensor,
         is_spec: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build rank-local paged KV metadata for NPU DSA DCP."""
+        """Build rank-local paged KV metadata for NPU DCP."""
         parallel = get_parallel()
         if is_spec:
             local_kv_lens = get_dcp_chain_spec_lens(
@@ -692,14 +692,12 @@ class AscendAttnBackend(AttentionBackend):
                 self.speculative_num_draft_tokens,
                 parallel.attn_dcp_size,
                 parallel.attn_dcp_rank,
-                interleave_size=self.page_size,
             )
         else:
             local_kv_lens = get_dcp_lens(
                 kv_lens_cpu,
                 parallel.attn_dcp_size,
                 parallel.attn_dcp_rank,
-                interleave_size=self.page_size,
             ).int()
         page_stride = self.page_size * parallel.attn_dcp_size
         max_len = int(kv_lens_cpu.max().item()) if kv_lens_cpu.numel() else 0
@@ -1025,7 +1023,6 @@ class AscendAttnBackend(AttentionBackend):
                     query_len,
                     self.dcp_size,
                     self.dcp_rank,
-                    interleave_size=self.page_size,
                 )
                 # FIA checks S2 against the full paged capacity, not just valid KV.
                 required_mask_width = metadata.block_tables.shape[1] * self.page_size
@@ -1086,7 +1083,7 @@ class AscendAttnBackend(AttentionBackend):
             ):
                 dcp_metadata.extend_gather_plan = build_dcp_extend_gather_plan(
                     forward_batch,
-                    interleave_size=self.page_size,
+                    interleave_size=1,
                     device=self.device,
                 )
 
@@ -1658,7 +1655,6 @@ class AscendAttnBackend(AttentionBackend):
                     query_len,
                     self.dcp_size,
                     self.dcp_rank,
-                    interleave_size=self.page_size,
                 )
                 active_mask_width = max(1, num_pages) * self.page_size
                 dcp_mask = build_mla_dcp_mtp_mask(
@@ -2158,6 +2154,7 @@ class AscendAttnBackend(AttentionBackend):
                 layer,
                 actual_seq_qlen,
                 actual_seq_lengths_kv,
+                block_table=self.forward_metadata.block_tables,
             )
         return self._forward_unquantized_sparse(
             q_nope=q_nope,
@@ -2224,6 +2221,9 @@ class AscendAttnBackend(AttentionBackend):
         layer,
         actual_seq_qlen,
         actual_seq_lengths_kv,
+        *,
+        block_table,
+        tile_size=None,
     ):
         if self.qk_rope_head_dim == 0 and (
             packed_kv.dtype == torch.int8 or is_npu_arch35()
@@ -2242,7 +2242,7 @@ class AscendAttnBackend(AttentionBackend):
                 query_rope=q_pe,
                 packed_kv=packed_kv,
                 sparse_indices=topk_indices,
-                block_table=self.forward_metadata.block_tables,
+                block_table=block_table,
                 actual_seq_lengths_query=actual_seq_qlen.to(
                     device=q_nope.device, dtype=torch.int32
                 ),
@@ -2255,9 +2255,14 @@ class AscendAttnBackend(AttentionBackend):
             return output
 
         assert q_nope.dtype == q_pe.dtype == torch.bfloat16
-        # A packed pool hands back its K buffer in the record's one-byte dtype.
+        query = torch.cat((q_nope, q_pe), dim=-1).contiguous()
+        if tile_size is None:
+            tile_size = (
+                getattr(self.token_to_kv_pool, "quant_block_size", None)
+                or DSA_KV_QUANT_BLOCK_SIZE
+            )
         return kv_quant_sparse_flash_attention_torch_npu(
-            query=torch.cat((q_nope, q_pe), dim=-1).contiguous(),
+            query=query,
             key=packed_kv,
             value=packed_kv,
             sparse_indices=topk_indices,
@@ -2272,17 +2277,14 @@ class AscendAttnBackend(AttentionBackend):
             actual_seq_lengths_kv=actual_seq_lengths_kv.to(
                 device=q_nope.device, dtype=torch.int32
             ),
-            block_table=self.forward_metadata.block_tables,
+            block_table=block_table,
             sparse_block_size=1,
             layout_query="TND",
             layout_kv="PA_BSND",
             sparse_mode=3,
             attention_mode=2,
             quant_scale_repo_mode=1,
-            # The pool's record tile, with a fallback for pool objects
-            # that do not carry the attribute.
-            tile_size=getattr(self.token_to_kv_pool, "quant_block_size", None)
-            or DSA_KV_QUANT_BLOCK_SIZE,
+            tile_size=tile_size,
             rope_head_dim=self.qk_rope_head_dim,
         )
 
@@ -2533,6 +2535,7 @@ class AscendAttnBackend(AttentionBackend):
                     layer,
                     actual_seq_qlen,
                     actual_seq_lengths_kv,
+                    block_table=self.forward_metadata.block_tables,
                 )
             else:
                 attn_out = self._forward_unquantized_sparse(
@@ -2584,7 +2587,6 @@ class AscendAttnBackend(AttentionBackend):
                 kv_cached,
                 k_rope_cached,
                 self.forward_metadata.prefix_lens,
-                interleave_size=self.page_size,
             )
             return gathered.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         return kv_cached, k_rope_cached
