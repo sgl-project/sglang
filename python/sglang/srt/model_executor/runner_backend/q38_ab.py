@@ -48,6 +48,7 @@ _QI = "sglang.srt.layers.attention.qsa.qsa_indexer"
 _EPI = "SGLANG_Q38_GDN_VERIFY_CONV_EPILOGUE"
 _HF = "sglang.srt.layers.q38_dp.hc_fold"
 _TF = f"{_MR}.hc_decode_tc_first"
+_FD = "sglang.srt.layers.quantization.q38_fp8d"
 
 
 def _fold(v):
@@ -121,12 +122,17 @@ KEYS = {
     # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
     "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
     "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
+    # FP8DD1 (fp8dd1/ovl q38_fp8d.py): decode FP8 dense route, read per call; copies attached at load only when booted at 1
+    "SGLANG_Q38_FP8DD": [(_FD, "DD", _b())],
+    "SGLANG_Q38_FP8DD_OPS": [(_FD, "DD_OPS", lambda v: frozenset(("gdn_in,qsa_in" if v is None else v).split(",")))],
+    "Q38_GDN_INPROJ_CONV": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load",
             "SGLANG_Q38_TP1_LOWM_ROUTES": "the TP1 keys are installed and checked against stock at load",
-            "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on"}
+            "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on",
+            "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on"}
 
 _cur = 0
 _round = 0
