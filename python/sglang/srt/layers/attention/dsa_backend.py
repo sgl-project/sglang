@@ -5816,6 +5816,9 @@ class DeepseekSparseAttnMultiStepBackend:
     needs_cpu_seq_lens: bool = False
     # The runner's RunnerIds, as its per-step backends carry it.
     runner_ids = None
+    # The step backends alias one graph metadata object per batch size
+    # (_decide_shared_step_metadata); stays False for subclasses that bypass __init__.
+    _shares_step_metadata: bool = False
 
     def __init__(
         self,
@@ -5838,6 +5841,28 @@ class DeepseekSparseAttnMultiStepBackend:
                     seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
                 )
             )
+        self._shares_step_metadata = self._decide_shared_step_metadata()
+
+    def _decide_shared_step_metadata(self) -> bool:
+        # Outside a chain draft, replay fills every step from one precomputed object.
+        # KPool fusion and custom kernel metadata keep their per-step paths.
+        first = self.attn_backends[0]
+        return (
+            len(self.attn_backends) >= 2
+            and not first.draft_decode_len
+            and not first.experimental_kpool_metadata_fusion
+            and not any(
+                backend.requires_eager_metadata for backend in self.attn_backends
+            )
+        )
+
+    def _share_step_metadata(self, bs: int) -> None:
+        first = self.attn_backends[0]
+        metadata = first.decode_cuda_graph_metadata[bs]
+        for backend in self.attn_backends[1:]:
+            backend.set_dsa_prefill_impl(forward_batch=None)
+            backend.decode_cuda_graph_metadata[bs] = metadata
+            backend.forward_metadata = metadata
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         for i in range(self.speculative_num_steps - 1):
@@ -5864,6 +5889,12 @@ class DeepseekSparseAttnMultiStepBackend:
                 forward_mode=ForwardMode.DECODE,
             )
         if in_capture:
+            if self._shares_step_metadata:
+                self.attn_backends[0].init_forward_metadata_out_graph(
+                    inner_fb, in_capture=True
+                )
+                self._share_step_metadata(forward_batch.batch_size)
+                return
             for i in range(self.speculative_num_steps - 1):
                 self.attn_backends[i].init_forward_metadata_out_graph(
                     inner_fb, in_capture=True
@@ -5903,6 +5934,14 @@ class DeepseekSparseAttnMultiStepBackend:
             seq_lens_cpu=forward_batch.seq_lens_cpu,
             forward_mode=ForwardMode.DECODE,
         )
+
+        if self._shares_step_metadata:
+            first = self.attn_backends[0]
+            first.init_forward_metadata_replay_cuda_graph_from_precomputed(
+                bs=bs, precomputed=precomputed, forward_mode=ForwardMode.DECODE
+            )
+            self._share_step_metadata(bs)
+            return
 
         if self.attn_backends[0].experimental_kpool_metadata_fusion:
             first = self.attn_backends[0]
