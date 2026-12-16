@@ -125,6 +125,13 @@ def test_w4a16_gateup_and_down_match_reference(slices):
             experts, pair_tokens = flat_ids[live].long(), (live // _TOPK).long()
             padding = torch.ones(state.rows, dtype=torch.bool, device="cuda")
             padding[rows] = False
+            # FlashInfer may write the padding rows of a live tile (whole-tile TMA
+            # store since 0.7.8, flashinfer#10108); nothing reads them, as every
+            # consumer indexes rows through pair_to_row. Rows past the live tiles
+            # stay untouched.
+            unused = torch.arange(state.rows, device="cuda") >= (
+                int(state.num_tiles.item()) * state.tactic[0][1]
+            )
 
             gateup = torch.full(
                 provider.gateup_out_shape(state), float("nan"), dtype=torch.bfloat16
@@ -134,8 +141,7 @@ def test_w4a16_gateup_and_down_match_reference(slices):
                 "ph,pnh->pn", hidden[pair_tokens].float(), w13_eff[experts]
             )
             assert rel_l2(gateup[rows].float(), ref) < _STAGE_TOL, (tokens, holes)
-            # Padding rows are not written, so stale storage cannot leak into them.
-            assert torch.isnan(gateup[padding].float()).all()
+            assert torch.isnan(gateup[unused].float()).all()
 
             act = _rand(gen, *provider.act_out_shape(state), scale=0.3)
             act[padding] = float("nan")
@@ -145,7 +151,7 @@ def test_w4a16_gateup_and_down_match_reference(slices):
             provider.down(state, act, down)
             ref = torch.einsum("pi,phi->ph", act[rows].float(), w2_eff[experts])
             assert rel_l2(down[rows].float(), ref) < _STAGE_TOL, (tokens, holes)
-            assert torch.isnan(down[padding].float()).all()
+            assert torch.isnan(down[unused].float()).all()
             # A NaN in a padding row of the input stays out of every live row.
             assert torch.isfinite(down[rows].float()).all()
 
