@@ -172,6 +172,8 @@ _Q38C_DRAFT_BF16_TOP1 = os.environ.get("SGLANG_Q38C_DRAFT_BF16_TOP1", "0") == "1
 # SGLANG_Q38_DRAFT_GLUE: the eager post-verify mamba commit runs on a side stream and
 # joins after the draft extend (spec_utils.arm_side_mamba_commit).
 _Q38_DRAFT_GLUE = os.environ.get("SGLANG_Q38_DRAFT_GLUE", "0") == "1"
+# GLUE2 q38_ab key: "1" takes the eager extend-input copy + publish even when SGLANG_PERFLL_RS_D1 wrote them
+_RS_D1_OFF = os.environ.get("SGLANG_Q38_RS_D1_OFF", "0") == "1"
 # PERF-LB: the post-verify mamba state commit (side stream) joins the forward stream before the next verify / prefill
 # instead of right after the draft extend, so it can overlap the draft extend and the next round's draft steps.
 _PLB_LATE_JOIN = envs.SGLANG_PLB_COMMIT_LATE_JOIN.get()
@@ -1793,6 +1795,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if prepared is None or len(prepared) < 5:
             return None
         if ab_variants.ACTIVE and ab_variants.current() == "rsoff":
+            return None
+        if _RS_D1_OFF:
             return None
         return prepared[4]
 
