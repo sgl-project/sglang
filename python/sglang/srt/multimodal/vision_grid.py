@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from itertools import accumulate
 
 import numpy as np
 import torch
@@ -89,6 +90,60 @@ def vision_position_ids(
         base = merge_block_positions(h, w, spatial_merge_size)
         pos_ids.append(base if t == 1 else base.repeat(t, 1))
     return torch.cat(pos_ids, dim=0)
+
+
+def vision_interpolation_grid(
+    grid_thw: torch.Tensor | list[list[int]],
+    spatial_merge_size: int,
+    num_grid_per_side: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Return merge-ordered interpolation coordinates and optional video gather indices."""
+    if isinstance(grid_thw, torch.Tensor):
+        grid_thw = grid_thw.tolist()
+    ts, hs, ws = zip(*(map(int, row) for row in grid_thw))
+    frame_sizes = [h * w for h, w in zip(hs, ws)]
+    sample_sizes = [t * size for t, size in zip(ts, frame_sizes)]
+
+    # Deduplicate sizes on the host, but keep linspace rounding on the target device.
+    sizes = sorted(set(hs) | set(ws))
+    offsets = dict(zip(sizes, accumulate(sizes, initial=0)))
+    coords = torch.cat(
+        [torch.linspace(0, num_grid_per_side - 1, n, device=device) for n in sizes]
+    )
+    metadata = torch.tensor(
+        [
+            frame_sizes,
+            sample_sizes,
+            ws,
+            list(accumulate(frame_sizes, initial=0))[:-1],
+            list(accumulate(sample_sizes, initial=0))[:-1],
+            [offsets[h] for h in hs],
+            [offsets[w] for w in ws],
+        ],
+        dtype=torch.long,
+        device="cpu",
+    )
+    pixels, lengths, widths, starts, video_starts, h_off, w_off = metadata.to(
+        device, non_blocking=True
+    ).unbind()
+
+    # Visit blocks in output order so we never scatter full-width embeddings.
+    m = spatial_merge_size
+    image = torch.repeat_interleave(pixels, output_size=sum(frame_sizes))
+    local = torch.arange(sum(frame_sizes), device=device) - starts[image]
+    block = local // (m * m)
+    blocks_per_row = widths[image] // m
+    row = block // blocks_per_row * m + local // m % m
+    col = block % blocks_per_row * m + local % m
+    h_idxs = coords[h_off[image] + row]
+    w_idxs = coords[w_off[image] + col]
+
+    if all(t == 1 for t in ts):
+        return h_idxs, w_idxs, None
+    image = torch.repeat_interleave(lengths, output_size=sum(sample_sizes))
+    local = torch.arange(sum(sample_sizes), device=device) - video_starts[image]
+    return h_idxs, w_idxs, starts[image] + local % pixels[image]
 
 
 def vision_window_index(
