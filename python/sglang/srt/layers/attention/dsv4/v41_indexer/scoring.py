@@ -171,7 +171,18 @@ def index_q_and_weights(
     ue8m0 scales, and fp32 head weights ``[rows, heads]``. ``head_weights_raw`` is
     ``indexer.head_weights_raw(x)`` when the caller already projected it."""
     rows, heads = x.shape[0], indexer.n_local_heads
-    q, _ = indexer.wq_b(q_lora)
+    idx_proj_dim = heads * indexer.index_head_dim
+    if (
+        isinstance(q_lora, torch.Tensor)
+        and q_lora.ndim == 2
+        and q_lora.shape[1] == idx_proj_dim
+        and idx_proj_dim != indexer.wq_b.input_size
+    ):
+        # The index-Q kernel takes any token stride, so the indexer columns of the
+        # merged [wq_b; indexer.wq_b] output are packed in place.
+        q = q_lora if q_lora.stride(-1) == 1 else q_lora.contiguous()
+    else:
+        q, _ = indexer.wq_b(q_lora)
     q_fp4, q_sf, weights = index_q_rope_pack_weights(
         q.view(rows, heads, indexer.index_head_dim),
         torch.view_as_real(freqs_cis).flatten(-2),
@@ -576,7 +587,6 @@ def decode_scores(
     """None when there is no row, or nothing visible yet."""
     pool = token_to_kv_pool
     ratio = inputs.compress_ratio
-    indexer = inputs.indexer
     req, pos = inputs.req_rows, inputs.positions
     paged = get_platform().is_sm90 or get_platform().is_sm120
     bs = req.shape[0]
@@ -594,8 +604,7 @@ def decode_scores(
     if lmax == 0:
         inputs.reset_outputs()
         return None
-    q = indexer.queries(inputs.q_lora, inputs.freqs_cis[pos])
-    weights = indexer.head_weights(inputs.x)
+    q, weights = inputs.queries_and_weights()
     table = pool.get_index_k_with_scale_buffer(inputs.layer_id)
     if paged:
         lens = lens.to(torch.int32)

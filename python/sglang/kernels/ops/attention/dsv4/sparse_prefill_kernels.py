@@ -171,6 +171,7 @@ def combine_topk_swa_indices(
     out_lens: Optional[torch.Tensor] = None,
     swa_indices: Optional[torch.Tensor] = None,
     swa_lengths: Optional[torch.Tensor] = None,
+    sm90_tile: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Combine top-k and SWA indices for flash_mla_sparse_fwd.
 
@@ -180,6 +181,7 @@ def combine_topk_swa_indices(
     compressed_base and swa_base address the flat workspace. SWA-only layers use
     topk == 0, but compress_ratio must still be positive.
     Optional SWA indices are relative to swa_base and preserve replay floors.
+    ``sm90_tile`` takes the H20 grid; every row is computed alone, so the bits match.
 
     Returns int32 indices [num_tokens, padded_topk_swa] and per-token scanned-prefix
     lengths, including -1 entries skipped by attention. Width is padded to 128.
@@ -227,7 +229,9 @@ def combine_topk_swa_indices(
 
     if num_tokens == 0:
         return combined_indices, combined_lens
-    block_t = 2  # Measured on B200 with num_warps=2, 16384 tokens, bs 1 to 64.
+    # Measured with num_warps=2. B200: 16384 tokens, bs 1 to 64. H20: BLOCK_T 1/2/4/8
+    # x warps 1/2/4/8 swept, 4096 rows 11.1 us vs 12.3 at 2.
+    block_t = 1 if sm90_tile else 2
     _combine_topk_swa_indices_kernel[(triton.cdiv(num_tokens, block_t),)](
         combined_indices,
         combined_indices.stride(0),

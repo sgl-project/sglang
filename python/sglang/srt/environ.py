@@ -2361,6 +2361,16 @@ class Envs:
     SGLANG_OPT_DSV41_SWAPAB_SKIP_EMPTY_TILES = EnvBool(False)
     SGLANG_HICACHE_PREFAULT_THREADS = EnvInt(8)
     SGLANG_JIT_MANIFEST_WORKERS = EnvInt(0)
+    SGLANG_OPT_DSV41_KEYS_MAJOR_PREFIX_CACHE = EnvBool(False)
+    SGLANG_OPT_DSV41_BATCHED_TAIL_INDEXER = EnvBool(False)
+    SGLANG_OPT_DSV41_KEYS_MAJOR_BF16_OUT = EnvBool(False)
+    SGLANG_OPT_DSV41_MIXED_BATCH_INDEX = EnvBool(False)
+    SGLANG_OPT_DSV41_SM90_INDEX_PLAN_REUSE = EnvBool(False)
+    SGLANG_OPT_DSV41_TAIL_GRAPH_HYGIENE = EnvBool(False)
+    SGLANG_OPT_DSV41_INDEXER_H20_LIVE_PAIRS = EnvBool(False)
+    SGLANG_OPT_DSV41_INDEXER_CTAS_PER_SM = EnvInt(0)
+    SGLANG_OPT_DSV41_INDEXER_BALANCED_WGMMA = EnvBool(True)
+    SGLANG_OPT_DSV41_INDEXER_PRESCORE_HOIST = EnvBool(False)
 
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
@@ -2971,6 +2981,8 @@ class Envs:
 
     # H20 / H20-3e SM90 decode SwapAB cold-L2 tuned overrides + canonical H20 decode table
     SGLANG_OPT_DSV41_H20_SWAPAB_W11 = EnvBool(False)
+    # Output BF16 decode FP4 indexer scores (halves score HBM/scratch, doubles chunk rows).
+    SGLANG_OPT_DSV41_DECODE_INDEXER_BF16_SCORES = EnvBool(False)
     # SM90 FlashMLA ghost-row skipping and decode hot-path micro-hygiene
     SGLANG_OPT_DSV41_DECODE_MICRO_HYGIENE = EnvBool(False)
     # Humming SM90 SASS-scheduled MoE kernel overlay (bitwise exact on H20 / H20-3e)
@@ -2979,6 +2991,11 @@ class Envs:
     # captured decode CUDA graphs using the runner-staged GPU scalar. Requires
     # SGLANG_OPT_DSV41_SWAPAB_SKIP_EMPTY_TILES=1 to stage the scalar.
     SGLANG_OPT_DSV41_LM_HEAD_SKIP_EMPTY_TILES = EnvBool(False)
+    # Consumer FP4 indexer: 2-stage double-buffered k_smem in _candidate_wgmma_kernel
+    # (overlaps next-tile decode + smem store + prefetch with current async wgmma).
+    SGLANG_OPT_DSV41_INDEXER_CAND_DBUF = EnvBool(False)
+    # SM90 keys-major FP8 prefill indexer: elide _fill_invisible_tiles on topk-only callers.
+    SGLANG_OPT_DSV41_PREFILL_INDEXER_SKIP_INVIS = EnvBool(False)
 
 envs = Envs()
 EnvField._allow_set_name = False

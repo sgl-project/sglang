@@ -98,6 +98,8 @@ def make_full_topk_indexer(
     index_topk: int,
     selector: TopKSelector,
 ) -> FullTopKIndexer:
+    from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
+
     # Prefill top-k from the sampled-threshold fp4 indexer (kernels/ops/attention/dsa/litetopk_prefill) where it
     # reproduces the DeepGEMM path: bf16 head weights, 32 or 64 index heads, a supported top-k.
     # It fuses its own selection, so FlashInfer keeps the dense path.
@@ -110,7 +112,10 @@ def make_full_topk_indexer(
         and index_heads in (32, 64)
         and index_topk in (512, 1024, 2048)
     )
-    return FullTopKIndexer(
+    indexer_cls = FullTopKIndexer
+    if dsv41_sm90_on("indexer"):
+        from .sm90 import Sm90FullTopKIndexer as indexer_cls
+    return indexer_cls(
         token_to_kv_pool=token_to_kv_pool,
         req_to_token=req_to_token,
         use_deep_gemm_prefill=_use_deep_gemm_prefill() or _use_sm90_prefill_scores(),
@@ -129,13 +134,17 @@ def make_candidate_indexer(
     candidate_block_size: int,
     selector: TopKSelector,
 ) -> Tuple[PrefillCandidates, DecodeCandidates]:
+    from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
     from sglang.srt.runtime_context import get_parallel
 
     from .dense_blocks import DenseBlocksBackend
 
+    dense_blocks_cls = DenseBlocksBackend
+    if dsv41_sm90_on("indexer"):
+        from .sm90 import Sm90DenseBlocksBackend as dense_blocks_cls
     use_deep_gemm_prefill = _use_deep_gemm_prefill()
     use_sm90_prefill_scores = not use_deep_gemm_prefill and _use_sm90_prefill_scores()
-    dense_blocks = DenseBlocksBackend(
+    dense_blocks = dense_blocks_cls(
         token_to_kv_pool=token_to_kv_pool,
         req_to_token=req_to_token,
         candidate_topk_blocks=candidate_topk_blocks,

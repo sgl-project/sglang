@@ -198,6 +198,9 @@ def select_candidate_block_ids(
     padding = -width % block_size
     scores = F.pad(logits, (0, padding), value=-torch.inf) if padding else logits
     scores = scores.unflatten(-1, (-1, block_size)).amax(dim=-1)
+    if scores.dtype == torch.bfloat16:
+        # Match FP32 torch.topk tie-breaking on block maxima (width/block_size wide).
+        scores = scores.float()
     num_blocks = scores.size(-1)
     last = (compress_lens - 1) // block_size
     scores = scores.masked_fill(

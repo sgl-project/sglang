@@ -39,12 +39,16 @@ from typing import Dict, Optional, Tuple
 import torch
 
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import DIM_NOPE, DIM_ROPE
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.utils.device import async_h2d
 
 # Bf16 workspace per-token width, matching ``dequantize_k_cache_paged_dsv4``'s
 # output: 448 fp8 nope (dequanted) + 64 bf16 rope = 512.
 WORKSPACE_DIM = DIM_NOPE + DIM_ROPE
 DSV4_Q8KV8_PREFILL_ENV = "SGLANG_DSV4_Q8KV8_PREFILL"
+DSV41_REUSE_COMBINED_SPARSE_INDICES_ENV = (
+    "SGLANG_OPT_DSV41_REUSE_COMBINED_SPARSE_INDICES"
+)
 
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
     SPARSE_PREFILL_TOPK_ALIGNMENT,
@@ -52,6 +56,20 @@ from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import (
     combine_topk_swa_indices,
     combined_topk_width,
 )
+
+
+def reuse_combined_sparse_indices_enabled() -> bool:
+    """Return whether consumer prefill layers reuse the preceding index-source
+    layer's merged ``(topk + SWA)`` sparse indices within a prefill chunk."""
+    env_value = os.getenv(DSV41_REUSE_COMBINED_SPARSE_INDICES_ENV)
+    if env_value is not None:
+        return env_value.strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
+    return dsv41_sm90_on("indexer") or dsv41_sm90_on("cp")
 
 
 def use_dsv4_q8kv8_sparse_prefill(dsv4_prefill_backend: str = "auto") -> bool:
@@ -142,7 +160,9 @@ class CompressedGather:
     combined_lens: Optional[torch.Tensor] = None
     # Valid only for this forward's gather layout. Each ratio has its own
     # workspace; its compressed prefix survives consumer layers' SWA writes.
-    dequantized_source: Optional[tuple[int, int]] = None
+    dequantized_source: Optional[tuple] = None
+    c_page_size: Optional[int] = None
+    combined_cache_key: Optional[tuple] = None
 
 
 @dataclass
@@ -188,9 +208,10 @@ class SparsePrefillChunkCache:
     compressed: Dict[int, CompressedGather] = field(default_factory=dict)
     # C128 is chunk-invariant; reuse fixed-width H16 indices across its layers.
     c128_padded_combined_indices: Optional[torch.Tensor] = None
-    # Per-layer scratch only: combine overwrites all entries before attention.
-    # c0/c128 are cached across layers and must retain separate storage.
+    # Shared output buffers for c1/c2 keyed by combined width; owner tracks
+    # which ratio/version currently populates ``low_ratio_combined[width]``.
     low_ratio_combined: dict = field(default_factory=dict)
+    low_ratio_combined_owner: Dict[int, Optional[tuple]] = field(default_factory=dict)
     swa_indices: Optional[torch.Tensor] = None
     swa_lengths: Optional[torch.Tensor] = None
     # Host lengths avoid a device synchronization when sizing ragged gathers.
@@ -198,6 +219,8 @@ class SparsePrefillChunkCache:
     # CP can leave a request with no query rows on this rank. Such requests
     # have no representative page-table row and must not be gathered.
     query_lens_cpu: Optional[list[int]] = None
+    # combine_topk_swa_indices' sm90_tile, for every combine of this chunk.
+    sm90_tile: bool = False
 
     @classmethod
     def build(
@@ -217,6 +240,7 @@ class SparsePrefillChunkCache:
         request_window_layout=None,
         seq_lens_cpu: Optional[list[int]] = None,
         query_lens_cpu: Optional[list[int]] = None,
+        sm90_tile: bool = False,
     ) -> "SparsePrefillChunkCache":
         """``query_lens`` / ``query_pos``: the rows this forward runs (the extend, or
         a CP rank's interleaved share of it); the SWA gather spans the whole extend."""
@@ -267,6 +291,7 @@ class SparsePrefillChunkCache:
             swa_offsets=swa_offsets,
             swa_indices=swa_indices,
             swa_lengths=swa_lengths,
+            sm90_tile=sm90_tile,
         )
 
         # Pre-compute the c0 combine output: TOPK=0, compressed_base=0,
@@ -287,6 +312,7 @@ class SparsePrefillChunkCache:
             topk=0,
             swa_indices=swa_indices,
             swa_lengths=swa_lengths,
+            sm90_tile=sm90_tile,
         )
         return cache
 
@@ -308,8 +334,8 @@ class SparsePrefillChunkCache:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """``(flat_token_ids, combined_indices, combined_lens)`` for one compressed
         layer. c128 gathers every block and combines once per chunk; a top-k ratio
-        gathers from the page table once and combines per layer from the indexer's
-        raw top-k."""
+        gathers from the page table once and reuses the combined indices across
+        consumer layers while ``sparse_raw_indices(compress_ratio)`` is unchanged."""
         if compress_ratio == 128:
             page_indices = core_attn_metadata.sparse_page_indices(128)
             assert page_indices is not None
@@ -323,9 +349,56 @@ class SparsePrefillChunkCache:
         gather = self.ensure_compressed(
             compress_ratio, core_attn_metadata.page_table, c_page_size
         )
-        combined_indices, combined_lens = self.combine_compressed(
-            compress_ratio, raw_indices[: self.num_qo_tokens]
+        sparse_raw_indices = raw_indices[: self.num_qo_tokens]
+        get_version = getattr(
+            core_attn_metadata, "get_sparse_raw_indices_version", None
         )
+        raw_version = get_version(compress_ratio) if callable(get_version) else None
+        topk = sparse_raw_indices.shape[-1]
+        width = combined_topk_width(topk, self.swa_window_size)
+        cache_key = None
+        if (
+            reuse_combined_sparse_indices_enabled()
+            and raw_version is not None
+            and raw_version > 0
+        ):
+            cache_key = (
+                compress_ratio,
+                raw_version,
+                topk,
+                self.swa_window_size,
+                self.num_qo_tokens,
+                int(gather.compressed_base.data_ptr()),
+                int(gather.swa_base.data_ptr()),
+                c_page_size,
+                int(sparse_raw_indices.data_ptr()),
+                tuple(sparse_raw_indices.stride()),
+            )
+            if (
+                gather.combined_indices is not None
+                and gather.combined_lens is not None
+                and getattr(gather, "combined_cache_key", None) == cache_key
+                and (
+                    compress_ratio not in (1, 2)
+                    or self.low_ratio_combined_owner.get(width) == cache_key
+                )
+            ):
+                return (
+                    gather.flat_token_ids,
+                    gather.combined_indices,
+                    gather.combined_lens,
+                )
+        combined_indices, combined_lens = self.combine_compressed(
+            compress_ratio, sparse_raw_indices
+        )
+        if (
+            cache_key is not None
+            and combined_indices is gather.combined_indices
+            and combined_lens is gather.combined_lens
+        ):
+            gather.combined_cache_key = cache_key
+            if compress_ratio in (1, 2):
+                self.low_ratio_combined_owner[width] = cache_key
         return gather.flat_token_ids, combined_indices, combined_lens
 
     def ensure_c128(self, c128_page_indices: torch.Tensor) -> CompressedGather:
@@ -380,6 +453,7 @@ class SparsePrefillChunkCache:
             topk=c128_max,
             swa_indices=self.swa_indices,
             swa_lengths=self.swa_lengths,
+            sm90_tile=self.sm90_tile,
         )
 
         gather = CompressedGather(
@@ -423,7 +497,7 @@ class SparsePrefillChunkCache:
         scaffolding plus compressed/swa bases.
         """
         gather = self.compressed.get(compress_ratio)
-        if gather is not None:
+        if gather is not None and gather.c_page_size == c_page_size:
             return gather
         device = self.seq_lens.device
         c_max = max(self.max_seq_len // compress_ratio, 1)
@@ -472,6 +546,7 @@ class SparsePrefillChunkCache:
             flat_token_ids=flat_ids,
             compressed_base=compressed_base,
             swa_base=swa_base,
+            c_page_size=c_page_size,
         )
         self.compressed[compress_ratio] = gather
         return gather
@@ -489,13 +564,27 @@ class SparsePrefillChunkCache:
         topk = sparse_raw_indices.shape[-1]
         width = combined_topk_width(topk, self.swa_window_size)
         if compress_ratio in (1, 2) and width in self.low_ratio_combined:
-            gather.combined_indices, gather.combined_lens = self.low_ratio_combined[
-                width
-            ]
-        if gather.combined_indices is None:
+            cached_indices, cached_lens = self.low_ratio_combined[width]
+            if (
+                cached_indices.shape == (self.num_qo_tokens, width)
+                and cached_lens.shape == (self.num_qo_tokens,)
+            ):
+                gather.combined_indices, gather.combined_lens = (
+                    cached_indices,
+                    cached_lens,
+                )
+            else:
+                gather.combined_indices = None
+                gather.combined_lens = None
+        if (
+            gather.combined_indices is None
+            or gather.combined_indices.shape != (self.num_qo_tokens, width)
+            or gather.combined_lens is None
+            or gather.combined_lens.shape != (self.num_qo_tokens,)
+        ):
             device = self.seq_lens.device
             gather.combined_indices = torch.full(
-                (self.num_qo_tokens, combined_topk_width(topk, self.swa_window_size)),
+                (self.num_qo_tokens, width),
                 -1,
                 dtype=torch.int32,
                 device=device,
@@ -503,12 +592,10 @@ class SparsePrefillChunkCache:
             gather.combined_lens = torch.zeros(
                 self.num_qo_tokens, dtype=torch.int32, device=device
             )
+        setattr(gather, "combined_cache_key", None)
         if compress_ratio in (1, 2):
-            self.low_ratio_combined[width] = (
-                gather.combined_indices,
-                gather.combined_lens,
-            )
-        return combine_topk_swa_indices(
+            self.low_ratio_combined_owner[width] = None
+        combined_indices, combined_lens = combine_topk_swa_indices(
             topk_indices=sparse_raw_indices,
             query_start_loc=self.query_start_loc,
             query_pos=self.query_pos,
@@ -523,4 +610,13 @@ class SparsePrefillChunkCache:
             out_lens=gather.combined_lens,
             swa_indices=self.swa_indices,
             swa_lengths=self.swa_lengths,
+            sm90_tile=self.sm90_tile,
         )
+        gather.combined_indices = combined_indices
+        gather.combined_lens = combined_lens
+        if compress_ratio in (1, 2):
+            self.low_ratio_combined[width] = (
+                combined_indices,
+                combined_lens,
+            )
+        return combined_indices, combined_lens

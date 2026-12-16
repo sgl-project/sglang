@@ -1067,6 +1067,11 @@ class C4IndexerBackendMixin:
             else:
                 run_paged_indexer(all_rows, deep_gemm_metadata)
 
+        if core_metadata.c4_sparse_raw_indices is not None:
+            bump = getattr(core_metadata, "bump_sparse_raw_indices_version", None)
+            if callable(bump):
+                bump(4)
+
         if hisparse_coordinator is not None:
             if hisparse_decode:
                 compress_layer_id = token_to_kv_pool.layer_mapping[

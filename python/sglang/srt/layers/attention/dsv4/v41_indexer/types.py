@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Protocol, Tuple, TypeVar
 import msgspec
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.utils.common import ceil_align, ceil_div
 from sglang.srt.utils.device import async_h2d
 
@@ -87,8 +88,9 @@ class PrefillInputs(msgspec.Struct, frozen=True, kw_only=True):
     k_slots: torch.Tensor
     # ratio -> scoring.PrefillIndexPlan, filled by the first layer of each ratio and
     # reused by the rest of the forward; None when the metadata has no snapshot, so
-    # every layer builds its own.
-    index_plans: Optional[Dict[int, object]]
+    # every layer builds its own. The SM90 path keeps its per-ratio layouts under
+    # ("sm90_...", ratio) keys.
+    index_plans: Optional[Dict[object, object]]
     # [rows, pages] int32 at the KV page size; the index-K pool pages it with
     # expand_index_page_table.
     kv_page_table: torch.Tensor
@@ -133,9 +135,89 @@ class DecodeInputs(msgspec.Struct, frozen=True, kw_only=True):
     # (q_fp4, q_sf, weights) of `index_q_and_weights`, when the caller projected
     # them ahead of the scoring; None projects them at the scoring.
     index_q: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
+    # Set when the rows are rows [row_offset, row_offset + rows) of the batch, the
+    # ones this rank attends under the SM90 head<->row all-to-all; the per-row
+    # tables of paged_metadata still cover the whole batch.
+    row_offset: Optional[int] = None
+
+    # Optional existing SM90 projections (post-RoPE Q, scaled head weights).
+    projected: Optional[tuple[Optional[torch.Tensor], torch.Tensor]] = None
+    # Optional per-step cache of gathered freqs_cis[positions] shared across layers
+    # on the same step when any caller still needs materialized per-token freqs.
+    gathered_freqs_cache: Optional[Dict[tuple[int, int, int], torch.Tensor]] = None
+
+    def gathered_freqs(self) -> torch.Tensor:
+        """Return ``self.freqs_cis[self.positions]``, reusing the per-step cache
+        when ``gathered_freqs_cache`` is attached (stream-keyed for CUDA safety)."""
+        if self.gathered_freqs_cache is None:
+            return self.freqs_cis[self.positions]
+        if self.freqs_cis.is_cuda:
+            cur_stream = torch.cuda.current_stream()
+            stream_id = int(getattr(cur_stream, "cuda_stream", id(cur_stream)))
+        else:
+            stream_id = 0
+        key = (id(self.freqs_cis), id(self.positions), stream_id)
+        cached = self.gathered_freqs_cache.get(key)
+        if cached is None:
+            cached = self.freqs_cis[self.positions]
+            self.gathered_freqs_cache[key] = cached
+        return cached
+
+    def _project_queries(self) -> torch.Tensor:
+        if envs.SGLANG_OPT_DSV41_INDEXER_PRESCORE_HOIST.get():
+            return self.indexer.queries(
+                self.q_lora, self.freqs_cis, positions=self.positions
+            )
+        return self.indexer.queries(self.q_lora, self.freqs_cis[self.positions])
+
+    def project_on_stream(
+        self, producer: torch.cuda.Stream, projector: torch.cuda.Stream
+    ) -> DecodeInputs:
+        # Small head weights use tiny_gemm_bf16. A merged WQ-B result only
+        # needs RoPE. Both kernels own their outputs and share no GEMM scratch.
+        if not 0 < self.x.shape[0] <= self.indexer.weights_proj_small_max_m:
+            return self
+        scorer = torch.cuda.current_stream()
+        projector.wait_stream(producer)
+        with torch.cuda.stream(projector):
+            weights = self.indexer.head_weights(self.x)
+            q = None
+            if self.indexer.has_projected_queries(self.q_lora):
+                q = self._project_queries()
+        scorer.wait_stream(projector)
+        # The scorer consumes tensors allocated on the projector's stream, and the
+        # caller drops them before _forward_prepare joins the scorer into the producer.
+        # Eager: record their use before later projections can recycle those blocks.
+        # Captured with the native allocator: a freed block is reused only by the
+        # projector's next fork, which follows that join, so recording would only pin
+        # the blocks in the graph pool until capture ends. cudaMallocAsync frees
+        # stream-ordered at the drop; only a recorded use orders the free after the read.
+        if not (
+            torch.cuda.is_current_stream_capturing()
+            and torch.cuda.get_allocator_backend() == "native"
+        ):
+            weights.record_stream(scorer)
+            if q is not None:
+                q.record_stream(scorer)
+        return msgspec.structs.replace(self, projected=(q, weights))
+
+    def queries_and_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.projected is None:
+            q = self._project_queries()
+            return q, self.indexer.head_weights(self.x)
+        q, weights = self.projected
+        if q is None:
+            q = self._project_queries()
+        return q, weights
 
     def reset_outputs(self) -> None:
         self.out_page_indices.fill_(-1)
+
+    def batch_rows(self, table: torch.Tensor, rows: int) -> torch.Tensor:
+        """The rows of a per-batch-row table that the first ``rows`` of these
+        inputs are."""
+        start = self.row_offset or 0
+        return table[start : start + rows]
 
 
 class CapturedPrefillInputs(msgspec.Struct, frozen=True, kw_only=True):

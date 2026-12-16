@@ -6,7 +6,8 @@ share that storage.
 
 from __future__ import annotations
 
-from typing import Optional, Tuple
+import os
+from typing import Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -23,6 +24,8 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import (
     fake_quant_compressed_kv,
     fake_quant_fp4,
 )
+from sglang.srt.environ import envs
+from sglang.srt.layers.dsv41_sm90 import dsv41_sm90_on
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
@@ -141,6 +144,7 @@ class DeepseekV41Compressor(nn.Module):
     ):
         super().__init__()
         self.compress_ratio = compress_ratio
+        self.cp_c2_local_min_rows: Optional[int] = None
         self.norm = RMSNorm(head_dim, eps)
         # The loader concatenates ratio-2 wkv/wgate when it finds wkv_gate.weight;
         # ratio 1 must retain wkv.weight because there is no gate half to load.
@@ -190,8 +194,13 @@ class DeepseekV41Compressor(nn.Module):
 
 
 # Decode batches up to 32 rows take the tiny GEMM for the two shapes it was measured
-# on: weights_proj (32 heads x 5120) and wk (128 x 512).
+# on: weights_proj (32 heads x 5120) and wk (128 x 512); on SM90 H20 tiny_gemm_bf16
+# beats cuBLAS up to M=256 on (32, 5120) and M=64 on (128, 512).
 _TINY_GEMM_SHAPES = ((32, 5120), (128, 512))
+_TINY_GEMM_SM90_MAX_M = {
+    (32, 5120): 256,
+    (128, 512): 64,
+}
 
 
 def _tiny_gemm_max_m(n: int, k: int) -> int:
@@ -200,9 +209,21 @@ def _tiny_gemm_max_m(n: int, k: int) -> int:
         (n, k) not in _TINY_GEMM_SHAPES
         or not torch.cuda.is_available()
         or torch.version.hip is not None
-        or torch.cuda.get_device_capability()[0] < 9
     ):
         return -1
+    major, minor = torch.cuda.get_device_capability()
+    if major < 9:
+        return -1
+    if (
+        (major, minor) == (9, 0)
+        and os.environ.get(
+            "SGLANG_OPT_DSV41_TINY_GEMM_MAX_M",
+            "1" if dsv41_sm90_on("indexer") else "0",
+        )
+        == "1"
+        and os.environ.get("SGLANG_OPT_DSV41_QUANT_AND_INDEXER_CLEANUP", "1") != "0"
+    ):
+        return _TINY_GEMM_SM90_MAX_M[(n, k)]
     return 32
 
 
@@ -267,20 +288,38 @@ class DeepseekV41Indexer(nn.Module):
             return tiny_gemm_bf16(latent, self.wk.weight)
         return self.wk(latent)
 
-    def index_keys(self, latent: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
+    def index_keys(
+        self,
+        latent: torch.Tensor,
+        freqs: torch.Tensor,
+        positions: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """Pre-RoPE latents [n, D] -> fp4-rounded index keys [n, index_head_dim]."""
         k = self.k_norm(self.forward_wk(latent))
-        return _rope_fq4(k, freqs, self.rope_head_dim)
+        return _rope_fq4(k, freqs, self.rope_head_dim, positions=positions)
+
+    def has_projected_queries(self, q_lora) -> bool:
+        idx_proj_dim = self.n_local_heads * self.index_head_dim
+        return (
+            isinstance(q_lora, torch.Tensor)
+            and q_lora.ndim == 2
+            and q_lora.shape[1] == idx_proj_dim
+            and idx_proj_dim != self.wq_b.input_size
+        )
 
     def queries(
         self,
-        q_lora: torch.Tensor,
+        q_lora: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
         freqs: torch.Tensor,
         positions: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """freqs per token, or the whole table with positions (gathered inside the
-        fused RoPE launch)."""
-        q, _ = self.wq_b(q_lora)
+        fused RoPE launch). Accepts pre-projected ``[tokens, n_local_heads * index_head_dim]``
+        bf16 slices produced by the merged ``[wq_b; indexer.wq_b]`` GEMM."""
+        if self.has_projected_queries(q_lora):
+            q = q_lora
+        else:
+            q, _ = self.wq_b(q_lora)
         q = q.view(q.shape[0], self.n_local_heads, self.index_head_dim)
         return _rope_fq4(q, freqs, self.rope_head_dim, positions=positions)
 
@@ -296,7 +335,13 @@ class DeepseekV41Indexer(nn.Module):
         return self.softmax_scale * self.n_heads**-0.5
 
     def head_weights(self, x: torch.Tensor) -> torch.Tensor:
-        return self.head_weights_raw(x) * self.head_weight_scale
+        w = self.head_weights_raw(x)
+        if (
+            envs.SGLANG_OPT_DSV41_INDEXER_PRESCORE_HOIST.get()
+            and not w.requires_grad
+        ):
+            return w.mul_(self.head_weight_scale)
+        return w * self.head_weight_scale
 
     def scores(
         self, q: torch.Tensor, k: torch.Tensor, weights: torch.Tensor
