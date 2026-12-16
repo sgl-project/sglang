@@ -62,7 +62,11 @@ from sglang.srt.layers.moe import (
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
+from sglang.srt.layers.moe.topk import (
+    TopK,
+    TopKOutputFormat,
+    maybe_broadcast_topk_output,
+)
 from sglang.srt.layers.moe.utils import (
     RoutingMethodType,
     filter_moe_weight_param_global_expert,
@@ -1026,7 +1030,9 @@ class XllmSparseMoeBlock(nn.Module):
 
     def _forward_router_experts(self, hidden_states: torch.Tensor):
         router_logits = self.gate(hidden_states)
-        topk_output = self.topk.forward_native(hidden_states, router_logits)
+        topk_output = maybe_broadcast_topk_output(
+            self.topk.forward_native(hidden_states, router_logits)
+        )
         # Apply router scaling factor after renormalization
         # TopK output is a NamedTuple (immutable), so we must replace it
         if self.router_scaling_factor != 1.0:
