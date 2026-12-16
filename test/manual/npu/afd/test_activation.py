@@ -134,7 +134,7 @@ if __name__ == "__main__":
         torch.npu.get_device_name(0),
     )
     eager()
-    for rows in (1024, 4096):
+    for rows in (1024, 4096, 8192):
         replay(rows, args.benchmark)
     check_rounding()
     print("PASS eager and graph replay")
