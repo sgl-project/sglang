@@ -1103,8 +1103,8 @@ class ModelConfig:
             )
         )
         has_dsv41_vision = (
-            self.hf_config.model_type == "deepseek_v41"
-            and self.hf_config.vision_n_layers > 0
+            self.hf_config.model_type in ("deepseek_v41", "deepseek_v4")
+            and getattr(self.hf_config, "vision_n_layers", 0) > 0
         )
         self.is_multimodal = (
             enable_multimodal

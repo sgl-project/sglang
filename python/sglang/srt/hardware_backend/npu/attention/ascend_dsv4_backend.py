@@ -28,6 +28,9 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.layers.attention.dsv4.visible_window_sparse import (
+    build_visible_window_sparse_metadata,
+)
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -2953,6 +2956,8 @@ class DeepseekV4AscendAttnBackend(
         self._dsv4_sliding_window_size = (
             cfg.sliding_window_size if cfg.sliding_window_size is not None else 128
         )
+        self._dsv4_vision_max_n_token = int(getattr(hf, "vision_max_n_token", 0) or 0)
+        self._dsv4_has_vision = self._dsv4_vision_max_n_token > 0
         self._dsv4_unique_compress_ratios = list(
             dict.fromkeys(self._dsv4_compress_ratios)
         )
@@ -3143,6 +3148,54 @@ class DeepseekV4AscendAttnBackend(
         # Keep the logical window for the legacy DSpark ABI. The kernel
         # adapter maps explicit A5 sparse attention to the released -1/-1 ABI.
         fm.ori_win_left = self._dsv4_sliding_window_size + block_size - 1
+        fm.ori_win_right = 0
+
+    def _init_dsv4_visible_window_sparse_metadata(
+        self, forward_batch: ForwardBatch
+    ) -> None:
+        """Explicit SWA indices with visible windows for image blocks.
+
+        Image tokens attend over a shifted, right-extended window; tokens
+        outside image blocks keep the causal sliding window. Only extend
+        prefill chunks carrying image spans need this.
+        """
+        fm = self.forward_metadata
+        if (
+            not self._dsv4_has_vision
+            or self._dsv4_has_low_ratio
+            or fm.ori_sparse_indices is not None
+        ):
+            return
+        mode = forward_batch.forward_mode
+        if (
+            not mode.is_extend()
+            or mode.is_target_verify()
+            or mode.is_draft_extend_v2()
+            or forward_batch.mm_inputs is None
+            or forward_batch.extend_prefix_lens_cpu is None
+            or forward_batch.extend_seq_lens_cpu is None
+            or forward_batch.out_cache_loc is None
+        ):
+            return
+        num_tokens = int(forward_batch.out_cache_loc.shape[0])
+        width = _dspark_sparse_width(
+            self._dsv4_sliding_window_size, self._dsv4_vision_max_n_token
+        )
+        rows = build_visible_window_sparse_metadata(
+            mm_inputs=forward_batch.mm_inputs,
+            extend_prefix_lens=forward_batch.extend_prefix_lens_cpu,
+            extend_seq_lens=forward_batch.extend_seq_lens_cpu,
+            swa_window=self._dsv4_sliding_window_size,
+            sparse_width=width,
+            num_tokens=num_tokens,
+            device=forward_batch.out_cache_loc.device,
+        )
+        if rows is None:
+            return
+        fm.ori_sparse_indices, fm.ori_topk_length = rows
+        fm.ori_mask_mode = 0
+        # Widest possible visible window; explicit indices define the mask.
+        fm.ori_win_left = width - 1
         fm.ori_win_right = 0
 
     def _build_dspark_sparse_metadata(
@@ -4514,6 +4567,7 @@ class DeepseekV4AscendAttnBackend(
             fm.block_tables_swa if fm.block_tables_swa is not None else fm.block_tables
         )
         self._init_dspark_sparse_metadata(forward_batch)
+        self._init_dsv4_visible_window_sparse_metadata(forward_batch)
         fm.kernel_metadata = self._compute_kernel_metadata(forward_batch)
 
         if self._dsv4_compress_ratios:
@@ -4707,13 +4761,13 @@ class DeepseekV4AscendAttnBackend(
             ),
         }
         shared_kwargs = base_kwargs | common
-        c1a_kwargs = shared_kwargs
         ori_sparse_indices = fm.ori_sparse_indices
         if ori_sparse_indices is not None:
-            c1a_kwargs = c1a_kwargs | {
+            shared_kwargs = shared_kwargs | {
                 "ori_topk": ori_sparse_indices.shape[-1],
                 "ori_topk_length": fm.ori_topk_length,
             }
+        c1a_kwargs = shared_kwargs
         metadata_op, _ = _sparse_attn_ops()
         c1a_metadata = metadata_op(**c1a_kwargs)
         kernel_metadata = {"c1a_metadata": c1a_metadata}
@@ -4971,9 +5025,9 @@ class DeepseekV4AscendAttnBackend(
                 has_cmp_kv=True,
             ),
             cu_seqlens_q=fm.actual_seq_lengths_q_pa,
-            ori_mask_mode=4,
-            ori_win_left=self._dsv4_sliding_window_size - 1,
-            ori_win_right=0,
+            ori_mask_mode=fm.ori_mask_mode,
+            ori_win_left=fm.ori_win_left,
+            ori_win_right=fm.ori_win_right,
             layout_q="TND",
             layout_kv="PA_BBND",
             q=q,
@@ -4988,6 +5042,10 @@ class DeepseekV4AscendAttnBackend(
             cmp_block_table=cmp_block_table,
         )
         attn_kwargs |= _seqused_q_kwargs(fm.actual_seq_lengths_q_pa)
+        ori_sparse_indices = fm.ori_sparse_indices
+        if ori_sparse_indices is not None:
+            attn_kwargs["ori_sparse_indices"] = ori_sparse_indices
+            attn_kwargs["ori_topk_length"] = fm.ori_topk_length
         # c4 attends via indexer topk; c128 reads the full compressed history
         topk = None
         attn_kwargs["cmp_sparse_indices"] = None

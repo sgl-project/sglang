@@ -456,8 +456,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # --- model flags ----------------------------------------------
         self.quant_config = getattr(model_runner.model, "quant_config", None)
         self.is_multimodal = model_runner.model_config.is_multimodal
-        self.is_dsv41_model = (
-            model_runner.model_config.hf_config.model_type == "deepseek_v41"
+        hf_config = model_runner.model_config.hf_config
+        self.is_dsv41_model = hf_config.model_type == "deepseek_v41" or (
+            hf_config.model_type == "deepseek_v4"
+            and int(getattr(hf_config, "vision_n_layers", 0) or 0) > 0
         )
         self.enable_lora = model_runner.lora_manager is not None
         # Classification/reward forwards branch on return_pooled_hidden_states;

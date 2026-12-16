@@ -1,0 +1,178 @@
+---
+title: "DeepSeek-V4-Flash-Vision-Exp"
+metatags:
+  description: "Deploy DeepSeek-V4-Flash-Vision-Exp multimodal model on Ascend A3 Series NPUs with SGLang, covering image preprocessing, dsv4 attention backend, chunked prefill, and multi-image requests."
+tag: NEW
+---
+
+## Introduction
+
+DeepSeek-V4-Flash-Vision-Exp is the multimodal variant of DeepSeek-V4-Flash. It adds a 32-layer vision tower
+(1024 hidden size, 16 heads, patch size 14, 3x3 pixel-unshuffle aligner) to the DeepSeek-V4 MoE language backbone,
+and expands each image into a variable-length sentinel block (`IMAGE_START`, `IMAGE_PAD`, `IMAGE`, `IMAGE_NEW_LINE`,
+`IMAGE_END`) of at most 384 tokens. The model uses hash MoE routing on the first three layers, visible-window
+sliding-window attention inside image blocks during prefill, and a separate vision-expert correction bias for image
+tokens.
+
+This guide covers single-node deployment on an A3 Series node with 8 NPUs (TP=8, DP Attention=8). The same checkpoint
+also runs language-model-only with `--language-model-only`.
+
+## Configuration summary
+
+| Area | A3 Series (8 NPUs) |
+|------|--------------------|
+| Hardware | 8 NPUs per node |
+| Attention | `--attention-backend dsv4` |
+| Tensor / attention data parallelism | `--tp-size 8 --attn-dp-size 8` |
+| MoE communication | `--moe-a2a-backend deepep --deepep-mode auto` |
+| DP language-model head | `--enable-dp-lm-head` |
+| Chunked prefill | `--chunked-prefill-size 131072` (image blocks are prefilled atomically) |
+| Decode graph batch sizes | `--cuda-graph-bs-decode 1 2 4 8 16 25` |
+| Multimodal | Enabled by default when the checkpoint has `vision_n_layers > 0` |
+
+## Prerequisites
+
+### Environment
+
+Prepare an A3 Series host with 8 NPUs, install a compatible Ascend driver, CANN, TorchNPU, ATB, and `sgl_kernel_npu`,
+and use an SGLang checkout that includes DeepSeek-V4-Flash-Vision-Exp support. The vision tower runs in BF16 and does
+not require graph capture; image prefill chunks take the eager path with explicit visible-window attention metadata.
+
+### Model weights
+
+Download `deepseek-ai/DeepSeek-V4-Flash-Vision-Exp` and set `MODEL_PATH` to the checkpoint directory. The checkpoint
+keeps `model_type` as `deepseek_v4` and adds flat vision fields (`vision_n_layers`, `vision_dim`, `vision_n_heads`,
+`vision_inter_dim`, `vision_patch_size`, `vision_downsample_ratio`, `vision_max_n_token`, `vision_min_pixels`,
+`vision_max_wh_ratio`). The image placeholder token is `<｜deepseek_image｜>` from the tokenizer.
+
+## Installation
+
+The runtime dependencies are provided by the platform Docker image. Pull the image and start a container with the
+Ascend devices and driver mounted:
+
+```shell
+NAME=sglang-deepseek-v4-flash-vision-exp
+
+docker pull swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+
+docker run -itd --shm-size=16g --name "$NAME" \
+    --privileged=true --net=host \
+    -e ASCEND_VISIBLE_DEVICES=0-7 \
+    -v /etc/ascend_install.info:/etc/ascend_install.info \
+    -v /usr/local/sbin:/usr/local/sbin \
+    -v /usr/local/Ascend/driver:/usr/local/Ascend/driver \
+    -v /usr/local/Ascend/firmware:/usr/local/Ascend/firmware \
+    -v /path/to/models:/models \
+    --entrypoint=bash \
+    swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060
+
+docker exec -it "$NAME" bash
+```
+
+<Tip>
+If the weights are stored on the host, mount their directory into the container as shown above and update `MODEL_PATH`.
+</Tip>
+
+## Launch
+
+Save the script as `launch_dsv4_flash_vision_a3.sh` and set `MODEL_PATH` to the checkpoint directory.
+
+```shell
+# Host settings
+if [[ -w /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
+  echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor >/dev/null
+fi
+sysctl -w vm.swappiness=0
+sysctl -w kernel.numa_balancing=0
+
+# Runtime environment
+export HCCL_OP_EXPANSION_MODE=AIV
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export STREAMS_PER_DEVICE=32
+export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
+export HCCL_SOCKET_IFNAME="${HCCL_SOCKET_IFNAME:-lo}"
+export SGLANG_SET_CPU_AFFINITY=1
+export INF_NAN_MODE_FORCE_DISABLE=1
+export HCCL_BUFFSIZE=400
+export DEEPEP_HCCL_BUFFSIZE=1800
+export DEEPEP_NORMAL_COMBINE_ENABLE_LONG_SEQ=1
+export DEEPEP_NORMAL_LONG_SEQ_ROUND=16
+export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=2048
+export SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK=150
+
+# DeepSeek-V4 optimization settings
+export SGLANG_OPT_FUSE_WQA_WKV=0
+export SGLANG_OPT_BF16_FP32_GEMM_ALGO=torch
+export SGLANG_OPT_USE_FUSED_HASH_TOPK=False
+export SGLANG_OPT_USE_TILELANG_MHC_PRE=False
+export SGLANG_OPT_DEEPGEMM_HC_PRENORM=False
+export SGLANG_OPT_USE_TILELANG_MHC_POST=False
+export SGLANG_OPT_FP8_WO_A_GEMM=False
+
+source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then
+  source /usr/local/memfabric_hybrid/set_env.sh
+fi
+
+export MODEL_PATH="${MODEL_PATH:-/models/DeepSeek-V4-Flash-Vision-Exp}"
+
+python3 -m sglang.launch_server \
+  --model-path "$MODEL_PATH" \
+  --served-model-name dsv4-flash-vision \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --tp-size 8 \
+  --trust-remote-code \
+  --attention-backend dsv4 \
+  --device npu \
+  --attn-dp-size 8 \
+  --enable-dp-lm-head \
+  --watchdog-timeout 9000 \
+  --max-running-requests 200 \
+  --mem-fraction-static 0.83 \
+  --max-prefill-tokens 131072 \
+  --chunked-prefill-size 131072 \
+  --kv-cache-dtype auto \
+  --reasoning-parser deepseek-v4 \
+  --moe-a2a-backend deepep \
+  --deepep-mode auto \
+  --enable-metrics \
+  --cuda-graph-bs-decode 1 2 4 8 16 25 \
+  "$@"
+```
+
+For text-only serving, append `--language-model-only`. DSpark speculative decoding can be enabled with the arguments
+from the [DeepSeek-V4.1-Flash tutorial](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/deepseek_v4.1_flash);
+image spans disable token-budget overlap and prefill graphs but keep decode graphs.
+
+## Send multimodal requests
+
+The server accepts standard OpenAI-compatible image requests. Each `<image>` placeholder in the rendered prompt is
+replaced by the expanded image block; multiple images and long text can be mixed in one request.
+
+```shell
+curl http://127.0.0.1:30000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "dsv4-flash-vision",
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "Describe the image."},
+        {"type": "image_url", "image_url": {"url": "file:///path/to/image.png"}}
+      ]
+    }],
+    "max_tokens": 256,
+    "temperature": 0
+  }'
+```
+
+## Notes
+
+- Image preprocessing follows the reference `image_processor.py` (RGB, aspect clamp to 8:1, minimum pixels 147456,
+  max 384 tokens per image, 4-token compression alignment).
+- An image block is never split across prefill chunks or prefix-cache boundaries; the scheduler shrinks a chunk cut
+  back to the block start when necessary.
+- `sgl-eval` MMMU-Pro and numeric accuracy/latency reports are tracked in the repository test
+  `test/registered/npu/vlm_models/test_npu_deepseek_v4_flash_vision_exp.py`.

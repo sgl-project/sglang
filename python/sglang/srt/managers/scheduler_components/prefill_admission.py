@@ -8,6 +8,7 @@ from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
 )
+from sglang.srt.layers.attention.dsv4.visible_window import image_span_aligned_extend_end
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.runtime_context import (
     get_context,
@@ -1083,13 +1084,21 @@ class PrefillAdder:
         )
         if _rem_tokens is None:
             return None
-        truncated = cand_extend_input_len > _rem_tokens
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
+        )
+        # DeepSeek-V4 image blocks must prefill in one chunk: shrink a cut
+        # back to the block start rather than split it.
+        new_len = (
+            image_span_aligned_extend_end(
+                req.multimodal_inputs, req.prefix_len + new_len
+            )
+            - req.prefix_len
         )
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
             return None
+        truncated = cand_extend_input_len > new_len
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
@@ -1600,6 +1609,12 @@ class PrefillAdder:
                     )
                 end = (prefix_len + extend_len) // self.page_size * self.page_size
                 extend_len = end - prefix_len
+            extend_len = (
+                image_span_aligned_extend_end(
+                    req.multimodal_inputs, prefix_len + extend_len
+                )
+                - prefix_len
+            )
             if extend_len <= 0 or self._cuts_bidir_prompt(
                 req=req, cut=prefix_len + extend_len
             ):

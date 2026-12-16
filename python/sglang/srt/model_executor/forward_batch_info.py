@@ -606,6 +606,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     can_run_dp_prefill_cuda_graph: bool = False
     dp_prefill_cuda_graph_max_prefix_len: int = 0
     global_forward_mode: Optional[ForwardMode] = None
+    # DeepSeek-V4 vision: True at image-block rows of the pre-prompt input_ids
+    # (snapshotted before pad ids are remapped to image_token_id).
+    dsv4_image_mask: Optional[torch.Tensor] = None
+    dsv4_has_image_tokens: bool = False
 
     # Current layer-stack invocation; each TBO child owns a separate stream.
     residual_stream: Optional[ResidualStream] = None
