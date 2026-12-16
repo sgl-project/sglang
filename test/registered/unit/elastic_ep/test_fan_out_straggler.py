@@ -84,7 +84,7 @@ class TestFanOutStraggler(CustomTestCase):
             await asyncio.sleep(0)
             comm.handle_recv("r3", sender=3)
             comm.handle_recv("r2", sender=2)
-            comm.set_fan_out(2, live_senders=2)
+            comm.set_fan_out(2, live_senders=range(2))
             await asyncio.sleep(0.01)
             pending = not call.done()
             comm.handle_recv("r0", sender=0)
