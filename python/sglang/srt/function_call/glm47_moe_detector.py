@@ -335,6 +335,8 @@ class Glm47MoeDetector(BaseFormatDetector):
         )
         self._open_call: Optional[tuple[str, int]] = None
         self._end_scan_pos = 0
+        # Calls whose name was sent but whose </tool_call> has not arrived.
+        self.incomplete_tool_call_indices: set[int] = set()
         self._reset_streaming_state()
 
     def _reset_streaming_state(self) -> None:
@@ -607,11 +609,17 @@ class Glm47MoeDetector(BaseFormatDetector):
         self._streamed_raw_length = 0
         self._reset_streaming_state()
 
-        # Record tool info
+        # A call gets its slot only once it has a name, so a nameless call
+        # leaves nothing for the end-of-stream flush to complete.
+        while len(self.prev_tool_call_arr) <= self.current_tool_id:
+            self.prev_tool_call_arr.append({})
+        while len(self.streamed_args_for_tool) <= self.current_tool_id:
+            self.streamed_args_for_tool.append("")
         self.prev_tool_call_arr[self.current_tool_id] = {
             "name": func_name,
             "arguments": {},
         }
+        self.incomplete_tool_call_indices.add(self.current_tool_id)
 
         return ToolCallItem(
             tool_index=self.current_tool_id,
@@ -740,6 +748,7 @@ class Glm47MoeDetector(BaseFormatDetector):
         self._buffer = current_text[match_end_pos:]
 
         # Reset state for next tool call
+        self.incomplete_tool_call_indices.discard(self.current_tool_id)
         self.current_tool_id += 1
         self.current_tool_name_sent = False
         self._streamed_raw_length = 0
@@ -811,12 +820,6 @@ class Glm47MoeDetector(BaseFormatDetector):
                 self._streamed_raw_length = 0
                 self.current_tool_name_sent = False  # Reset for new tool call
                 self._reset_streaming_state()
-
-            # Ensure tracking arrays are large enough (keeping existing logic)
-            while len(self.prev_tool_call_arr) <= self.current_tool_id:
-                self.prev_tool_call_arr.append({})
-            while len(self.streamed_args_for_tool) <= self.current_tool_id:
-                self.streamed_args_for_tool.append("")
 
             # Determine if function name is complete by checking for <arg_key> in the full text
             # This is important for streaming scenarios where args come in later chunks
