@@ -718,6 +718,11 @@ class Envs:
     # logits gather) on 56 rows. Same kernels per row; the dense GEMMs may pick another
     # split-K tactic at the smaller m (BF16 GEMM, FP32 accumulate either way).
     SGLANG_OPT_DSPARK_DRAFT_GRAPH_LOCAL_BS = EnvBool(False)
+    # The vanilla Markov head's per-step markov_w1 row lookup (one row per request a
+    # draft step) through the Triton row-gather embedding kernel (one CTA per row and
+    # 1024 columns) instead of nn.Embedding's index_select, whose small-index CUDA
+    # kernel runs on 2 CTAs at decode batch sizes. Same values (a row copy).
+    SGLANG_OPT_DSPARK_MARKOV_W1_GATHER = EnvBool(False)
     # With SGLANG_OPT_DSPARK_VOCAB_PARALLEL_DRAFT on a vanilla markov head: each
     # draft step is one kernel (resolve the previous token from the exchanged
     # candidates, its w1 row, the w2-shard bias GEMV, add, round, keep and select)

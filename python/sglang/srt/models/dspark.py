@@ -237,6 +237,9 @@ class BaseDSparkMarkovHead(nn.Module, ABC):
     step_vocab_limit: Optional[int] = None
 
 
+_MARKOV_W1_GATHER = envs.SGLANG_OPT_DSPARK_MARKOV_W1_GATHER.get()
+
+
 class VanillaMarkov(BaseDSparkMarkovHead):
     # This rank's lm_head vocab rows of markov_w2; None biases the whole vocab.
     _w2_rows: Optional[slice] = None
@@ -303,6 +306,22 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         self.vocab_shard = VocabShard(start=start, width=end - start, gather=gather)
 
     def get_prev_embeddings(self, token_ids: torch.Tensor) -> torch.Tensor:
+        if _MARKOV_W1_GATHER and token_ids.is_cuda:
+            # SGLANG_OPT_DSPARK_MARKOV_W1_GATHER: the same rows, gathered by the
+            # Triton embedding kernel (full table: every id in [0, vocab) is valid).
+            from sglang.kernels.ops.embeddings.vocab_parallel_embedding import (
+                vocab_parallel_embedding,
+            )
+
+            return vocab_parallel_embedding(
+                token_ids.contiguous(),
+                self.markov_w1.weight,
+                0,
+                self.vocab_size,
+                0,
+                0,
+                0,
+            )
         return self.markov_w1(token_ids.long())
 
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
