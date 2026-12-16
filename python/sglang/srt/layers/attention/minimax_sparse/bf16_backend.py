@@ -18,7 +18,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_schedule, get_spec
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -129,7 +129,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
 
         self.indexer_cp = make_indexer_cp(self, runner, self._sparse_cfg)
 
-        self.use_flashinfer_index_topk = self._init_flashinfer_index_topk()
+        self.use_flashinfer_index_topk = self._init_flashinfer_index_topk(runner)
         # (owning ForwardBatch, IndexTopkPlan or None), one per prefill forward.
         self._prefill_index_topk_plan: Optional[tuple] = None
 
@@ -157,7 +157,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
     def _init_platform_extensions(self, spec) -> None:
         del spec
 
-    def _init_flashinfer_index_topk(self) -> bool:
+    def _init_flashinfer_index_topk(self, runner: ModelRunner) -> bool:
         """Whether score-only prefill layers index through FlashInfer on SM107."""
         device = self.req_to_token.device
         if not (
@@ -174,17 +174,30 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         # FlashInfer is optional (the ROCm backend inherits this constructor), so
         # nothing below may raise: any failure keeps the Triton indexer.
         try:
+            from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
+                batch_invariant_prefill,
+            )
             from sglang.kernels.ops.attention.minimax_sparse.prefill.index_topk_sm107 import (
                 index_topk_available,
                 warmup_index_topk,
             )
 
-            if not index_topk_available(device):
+            # The plan declines every batch under deterministic inference.
+            if batch_invariant_prefill() or not index_topk_available(device):
                 return False
-            warmup_index_topk(device)
+            # Warm up on the stream that serves forwards: FlashInfer keeps its
+            # unguarded score workspace for the first stream that calls it.
+            device_module = torch.get_device_module(device)
+            stream = (
+                runner.forward_stream
+                if get_schedule().runs_ahead_of_forwards
+                else device_module.current_stream()
+            )
+            with device_module.stream(stream):
+                warmup_index_topk(device)
         except Exception as err:
             logger.warning(
-                "FlashInfer index top-k failed to build (%s); using the Triton indexer.",
+                "FlashInfer index top-k failed at start-up (%s); using the Triton indexer.",
                 err,
             )
             return False

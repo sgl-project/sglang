@@ -17,6 +17,8 @@ from typing import Optional
 import msgspec
 import torch
 
+from ..common.utils import batch_invariant_prefill
+
 logger = logging.getLogger(__name__)
 
 _BLOCK = 128
@@ -27,6 +29,10 @@ _HEAD_DIM = 128
 _SCORE_PLANE_FLOATS = 48 * 1024 * 1024
 # Most calls per batch measured faster than Triton on SM107; more is untested.
 _MAX_CALLS = 8
+# Key blocks of the warm-up call. With at most _TOPK blocks FlashInfer only fills
+# consecutive ids, so more are needed to launch its score and select kernels.
+_WARMUP_BLOCKS = 2 * _TOPK
+_WARMUP_ROWS = 256
 _KILL_SWITCH = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
 
 
@@ -157,6 +163,17 @@ def _split_calls(
     return calls
 
 
+def _to_device(values: list[int], device: torch.device) -> torch.Tensor:
+    """int32 values on ``device``; on a GPU, without waiting for its stream.
+
+    A copy from pageable memory makes the host wait until the stream drains.
+    """
+    if device.type != "cuda":
+        return torch.tensor(values, dtype=torch.int32, device=device)
+    host = torch.tensor(values, dtype=torch.int32, pin_memory=True)
+    return host.to(device, non_blocking=True)
+
+
 def build_index_topk_plan(
     req_to_token: torch.Tensor,  # [max_reqs, max_kv_len], physical slot per position
     slot_ids: torch.Tensor,  # [batch]
@@ -166,14 +183,26 @@ def build_index_topk_plan(
     q_lens_cpu: list[int],
     seq_lens_cpu: list[int],
 ) -> Optional[IndexTopkPlan]:
-    """Plan the FlashInfer calls of one forward from host lengths, without a sync.
+    """Plan the FlashInfer calls of one forward from host lengths.
 
-    None means the batch is outside what FlashInfer serves faster than Triton.
+    Nothing here waits for the GPU: the one-call path derives its metadata on the
+    device, and the split path sends its metadata in one non-blocking copy.
+
+    None keeps the Triton indexer for the whole forward: the batch is outside what
+    was measured faster on FlashInfer, or the route would make a request's
+    selection depend on its batch (deterministic inference).
     """
-    total_q = sum(q_lens_cpu)
-    # FlashInfer's tiled descriptors need at least two query rows per call.
-    if min(q_lens_cpu) < 1 or total_q < 2:
+    # Whether a request is routed follows the rest of its batch (row count, call
+    # count), and the two indexers can rank fp32 near-ties differently.
+    if batch_invariant_prefill():
         return None
+    # A one-token extend is a decode row (DP attention under MAX_LEN padding,
+    # mixed chunk) or a fully cached prompt. Routing it would gather the whole
+    # context of every request for one row each; that case is not measured.
+    # FlashInfer's tiled descriptors also need at least two query rows per call.
+    if min(q_lens_cpu) < 2:
+        return None
+    total_q = sum(q_lens_cpu)
     device = req_to_token.device
     num_blocks = [_blocks(s) for s in seq_lens_cpu]
     block_starts = [0]
@@ -181,10 +210,10 @@ def build_index_topk_plan(
         block_starts.append(block_starts[-1] + n)
     total_blocks = block_starts[-1]
 
-    def tensor(values: list[int]) -> torch.Tensor:
-        return torch.tensor(values, dtype=torch.int32, device=device)
-
     if _score_plane(total_q, total_blocks) <= _SCORE_PLANE_FLOATS:
+        # First key block of each request in the gathered buffer.
+        blocks = torch.div(seq_lens + (_BLOCK - 1), _BLOCK, rounding_mode="floor")
+        kv_base = torch.cumsum(blocks, dim=0, dtype=torch.int32) - blocks
         calls = (
             IndexTopkCall(
                 q_start=0,
@@ -192,7 +221,7 @@ def build_index_topk_plan(
                 block_start=0,
                 block_end=total_blocks,
                 cu_seqlens=cu_seqlens,
-                kv_base=tensor(block_starts[:-1]),
+                kv_base=kv_base,
                 seq_lens=seq_lens,
                 prefix_lens=prefix_lens,
             ),
@@ -201,19 +230,25 @@ def build_index_topk_plan(
         split = _split_calls(q_lens_cpu, seq_lens_cpu, block_starts)
         if split is None or any(hi - lo < 2 for lo, hi, *_ in split):
             return None
-        zero = tensor([0])
+        # Per call [0, rows, seq_len, prefix_len]: one buffer, sliced below. The
+        # leading 0 is both cu_seqlens[0] and the call's kv_base.
+        meta = _to_device(
+            [v for lo, hi, _, _, seq_len, prefix_len in split
+             for v in (0, hi - lo, seq_len, prefix_len)],
+            device,
+        )  # fmt: skip
         calls = tuple(
             IndexTopkCall(
                 q_start=lo,
                 q_end=hi,
                 block_start=b0,
                 block_end=b1,
-                cu_seqlens=tensor([0, hi - lo]),
-                kv_base=zero,
-                seq_lens=tensor([seq_len]),
-                prefix_lens=tensor([prefix_len]),
+                cu_seqlens=meta[4 * i : 4 * i + 2],
+                kv_base=meta[4 * i : 4 * i + 1],
+                seq_lens=meta[4 * i + 2 : 4 * i + 3],
+                prefix_lens=meta[4 * i + 3 : 4 * i + 4],
             )
-            for lo, hi, b0, b1, seq_len, prefix_len in split
+            for i, (lo, hi, b0, b1, _, _) in enumerate(split)
         )
 
     # The paged allocator keeps a page's slots contiguous, so the first slot of
@@ -265,12 +300,22 @@ def flashinfer_index_topk(
 
 
 def warmup_index_topk(device: torch.device) -> None:
-    """Build and load FlashInfer's JIT module at start-up, not inside the first prefill."""
+    """Build FlashInfer's JIT module and launch its kernels once, at start-up.
+
+    Call it on the stream that serves forwards: FlashInfer gives the first stream
+    that calls it the unguarded score workspace. Raises when the build or a launch
+    fails, so the caller can keep the Triton indexer.
+    """
     from flashinfer.msa_ops import msa_blockscore_topk_indexer
 
-    q = torch.zeros(2, 1, _HEAD_DIM, dtype=torch.bfloat16, device=device)
-    keys = torch.zeros(_BLOCK, 1, _HEAD_DIM, dtype=torch.bfloat16, device=device)
-    cu_seqlens = torch.tensor([0, 2], dtype=torch.int32, device=device)
-    two = torch.tensor([2], dtype=torch.int32, device=device)
-    zero = torch.zeros(1, dtype=torch.int32, device=device)
-    msa_blockscore_topk_indexer(q, keys, cu_seqlens, zero, two, zero.clone())
+    seq_len = _WARMUP_BLOCKS * _BLOCK
+    q = torch.zeros(_WARMUP_ROWS, 1, _HEAD_DIM, dtype=torch.bfloat16, device=device)
+    keys = torch.zeros(seq_len, 1, _HEAD_DIM, dtype=torch.bfloat16, device=device)
+    meta = torch.tensor(
+        [0, _WARMUP_ROWS, seq_len, seq_len - _WARMUP_ROWS],
+        dtype=torch.int32,
+        device=device,
+    )
+    msa_blockscore_topk_indexer(q, keys, meta[0:2], meta[0:1], meta[2:3], meta[3:4])
+    # A kernel that faults reports it at the next synchronization: take it here.
+    torch.cuda.current_stream(device).synchronize()

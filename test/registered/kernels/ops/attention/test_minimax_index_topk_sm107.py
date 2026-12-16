@@ -1,5 +1,6 @@
 """The SM107 FlashInfer index top-k must select the blocks the Triton indexer selects."""
 
+import contextlib
 import importlib.machinery
 import sys
 import types
@@ -14,9 +15,10 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill import (
 from sglang.kernels.ops.attention.minimax_sparse.prefill import (
     index_topk_sm107 as fi_indexer,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+# No CI runner has an SM107 GPU, so the GPU cases only run on such a machine.
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 BLOCK = 128
 TOPK = 16
@@ -123,6 +125,8 @@ def test_plan_splits_an_oversized_batch_per_request(monkeypatch):
     "q_lens,prefix_lens,plane",
     [
         ([1], [5000], None),  # one query row
+        ([1, 1, 1], [5000, 300, 70000], None),  # decode rows as one-token extends
+        ([4096, 1], [0, 9000], None),  # a decode row mixed into a prefill chunk
         ([4000] * 12, [9000] * 12, 64 * 1024),  # more calls than the limit
     ],
 )
@@ -132,6 +136,31 @@ def test_plan_declines_what_flashinfer_does_not_serve_faster(
     if plane is not None:
         monkeypatch.setattr(fi_indexer, "_SCORE_PLANE_FLOATS", plane)
     assert _plan(_paged_batch(q_lens, prefix_lens, "cpu")) is None
+
+
+def test_plan_declines_under_deterministic_inference(monkeypatch):
+    """Routing follows the batch, so a request's selection could change with it."""
+    b = _paged_batch([300, 1000], [5000, 77], "cpu")
+    assert _plan(b) is not None
+    monkeypatch.setattr(fi_indexer, "batch_invariant_prefill", lambda: True)
+    assert _plan(b) is None
+
+
+def test_split_plan_metadata_is_one_buffer():
+    """The split path sends all of its call metadata in a single copy."""
+    b = _paged_batch([1000, 600], [8000, 300], "cpu")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(fi_indexer, "_SCORE_PLANE_FLOATS", 64 * 1024)
+        plan = _plan(b)
+    bases = {
+        t.untyped_storage().data_ptr()
+        for c in plan.calls
+        for t in (c.cu_seqlens, c.kv_base, c.seq_lens, c.prefix_lens)
+    }
+    assert len(plan.calls) > 2 and len(bases) == 1
+    for c in plan.calls:
+        assert c.cu_seqlens.tolist() == [0, c.q_end - c.q_start]
+        assert c.kv_base.tolist() == [0]
 
 
 @requires_sm107
@@ -144,6 +173,10 @@ def test_plan_declines_what_flashinfer_does_not_serve_faster(
         ([4096], [70000]),
         ([300, 2000, 77], [20000, 0, 9001]),  # uneven batch
         ([2, 5], [0, 3000]),
+        # A full 16384-token chunk: FlashInfer has kernels specialized for these.
+        ([16384], [0]),
+        ([16384], [65536]),
+        ([8192, 8192], [65536, 65536]),
     ],
 )
 @pytest.mark.parametrize("split", [False, True])
@@ -189,6 +222,33 @@ def test_kill_switch_keeps_the_triton_indexer(monkeypatch):
     before = msa_blockscore_indexer_stats()["dispatches"]
     assert torch.equal(_topk(b, idx_q, idx_k, plan), reference)
     assert msa_blockscore_indexer_stats()["dispatches"] == before
+
+
+@requires_sm107
+def test_a_failed_flashinfer_launch_keeps_the_triton_indexer(monkeypatch):
+    """FlashInfer reports a launch it could not submit as a RuntimeError."""
+    b = _paged_batch([570], [4000], "cuda")
+    idx_k = torch.randn(b["num_slots"], 1, 128, device="cuda", dtype=torch.bfloat16)
+    idx_q = _index_q(570)
+    plan = _plan(b)
+    reference = _topk(b, idx_q, idx_k, None)
+
+    def failed_launch(*args, **kwargs):
+        raise RuntimeError("score kernel: launch failed")
+
+    monkeypatch.setattr(fi_indexer, "flashinfer_index_topk", failed_launch)
+    assert torch.equal(_topk(b, idx_q, idx_k, plan), reference)
+
+
+@requires_sm107
+def test_warmup_launches_the_score_and_select_kernels():
+    """At most 16 key blocks only reach FlashInfer's fill kernel."""
+    from flashinfer.msa_ops import msa_blockscore_indexer_stats
+
+    assert fi_indexer._WARMUP_BLOCKS > TOPK and fi_indexer._WARMUP_ROWS >= 2
+    before = msa_blockscore_indexer_stats()["dispatches"]
+    fi_indexer.warmup_index_topk(torch.device("cuda", 0))
+    assert msa_blockscore_indexer_stats()["dispatches"] == before + 1
 
 
 def _fake_module(name, package=False, **attrs):
@@ -250,16 +310,18 @@ def test_probe_is_off_without_a_usable_flashinfer(unusable_flashinfer):
     assert fi_indexer.index_topk_available(torch.device("cuda", 0)) is False
 
 
-def test_backend_keeps_the_triton_indexer_without_a_usable_flashinfer(
-    unusable_flashinfer,
-):
+def _backend_cls():
     try:
         from sglang.srt.layers.attention.minimax_sparse.bf16_backend import (
             MiniMaxBF16SparseAttnBackend,
         )
     except Exception as err:  # the kernel-only test environment has no server stack
         pytest.skip(f"MiniMax sparse backend not importable here: {err!r}")
-    backend = types.SimpleNamespace(
+    return MiniMaxBF16SparseAttnBackend
+
+
+def _routable_backend():
+    return types.SimpleNamespace(
         req_to_token=types.SimpleNamespace(device=torch.device("cuda", 0)),
         score_type="max",
         block_size_k=128,
@@ -270,7 +332,93 @@ def test_backend_keeps_the_triton_indexer_without_a_usable_flashinfer(
         fp8_attn_gemm=False,
         hisparse_coordinator=None,
     )
-    assert MiniMaxBF16SparseAttnBackend._init_flashinfer_index_topk(backend) is False
+
+
+def test_backend_keeps_the_triton_indexer_without_a_usable_flashinfer(
+    unusable_flashinfer,
+):
+    backend_cls = _backend_cls()
+    runner = types.SimpleNamespace(forward_stream=None)
+    assert backend_cls._init_flashinfer_index_topk(_routable_backend(), runner) is False
+
+
+class _FakeDeviceModule:
+    """Records the stream a warm-up runs on, without a GPU."""
+
+    def __init__(self):
+        self.active = "current"
+
+    def current_stream(self):
+        return self.active
+
+    @contextlib.contextmanager
+    def stream(self, stream):
+        previous, self.active = self.active, stream
+        try:
+            yield
+        finally:
+            self.active = previous
+
+
+@pytest.fixture
+def routable(monkeypatch):
+    """A backend whose FlashInfer probe passes; returns (init, warm-up streams)."""
+    backend_cls = _backend_cls()  # skips where the server stack is missing
+    from sglang.kernels.ops.attention.minimax_sparse.common import utils
+    from sglang.srt.layers.attention.minimax_sparse import bf16_backend
+
+    device_module = _FakeDeviceModule()
+    streams = []
+    schedule = types.SimpleNamespace(runs_ahead_of_forwards=True)
+    monkeypatch.setattr(fi_indexer, "index_topk_available", lambda device: True)
+    monkeypatch.setattr(
+        fi_indexer,
+        "warmup_index_topk",
+        lambda device: streams.append(device_module.active),
+    )
+    monkeypatch.setattr(utils, "batch_invariant_prefill", lambda: False)
+    monkeypatch.setattr(bf16_backend, "get_schedule", lambda: schedule)
+    monkeypatch.setattr(torch, "get_device_module", lambda device: device_module)
+    runner = types.SimpleNamespace(forward_stream="forward")
+
+    def init():
+        return backend_cls._init_flashinfer_index_topk(_routable_backend(), runner)
+
+    return init, streams, schedule
+
+
+def test_backend_warms_up_on_the_stream_that_serves_forwards(routable):
+    """FlashInfer keeps its unguarded workspace for the first stream that calls it."""
+    init, streams, schedule = routable
+    assert init() is True
+    schedule.runs_ahead_of_forwards = False
+    assert init() is True
+    assert streams == ["forward", "current"]
+
+
+def test_backend_keeps_the_triton_indexer_under_deterministic_inference(
+    routable, monkeypatch
+):
+    from sglang.kernels.ops.attention.minimax_sparse.common import utils
+
+    init, streams, _ = routable
+    monkeypatch.setattr(utils, "batch_invariant_prefill", lambda: True)
+    assert init() is False
+    assert streams == []
+
+
+def test_backend_turns_the_route_off_when_the_warmup_fails(routable, monkeypatch):
+    """A build or launch failure at start-up must not reach a forward."""
+    init, _, _ = routable
+    attempts = []
+
+    def failed_warmup(device):
+        attempts.append(device)
+        raise RuntimeError("score kernel: launch failed")
+
+    monkeypatch.setattr(fi_indexer, "warmup_index_topk", failed_warmup)
+    assert init() is False
+    assert len(attempts) == 1
 
 
 if __name__ == "__main__":
