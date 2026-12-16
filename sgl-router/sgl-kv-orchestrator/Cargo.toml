@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
-description = "Session KV orchestration and Engine control"
+description = "Session KV orchestration and asynchronous storage hints"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -12,7 +12,9 @@ serde_json = "1"
 sha2 = "0.10"
 anyhow = "1"
 bytes = "1"
-futures = "0.3"
-reqwest = { version = "0.12", features = ["stream", "json", "rustls-tls", "http2"], default-features = false }
+ring = "0.17"
+uuid = { version = "1", features = ["v4"] }
+http = "1"
+zeromq = { version = "0.6", default-features = false, features = ["tokio-runtime", "tcp-transport"] }
 tokio = { version = "1.42", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"

@@ -8,6 +8,7 @@ use axum::{
     Json, Router,
 };
 use reqwest::{Client, RequestBuilder};
+use ring::hmac;
 use serde_json::{json, Value};
 use sgl_router::{
     policies::factory::build_registry,
@@ -22,6 +23,7 @@ use std::time::Duration;
 use tokio::sync::Barrier;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout, Instant};
+use zeromq::{DealerSocket, Socket, SocketOptions, SocketRecv, SocketSend, ZmqMessage};
 
 const WAIT: Duration = Duration::from_secs(3);
 const CONTROL: &str = "/v1/kv/control";
@@ -45,97 +47,37 @@ async fn serve(app: Router) -> Server {
     Server(url, task)
 }
 
-fn ok(data: Value) -> Json<Value> {
-    Json(json!({"success": true, "data": data}))
+async fn worker() -> Server {
+    let generate = post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+        assert!(!headers.contains_key(AUTH));
+        assert!(body.get("kv_context").is_none());
+        Json(body)
+    });
+    serve(Router::new().route("/generate", generate)).await
 }
 
-struct Engine {
-    server: Server,
+struct Receiver {
+    task: JoinHandle<()>,
     actions: Arc<Mutex<Vec<Value>>>,
 }
 
-impl Engine {
-    async fn start(linker: bool, gate: Option<Arc<Barrier>>) -> Self {
-        let (tier, condition, from, to) = if linker {
-            ("gpu", "eviction_exclusion", "storage_ssd", "storage_dram")
-        } else {
-            ("host", "eviction_priority", "storage", "host")
-        };
-        let public = json!({
-            "actions": {PIN: ["1.0"], READ: ["1.0"]},
-            "paths": {READ: [[from, to]]},
-            "pin_protections": [{"tier": tier, "condition": condition}],
-            "storage_backend": "mooncake",
-            "backend_namespace": "pool",
-            "prefix": {
-                "layout_id": "full",
-                "page_size": 1,
-                "components": ["full"],
-                "hash_scheme": "sglang.sha256.u32le.i64.v1",
-            },
-        });
-        let actions = Arc::new(Mutex::new(Vec::new()));
-        let log = actions.clone();
-        let command = post(move |Json(body): Json<Value>| {
-            let (log, gate) = (log.clone(), gate.clone());
-            async move {
-                let submit = body["kind"] == "submit";
-                let envelope = &body["envelope"];
-                let mut update = json!({"status": "completed", "quiescent": true});
-                let id = if submit {
-                    let action = &envelope["actions"][0];
-                    if action["payload"]["mode"] == "release" {
-                        update["completed_steps"] = json!(["protection_released"]);
-                    }
-                    log.lock().unwrap().push(action.clone());
-                    &envelope["message_id"]
-                } else {
-                    assert_eq!(body["kind"], "query");
-                    &body["message_id"]
-                };
-                if let Some(gate) = gate.filter(|_| submit && log.lock().unwrap().len() == 1) {
-                    gate.wait().await; // Signal that the worker received the submit.
-                    gate.wait().await; // Hold its response while inference runs.
-                    update =
-                        json!({"status": "deferred", "code": "queue_pressure", "quiescent": true});
-                }
-                ok(json!({
-                    "claim": {"active": true, "revision": 1},
-                    "results": [{
-                        "ref": {
-                            "context": body["context"],
-                            "action_id": "transfer",
-                            "message_id": id,
-                            "operation_id": id,
-                        },
-                        "sequence": 1,
-                        "update": update,
-                    }],
-                }))
-            }
-        });
-        let advertised = json!({
-            "engine_id": tier,
-            "engine_epoch": "1",
-            "namespace": "weights",
-            "public_protocol": public,
-        });
-        let caps = get(move || async move { ok(advertised) });
-        let generate = post(|headers: HeaderMap, Json(body): Json<Value>| async move {
-            assert!(!headers.contains_key(AUTH));
-            assert!(body.get("kv_context").is_none());
-            Json(body)
-        });
-        let app = Router::new()
-            .route(CAPS, caps)
-            .route(CONTROL, command)
-            .route("/generate", generate);
-        let server = serve(app).await;
-        Self { server, actions }
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
+fn signed(identity: &[u8], body: Value) -> ZmqMessage {
+    let payload = serde_json::to_vec(&body).unwrap();
+    let key = hmac::Key::new(hmac::HMAC_SHA256, b"test-key");
+    let tag = hmac::sign(&key, &[identity, &payload].concat());
+    let mut message = ZmqMessage::from(tag.as_ref().to_vec());
+    message.push_back(payload.into());
+    message
+}
+
 struct Fixture {
+    endpoint: String,
     server: Server,
     client: Client,
 }
@@ -143,9 +85,18 @@ struct Fixture {
 impl Fixture {
     async fn new(workers: &[&Server], max_ops: usize) -> Self {
         let mut cfg = config();
+        let endpoint = format!(
+            "tcp://{}",
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+        );
         cfg.server.orchestration = Some(
             serde_json::from_value(json!({
                 "caller_id": "router",
+                "hint_endpoint": endpoint,
+                "hint_secret": "test-key",
                 "control_bearer": "secret",
                 "queue_capacity": 16,
                 "max_operations": max_ops,
@@ -183,12 +134,85 @@ impl Fixture {
         let proxy = Proxy::new(WAIT).unwrap().into();
         let ctx = AppContext::new(cfg, tokens, proxy, registry, policies.into())
             .with_orchestration()
+            .await
             .unwrap();
         let server = serve(build_router(Arc::new(ctx))).await;
         let client = Client::builder().timeout(WAIT).build().unwrap();
-        let fixture = Self { server, client };
+        let fixture = Self {
+            server,
+            client,
+            endpoint,
+        };
         fixture.api(event("task_started", 0)).await;
         fixture
+    }
+
+    async fn receiver(
+        &self,
+        worker: &Server,
+        backend: &'static str,
+        gate: Option<Arc<Barrier>>,
+    ) -> Receiver {
+        let mut options = SocketOptions::default();
+        let identity = backend.as_bytes();
+        options.peer_identity(identity.try_into().unwrap());
+        let mut socket = DealerSocket::with_options(options);
+        socket.connect(&self.endpoint).await.unwrap();
+        let registration = json!({
+            "kind": "register",
+            "workers": [worker.0],
+            "backend": backend,
+            "actions": [
+                "prefetch", "pin", "attach", "session_pin", "session_prefetch",
+                "unpin", "close"
+            ],
+            "domain": {
+                "pool": "local",
+                "tenant": "default",
+                "namespace": "weights",
+                "layout_id": "full",
+                "page_size": 1,
+                "windows": {"kv": 0}
+            }
+        });
+        socket.send(signed(identity, registration)).await.unwrap();
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let log = actions.clone();
+        let task = tokio::spawn(async move {
+            let mut gate = gate;
+            while let Ok(message) = socket.recv().await {
+                let frames = message.into_vec();
+                let body: Value = serde_json::from_slice(&frames[1]).unwrap();
+                let key = hmac::Key::new(hmac::HMAC_SHA256, b"test-key");
+                hmac::verify(&key, &[identity, &frames[1]].concat(), &frames[0]).unwrap();
+                log.lock().unwrap().push(body.clone());
+                let update = if let Some(gate) = gate.take() {
+                    gate.wait().await;
+                    gate.wait().await;
+                    json!({"status": "deferred", "code": "queue_pressure"})
+                } else {
+                    json!({"status": "completed"})
+                };
+                let reply = json!({"kind": "reply", "id": body["id"], "update": update});
+                socket.send(signed(identity, reply.clone())).await.unwrap();
+                socket.send(signed(identity, reply)).await.unwrap();
+            }
+        });
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let caps = self.api(json!({"kind": "capabilities"})).await;
+            if caps["owners"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|owner| owner["backend"] == backend)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "missing registration: {caps}");
+            sleep(Duration::from_millis(10)).await;
+        }
+        Receiver { task, actions }
     }
 
     fn post(&self, path: &str, body: Value) -> RequestBuilder {
@@ -283,55 +307,50 @@ async fn invalid_events_and_conflicting_replays_return_control_errors() {
 }
 
 #[tokio::test]
-async fn passive_association_and_mixed_worker_admission() {
-    let linker = Engine::start(true, None).await;
-    let host = Engine::start(false, None).await;
-    let fixture = Fixture::new(&[&linker.server, &host.server], 16).await;
+async fn passive_association_and_mooncake_preference() {
+    let engine = worker().await;
+    let fixture = Fixture::new(&[&engine], 16).await;
+    let linker = fixture.receiver(&engine, "linker", None).await;
+    let store = fixture.receiver(&engine, "mooncake", None).await;
     let response = fixture.infer(1, "Bearer wrong").await;
     assert!(!response.headers().contains_key("x-sgl-worker-url"));
     let forwarded: Value = response.json().await.unwrap();
     assert_eq!(forwarded["input_ids"], json!([1, 2, 3, 4]));
     let mut prepare = event("prepare", 2);
-    prepare["worker_url"] = json!(linker.server.0);
+    prepare["worker_url"] = json!(engine.0);
     fixture.api(prepare.clone()).await;
     let op = fixture.completed("prepare").await;
     assert_eq!(fixture.api(prepare).await["operations"][0], op);
-    let actions = linker.actions.lock().unwrap().clone();
+    let actions = store.actions.lock().unwrap().clone();
     assert_eq!(actions.len(), 1);
-    assert!(host.actions.lock().unwrap().is_empty());
-    assert_eq!(actions[0]["action_type"], READ);
-    let payload = &actions[0]["payload"];
-    assert_eq!(payload["target"]["token_ids"], json!([1, 2, 3, 4]));
-    assert_eq!(payload["target"]["compatibility"]["cache_salt"], "raw");
-    assert_eq!(payload["source"]["tier"], "storage_ssd");
-    assert_eq!(payload["destination"]["tier"], "storage_dram");
+    assert!(linker.actions.lock().unwrap().is_empty());
+    assert_eq!(actions[0]["action"], "prefetch");
+    assert_eq!(actions[0]["pages"].as_array().unwrap().len(), 4);
+    assert_eq!(
+        actions[0]["pages"][0],
+        "7c340aa99d3972471a03c433efe0daefd946c970be67e75c09326a62ab011fa0"
+    );
+    assert_eq!(forwarded["session_id"], "s");
     fixture.api(event("resume", 3)).await;
     assert_eq!(fixture.completed("resume").await["action"], READ);
     let mut rejected = pin("unsupported", "priority");
-    rejected["worker_url"] = json!(linker.server.0);
+    rejected["worker_url"] = json!(engine.0);
     let gap = fixture.api(rejected).await;
     assert_eq!(gap["operations"], json!([]));
     assert_eq!(gap["admission_gaps"].as_array().unwrap().len(), 1);
     let wrong_path = json!({
         "kind": "submit",
         "message_id": "wrong-path",
-        "worker_url": linker.server.0,
+        "worker_url": engine.0,
         "action": READ,
         "source": {"tier": "storage"},
         "destination": {"tier": "host"},
     });
     assert_eq!(fixture.api(wrong_path).await["operations"], json!([]));
-    for (field, worker, tier) in [("ttl_seconds", &linker, "gpu"), ("priority", &host, "host")] {
-        fixture.api(pin(field, field)).await;
-        assert_eq!(
-            fixture.completed(field).await["worker_url"],
-            worker.server.0
-        );
-        let actions = worker.actions.lock().unwrap();
-        let action = actions.last().unwrap();
-        assert_eq!(action["action_type"], PIN);
-        assert_eq!(action["payload"]["location"]["tier"], tier);
-    }
+    fixture.api(pin("ttl_seconds", "ttl_seconds")).await;
+    let pinned = fixture.completed("ttl_seconds").await;
+    assert_eq!(pinned["worker_url"], engine.0);
+    assert_eq!(pinned["claim"]["state"], "active");
     let release = json!({
         "kind": "submit",
         "action": PIN,
@@ -349,19 +368,10 @@ async fn passive_association_and_mixed_worker_admission() {
     let caps = data(fixture.client.get(&url).bearer_auth("secret")).await;
     let owners = caps["owners"].as_array().unwrap();
     assert_eq!(owners.len(), 2);
-    for (worker, tier, from, to) in [
-        (&linker, "gpu", "storage_ssd", "storage_dram"),
-        (&host, "host", "storage", "host"),
-    ] {
-        let url = &worker.server.0;
-        let owner = owners
-            .iter()
-            .find(|owner| owner["worker_url"] == *url)
-            .unwrap();
-        let public = &owner["public_protocol"];
-        assert_eq!(public["pin_protections"][0]["tier"], tier);
-        assert_eq!(public["paths"][READ], json!([[from, to]]));
-    }
+    assert_eq!(
+        store.actions.lock().unwrap().last().unwrap()["deadlines"]["kv"],
+        json!([0, 0, 0, 0])
+    );
     for req in [
         fixture.client.get(url),
         fixture
@@ -375,10 +385,13 @@ async fn passive_association_and_mixed_worker_admission() {
 #[tokio::test]
 async fn inference_survives_pending_control_and_deferred_prefetch_releases_capacity() {
     let gate = Arc::new(Barrier::new(2));
-    let engine = Engine::start(true, Some(gate.clone())).await;
-    let fixture = Fixture::new(&[&engine.server], 1).await;
+    let engine = worker().await;
+    let fixture = Fixture::new(&[&engine], 1).await;
+    let receiver = fixture
+        .receiver(&engine, "linker", Some(gate.clone()))
+        .await;
     let response = fixture.infer(1, "Bearer secret").await;
-    assert_eq!(response.headers()["x-sgl-worker-url"], engine.server.0);
+    assert_eq!(response.headers()["x-sgl-worker-url"], engine.0);
     timeout(WAIT, gate.wait()).await.unwrap();
     let denied = fixture.control(event("prepare", 2)).send().await.unwrap();
     assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -400,7 +413,9 @@ async fn inference_survives_pending_control_and_deferred_prefetch_releases_capac
         sleep(Duration::from_millis(10)).await;
     }
     fixture.completed("resume").await;
-    assert_eq!(engine.actions.lock().unwrap().len(), 2);
+    let actions = receiver.actions.lock().unwrap();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0]["pages"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -413,4 +428,181 @@ async fn unavailable_capabilities_leave_inference_available() {
     let fixture = Fixture::new(&[&engine], 1).await;
     let response = fixture.infer(1, "Bearer secret").await;
     assert_eq!(response.json::<Value>().await.unwrap()["text"], "ok");
+}
+
+#[tokio::test]
+async fn whole_session_events_preserve_order_and_scope() {
+    let engine = worker().await;
+    let fixture = Fixture::new(&[&engine], 16).await;
+    let receiver = fixture.receiver(&engine, "linker", None).await;
+    for (index, event) in [
+        "tool_wait",
+        "prepare",
+        "request_started",
+        "session_finished",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let command = json!({
+            "session_id": "coarse",
+            "event": event,
+            "event_id": format!("reverse-{}", 4 - index),
+        });
+        let receipt = data(
+            fixture
+                .post("/v1/kv/session/events", command)
+                .bearer_auth("secret"),
+        )
+        .await;
+        if event == "session_finished" {
+            assert_eq!(receipt["intents"].as_array().unwrap().len(), 1);
+        } else {
+            assert_eq!(receipt["known_scope"], json!([]));
+            let query = json!({
+                "session_id": "coarse",
+                "kind": "query",
+                "message_id": receipt["intent_id"]
+            });
+            let deadline = Instant::now() + WAIT;
+            loop {
+                let view = data(fixture.post(CONTROL, query.clone()).bearer_auth("secret")).await;
+                if view["quiescent"] == true {
+                    break;
+                }
+                assert!(Instant::now() < deadline);
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+    let deadline = Instant::now() + WAIT;
+    while receiver.actions.lock().unwrap().len() < 4 {
+        assert!(Instant::now() < deadline);
+        sleep(Duration::from_millis(5)).await;
+    }
+    let actions = receiver.actions.lock().unwrap();
+    for (command, action) in
+        actions
+            .iter()
+            .zip(["session_pin", "session_prefetch", "unpin", "close"])
+    {
+        assert_eq!(command["action"], action);
+        assert_eq!(command["session_id"], "coarse");
+        assert_eq!(command["pages"], json!([]));
+    }
+}
+
+#[tokio::test]
+async fn overlapping_claims_renew_release_and_reject_stale_revisions() {
+    let engine = worker().await;
+    let fixture = Fixture::new(&[&engine], 16).await;
+    let receiver = fixture.receiver(&engine, "linker", None).await;
+    fixture.infer(1, "Bearer wrong").await;
+    for (id, ttl) in [("long", 20), ("short", 5)] {
+        let mut command = pin(id, "ttl_seconds");
+        command["ttl_seconds"] = json!(ttl);
+        fixture.api(command).await;
+        fixture.completed(id).await;
+    }
+    let mut renew = pin("renew", "ttl_seconds");
+    renew["mode"] = json!("renew");
+    renew["claim_id"] = json!("short");
+    renew["revision"] = json!(2);
+    fixture.api(renew.clone()).await;
+    fixture.completed("renew").await;
+    renew["message_id"] = json!("stale");
+    assert_eq!(
+        fixture.control(renew).send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    for id in ["renew", "long"] {
+        fixture
+            .api(json!({"kind": "cancel", "message_id": id}))
+            .await;
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let query = fixture
+                .api(json!({"kind": "query", "message_id": id}))
+                .await;
+            if query["released"] == true {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{query}");
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+    let actions = receiver.actions.lock().unwrap();
+    assert_eq!(actions.len(), 5);
+    for command in &actions[1..4] {
+        assert_eq!(command["deadlines"], actions[0]["deadlines"]);
+    }
+    assert_eq!(actions[4]["deadlines"]["kv"], json!([0, 0, 0, 0]));
+}
+
+#[tokio::test]
+async fn task_cleanup_freezes_request_and_cascades_to_children() {
+    let engine = worker().await;
+    let fixture = Fixture::new(&[&engine], 16).await;
+    let _receiver = fixture.receiver(&engine, "linker", None).await;
+    fixture.infer(1, "Bearer wrong").await;
+    fixture.api(pin("claim", "ttl_seconds")).await;
+    fixture.completed("claim").await;
+    let mut unbind = event("request_finished", 2);
+    unbind["request_id"] = json!("r");
+    unbind["request_incarnation"] = json!("i");
+    fixture.api(unbind).await;
+    let snapshot = fixture
+        .api(json!({"kind": "query", "message_id": "claim"}))
+        .await;
+    assert_eq!(snapshot["known_scope"][0]["controlled_end"], 4);
+    let mut child = event("task_started", 0);
+    child["task"] = json!({"session_id": "child", "incarnation": "i"});
+    child["parent"] = json!({"session_id": "s", "incarnation": "i"});
+    fixture.api(child).await;
+    let mut finish = event("task_finished", 3);
+    finish["cascade"] = json!(true);
+    let view = fixture.api(finish.clone()).await;
+    assert_eq!(view["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(view["claims"][0]["claim_id"], "claim");
+    assert_eq!(fixture.api(finish).await, view);
+    for intent in view["intents"].as_array().unwrap() {
+        let id = intent["intent_id"].as_str().unwrap();
+        fixture.completed(id).await;
+    }
+    let feedback = fixture.api(json!({"kind": "feedback"})).await;
+    assert_eq!(feedback["index"]["sessions"], 0);
+    assert_eq!(feedback["active"], 0);
+}
+
+#[tokio::test]
+async fn expired_claim_and_delayed_receipt_are_not_reissued() {
+    let engine = worker().await;
+    let fixture = Fixture::new(&[&engine], 12).await;
+    let gate = Arc::new(Barrier::new(2));
+    let receiver = fixture
+        .receiver(&engine, "linker", Some(gate.clone()))
+        .await;
+    fixture.infer(1, "Bearer wrong").await;
+    let mut read = event("prepare", 2);
+    read["timeout_ms"] = json!(80);
+    fixture.api(read.clone()).await;
+    timeout(WAIT, gate.wait()).await.unwrap();
+    sleep(Duration::from_millis(160)).await;
+    let timed_out = fixture.api(read).await;
+    assert_eq!(
+        timed_out["operations"][0]["result"]["update"]["status"],
+        "unknown"
+    );
+    timeout(WAIT, gate.wait()).await.unwrap();
+
+    let mut acquire = pin("brief", "ttl_seconds");
+    acquire["ttl_seconds"] = json!(0.15);
+    fixture.api(acquire).await;
+    fixture.completed("brief").await;
+    sleep(Duration::from_millis(180)).await;
+    let view = fixture
+        .api(json!({"kind": "query", "message_id": "brief"}))
+        .await;
+    assert_eq!(view["operations"][0]["claim"]["state"], "expired");
+    assert_eq!(receiver.actions.lock().unwrap().len(), 2);
 }

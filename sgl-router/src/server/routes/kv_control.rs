@@ -1,8 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Authenticated Router-level lifecycle/selector control, separate from Engine's
-//! same-named endpoint, which accepts resolved physical-owner commands.
+//! Authenticated Router lifecycle and storage control endpoints.
 
 use crate::{orchestration::ControlError, server::app_context::AppContext};
 use axum::{

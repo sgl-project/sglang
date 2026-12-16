@@ -5,7 +5,7 @@
 
 use crate::{
     models::{Compatibility, PrefixTarget, SessionIdentity},
-    protocol::{validate_compatibility, validate_prefix, MAX_INTEGER, MAX_SCOPE_TOKENS},
+    protocol::{validate_compatibility, validate_prefix, Selector, MAX_INTEGER, MAX_SCOPE_TOKENS},
 };
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
@@ -99,7 +99,7 @@ pub struct ResolvedPrefix {
     pub original_end: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct IndexUsage {
     pub sessions: usize,
     pub branches: usize,
@@ -123,22 +123,28 @@ pub struct SessionIndex {
 
 /// Mirror storage_namespace_seed(None, salt) and get_storage_hash_str.
 /// Each page inherits all 32 digest bytes, never the truncated KV event ID.
-fn storage_pages(tokens: &[u32], page: usize, salt: &str) -> Vec<String> {
+pub(crate) fn storage_pages(tokens: &[u32], page: usize, salt: Option<&str>) -> Vec<String> {
     use sha2::{Digest, Sha256};
-    let mut prior = Sha256::new()
-        .chain_update(b"sglang-cache-namespace-v1\x00\x01")
-        .chain_update((salt.len() as u64).to_le_bytes())
-        .chain_update(salt.as_bytes())
-        .finalize();
+    let mut prior = salt.map(|salt| {
+        Sha256::new()
+            .chain_update(b"sglang-cache-namespace-v1\x00\x01")
+            .chain_update((salt.len() as u64).to_le_bytes())
+            .chain_update(salt.as_bytes())
+            .finalize()
+    });
     tokens
         .chunks_exact(page)
         .map(|chunk| {
-            let mut hasher = Sha256::new().chain_update(prior);
+            let mut hasher = Sha256::new();
+            if let Some(parent) = prior {
+                hasher.update(parent);
+            }
             for token in chunk {
                 hasher.update(token.to_le_bytes());
             }
-            prior = hasher.finalize();
-            format!("{prior:x}")
+            let hash = hasher.finalize();
+            prior = Some(hash);
+            format!("{hash:x}")
         })
         .collect()
 }
@@ -278,11 +284,6 @@ impl SessionIndex {
         }
         association.tokens.truncate(end);
         association.compatibility.components.sort();
-        association.compatibility.cache_salt = association
-            .compatibility
-            .cache_salt
-            .filter(|salt| !salt.is_empty());
-
         let session = self
             .sessions
             .get_mut(&association.session)
@@ -302,14 +303,14 @@ impl SessionIndex {
             key_namespace: None,
         };
         // Very small pages can make a digest list larger than the original input.
-        if let Some(ns) = namespace.filter(|_| page >= 16) {
-            let salt = crate::client::encode_salt(ns, prefix.compatibility.cache_salt.as_deref());
+        if namespace.is_some() && page >= 16 {
+            let salt = prefix.compatibility.cache_salt.as_deref();
             prefix.compatibility.hash_scheme = crate::protocol::PAGE_HASH_SCHEME.into();
-            prefix.page_hashes = Some(storage_pages(&association.tokens, page, &salt));
-            prefix.key_namespace = Some(ns.to_string());
+            prefix.page_hashes = Some(storage_pages(&association.tokens, page, salt));
         } else {
             prefix.token_ids = Some(association.tokens.into_boxed_slice().into_vec());
         }
+        prefix.key_namespace = namespace.map(str::to_owned);
         let material = Material {
             branch: association.branch_id.clone(),
             prefix: Arc::new(prefix),
@@ -447,47 +448,53 @@ impl SessionIndex {
         task: &SessionIdentity,
         selector: &Value,
     ) -> Result<Vec<ResolvedPrefix>, IndexError> {
+        let decoded = if selector.is_null()
+            || selector.as_object().is_some_and(|fields| fields.is_empty())
+        {
+            Selector::Session
+        } else {
+            serde_json::from_value(selector.clone()).map_err(|_| IndexError::UnsupportedSelector)?
+        };
+        self.select(task, &decoded)
+    }
+
+    pub(crate) fn select(
+        &self,
+        task: &SessionIdentity,
+        selector: &Selector,
+    ) -> Result<Vec<ResolvedPrefix>, IndexError> {
         let session = self.sessions.get(task).ok_or(IndexError::UnknownSession)?;
         let scope = |material: &Material, branch| ResolvedPrefix {
             target: material.prefix.as_ref().clone(),
             branch,
             original_end: material.original_end,
         };
-        let kind = match selector {
-            Value::Null => "session",
-            Value::Object(fields) if fields.is_empty() => "session",
-            _ => selector["kind"]
-                .as_str()
-                .ok_or(IndexError::UnsupportedSelector)?,
-        };
-        match kind {
-            "session" => Ok(session
+        match selector {
+            Selector::Session => Ok(session
                 .branches
                 .iter()
                 .map(|(id, branch)| scope(&branch.material, Some(id.clone())))
                 .collect()),
-            "branch" => {
-                let id = selector["branch_id"]
-                    .as_str()
-                    .ok_or(IndexError::InvalidIdentity)?;
-                let branch = session.branches.get(id).ok_or(IndexError::UnknownBranch)?;
-                if selector.get("revision").is_some()
-                    && selector["revision"].as_u64() != Some(branch.revision)
-                {
+            Selector::Branch {
+                branch_id,
+                revision,
+            } => {
+                let branch = session
+                    .branches
+                    .get(branch_id)
+                    .ok_or(IndexError::UnknownBranch)?;
+                if revision.is_some_and(|rev| rev != branch.revision) {
                     return Err(IndexError::StaleRevision);
                 }
-                Ok(vec![scope(&branch.material, Some(id.into()))])
+                Ok(vec![scope(&branch.material, Some(branch_id.clone()))])
             }
-            "request" => {
+            Selector::Request {
+                request_id,
+                request_incarnation,
+            } => {
                 let request = RequestIdentity {
-                    request_id: selector["request_id"]
-                        .as_str()
-                        .ok_or(IndexError::InvalidIdentity)?
-                        .into(),
-                    incarnation: selector["request_incarnation"]
-                        .as_str()
-                        .ok_or(IndexError::InvalidIdentity)?
-                        .into(),
+                    request_id: request_id.clone(),
+                    incarnation: request_incarnation.clone(),
                 };
                 let material = session
                     .requests
@@ -495,22 +502,26 @@ impl SessionIndex {
                     .ok_or(IndexError::UnknownRequest)?;
                 Ok(vec![scope(material, Some(material.branch.clone()))])
             }
-            "prefix" => {
-                let mut target =
-                    validate_prefix(selector).map_err(|_| IndexError::InvalidPrefix)?;
+            Selector::Prefix { fields } => {
+                let mut target = PrefixTarget {
+                    kind: "prefix".into(),
+                    compatibility: fields.compatibility.clone(),
+                    start_token: fields.start_token,
+                    end_token: fields.end_token,
+                    page_hashes: fields.page_hashes.clone(),
+                    token_ids: fields.token_ids.clone(),
+                    key_namespace: None,
+                };
+                validate_prefix(&target).map_err(|_| IndexError::InvalidPrefix)?;
                 self.check_compatibility(&target.compatibility)?;
                 target.compatibility.components.sort();
-                target.compatibility.cache_salt = target
-                    .compatibility
-                    .cache_salt
-                    .filter(|salt| !salt.is_empty());
                 Ok(vec![ResolvedPrefix {
                     original_end: target.end_token,
                     target,
                     branch: None,
                 }])
             }
-            _ => Err(IndexError::UnsupportedSelector),
+            Selector::StoredSession => Err(IndexError::UnsupportedSelector),
         }
     }
 }

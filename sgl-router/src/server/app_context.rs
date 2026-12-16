@@ -161,14 +161,16 @@ impl AppContext {
         }
     }
 
-    pub fn with_orchestration(mut self) -> Result<Self, reqwest::Error> {
+    pub async fn with_orchestration(mut self) -> anyhow::Result<Self> {
         if let Some(config) = self.config.server.orchestration.clone() {
-            self.orchestration = Some(crate::orchestration::start(
-                config,
-                self.registry.clone(),
-                ModelId(self.config.model.id.clone()),
-                self.config.server.worker_auth.clone(),
-            )?);
+            self.orchestration = Some(
+                crate::orchestration::start(
+                    config,
+                    self.registry.clone(),
+                    ModelId(self.config.model.id.clone()),
+                )
+                .await?,
+            );
         }
         Ok(self)
     }

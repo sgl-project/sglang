@@ -1,77 +1,315 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Session revisions, idempotent event receipts and request associations.
+//! Lifecycle revisions and passive inference observations.
 
-use super::{digest, read_task, required_text, Actor, EventReceipt, IntentId};
-use crate::{
-    ingress::{ControlError, KvContext},
-    models::SessionIdentity,
-    protocol::{tag, SessionEvent},
-    session_index::{Association, RequestIdentity},
-};
-use serde::Deserialize;
-use serde_json::{json, Value};
-use std::{collections::BTreeSet, time::Instant};
-
-fn read_request(value: &Value) -> Result<RequestIdentity, ControlError> {
-    Ok(RequestIdentity {
-        request_id: required_text(value, "request_id")?.into(),
-        incarnation: required_text(value, "request_incarnation")?.into(),
-    })
-}
+use super::*;
 
 impl Actor {
-    pub(super) fn event(&mut self, value: &Value, key: &IntentId) -> Result<Value, ControlError> {
-        let task = &key.task;
-        let event = tag(&value["event"]).ok_or("unsupported lifecycle signal")?;
-        let fingerprint = digest(value);
-        if let Some(receipt) = self.events.get(key) {
-            if receipt.fingerprint != fingerprint {
-                return Err(ControlError::Conflict("event ID payload conflict".into()));
-            }
-            if event == SessionEvent::TaskStarted && self.index.session_revision(task).is_none() {
-                return Ok(json!({"state": "inactive"}));
-            }
-            return Ok(receipt.data.clone().unwrap_or_else(|| {
-                self.intents
-                    .get(key)
-                    .map_or(json!({"state": "expired"}), |intent| {
-                        Self::intent_view(key, intent)
-                    })
-            }));
+    pub(super) fn identity(&self, task: Task) -> SessionIdentity {
+        SessionIdentity {
+            caller_id: self.config.caller_id.clone(),
+            session_id: task.session_id,
+            incarnation: task.incarnation,
         }
-        if self.intents.contains_key(key) {
-            return Err(ControlError::Conflict(
-                "event ID conflicts with an intent".into(),
-            ));
+    }
+
+    fn observe(
+        &mut self,
+        association: Association,
+        worker: &str,
+        domain: &Domain,
+        at: Instant,
+    ) -> Result<()> {
+        let task = association.session.clone();
+        let branch = association.branch_id.clone();
+        let route = (task.clone(), branch.clone());
+        if self
+            .routes
+            .get(&route)
+            .is_some_and(|(_, _, last)| *last > at)
+        {
+            return Err("stale route".into());
         }
-        let revision = value["revision"].as_u64().ok_or("revision required")?;
-        let closing = matches!(
-            event,
-            SessionEvent::TaskFinished | SessionEvent::TaskCancelled
+        self.index
+            .associate_for_worker(association, Some(&domain.pool))?;
+        self.last_seen.insert(task.clone(), at);
+        if self.transport.select(domain, Hint::Close, worker).is_some() {
+            self.memberships
+                .insert((task.clone(), domain.clone()), worker.into());
+        }
+        let old = self
+            .routes
+            .insert(route, (worker.into(), domain.clone(), at));
+        if old.is_some_and(|(old_url, previous, _)| old_url != worker || previous != *domain) {
+            for ((owner, _), intent) in &mut self.operations {
+                if owner != &task {
+                    continue;
+                }
+                for job in &mut intent.jobs {
+                    if job.branch.as_ref() == Some(&branch)
+                        && ((job.worker != worker && job.action == Hint::Prefetch)
+                            || job.domain != *domain)
+                    {
+                        job.cancel();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn routed(&mut self, route: Route) -> Result<()> {
+        let Route {
+            context,
+            tokens,
+            original_end,
+            salt,
+            worker,
+            observed_at: at,
+            prefetch_end,
+        } = route;
+        let task = context.task(&self.config.caller_id);
+        let domain = self.domain(&worker)?;
+        let request = context.request();
+        self.observe(
+            Association {
+                session: task.clone(),
+                session_revision: context.revision,
+                branch_id: context.branch_id,
+                branch_revision: context.branch_revision,
+                request: Some(request.clone()),
+                compatibility: domain.compatibility(salt),
+                tokens,
+                original_end: original_end as u64,
+            },
+            &worker,
+            &domain,
+            at,
+        )?;
+        let Some(end) = prefetch_end.filter(|_| at.elapsed() < self.ttl()) else {
+            return Ok(());
+        };
+        let command = Request {
+            worker_url: Some(worker.clone()),
+            action: Some(Action::Prefetch),
+            target: Some(Selector::Request {
+                request_id: request.request_id.clone(),
+                request_incarnation: request.incarnation.clone(),
+            }),
+            ..Default::default()
+        };
+        let fingerprint = digest(
+            &serde_json::to_vec(&(&request.request_id, &request.incarnation, &worker))
+                .map_err(|err| ControlError::InvalidPayload(err.to_string()))?,
         );
-        if event != SessionEvent::TaskStarted && self.index.session_revision(task).is_none() {
-            return Err("task_started required".into());
+        if self
+            .backoff
+            .get(&domain)
+            .is_none_or(|until| *until <= Instant::now())
+        {
+            self.submit(
+                &(task.clone(), format!("route-{fingerprint}")),
+                &command,
+                fingerprint.clone(),
+                Some(end),
+                None,
+            )?;
         }
-        let budget = self
-            .config
-            .queue_capacity
-            .saturating_add(self.config.max_operations)
-            .saturating_add(self.config.limits.max_sessions);
-        if !closing && self.events.len() >= budget {
-            return Err(ControlError::Capacity("lifecycle receipt capacity".into()));
+        // An existing remote page may have been shared without another put.
+        if self
+            .transport
+            .select(&domain, Hint::Attach, &worker)
+            .is_some()
+        {
+            self.submit(
+                &(task, format!("attach-{fingerprint}")),
+                &command,
+                fingerprint,
+                Some(end),
+                Some(Hint::Attach),
+            )?;
         }
-        let creates_intent = matches!(event, SessionEvent::Prepare | SessionEvent::Resume);
-        let data = self.apply_event(event, value, key, revision)?;
-        if self.events.len() >= budget {
-            if let Some((oldest, _)) = self
+        Ok(())
+    }
+
+    pub(super) fn expire_sessions(&mut self, now: Instant) {
+        self.retired.retain(|_, until| *until > now);
+        let idle = Duration::from_millis(self.config.session_idle_ms);
+        let expired: Vec<_> = self
+            .last_seen
+            .iter()
+            .filter(|(_, at)| now.duration_since(**at) >= idle)
+            .map(|(task, _)| task.clone())
+            .collect();
+        for task in expired {
+            if let Ok(ended) = self.index.finish(&task, MAX_INTEGER, false) {
+                self.end_sessions(&ended);
+            }
+        }
+    }
+
+    fn end_sessions(&mut self, ended: &[SessionIdentity]) -> Vec<Value> {
+        let mut intents = Vec::new();
+        for ((owner, id), intent) in &mut self.operations {
+            if ended.contains(owner) && !intent.settled() {
+                for job in &mut intent.jobs {
+                    job.cancel();
+                }
+                intents.push(json!({"task": owner, "intent_id": id}));
+            }
+        }
+        self.routes.retain(|(owner, _), _| !ended.contains(owner));
+        for task in ended {
+            self.last_seen.remove(task);
+            if self.retired.len() >= self.config.limits.max_sessions {
+                if let Some(oldest) = self
+                    .retired
+                    .iter()
+                    .min_by_key(|(_, at)| *at)
+                    .map(|(id, _)| id.clone())
+                {
+                    self.retired.remove(&oldest);
+                }
+            }
+            self.retired
+                .insert(task.clone(), Instant::now() + self.ttl());
+            let mut jobs = Vec::new();
+            let ttl = self.ttl();
+            self.memberships.retain(|(owner, domain), worker| {
+                if owner != task {
+                    return true;
+                }
+                jobs.push(Job::queued(
+                    worker.clone(),
+                    domain.clone(),
+                    Hint::Close,
+                    ttl,
+                ));
+                false
+            });
+            if !jobs.is_empty() {
+                let id = self.next_id();
+                intents.push(json!({"task": task, "intent_id": id}));
+                self.operations.insert(
+                    (task.clone(), id),
+                    Intent {
+                        sequence: self.serial,
+                        fingerprint: String::new(),
+                        snapshot_revision: 0,
+                        scopes: vec![],
+                        jobs,
+                        gaps: vec![],
+                        expires: None,
+                        automatic: true,
+                    },
+                );
+            }
+        }
+        intents
+    }
+
+    pub(super) fn event(
+        &mut self,
+        key: &Key,
+        mut request: Request,
+        fingerprint: String,
+    ) -> Result<Value> {
+        let event = request.event.ok_or("event required")?;
+        let task = &key.0;
+        let current = self.index.session_revision(task);
+        let revision = request
+            .revision
+            .unwrap_or_else(|| current.map_or(0, |rev| rev + 1));
+        let result = match event {
+            SessionEvent::TaskStarted => {
+                let parent = request.parent.map(|p| self.identity(p));
+                self.index.start_session(task.clone(), parent, revision)?;
+                self.last_seen.insert(task.clone(), Instant::now());
+                json!({"state": "active", "lifecycle": "explicit"})
+            }
+            SessionEvent::RequestObserved => {
+                let tokens = request.input_ids.take().ok_or("input_ids required")?;
+                let worker = request.worker_url.as_deref().ok_or("worker_url required")?;
+                let domain = self.domain(worker)?;
+                self.observe(
+                    Association {
+                        session: task.clone(),
+                        session_revision: revision,
+                        request: Some(request.request_id()?),
+                        branch_id: request.branch_id.ok_or("branch_id required")?,
+                        branch_revision: request
+                            .branch_revision
+                            .ok_or("branch_revision required")?,
+                        original_end: tokens.len() as u64,
+                        tokens,
+                        compatibility: domain.compatibility(request.cache_salt),
+                    },
+                    worker,
+                    &domain,
+                    Instant::now(),
+                )?;
+                json!({"state": "associated"})
+            }
+            SessionEvent::RequestFinished => {
+                self.index
+                    .forget_request(task, &request.request_id()?, revision)?;
+                self.last_seen.insert(task.clone(), Instant::now());
+                json!({"state": "request_unbound", "task_state": "active"})
+            }
+            SessionEvent::TaskFinished | SessionEvent::TaskCancelled => {
+                let ended = self.index.finish(task, revision, request.cascade)?;
+                let mut claims = BTreeSet::new();
+                for ((owner, _), intent) in &self.operations {
+                    if ended.contains(owner) {
+                        for job in intent.jobs.iter().filter(|job| job.live()) {
+                            if let Some(claim) = &job.claim {
+                                claims.insert((owner.clone(), claim.id.clone()));
+                            }
+                        }
+                    }
+                }
+                let claims: Vec<_> = claims
+                    .into_iter()
+                    .map(|(owner, id)| json!({"task": owner, "claim_id": id}))
+                    .collect();
+                let intents = self.end_sessions(&ended);
+                json!({
+                    "state": "cleanup_requested",
+                    "tasks": ended,
+                    "claims": claims,
+                    "intents": intents,
+                    "quiescent": intents.is_empty()
+                })
+            }
+            SessionEvent::Prepare
+            | SessionEvent::Resume
+            | SessionEvent::ToolWait
+            | SessionEvent::RequestStarted => {
+                if revision <= current.ok_or("task_started required")? || revision >= MAX_INTEGER {
+                    return Err("stale lifecycle revision".into());
+                }
+                let hint = match event {
+                    SessionEvent::ToolWait => Some(Hint::SessionPin),
+                    SessionEvent::RequestStarted => Some(Hint::Unpin),
+                    _ => None,
+                };
+                request.action = Some(Action::Prefetch);
+                if hint.is_some() {
+                    request.target = Some(Selector::StoredSession)
+                }
+                let data = self.submit(key, &request, fingerprint, None, hint)?;
+                self.index.advance_revision(task, revision)?;
+                return Ok(data);
+            }
+        };
+        if self.events.len() >= self.config.max_operations {
+            if let Some(oldest) = self
                 .events
                 .iter()
-                .filter(|(_, event)| event.data.is_some())
-                .min_by_key(|(_, event)| event.expires)
+                .min_by_key(|(_, ev)| ev.expires)
+                .map(|(key, _)| key.clone())
             {
-                let oldest = oldest.clone();
                 self.events.remove(&oldest);
             }
         }
@@ -79,187 +317,22 @@ impl Actor {
             key.clone(),
             EventReceipt {
                 fingerprint,
-                data: (!creates_intent).then(|| data.clone()),
+                data: result.clone(),
                 expires: Instant::now() + self.ttl(),
             },
         );
-        Ok(data)
+        Ok(result)
     }
+}
 
-    fn apply_event(
-        &mut self,
-        event: SessionEvent,
-        value: &Value,
-        key: &IntentId,
-        revision: u64,
-    ) -> Result<Value, ControlError> {
-        let task = &key.task;
-        Ok(match event {
-            SessionEvent::TaskStarted => {
-                let parent = value
-                    .get("parent")
-                    .map(|parent| read_task(parent, &self.config.caller_id))
-                    .transpose()?;
-                self.index.start_session(task.clone(), parent, revision)?;
-                json!({"state": "active", "lifecycle": "explicit"})
-            }
-            SessionEvent::TaskFinished | SessionEvent::TaskCancelled => {
-                self.finish_task(task, revision, value["cascade"] == true)?
-            }
-            SessionEvent::RequestObserved => {
-                self.observe_request(task, revision, value)?;
-                json!({"state": "associated"})
-            }
-            SessionEvent::RequestFinished => {
-                self.index
-                    .forget_request(task, &read_request(value)?, revision)?;
-                json!({"state": "request_unbound", "task_state": "active"})
-            }
-            SessionEvent::Prepare | SessionEvent::Resume => {
-                if self
-                    .index
-                    .session_revision(task)
-                    .is_some_and(|current| revision <= current)
-                {
-                    return Err("stale lifecycle revision".into());
-                }
-                let data = self.submit(value, key, None)?;
-                self.index.advance_revision(task, revision)?;
-                data
-            }
+impl Request {
+    fn request_id(&self) -> Result<RequestIdentity> {
+        Ok(RequestIdentity {
+            request_id: self.request_id.clone().ok_or("request_id required")?,
+            incarnation: self
+                .request_incarnation
+                .clone()
+                .ok_or("request_incarnation required")?,
         })
-    }
-
-    fn finish_task(
-        &mut self,
-        task: &SessionIdentity,
-        revision: u64,
-        cascade: bool,
-    ) -> Result<Value, ControlError> {
-        let tasks = self.index.finish(task, revision, cascade)?;
-        let mut claims = BTreeSet::new();
-        let mut intents = Vec::new();
-        for ended in &tasks {
-            self.last_route.remove(ended);
-        }
-        for (id, intent) in self
-            .intents
-            .iter_mut()
-            .filter(|(id, _)| tasks.contains(&id.task))
-        {
-            if intent.jobs.iter().any(|job| !job.done()) {
-                intents.push(json!({"task": id.task, "intent_id": id.id}));
-            }
-            for job in intent.jobs.iter().filter(|job| !job.done()) {
-                if let Some(claim) = job.claim_id() {
-                    claims.insert((&id.task, claim.to_owned()));
-                }
-            }
-            Self::cancel(intent);
-        }
-        let claims: Vec<_> = claims
-            .into_iter()
-            .map(|(task, claim)| json!({"task": task, "claim_id": claim}))
-            .collect();
-        Ok(json!({
-            "state": "cleanup_requested",
-            "tasks": tasks,
-            "intents": intents,
-            "claims": claims,
-            "quiescent": intents.is_empty(),
-        }))
-    }
-
-    fn observe_request(
-        &mut self,
-        task: &SessionIdentity,
-        revision: u64,
-        value: &Value,
-    ) -> Result<(), ControlError> {
-        let tokens: Vec<u32> = Vec::deserialize(&value["input_ids"])
-            .map_err(|error| ControlError::Rejected(error.to_string()))?;
-        let context = KvContext {
-            session_id: task.session_id.clone(),
-            incarnation: task.incarnation.clone(),
-            branch_id: required_text(value, "branch_id")?.into(),
-            revision,
-            branch_revision: value["branch_revision"]
-                .as_u64()
-                .ok_or("branch_revision required")?,
-            request_id: required_text(value, "request_id")?.into(),
-            request_incarnation: required_text(value, "request_incarnation")?.into(),
-        };
-        let worker = required_text(value, "worker_url")?;
-        let branch = context.branch_id.clone();
-        self.record(
-            context,
-            tokens.len(),
-            tokens,
-            value["cache_salt"].as_str().map(str::to_owned),
-            worker,
-        )?;
-        self.changed_route(task, branch, worker, Instant::now());
-        Ok(())
-    }
-
-    pub(super) fn record(
-        &mut self,
-        context: KvContext,
-        original_end: usize,
-        tokens: Vec<u32>,
-        salt: Option<String>,
-        worker: &str,
-    ) -> Result<(), ControlError> {
-        let caps = self
-            .owners
-            .get(worker)
-            .filter(|owner| owner.available)
-            .and_then(|owner| owner.caps.as_ref())
-            .ok_or("worker capabilities unknown")?;
-        let mut compatibility = caps.compatibility.clone();
-        compatibility.cache_salt = salt;
-        self.index
-            .associate_for_worker(
-                Association {
-                    session: context.task(&self.config.caller_id),
-                    session_revision: context.revision,
-                    branch_revision: context.branch_revision,
-                    request: Some(context.request()),
-                    branch_id: context.branch_id,
-                    compatibility,
-                    tokens,
-                    original_end: original_end as u64,
-                },
-                caps.hash_namespace(),
-            )
-            .map_err(ControlError::from)
-    }
-
-    pub(super) fn changed_route(
-        &mut self,
-        task: &SessionIdentity,
-        branch: String,
-        worker: &str,
-        at: Instant,
-    ) {
-        let old = self
-            .last_route
-            .entry(task.clone())
-            .or_default()
-            .insert(branch.clone(), (worker.into(), at));
-        if old.is_some_and(|(url, _)| url == worker) {
-            return;
-        }
-        for (id, intent) in &mut self.intents {
-            if &id.task == task {
-                for job in &mut intent.jobs {
-                    if job.branch.as_ref() == Some(&branch) && job.url != worker && !job.done() {
-                        job.cancel_requested = true;
-                    }
-                }
-                intent.released |=
-                    !intent.jobs.is_empty() && intent.jobs.iter().all(|job| job.cancel_requested);
-            }
-        }
     }
 }

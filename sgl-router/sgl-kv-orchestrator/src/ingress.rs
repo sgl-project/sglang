@@ -11,14 +11,13 @@ use crate::{
     OrchestrationConfig,
 };
 use bytes::Bytes;
-use reqwest::header::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, RwLock,
+        Arc,
     },
     time::{Duration, Instant},
 };
@@ -83,76 +82,43 @@ impl KvContext {
 
 pub(crate) enum Message {
     Api(Value, oneshot::Sender<Result<Value, ControlError>>),
-    Routed {
-        context: Box<KvContext>,
-        tokens: Option<Vec<u32>>,
-        original_end: usize,
-        salt: Option<String>,
-        worker: String,
-        observed_at: Instant,
-        prefetch_end: Option<usize>,
-    },
+    Routed(Box<Route>),
 }
 
-pub(crate) type Namespaces = Arc<RwLock<BTreeMap<String, String>>>;
+pub(crate) struct Route {
+    pub context: KvContext,
+    pub tokens: Vec<u32>,
+    pub original_end: usize,
+    pub salt: Option<String>,
+    pub worker: String,
+    pub observed_at: Instant,
+    pub prefetch_end: Option<usize>,
+}
 
 /// Bounded admission handle. Queue pressure drops optional route observations;
 /// inference retains its ordinary path.
 pub struct Runtime {
-    namespaces: Namespaces,
     tx: mpsc::Sender<Message>,
     dropped_routes: Arc<AtomicU64>,
     config: OrchestrationConfig,
 }
 
 impl Runtime {
-    pub fn start(
+    pub async fn start(
         config: OrchestrationConfig,
         workers: impl Fn() -> Vec<String> + Send + 'static,
-        auth: Option<HeaderValue>,
-    ) -> Result<Arc<Self>, reqwest::Error> {
+    ) -> anyhow::Result<Arc<Self>> {
+        config.validate()?;
         let (tx, rx) = mpsc::channel(config.queue_capacity);
         let dropped_routes = Arc::new(AtomicU64::new(0));
-        let actor = Actor::new(
-            config.clone(),
-            Box::new(workers),
-            auth,
-            dropped_routes.clone(),
-        )?;
+        let actor = Actor::new(config.clone(), Box::new(workers), dropped_routes.clone()).await?;
         let runtime = Arc::new(Self {
-            namespaces: actor.namespaces.clone(),
             tx,
             dropped_routes,
             config,
         });
         tokio::spawn(actor.run(rx));
         Ok(runtime)
-    }
-
-    /// A worker epoch may change its cache namespace without changing its URL.
-    pub fn routing_salts<'a>(
-        &self,
-        urls: impl Iterator<Item = &'a str>,
-        salt: Option<&str>,
-    ) -> BTreeMap<Option<String>, Vec<&'a str>> {
-        let namespaces = self.namespaces.read().unwrap();
-        let mut groups = BTreeMap::new();
-        for url in urls {
-            groups
-                .entry(namespaces.get(url))
-                .or_insert_with(Vec::new)
-                .push(url);
-        }
-        groups
-            .into_iter()
-            .map(|(ns, urls)| {
-                let encoded = match ns {
-                    Some(ns) => Some(crate::client::encode_salt(ns, salt)),
-                    None => salt.map(str::to_owned),
-                };
-                (encoded, urls)
-            })
-            .collect()
     }
 
     pub fn authorized(&self, headers: &HeaderMap) -> bool {
@@ -228,6 +194,12 @@ impl Runtime {
                 return Err("invalid kv_context identity".into());
             }
         }
+        // Forward only the native session field used by linker writes.
+        if value.get("session_id").is_none() && value.get("session_params").is_none() {
+            if let Some(fields) = value.as_object_mut() {
+                fields.insert("session_id".into(), Value::String(meta.session_id.clone()));
+            }
+        }
         Ok((
             Bytes::from(serde_json::to_vec(&value).map_err(|e| e.to_string())?),
             Some(meta),
@@ -242,21 +214,22 @@ impl Runtime {
         salt: Option<&str>,
         prefetch_end: Option<usize>,
     ) {
+        let Some(tokens) = tokens else { return };
         let Ok(permit) = self.tx.try_reserve() else {
             self.dropped_routes.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        permit.send(Message::Routed {
-            context: Box::new(context.clone()),
+        permit.send(Message::Routed(Box::new(Route {
+            context: context.clone(),
             worker: worker.into(),
             // Inference keeps the full input. Only the reusable control prefix
             // needs to fit the Engine's scope limit.
-            original_end: tokens.map_or(0, <[u32]>::len),
-            tokens: tokens.map(|t| t[..t.len().min(MAX_SCOPE_TOKENS)].to_vec()),
+            original_end: tokens.len(),
+            tokens: tokens[..tokens.len().min(MAX_SCOPE_TOKENS)].to_vec(),
             salt: salt.map(str::to_string),
             observed_at: Instant::now(),
             prefetch_end,
-        });
+        })));
     }
 }
 
@@ -305,29 +278,10 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn routing_salts_follow_worker_namespace() {
-        let runtime = Runtime::start(crate::runtime::test_config(), Vec::new, None).unwrap();
-        let ns = "DeepSeek-V4-Flash:tp4:p256:torch.float8_e4m3fn";
-        for url in ["a", "b"] {
-            runtime
-                .namespaces
-                .write()
-                .unwrap()
-                .insert(url.into(), ns.into());
-        }
-        let groups = runtime.routing_salts(["a", "b", "legacy"].into_iter(), Some("abc"));
-        assert_eq!(groups[&Some("abc".into())], ["legacy"]);
-        // Python encode_cache_salt(ns, "abc").
-        assert_eq!(
-            groups
-                [&Some("f64a0531166a6d835a6fbdabab126e2f15862d7366da920174be2394471b565e".into())],
-            ["a", "b"]
-        );
-    }
-
-    #[tokio::test]
     async fn extract_skips_unmarked_bodies_and_scans_escaped_keys() {
-        let runtime = Runtime::start(crate::runtime::test_config(), Vec::new, None).unwrap();
+        let runtime = Runtime::start(crate::runtime::test_config(), Vec::new)
+            .await
+            .unwrap();
         let body = Bytes::from_static(br#"{"incomplete": "#);
         let (returned, context) = runtime.extract(body.clone()).unwrap();
         assert_eq!(returned.as_ptr(), body.as_ptr());

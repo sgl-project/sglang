@@ -1,384 +1,391 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Control dispatch, intent admission and per-prefix worker selection.
+//! Freeze targets at admission. A missing exact target never widens to the whole store.
 
-use super::{digest, required_text, Actor, Intent, IntentId};
-use crate::{
-    client::Capabilities,
-    engine_job::Job,
-    ingress::ControlError,
-    models::{PrefixTarget, SessionIdentity},
-    protocol::{tag, valid_tier, validate_action_payload, Action, ControlKind, PinMode},
-    session_index::ResolvedPrefix,
-};
-use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::{Duration, Instant},
-};
+use super::*;
 
 impl Actor {
-    pub(super) fn apply(&mut self, value: &Value) -> Result<Value, ControlError> {
-        let kind = tag(&value["kind"]).ok_or("unsupported Router control kind")?;
-        match kind {
-            ControlKind::Capabilities | ControlKind::Feedback => Ok(self.owner_view(kind)),
-            ControlKind::SessionEvent => {
-                let key = self.intent_key(value, "event_id")?;
-                self.event(value, &key)
-            }
-            ControlKind::Submit => {
-                let key = self.intent_key(value, "message_id")?;
-                self.submit(value, &key, None)
-            }
-            ControlKind::Query | ControlKind::Cancel => {
-                let key = self.intent_key(value, "message_id")?;
-                let intent = self.intents.get_mut(&key).ok_or_else(|| {
-                    if self.index.session_revision(&key.task).is_none() {
-                        "task_started required"
-                    } else {
-                        "unknown intent"
-                    }
-                })?;
-                if kind == ControlKind::Cancel {
-                    Self::cancel(intent);
-                } else {
-                    for job in &mut intent.jobs {
-                        job.request_claim_refresh();
-                    }
-                }
-                Ok(Self::intent_view(&key, intent))
-            }
+    pub(super) fn domain(&self, worker: &str) -> Result<Domain> {
+        let mut matches = self
+            .transport
+            .registered()
+            .filter(|reg| reg.workers.iter().any(|url| url == worker));
+        let domain = &matches.next().ok_or("unknown storage worker")?.domain;
+        if matches.any(|reg| reg.domain != *domain) {
+            return Err("ambiguous storage layout".into());
         }
+        Ok(domain.clone())
     }
 
-    fn intent_key(&mut self, value: &Value, field: &str) -> Result<IntentId, ControlError> {
-        let id = required_text(value, field)?;
-        if id.is_empty() || id.len() > self.config.limits.max_identifier_bytes {
-            return Err("message_id/event_id outside identifier budget".into());
-        }
-        self.reap(false);
-        Ok(IntentId {
-            task: self.task(value)?,
-            id: id.into(),
+    fn capabilities(&self) -> Value {
+        let owners: Vec<_> = self
+            .transport
+            .registered()
+            .map(|reg| {
+                json!({
+                    "worker_url": reg.workers.first(),
+                    "workers": reg.workers,
+                    "backend": reg.backend,
+                    "domain": reg.domain,
+                    "actions": reg.actions,
+                    "discovery_available": true
+                })
+            })
+            .collect();
+        json!({
+            "enabled": true,
+            "caller_id": self.config.caller_id,
+            "owners": owners,
+            "feedback": self.feedback,
+            "dropped_route_events": self.dropped.load(Ordering::Relaxed),
+            "index": self.index.usage(),
+            "active": self.operations.values().filter(|intent| !intent.settled()).count()
         })
     }
 
-    pub(super) fn cancel(intent: &mut Intent) {
-        intent.released = true;
-        for job in &mut intent.jobs {
-            if !job.done() {
-                job.cancel_requested = true;
+    pub(super) fn api(&mut self, body: Value) -> Result<Value> {
+        let fingerprint = digest(body.to_string().as_bytes());
+        let mut request: Request = serde_json::from_value(body)
+            .map_err(|error| ControlError::InvalidPayload(error.to_string()))?;
+        policy::validate(&request)?;
+        let kind = request.kind.unwrap_or(ControlKind::Submit);
+        if matches!(kind, ControlKind::Capabilities | ControlKind::Feedback) {
+            return Ok(self.capabilities());
+        }
+        let simple = request.task.is_none() && request.incarnation.is_none();
+        let task = match request.task.take() {
+            Some(task) => self.identity(task),
+            None => self.identity(Task {
+                session_id: request.session_id.take().ok_or("task required")?,
+                incarnation: request
+                    .incarnation
+                    .take()
+                    .unwrap_or_else(|| "default".into()),
+            }),
+        };
+        let id = if kind == ControlKind::SessionEvent {
+            request.event_id.take()
+        } else {
+            request.message_id.take()
+        };
+        let id = match id {
+            Some(id) if !id.is_empty() && id.len() <= self.config.limits.max_identifier_bytes => id,
+            None if simple && matches!(kind, ControlKind::SessionEvent | ControlKind::Submit) => {
+                self.next_id()
+            }
+            _ => return Err("message_id or event_id required".into()),
+        };
+        let key = (task, id);
+        if matches!(kind, ControlKind::Query | ControlKind::Cancel) {
+            let intent = self.operations.get_mut(&key).ok_or("unknown intent")?;
+            if kind == ControlKind::Cancel {
+                for job in &mut intent.jobs {
+                    job.cancel()
+                }
+            }
+            return Ok(intent.view(&key.1));
+        }
+        if let Some(intent) = self.operations.get(&key) {
+            return replay(&intent.fingerprint, &fingerprint, intent.view(&key.1));
+        }
+        if let Some(receipt) = self.events.get(&key) {
+            return replay(&receipt.fingerprint, &fingerprint, receipt.data.clone());
+        }
+        if self.operations.iter().any(|((owner, _), op)| {
+            owner.session_id == key.0.session_id
+                && owner != &key.0
+                && op.jobs.iter().any(|job| {
+                    job.action == Hint::Close
+                        && (job.update.status.pending() || job.update.status == Status::Unknown)
+                })
+        }) {
+            return Err(ControlError::Conflict("session cleanup in progress".into()));
+        }
+        if self.retired.contains_key(&key.0) {
+            return Err("closed session incarnation".into());
+        }
+        let create = simple
+            && self.index.session_revision(&key.0).is_none()
+            && request.event != Some(SessionEvent::TaskStarted);
+        if simple {
+            request.target.get_or_insert(Selector::StoredSession);
+            if create {
+                self.index.start_session(key.0.clone(), None, 0)?;
+                self.last_seen.insert(key.0.clone(), Instant::now());
             }
         }
+        let result = if kind == ControlKind::SessionEvent {
+            self.event(&key, request, fingerprint)
+        } else {
+            self.submit(&key, &request, fingerprint, None, None)
+        };
+        if create && result.is_err() {
+            // A rejected implicit start must not consume a session slot.
+            self.last_seen.remove(&key.0);
+            self.index.finish(&key.0, MAX_INTEGER, false)?;
+        }
+        result
     }
 
     pub(super) fn submit(
         &mut self,
-        value: &Value,
-        key: &IntentId,
-        request_end: Option<usize>,
-    ) -> Result<Value, ControlError> {
-        let fingerprint = digest(value);
-        if let Some(intent) = self.intents.get(key) {
-            return if intent.fingerprint == fingerprint {
-                Ok(Self::intent_view(key, intent))
-            } else {
-                Err(ControlError::Conflict("message ID payload conflict".into()))
-            };
+        key: &Key,
+        request: &Request,
+        fingerprint: String,
+        end: Option<usize>,
+        override_hint: Option<Hint>,
+    ) -> Result<Value> {
+        if let Some(known) = self.operations.get(key) {
+            return replay(&known.fingerprint, &fingerprint, known.view(&key.1));
         }
-        if self.events.contains_key(key) {
-            return Err(ControlError::Conflict(
-                "message ID conflicts with a retained event".into(),
-            ));
-        }
-        if self.intents.len() >= self.config.max_operations {
-            self.reap(true);
-        }
-        let task = &key.task;
-        let snapshot_revision = self
+        let task = &key.0;
+        let revision = self
             .index
             .session_revision(task)
             .ok_or("task_started required")?;
-        if self.intents.len() >= self.config.max_operations {
-            return Err(ControlError::Capacity("operation capacity".into()));
+        let target = request.target.as_ref().unwrap_or(&Selector::Session);
+        let stored = matches!(target, Selector::StoredSession);
+        let action =
+            override_hint.unwrap_or(match (request.action.ok_or("action required")?, stored) {
+                (Action::Prefetch, false) => Hint::Prefetch,
+                (Action::Prefetch, true) => Hint::SessionPrefetch,
+                (Action::Pin, false) => Hint::Pin,
+                (Action::Pin, true) if request.mode == Some(PinMode::Release) => Hint::Unpin,
+                (Action::Pin, true) => Hint::SessionPin,
+            });
+        if stored && request.ttl_seconds.is_some() {
+            return Err("session protection requires explicit release".into());
         }
-        let action = self.validate_action(value)?;
+        self.serial += 1;
         let mut intent = Intent {
+            sequence: self.serial,
             fingerprint,
-            snapshot_revision,
-            request_triggered: request_end.is_some(),
-            ..Intent::default()
+            snapshot_revision: revision,
+            scopes: vec![],
+            jobs: vec![],
+            gaps: vec![],
+            expires: None,
+            automatic: end.is_some(),
         };
-        self.plan_jobs(&mut intent, task, action, value, request_end)?;
-        self.check_capacity(&intent)?;
-        let view = if intent.request_triggered {
-            Value::Null
+        let targets = if stored {
+            vec![None]
         } else {
-            Self::intent_view(key, &intent)
+            self.index
+                .select(task, target)?
+                .into_iter()
+                .map(Some)
+                .collect()
         };
-        self.intents.insert(key.clone(), intent);
-        Ok(view)
-    }
-
-    fn validate_action(&self, value: &Value) -> Result<Action, ControlError> {
-        let action = if tag(&value["kind"]) == Some(ControlKind::SessionEvent) {
-            Action::Prefetch
-        } else {
-            tag(&value["action"]).ok_or("unsupported action")?
-        };
-        let pin = action == Action::Pin;
-        if pin {
-            tag::<PinMode>(&value["mode"]).ok_or("invalid PIN mode")?;
-            let claim = required_text(value, "claim_id")?;
-            if claim.is_empty() || claim.len() > self.config.limits.max_identifier_bytes {
-                return Err("invalid PIN claim".into());
+        let timeout = request
+            .timeout_ms
+            .or(request.ttl_ms)
+            .unwrap_or(self.config.operation_ttl_ms)
+            .min(self.config.operation_ttl_ms);
+        let mut candidates = (self.workers)();
+        if let Some(url) = &request.worker_url {
+            candidates.retain(|candidate| candidate == url)
+        }
+        if stored
+            && request.worker_url.is_none()
+            && !self.routes.keys().any(|(owner, _)| owner == task)
+        {
+            let domains: BTreeSet<_> = candidates
+                .iter()
+                .filter_map(|worker| self.domain(worker).ok())
+                .collect();
+            if domains.len() > 1 {
+                return Err("worker_url required for ambiguous storage pools".into());
             }
         }
-        for &field in if pin {
-            &["location"][..]
-        } else {
-            &["source", "destination"]
-        } {
-            let location = &value[field];
-            if !location.is_null()
-                && (!location.is_object()
-                    || location
-                        .get("tier")
-                        .is_some_and(|tier| !tier.as_str().is_some_and(valid_tier)))
-            {
-                return Err(ControlError::Rejected(format!("invalid {field} location")));
-            }
-        }
-
-        Ok(action)
-    }
-
-    fn plan_jobs(
-        &mut self,
-        intent: &mut Intent,
-        task: &SessionIdentity,
-        action: Action,
-        value: &Value,
-        request_end: Option<usize>,
-    ) -> Result<(), ControlError> {
-        let scopes = self.index.resolve(task, &value["target"])?;
-        let mut workers = self.candidates(value["worker_url"].as_str());
-
-        let deadline = Instant::now()
-            + Duration::from_millis(
-                value["ttl_ms"]
-                    .as_u64()
-                    .unwrap_or(self.config.operation_ttl_ms)
-                    .min(self.config.operation_ttl_ms),
-            );
-        let mut seen = BTreeSet::new();
-        for mut scope in scopes {
-            let prefix = &mut scope.target;
-            // A caller-supplied digest has no recorded worker binding.
-            if prefix.page_hashes.is_some() && prefix.key_namespace.is_none() {
-                let url = required_text(value, "worker_url")?;
-                prefix.key_namespace = self
-                    .caps(url)
-                    .and_then(Capabilities::hash_namespace)
-                    .map(str::to_owned);
-            }
-            if let Some(end) = request_end {
-                let page = prefix.compatibility.page_size;
-                prefix.end_token = prefix.end_token.min(end as u64 / page * page);
-                if prefix.end_token == 0 {
+        for scope in targets {
+            let branch = scope.as_ref().and_then(|prefix| prefix.branch.clone());
+            if let Some(prefix) = &scope {
+                let page = prefix.target.compatibility.page_size;
+                let controlled_end = prefix
+                    .target
+                    .end_token
+                    .min(end.map_or(u64::MAX, |limit| limit as u64 / page * page));
+                if controlled_end == 0 {
                     continue;
                 }
-                if let Some(tokens) = &mut prefix.token_ids {
-                    tokens.truncate(prefix.end_token as usize);
-                }
-                if let Some(hashes) = &mut prefix.page_hashes {
-                    hashes.truncate((prefix.end_token / page) as usize);
-                }
+                intent.scopes.push(Scope {
+                    branch: branch.clone(),
+                    original_end: prefix.original_end,
+                    controlled_end,
+                    end_token: controlled_end,
+                });
             }
-            intent.known_scope.push(json!({
-                "branch": scope.branch,
-                "end_token": prefix.end_token,
-                "controlled_end": prefix.end_token,
-                "original_end": scope.original_end,
-            }));
-            if action == Action::Pin {
-                if let Some(hashes) = &mut prefix.page_hashes {
-                    hashes.drain(..hashes.len() - 1);
-                }
-            }
-            if !seen.insert(digest(prefix)) {
-                continue;
-            }
-            let chosen = self.choose_worker(value, task, action, &scope, &mut workers);
-            let Some((url, caps, payload)) = chosen else {
-                intent
-                    .admission_gaps
-                    .push("no healthy compatible executable worker".into());
+            let selected =
+                self.select_receiver(task, request, scope.as_ref(), action, &mut candidates)?;
+            let Some((worker, domain)) = selected else {
+                intent.gaps.push("no healthy compatible receiver");
                 continue;
             };
-            if !payload["target"].is_null() {
-                intent.token_bytes += scope.target.bytes();
+            let pages = scope.map_or_else(Vec::new, |scope| policy::pages(scope.target, end));
+            if !stored && pages.is_empty() {
+                continue;
             }
-            validate_action_payload(action, &payload)
-                .map_err(|error| ControlError::Rejected(format!("{error:?}")))?;
-            self.job_counter += 1;
-            let id = format!("router-{}-{}", self.instance, self.job_counter);
-            let mut job = Job::new(id, url, caps, action, payload, deadline);
-            job.branch = scope.branch;
+            if intent
+                .jobs
+                .iter()
+                .any(|job| job.domain == domain && job.pages == pages)
+            {
+                continue;
+            }
+            let mut job = Job::queued(worker, domain, action, Duration::from_millis(timeout));
+            job.branch = branch;
+            job.pages = pages;
+            if action == Hint::Pin {
+                self.plan_claim(task, request, &mut job)?
+            }
             intent.jobs.push(job);
+        }
+        self.admit(key, intent)
+    }
+
+    fn select_receiver(
+        &self,
+        task: &SessionIdentity,
+        request: &Request,
+        scope: Option<&crate::session_index::ResolvedPrefix>,
+        action: Hint,
+        candidates: &mut [String],
+    ) -> Result<Option<(String, Domain)>> {
+        let branch = scope.and_then(|prefix| prefix.branch.as_ref());
+        let route = if let Some(branch) = branch {
+            self.routes.get(&(task.clone(), branch.clone()))
+        } else {
+            self.routes
+                .iter()
+                .filter(|((owner, _), _)| owner == task)
+                .map(|(_, route)| route)
+                .max_by_key(|(_, _, at)| *at)
+        };
+        if let Some((url, _, _)) = route {
+            candidates.sort_by_key(|worker| worker != url)
+        }
+        if scope.is_some_and(|scope| {
+            scope.target.page_hashes.is_some() && scope.target.key_namespace.is_none()
+        }) && request.worker_url.is_none()
+        {
+            return Err("worker_url required for explicit hashes".into());
+        }
+        Ok(candidates.iter().find_map(|worker| {
+            let domain = self.domain(worker).ok()?;
+            if !policy::supports(request, &domain)
+                || scope.is_some_and(|scope| !domain.accepts(&scope.target))
+                || route.is_some_and(|(_, prior, _)| prior != &domain)
+                || self.transport.select(&domain, action, worker).is_none()
+            {
+                return None;
+            }
+            Some((worker.clone(), domain))
+        }))
+    }
+
+    fn plan_claim(&self, task: &SessionIdentity, request: &Request, job: &mut Job) -> Result<()> {
+        let id = request
+            .claim_id
+            .clone()
+            .filter(|id| !id.is_empty() && id.len() <= self.config.limits.max_identifier_bytes)
+            .ok_or("claim_id required")?;
+        let revision = request
+            .revision
+            .filter(|rev| *rev < MAX_INTEGER)
+            .ok_or("revision required")?;
+        let mode = request.mode.unwrap_or(PinMode::Acquire);
+        let until = match (mode, request.ttl_seconds) {
+            (PinMode::Release, None) => 0,
+            (PinMode::Acquire | PinMode::Renew, Some(seconds)) => {
+                now_ms() + (seconds * 1000.0).ceil() as u64
+            }
+            _ => return Err("PIN TTL incompatible with mode".into()),
+        };
+        job.claim = Some(Claim {
+            id,
+            revision,
+            until,
+            released: false,
+            confirmed: false,
+        });
+        let earlier = self
+            .operations
+            .iter()
+            .filter(|((owner, _), _)| owner == task)
+            .flat_map(|(_, intent)| &intent.jobs)
+            .filter(|previous| previous.matches(job))
+            .max_by_key(|previous| previous.claim.as_ref().map(|claim| claim.revision));
+        if earlier.is_some_and(|prev| {
+            prev.update.status.pending()
+                || prev.update.status == Status::Unknown
+                || prev
+                    .claim
+                    .as_ref()
+                    .is_some_and(|claim| claim.revision >= revision)
+        }) {
+            return Err(ControlError::Conflict(
+                "stale or pending PIN revision".into(),
+            ));
+        }
+        if mode != PinMode::Acquire && !earlier.is_some_and(Job::live) {
+            return Err("no active PIN claim".into());
         }
         Ok(())
     }
 
-    fn choose_worker(
-        &self,
-        value: &Value,
-        task: &SessionIdentity,
-        action: Action,
-        scope: &ResolvedPrefix,
-        workers: &mut [String],
-    ) -> Option<(String, Capabilities, Value)> {
-        let prefix = &scope.target;
-        let claim = (action == Action::Pin).then(|| {
-            format!(
-                "claim-{}",
-                digest(&(&self.config.caller_id, task, &value["claim_id"], prefix))
-            )
-        });
-        let existing_owner = claim.as_deref().and_then(|claim| {
-            self.intents
-                .values()
-                .flat_map(|intent| &intent.jobs)
-                .find(|job| job.claim_id() == Some(claim) && !job.done())
-        });
-        if let Some((preferred, _)) = scope
-            .branch
-            .as_ref()
-            .and_then(|branch| self.last_route.get(task)?.get(branch))
+    fn admit(&mut self, key: &Key, intent: Intent) -> Result<Value> {
+        let limit = self
+            .config
+            .max_operations
+            .min(self.config.limits.max_intents);
+        if self.operations.len() >= limit {
+            self.operations
+                .retain(|_, op| !op.automatic || !op.settled());
+        }
+        if self.operations.len() >= limit {
+            return Err(ControlError::Capacity("operation capacity".into()));
+        }
+        let mut claims = BTreeSet::new();
+        let mut bytes = 0;
+        for ((owner, _), op) in self.operations.iter().chain([(key, &intent)]) {
+            for job in &op.jobs {
+                if let Some(claim) = job.claim.as_ref().filter(|_| job.live()) {
+                    claims.insert((owner, &job.domain, &job.pages, &claim.id));
+                }
+                bytes += job.pages.len() * 64;
+            }
+        }
+        if claims.len() > self.config.limits.max_claims
+            || bytes > self.config.limits.max_token_material_bytes
         {
-            workers.sort_by_key(|url| url != preferred);
+            return Err(ControlError::Capacity("claim or material capacity".into()));
         }
-        workers
-            .iter()
-            .filter_map(|url| self.caps(url).map(|caps| (url, caps)))
-            .find_map(|(url, caps)| {
-                if !caps.compatible(prefix)
-                    || existing_owner
-                        .is_some_and(|job| job.url != *url || job.caps.epoch != caps.epoch)
-                {
-                    return None;
-                }
-                let pinned_tier =
-                    existing_owner.and_then(|job| job.payload["location"]["tier"].as_str());
-                let payload = self.payload(value, prefix, caps, claim.as_deref(), pinned_tier)?;
-                Some((url.clone(), caps.clone(), payload))
-            })
-    }
-
-    fn payload(
-        &self,
-        value: &Value,
-        prefix: &PrefixTarget,
-        caps: &Capabilities,
-        claim: Option<&str>,
-        pinned_tier: Option<&str>,
-    ) -> Option<Value> {
-        if let Some(claim_id) = claim {
-            let requested = value["location"]["tier"].as_str();
-            if requested
-                .zip(pinned_tier)
-                .is_some_and(|(requested, pinned)| requested != pinned)
-            {
-                return None;
-            }
-            let tier = caps.pin_tier(
-                requested.or(pinned_tier),
-                &[
-                    (!value["ttl_seconds"].is_null()).then_some("eviction_exclusion"),
-                    (!value["priority"].is_null()).then_some("eviction_priority"),
-                    value["required_protection"].as_str(),
-                ],
-            )?;
-            let mut payload = json!({
-                "location": caps.bind_location(&value["location"], tier)?,
-                "mode": value["mode"],
-                "claim_id": claim_id,
-                "revision": value["revision"],
-                "ttl_seconds": value["ttl_seconds"],
-            });
-            if tag(&value["mode"]) == Some(PinMode::Acquire) || caps.hash_namespace().is_none() {
-                payload["target"] = json!(prefix);
-            }
-            for field in ["priority", "required_protection"] {
-                if !value[field].is_null() {
-                    payload[field] = value[field].clone();
-                }
-            }
-            Some(payload)
-        } else {
-            let (source, destination) = caps.prefetch_path(
-                value["source"]["tier"].as_str(),
-                value["destination"]["tier"].as_str(),
-            )?;
-            Some(json!({
-                "target": prefix,
-                "source": caps.bind_location(&value["source"], source)?,
-                "destination": caps.bind_location(&value["destination"], destination)?,
-                "allow_partial": value["allow_partial"].as_bool().unwrap_or(false),
-                "timeout_ms": self.config.operation_ttl_ms,
-            }))
+        if intent.scopes.is_empty() && intent.jobs.is_empty() && !intent.gaps.is_empty() {
+            return Err(ControlError::Unavailable("no compatible session receiver"));
         }
-    }
-
-    fn check_capacity(&mut self, planned: &Intent) -> Result<(), ControlError> {
-        let limits = self.config.limits.clone();
-        let max_operations = self.config.max_operations;
-        let check = |intents: &BTreeMap<IntentId, Intent>| {
-            let all = intents.values().chain(std::iter::once(planned));
-            let jobs = all.clone().flat_map(|intent| &intent.jobs);
-            let claims: BTreeSet<_> = jobs
-                .clone()
-                .filter(|job| !job.done())
-                .filter_map(|job| job.claim_id().map(|id| (&job.url, &job.caps.epoch, id)))
-                .collect();
-            if claims.len() > limits.max_claims {
-                return Err(ControlError::Capacity("claim capacity".into()));
+        for job in &intent.jobs {
+            if matches!(
+                job.action,
+                Hint::Attach | Hint::SessionPin | Hint::SessionPrefetch | Hint::Unpin
+            ) {
+                self.memberships
+                    .insert((key.0.clone(), job.domain.clone()), job.worker.clone());
             }
-            if jobs.count() > max_operations
-                || all
-                    .clone()
-                    .filter(|intent| intent.jobs.iter().any(|job| !job.done()))
-                    .count()
-                    > limits.max_intents
-            {
-                return Err(ControlError::Capacity("operation capacity".into()));
-            }
-            if all.map(|intent| intent.token_bytes).sum::<usize>() > limits.max_token_material_bytes
-            {
-                return Err(ControlError::Capacity(
-                    "operation token material capacity".into(),
-                ));
-            }
-            Ok(())
-        };
-        if check(&self.intents).is_ok() {
-            return Ok(());
         }
-        self.reap(true);
-        check(&self.intents)
+        self.last_seen.insert(key.0.clone(), Instant::now());
+        let view = intent.view(&key.1);
+        self.operations.insert(key.clone(), intent);
+        Ok(view)
     }
+}
 
-    pub(super) fn intent_view(id: &IntentId, intent: &Intent) -> Value {
-        json!({
-            "message_id": id.id,
-            "task": id.task,
-            "snapshot_revision": intent.snapshot_revision,
-            "known_scope": intent.known_scope,
-            "admission_gaps": intent.admission_gaps,
-            "released": intent.released,
-            "quiescent": intent.jobs.iter().all(Job::quiescent),
-            "operations": intent.jobs.iter().map(Job::view).collect::<Vec<_>>(),
-        })
+fn replay(previous: &str, next: &str, value: Value) -> Result<Value> {
+    if previous == next {
+        Ok(value)
+    } else {
+        Err(ControlError::Conflict(
+            "message ID reused with a different payload".into(),
+        ))
     }
 }

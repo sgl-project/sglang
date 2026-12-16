@@ -3752,13 +3752,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
- "futures",
- "reqwest",
+ "http",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
  "tracing",
+ "uuid",
+ "zeromq",
 ]
 
 [[package]]
@@ -3790,6 +3792,7 @@ dependencies = [
  "prost",
  "rand 0.8.8",
  "reqwest",
+ "ring",
  "rmp",
  "rmp-serde",
  "rustc-hash 2.1.3",

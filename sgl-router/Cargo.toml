@@ -116,6 +116,7 @@ default = []
 fips = ["dep:aws-lc-rs", "dep:rustls"]
 
 [dev-dependencies]
+ring = "0.17"
 dirs = "5"
 http-body-util = "0.1"
 # HTTP/2-only mock server for the proxy h2c forwarding tests (tests/proxy/h2c_forward.rs).

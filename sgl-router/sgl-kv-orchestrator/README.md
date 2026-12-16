@@ -4,17 +4,25 @@ The optional Router orchestrator lets an application prepare KV for a later
 request in the same task or branch. The Router uses the requested worker when
 provided. Otherwise it prefers the task's last routed worker and checks
 available workers for prefix compatibility and support for the action. The
-Engine executes supported actions through its radix cache and external linker.
+Router uses the existing worker registry and inference policy. An optional
+Mooncake Store service or direct linker receiver performs the storage calls.
+The Router binds one ZMQ ROUTER socket and sends each hint to one registered
+DEALER. For the same pool, tenant, namespace and physical layout, it prefers
+the Store service for each action it supports. Inference never waits for a receipt.
 
-Enable Engine KV control with `--kv-control-config`. Enable the external linker for storage hints.
-Use a shared Mooncake namespace for storage transfers. Configure the Router
-with `--kv-orchestration-config <FILE>` pointing to a protected JSON file such
-as:
+## Configuration
+
+Pass a protected file to `--kv-orchestration-config`. Keep the endpoint on a
+trusted network. HMAC authenticates the messages but does not encrypt them.
+Use one Router per storage domain for overlapping TTL claims.
 
 ```json
 {
   "caller_id": "router-kv-orchestrator",
   "control_bearer": "replace-with-control-token",
+  "hint_endpoint": "tcp://127.0.0.1:28899",
+  "hint_secret": "replace-with-random-key",
+  "session_idle_ms": 1800000,
   "queue_capacity": 64,
   "max_operations": 128,
   "max_workers": 8,
@@ -35,12 +43,46 @@ as:
 }
 ```
 
-Send its `control_bearer` as an `Authorization: Bearer <control_bearer>` header
+Enable the Mooncake direct linker and native session radix cache. Set
+`session_hints` in the external linker configuration to a protected JSON file
+path. Each worker uses its own URL. The receiver derives the layout from the
+physical writers. CP and DCP sharding are unsupported in this adapter.
+
+```json
+{
+  "endpoint": "tcp://127.0.0.1:28899",
+  "secret": "replace-with-random-key",
+  "workers": ["http://worker-a:30000"],
+  "pool": "shared-master",
+  "namespace": "model-and-revision"
+}
+```
+
+A standalone Store service uses `MC_SESSION_HINT_CONFIG` pointing to the same
+configuration with a `layout` object. For example, a single-rank MHA writer
+might use the following layout. Match its key prefix and suffixes exactly.
+
+```json
+{
+  "page_size": 16,
+  "key_prefix": "model_",
+  "pools": [{"pool": "kv", "suffixes": ["_tp0_cp0_pp0_k"], "trailing_pages": 0}]
+}
+```
+
+For Store-only delivery, set `session_membership: true` in the linker
+configuration and omit `session_hints`. Both deployments require matching
+Mooncake client and Master session RPCs. `GET /v1/kv/capabilities` lists
+registered workers, domains, actions and delivery counters.
+
+## API
+
+Send the Router's `control_bearer` as an `Authorization: Bearer <control_bearer>` header
 on Router KV control and lifecycle requests.
 
 | Action | Use |
 | --- | --- |
-| `sglang.pin` | Acquire, renew, or release eviction protection for a resident GPU prefix. |
+| `sglang.pin` | Acquire, renew, or release a time-limited storage soft pin. |
 | `sglang.prefetch` | Hint SSD-to-DRAM promotion through Mooncake. |
 
 Send lifecycle events to `POST /v1/kv/session/events`. Each event carries a
@@ -79,7 +121,7 @@ input length and the controlled page-aligned length, up to 65,536 tokens.
   "action": "sglang.pin",
   "target": {"kind": "branch", "branch_id": "main"},
   "worker_url": "http://worker-a:30000",
-  "location": {"tier": "gpu"},
+  "location": {"tier": "storage"},
   "mode": "acquire",
   "claim_id": "keep",
   "revision": 1,
@@ -92,20 +134,21 @@ created by a lifecycle event, use the event ID as the message ID. A repeated
 submit or event with the same ID and payload returns its retained receipt.
 A different payload with that ID reports a conflict.
 
-Query exposes each child's Engine receipt and any PIN claim returned by the
-Engine. Cancellation asks the Engine to stop in-flight transfers. Routing to a
-different worker cancels obsolete PREFETCH on the previous worker. PIN claims
-can be renewed or explicitly released using the same task, claim ID, prefix,
-and a newer PIN revision. Cancel and task cleanup also release PINs. A
-confirmed Engine epoch change marks jobs from the previous epoch as
-`owner_lost` and quiescent while retaining their last receipt.
+A request containing only `session_id` and `action: "prefetch"` addresses the
+entire stored session. A full task can opt in with `target: {"kind":"stored_session"}`.
+This can include older branches. Use unique session IDs within a tenant.
+For coarse control, send `tool_wait`, `prepare` or `resume`, `request_started`
+and `session_finished` to the event endpoint with that session ID. Session
+protection lasts until explicit unpin or close. The Router initiates cleanup
+on idle expiry. After a Router crash, the application must arrange cleanup
+of any remaining session protection. Master restart loses session membership.
 
-Terminal transfer receipts and settled cleanup receipts expire automatically
-after `operation_ttl_ms`. Completed request-triggered PREFETCH can be removed
-earlier under admission pressure. Active PIN intents stay tracked until
-release, cleanup, or owner loss. Router limits bound sessions, branch and request
-bindings, token material, claims, and intents. A full budget returns a capacity
-error.
+Exact PIN claims use the same task, claim ID and frozen prefix with increasing
+revisions. The Router sends the latest deadline for each overlapping object.
+A cancelled read may already have reached storage. A `submitted` receipt
+counts accepted objects, not completed promotions. An unknown delivery outcome
+does not trigger a blind resend. Settled receipts expire after `operation_ttl_ms`.
+A full admission budget returns HTTP 429.
 
 To request PREFETCH on the inference worker, send `kv_context` with
 `x-kv-control-authorization: Bearer <control_bearer>`. The Router consumes
@@ -114,14 +157,7 @@ this header locally. The same credential is required to receive
 `Authorization` credential. The Router queues preparation for the reusable
 page-aligned prefix and forwards the full inference input immediately.
 
-The Router discovers the Engine protocol at `GET /v1/kv/capabilities` and
-sends version `1.0` actions in a version `0.1` envelope to
-`POST /v1/kv/control`. See the
-[Engine control README](../../python/sglang/srt/managers/kv_control/README.md)
-for Engine setup and command envelopes.
-
-For workers advertising full storage page hashes, the Router keeps aligned
-digests for pages of at least 16 tokens. It sends the final digest for PIN
-and the page sequence for PREFETCH. Legacy workers retain token targets.
-Routing converts the original salt using the discovered worker namespace.
-Only the Engine applies this encoding to the forwarded inference request.
+The control path uses full chained storage SHA-256 digests, including the
+native cache salt namespace. KV events continue to use their routing IDs.
+Unsupported or ambiguous targets appear as admission gaps. An exact request
+never expands to an entire stored session.
