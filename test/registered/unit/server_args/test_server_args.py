@@ -4152,6 +4152,30 @@ class TestIndexerTopkCaptureCompat(CustomTestCase):
     def test_single_rank_capture_layout_is_accepted(self):
         check_indexer_topk_capture_compat(self._cfg(), self._indexer)
 
+    @patch("sglang.srt.arg_groups.validation_hook.model_config_of")
+    def test_placeholder_model_skips_indexer_config(self, model_config):
+        for path in ("dummy", "none"):
+            with self.subTest(path=path):
+                ServerArgs(
+                    model_path=path,
+                    served_model_name="dummy",
+                    device="cuda",
+                    chunked_prefill_size=-1,
+                    enable_return_indexer_topk=True,
+                ).check_server_args()
+                model_config.assert_not_called()
+
+    def test_inactive_capture_does_not_restrict_cache_backends(self):
+        for device, config in (
+            ("cuda", SimpleNamespace()),
+            ("cuda", SimpleNamespace(num_indexer_layers=2, index_topk=0)),
+            ("cpu", self._indexer),
+        ):
+            with self.subTest(device=device, config=config):
+                check_indexer_topk_capture_compat(
+                    self._cfg(enable_flexkv=True, device=device), config
+                )
+
     def test_layouts_with_incomplete_capture_are_rejected(self):
         layouts = (
             (dict(pp_size=2), "pipeline parallelism"),
