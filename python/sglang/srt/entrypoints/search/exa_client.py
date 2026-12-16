@@ -2,10 +2,11 @@
 from typing import Any, Optional
 
 import msgspec
+
 from sglang.srt.entrypoints.search.base import (
     SearchClient,
     SearchClientError,
-    truncate_error_body,
+    resolve_domain_filters,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import print_warning_once
@@ -59,6 +60,9 @@ class ExaSearchConfig(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class ExaClient(SearchClient):
+    provider = "Exa"
+    error_class = ExaClientError
+
     def __init__(
         self,
         api_key: str,
@@ -85,7 +89,11 @@ class ExaClient(SearchClient):
         num_results: int | None = None,
         domains: list[str] | None = None,
         exclude_domains: list[str] | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
+        filters = resolve_domain_filters(domains, exclude_domains)
+        if filters is None:
+            return None
+        allowed, excluded = filters
         effective_num = self.config.num_results if num_results is None else num_results
         effective_num = max(1, min(int(effective_num), EXA_MAX_RESULTS))
         payload: dict[str, Any] = {
@@ -93,10 +101,12 @@ class ExaClient(SearchClient):
             "numResults": effective_num,
             "type": self.config.search_type,
         }
-        if domains:
-            payload["includeDomains"] = list(domains)
-        if exclude_domains:
-            payload["excludeDomains"] = list(exclude_domains)
+        # Exa rejects a payload carrying both lists, and the allowlist already
+        # has the exclusions subtracted.
+        if allowed:
+            payload["includeDomains"] = allowed
+        elif excluded:
+            payload["excludeDomains"] = excluded
         if self.config.include_highlights:
             payload["contents"] = {"highlights": True}
         return payload
@@ -116,28 +126,17 @@ class ExaClient(SearchClient):
         exclude_domains: list[str] | None = None,
         location: str | dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        del location  # Exa search API does not take a structured location parameter.
-        return await self._post(
-            "/search",
-            self._search_payload(
-                query,
-                num_results=num_results,
-                domains=domains,
-                exclude_domains=exclude_domains,
-            ),
+        del location  # Exa search takes no structured location.
+        payload = self._search_payload(
+            query,
+            num_results=num_results,
+            domains=domains,
+            exclude_domains=exclude_domains,
         )
+        if payload is None:
+            # The allowlist is exhausted; an unfiltered query would ignore it.
+            return {"results": []}
+        return await self._post("/search", payload)
 
     async def contents(self, urls: list[str]) -> dict[str, Any]:
         return await self._post("/contents", self._contents_payload(urls))
-
-    def _format_error(self, status: int, response_text: str) -> ExaClientError:
-        return ExaClientError(
-            f"Exa API request failed with status {status}: "
-            f"{truncate_error_body(response_text)}",
-            status_code=status,
-        )
-
-    def _decode_error(self, response_text: str) -> ExaClientError:
-        return ExaClientError(
-            f"Failed to decode Exa API response: {truncate_error_body(response_text)}"
-        )
