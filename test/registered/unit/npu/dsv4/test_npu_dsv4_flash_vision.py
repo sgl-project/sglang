@@ -25,6 +25,7 @@ from sglang.srt.layers.attention.dsv4.visible_window import (
     has_visible_window_span,
     image_span_aligned_extend_end,
     image_span_cut_point,
+    image_span_end_at,
     iter_image_spans,
 )
 from sglang.srt.layers.attention.dsv4.visible_window_sparse import (
@@ -198,6 +199,10 @@ class TestVisibleWindow(CustomTestCase):
         self.assertEqual(image_span_aligned_extend_end(mm, 22), 22)
         self.assertEqual(image_span_cut_point(mm, 15), 10)
         self.assertIsNone(image_span_cut_point(mm, 25))
+        # A chunk head landing on a block start can recover the whole block.
+        self.assertEqual(image_span_end_at(mm, 10), 22)
+        self.assertIsNone(image_span_end_at(mm, 15))
+        self.assertIsNone(image_span_end_at(mm, 22))
 
     def test_overrides_for_image_span(self):
         mm = _fake_mm([(10, 21)])

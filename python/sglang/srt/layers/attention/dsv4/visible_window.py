@@ -163,3 +163,11 @@ def image_span_cut_point(mm_input, position: int) -> Optional[int]:
     """Cap a device/host prefix match at an image block's start."""
     aligned = image_span_aligned_extend_end(mm_input, position)
     return aligned if aligned < position else None
+
+
+def image_span_end_at(mm_input, position: int) -> Optional[int]:
+    """End of an image block starting exactly at position, if any."""
+    for start, end in iter_image_spans(mm_input):
+        if start == position:
+            return end
+    return None

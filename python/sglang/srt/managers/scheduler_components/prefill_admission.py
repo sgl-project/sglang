@@ -8,7 +8,10 @@ from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     get_cp_sharded_padded_allocation_tokens,
 )
-from sglang.srt.layers.attention.dsv4.visible_window import image_span_aligned_extend_end
+from sglang.srt.layers.attention.dsv4.visible_window import (
+    image_span_aligned_extend_end,
+    image_span_end_at,
+)
 from sglang.srt.managers.prefill_delayer import PrefillDelayerSinglePassExecutor
 from sglang.srt.runtime_context import (
     get_context,
@@ -1609,19 +1612,32 @@ class PrefillAdder:
                     )
                 end = (prefix_len + extend_len) // self.page_size * self.page_size
                 extend_len = end - prefix_len
-            extend_len = (
-                image_span_aligned_extend_end(
-                    req.multimodal_inputs, prefix_len + extend_len
-                )
-                - prefix_len
+            aligned_end = image_span_aligned_extend_end(
+                req.multimodal_inputs, prefix_len + extend_len
             )
+            if aligned_end <= prefix_len:
+                # A block starting this chunk cannot be split; run it whole
+                # even when a page/SWA cap shrank the chunk below it.
+                block_end = image_span_end_at(req.multimodal_inputs, prefix_len)
+                if block_end is not None and (
+                    chunk_limit is None or block_end - prefix_len <= chunk_limit
+                ):
+                    aligned_end = block_end
+            extend_len = aligned_end - prefix_len
             if extend_len <= 0 or self._cuts_bidir_prompt(
                 req=req, cut=prefix_len + extend_len
             ):
                 return AddReqResult.OTHER
-            is_chunked = True
-            max_new_tokens = 0
-            tile_tokens = extend_len
+            if prefix_len + extend_len >= len(req.full_untruncated_fill_ids):
+                is_chunked = False
+                max_new_tokens = min(
+                    req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
+                )
+                tile_tokens = input_tokens
+            else:
+                is_chunked = True
+                max_new_tokens = 0
+                tile_tokens = extend_len
 
         if (
             self.dllm_config is None
