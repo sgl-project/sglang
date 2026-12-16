@@ -4,7 +4,11 @@
 
 With first-done-first-out (FDFO) scheduling each forward advances a block by one denoising step. On CUDA, eligible LowConfidence and JointThreshold requests can use one-step overlap. The scheduler can submit a successor before the host reads the previous result when a mutable mask guarantees another forward. Otherwise that row waits and independent rows may still run.
 
-![CPU and GPU timelines showing when an FDFO row can advance before the CPU processes its previous result](fdfo-overlap.svg)
+![B moves from row 1 to row 0. Its block carries updated tokens and state into fresh storage while the host reads result N and checks completion.](fdfo-overlap.svg)
+
+In the example, the CPU knows B needs another forward but does not yet know which token will replace its mask. [`run_overlap`](../../python/sglang/srt/dllm/overlap.py) saves device views on B’s current block. On the forward stream, `resolve_dllm_inputs` stacks the latest token rows and [`gather_device_state`](../../python/sglang/srt/dllm/algorithm/base.py) assembles state in the same order. B now reads token 9 in row 0. Fresh storage keeps the previous result safe during its host copy.
+
+[`process_batch_result_dllm`](../../python/sglang/srt/dllm/mixin/scheduler.py) pairs the original requests with their saved block identities. A late result cannot commit a replacement block. B reuses its KV reservation across denoising steps and can commit only after a forward has written the final tokens.
 
 For a CPU check of row ordering, completion and final KV refresh, run these commands from the repository root with SGLang installed.
 

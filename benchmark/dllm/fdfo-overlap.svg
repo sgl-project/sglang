@@ -1,76 +1,93 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="698" viewBox="0 0 760 698" role="img" aria-labelledby="title desc">
-  <title id="title">One-step FDFO overlap</title>
-  <desc id="desc">Without overlap, the GPU waits while the CPU handles result N and submits the next step. With overlap, the scheduler can queue N+1 early for a row that must run again. GPU tokens and optional algorithm state follow the block across batch reordering. A row that might finish waits for its own completion flag.</desc>
-  <style>
-    text { font-family: Arial, Helvetica, sans-serif; font-size: 18px; fill: #162d46 }
-    .title { font-size: 28px; font-weight: 700 }
-    .heading { font-size: 21px; font-weight: 700 }
-    .label { font-size: 17px; fill: #475e74; font-weight: 700 }
-    .muted { font-size: 16px; fill: #496278 }
-    .bar { font-weight: 700; fill: #fff; text-anchor: middle }
-    .wait { fill: #445d73; text-anchor: middle }
-    .cpu { fill: #2857b8 }
-    .gpu { fill: #006d64 }
-    .rule { stroke: #d4dfea; stroke-width: 1.5 }
-    .guide { stroke: #8ca1b5; stroke-width: 1.5; stroke-dasharray: 4 4 }
-  </style>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="858" viewBox="0 0 760 858" role="img" aria-labelledby="title desc">
+  <title id="title">FDFO overlap across a batch change</title>
+  <desc id="desc">The CPU schedules B and C before it reads the result for A and B. A might finish, so only B advances early. On the forward stream, B moves from row 1 to row 0. Its DllmBlock supplies updated tokens and JointThreshold state to fresh storage. The copy stream can still read the old output. The host commits only the matching block after a final forward has written its KV.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0L10 5L0 10Z" fill="#08746b"/>
+    </marker>
+    <marker id="host" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0L10 5L0 10Z" fill="#345daf"/>
+    </marker>
+    <style>
+      text { font: 18px Arial, Helvetica, sans-serif; fill: #182e48 }
+      .title { font-size: 27px; font-weight: 700 }
+      .heading { font-size: 21px; font-weight: 700 }
+      .sub { font-size: 16px; fill: #48617d }
+      .code { font: 17px "SFMono-Regular", Consolas, "Liberation Mono", monospace }
+      .label { font-size: 17px; font-weight: 700 }
+      .gpu { fill: #00675e }
+      .cpu { fill: #254fa6 }
+      .wait { fill: #964907 }
+      .rule { stroke: #d4deea; stroke-width: 1.5 }
+      .link { fill: none; stroke: #08746b; stroke-width: 2.8; marker-end: url(#arrow) }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="758" height="856" rx="16" fill="#fff" stroke="#d4deea" stroke-width="2"/>
+  <text x="26" y="41" class="title">FDFO handoff · B moves from row 1 to row 0</text>
+  <text x="26" y="71">JointThreshold example · A and B run step N. B and C run N+1.</text>
+  <path class="rule" d="M26 91H734"/>
 
-  <rect x="1" y="1" width="758" height="696" rx="16" fill="#fff" stroke="#d4dfea" stroke-width="2"/>
-  <text class="title" x="28" y="44">One-step FDFO overlap</text>
-  <text class="muted" x="732" y="42" text-anchor="end">Illustrative timing</text>
-  <path class="rule" d="M28 63H732"/>
-  <text class="heading" x="28" y="99">Without overlap</text>
-  <text class="muted" x="581" y="97">Time</text>
-  <path d="M628 91H730m-8-6 8 6-8 6" stroke="#668098" stroke-width="2" fill="none"/>
+  <!-- The CPU already knows the input mask status before launching N. -->
+  <text x="26" y="124" class="heading cpu">1   CPU · Use the input to N to decide who can run early</text>
+  <rect x="26" y="141" width="344" height="113" rx="10" fill="#fff3de"/>
+  <text x="42" y="169" class="label wait">Row 0 · A may finish</text>
+  <text x="42" y="196">No mutable mask. Wait for A’s</text>
+  <text x="42" y="220">done bit. An edit may still</text>
+  <text x="42" y="242">require another forward.</text>
+  <rect x="386" y="141" width="348" height="113" rx="10" fill="#e5f5f0"/>
+  <text x="402" y="169" class="label gpu">Row 1 · B must run again</text>
+  <text x="402" y="196">A mutable mask guarantees a</text>
+  <text x="402" y="220">later forward for final KV. Queue</text>
+  <text x="402" y="242">B now, along with a fresh C.</text>
+  <path class="rule" d="M26 276H734"/>
 
-  <!-- Step N starts at x=96. Its result is ready at x=286 on both timelines. -->
-  <text class="label" x="28" y="147">CPU</text>
-  <rect x="96" y="119" width="188" height="44" rx="6" fill="#edf2f7"/>
-  <text class="wait" x="190" y="147">Wait for N</text>
-  <rect class="cpu" x="288" y="119" width="118" height="44" rx="6"/>
-  <text class="bar" x="347" y="147">Handle N</text>
-  <rect class="cpu" x="410" y="119" width="130" height="44" rx="6"/>
-  <text class="bar" x="475" y="147">Queue N+1</text>
-  <path class="rule" d="M545 141H732"/>
-  <text class="label" x="28" y="200">GPU</text>
-  <rect class="gpu" x="96" y="172" width="188" height="44" rx="6"/>
-  <text class="bar" x="190" y="200">Step N</text>
-  <rect x="288" y="172" width="252" height="44" rx="6" fill="#fff0d9"/>
-  <text x="414" y="200" text-anchor="middle" style="fill:#904500;font-weight:700">GPU idle</text>
-  <rect class="gpu" x="544" y="172" width="188" height="44" rx="6"/>
-  <text class="bar" x="638" y="200">Step N+1</text>
-  <path class="guide" d="M286 108V226M542 108V226"/>
+  <!-- Row IDs change, while device views belong to the current block of B. -->
+  <text x="26" y="310" class="heading gpu">2   GPU · Carry B’s output forward on the same stream</text>
+  <text x="26" y="341" class="sub">Step N · input</text>
+  <text x="277" y="341" class="sub">After step_device</text>
+  <text x="548" y="341" class="sub">Step N+1 · input</text>
+  <rect x="26" y="354" width="185" height="62" rx="8" fill="#fff3de"/>
+  <text x="40" y="380" class="label wait">0   A</text>
+  <text x="40" y="402" class="sub">Result pending</text>
+  <rect x="26" y="430" width="185" height="68" rx="8" fill="#e5f5f0" stroke="#7abaa9"/>
+  <text x="40" y="456" class="label gpu">1   B</text>
+  <text x="40" y="482" class="code">[7, 4, MASK]</text>
 
-  <text class="heading" x="28" y="262">With overlap</text>
-  <text class="muted" x="732" y="260" text-anchor="end">Same two GPU steps</text>
-  <text class="label" x="28" y="309">CPU</text>
-  <path class="rule" d="M96 303H150M410 303H732"/>
-  <rect class="cpu" x="154" y="281" width="130" height="44" rx="6"/>
-  <text class="bar" x="219" y="309">Queue N+1</text>
-  <rect class="cpu" x="288" y="281" width="118" height="44" rx="6"/>
-  <text class="bar" x="347" y="309">Handle N</text>
-  <text class="label" x="28" y="362">GPU</text>
-  <rect class="gpu" x="96" y="334" width="188" height="44" rx="6"/>
-  <text class="bar" x="190" y="362">Step N</text>
-  <rect class="gpu" x="288" y="334" width="188" height="44" rx="6"/>
-  <text class="bar" x="382" y="362">Step N+1</text>
-  <path class="guide" d="M286 270V388M478 326V389M732 326V389"/>
-  <path d="M489 363H721m-225-5-7 5 7 5m218-10 7 5-7 5" fill="none" stroke="#006d64" stroke-width="2"/>
-  <text x="605" y="351" text-anchor="middle" style="fill:#006d64;font-weight:700">Earlier finish</text>
+  <rect x="269" y="354" width="222" height="144" rx="9" fill="#00675e"/>
+  <text x="284" y="382" class="code" style="fill:white;font-weight:700">B.dllm_block</text>
+  <text x="284" y="408" class="code" style="fill:white">[7, 4, 9]</text>
+  <path d="M284 422H476" stroke="#79b9ae"/>
+  <text x="284" y="448" style="fill:white">Prompt mask, edit</text>
+  <text x="284" y="473" style="fill:white">count and done bit</text>
 
-  <path class="rule" d="M28 407H732"/>
-  <text class="heading" x="28" y="443">Can this row queue N+1 early?</text>
-  <rect x="28" y="463" width="344" height="130" rx="10" fill="#e9f6f3"/>
-  <text x="46" y="494" style="font-weight:700;fill:#005e55">Mutable mask in the input to N</text>
-  <text x="46" y="525">Another forward is required.</text>
-  <text x="46" y="552">Queue N+1 using the block’s</text>
-  <text x="46" y="576">GPU tokens and state.</text>
-  <rect x="388" y="463" width="344" height="130" rx="10" fill="#edf2fa"/>
-  <text x="406" y="494" style="font-weight:700;fill:#20499e">The block might finish</text>
-  <text x="406" y="525">Wait for this row’s result.</text>
-  <text x="406" y="552">Other rows can run. Commit</text>
-  <text x="406" y="576">only when the KV is ready.</text>
-  <text x="28" y="629" style="font-weight:700">What follows the block when rows move?</text>
-  <text x="28" y="657">LowConfidence carries token IDs. JointThreshold also carries the prompt</text>
-  <text x="28" y="680">mask, post-edit count and finished flag.</text>
+  <rect x="548" y="354" width="186" height="68" rx="8" fill="#e5f5f0" stroke="#7abaa9"/>
+  <text x="562" y="381" class="label gpu">0   B</text>
+  <text x="562" y="406" class="code">[7, 4, 9]</text>
+  <rect x="548" y="436" width="186" height="62" rx="8" fill="#edf2f8"/>
+  <text x="562" y="462" class="label">1   C</text>
+  <text x="562" y="484" class="sub">Initialize state</text>
+  <path class="link" d="M211 464H263"/>
+  <path class="link" d="M491 388H542"/>
+  <text x="26" y="534" class="code gpu">resolve_dllm_inputs</text>
+  <text x="270" y="534">Stack tokens in the new batch order.</text>
+  <text x="26" y="562" class="code gpu">gather_device_state</text>
+  <text x="270" y="562">Gather B’s state and initialize C’s row.</text>
+
+  <!-- Two consumers of N: fresh forward inputs and a host snapshot. -->
+  <text x="26" y="607" class="heading cpu">3   Two readers of N · Keep the old result intact</text>
+  <rect x="26" y="628" width="156" height="103" rx="9" fill="#eef2f8"/>
+  <text x="43" y="670" class="label">Output N</text>
+  <text x="43" y="697" class="sub">Original rows</text>
+  <path class="link" d="M182 679H212V650H239"/>
+  <path d="M212 679V708H239" fill="none" stroke="#345daf" stroke-width="2.8" marker-end="url(#host)"/>
+  <rect x="245" y="628" width="489" height="45" rx="7" fill="#e5f5f0"/>
+  <text x="260" y="657" class="label gpu">Forward stream</text>
+  <text x="412" y="657">Write N+1 into fresh storage.</text>
+  <rect x="245" y="686" width="489" height="45" rx="7" fill="#eaf0fc"/>
+  <text x="260" y="715" class="label cpu">Copy stream</text>
+  <text x="412" y="715">Copy tokens and done to CPU.</text>
+  <path class="rule" d="M26 755H734"/>
+  <text x="26" y="787" class="heading">4   CPU · Commit only a matching, KV-ready block</text>
+  <text x="26" y="816">Ignore stale block identities. Keep B’s KV reservation until a forward</text>
+  <text x="26" y="840">has written its final tokens and the device reports completion.</text>
 </svg>
