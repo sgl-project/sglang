@@ -19,6 +19,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
@@ -145,7 +146,15 @@ class DynamicChunkSizer:
 
     def _release_probe_request(self, req: Req) -> None:
         """Return a probe request's KV row, recurrent state and tree lock."""
-        if req.kv.holds_kv or req.kv.holds_mamba:
+        if req.kv.holds_kv and req.kv.is_kv_released:
+            # alloc_for_extend bound the row but failed before recording its length,
+            # which release_kv_cache asserts on: no KV of the row is recorded to free,
+            # so only the request's other state and the row itself go back.
+            self.tree_cache.on_release(req, checkpointed=False)
+            kv_storage_of(
+                self.req_to_token_pool, self.token_to_kv_pool_allocator
+            ).release_row(req)
+        elif req.kv.holds_kv or req.kv.holds_mamba:
             release_kv_cache(req, self.tree_cache, checkpoint=False)
         # release_kv_cache drops the lock with the KV row; a probe that stopped
         # before allocating one still holds it.
@@ -418,7 +427,8 @@ class ChunkSizePredictor:
         smoothed_chunk_size = base_chunk_size + smooth_coeff * (
             calculated_chunk_size_float - base_chunk_size
         )
-        # Make sure the dynamic chunk size is at least 1/4 of the base chunk size
+        # At least 1/4 of the base chunk size, before the alignment below rounds it
+        # down to a multiple of max(page_size, 64)
         calculated_chunk_size = max(int(smoothed_chunk_size), base_chunk_size // 4)
 
         # Align to page_size (minimum alignment size is 64)
