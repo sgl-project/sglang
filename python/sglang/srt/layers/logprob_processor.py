@@ -21,7 +21,9 @@ from sglang.srt.model_executor.runner_utils.pool import (
     graph_pool_borrow_largest_run,
 )
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils.device import async_d2h, is_pin_memory_available
+from sglang.srt.utils.device import async_d2h, is_npu, is_pin_memory_available
+
+_is_npu = is_npu()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessorOutput
@@ -91,7 +93,7 @@ def compute_row_log_normalizer(
     round the log_sum term away for rows with a large common offset.
     """
     # transfer_to_npu can alias Tensor.is_cuda to is_npu.
-    if logits.device.type == "cuda":
+    if not _is_npu and logits.is_cuda:
         from sglang.srt.layers.logsumexp import row_logsumexp
 
         return row_logsumexp(logits)
@@ -610,7 +612,7 @@ class InputLogprobProcessor:
             chunk_size = self.logprobs_chunk_size
 
         borrow_logprob_memory = False
-        if pruned_states.device.type == "cuda":
+        if not _is_npu and pruned_states.is_cuda:
             borrow_logprob_memory = self._can_borrow_logprob_memory(
                 chunk_size=chunk_size,
                 borrow_logits=not skip_chunking_for_dp_attn,
@@ -824,7 +826,7 @@ class InputLogprobProcessor:
         split_len_token_ids = 0
 
         fused_kernel, fused_max_k = None, 0
-        if self.enable_fast_input_logprobs and pruned_states.device.type == "cuda":
+        if self.enable_fast_input_logprobs and not _is_npu and pruned_states.is_cuda:
             from sglang.srt.layers.logsumexp import (
                 FUSED_TOPK_MAX_K,
                 row_logsumexp_topk,

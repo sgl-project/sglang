@@ -64,6 +64,11 @@ class TestLogprobDevice(unittest.TestCase):
                     FUSED_TOPK_MAX_K=2,
                 )
                 with (
+                    # The mock reports is_cuda=True for NPU, as transfer_to_npu does;
+                    # the NPU process flag must be set to match.
+                    patch(
+                        "sglang.srt.layers.logprob_processor._is_npu", device == "npu"
+                    ),
                     patch.dict(sys.modules, {module: kernels}),
                     patch("builtins.__import__", wraps=builtins.__import__) as imports,
                 ):
