@@ -96,6 +96,7 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         self.index_topk_freq = 1
         self.index_cache_enabled = False
         self._verify_indexer = None
+        self._prefill_indexer = None
         self._init_platform_extensions(spec)
 
         _decode_cuda_graph = not check_cuda_graph_backend(
@@ -377,6 +378,16 @@ class MiniMaxBF16SparseAttnBackend(MiniMaxSparseBaseBackend):
         cached_topk_idx, want_topk, group = self._prepare_prefill_topk_reuse(
             forward_batch, layer.layer_id, disable_value
         )
+
+        if (
+            self._prefill_indexer is not None
+            and disable_value
+            and idx_q.shape[1:] == (1, 128)
+            and idx_q.size(0) == self._prefill_indexer.num_valid_pages.numel()
+        ):
+            cached_topk_idx = self._prefill_indexer(
+                idx_q, idx_k_cache, self.init_blocks, self.local_blocks
+            )
 
         result = minimax_sparse_prefill(
             q,

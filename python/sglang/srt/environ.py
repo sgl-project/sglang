@@ -2817,6 +2817,8 @@ class Envs:
     # Optional amd-kernels FP8 index scores over NVFP4 pages during linear verify.
     # Rounding keys and queries to E4M3 can change which pages are selected.
     SGLANG_MINIMAX_M3_AMD_FP8_INDEX = EnvBool(False)
+    # Apply the same optional E4M3 scoring to prompt chunks independently.
+    SGLANG_MINIMAX_M3_AMD_FP8_PREFILL_INDEX = EnvBool(False)
     # gfx950 M3.1 at TP4 sets ROCM_QUICK_REDUCE_QUANTIZATION=INT4 when it is unset, measured
     # faster at equal GSM8K; a level already set (the ROCm images export INT8) stays, and 0
     # leaves an unset level unset

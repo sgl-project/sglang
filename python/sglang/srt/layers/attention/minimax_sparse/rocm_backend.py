@@ -201,6 +201,39 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
             )
         return k_cache, v_cache, idx_k_cache, idx_v_cache
 
+    def _resolve_extend_meta(self, forward_batch: ForwardBatch):
+        metadata = super()._resolve_extend_meta(forward_batch)
+        self._prefill_indexer = None
+        if (
+            self.kv_is_nvfp4
+            and envs.SGLANG_MINIMAX_M3_AMD_FP8_PREFILL_INDEX.get()
+            and is_gfx95_supported()
+            and not self.index_cache_enabled
+            and not self.fp8_attn_gemm
+            and not is_tbo_enabled()
+            and self.hisparse_coordinator is None
+            and self.kv_pool.main_pool.head_num == 1
+            and self.score_type == "max"
+            and self.topk_blocks == 16
+            and self.block_size_k == self.page_size == 128
+            and 4096 < self._max_seqlen_k <= 8192 * 128
+            and forward_batch.extend_seq_lens_cpu is not None
+            and 0 < (rows := sum(forward_batch.extend_seq_lens_cpu)) <= 32768
+        ):
+            from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
+                AmdFp8PrefillIndexer,
+            )
+
+            self._prefill_indexer = AmdFp8PrefillIndexer(
+                self.req_to_token,
+                forward_batch.req_pool_indices,
+                *metadata,
+                rows,
+                self._max_seqlen_q,
+                self._max_seqlen_k,
+            )
+        return metadata
+
     def _prepare_prefill_topk_reuse(
         self, forward_batch: ForwardBatch, layer_id: int, disable_value: bool
     ) -> tuple[Optional[torch.Tensor], bool, Optional[int]]:

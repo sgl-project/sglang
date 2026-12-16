@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check AMD verify selection against the FP8 index contract, including replay."""
+"""Check AMD prompt and verify selection against the FP8 index contract, including replay."""
 
 import importlib.util
 import unittest
@@ -133,6 +133,88 @@ class TestMiniMaxAmdVerify(CustomTestCase):
                 for a, b in zip(ref_caches, got_caches):
                     self.assertTrue(torch.equal(a.payload, b.payload))
                     self.assertTrue(torch.equal(a.scales, b.scales))
+
+    def test_ragged_prefill(self):
+        from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.reference import (
+            nvfp4_index_pages,
+            prefill_scores_reference,
+            request_keys,
+            topk_reference,
+        )
+        from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+        from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
+            AmdFp8PrefillIndexer,
+        )
+
+        gen = torch.Generator(device="cuda").manual_seed(735)
+
+        def ints(xs):
+            return torch.tensor(xs, device="cuda", dtype=torch.int32)
+
+        pages = nvfp4_index_pages(
+            torch.randn((128 * 128, 128), generator=gen, device="cuda")
+        )
+        flat = pages.flatten(1)
+        cache = Nvfp4Cache(
+            flat[:, :8192].view(-1, 128, 64),
+            flat[:, 8192:].view(-1, 128, 8),
+        )
+        table = torch.zeros((4, 4096), device="cuda", dtype=torch.int32)
+        table[:, ::128] = (
+            torch.randperm(128, generator=gen, device="cuda").reshape(4, 32) * 128
+        )
+        # The final two prompts cross a page boundary mid chunk.
+        sizes = [1, 127, 61, 19]
+        starts = [0, 128, 2520, 3957]
+        cu = ints([0, *sizes]).cumsum(0, dtype=torch.int32)
+        ids = ints([2, 0, 3, 1])
+        prefix = ints(starts)
+        q = torch.randn(
+            (sum(sizes), 1, 128), device="cuda", dtype=torch.bfloat16, generator=gen
+        )
+
+        def run():
+            plan = AmdFp8PrefillIndexer(
+                table,
+                ids,
+                cu,
+                prefix + ints_sizes,
+                prefix,
+                sum(sizes),
+                max(sizes),
+                4096,
+            )
+            return plan(q, cache, 0, 1), plan.num_valid_pages
+
+        ints_sizes = ints(sizes)
+        run()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            got, counts = run()
+        for replay in (0, 1):
+            if replay:
+                ids.copy_(ints([1, 3, 0, 2]))
+                starts = [3001, 2301, 100, 119]
+                prefix.copy_(ints(starts))
+            g.replay()
+            want = torch.full((1, sum(sizes), 64), -torch.inf, device="cuda")
+            positions = []
+            begin = 0
+            blocks = table[ids.long(), ::128] // 128
+            for i, (start, n) in enumerate(zip(starts, sizes)):
+                pos = torch.arange(start, start + n, device="cuda", dtype=torch.int32)
+                positions.append(pos)
+                keys = request_keys(pages, blocks, i, 32, exact=False)
+                score, _ = prefill_scores_reference(
+                    q[begin : begin + n].to(torch.float8_e4m3fn), keys, pos, 0, 1
+                )
+                want[:, begin : begin + n, :32] = score
+                begin += n
+            valid = (torch.cat(positions) + 128) // 128
+            torch.testing.assert_close(counts, valid, rtol=0, atol=0)
+            torch.testing.assert_close(
+                got, topk_reference(want, valid, 4096), rtol=0, atol=0
+            )
 
     def test_paged_verify(self):
         from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.reference import (
