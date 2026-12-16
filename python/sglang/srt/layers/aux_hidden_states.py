@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Iterable, List, Optional, Union
+from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Tuple, Union
 
 import torch
 
@@ -11,7 +11,8 @@ if TYPE_CHECKING:
 
 # Two representations coexist: models migrated to AuxHiddenStatePacker pass one
 # packed [tokens, K * hidden] tensor, the rest still pass a list of K tensors.
-AuxHiddenStates = Union[torch.Tensor, List[torch.Tensor]]
+# Forward backends may keep captures split to avoid a concatenation copy.
+AuxHiddenStates = Union[torch.Tensor, List[torch.Tensor], Tuple[torch.Tensor, ...]]
 
 
 class AuxHiddenStateList(list):
@@ -100,3 +101,28 @@ def pack_aux_hidden_states(aux_hidden_states: AuxHiddenStates) -> torch.Tensor:
     if len(aux_hidden_states) == 1:
         return aux_hidden_states[0]
     return torch.cat(aux_hidden_states, dim=-1)
+
+
+def map_aux_hidden_states(
+    hidden_states: Optional[AuxHiddenStates],
+    transform: Callable[[torch.Tensor], torch.Tensor],
+) -> Optional[AuxHiddenStates]:
+    """Transform token rows without packing split captures or changing their order.
+
+    Captures must share their leading token dimension. Tuple/list kind is kept;
+    an empty container represents no captures. Tensor storage follows transform.
+    """
+    if hidden_states is None:
+        return None
+    if isinstance(hidden_states, torch.Tensor):
+        return transform(hidden_states)
+    if isinstance(hidden_states, tuple):
+        return tuple(transform(capture) for capture in hidden_states)
+    return [transform(capture) for capture in hidden_states]
+
+
+def aux_hidden_states_num_rows(hidden_states: AuxHiddenStates) -> int:
+    """Token rows shared by all captures, or zero for an empty collection."""
+    if isinstance(hidden_states, torch.Tensor):
+        return hidden_states.shape[0]
+    return hidden_states[0].shape[0] if hidden_states else 0

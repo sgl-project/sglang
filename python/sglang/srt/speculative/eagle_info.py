@@ -4,6 +4,7 @@ from typing import Callable, List, Optional
 
 import torch
 
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStates
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind, WindowRead
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
@@ -179,10 +180,11 @@ class EagleDraftInput(SpecInput):
     # Draft proposal q from draft-extend, only set under rejection sampling:
     # (b, vocab) single-layer; (b, num_steps, vocab) multi-layer chain.
     draft_probs: torch.Tensor = None
-    # shape: (b, hidden_size) - one hidden per req, consumed by `draft` forward.
+    # One hidden per request: a packed (b, hidden_size) tensor, or a tuple/list
+    # of auxiliary captures with b rows for a plugin-owned draft forward.
     # None when the spec algorithm's draft doesn't read hidden_states
     # (e.g., STANDALONE — vanilla LLM draft).
-    hidden_states: Optional[torch.Tensor] = None
+    hidden_states: Optional[AuxHiddenStates] = None
     capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.FULL
 
     # Survives across draft steps: spec_info is shared by reference across the
@@ -341,7 +343,9 @@ class EagleDraftExtendInput(SpecInput):
     # Target-model hidden states for the draft-extend forward; None when the
     # draft doesn't read hidden_states (e.g., STANDALONE). Shape: decode
     # (bs * num_draft_tokens, hidden), prefill (extend_num_tokens, hidden).
-    hidden_states: Optional[torch.Tensor] = None
+    # A plugin-owned forward may instead keep a tuple/list of auxiliary tensors
+    # with the same token rows, and own the other split-capture consumers.
+    hidden_states: Optional[AuxHiddenStates] = None
 
     # Per-req accept counts. `num_accept_tokens = num_correct_drafts + 1`.
     # Both kept for cuda-graph buffer indexing.
