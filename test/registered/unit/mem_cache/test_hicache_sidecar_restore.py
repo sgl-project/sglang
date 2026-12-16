@@ -1,8 +1,9 @@
 """Derived sidecars must follow every destination of a Mamba host-cache hit."""
 
 import sys
+import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -117,16 +118,24 @@ def test_repeated_source_bytes_count_only_local_slots(shard_rank, expected_bytes
 
 @pytest.mark.parametrize("dcp_size", [1, 2, 4])
 def test_dcp_transfer_bytes(dcp_size):
-    controller = object.__new__(HybridCacheController)
-    controller.is_kv_sharded = False
     kv = SimpleNamespace(
         name=PoolName.KV,
         host_pool=SimpleNamespace(size_per_token=16, dcp_size=dcp_size),
     )
     state = SimpleNamespace(host_pool=SimpleNamespace(size_per_token=8))
-    controller.mem_pool_host = SimpleNamespace(
-        anchor_entry=kv, entry_map={PoolName.MAMBA: state}
-    )
+    host = SimpleNamespace(anchor_entry=kv, entry_map={PoolName.MAMBA: state})
+    # Byte accounting needs no device events or transfer streams.
+    with (
+        patch("sglang.srt.managers.cache_controller.LayerDoneCounter"),
+        patch("sglang.srt.managers.cache_controller.L2TransferEngine"),
+    ):
+        controller = HybridCacheController(
+            token_to_kv_pool_allocator=Mock(),
+            mem_pool_host=host,
+            page_size=8,
+            tp_group=None,
+            load_cache_event=threading.Event(),
+        )
     op = CacheOperation(
         host_indices=torch.arange(8),
         device_indices=torch.arange(8),
