@@ -220,6 +220,9 @@ class AsyncEplbCoordinator:
                 self._fatal("EPLB install failed; layout integrity unknown", error)
         self._future = None
         self._pending_submission = None
+        # The completed future owns the writeback's tensor slices. Release
+        # them before the next worker can contend for the GIL during cleanup.
+        del future
 
         if self.layers_installed == len(self._layers):
             self.phase = Phase.IDLE

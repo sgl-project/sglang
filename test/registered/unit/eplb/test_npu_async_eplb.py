@@ -2,6 +2,7 @@
 
 import os
 import unittest
+import weakref
 from concurrent.futures import Future, wait
 from threading import Event
 from types import SimpleNamespace
@@ -517,6 +518,23 @@ class TestAsyncEplbCoordinator(unittest.TestCase):
         c._future = Future()
         c._future.set_result(Mock())
         return c
+
+    def test_release_writeback_before_submitting_the_next_layer(self):
+        c = self._staging()
+        c._layers = (7, 9)
+        c._future = Future()
+        c._future.set_result(lambda: None)
+        c._pending_submission = (Future(), c._future)
+        writeback = weakref.ref(c._future.result())
+        # A mock would retain the writeback in its call history.
+        c.runtime.install = lambda layer, copy: copy()
+        c.runtime.order_submissions = False
+        c.runtime.record_source_ready.side_effect = lambda: self.assertIsNone(
+            writeback()
+        )
+        self.assertFalse(c.poll())
+        c.runtime.record_source_ready.assert_called_once()
+        self.assertEqual(c.layers_installed, 1)
 
     def test_scheduler_vote_needs_every_rank_and_is_consumed_once(self):
         c = self._staging()
