@@ -2728,6 +2728,9 @@ class Envs:
     SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS = EnvBool(True)
     # DSpark sampling accept on ROCm: split the vocabulary over CTAs, with the softmax folded in.
     SGLANG_ROCM_DSPARK_SPLIT_ACCEPT = EnvBool(True)
+    # MiniMax TP4 sampled block verification. Each rank verifies a slice of
+    # requests. Also requires the fixed-layout target softmax below.
+    SGLANG_ROCM_DSPARK_BATCH_SHARDED_VERIFY = EnvBool(False)
     # Dense speculative verification for large vocabularies. Fixed reduction
     # geometry keeps top-p stable when verification is split into sub-batches.
     SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX = EnvBool(False)

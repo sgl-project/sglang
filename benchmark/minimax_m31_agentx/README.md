@@ -98,6 +98,28 @@ A batch uses the smallest captured size that fits. For example, 73 requests norm
 
 Check that both graph capture logs show 54 sizes and that memory use leaves room for prefill and KV. Compare with the original 96-session launch using the same tokenization mode and cache settings. Report padded rows, peak memory, capture time, and the full AgentX metrics. Extra shapes can increase initialization cost and memory use. Fewer padded rows do not guarantee faster kernels.
 
+## Split sampled verification across TP4 ranks
+
+For MiniMax M3.1 Flash on ROCm, enable this experiment on each rank with the same environment. The launcher already enables the required split softmax.
+
+```bash
+SGLANG_ROCM_DSPARK_BATCH_SHARDED_VERIFY=1 \
+  bash benchmark/minimax_m31_agentx/launch_tp4.sh 96 "$MODEL"
+```
+
+Each rank exchanges its BF16 draft logits for the complete vocabulary of a subset of requests. It runs block verification for those requests and gathers accepted lengths and bonus tokens in batch order. All ranks advance the original two random draws and use rank zero's draws. The target logits still arrive on every rank.
+
+The fast path covers unseeded top-p batches with no other filtering or logit edits, four equal vocabulary shards, and a fixed block size. It starts at 32 requests for three drafts or 16 requests for seven drafts. Other batches use the original verifier. Look for `DSpark sampled block verification split by request` in the server log. A greedy accuracy run alone does not exercise this path.
+
+To compare against the original verifier on four allocated GPUs, run the probe from an environment with this branch installed.
+
+```bash
+python -m torch.distributed.run --standalone --nproc-per-node=4 \
+  benchmark/minimax_m31_agentx/verify_tp4.py
+```
+
+The probe checks exact decisions, trim lengths and RNG advancement across three seeds per shape, then reports median GPU time using the slowest rank. Uneven batches exercise the padded exchange. Run the end-to-end comparison separately with identical served weights, cache policy and sampling parameters.
+
 ## Screen one change at a time
 
 Change one variable in the server process before launch. Restart between arms, warm the same shapes and check the profile for the expected kernel. Both launch examples above leave these experiments off.

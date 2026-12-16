@@ -644,6 +644,7 @@ def softmax_temp_triton(
     logits: torch.Tensor,
     temperatures: torch.Tensor,
     rows_per_request: int,
+    reduction_rows: Optional[int] = None,
 ) -> torch.Tensor:
     num_rows, vocab = logits.shape[0], logits.shape[-1]
     bs = num_rows // rows_per_request
@@ -670,7 +671,10 @@ def softmax_temp_triton(
     # A verify has only bs x block rows: split each row over enough programs to fill the GPU. One pass writes
     # per-chunk max / sum-exp, the second combines them and writes its normalized chunk.
     BLOCK_V = 2048
-    num_splits = max(1, min(64, triton.cdiv(1024, num_rows)))
+    # Request-sharded verification uses the original batch's split count.
+    # Changing it can change rounding at the rejection boundary.
+    split_rows = num_rows if reduction_rows is None else reduction_rows
+    num_splits = max(1, min(64, triton.cdiv(1024, split_rows)))
     chunk = triton.cdiv(triton.cdiv(vocab, num_splits), BLOCK_V) * BLOCK_V
     num_splits = triton.cdiv(vocab, chunk)
     stats = torch.empty(

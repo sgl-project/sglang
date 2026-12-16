@@ -48,6 +48,10 @@ from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
+from sglang.srt.speculative.dspark_components.batch_sharded_verify import (
+    accept_batch_sharded,
+    supports_batch_sharded_verify,
+)
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
@@ -66,10 +70,21 @@ from sglang.srt.utils.invariants import Bucket, Invariant, NotNaN, expect
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_BATCH_SHARDED_VERIFY = (
+    torch.version.hip is not None
+    and envs.SGLANG_ROCM_DSPARK_BATCH_SHARDED_VERIFY.get()
+    and envs.SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX.get()
+)
 
 # Draft proposal probs feeding rejection sampling; the data layer is the
 # in-kernel NaN-q guard in reject_sampling.py, so this is signal-only.
 _VERIFY_DRAFT_PROBS = Invariant("dspark.verify.draft_probs", Bucket.GUARD, NotNaN())
+
+
+def _check_draft_probs(probs):
+    expect(_VERIFY_DRAFT_PROBS, probs)
+    return probs
+
 
 _PADDING_LOGIT = -1.0e4
 
@@ -1178,8 +1193,7 @@ def _draft_probs(draft_block: DraftBlockResult, vocab: int, device) -> torch.Ten
         temperatures=draft_block.temperatures,
         rows_per_request=gamma_rows,
     ).view(bs, gamma_rows, vocab)
-    expect(_VERIFY_DRAFT_PROBS, draft_probs)
-    return draft_probs
+    return _check_draft_probs(draft_probs)
 
 
 def accept_draft_tokens(
@@ -1203,6 +1217,30 @@ def accept_draft_tokens(
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
+        )
+    if (
+        _BATCH_SHARDED_VERIFY
+        and block_verification
+        and cutoff_layout is None
+        and verify_num_draft_tokens == gamma + 1
+        and target_logits.is_cuda
+        and target_logits.shape
+        == (candidates.shape[0] * verify_num_draft_tokens, 200064)
+        and supports_batch_sharded_verify(
+            bs=candidates.shape[0],
+            gamma=gamma,
+            draft_block=draft_block,
+            sampling_info=sampling_info,
+        )
+    ):
+        return accept_batch_sharded(
+            check_probs=_check_draft_probs,
+            candidates=candidates,
+            target_logits=target_logits,
+            draft_block=draft_block,
+            sampling_info=sampling_info,
+            draft_input=draft_input,
+            gamma=gamma,
         )
     if _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
