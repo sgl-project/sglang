@@ -299,10 +299,14 @@ class _FusedQKVIndexProj(nn.Module):
         return self._qm.apply(self, x, None)
 
 
-def build_minimax_fused_qkv_index(model: nn.Module) -> None:
+def prepare_minimax_m3_weights(model: nn.Module) -> None:
+    """Pack the projections and optional experts while weights are row-major."""
+    use_amd_moe = _is_gfx95_supported and envs.SGLANG_MINIMAX_M3_AMD_MOE.get()
     for module in model.modules():
         if isinstance(module, MiniMaxM3Attention):
             module.maybe_build_fused_qkv_index()
+        elif use_amd_moe and isinstance(module, _hip.moe_cls()):
+            module.prepare_mxfp4_moe()
 
 
 class MiniMaxM3MLP(nn.Module):
@@ -2711,7 +2715,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
         # Run before the loader's process pass: the raw fp8 weight + uint8 scale are
         # final here (mxfp8 post-process only derives the packed scale, not these).
-        build_minimax_fused_qkv_index(self)
+        prepare_minimax_m3_weights(self)
         return loaded_params
 
     @classmethod

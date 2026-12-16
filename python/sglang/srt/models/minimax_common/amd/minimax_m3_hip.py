@@ -206,6 +206,8 @@ class Gfx950NormQuant:
             return layer.mlp.gate_up_proj
         if (
             layer.mlp.shared_experts is None
+            # amd-kernels quantizes the shared and routed inputs together.
+            or getattr(layer.mlp, "_mxfp4_moe", None) is not None
             or self.moe_a2a_backend.is_megamoe()
             or self.moe_a2a_backend.is_deepep()
         ):

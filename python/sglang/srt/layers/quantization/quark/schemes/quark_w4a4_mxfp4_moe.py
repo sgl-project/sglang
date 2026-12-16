@@ -999,6 +999,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         layer.w2_weight_scale = torch.nn.Parameter(w2_weight_scale, requires_grad=False)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if getattr(layer, "_amd_kernels_mxfp4", False):
+            # The M3.1 MoE runs the entire block and already packed the weights.
+            return
+
         from sglang.srt.layers.moe.moe_runner.aiter import AiterQuantType
         from sglang.srt.layers.moe.token_dispatcher.base import (
             build_dispatcher_quant_config,

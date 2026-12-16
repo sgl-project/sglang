@@ -35,7 +35,7 @@ from sglang.srt.models.minimax_common.minimax_weight_loader import (
 from sglang.srt.models.minimax_m3 import (
     MiniMaxM3Model,
     MiniMaxM3SparseForCausalLM,
-    build_minimax_fused_qkv_index,
+    prepare_minimax_m3_weights,
     get_spec_layer_idx_from_weight_name,
 )
 from sglang.srt.models.minimax_vl_common import (
@@ -409,7 +409,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
 
         merge_vit_qkv_weights(vit_qkv_weights, vit_qkv_biases, params_dict)
 
-        build_minimax_fused_qkv_index(self)
+        prepare_minimax_m3_weights(self)
 
     def _load_llm_weight(
         self,

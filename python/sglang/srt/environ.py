@@ -2797,6 +2797,8 @@ class Envs:
     # checkpoints with DSPARK. Set nvfp4 to pack the Quark MXFP4 export
     # with DSPARK too, or fp8 to keep the e4m3 layout on both exports.
     SGLANG_MINIMAX_M3_AMD_KV_FORMAT = EnvStr("auto")
+    # TP4 MiniMax M3.1 Quark on gfx950. Requires the optional amd-kernels package.
+    SGLANG_MINIMAX_M3_AMD_MOE = EnvBool(False)
     # gfx950 M3.1 at TP4 sets ROCM_QUICK_REDUCE_QUANTIZATION=INT4 when it is unset, measured
     # faster at equal GSM8K; a level already set (the ROCm images export INT8) stays, and 0
     # leaves an unset level unset
