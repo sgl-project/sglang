@@ -92,7 +92,7 @@ def linear(
 def grouped_image_qkv(
     x: torch.Tensor, weights, *, stream_k: bool = True, split_tail: bool = False
 ):
-    """Experimental installed TLX image-QKV bridge with separate outputs."""
+    """Vendored uTLX image-QKV bridge with separate outputs."""
     from sglang.kernels.ops.gemm.tlx_grouped_mm_gfx1250 import grouped_image_qkv
 
     outputs = grouped_image_qkv(

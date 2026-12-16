@@ -108,6 +108,7 @@ def try_tlx_image_qkv(x, layers):
             or layer.bias is not None
             or layer.gather_output
             or "forward" in vars(layer)
+            or "apply_quant_method" in vars(layer)
             or layer._forward_hooks
             or layer._forward_pre_hooks
             or not tlx_gemm.gfx1250_mm_supported(x, layer.weight)

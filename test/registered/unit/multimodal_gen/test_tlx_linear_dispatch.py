@@ -203,6 +203,34 @@ class TestTlxLinearDispatch(CustomTestCase):
                 )
             )
 
+    def test_image_qkv_preserves_apply_quant_method_overrides(self):
+        sentinel = object()
+        with (
+            FakeTensorMode(),
+            torch.no_grad(),
+            patch.object(linear, "_USE_TLX_GEMM", True),
+            patch.object(linear, "_tlx_image_qkv", return_value=sentinel) as grouped,
+            torch.device("cuda"),
+        ):
+            group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+            layers = [
+                linear.ColumnParallelLinear(
+                    6144,
+                    6144,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    tp_group=group,
+                )
+                for _ in range(3)
+            ]
+            image = torch.empty((1, 3600, 6144), dtype=torch.bfloat16)
+            self.assertIs(linear.try_tlx_image_qkv(image, layers), sentinel)
+            grouped.assert_called_once()
+            grouped.reset_mock()
+            with patch.object(layers[1], "apply_quant_method"):
+                self.assertIsNone(linear.try_tlx_image_qkv(image, layers))
+                grouped.assert_not_called()
+
     def test_grouped_ff_input_eligibility_and_fake_compile(self):
         with (
             FakeTensorMode(),
