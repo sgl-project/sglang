@@ -1211,6 +1211,7 @@ class LoRAManager:
             {"gate_up_proj", "down_proj"}
         )
 
+        native_moes = []
         for module_name, module in self.base_model.named_modules():
             if base_only_moe and isinstance(module, FusedMoE):
                 # This layer needs a runner, but has no adapter weights to register.
@@ -1303,8 +1304,7 @@ class LoRAManager:
                     and not module.is_shared_fused_moe
                     and not self.target_routed_moe
                 ):
-                    # The shared-expert LoRA reads hidden_states on the alt stream.
-                    module.moe_runner_config.inplace = False
+                    native_moes.append((layer_id, module_name, module))
                     continue
                 if isinstance(module, InklingBatchDenseMLP):
                     module.initialize_lora(self.lora_backend)
@@ -1323,6 +1323,12 @@ class LoRAManager:
                     )
                     lora_module.lora_use_virtual_experts = self.lora_use_virtual_experts
                 self.lora_modules[layer_id][module_name] = lora_module
+
+        for layer_id, module_name, module in native_moes:
+            moe_prefix = module_name.rsplit(".", 1)[0] + "."
+            # A LoRA-wrapped shared expert of this MoE reads hidden_states on the alt stream.
+            if any(name.startswith(moe_prefix) for name in self.lora_modules[layer_id]):
+                module.moe_runner_config.inplace = False
 
         if use_lora_moe_runner:
             modules = list(self.base_model.modules())

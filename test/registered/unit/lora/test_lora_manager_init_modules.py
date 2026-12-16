@@ -167,13 +167,19 @@ class _SharedSink(InklingBatchDenseMLP):
         self.lora_backends.append(lora_backend)
 
 
+class _RoutedMoE(FusedMoE):
+    def __init__(self):
+        torch.nn.Module.__init__(self)
+        self.moe_runner_config = MoeRunnerConfig()
+
+
 class TestNativeRoutedExperts(CustomTestCase):
     @staticmethod
     def _init_modules(named_modules) -> LoRAManager:
         manager = LoRAManager.__new__(LoRAManager)
         manager.base_model = SimpleNamespace(named_modules=lambda: named_modules)
-        manager.base_hf_config = SimpleNamespace(num_hidden_layers=1)
-        manager.target_modules = {"gate_up_proj", "down_proj"}
+        manager.base_hf_config = SimpleNamespace(num_hidden_layers=2)
+        manager.target_modules = {"gate_up_proj", "down_proj", "o_proj"}
         manager.target_routed_moe = False
         manager.lora_backend = SimpleNamespace(name="triton")
         manager.experts_shared_outer_loras = False
@@ -189,13 +195,25 @@ class TestNativeRoutedExperts(CustomTestCase):
 
     def test_native_routed_experts_do_not_overwrite_hidden_states(self):
         """The shared-expert LoRA reads hidden_states on the alt stream, so routed
-        experts left native must not write their output into it."""
-        routed = FusedMoE.__new__(FusedMoE)
-        torch.nn.Module.__init__(routed)
-        routed.moe_runner_config = MoeRunnerConfig()
-        manager = self._init_modules([("model.layers.0.mlp.experts", routed)])
-        self.assertFalse(routed.moe_runner_config.inplace)
-        self.assertEqual(manager.lora_modules[0], {})
+        experts left native must not write their output into it; a MoE with no
+        LoRA-wrapped shared expert keeps its in-place output."""
+        with_shared_lora, without_shared_lora = _RoutedMoE(), _RoutedMoE()
+        shared_gate_up = "model.layers.0.mlp.shared_experts.gate_up_proj"
+        o_proj = "model.layers.1.self_attn.o_proj"
+        manager = self._init_modules(
+            [
+                ("model.layers.0.mlp.experts", with_shared_lora),
+                (shared_gate_up, torch.nn.Identity()),
+                (o_proj, torch.nn.Identity()),
+                ("model.layers.1.mlp.experts", without_shared_lora),
+            ]
+        )
+        self.assertFalse(with_shared_lora.moe_runner_config.inplace)
+        self.assertTrue(without_shared_lora.moe_runner_config.inplace)
+        self.assertEqual(
+            [set(modules) for modules in manager.lora_modules],
+            [{shared_gate_up}, {o_proj}],
+        )
 
     def test_shared_sinks_take_lora_without_routed_targets(self):
         """A shared-sink-only adapter leaves the routed experts native but still
