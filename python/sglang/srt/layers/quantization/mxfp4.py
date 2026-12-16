@@ -347,6 +347,25 @@ def _restore_aiter_moe_weights(layer: torch.nn.Module, with_bias: bool) -> None:
     layer.w2_weight_scale.data.fill_(_UE8M0_ONE)
 
 
+def _check_aiter_reload_complete(layer: torch.nn.Module, prefix: str) -> None:
+    """After a restore, every local expert must have been loaded again: the restore
+    zeroed them all, so an expert left out of the update would be served as zeros."""
+    if layer.aiter_mxfp4_scale_shapes is None:
+        return
+    num_experts = layer.w13_weight.shape[0]
+    loaded = layer.w13_weight.view(num_experts, -1).any(dim=1) & layer.w2_weight.view(
+        num_experts, -1
+    ).any(dim=1)
+    if bool(loaded.all()):
+        return
+    missing = (~loaded).nonzero().flatten().tolist()
+    raise RuntimeError(
+        f"{prefix}: {len(missing)} of {num_experts} local experts received no "
+        f"weights in this update (for example {missing[:8]}). Updates of the aiter "
+        "MXFP4 MoE weights must send every expert of a layer; reload the full model."
+    )
+
+
 class Mxfp4Config(QuantizationConfig):
     def __init__(
         self,
@@ -1226,6 +1245,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             )
             return
         if self.use_aiter_moe:
+            _check_aiter_reload_complete(layer, prefix=self.prefix)
             if getattr(layer, "w13_weight_bias", None) is not None:
                 layer.w13_weight_bias.data = layer.w13_weight_bias.data.to(
                     torch.float32
