@@ -285,6 +285,38 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
         ):
             return thunk(), len(calls)
 
+    def test_qwen35_attention_gate_hands_off_only_for_the_small_m_gemm(self):
+        """Qwen3_5AttentionDecoderLayer.self_attention: the gate hands o_proj its (fp8, scale) only where the
+        small-M GEMM takes the shape, as on main; elsewhere o_proj quantizes the BF16 output itself. The output
+        is the BF16 path's either way."""
+        from sglang.srt.models import qwen3_5
+
+        no_sp = types.SimpleNamespace(sp_active=False)
+        # (o_proj in, out, tokens, quants apply_fp8_linear runs): Qwen3.5 TP4 o_proj, in SHAPES up to 36
+        # tokens; Qwen3.8-Flash-Next TP1 o_proj, outside SHAPES
+        cases = ((2048, 4096, 4, 0), (6144, 2560, 4, 1))
+        with _single_rank(), patch.object(qwen3_5, "get_forward", return_value=no_sp):
+            for k, n, t, quants in cases:
+                heads = k // 256
+                layer = types.SimpleNamespace(
+                    attn_output_gate=True, o_proj=_quark_row_linear(k, n)
+                )
+                layer.self_attention = types.MethodType(
+                    qwen3_5.Qwen3_5AttentionDecoderLayer.self_attention, layer
+                )
+                attn = (torch.randn(t, k, device="cuda") * 0.5).bfloat16()
+                gate = torch.randn(t, heads, 512, device="cuda").bfloat16()[..., 256:]
+                layer._prepare_qkv_gate = lambda **_: (None, None, None, gate)
+                layer.attn = lambda *_: attn.clone()
+                run = lambda: layer.self_attention(None, None, None)
+                # _fp8_tuple_input says no without aiter
+                with patch.object(qwen3_5, "_use_aiter", False):
+                    ref, ref_quants = self.quant_launches(run)
+                got, got_quants = self.quant_launches(run)
+                with self.subTest(k=k, n=n, t=t):
+                    self.assertEqual((ref_quants, got_quants), (1, quants))
+                    self.assertTrue(torch.equal(got, ref))
+
     def test_gdn_forward_fuses_the_norm_quant_above_the_floor(self):
         """Qwen3_5GatedDeltaNet.forward: out_proj takes the norm's (fp8, scale) where the norm's launch rounds
         as the unfused one does (at 48 heads from 22 tokens, rows_per_block 4), or where the small-M GEMM takes
