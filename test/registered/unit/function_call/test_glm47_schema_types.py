@@ -58,6 +58,33 @@ class TestGlm47SchemaTypes(CustomTestCase):
             name="inspect\n",
         )
 
+    def test_additional_property_types(self):
+        self.check_arguments(
+            {
+                "type": "object",
+                "properties": {"limit": {"type": "integer"}},
+                "additionalProperties": {"type": "string"},
+            },
+            {"limit": 3, "code": "123", "flag": "false", "label": "null"},
+        )
+        self.check_arguments(
+            {
+                "$defs": {"count": {"type": "integer"}},
+                "additionalProperties": {"$ref": "#/$defs/count"},
+            },
+            {"items": 42},
+            raw_values={"items": '"42"'},
+        )
+
+        self.check_arguments(
+            {
+                "patternProperties": {"^count": {"type": "integer"}},
+                "additionalProperties": {"type": "string"},
+            },
+            {"count1": 7},
+        )
+        self.check_arguments({"additionalProperties": True}, {"enabled": True})
+
     def test_field_types(self):
         cases = [
             ({"type": ["integer", "string"]}, "auto"),

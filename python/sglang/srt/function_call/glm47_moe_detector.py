@@ -111,7 +111,11 @@ def _argument_types(
         except (KeyError, IndexError, TypeError, ValueError):
             pass
     if key is not None:
-        field = schema.get("properties", {}).get(key)
+        properties = schema.get("properties", {})
+        field = properties.get(key)
+        # A pattern may cover the key, in which case the fallback does not apply.
+        if key not in properties and not schema.get("patternProperties"):
+            field = schema.get("additionalProperties")
         types = _argument_types(field, root, seen=seen, value=value)
         if types is not None:
             constraints.append(types)
