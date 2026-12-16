@@ -129,7 +129,9 @@ class Spec(msgspec.Struct):
     ] = False
     speculative_token_map: A[
         Optional[str],
-        "The path of the draft model's small vocab table.",
+        "Path to a .pt file storing a 1-D integer tensor or list/tuple of "
+        "unique non-negative target token IDs for the draft model's reduced "
+        "vocabulary.",
     ] = None
     speculative_attention_mode: A[
         str,

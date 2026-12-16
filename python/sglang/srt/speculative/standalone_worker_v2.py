@@ -126,7 +126,8 @@ class StandaloneDraftWorker(EagleDraftWorker):
         """Override to prevent sharing embeddings and lm_head with target model."""
         # For standalone worker, we don't share embeddings and lm_head
         # The draft model uses its own embeddings and lm_head
-        pass
+        if self.hot_token_id is not None:
+            self.hot_token_id = self.hot_token_id.to(self.device)
 
 
 class StandaloneWorkerV2(EAGLEWorkerV2):
