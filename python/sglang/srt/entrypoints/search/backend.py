@@ -14,16 +14,14 @@ _DISABLED_WEB_SEARCH_PROVIDERS = frozenset({"", "none", "off", "disabled"})
 
 
 def _clean(value: str | None) -> str | None:
-    if value is None:
-        return None
-    return value.strip() or None
+    return value.strip() or None if value is not None else None
 
 
 def _selected_provider() -> str | None:
-    """Return the configured provider, or None when native web search is off.
+    """The configured provider, or None when native web search is off.
 
-    Native web search is opt-in: a server that configures neither a provider nor
-    a vendor key never sends model-generated queries to an external API.
+    Search is opt-in: a server that configures neither a provider nor a vendor
+    key never sends a model-generated query to an external API.
     """
     provider = _clean(envs.SGLANG_WEB_SEARCH_PROVIDER.get())
     if provider is not None:
@@ -39,8 +37,7 @@ def _selected_provider() -> str | None:
             )
         return provider
 
-    # Keep an existing EXA_API_KEY deployment on Exa instead of moving its
-    # traffic to another provider on upgrade.
+    # An existing EXA_API_KEY deployment keeps its traffic on Exa over upgrade.
     if _clean(envs.EXA_API_KEY.get()):
         return "exa"
     if _clean(envs.EPOCHAL_API_KEY.get()):
@@ -49,17 +46,14 @@ def _selected_provider() -> str | None:
 
 
 def native_web_search_enabled() -> bool:
-    """Return True when the operator configured a native web search provider."""
     return _selected_provider() is not None
 
 
 def create_web_search_backend() -> SearchClient | None:
-    """Instantiate the configured web search backend, or None when disabled."""
+    """The configured web search backend, or None when search is off."""
     provider = _selected_provider()
-
     if provider is None:
         return None
-
     if provider == "exa":
         api_key = _clean(envs.EXA_API_KEY.get())
         if not api_key:
