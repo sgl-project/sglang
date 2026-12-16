@@ -213,10 +213,13 @@ class HunyuanDetector(BaseFormatDetector):
 
     @staticmethod
     def _get_types(arg_schema: dict) -> Set[str]:
-        schemas = HunyuanDetector._get_schema_options(arg_schema)
-        return {
-            HunyuanDetector._normalize_type(s.get("type", "string")) for s in schemas
-        } - {"null"}
+        types = set()
+        for schema in HunyuanDetector._get_schema_options(arg_schema):
+            declared = schema.get("type", "string")
+            # JSON Schema also allows a list, e.g. ["integer", "null"].
+            names = declared if isinstance(declared, list) else [declared]
+            types.update(HunyuanDetector._normalize_type(name) for name in names)
+        return types - {"null"}
 
     @staticmethod
     def _is_only_string_type(

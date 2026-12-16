@@ -151,6 +151,19 @@ class TestHunyuanDetectorArgDeserialization(CustomTestCase):
         self.assertEqual(args["count"], 5)
         self.assertIsInstance(args["count"], int)
 
+    def test_nullable_integer_type_list(self):
+        search = next(t for t in self.tools if t.function.name == "search")
+        search.function.parameters["properties"]["count"] = {
+            "type": ["integer", "null"]
+        }
+        text = (
+            "<tool_calls><tool_call>search<tool_sep>"
+            "<arg_key>count</arg_key><arg_value>7</arg_value>"
+            "</tool_call></tool_calls>"
+        )
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(json.loads(result.calls[0].parameters), {"count": 7})
+
     def test_top_level_composed_schema_args(self):
         cases = (
             ("anyOf", {"type": "integer"}, "7", 7),
@@ -274,6 +287,25 @@ class TestHunyuanDetectorStreaming(CustomTestCase):
         self.assertTrue(name_indices, "expected at least one name delta")
         self.assertTrue(param_indices, "expected at least one arg delta")
         self.assertLess(min(name_indices), min(param_indices))
+
+    def test_streaming_type_lists(self):
+        search = next(t for t in self.tools if t.function.name == "search")
+        properties = search.function.parameters["properties"]
+        properties["query"] = {"type": ["string", "null"]}
+        properties["count"] = {"anyOf": [{"type": ["integer", "null"]}]}
+        text = (
+            "<tool_calls><tool_call>search<tool_sep>"
+            "<arg_key>query</arg_key><arg_value>007</arg_value>"
+            "<arg_key>count</arg_key><arg_value>7</arg_value>"
+            "</tool_call></tool_calls>"
+        )
+        detector = self._new_detector()
+        calls = []
+        for char in text:
+            calls.extend(detector.parse_streaming_increment(char, self.tools).calls)
+        collected = _collect_streamed_tool_calls(calls)
+        args = json.loads(collected[0]["parameters"])
+        self.assertEqual(args, {"query": "007", "count": 7})
 
     def test_streaming_typed_args_coerced(self):
         """Streaming must apply schema-aware type coercion (int/float/bool)."""
