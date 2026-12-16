@@ -365,7 +365,13 @@ class WeightCacheDaemon:
 
         # Refuse unsupported quant methods before creating distributed groups
         # or touching model weights.
-        check_ipc_quant_support(quant_method, quant_config, where="daemon")
+        check_ipc_quant_support(
+            quant_method,
+            quant_config,
+            where="daemon",
+            model_config=model_config,
+            device=current_platform.get_device(self.gpu_id),
+        )
         check_hip_vmm_support(self.transport_name, quant_method)
         # Refuse incompatible launch modes before creating distributed groups.
         if reason := weight_cache_incompatibility(

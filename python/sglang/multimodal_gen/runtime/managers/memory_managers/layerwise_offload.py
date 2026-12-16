@@ -12,7 +12,7 @@ import threading
 import time
 import weakref
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from time import perf_counter
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
@@ -1279,6 +1279,9 @@ class LayerwiseOffloadManager:
                 target.device_mesh,
                 target.placements,
                 run_check=False,
+                # Uneven local shards cannot reconstruct the global layout.
+                shape=target.shape,
+                stride=target.stride(),
             )
         return local_tensor
 
@@ -2732,35 +2735,21 @@ class LayerwiseOffloadManager:
 
         return updated_names
 
-    def offloaded_weight_bytes(self) -> int:
-        """Total bytes of this manager's offloadable weights, from metadata.
+    @property
+    def pin_budget(self) -> HostPinBudget:
+        return self._pin_budget
 
-        Size-only companion to ``iter_cpu_weights`` -- it never materializes
-        the per-weight buffer views, so it is safe to call per request.
+    def offloaded_weight_bytes(self) -> int:
+        """Physical bytes of this manager's weights, alignment padding included.
+
+        The planner subtracts this from a storage-based component footprint and
+        adds the device peak back, so it uses the unit of ``layer_weight_bytes``.
         """
-        total = 0
-        for layer_meta in self._weight_metadata.values():
-            for meta in layer_meta.values():
-                # strided copies and weights left on their checkpoint mapping
-                # carry a shape, not a slot in a consolidated buffer
-                if meta.get("preserve_strides", False) or meta.get("mapped", False):
-                    numel = math.prod(meta["shape"])
-                else:
-                    numel = meta["numel"]
-                total += int(numel) * meta["dtype"].itemsize
-        return total
+        return sum(self.layer_weight_bytes().values())
 
     def layer_weight_bytes(self) -> dict[int, int]:
         """Physical bytes copied to the device for each managed layer."""
-        totals = {layer_idx: 0 for layer_idx in self._weight_metadata}
-        for layer_idx, buffers in self._consolidated_cpu_weights.items():
-            totals[layer_idx] += sum(
-                buffer.untyped_storage().nbytes() for buffer in buffers.values()
-            )
-        for layer_idx, tensors in self._strided_cpu_weights.items():
-            totals[layer_idx] += sum(
-                tensor.untyped_storage().nbytes() for tensor in tensors.values()
-            )
+        totals = self.layer_host_store_bytes()
         for layer_idx, tensors in self._mapped_cpu_weights.items():
             totals[layer_idx] += sum(
                 tensor.numel() * tensor.element_size() for tensor in tensors.values()
@@ -2781,16 +2770,15 @@ class LayerwiseOffloadManager:
         return totals
 
     def pinned_host_weight_bytes(self) -> int:
-        """Logical managed-weight bytes currently backed by pinned memory."""
         layer_bytes = self.layer_host_store_bytes()
         return sum(
-            layer_bytes.get(layer_idx, 0)
-            for layer_idx, placement in self._layer_hosting.items()
-            if placement == "pinned"
+            layer_bytes.get(layer_idx, 0) for layer_idx in self.pinned_layer_indices()
         )
 
     def pinnable_layer_indices(self) -> tuple[int, ...]:
         """Layers whose anonymous host store can switch pinning in place."""
+        if not self.pin_cpu_memory:
+            return ()
         return tuple(
             layer_idx
             for layer_idx, placement in sorted(self._layer_hosting.items())
@@ -2815,7 +2803,7 @@ class LayerwiseOffloadManager:
             target = (
                 _pinned_empty(*source.shape, dtype=dtype)
                 if pinned
-                else torch.empty(source.shape, dtype=dtype)
+                else torch.empty(source.shape, dtype=dtype, device="cpu")
             )
             target.copy_(source)
             consolidated[dtype] = target
@@ -2826,7 +2814,10 @@ class LayerwiseOffloadManager:
                 _pinned_empty(source.shape, dtype=source.dtype, stride=source.stride())
                 if pinned
                 else torch.empty_strided(
-                    size=source.shape, stride=source.stride(), dtype=source.dtype
+                    size=source.shape,
+                    stride=source.stride(),
+                    dtype=source.dtype,
+                    device="cpu",
                 )
             )
             target.copy_(source)
@@ -2866,32 +2857,42 @@ class LayerwiseOffloadManager:
             self._pin_budget.release(untracked_bytes)
         self._layer_hosting[layer_idx] = "pinned" if pinned else "pageable"
 
-    def set_pinned_layers(self, pinned_layers: Iterable[int]) -> tuple[int, ...]:
-        """Reassign the manager's anonymous host stores between pin tiers.
-
-        Mapped layers stay mapped: materializing them would consume host RAM
-        outside the pin budget and can turn a bounded configuration into a host
-        OOM. Unpins run before new pins, allowing one component to hand its
-        allowance to another without a transient HostPin oversubscription.
-        """
-        target = set(pinned_layers)
+    def _validated_pin_target(self, pinned_layers: Iterable[int]) -> set[int]:
+        target = set()
+        for idx in pinned_layers:
+            if isinstance(idx, bool) or not isinstance(idx, int):
+                raise ValueError("pinned layer indices must be integers")
+            target.add(idx)
         pinnable = set(self.pinnable_layer_indices())
         if not target <= pinnable:
             raise ValueError(
                 f"pinned layer selection contains non-pinnable layers: "
                 f"{sorted(target - pinnable)}"
             )
+        return target
+
+    def set_pinned_layers(self, pinned_layers: Iterable[int]) -> tuple[int, ...]:
+        """Reassign the manager's anonymous host stores between pin tiers.
+
+        Mapped layers stay mapped: materializing them would consume host RAM
+        outside the pin budget and can turn a bounded configuration into a host
+        OOM. Unpins run before new pins, so one component can hand its
+        allowance to another without a transient HostPin oversubscription.
+        Returns the previously pinned layers.
+        """
+        with self._pin_budget.transaction():
+            return self._apply_pin_target(self._validated_pin_target(pinned_layers))
+
+    def _apply_pin_target(self, target: set[int]) -> tuple[int, ...]:
         previous = self.pinned_layer_indices()
         current = set(previous)
-        to_unpin = sorted(current - target)
-        to_pin = sorted(target - current)
         changed_unpinned: list[int] = []
         changed_pinned: list[int] = []
         try:
-            for layer_idx in to_unpin:
+            for layer_idx in sorted(current - target):
                 self._set_layer_pinned(layer_idx, pinned=False)
                 changed_unpinned.append(layer_idx)
-            for layer_idx in to_pin:
+            for layer_idx in sorted(target - current):
                 self._set_layer_pinned(layer_idx, pinned=True)
                 changed_pinned.append(layer_idx)
         except Exception:
@@ -2902,9 +2903,23 @@ class LayerwiseOffloadManager:
             raise
         return previous
 
-    @property
-    def pin_budget(self) -> HostPinBudget:
-        return self._pin_budget
+    def _layer_bytes_by_residency(
+        self, resident_layers: int | None, residency_policy: str | None
+    ) -> tuple[list[int], list[int]]:
+        count = self.resident_layers if resident_layers is None else resident_layers
+        policy = self.residency_policy if residency_policy is None else residency_policy
+        streamed = set(
+            compute_streamed_layers(
+                num_layers=self.num_layers, resident_layers=count, policy=policy
+            )
+        )
+        layer_bytes = self.layer_weight_bytes()
+        resident = [
+            layer_bytes.get(index, 0)
+            for index in range(self.num_layers)
+            if index not in streamed
+        ]
+        return resident, [layer_bytes.get(index, 0) for index in streamed]
 
     def resident_weight_bytes(
         self,
@@ -2912,16 +2927,8 @@ class LayerwiseOffloadManager:
         residency_policy: str | None = None,
     ) -> int:
         """Managed bytes retained across denoise steps for a layer count."""
-        count = self.resident_layers if resident_layers is None else resident_layers
-        policy = self.residency_policy if residency_policy is None else residency_policy
-        streamed = compute_streamed_layers(
-            num_layers=self.num_layers,
-            resident_layers=count,
-            policy=policy,
-        )
-        resident = set(range(self.num_layers)) - set(streamed)
-        layer_bytes = self.layer_weight_bytes()
-        return sum(layer_bytes.get(layer_idx, 0) for layer_idx in resident)
+        resident, _ = self._layer_bytes_by_residency(resident_layers, residency_policy)
+        return sum(resident)
 
     def peak_managed_device_weight_bytes(
         self,
@@ -2930,29 +2937,23 @@ class LayerwiseOffloadManager:
     ) -> int:
         """Conservative managed-weight working set during this component's use.
 
-        Resident layers coexist with the copy window. The exact layers in that
-        window change throughout the forward, so use the largest streamed
-        layers as a placement-independent upper bound. This is tighter than
-        charging every newly resident byte on top of the measured phase peak:
-        the measured peak already contains the current copy window.
+        Resident layers coexist with the copy window. The layers in that window
+        change throughout the forward, so the largest streamed layers serve as a
+        placement-independent upper bound.
         """
-        count = self.resident_layers if resident_layers is None else resident_layers
+        resident, streamed = self._layer_bytes_by_residency(
+            resident_layers, residency_policy
+        )
+        # The pre-hook starts the next transfers before the post-hook frees
+        # the current layer. Leading placement prefetches a whole second batch;
+        # strided placement tops up only the next N streamed layers.
         policy = self.residency_policy if residency_policy is None else residency_policy
-        streamed = compute_streamed_layers(
-            num_layers=self.num_layers,
-            resident_layers=count,
-            policy=policy,
+        window = (
+            self.prefetch_size + 1
+            if policy == RESIDENCY_POLICY_STRIDED
+            else max(1, 2 * self.prefetch_size)
         )
-        layer_bytes = self.layer_weight_bytes()
-        resident = set(range(self.num_layers)) - set(streamed)
-        resident_bytes = sum(layer_bytes.get(index, 0) for index in resident)
-        copy_window = min(max(1, self.prefetch_size), len(streamed))
-        streamed_window_bytes = sum(
-            sorted((layer_bytes.get(index, 0) for index in streamed), reverse=True)[
-                :copy_window
-            ]
-        )
-        return resident_bytes + streamed_window_bytes
+        return sum(resident) + sum(sorted(streamed, reverse=True)[:window])
 
     @torch.compiler.disable
     def set_residency_layout(
@@ -2963,6 +2964,7 @@ class LayerwiseOffloadManager:
         CPU stores and hooks stay intact. The next component use loads the new
         resident set once and keeps it across denoise steps; request teardown
         still releases every layer, so other pipeline phases recover the VRAM.
+        Returns the previous ``(resident_layers, residency_policy)``.
         """
         target = min(max(0, int(resident_layers)), self.num_layers)
         if residency_policy not in RESIDENCY_POLICIES:
@@ -3603,7 +3605,11 @@ class LayerwiseOffloadableModuleMixin:
         resident_layers: Sequence[int],
         residency_policies: Sequence[str],
     ) -> tuple[tuple[int, ...], tuple[str, ...]]:
-        """Apply exact resident counts and policies to every managed group."""
+        """Apply exact resident counts and policies to every managed group.
+
+        All-or-nothing: a failure restores the groups already changed. Returns
+        the previous ``(resident_layers, residency_policies)``.
+        """
         if len(resident_layers) != len(self.layerwise_offload_managers):
             raise ValueError("layerwise resident-layer group count changed")
         if len(residency_policies) != len(self.layerwise_offload_managers):
@@ -3630,12 +3636,12 @@ class LayerwiseOffloadableModuleMixin:
             tuple(policy for _, policy in previous),
         )
 
-    def layerwise_pinned_host_bytes(self) -> int:
-        return sum(
-            manager.pinned_host_weight_bytes()
-            for manager in self.layerwise_offload_managers
-            if manager.enabled
-        )
+    def restore_layerwise_residency_layout(
+        self,
+        resident_layers: Sequence[int],
+        residency_policies: Sequence[str],
+    ) -> None:
+        self.set_layerwise_residency_layout(resident_layers, residency_policies)
 
     def layerwise_pinned_layers(self) -> tuple[tuple[int, ...], ...]:
         return tuple(
@@ -3643,59 +3649,73 @@ class LayerwiseOffloadableModuleMixin:
             for manager in self.layerwise_offload_managers
         )
 
-    def _apply_layerwise_pinned_layers(
+    def _validated_pin_targets(
         self, pinned_layers: Sequence[Sequence[int]]
-    ) -> None:
-        if len(pinned_layers) != len(self.layerwise_offload_managers):
+    ) -> tuple[set[int], ...]:
+        managers = self.layerwise_offload_managers
+        if len(pinned_layers) != len(managers):
             raise ValueError("layerwise host-placement group count changed")
-        targets = [set(indices) for indices in pinned_layers]
-        # Release every allowance first. A later manager can then consume the
-        # bytes without the application order creating a transient rejection.
-        for manager, target in zip(self.layerwise_offload_managers, targets):
-            retained = set(manager.pinned_layer_indices()) & target
-            manager.set_pinned_layers(retained)
-        for manager, target in zip(self.layerwise_offload_managers, targets):
-            manager.set_pinned_layers(target)
-
-    def set_layerwise_pinned_layers(
-        self, pinned_layers: Sequence[Sequence[int]]
-    ) -> tuple[tuple[int, ...], ...]:
-        previous = self.layerwise_pinned_layers()
-        try:
-            self._apply_layerwise_pinned_layers(pinned_layers)
-        except Exception:
-            self._apply_layerwise_pinned_layers(previous)
-            raise
-        return previous
+        return tuple(
+            manager._validated_pin_target(target)
+            for manager, target in zip(managers, pinned_layers)
+        )
 
     def release_layerwise_pins_outside(
         self, pinned_layers: Sequence[Sequence[int]]
     ) -> None:
-        """Release pins not used by a target before any new pins are acquired."""
-        if len(pinned_layers) != len(self.layerwise_offload_managers):
-            raise ValueError("layerwise host-placement group count changed")
-        for manager, target in zip(self.layerwise_offload_managers, pinned_layers):
-            retained = set(manager.pinned_layer_indices()) & set(target)
-            manager.set_pinned_layers(retained)
+        """Release pins outside the target without acquiring new ones."""
+        self._switch_layerwise_pins(pinned_layers, release_only=True)
+
+    def _apply_layerwise_pinned_layers(
+        self, targets: tuple[set[int], ...], *, release_only: bool = False
+    ) -> None:
+        # Release across all groups before acquiring pins on the shared budget.
+        for manager, target in zip(self.layerwise_offload_managers, targets):
+            manager._apply_pin_target(set(manager.pinned_layer_indices()) & target)
+        if not release_only:
+            for manager, target in zip(self.layerwise_offload_managers, targets):
+                manager._apply_pin_target(target)
+
+    def set_layerwise_pinned_layers(
+        self, pinned_layers: Sequence[Sequence[int]]
+    ) -> tuple[tuple[int, ...], ...]:
+        """Switch all groups together and return the previous pins."""
+        return self._switch_layerwise_pins(pinned_layers, release_only=False)
+
+    def _switch_layerwise_pins(
+        self, pinned_layers: Sequence[Sequence[int]], *, release_only: bool
+    ) -> tuple[tuple[int, ...], ...]:
+        budgets = {manager.pin_budget for manager in self.layerwise_offload_managers}
+        with ExitStack() as stack:
+            # Groups may share budgets. Acquire each once in a stable order.
+            for budget in sorted(budgets, key=id):
+                stack.enter_context(budget.transaction())
+            targets = self._validated_pin_targets(pinned_layers)
+            previous = self.layerwise_pinned_layers()
+            try:
+                self._apply_layerwise_pinned_layers(targets, release_only=release_only)
+            except Exception:
+                self._apply_layerwise_pinned_layers(tuple(map(set, previous)))
+                raise
+            return previous
 
     def restore_layerwise_pinned_layers(
         self, pinned_layers: Sequence[Sequence[int]]
     ) -> None:
-        self._apply_layerwise_pinned_layers(pinned_layers)
+        self.set_layerwise_pinned_layers(pinned_layers)
+
+    def layerwise_pinned_host_bytes(self) -> int:
+        return sum(
+            manager.pinned_host_weight_bytes()
+            for manager in self.layerwise_offload_managers
+            if manager.enabled
+        )
 
     def restore_layerwise_resident_layers(self, resident_layers: Sequence[int]) -> None:
         """Restore exact per-group counts captured before an automatic change."""
         if len(resident_layers) != len(self.layerwise_offload_managers):
             raise ValueError("layerwise resident-layer group count changed")
         self.set_layerwise_resident_layer_counts(resident_layers)
-
-    def restore_layerwise_residency_layout(
-        self,
-        resident_layers: Sequence[int],
-        residency_policies: Sequence[str],
-    ) -> None:
-        """Restore exact per-group counts and policies after a failed adjustment."""
-        self.set_layerwise_residency_layout(resident_layers, residency_policies)
 
     def prefetch_layerwise_attr(
         self, layers_attr: str, layer_idx: int, *, non_blocking: bool = True
