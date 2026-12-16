@@ -1600,9 +1600,9 @@ class MuseSpark1xModel(nn.Module):
                 capability=torch.cuda.get_device_capability(),
             ):
                 logger.warning(
-                    "Finalize AR fusion unavailable: requires Blackwell TP4, TP8 or TP16 "
-                    "with EP equal to TP and without DP attention. Using separate finalize "
-                    "and AR."
+                    "Finalize AR fusion unavailable: requires Blackwell TP4 or TP8, or "
+                    "GB300 TP16, with EP equal to TP and without DP attention. Using "
+                    "separate finalize and AR."
                 )
             else:
                 moe_layers = [layer.mlp for layer in self.layers if layer.is_moe_layer]
