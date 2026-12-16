@@ -430,6 +430,7 @@ class TestFdfoOverlap(CustomTestCase):
             prices_by_demand=False, remaining_total=3, has_state_slots=False
         )
         adder.can_run_list = []
+        adder.counted_reqs = []
         adder._update_prefill_budget = Mock()
         result = self.scheduler.process_dllm_staging_reqs(adder, [fresh, retained])
         self.assertEqual(result, AddReqResult.NO_TOKEN)
