@@ -661,6 +661,16 @@ class TestAllSWAConfigurator(CustomTestCase):
         self.assertEqual(config.swa_max_total_num_tokens, 500)
 
 
+class _Gemma4ConditionalGenerationStandIn:
+    """Gemma4ForConditionalGeneration's layer-range properties over a stand-in stack."""
+
+    start_layer = Gemma4ForConditionalGeneration.start_layer
+    end_layer = Gemma4ForConditionalGeneration.end_layer
+
+    def __init__(self, language_model):
+        self.language_model = language_model
+
+
 class TestGemma4PipelineStagePools(CustomTestCase):
     """A split that leaves a stage one attention kind builds unsplit-model pools."""
 
@@ -671,20 +681,20 @@ class TestGemma4PipelineStagePools(CustomTestCase):
 
     def _stage_model(self, pp_rank, pp_size):
         start, end = get_pp_indices(self.NUM_LAYERS, pp_rank, pp_size)
-        model = Gemma4ForConditionalGeneration.__new__(Gemma4ForConditionalGeneration)
-        model.language_model = SimpleNamespace(
-            start_layer=start,
-            end_layer=end,
-            pp_group=SimpleNamespace(world_size=pp_size),
-            config=SimpleNamespace(
-                num_hidden_layers=self.NUM_LAYERS,
-                layer_types=[
-                    "full_attention" if i in self.FULL_IDS else "sliding_attention"
-                    for i in range(self.NUM_LAYERS)
-                ],
-            ),
+        return _Gemma4ConditionalGenerationStandIn(
+            SimpleNamespace(
+                start_layer=start,
+                end_layer=end,
+                pp_group=SimpleNamespace(world_size=pp_size),
+                config=SimpleNamespace(
+                    num_hidden_layers=self.NUM_LAYERS,
+                    layer_types=[
+                        "full_attention" if i in self.FULL_IDS else "sliding_attention"
+                        for i in range(self.NUM_LAYERS)
+                    ],
+                ),
+            )
         )
-        return model
 
     def _build_pools(self, model):
         page_size = 64

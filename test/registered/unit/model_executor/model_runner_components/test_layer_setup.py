@@ -194,6 +194,26 @@ def _pp_model_config():
     )
 
 
+class _Gemma4CausalLMStandIn:
+    """Gemma4ForCausalLM's layer-range properties over a stand-in inner stack."""
+
+    start_layer = Gemma4ForCausalLM.start_layer
+    end_layer = Gemma4ForCausalLM.end_layer
+
+    def __init__(self, stack):
+        self.model = stack
+
+
+class _Gemma4ConditionalGenerationStandIn:
+    """Gemma4ForConditionalGeneration's layer-range properties over a stand-in stack."""
+
+    start_layer = Gemma4ForConditionalGeneration.start_layer
+    end_layer = Gemma4ForConditionalGeneration.end_layer
+
+    def __init__(self, stack):
+        self.language_model = stack
+
+
 class TestPPWrappersReportTheirStackRange(CustomTestCase):
     """A PP wrapper reports its stack's range if every stage has both layer kinds."""
 
@@ -230,20 +250,17 @@ class TestPPWrappersReportTheirStackRange(CustomTestCase):
         )
 
     def test_causal_lm_forwards_its_stack(self):
-        model = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
-        model.model = self._stack()
+        model = _Gemma4CausalLMStandIn(self._stack())
         self._check(model)
 
     def test_multimodal_forwards_its_language_model(self):
-        model = Gemma4ForConditionalGeneration.__new__(Gemma4ForConditionalGeneration)
-        model.language_model = self._stack()
+        model = _Gemma4ConditionalGenerationStandIn(self._stack())
         self._check(model)
 
     def test_every_stage_covers_all_layers_when_one_has_a_single_kind(self):
         # Only the one-layer last stage lacks a kind; this model is the first.
         os.environ["SGLANG_PP_LAYER_PARTITION"] = "29,1"
-        model = Gemma4ForCausalLM.__new__(Gemma4ForCausalLM)
-        model.model = self._stack(0, 29)
+        model = _Gemma4CausalLMStandIn(self._stack(0, 29))
 
         self.assertEqual((model.start_layer, model.end_layer), (0, PP_LAYERS))
 
