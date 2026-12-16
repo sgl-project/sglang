@@ -1,5 +1,7 @@
 import torch
 
+from sglang.srt.utils.device import async_h2d_tensor
+
 
 def plan_index_k_prefill_gather(
     local_block_table: torch.Tensor,
@@ -12,8 +14,7 @@ def plan_index_k_prefill_gather(
     cycles = (seq_lens_cpu + span - 1) // span
     cycle_ids = torch.arange(local_block_table.shape[1], device=seq_lens_cpu.device)
     device = local_block_table.device
-    req_rows, req_cycles = (cycle_ids < cycles[:, None]).nonzero().to(device).unbind(1)
-    pages = local_block_table[req_rows, req_cycles]
+    offsets = (cycle_ids < cycles[:, None]).flatten().nonzero().flatten()
 
     first = cycles.cumsum(0) - cycles
     logical_pages = torch.arange(
@@ -21,7 +22,11 @@ def plan_index_k_prefill_gather(
     )
     block_table = first[:, None] * dcp_size + logical_pages
     block_table.masked_fill_(logical_pages * page_size >= seq_lens_cpu[:, None], 0)
-    return pages, block_table.to(device=device, dtype=torch.int32)
+    # Transfer local read offsets and the temporary page table together.
+    plan = async_h2d_tensor(torch.cat((offsets, block_table.flatten())).int(), device)
+    offsets, table = plan.split((offsets.numel(), block_table.numel()))
+    pages = local_block_table.flatten().index_select(0, offsets)
+    return pages, table.view_as(block_table)
 
 
 def score_sharded_index_k(
