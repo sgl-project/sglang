@@ -28,6 +28,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_USE_BNSD_PREFILL</code></td>
+      <td>Uses BNSD queries for single-sequence paged GQA prefill on Atlas A2/A3 with <code>ASCEND_USE_FIA=1</code> and the standard KV layout. Requires BF16, a head dimension of 256, a page size of 128, and at least 128 query tokens. Other inputs keep their existing layout.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_USE_FLASH_MLA</code></td>
       <td>Enables FlashMLA for target-model MLA attention during DSpark verification, such as Kimi-K3. Applies to eager execution and graph replay. Does not enable FlashMLA on draft workers or ordinary non-speculative decode.</td>
       <td><code>false</code></td>
