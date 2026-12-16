@@ -33,6 +33,7 @@
 import concurrent.futures
 import logging
 import re
+from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple
 
 import torch
@@ -51,6 +52,7 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers import deep_gemm_wrapper
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.dp_attention import (
+    get_is_extend_in_batch,
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.layer_boundary import (
@@ -61,6 +63,10 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.ops import move_rows
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    NORM_QUANT_READOUT,
+    NORM_READOUT,
+)
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
     MergedColumnParallelLinear,
@@ -93,6 +99,9 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.model_loader.utils import (
     maybe_executor_submit,
     should_async_load,
@@ -102,6 +111,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.runtime_context import (
     get_exec,
+    get_forward,
     get_parallel,
     get_stream,
 )
@@ -162,13 +172,19 @@ class LongcatFlashMLP(nn.Module):
         quant_config: Optional[QuantizationConfig] = None,
         reduce_results: bool = False,
         prefix: str = "",
+        npu_prepack_weights: bool = False,
+        npu_down_proj_nz: bool = False,
     ) -> None:
         super().__init__()
+        parallel_group = (
+            "replicated" if _is_npu and get_parallel().moe_dense_tp_size == 1 else None
+        )
         self.gate_up_proj = MergedColumnParallelLinear(
             hidden_size,
             [intermediate_size] * 2,
             bias=False,
             quant_config=quant_config,
+            parallel_group=parallel_group,
             prefix=add_prefix("gate_up_proj", prefix),
         )
         self.down_proj = RowParallelLinear(
@@ -177,20 +193,26 @@ class LongcatFlashMLP(nn.Module):
             bias=False,
             quant_config=quant_config,
             reduce_results=reduce_results,
+            parallel_group=parallel_group,
             prefix=add_prefix("down_proj", prefix),
         )
+        if _is_npu and npu_prepack_weights:
+            self.gate_up_proj.npu_mxfp8_weight_layout = "nz"
+            self.down_proj.npu_mxfp8_weight_layout = "nz" if npu_down_proj_nz else "nd"
         if hidden_act != "silu":
             raise ValueError(
                 f"Unsupported activation: {hidden_act}. Only silu is supported for now."
             )
         self.act_fn = SiluAndMul()
 
-    def forward(
-        self,
-        x,
-    ):
+    def forward(self, x, *, fuse_swiglu_mxfp8: bool = False):
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        if fuse_swiglu_mxfp8 and gate_up.shape[0] > 0:
+            x = torch.ops.npu.npu_swiglu_mx_quant(
+                gate_up, activate_left=True, dst_type=24
+            )
+        else:
+            x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
         return x
 
@@ -315,6 +337,14 @@ class LongcatFlashMoE(nn.Module):
             prefix=add_prefix("experts", prefix),
         )
         self.topk.bind_runner_backend(self.experts.runner_backend)
+        self.use_mc2_copy_experts = (
+            _is_npu
+            and self.zero_expert_type == "identity"
+            and self.zero_expert_num > 0
+            and self.moe_a2a_backend.is_ascend_ops()
+        )
+        if self.use_mc2_copy_experts:
+            self.experts.dispatcher.enable_mc2_copy_experts(self.zero_expert_num)
 
     def forward(
         self, hidden_states: torch.Tensor
@@ -331,7 +361,17 @@ class LongcatFlashMoE(nn.Module):
         )
         if _is_npu:
             topk_weights = topk_weights * self.routed_scaling_factor
-        if self.zero_expert_type is not None and num_tokens > 0:
+        # MC2 combine consumes the original identity IDs and weights. Prefill
+        # and the other backends add their weighted identity on the source rank.
+        if (
+            self.zero_expert_type is not None
+            and num_tokens > 0
+            and (
+                not self.use_mc2_copy_experts
+                or get_is_extend_in_batch()
+                or is_in_prefill_graph_scope()
+            )
+        ):
             zero_expert_kwargs = (
                 {"identity_mask_value": -1 if self.moe_a2a_backend.is_deepep() else 0}
                 if _is_npu
@@ -435,6 +475,10 @@ class LongcatFlashDecoderLayer(nn.Module):
                     ),
                     reduce_results=False,
                     prefix=add_prefix(f"mlps.{i}", prefix),
+                    npu_prepack_weights=getattr(
+                        config, "longcat_npu_prepack_weights", False
+                    ),
+                    npu_down_proj_nz=getattr(config, "longcat_npu_down_proj_nz", False),
                 )
                 for i in range(2)
             ]
@@ -447,6 +491,65 @@ class LongcatFlashDecoderLayer(nn.Module):
             prefix=add_prefix("mlp", prefix),
         )
 
+        self.moe_decode_stream = None
+        if getattr(config, "parallel_moe_decode", False):
+            if not _is_npu:
+                raise ValueError("Parallel LongCat MoE decode requires an NPU")
+            self.moe_decode_stream = get_stream("longcat_moe_decode")
+
+        self.fuse_mla_mxfp8 = getattr(config, "longcat_npu_fuse_mla_mxfp8", False)
+        if self.fuse_mla_mxfp8:
+            if not _is_npu:
+                raise ValueError("LongCat fused MLA requires an NPU")
+            from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
+                is_mla_preprocess_enabled,
+            )
+
+            if not (
+                _is_npu
+                and get_parallel().attn_tp_size == 1
+                and is_mla_preprocess_enabled()
+            ):
+                raise ValueError(
+                    "LongCat fused MLA quantization requires local NPU MLAProlog"
+                )
+
+        if getattr(config, "longcat_overlap_indexer", False):
+            if not self.fuse_mla_mxfp8 or self.alt_stream is None:
+                raise ValueError("Indexer overlap requires multi-stream MXFP8 MLAProlog")
+            for attention in self.self_attn:
+                attention._longcat_prolog_stream = get_stream("longcat_mla_prolog")
+
+        self.fuse_ffn_mxfp8 = getattr(config, "longcat_npu_fuse_ffn_mxfp8", False)
+        self.shard_swiglu_mxfp8 = getattr(config, "longcat_shard_swiglu_mxfp8", False)
+        if self.fuse_ffn_mxfp8 or self.shard_swiglu_mxfp8:
+            if not _is_npu:
+                raise ValueError("LongCat fused FFN requires an NPU")
+            from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+                npu_w8a8_mxfp8_linear,
+            )
+
+            if self.fuse_ffn_mxfp8 and get_parallel().moe_dense_tp_size != 1:
+                raise ValueError("LongCat fused norm requires local FFNs")
+            if not all(
+                getattr(linear.quant_method, "w8a8_block_fp8_linear", None)
+                is npu_w8a8_mxfp8_linear
+                for mlp in self.mlps
+                for linear in (mlp.gate_up_proj, mlp.down_proj)
+            ):
+                raise ValueError("LongCat fused FFN requires MXFP8 projections")
+            # Each down-projection shard consumes complete pairs of 32-value
+            # quantization groups. No activation scales cross the TP boundary.
+            if any(
+                mlp.down_proj.input_size_per_partition % 64
+                or mlp.gate_up_proj.output_size_per_partition
+                != 2 * mlp.down_proj.input_size_per_partition
+                for mlp in self.mlps
+            ):
+                raise ValueError(
+                    "LongCat SwiGLU requires aligned gate/up and down shards"
+                )
+        second_ffn_read = NORM_QUANT_READOUT if self.fuse_ffn_mxfp8 else NORM_READOUT
         self.attn_boundary, self.moe_boundary = append_stages(
             (
                 declare_attn(),
@@ -470,7 +573,7 @@ class LongcatFlashDecoderLayer(nn.Module):
                     {"qkv_latent_func": self.self_attn[1].prepare_qkv_latent},
                 ),
                 (
-                    declare_ffn(),
+                    declare_ffn(read=second_ffn_read),
                     self.post_attention_layernorm[1],
                 ),
                 prepared_from=self.moe_boundary.declaration,
@@ -486,8 +589,14 @@ class LongcatFlashDecoderLayer(nn.Module):
         prev_topk_indices: Optional[torch.Tensor],
     ) -> torch.Tensor:
         # first_attn
-        hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
-        if hidden_states.shape[0] != 0:
+        hidden_states = self._prepare_attention(
+            self.attn_boundary,
+            self.self_attn[0],
+            hidden_states,
+            forward_batch,
+            prev_topk_indices,
+        )
+        if isinstance(hidden_states, tuple) or hidden_states.shape[0] != 0:
             attn_out = self.self_attn[0](
                 positions=positions,
                 hidden_states=hidden_states,
@@ -503,16 +612,28 @@ class LongcatFlashDecoderLayer(nn.Module):
         # moe
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.moe_boundary.prepare(hidden_states, forward_batch)
-        moe_hidden_states = self.mlp(hidden_states.clone())
-        if _is_npu:
-            moe_hidden_states, zero_expert_result = moe_hidden_states
-        moe_hidden_states = self.moe_boundary.branch_output(
-            moe_hidden_states, forward_batch
+        moe_input = hidden_states.clone()
+        stream = self.moe_decode_stream
+        # All ranks must agree on collective order, including idle DP ranks.
+        parallel = (
+            stream is not None
+            and not get_is_extend_in_batch()
+            and not is_in_prefill_graph_scope()
+            and (
+                forward_batch.forward_mode.is_decode_or_idle()
+                or forward_batch.forward_mode.is_target_verify()
+            )
         )
-        if _is_npu and zero_expert_result is not None:
-            # Add identity after the expert sum, on the same output token rows.
-            rows, _, to = self.moe_boundary.plan.branch_rows(forward_batch)
-            moe_hidden_states += move_rows(zero_expert_result, rows, to, forward_batch)
+        if parallel:
+            main = torch.npu.current_stream()
+            stream.wait_stream(main)
+            moe_input.record_stream(stream)
+            with torch.npu.stream(stream):
+                moe_output = self.mlp(moe_input)
+        else:
+            moe_hidden_states = self._finish_moe_branch(
+                self.mlp(moe_input), forward_batch
+            )
 
         hidden_states, prev_topk_indices = self.forward_mlp(
             hidden_states,
@@ -522,6 +643,13 @@ class LongcatFlashDecoderLayer(nn.Module):
             prev_topk_indices,
         )
 
+        if parallel:
+            main.wait_stream(stream)
+            for contribution in moe_output:
+                if contribution is not None:
+                    contribution.record_stream(main)
+            moe_hidden_states = self._finish_moe_branch(moe_output, forward_batch)
+
         hidden_states = self.moe_boundary.merge_branch(
             moe_hidden_states,
             hidden_states,
@@ -529,6 +657,33 @@ class LongcatFlashDecoderLayer(nn.Module):
             forward_batch,
         )
         return hidden_states, prev_topk_indices
+
+    def _prepare_attention(
+        self, boundary, attention, hidden_states, forward_batch, prev_topk_indices
+    ):
+        quant_format = ""
+        if (
+            self.fuse_mla_mxfp8
+            and forward_batch.forward_mode.is_target_verify()
+            and attention.skip_topk
+            and prev_topk_indices is not None
+            and boundary.reads_quantized(forward_batch)
+        ):
+            # This attention reuses sparse indices, so only MLAProlog reads the norm.
+            quant_format = "npu_mxfp8"
+        return boundary.prepare(hidden_states, forward_batch, quant_format=quant_format)
+
+    def _finish_moe_branch(self, moe_hidden_states, forward_batch):
+        if _is_npu:
+            moe_hidden_states, zero_expert_result = moe_hidden_states
+        moe_hidden_states = self.moe_boundary.branch_output(
+            moe_hidden_states, forward_batch
+        )
+        if _is_npu and zero_expert_result is not None:
+            # Add identity after the expert sum, on the same output token rows.
+            rows, _, to = self.moe_boundary.plan.branch_rows(forward_batch)
+            moe_hidden_states += move_rows(zero_expert_result, rows, to, forward_batch)
+        return moe_hidden_states
 
     def forward_mlp(
         self,
@@ -538,16 +693,26 @@ class LongcatFlashDecoderLayer(nn.Module):
         zero_allocator,
         prev_topk_indices,
     ):
+        fuse_swiglu = (self.fuse_ffn_mxfp8 or self.shard_swiglu_mxfp8) and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
         # first_mlp, on the input the MoE's boundary read
         hidden_states = self.first_ffn_boundary.branch_input(
             self.moe_boundary, hidden_states, forward_batch
         )
-        hidden_states = self.mlps[0](hidden_states)
+        hidden_states = self.mlps[0](hidden_states, fuse_swiglu_mxfp8=fuse_swiglu)
         hidden_states = self.first_ffn_boundary.finish(hidden_states, forward_batch)
 
         # second_attn_boundary
-        hidden_states = self.second_attn_boundary.prepare(hidden_states, forward_batch)
-        if hidden_states.shape[0] != 0:
+        hidden_states = self._prepare_attention(
+            self.second_attn_boundary,
+            self.self_attn[1],
+            hidden_states,
+            forward_batch,
+            prev_topk_indices,
+        )
+        if isinstance(hidden_states, tuple) or hidden_states.shape[0] != 0:
             attn_out = self.self_attn[1](
                 positions=positions,
                 hidden_states=hidden_states,
@@ -562,8 +727,17 @@ class LongcatFlashDecoderLayer(nn.Module):
 
         # second_mlp
         hidden_states = self.second_attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.second_ffn_boundary.prepare(hidden_states, forward_batch)
-        hidden_states = self.mlps[1](hidden_states)
+        quant_format = (
+            "npu_mxfp8"
+            if self.fuse_ffn_mxfp8
+            and fuse_swiglu
+            and self.second_ffn_boundary.reads_quantized(forward_batch)
+            else ""
+        )
+        hidden_states = self.second_ffn_boundary.prepare(
+            hidden_states, forward_batch, quant_format=quant_format
+        )
+        hidden_states = self.mlps[1](hidden_states, fuse_swiglu_mxfp8=fuse_swiglu)
         hidden_states = self.second_ffn_boundary.finish(hidden_states, forward_batch)
 
         return hidden_states, prev_topk_indices
@@ -619,6 +793,15 @@ class LongcatFlashModel(nn.Module):
             )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.layers_to_capture = []
+        self.vendor_bf16_verify = False
+        if _is_npu and getattr(config, "longcat_vendor_bf16_verify", False):
+            from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+            self.vendor_bf16_verify = (
+                is_npu_arch35()
+                and get_parallel().attn_tp_size == 1
+                and get_parallel().attn_dcp_size == 1
+            )
 
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
@@ -649,20 +832,35 @@ class LongcatFlashModel(nn.Module):
 
         aux_hidden_states = []
         topk_indices = None
-        for i in range(total_num_layers):
-            if i in self.layers_to_capture:
-                aux_hidden_states.append(
-                    residual_batch.snapshot(hidden_states, forward_batch)
-                )
-            with get_global_expert_distribution_recorder().with_current_layer(i):
-                layer = self.layers[i]
-                hidden_states, topk_indices = layer(
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    zero_allocator,
-                    topk_indices,
-                )
+        indexer_scope = nullcontext()
+        if (
+            self.vendor_bf16_verify
+            and forward_batch.forward_mode.is_target_verify()
+            and forward_batch.ragged_verify_layout is None
+            and forward_batch.spec_info.draft_token_num == 4
+        ):
+            from sglang.srt.hardware_backend.npu.attention.longcat_indexer import (
+                LongCatVerifyIndexer,
+            )
+
+            indexer_scope = get_forward().scoped(
+                longcat_verify_indexer=LongCatVerifyIndexer()
+            )
+        with indexer_scope:
+            for i in range(total_num_layers):
+                if i in self.layers_to_capture:
+                    aux_hidden_states.append(
+                        residual_batch.snapshot(hidden_states, forward_batch)
+                    )
+                with get_global_expert_distribution_recorder().with_current_layer(i):
+                    layer = self.layers[i]
+                    hidden_states, topk_indices = layer(
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        zero_allocator,
+                        topk_indices,
+                    )
 
         hidden_states = residual_batch.final_norm(
             hidden_states, forward_batch, self.norm, skip_empty=True
@@ -809,6 +1007,16 @@ class LongcatFlashForCausalLM(nn.Module):
                                     weight_block_size,
                                     torch.bfloat16,
                                 )
+                        elif _is_npu:
+                            # NPU MLA BMMs consume unscaled BF16 weights. Dequantize
+                            # the derived weights without a tensor-FP8 round trip;
+                            # kv_b_proj itself retains its block-FP8 parameters.
+                            w = block_quant_dequant(
+                                weight,
+                                weight_scale,
+                                weight_block_size,
+                                torch.bfloat16,
+                            )
                         else:
                             w, scale = block_quant_to_tensor_quant(
                                 weight, weight_scale, weight_block_size
@@ -853,9 +1061,14 @@ class LongcatFlashForCausalLM(nn.Module):
                         self_attn.w_kc,
                         w_kc.transpose(1, 2).contiguous().transpose(1, 2),
                     )
-                    self_attn.w_vc = bind_or_assign(
-                        self_attn.w_vc, w_vc.contiguous().transpose(1, 2)
-                    )
+                    if _is_npu and getattr(
+                        self.config, "longcat_npu_prepack_weights", False
+                    ):
+                        # CANN can read this value projection directly without a per-step transpose.
+                        w_vc = w_vc.transpose(1, 2).contiguous()
+                    else:
+                        w_vc = w_vc.contiguous().transpose(1, 2)
+                    self_attn.w_vc = bind_or_assign(self_attn.w_vc, w_vc)
                     if (
                         hasattr(self_attn.kv_b_proj, "weight_scale")
                         and self_attn.w_scale is None
@@ -971,9 +1184,9 @@ class LongcatFlashForCausalLM(nn.Module):
             params_dict = dict(self.named_parameters())
             weight_names = []
             for name, loaded_weight in weights:
-                use_async_loading = should_async_load(loaded_weight)
                 if "mtp" in name:
                     continue
+                use_async_loading = should_async_load(loaded_weight)
                 if self.use_ngram_embedding:
                     # Original LongCat-2.0 checkpoints number OE branches from zero.
                     name = re.sub(

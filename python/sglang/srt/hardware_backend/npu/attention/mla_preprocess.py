@@ -147,6 +147,23 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
             if all(isinstance(kernel, method) for kernel in kernels):
                 self.weight_quant_mode = mode
                 break
+        if self.weight_quant_mode is None and self.is_npu_arch35:
+            # Block-FP8 checkpoints can be converted to the same MXFP8 layout
+            # after loading while retaining their Fp8LinearMethod wrappers.
+            def has_mxfp8_layout(layer):
+                scale = getattr(layer, "weight_scale_inv", None)
+                return (
+                    layer.weight.dtype == torch.float8_e4m3fn
+                    and scale is not None
+                    and scale.ndim == 3
+                    and scale.shape[-1] == 2
+                    and scale.dtype in (torch.uint8, torch.float8_e8m0fnu)
+                )
+
+            if all(
+                has_mxfp8_layout(layer) for layer in (self.qkv_a_proj, self.q_b_proj)
+            ):
+                self.weight_quant_mode = 3
         if self.weight_quant_mode is None and self.qkv_a_proj.weight.dtype in (
             torch.float16,
             torch.bfloat16,
@@ -612,7 +629,12 @@ class NPUFusedMLAPreprocess(torch.nn.Module):
                 "use BF16 draft KV for BF16 draft weights"
             )
         token_x = hidden_states
-        if self.weight_quant_mode == 2:
+        if isinstance(hidden_states, tuple):
+            if self.weight_quant_mode != 3:
+                raise ValueError("Prequantized MLAProlog input requires MXFP8 weights")
+            token_x, token_x_scale = hidden_states
+            token_x_scale = token_x_scale.contiguous().reshape(token_x.shape[0], -1)
+        elif self.weight_quant_mode == 2:
             if any(
                 t.dtype != torch.bfloat16 for t in (hidden_states, v_cache, self.w_kc)
             ) or k_cache.dtype != (torch.int8 if packed_int8 else torch.bfloat16):

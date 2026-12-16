@@ -105,6 +105,17 @@ def process_npu_arch35_mxfp8_linear_weights(
     else:
         _layout_npu_arch35_e4m3_weights(layer, weight_block_size)
 
+    layout = getattr(layer, "npu_mxfp8_weight_layout", None)
+    if layout is not None:
+        prepack_npu_mxfp8_linear_weights(layer, use_nz=layout == "nz")
+
+
+def prepack_npu_mxfp8_linear_weights(layer: Module, *, use_nz: bool) -> None:
+    """Pack the logical K-by-N matrix and paired MX scales before graph capture."""
+    weight = layer.weight.data.contiguous()
+    layer.weight.data = npu_format_cast(weight) if use_nz else weight
+    layer.weight_scale_inv.data = layer.weight_scale_inv.data.contiguous()
+
 
 def _layout_npu_arch35_e4m3_weights(
     layer: Module, weight_block_size: List[int]

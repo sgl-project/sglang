@@ -420,10 +420,12 @@ def forward_dsa_prepare_npu(
     dynamic_scale = None
     # Resolved here so the core can read the cached plan back.
     get_dsa_token_shard_plan(forward_batch)
+    run_indexer = not m.skip_topk or (m.is_nextn and prev_topk_indices is None)
     mla_preprocess_used = (
         is_mla_preprocess_enabled()
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
     )
+    pending_prolog = None
     if mla_preprocess_used:
         (
             q_pe,
@@ -435,12 +437,14 @@ def forward_dsa_prepare_npu(
             zero_allocator,
             positions,
             dynamic_scale,
+            pending_prolog,
         ) = npu_mla_preprocess(
             m,
             hidden_states,
             positions,
             forward_batch,
             zero_allocator,
+            run_indexer=run_indexer,
         )
     else:
         fused_qkv_a_proj_out = m.fused_qkv_a_proj_with_mqa(hidden_states)[0]
@@ -536,7 +540,7 @@ def forward_dsa_prepare_npu(
             )
 
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-    if not m.skip_topk or (m.is_nextn and prev_topk_indices is None):
+    if run_indexer:
         topk_indices = m.indexer(
             hidden_states,
             q_lora,
@@ -546,6 +550,12 @@ def forward_dsa_prepare_npu(
             input_on_attn_tp_slices,
             dynamic_scale,
         )
+        if pending_prolog is not None:
+            # Only sparse attention needs both the main KV write and the indices.
+            main = torch.npu.current_stream()
+            main.wait_stream(pending_prolog)
+            q_pe.record_stream(main)
+            q_nope_out.record_stream(main)
         # DSA layers that skip the indexer reuse ``prev_topk_indices``. Remap
         # only when a fresh global top-k is produced so shared-index layers do
         # not repeat the same DCP partitioning work.
@@ -826,6 +836,8 @@ def npu_mla_preprocess(
     positions: torch.Tensor,
     forward_batch: "ForwardBatch",
     zero_allocator: "BumpAllocator",
+    *,
+    run_indexer: bool,
 ):
     dynamic_scale = None
     if not hasattr(m, "mla_preprocess"):
@@ -850,8 +862,46 @@ def npu_mla_preprocess(
             and m.w_kc is not None
         ):
             m.w_kc.untyped_storage().resize_(0)
+    pending_prolog = None
     # MLAProlog returns q_lora; BF16 indexers need it recomputed below.
     if m.mla_preprocess.uses_mlaprolog():
+        worker = getattr(m, "_longcat_prolog_stream", None)
+        if (
+            worker is not None
+            and run_indexer
+            and forward_batch.forward_mode.is_target_verify()
+            and m.mla_preprocess.weight_quant_mode == 3
+            and m.mla_preprocess.has_preprocess_weights
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[0] > 0
+        ):
+            from sgl_kernel_npu.operators.quant import dynamic_mx_quant
+
+            # Both projections read the same MXFP8 rows. Only MLAProlog
+            # writes the attention KV cache. The indexer owns a separate cache.
+            prolog_input = dynamic_mx_quant(
+                hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous(),
+                axis=1,
+                dst_type=torch.float8_e4m3fn,
+                block_size=32,
+                scale_alg=None,
+            )
+            main = torch.npu.current_stream()
+            worker.wait_stream(main)
+            for tensor in prolog_input:
+                tensor.record_stream(worker)
+            with torch.npu.stream(worker):
+                result = m.mla_preprocess.forward(
+                    positions, prolog_input, forward_batch, zero_allocator
+                )
+            q = m.fused_qkv_a_proj_with_mqa(prolog_input)[0][..., : m.q_lora_rank]
+            index_q = m.q_a_layernorm(q)
+            pending_prolog = worker
+        else:
+            result = m.mla_preprocess.forward(
+                positions, hidden_states, forward_batch, zero_allocator
+            )
         (
             q_pe,
             k_pe,
@@ -861,22 +911,43 @@ def npu_mla_preprocess(
             forward_batch,
             positions,
             dynamic_scale,
-        ) = m.mla_preprocess.forward(
-            positions, hidden_states, forward_batch, zero_allocator
-        )
-        if m.mla_preprocess.weight_quant_mode == 2 and m.indexer is not None:
+        ) = result
+        if pending_prolog is not None and q_lora.dtype == hidden_states.dtype:
+            # BF16 q_lora is a direct producer for the indexer.
+            main.wait_stream(pending_prolog)
+            for output in (q_pe, q_nope_out, q_lora):
+                output.record_stream(main)
+            pending_prolog = None
+        if (
+            m.mla_preprocess.weight_quant_mode == 2
+            and run_indexer
+            and m.indexer is not None
+        ):
             from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
                 NPUW8A8Int8DynamicLinearMethod,
             )
 
             if not isinstance(
-                getattr(m.indexer.wq_b.scheme, "kernel", None),
+                getattr(getattr(m.indexer.wq_b, "scheme", None), "kernel", None),
                 NPUW8A8Int8DynamicLinearMethod,
             ):
                 # BF16 indexers need q_lora before INT8 quantization.
                 q = m.fused_qkv_a_proj_with_mqa(hidden_states)[0][..., : m.q_lora_rank]
                 q_lora = m.q_a_layernorm(q)
                 dynamic_scale = None
+        elif (
+            m.mla_preprocess.weight_quant_mode == 3
+            and run_indexer
+            and getattr(m.indexer, "num_local_tokens", 0)
+        ):
+            # LongCat's BF16 indexer consumes normalized BF16 activations.
+            # MLAProlog can return the query norm in MXFP8 format.
+            if pending_prolog is not None:
+                q_lora = index_q
+            elif q_lora.dtype != hidden_states.dtype:
+                q = m.fused_qkv_a_proj_with_mqa(hidden_states)[0][..., : m.q_lora_rank]
+                q_lora = m.q_a_layernorm(q)
+            dynamic_scale = None
     else:
         if m.alt_stream is not None:
             mla_event = torch.npu.Event()
@@ -930,6 +1001,7 @@ def npu_mla_preprocess(
         zero_allocator,
         positions,
         dynamic_scale,
+        pending_prolog,
     )
 
 

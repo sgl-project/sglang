@@ -32,6 +32,7 @@ def _dispatcher(**attrs):
     dispatcher.ep_group = "ep-group"
     dispatcher.ep_size = 1
     dispatcher.ep_rank = 0
+    dispatcher.copy_expert_num = 0
     dispatcher.num_experts = 2
     dispatcher.num_local_experts = 2
     dispatcher.top_k = 1
@@ -89,6 +90,49 @@ class TestDispatchMc2(CustomTestCase):
             torch.zeros(1, dtype=torch.int32),
             torch.zeros(num_tokens, dtype=torch.float32),
         )
+
+    def test_mc2_copy_experts_use_the_padded_dispatch_input_for_combine(self):
+        dispatcher = _dispatcher(num_experts=4, ep_size=2, top_k=3)
+        dispatcher.enable_mc2_copy_experts(3)
+        x = torch.tensor([[1, 2], [3, 4]], dtype=torch.bfloat16)
+        # Multiple identity routes, including a token with no routed expert.
+        ids = torch.tensor([[0, 4, 6], [6, 5, 4]], dtype=torch.int32)
+        weights = torch.tensor([[0.5, 0.2, 0.3], [0.1, 0.2, 0.7]])
+
+        with patch(
+            "sglang.srt.layers.moe.token_dispatcher.ascend_ops.torch_npu", create=True
+        ) as ops:
+            metadata = torch.empty(0, dtype=torch.int32)
+            ops.npu_moe_distribute_dispatch_v2.return_value = (
+                x,
+                None,
+                metadata,
+                metadata,
+                metadata,
+                None,
+                None,
+            )
+            dispatched = dispatcher._dispatch_mc2(x, ids, weights, 4, "low_latency")
+            args, kwargs = ops.npu_moe_distribute_dispatch_v2.call_args
+            padded_x, padded_ids = args[:2]
+            self.assertEqual(args[5], 4)
+            self.assertEqual(kwargs["copy_expert_num"], 3)
+            self.assertEqual(
+                kwargs["x_active_mask"].tolist(), [True, True, False, False]
+            )
+            torch.testing.assert_close(padded_ids[:2], ids)
+
+            ops.npu_moe_distribute_combine_v2.return_value = padded_x
+            out = dispatcher.combine(
+                disp.AscendOpsCombineInput(x, dispatched.forward_state)
+            )
+            combine_args, combine_kwargs = ops.npu_moe_distribute_combine_v2.call_args
+            self.assertIs(combine_args[1], padded_ids)
+            torch.testing.assert_close(combine_args[4][:2], weights)
+            self.assertIs(combine_kwargs["x_active_mask"], kwargs["x_active_mask"])
+            self.assertEqual(combine_kwargs["copy_expert_num"], 3)
+            self.assertIs(combine_kwargs["ori_x"], padded_x)
+            torch.testing.assert_close(out, x)
 
     def test_bf16_decode_builds_mc2_state(self):
         dispatcher = _dispatcher()

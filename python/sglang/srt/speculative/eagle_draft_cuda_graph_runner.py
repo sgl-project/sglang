@@ -148,6 +148,15 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             if speculative_num_steps is None
             else speculative_num_steps
         )
+        self.use_fused_draft_inputs = (
+            torch.device(self.device).type == "npu"
+            and not get_spec().speculative_use_rejection_sampling
+            and getattr(
+                model_runner.model_config.hf_config,
+                "longcat_npu_fused_draft_inputs",
+                False,
+            )
+        )
         self.topk = get_spec().speculative_eagle_topk
         self.draft_attn_backend = draft_attn_backend or model_runner.draft_attn_backend
 
@@ -716,44 +725,64 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             f"{self.model_runner.model_config.vocab_size}",
         )
 
-        # Common inputs — batch the small per-field device copies into a grouped
-        # foreach copy (one foreach call per dtype pair) to cut launch overhead.
-        # hidden_states is handled separately below (see note), and seq_lens_cpu
-        # is handled further down since it lives on host.
-        copy_dsts = [
-            buffers.seq_lens[:raw_bs],
-            buffers.out_cache_loc[: raw_num_token * self.speculative_num_steps],
-            buffers.positions[:raw_num_token],
-            buffers.req_pool_indices[:raw_bs],
-        ]
-        copy_srcs = [
-            forward_batch.seq_lens,
-            forward_batch.out_cache_loc,
-            forward_batch.positions,
-            forward_batch.req_pool_indices,
-        ]
-        if not _topk_in_place(forward_batch.spec_info, buffers):
-            copy_dsts += [buffers.topk_p[:raw_bs], buffers.topk_index[:raw_bs]]
-            copy_srcs += [
-                forward_batch.spec_info.topk_p,
-                forward_batch.spec_info.topk_index,
+        fused = (
+            self.use_fused_draft_inputs
+            and bs == raw_bs
+            # Keep this single-program copy on small exact-size graph batches.
+            and 0 < raw_bs * self.speculative_num_steps <= 256
+            and self.topk == self.captured_req_width == 1
+            and not self.model_runner.model_config.model_is_mrope
+            and buffers.rids_int is None
+            and buffers.bootstrap_room_ids_int is None
+            and forward_batch.out_cache_loc.ndim == 1
+            and forward_batch.out_cache_loc.numel()
+            == raw_bs * self.speculative_num_steps
+        )
+        if fused:
+            from sglang.kernels.ops.speculative.draft_replay_inputs import (
+                stage_draft_replay_inputs,
+            )
+
+            stage_draft_replay_inputs(forward_batch, buffers)
+        else:
+            # Common inputs — batch the small per-field device copies into a grouped
+            # foreach copy (one foreach call per dtype pair) to cut launch overhead.
+            # hidden_states is handled separately below (see note), and seq_lens_cpu
+            # is handled further down since it lives on host.
+            copy_dsts = [
+                buffers.seq_lens[:raw_bs],
+                buffers.out_cache_loc[: raw_num_token * self.speculative_num_steps],
+                buffers.positions[:raw_num_token],
+                buffers.req_pool_indices[:raw_bs],
             ]
-        if self.model_runner.model_config.model_is_mrope:
-            if bs != raw_bs or forward_batch.mrope_positions is None:
-                buffers.mrope_positions.zero_()
-            if forward_batch.mrope_positions is not None:
-                copy_dsts.append(buffers.mrope_positions[:, :raw_num_token])
-                copy_srcs.append(forward_batch.mrope_positions)
-        if buffers.rids_int is not None and forward_batch.rids_int is not None:
-            copy_dsts.append(buffers.rids_int[:raw_bs])
-            copy_srcs.append(forward_batch.rids_int)
-        if (
-            buffers.bootstrap_room_ids_int is not None
-            and forward_batch.bootstrap_room_ids_int is not None
-        ):
-            copy_dsts.append(buffers.bootstrap_room_ids_int[:raw_bs])
-            copy_srcs.append(forward_batch.bootstrap_room_ids_int)
-        _grouped_foreach_copy_(copy_dsts, copy_srcs)
+            copy_srcs = [
+                forward_batch.seq_lens,
+                forward_batch.out_cache_loc,
+                forward_batch.positions,
+                forward_batch.req_pool_indices,
+            ]
+            if not _topk_in_place(forward_batch.spec_info, buffers):
+                copy_dsts += [buffers.topk_p[:raw_bs], buffers.topk_index[:raw_bs]]
+                copy_srcs += [
+                    forward_batch.spec_info.topk_p,
+                    forward_batch.spec_info.topk_index,
+                ]
+            if self.model_runner.model_config.model_is_mrope:
+                if bs != raw_bs or forward_batch.mrope_positions is None:
+                    buffers.mrope_positions.zero_()
+                if forward_batch.mrope_positions is not None:
+                    copy_dsts.append(buffers.mrope_positions[:, :raw_num_token])
+                    copy_srcs.append(forward_batch.mrope_positions)
+            if buffers.rids_int is not None and forward_batch.rids_int is not None:
+                copy_dsts.append(buffers.rids_int[:raw_bs])
+                copy_srcs.append(forward_batch.rids_int)
+            if (
+                buffers.bootstrap_room_ids_int is not None
+                and forward_batch.bootstrap_room_ids_int is not None
+            ):
+                copy_dsts.append(buffers.bootstrap_room_ids_int[:raw_bs])
+                copy_srcs.append(forward_batch.bootstrap_room_ids_int)
+            _grouped_foreach_copy_(copy_dsts, copy_srcs)
 
         # hidden_states is large + contiguous: copy_() uses the cudaMemcpyAsync
         # DMA engine; foreach would force the ~3x slower compute-kernel copy.
@@ -777,7 +806,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             else:
                 buffers.dsa_seed_topk[:raw_bs].zero_()
         # TODO(ch-wan): support num_token_non_padded
-        if self.require_gathered_buffer:
+        if self.require_gathered_buffer and not fused:
             buffers.global_num_tokens_gpu.fill_(bs * self.captured_req_width)
             buffers.global_num_tokens_for_logprob_gpu.fill_(
                 bs * self.captured_req_width

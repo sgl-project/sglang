@@ -723,6 +723,8 @@ class ForwardFlags:
     _DEFAULTS = {
         "multi_stream": False,
         "moe_output_buffer": None,
+        # Paged BF16 history selection shares a schedule across LongCat layers.
+        "longcat_verify_indexer": None,
         # Attention-TP input-scattering (set per forward by
         # AttnTpContext.maybe_input_scattered / set_attn_inputs).
         "attn_input_scattered": False,
@@ -776,6 +778,7 @@ class ForwardFlags:
             "lora_batch_layout",
             "sp_active",
             "attn_tp_sequence_sharded",
+            "longcat_verify_indexer",
             "moe_input_attn_tp_sliced",
         }
     )
