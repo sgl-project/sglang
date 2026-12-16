@@ -216,6 +216,8 @@ class KVArgsRegisterInfo:
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     dst_needs_full_draft_kv: bool = True
+    # A decode that does not say otherwise token-shards its DCP DSA index-K.
+    dst_dsa_index_k_replicated: bool = False
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -275,6 +277,7 @@ class KVArgsRegisterInfo:
                 else None
             ),
             dst_needs_full_draft_kv=len(msg) <= 23 or msg[23] != b"0",
+            dst_dsa_index_k_replicated=len(msg) > 24 and msg[24] == b"1",
             # Note: always put the staging field at the final
             staging=StagingRegisterInfo.from_zmq_fields(msg, 15, slot_ids_index=19),
         )
@@ -1860,6 +1863,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_attn_tp_size: Optional[int] = None,
         draft_rows_collapsed: bool = False,
         dsa_index_k: Optional[_DcpIndexK] = None,
+        dsa_index_k_replicated: bool = False,
     ) -> int:
         if num_kv_tokens is None:
             raise ValueError("PD DCP transfer requires num_kv_tokens")
@@ -1906,18 +1910,56 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             num_kv_tokens=num_kv_tokens,
             draft_rows_collapsed=draft_rows_collapsed,
         )
+        index_k_copies: List[_DcpEntryCopy] = []
+        if dsa_index_k is not None and dsa_index_k_replicated and num_kv_tokens:
+            # Every decode rank scores all of index-K, so each one gets every
+            # token, not only the ones it owns.
+            units = group_units(
+                *group_concurrent_contiguous(
+                    *dcp_replicated_index_k_pages(
+                        prefill_kv_indices,
+                        dst_kv_indices,
+                        src_page_offset=src_page_offset,
+                        num_kv_tokens=num_kv_tokens,
+                        physical_page_size=physical_page_size,
+                        dcp_size=dst_dcp_size,
+                    )
+                )
+            )
+            index_k_copies = [
+                _DcpEntryCopy(
+                    src=src,
+                    src_offset=0,
+                    dst=dst,
+                    dst_offset=0,
+                    token_bytes=dsa_index_k.page_bytes,
+                    units=units,
+                )
+                for src, dst in zip(dsa_index_k.src_keys, dsa_index_k.dst_keys)
+            ]
         if plan.empty():
-            return 0
+            if not index_k_copies:
+                return 0
+            return self._transfer_copies(
+                mooncake_session_id, [c.to_copy() for c in index_k_copies]
+            )
 
-        entry_copies = self._dcp_target_copies(
-            plan=plan,
-            pack_buffer=pack_buffer,
-            src_ptrs=src_kv_ptrs[:num_target],
-            token_bytes=dcp_token_item_lens[:num_target],
-            src_keys=src_keys[:num_target],
-            dst_keys=dst_keys[:num_target],
+        entry_copies = (
+            self._dcp_target_copies(
+                plan=plan,
+                pack_buffer=pack_buffer,
+                src_ptrs=src_kv_ptrs[:num_target],
+                token_bytes=dcp_token_item_lens[:num_target],
+                src_keys=src_keys[:num_target],
+                dst_keys=dst_keys[:num_target],
+            )
+            + index_k_copies
         )
-        if dsa_index_k is not None and plan.target_src_token_indices.size:
+        if (
+            dsa_index_k is not None
+            and not dsa_index_k_replicated
+            and plan.target_src_token_indices.size
+        ):
             entry_copies += self._dsa_index_k_dcp_copies(
                 dsa_index_k,
                 plan.target_src_token_indices,
@@ -3545,6 +3587,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                 dsa_index_k=self.dsa_index_k_dcp_entries(
                                     target_rank_registration_info
                                 ),
+                                dsa_index_k_replicated=target_rank_registration_info.dst_dsa_index_k_replicated,
                             )
                         elif (
                             self.is_mla_backend
@@ -4200,6 +4243,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             b"1" if self.kv_args.draft_rows_dcp_collapsed else b"0",
             str(self.kv_args.num_draft_entries).encode("ascii"),
             b"1" if self.decode_enable_radix_cache else b"0",
+            b"1" if self.kv_args.dsa_index_k_replicated else b"0",
         ]
 
     def build_receiver_metadata_message(
