@@ -10,6 +10,7 @@ from torch import nn
 
 from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.kernels.ops.diffusion import BitExactFusionGate
+from sglang.multimodal_gen.runtime.layers.linear import try_tlx_image_qkv
 from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
     apply_convrot_int8_shared_input,
     convrot_int8_shares_input,
@@ -72,6 +73,9 @@ def _project_shared_input(
 ) -> list[torch.Tensor]:
     if convrot_int8_shares_input(layers):
         return apply_convrot_int8_shared_input(x=x, layers=layers)
+    grouped = try_tlx_image_qkv(x, layers)
+    if grouped is not None:
+        return list(grouped)
     return [layer(x)[0] for layer in layers]
 
 

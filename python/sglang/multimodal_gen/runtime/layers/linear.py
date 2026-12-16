@@ -69,6 +69,156 @@ def _tlx_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return tlx_gemm.linear(x, weight, use_gfx1250=True)
 
 
+@register_custom_op(
+    op_name="tlx_gfx1250_image_qkv",
+    fake_impl=lambda x, wq, wk, wv, stream_k=True, split_tail=False: tuple(
+        x.new_empty(*x.shape[:-1], weight.shape[0]) for weight in (wq, wk, wv)
+    ),
+)
+def _tlx_image_qkv(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    stream_k: bool = True,
+    split_tail: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return tlx_gemm.grouped_image_qkv(
+        x, (wq, wk, wv), stream_k=stream_k, split_tail=split_tail
+    )
+
+
+def try_tlx_image_qkv(x, layers):
+    """Bounded image-QKV experiment on plain TP=1 BF16 projections."""
+    if (
+        not _USE_TLX_GEMM
+        or len(layers) != 3
+        or torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+        or x.ndim < 2
+        or x.shape[-1] != 6144
+        or x.numel() != 3600 * 6144
+    ):
+        return None
+    for layer in layers:
+        if (
+            type(layer) is not ColumnParallelLinear
+            or type(layer.quant_method) is not UnquantizedLinearMethod
+            or layer.tp_size != 1
+            or layer.bias is not None
+            or layer.gather_output
+            or "forward" in vars(layer)
+            or layer._forward_hooks
+            or layer._forward_pre_hooks
+            or not tlx_gemm.gfx1250_mm_supported(x, layer.weight)
+            or layer.weight.shape != (6144, 6144)
+        ):
+            return None
+    return _tlx_image_qkv(
+        x, *(layer.weight for layer in layers), stream_k=False, split_tail=True
+    )
+
+
+@register_custom_op(
+    op_name="tlx_gfx1250_ff_input",
+    fake_impl=lambda image, text, wi, wt: (
+        image.new_empty(*image.shape[:-1], wi.shape[0]),
+        text.new_empty(*text.shape[:-1], wt.shape[0]),
+    ),
+)
+def _tlx_ff_input(
+    image: torch.Tensor, text: torch.Tensor, wi: torch.Tensor, wt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return tlx_gemm.grouped_ff_input(image, text, wi, wt)
+
+
+def can_tlx_ff_input(image, text, image_layer, text_layer):
+    """Restrict paired FF inputs to plain, inference-only TP1 BF16 layers."""
+    if (
+        not _USE_TLX_GEMM
+        or torch.is_grad_enabled()
+        or torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+    ):
+        return False
+    for x, layer, rows in ((image, image_layer, 3600), (text, text_layer, 512)):
+        if (
+            not isinstance(x, torch.Tensor)
+            or type(layer) is not MergedColumnParallelLinear
+            or type(layer.quant_method) is not UnquantizedLinearMethod
+            or layer.tp_size != 1
+            or layer.bias is not None
+            or layer.gather_output
+            or "forward" in vars(layer)
+            or "apply_quant_method" in vars(layer)
+            or layer._forward_hooks
+            or layer._forward_pre_hooks
+            or not tlx_gemm.gfx1250_mm_supported(x, layer.weight)
+            or x.numel() != rows * 6144
+            or layer.weight.shape != (36864, 6144)
+        ):
+            return False
+    return True
+
+
+def try_tlx_ff_input(image, text, image_layer, text_layer):
+    if not can_tlx_ff_input(image, text, image_layer, text_layer):
+        return None
+    return _tlx_ff_input(image, text, image_layer.weight, text_layer.weight)
+
+
+@register_custom_op(
+    op_name="tlx_gfx1250_grouped_output",
+    fake_impl=lambda image, text, wi, wt, block_m=256, stream_k=True, split_tail=False: (
+        image.new_empty(*image.shape[:-1], wi.shape[0]),
+        text.new_empty(*text.shape[:-1], wt.shape[0]),
+    ),
+)
+def _tlx_grouped_output(
+    image: torch.Tensor,
+    text: torch.Tensor,
+    wi: torch.Tensor,
+    wt: torch.Tensor,
+    block_m: int = 256,
+    stream_k: bool = True,
+    split_tail: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return tlx_gemm.grouped_output(
+        image, text, wi, wt, block_m=block_m, stream_k=stream_k, split_tail=split_tail
+    )
+
+
+def try_tlx_grouped_output(image, text, image_layer, text_layer):
+    if (
+        not _USE_TLX_GEMM
+        or torch.is_grad_enabled()
+        or torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+    ):
+        return None
+    for x, layer, rows in ((image, image_layer, 3600), (text, text_layer, 512)):
+        if (
+            not isinstance(x, torch.Tensor)
+            or type(layer) is not RowParallelLinear
+            or type(layer.quant_method) is not UnquantizedLinearMethod
+            or layer.tp_size != 1
+            or layer.bias is not None
+            or not layer.input_is_parallel
+            or "forward" in vars(layer)
+            or "apply_quant_method" in vars(layer)
+            or layer._forward_hooks
+            or layer._forward_pre_hooks
+            or not tlx_gemm.gfx1250_mm_supported(x, layer.weight)
+            or x.shape[-1] not in (6144, 18432)
+            or x.numel() != rows * x.shape[-1]
+            or layer.weight.shape != (6144, x.shape[-1])
+        ):
+            return None
+    if image.shape[-1] != text.shape[-1] or image.device != text.device:
+        return None
+    return _tlx_grouped_output(image, text, image_layer.weight, text_layer.weight)
+
+
 _USE_AITER_TGEMM = current_platform.is_rocm() and envs.SGLANG_USE_ROCM_AITER_TGEMM
 if _USE_AITER_TGEMM:
     from aiter.tuned_gemm import tgemm

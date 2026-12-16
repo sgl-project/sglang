@@ -288,6 +288,7 @@ def grouped_gemm_tdm_impl(
     ALLOW_MN_TAILS: tl.constexpr = False,
     TABLE_DTYPE: tl.constexpr = tl.float16,
     TILE_LIMIT: tl.constexpr = 0,
+    TILE_LIMIT_IS_GLOBAL: tl.constexpr = False,
 ):
     """Shared packed/list ragged-M scheduler and TDM compute pipeline.
 
@@ -297,6 +298,7 @@ def grouped_gemm_tdm_impl(
     group_offsets holds cumulative M offsets. Both paths load B as
     [BLOCK_N, BLOCK_K] and transpose locally before ``tl.dot``.
     TILE_LIMIT selects an initial tile prefix per matrix for Stream-K completion.
+    TILE_LIMIT_IS_GLOBAL selects a prefix across the combined group.
     Its default of zero executes every tile.
     """
     tl.static_assert(NUM_BUFFERS >= 2, "NUM_BUFFERS must be at least 2")
@@ -316,6 +318,8 @@ def grouped_gemm_tdm_impl(
                      "cluster size must be 1, 2, 4, or 16")
     tl.static_assert(CLUSTER_SIZE == 1 or HYBRID_TILE_PREFETCH, "clustering requires the square within-group hybrid")
     CROSS_GROUP_PREFETCH: tl.constexpr = OPTIMIZE_CROSS_TILE and not HYBRID_TILE_PREFETCH
+    tl.static_assert(not TILE_LIMIT_IS_GLOBAL or not CROSS_GROUP_PREFETCH,
+                     "global tile prefixes require within-group prefetch")
     OPTIMIZE_ALIAS_C: tl.constexpr = C_STAGING_MODE == 0 and BLOCK_M == 256 and BLOCK_N == 256 and NUM_BUFFERS == 2
     # Cross-tile prefetch with dedicated C staging also bounds operand
     # lifetimes. Otherwise the scheduler may hoist each K block's TDM refill and
@@ -408,7 +412,10 @@ def grouped_gemm_tdm_impl(
         num_m_tiles = tl.cdiv(gm, BLOCK_M)
         num_tiles = num_m_tiles * num_n_tiles
         if TILE_LIMIT > 0:
-            num_tiles = tl.minimum(num_tiles, TILE_LIMIT)
+            if TILE_LIMIT_IS_GLOBAL:
+                num_tiles = tl.maximum(0, tl.minimum(num_tiles, TILE_LIMIT - last_problem_end))
+            else:
+                num_tiles = tl.minimum(num_tiles, TILE_LIMIT)
         group_base_m = m_start.to(tl.int64) * group_stride_am
         group_base_c = m_start.to(tl.int64) * group_stride_cm
         group_base_b = g.to(tl.int64) * stride_bg
@@ -873,6 +880,7 @@ def grouped_gemm_tdm_list_kernel(
     ALLOW_MN_TAILS: tl.constexpr = True,
     TABLE_DTYPE: tl.constexpr = tl.float16,
     TILE_LIMIT: tl.constexpr = 0,
+    TILE_LIMIT_IS_GLOBAL: tl.constexpr = False,
     ENABLE_WMMA_QUEUING: tl.constexpr = False,
 ):
     """Ragged-M GEMM over independently allocated A/B/C matrices.
@@ -922,6 +930,7 @@ def grouped_gemm_tdm_list_kernel(
         ALLOW_MN_TAILS=ALLOW_MN_TAILS,
         TABLE_DTYPE=TABLE_DTYPE,
         TILE_LIMIT=TILE_LIMIT,
+        TILE_LIMIT_IS_GLOBAL=TILE_LIMIT_IS_GLOBAL,
     )
 
 

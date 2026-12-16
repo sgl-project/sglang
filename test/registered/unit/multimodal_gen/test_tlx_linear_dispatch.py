@@ -3,7 +3,7 @@
 import subprocess
 import sys
 import unittest
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -39,7 +39,8 @@ class TestTlxLinearDispatch(CustomTestCase):
                 "-c",
                 "import sys; from sglang.kernels.ops.gemm import tlx; "
                 "assert 'triton.tlx.ops' not in sys.modules; "
-                "assert 'sglang.kernels.ops.gemm.tlx_mm_gfx1250' not in sys.modules",
+                "assert 'sglang.kernels.ops.gemm.tlx_mm_gfx1250' not in sys.modules; "
+                "assert 'sglang.kernels.ops.gemm.tlx_grouped_mm_gfx1250' not in sys.modules",
             ],
             check=True,
         )
@@ -58,6 +59,33 @@ class TestTlxLinearDispatch(CustomTestCase):
                 RuntimeError, "requires compatible Triton and uTLX"
             ):
                 tlx.linear(x, weight, use_gfx1250=True)
+
+    def test_grouped_bridges_use_vendored_kernel_and_preserve_shapes(self):
+        op = ModuleType("sglang.kernels.ops.gemm.tlx_grouped_mm_gfx1250")
+        op.grouped_image_qkv = lambda a, weights, **kw: tuple(
+            F.linear(a, w) + 1 for w in weights
+        )
+        op.grouped_ff_input = lambda a, b, wi, wt: (
+            F.linear(a, wi) + 1,
+            F.linear(b, wt) + 1,
+        )
+        op.grouped_output = lambda a, b, wi, wt, **kw: (
+            F.linear(a, wi) + 1,
+            F.linear(b, wt) + 1,
+        )
+        image, text = torch.randn(1, 3, 4), torch.randn(1, 2, 4)
+        weights = [torch.randn(5, 4) for _ in range(3)]
+        with patch.dict(sys.modules, {op.__name__: op, "triton.tlx.ops": None}):
+            outputs = tlx.grouped_image_qkv(image, weights)
+            for out, weight in zip(outputs, weights):
+                torch.testing.assert_close(out, F.linear(image, weight) + 1)
+            outputs = tlx.grouped_ff_input(image, text, *weights[:2])
+            for out, x, weight in zip(outputs, (image, text), weights):
+                torch.testing.assert_close(out, F.linear(x, weight) + 1)
+            output_weights = [torch.randn(6144, 4) for _ in range(2)]
+            outputs = tlx.grouped_output(image, text, *output_weights)
+            for out, x, weight in zip(outputs, (image, text), output_weights):
+                torch.testing.assert_close(out, F.linear(x, weight) + 1)
 
     def test_existing_vendored_bridge_needs_no_gfx1250_op(self):
         x, weight = self.inputs()
@@ -174,6 +202,93 @@ class TestTlxLinearDispatch(CustomTestCase):
                     for n in graph.graph.nodes
                 )
             )
+
+    def test_grouped_ff_input_eligibility_and_fake_compile(self):
+        with (
+            FakeTensorMode(),
+            torch.no_grad(),
+            patch.object(linear, "_USE_TLX_GEMM", True),
+            torch.device("cuda"),
+        ):
+            group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+            layers = [
+                linear.MergedColumnParallelLinear(
+                    6144,
+                    [18432, 18432],
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    tp_group=group,
+                )
+                for _ in range(2)
+            ]
+            image, text = [
+                torch.empty((1, m, 6144), dtype=torch.bfloat16) for m in (3600, 512)
+            ]
+            self.assertTrue(linear.can_tlx_ff_input(image, text, *layers))
+            graph, _ = torch._dynamo.export(
+                lambda a, b: linear.try_tlx_ff_input(a, b, *layers)
+            )(image, text)
+            outputs = graph(image, text)
+            self.assertEqual(outputs[0].shape, (1, 3600, 36864))
+            self.assertEqual(outputs[1].shape, (1, 512, 36864))
+            self.assertTrue(
+                any("tlx_gfx1250_ff_input" in str(n.target) for n in graph.graph.nodes)
+            )
+            with torch.enable_grad():
+                self.assertFalse(linear.can_tlx_ff_input(image, text, *layers))
+            with patch.object(layers[0], "tp_size", 2):
+                self.assertIsNone(linear.try_tlx_ff_input(image, text, *layers))
+            hook = layers[1].register_forward_hook(lambda *args: None)
+            self.assertIsNone(linear.try_tlx_ff_input(image, text, *layers))
+            hook.remove()
+            self.assertIsNone(linear.try_tlx_ff_input(text, image, *layers))
+            short_image = torch.empty((1, 1, 6144), dtype=torch.bfloat16)
+            self.assertIsNone(linear.try_tlx_ff_input(short_image, text, *layers))
+
+    def test_grouped_output_eligibility_and_fake_compile(self):
+        with (
+            FakeTensorMode(),
+            torch.no_grad(),
+            patch.object(linear, "_USE_TLX_GEMM", True),
+            torch.device("cuda"),
+        ):
+            group = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+            layers = [
+                linear.RowParallelLinear(
+                    18432,
+                    6144,
+                    input_is_parallel=True,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    tp_group=group,
+                )
+                for _ in range(2)
+            ]
+            image, text = [
+                torch.empty((1, m, 18432), dtype=torch.bfloat16) for m in (3600, 512)
+            ]
+            graph, _ = torch._dynamo.export(
+                lambda a, b: linear.try_tlx_grouped_output(a, b, *layers)
+            )(image, text)
+            outputs = graph(image, text)
+            self.assertEqual(outputs[0].shape, (1, 3600, 6144))
+            self.assertEqual(outputs[1].shape, (1, 512, 6144))
+            self.assertTrue(
+                any(
+                    "tlx_gfx1250_grouped_output" in str(n.target)
+                    for n in graph.graph.nodes
+                )
+            )
+            with torch.enable_grad():
+                self.assertIsNone(linear.try_tlx_grouped_output(image, text, *layers))
+            with patch.object(layers[0], "tp_size", 2):
+                self.assertIsNone(linear.try_tlx_grouped_output(image, text, *layers))
+            hook = layers[1].register_forward_hook(lambda *args: None)
+            self.assertIsNone(linear.try_tlx_grouped_output(image, text, *layers))
+            hook.remove()
+            self.assertIsNone(linear.try_tlx_grouped_output(text, image, *layers))
+            short_image = torch.empty((1, 1, 18432), dtype=torch.bfloat16)
+            self.assertIsNone(linear.try_tlx_grouped_output(short_image, text, *layers))
 
 
 if __name__ == "__main__":

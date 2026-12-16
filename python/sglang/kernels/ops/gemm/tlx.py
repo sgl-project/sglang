@@ -87,3 +87,51 @@ def linear(
         inline_intra_wave_pipeline_stages()
     out = mm(x.reshape(-1, x.shape[-1]), weight.t())
     return out.view(*x.shape[:-1], weight.shape[0])
+
+
+def grouped_image_qkv(
+    x: torch.Tensor, weights, *, stream_k: bool = True, split_tail: bool = False
+):
+    """Experimental installed TLX image-QKV bridge with separate outputs."""
+    from sglang.kernels.ops.gemm.tlx_grouped_mm_gfx1250 import grouped_image_qkv
+
+    outputs = grouped_image_qkv(
+        x.reshape(-1, x.shape[-1]), weights, stream_k=stream_k, split_tail=split_tail
+    )
+    return tuple(out.view(*x.shape[:-1], weights[0].shape[0]) for out in outputs)
+
+
+def grouped_ff_input(image, text, image_weight, text_weight):
+    """Experimental vendored uTLX bridge for paired FF-input projections."""
+    from sglang.kernels.ops.gemm.tlx_grouped_mm_gfx1250 import grouped_ff_input
+
+    outputs = grouped_ff_input(
+        image.reshape(-1, image.shape[-1]),
+        text.reshape(-1, text.shape[-1]),
+        image_weight,
+        text_weight,
+    )
+    return tuple(
+        out.view(*x.shape[:-1], weight.shape[0])
+        for out, x, weight in zip(outputs, (image, text), (image_weight, text_weight))
+    )
+
+
+def grouped_output(
+    image, text, wi, wt, *, block_m=256, stream_k=True, split_tail=False
+):
+    """Experimental vendored uTLX bridge for paired output projections."""
+    from sglang.kernels.ops.gemm.tlx_grouped_mm_gfx1250 import grouped_output
+
+    outputs = grouped_output(
+        image.reshape(-1, image.shape[-1]),
+        text.reshape(-1, text.shape[-1]),
+        wi,
+        wt,
+        block_m=block_m,
+        stream_k=stream_k,
+        split_tail=split_tail,
+    )
+    return tuple(
+        out.view(*x.shape[:-1], 6144) for out, x in zip(outputs, (image, text))
+    )
