@@ -50,19 +50,9 @@ impl PrefillMetadata {
     }
 
     pub(super) fn merge(self, prefill_body: &[u8], decode_body: &[u8]) -> Option<Vec<u8>> {
-        let prefill: Value = serde_json::from_slice(prefill_body).ok()?;
+        let mut prefill: Value = serde_json::from_slice(prefill_body).ok()?;
         let mut decode: Value = serde_json::from_slice(decode_body).ok()?;
-        let mut changed = false;
-        if self.input_logprobs {
-            const PATH: &str = "/meta_info/input_token_logprobs";
-            if let (Some(p), Some(d)) = (
-                prefill.pointer(PATH).and_then(Value::as_array),
-                decode.pointer_mut(PATH).and_then(Value::as_array_mut),
-            ) {
-                d.splice(0..0, p.iter().cloned());
-                changed = true;
-            }
-        }
+        let mut changed = self.input_logprobs && merge_input_logprobs(&mut prefill, &mut decode);
         if let Some(start) = self.routed_experts_start {
             let layout = self.layout;
             match (&prefill, &mut decode) {
@@ -85,6 +75,61 @@ impl PrefillMetadata {
             None
         }
     }
+}
+
+fn merge_input_logprobs(prefill: &mut Value, decode: &mut Value) -> bool {
+    let (Some(Value::Object(p)), Some(Value::Object(d))) =
+        (prefill.get_mut("meta_info"), decode.get_mut("meta_info"))
+    else {
+        return false;
+    };
+    let mut changed = false;
+    if let (Some(Value::Array(mut prompt)), Some(Value::Array(tokens))) = (
+        p.remove("input_token_logprobs"),
+        d.get_mut("input_token_logprobs"),
+    ) {
+        prompt.append(tokens);
+        *tokens = prompt;
+        changed = true;
+    }
+
+    // Only prefill computes prompt candidates. Decode can omit these keys entirely.
+    if let Some((key, rows @ Value::Array(_))) = p.remove_entry("input_token_ids_logprobs") {
+        d.insert(key, rows);
+        changed = true;
+    }
+
+    // Flat top logprobs can fall back to nested rows. Replace the whole layout,
+    // including optional weights, so decode's empty table cannot leak through.
+    const TOP_LOGPROBS: &[&str] = &[
+        "input_top_logprobs",
+        "input_top_logprobs_weights",
+        "input_top_logprobs_shape",
+        "input_top_logprobs_null_prefix",
+        "input_top_logprobs_val_flat",
+        "input_top_logprobs_idx_flat",
+        "input_top_logprobs_weights_flat",
+        "input_top_logprobs_val_flat_b64",
+        "input_top_logprobs_idx_flat_b64",
+        "input_top_logprobs_val_flat_b64_dtype",
+        "input_top_logprobs_idx_flat_b64_dtype",
+        "input_top_logprobs_weights_flat_b64",
+        "input_top_logprobs_weights_flat_b64_dtype",
+    ];
+    if p.get("input_top_logprobs").is_some_and(Value::is_array)
+        || p.get("input_top_logprobs_shape")
+            .is_some_and(Value::is_array)
+    {
+        for &key in TOP_LOGPROBS {
+            if let Some((key, value)) = p.remove_entry(key) {
+                d.insert(key, value);
+            } else {
+                d.remove(key);
+            }
+        }
+        changed = true;
+    }
+    changed
 }
 
 fn merge_experts(prefill: &Value, decode: &mut Value, start: i64, layout: Layout) -> Option<()> {
@@ -162,6 +207,69 @@ fn merge_experts(prefill: &Value, decode: &mut Value, start: i64, layout: Layout
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn merge_logprobs(prefill: &Value, decode: &Value) -> Value {
+        let flags = PrefillMetadata {
+            input_logprobs: true,
+            ..Default::default()
+        };
+        let merged = flags
+            .merge(
+                &serde_json::to_vec(&json!({"meta_info": prefill})).unwrap(),
+                &serde_json::to_vec(&json!({"meta_info": decode})).unwrap(),
+            )
+            .unwrap();
+        serde_json::from_slice::<Value>(&merged).unwrap()["meta_info"].take()
+    }
+
+    /// Decode can report empty prompt rows (Python) or omit them (Rust).
+    #[test]
+    fn preserves_prompt_candidates_and_decode_outputs() {
+        let prompt = json!({
+            "input_top_logprobs": [null, [[-0.5, 11, null], [-2.0, 12, null]]],
+            "input_top_logprobs_weights": [null, [0.75, 0.25]],
+            "input_token_ids_logprobs": [null, [[-2.0, 12, null]]]
+        });
+        let mut prefill = prompt.clone();
+        prefill["input_top_logprobs_extra"] = json!("custom");
+        prefill["output_top_logprobs"] = json!([]);
+        let mut decode = json!({"output_top_logprobs": [[[-0.25, 13, null]]]});
+        let mut expected = prompt;
+        expected["output_top_logprobs"] = decode["output_top_logprobs"].clone();
+        assert_eq!(merge_logprobs(&prefill, &decode), expected);
+        decode["input_top_logprobs"] = json!([]);
+        decode["input_token_ids_logprobs"] = json!([]);
+        assert_eq!(merge_logprobs(&prefill, &decode), expected);
+    }
+
+    /// Workers can fall back to nested rows independently. No fields from
+    /// decode's empty table should survive a change of layout.
+    #[test]
+    fn replaces_the_entire_prompt_top_logprobs_layout() {
+        let decode = json!({
+            "input_top_logprobs_val_flat": [], "input_top_logprobs_idx_flat": [],
+            "input_top_logprobs_shape": [0, 2], "input_top_logprobs_null_prefix": 0
+        });
+        let flat = json!({
+            "input_top_logprobs_val_flat": [-0.5, -2.0], "input_top_logprobs_idx_flat": [11, 12],
+            "input_top_logprobs_shape": [1, 2], "input_top_logprobs_null_prefix": 1,
+            "input_top_logprobs_weights_flat": [0.75, 0.25]
+        });
+        let b64 = json!({
+            "input_top_logprobs_val_flat_b64": "AAAAvwAAAMA=",
+            "input_top_logprobs_idx_flat_b64": "CwAAAAwAAAA=",
+            "input_top_logprobs_val_flat_b64_dtype": "float32",
+            "input_top_logprobs_idx_flat_b64_dtype": "int32",
+            "input_top_logprobs_shape": [1, 2], "input_top_logprobs_null_prefix": 1,
+            "input_top_logprobs_weights_flat_b64": "AABAPwAAgD4=",
+            "input_top_logprobs_weights_flat_b64_dtype": "float32"
+        });
+        let nested = json!({"input_top_logprobs": [null, [[-0.5, 11, null]]]});
+        assert_eq!(merge_logprobs(&flat, &decode), flat);
+        assert_eq!(merge_logprobs(&b64, &decode), b64);
+        assert_eq!(merge_logprobs(&nested, &b64), nested);
+        assert_eq!(merge_logprobs(&flat, &nested), flat);
+    }
 
     #[test]
     fn leaves_decode_metadata_intact_if_rows_cannot_be_paired() {

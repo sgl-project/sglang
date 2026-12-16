@@ -566,10 +566,13 @@ a single prompt that has none, and `--override-sampling-params` defaults. Under
 batch or `n > 1` request leaves the prefill rank to the engine, which gives item
 `i` the bootstrap room `room + i`.
 
-Under PD, a buffered request with `return_logprob: true` waits for prefill as
-well, and its response carries prefill's `meta_info.input_token_logprobs` ahead
-of decode's, since only prefill computed the prompt. A streamed, batch, or
-`n > 1` request returns decode's logprobs alone.
+Under PD, a buffered single-prompt, single-sample request with
+`return_logprob: true` waits for prefill. The router prepends prefill's
+`meta_info.input_token_logprobs` to decode's and takes `input_top_logprobs`
+and `input_token_ids_logprobs` from prefill when present. Prompt top-k scores
+keep their nested, flat, or base64 layout and any candidate weights. Output
+logprobs come from decode. A streamed, batch, or `n > 1` request returns
+decode's logprobs alone.
 
 For a buffered PD request with `return_routed_experts: true`, the router
 returns the prompt's expert IDs from prefill and the generated-token IDs from
