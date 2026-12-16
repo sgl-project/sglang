@@ -962,6 +962,7 @@ class TestDSV4PoolHelpers(CustomTestCase):
     def test_dsv4_kv_pool_get_kv_layer_ids(self):
         pool = object.__new__(DSV4NPUTokenToKVPool)
         pool.c4_kv_pool = None
+        pool.kv_pools = {}
         self.assertEqual(pool.get_kv_layer_ids(), [])
 
         pool.c4_kv_pool = SimpleNamespace(kv_buffer=["b0", "b1"])

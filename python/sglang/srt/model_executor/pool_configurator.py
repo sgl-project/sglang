@@ -82,9 +82,9 @@ from sglang.srt.utils.common import ceil_align, ceil_div
 from sglang.srt.utils.device import is_float4_e2m1fn_x2, is_hip, is_npu
 
 _is_hip = is_hip()
+_is_npu = is_npu()
 
 _NO_LOCAL_TOKEN_LIMIT = 1 << 62
-_is_npu = is_npu()
 
 
 @dataclass
@@ -2049,11 +2049,11 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         if self.requested_max_running_requests_per_worker is not None:
             return self.requested_max_running_requests_per_worker
 
-        if self.bytes_per_full_token == 0:
-            # A fixed-only stage has no local token bound. Use the same upper
-            # bound on concurrency as the estimate below.
-            return 4096
-        full_token = int(available_bytes / self.bytes_per_full_token)
+        full_token = (
+            int(available_bytes / self.bytes_per_full_token)
+            if self.bytes_per_full_token
+            else _NO_LOCAL_TOKEN_LIMIT
+        )
         estimated = int(full_token / self.context_len * 512)
         estimated = max(min(estimated, 4096), 2048)
         return min(estimated, full_token // 2)

@@ -1294,6 +1294,7 @@ class TestDSV4LowRatioBudget(CustomTestCase):
         if stage is not None:
             mr.layer_info.start_layer, mr.layer_info.end_layer = stage
             mr.pp_size = 2
+            mr.pp_group.is_last_rank = stage[1] == len(ratios)
         module = "sglang.srt.mem_cache.deepseek_v4_memory_pool"
         with (
             patch.object(pool_configurator, "_is_npu", npu),
@@ -1404,6 +1405,62 @@ class TestDSV4LowRatioBudget(CustomTestCase):
             # Three target + three draft SWA pages; C1/C2 exist only on target.
             expected = (6 * 128 + 128 + 64) * 1024 + (256 + 128) * 256
             self.assertEqual(planner._get_low_ratio_kv_padding_bytes(256), expected)
+
+    def test_npu_dspark_only_prices_draft_on_last_stage(self):
+        for arch35 in (False, True):
+            with (
+                self.subTest(arch35=arch35),
+                patch(
+                    "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                    return_value=arch35,
+                ),
+                self._planner(
+                    "v41",
+                    None,
+                    128,
+                    128,
+                    [1, 1],
+                    [0, 1],
+                    (0, 1),
+                    npu=True,
+                    draft_stages=3,
+                ) as first,
+                self._planner(
+                    "v41",
+                    None,
+                    128,
+                    128,
+                    [1, 1],
+                    [0, 1],
+                    (1, 2),
+                    npu=True,
+                    draft_stages=3,
+                ) as last,
+            ):
+                self.assertEqual(first._spec_infl, 1.0)
+                self.assertEqual(first.num_swa_layers, 1)
+                self.assertGreater(last.bytes_per_swa_token, first.bytes_per_swa_token)
+
+    def test_npu_fixed_only_stage_checks_reserved_pages_before_pp_sync(self):
+        with (
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=False,
+            ),
+            self._planner(
+                "v41", None, 128, 128, [0, 1], [1], (0, 1), npu=True
+            ) as planner,
+        ):
+            planner.swa_cap_tokens = 128
+            planner.requested_max_running_requests_per_worker = None
+            self.assertEqual(planner.bytes_per_full_token, 0)
+            # One BF16 SWA page and one reserved page. A peer limits full tokens.
+            budget = 2 * 128 * 1024
+            with self.assertRaisesRegex(RuntimeError, "fixed pools"):
+                planner.calculate_pool_sizes(budget - 1, 128)
+            config = planner.calculate_pool_sizes(budget, 128)
+            self.assertEqual(config.swa_max_total_num_tokens, 128)
+            self.assertGreater(config.full_max_total_num_tokens, 128)
 
     def test_npu_v4_budget_uses_bf16_kv_rows(self):
         npu_utils = "sglang.srt.hardware_backend.npu.utils"

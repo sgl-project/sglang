@@ -710,9 +710,8 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 item_lens.append(buf[0].nbytes)
 
         # V4.1 has no C4 pool: its main component is the per-ratio compressed
-        # KV + index K + index scale. Both PD peers walk the V4.1 low ratios
-        # against the same compression config, so entries pair up positionally;
-        # pools without such layers contribute nothing.
+        # KV + index K + index scale. Keep get_kv_layer_ids in the same
+        # order so a PP stage can pair its entries with a full decode peer.
         for ratio in NPUDSV4KVLayout.COMPRESSED_RATIOS:
             kv_pool = self.kv_pools.get(ratio)
             if kv_pool is None:
@@ -788,9 +787,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
                 continue
             layers = self.sources_by_ratio[ratio]
             indexer = self._indexer_pool(ratio)
-            ids.extend(
-                layer for _, layer in zip(pool.kv_buffer, layers, strict=True)
-            )
+            ids.extend(layer for _, layer in zip(pool.kv_buffer, layers, strict=True))
             for buffers in (indexer.index_k_buffer, indexer.index_scale_buffer):
                 ids.extend(
                     layer

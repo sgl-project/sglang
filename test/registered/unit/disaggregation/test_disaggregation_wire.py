@@ -690,7 +690,9 @@ class TestDisaggregationWire(unittest.TestCase):
             self.assertIn("requires a layer ID", manager._kv_layout_mismatch(info))
             info.dst_kv_layer_ids = [0, 1, 0, 1]
             info.dst_kv_item_lens = []
-            self.assertIn("item length for each entry", manager._kv_layout_mismatch(info))
+            self.assertIn(
+                "item length for each entry", manager._kv_layout_mismatch(info)
+            )
 
             manager.kv_args.kv_data_ptrs = []
             manager.kv_args.kv_item_lens = []

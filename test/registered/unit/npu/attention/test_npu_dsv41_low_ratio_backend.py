@@ -81,24 +81,21 @@ class _Ds41Stub(ModuleType):
 DS41 = _Ds41Stub()
 # Keep the real resolver for routing tests; other tests use CPU metadata stubs.
 _real_ds41_ops = dsv4_backend._ds41_ops
-dsv4_backend._ds41_ops = lambda: DS41
 
 
 def setUpModule():
-    # This suite describes the arch35 packed path. A3 has separate BF16
-    # contract tests; do not let the host running this suite select its ABI.
-    global _arch_patches
-    _arch_patches = [
-        patch.object(module, "is_npu_arch35", return_value=True)
-        for module in (dsv4_backend, dsv4_memory_pool)
-    ]
-    for arch_patch in _arch_patches:
-        arch_patch.start()
+    # Only this module exercises the packed A5 ABI. Restore the original
+    # operators and architecture probes before collecting other NPU tests.
+    unittest.enterModuleContext(patch.object(dsv4_backend, "_ds41_ops", lambda: DS41))
+    for module in (dsv4_backend, dsv4_memory_pool):
+        unittest.enterModuleContext(
+            patch.object(module, "is_npu_arch35", return_value=True)
+        )
 
 
 def tearDownModule():
-    for arch_patch in reversed(_arch_patches):
-        arch_patch.stop()
+    # pytest runs the module hooks without unittest's cleanup phase.
+    unittest.doModuleCleanups()
 
 
 def _low_ratio_backend(*, ratios=(1, 2), window=128):
@@ -110,7 +107,6 @@ def _low_ratio_backend(*, ratios=(1, 2), window=128):
     backend._dsv4_has_low_ratio = any(
         r in (1, 2) for r in backend._dsv4_compress_ratios
     )
-    # Non-PP layout: every layer of this stub model is on the stage.
     backend._dsv4_sliding_window_size = window
     backend._dsv4_q_head_num = 64
     backend._dsv4_head_dim = 512
@@ -2123,6 +2119,7 @@ class TestKernelMetadataBuilders(CustomTestCase):
             # The capture path sets this before the builder; the builder probes the
             # variable-size dispatch tables with it.
             actual_seq_lengths_q_pa=torch.arange(3, dtype=torch.int32),
+            actual_seq_lengths_kv=torch.ones(2, dtype=torch.int32),
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=2, cols=2)

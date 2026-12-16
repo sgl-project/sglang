@@ -59,7 +59,9 @@ def validate_dsv41_pp_partition(
     for rank in range(pp_size):
         start, end = get_pp_indices(num_hidden_layers, rank, pp_size)
         if start >= end:
-            raise ValueError(f"PP stage {rank} has an empty layer range [{start}, {end})")
+            raise ValueError(
+                f"PP stage {rank} has an empty layer range [{start}, {end})"
+            )
         ranges.append((start, end))
 
     ratios = list(hf_config.compress_ratios or ())
@@ -87,7 +89,7 @@ def validate_dsv41_pp_partition(
     check_sources("index_source_layer_ids", "index source")
 
     candidate = int(hf_config.candidate_source_layer_id)
-    if 0 <= candidate < ranges[-1][0]:
+    if hf_config.candidate_topk_blocks > 0 and 0 <= candidate < ranges[-1][0]:
         raise ValueError(
             f"Candidate source layer {candidate} must be on the last PP stage"
         )

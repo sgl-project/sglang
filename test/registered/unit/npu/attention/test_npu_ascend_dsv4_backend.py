@@ -282,7 +282,6 @@ class TestC4StateTransferLayout(CustomTestCase):
     def _pool(stage_layers, c4_layers, c128_layers=(), ring_size=8):
         pool = DSV4NPUTokenToKVPool.__new__(DSV4NPUTokenToKVPool)
         pool.stage_layer_ids = tuple(stage_layers)
-        pool.compression_ratios = [0, 0, 4, 128, 4]
         pool.sources_by_ratio = {4: list(c4_layers), 128: list(c128_layers)}
         pool.swa_kv_pool = SimpleNamespace(
             kv_buffer=[
@@ -295,6 +294,10 @@ class TestC4StateTransferLayout(CustomTestCase):
             ]
         )
         total_layers = max(stage_layers, default=-1) + 1
+        pool.compression_ratios = [
+            4 if i in c4_layers else 128 if i in c128_layers else 0
+            for i in range(total_layers)
+        ]
         pool.compress_state_pools = [None] * total_layers
         pool.indexer_compress_state_pools = [None] * total_layers
         for layer_id in c4_layers:
@@ -352,7 +355,8 @@ class TestC4StateTransferLayout(CustomTestCase):
         self.assertEqual(ptrs, [b.data_ptr() for b in buffers])
         self.assertEqual(lens, [b.nbytes for b in buffers])
         self.assertEqual(items, expected_items)
-        expected_ids = [2, 3, 4, 2, 4, 2, 4]
+        # SWA, C4 KV and indexer occupy distinct bands of five layer IDs.
+        expected_ids = [2, 3, 4, 7, 9, 12, 14]
         self.assertEqual(pool.get_swa_state_layer_ids(), expected_ids)
 
         with patch("sglang.srt.mem_cache.static_kv_storage.is_npu", return_value=True):
@@ -806,7 +810,6 @@ class TestSparseAttentionMetadata(CustomTestCase):
             backend._dsv4_head_dim = 512
             backend._dsv4_has_c4 = False
             backend._dsv4_has_c128 = False
-            backend._is_dspark_draft_worker = False
 
             forward_batch = SimpleNamespace(
                 spec_info=SimpleNamespace(draft_token_num=2),

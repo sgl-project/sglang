@@ -1080,7 +1080,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 or len(args.kv_item_lens) != n_src
                 or len(info.dst_kv_item_lens or ()) != n_dst
             ):
-                return "PP KV transfer requires a layer ID and item length for each entry"
+                return (
+                    "PP KV transfer requires a layer ID and item length for each entry"
+                )
         elif not args.kv_item_lens or not info.dst_kv_item_lens:
             return None
 

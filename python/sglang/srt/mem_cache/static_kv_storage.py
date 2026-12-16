@@ -1155,8 +1155,12 @@ def _static_state_entries(
                     )
             if hasattr(token_to_kv_pool, "get_request_state_buf_infos"):
                 ptrs, lens, items = token_to_kv_pool.get_request_state_buf_infos()
-                if ptrs or getattr(token_to_kv_pool, "register_empty_request_state", False):
-                    get_ids = getattr(token_to_kv_pool, "get_request_state_layer_ids", None)
+                if ptrs or getattr(
+                    token_to_kv_pool, "register_empty_request_state", False
+                ):
+                    get_ids = getattr(
+                        token_to_kv_pool, "get_request_state_layer_ids", None
+                    )
                     add(
                         StateType.DSV4_REQUEST_STATE,
                         ptrs,
