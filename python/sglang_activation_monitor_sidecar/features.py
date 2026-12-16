@@ -8,7 +8,7 @@ import torch
 import torch.nn.functional as F
 from sglang_activation_monitor_core.linear import LinearProjection
 from sglang_activation_monitor_core.mlp import mlp_scores_into
-from sglang_activation_monitor_core.projection import projected_chunks
+from sglang_activation_monitor_core.projection import TORCH_DTYPES, projected_chunks
 from sglang_activation_monitor_core.schemas import RMSNormalization
 from sglang_activation_monitor_sidecar.checkpoint import (
     LoadedCheckpoint,
@@ -40,7 +40,7 @@ class FeatureProjector:
             self.dtype = torch.float32
             self.output_width = len(config.outputs)
             return
-        compute_dtype = getattr(torch, config.compute_dtype)
+        compute_dtype = TORCH_DTYPES[config.compute_dtype]
         prefix = "" if config.architecture == "covariance" else "feature."
         self.weight = weights[prefix + "weight"].to(self.device, compute_dtype)
         self.device = self.weight.device
