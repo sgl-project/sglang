@@ -6,16 +6,14 @@ import hashlib
 import json
 import logging
 import mmap
-import re
 import time
 import uuid
-from pathlib import Path
 
 import torch.distributed as dist
 
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
-from sglang.srt.runtime_context import get_model, get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_spec
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +29,8 @@ class PiecePutPages:
             backend.mem_pool_host,
             backend.config,
         )
+        if not cfg.model_fingerprint:
+            raise ValueError("unknown model identity")
         if (
             options.standalone_storage
             or options.enable_ssd_offload
@@ -77,7 +77,8 @@ class PiecePutPages:
         self.total_bytes = cfg.tp_size * self.rank_bytes
         self.offset = cfg.tp_rank * self.rank_bytes
         layout = (
-            _model_identity(cfg.model_revision, backend.registered_pools),
+            cfg.model_fingerprint,
+            _recurrent_layout(backend.registered_pools),
             backend.config_prefix,
             cfg.tp_size,
             pool.layout,
@@ -88,7 +89,7 @@ class PiecePutPages:
             pool.head_dim,
         )
         digest = hashlib.sha256(json.dumps(layout).encode()).hexdigest()
-        self.prefix = f"sglang-piece-v1:{digest}:"
+        self.prefix = f"sglang-piece-v2:{digest}:"
         self.epoch = uuid.uuid4().hex if cfg.tp_rank == 0 else None
 
     def keys(self, hashes):
@@ -165,31 +166,18 @@ class PiecePutPages:
         return ok, sum(ok), elapsed
 
 
-def _model_identity(revision, pools):
+def _recurrent_layout(pools):
     if set(pools) - {PoolName.MAMBA}:
         raise ValueError("unverified auxiliary cache format")
-    if not revision:
-        model = get_model()
-        revision = model.revision
-        path = Path(model.model_path)
-        if (
-            path.parent.name == "snapshots"
-            and re.fullmatch(r"[0-9a-f]{40}", path.name)
-            and (path / "config.json").is_file()
-        ):
-            revision = path.name
-    if not revision or not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("unknown model revision")
     state = pools.get(PoolName.MAMBA)
-    layout = None
-    if state is not None:
-        info = state.buffer_info
-        layout = (
-            state.layout,
-            state.num_mamba_layers,
-            [(str(t.dtype), list(t.shape[2:])) for t in (info.temporal, *info.conv)],
-        )
-    return json.dumps(["auto-tp-v1", revision, layout], separators=(",", ":"))
+    if state is None:
+        return None
+    info = state.buffer_info
+    return (
+        state.layout,
+        state.num_mamba_layers,
+        [(str(t.dtype), list(t.shape[2:])) for t in (info.temporal, *info.conv)],
+    )
 
 
 def _agree(value, group):

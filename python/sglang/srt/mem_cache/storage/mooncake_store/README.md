@@ -129,10 +129,10 @@ registered-memory probe confirms range writes and reads on the actual Store.
 The C++ Python bindings from [Mooncake #5806](https://github.com/kvcache-ai/Mooncake/pull/5806)
 provide `PieceTarget` and `batch_piece_put` for writes. A zero result acknowledges
 that rank's range. The page becomes readable after all ranges have been committed.
-The backend uses the revision recorded by the loaded model, a Hugging Face
-snapshot directory, or the standard `--revision` commit. Compatible instances
-can restore their own ranges after a restart.
-The format includes the model, revision, KV representation, page layout and TP width.
+The backend fingerprints the checkpoint and resolved model configuration at
+cache setup. Changing RoPE, attention windows, normalization, compute dtype,
+quantization or external KV scales isolates the new pages. Compatible instances
+can reuse pages across restarts. The v2 keys do not read older PiecePut pages.
 
 With matching, equal-width K/V in `page_first` or `page_first_direct`, all
 attention TP ranks must write the same logical pages. Each attention TP group

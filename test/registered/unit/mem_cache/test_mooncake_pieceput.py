@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageExtraInfo,
     HiCacheStorageFailureInjector,
     PoolName,
+    model_fingerprint,
 )
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
@@ -81,7 +82,7 @@ class TestMooncakePiecePut(CustomTestCase):
             enable_storage_metrics=True,
             is_page_first_layout=True,
             model_name="model",
-            model_revision="a" * 40,
+            model_fingerprint="a" * 64,
             extra_config=dict(
                 master_server_address="localhost:50051",
                 protocol="tcp",
@@ -172,25 +173,20 @@ class TestMooncakePiecePut(CustomTestCase):
         self.probe.assert_not_called()
 
     def test_model_and_recurrent_state_isolation(self):
-        def identity(dtype, revision="a" * 40):
+        def layout(dtype):
             info = SimpleNamespace(temporal=torch.empty(1, 1, 2, dtype=dtype), conv=[])
             state = SimpleNamespace(
                 layout="page_first", num_mamba_layers=1, buffer_info=info
             )
-            return pieceput._model_identity(revision, {PoolName.MAMBA: state})
+            return pieceput._recurrent_layout({PoolName.MAMBA: state})
 
-        self.assertNotEqual(identity(torch.float32), identity(torch.bfloat16))
-        self.assertNotEqual(identity(torch.float32), identity(torch.float32, "b" * 40))
+        self.assertNotEqual(layout(torch.float32), layout(torch.bfloat16))
         with self.assertRaises(ValueError):
-            pieceput._model_identity("a" * 40, {PoolName.DRAFT: object()})
-        with patch.object(
-            pieceput,
-            "get_model",
-            return_value=SimpleNamespace(model_path="/model", revision="main"),
-        ):
-            self.cfg.model_revision = None
-            self.backend.on_host_pools_registered()
-            self.assertIsNone(self.backend.pieceput)
+            pieceput._recurrent_layout({PoolName.DRAFT: object()})
+        self.cfg.model_fingerprint = None
+        self.backend.on_host_pools_registered()
+        self.assertIsNone(self.backend.pieceput)
+        self.probe.assert_not_called()
 
     def test_tp_layout_and_write_round(self):
         for width in (2, 4, 8):
@@ -242,28 +238,83 @@ class TestMooncakePiecePut(CustomTestCase):
                 self.assertEqual([c.args[2].backup_id for c in calls], [seq, seq])
                 cc.page_set_func.reset_mock()
 
-    def test_snapshot_path_and_sidecars_follow_model_identity(self):
+    def test_effective_config_isolates_pages_and_sidecars(self):
+        from transformers import PretrainedConfig
+
+        text = PretrainedConfig(rms_norm_eps=1e-6)
+        text.rope_parameters = {"rope_type": "default", "rope_theta": 10000.0}
+        model = SimpleNamespace(
+            hf_config=PretrainedConfig(text_config=text),
+            model_path="org/model",
+            revision="a" * 40,
+            dtype=torch.bfloat16,
+            quantization=None,
+            sliding_window_size=None,
+        )
+
+        def keys():
+            self.cfg.model_fingerprint = model_fingerprint(model)
+            self.backend.on_host_pools_registered()
+            self.assertIsNotNone(self.backend.pieceput)
+            return self.backend._tag_keys(["p", "p_0_temporal"])
+
+        original = keys()
+        self.assertTrue(original[1].startswith(original[0] + "_"))
+        text.rope_parameters = dict(reversed(list(text.rope_parameters.items())))
+        text._name_or_path = "/other/worker"
+        self.assertEqual(keys(), original)
+        for owner, name, value in (
+            (
+                text,
+                "rope_parameters",
+                {"rope_type": "default", "rope_theta": 1000000.0},
+            ),
+            (text, "rms_norm_eps", 1e-5),
+            (model, "revision", "b" * 40),
+            (model, "dtype", torch.float16),
+            (model, "quantization", "fp8"),
+            (model, "sliding_window_size", 4096),
+        ):
+            with self.subTest(name=name), patch.object(owner, name, value):
+                self.assertTrue(set(original).isdisjoint(keys()))
+
+    def test_snapshot_identity_and_external_scales(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
-        with TemporaryDirectory() as root:
-            snapshot = Path(root) / "snapshots" / ("a" * 40)
-            snapshot.mkdir(parents=True)
-            (snapshot / "config.json").touch()
-            model = SimpleNamespace(model_path=str(snapshot), revision="main")
-            with patch.object(pieceput, "get_model", return_value=model):
-                self.assertEqual(
-                    pieceput._model_identity(None, {}),
-                    pieceput._model_identity("a" * 40, {}),
-                )
-        self.backend.on_host_pools_registered()
-        old = self.backend._tag_keys(["p", "p_0_temporal"])
-        self.assertTrue(old[1].startswith(old[0] + "_"))
-        self.cfg.model_revision = "b" * 40
-        self.backend.on_host_pools_registered()
-        self.assertTrue(
-            set(old).isdisjoint(self.backend._tag_keys(["p", "p_0_temporal"]))
+        from transformers import PretrainedConfig
+
+        model = SimpleNamespace(
+            hf_config=PretrainedConfig(),
+            model_path="org/model",
+            revision="main",
+            dtype=torch.bfloat16,
+            quantization=None,
+            sliding_window_size=None,
         )
+        self.assertIsNone(model_fingerprint(model))
+        with TemporaryDirectory() as root:
+            path = Path(root) / "snapshots" / ("a" * 40)
+            path.mkdir(parents=True)
+            (path / "config.json").touch()
+            model.model_path = str(path)
+            snapshot = model_fingerprint(model)
+            self.assertIsNotNone(snapshot)
+            model.model_path = "org/model"
+            model.hf_config._commit_hash = "a" * 40
+            self.assertEqual(model_fingerprint(model), snapshot)
+            scales = path / "scales.json"
+            scales.write_text('{"k":1,"v":2}')
+            original = model_fingerprint(model, kv_scale_path=scales)
+            self.assertIsNotNone(original)
+            scales.write_text('{"v":2, "k":1}')
+            self.assertEqual(original, model_fingerprint(model, kv_scale_path=scales))
+            scales.write_text('{"k":3,"v":2}')
+            self.assertNotEqual(
+                original, model_fingerprint(model, kv_scale_path=scales)
+            )
+            scales.unlink()
+            self.assertIsNone(model_fingerprint(model, kv_scale_path=scales))
 
     def test_scattered_read_checks_both_ranges(self):
         self.backend.on_host_pools_registered()

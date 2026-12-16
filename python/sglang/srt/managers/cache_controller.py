@@ -399,10 +399,10 @@ class HiCacheController:
         enable_storage_metrics: bool = False,
         host_memory_mode: str = "cache",
         kv_storage: Optional[KVStorage] = None,
-        loaded_model_revision: Optional[str] = None,
+        model_fingerprint: Optional[str] = None,
     ):
         self.tp_group = tp_group
-        self.loaded_model_revision = loaded_model_revision
+        self.model_fingerprint = model_fingerprint
         self.host_memory_mode = host_memory_mode
         # A unified pool's storage: copies are recorded on it, so a page move
         # waits for the copies that touch its pages.
@@ -1081,7 +1081,7 @@ class HiCacheController:
             logical_page_size=self.page_size if dcp_size > 1 else None,
             kv_sharded_store=kv_sharded_store,
             storage_writer_override=storage_writer_override,
-            model_revision=getattr(self, "loaded_model_revision", None),
+            model_fingerprint=getattr(self, "model_fingerprint", None),
         )
 
     def _build_unified_plan(
