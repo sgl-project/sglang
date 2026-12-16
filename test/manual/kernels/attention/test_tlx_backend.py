@@ -2,6 +2,7 @@
 
 import inspect
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -189,6 +190,29 @@ class TestTlxBackend(CustomTestCase):
         self.assert_accuracy(output, reference)
         self.assertFalse(backend._tlx_fallback_reasons)
         self.assertTrue(any(key[0] == "decode" for key in backend._tlx_dispatched))
+
+    def test_fp8_decode_fallback_quantizes_queries_for_aiter(self):
+        backend, batch, layer, args, _ = self.case((1, 1), (71, 2051))
+        batch.forward_mode = ForwardMode.DECODE
+        sinks = torch.zeros(args["q"].shape[1], device="cuda", dtype=torch.float32)
+        expected_q, expected_descale = backend._quantize_q_fp8(args["q"])
+
+        with patch(
+            "sglang.srt.layers.attention.aiter_backend.unified_attention"
+        ) as aiter_attention:
+            backend.forward_decode(
+                args["q"], None, None, layer, batch, save_kv_cache=False, sinks=sinks
+            )
+
+        aiter_attention.assert_called_once()
+        kwargs = aiter_attention.call_args.kwargs
+        self.assertIs(kwargs["sinks"], sinks)
+        self.assertEqual(kwargs["q"].dtype, expected_q.dtype)
+        self.assertIs(kwargs["q_descale"], expected_descale)
+        torch.testing.assert_close(
+            kwargs["q"].view(torch.uint8), expected_q.view(torch.uint8)
+        )
+        self.assertTrue(backend._tlx_fallback_reasons)
 
     def test_verify_graph_replay_updates_lengths_and_pages(self):
         backend, batch, layer, args, _ = self.case((8, 8), (71, 2051), 31)

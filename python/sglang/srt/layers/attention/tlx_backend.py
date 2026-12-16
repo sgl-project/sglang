@@ -101,7 +101,9 @@ class TlxAttnBackend(AiterAttnBackend):
     ) -> bool:
         return self._phase(forward_mode, max_seqlen_q, window_left) in self._tlx_phases
 
-    def _run_unified_attention(self, *, forward_mode: ForwardMode, **kwargs):
+    def _run_unified_attention(
+        self, *, forward_mode: ForwardMode, quantize_q_for_aiter: bool = False, **kwargs
+    ):
         phase = self._phase(
             forward_mode, kwargs["max_seqlen_q"], kwargs["window_size"][0]
         )
@@ -109,7 +111,11 @@ class TlxAttnBackend(AiterAttnBackend):
             if phase not in self._tlx_routed_phases:
                 logger.info("uTLX attention routes %s to AITER", phase)
                 self._tlx_routed_phases.add(phase)
-            return super()._run_unified_attention(forward_mode=forward_mode, **kwargs)
+            return super()._run_unified_attention(
+                forward_mode=forward_mode,
+                quantize_q_for_aiter=quantize_q_for_aiter,
+                **kwargs,
+            )
         # AITER-only tuning arguments have no uTLX equivalent; keep AITER for them.
         # Equal query lengths are an optimization hint, with no effect on the mask.
         tlx_args = {
@@ -128,7 +134,11 @@ class TlxAttnBackend(AiterAttnBackend):
         if reason not in self._tlx_fallback_reasons:
             logger.warning("uTLX attention falls back to AITER: %s", reason)
             self._tlx_fallback_reasons.add(reason)
-        return super()._run_unified_attention(forward_mode=forward_mode, **kwargs)
+        return super()._run_unified_attention(
+            forward_mode=forward_mode,
+            quantize_q_for_aiter=quantize_q_for_aiter,
+            **kwargs,
+        )
 
     @staticmethod
     def _phase(forward_mode: ForwardMode, max_seqlen_q: int, window_left: int) -> str:

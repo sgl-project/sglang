@@ -2673,13 +2673,13 @@ class TestAiterWorkspaceMemFraction(CustomTestCase):
     """Long-context aiter models keep 15% of the static fraction for workspace;
     tlx extends the aiter backend and needs the same reservation."""
 
-    def _resolved_mem_fraction(self, attention_backend, context_len, honor_explicit):
+    def _resolved_mem_fraction(self, context_len, honor_explicit, **backends):
         args = ServerArgs(
             model_path="dummy",
             device="cpu",
-            attention_backend=attention_backend,
             mem_fraction_static=0.88,
             cuda_graph_config=CudaGraphConfig(),
+            **backends,
         )
         args._raw_input = {"mem_fraction_static": args.mem_fraction_static}
         args._model_config = MagicMock(context_len=context_len)
@@ -2698,20 +2698,25 @@ class TestAiterWorkspaceMemFraction(CustomTestCase):
 
     @override_platform(is_hip=True)
     def test_aiter_and_tlx_reserve_workspace(self):
-        for backend in ("aiter", "tlx"):
+        for backends in (
+            {"attention_backend": "aiter"},
+            {"attention_backend": "tlx"},
+            {"attention_backend": "triton", "prefill_attention_backend": "tlx"},
+            {"attention_backend": "triton", "decode_attention_backend": "tlx"},
+        ):
             for context_len, honor_explicit, expected in (
                 (32768, False, 0.88 * 0.85),
                 (32768, True, 0.88),
                 (8192, False, 0.88),
             ):
                 with self.subTest(
-                    backend=backend,
                     context_len=context_len,
                     honor_explicit=honor_explicit,
+                    **backends,
                 ):
                     self.assertAlmostEqual(
                         self._resolved_mem_fraction(
-                            backend, context_len, honor_explicit
+                            context_len, honor_explicit, **backends
                         ),
                         expected,
                     )

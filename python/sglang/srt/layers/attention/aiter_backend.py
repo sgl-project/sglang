@@ -2045,8 +2045,12 @@ class AiterAttnBackend(AttentionBackend):
     ) -> bool:
         return False
 
-    def _run_unified_attention(self, *, forward_mode: ForwardMode, **kwargs):
+    def _run_unified_attention(
+        self, *, forward_mode: ForwardMode, quantize_q_for_aiter: bool = False, **kwargs
+    ):
         """Kernel dispatch seam; metadata and cache ownership stay in this backend."""
+        if quantize_q_for_aiter:
+            kwargs["q"], kwargs["q_descale"] = self._quantize_q_fp8(kwargs["q"])
         return unified_attention(**kwargs)
 
     def _forward_extend_unified(
@@ -6246,12 +6250,9 @@ class AiterAttnBackend(AttentionBackend):
                         v_descale,
                     )
                     return o
-                q_descale = None
-                if self.kv_cache_dtype == fp8_dtype and not prefer_override:
-                    q, q_descale = self._quantize_q_fp8(q)
-
                 self._run_unified_attention(
                     forward_mode=forward_batch.forward_mode,
+                    quantize_q_for_aiter=self.kv_cache_dtype == fp8_dtype,
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k=k_cache.view(
                         -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
@@ -6269,7 +6270,7 @@ class AiterAttnBackend(AttentionBackend):
                     window_size=window_size,
                     block_table=page_table,
                     softcap=layer.logit_cap,
-                    q_descale=q_descale,
+                    q_descale=None,
                     k_descale=k_descale,
                     v_descale=v_descale,
                     sinks=sinks,

@@ -9,6 +9,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.arg_utils import with_fallback
 from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
     model_config_of,
     resolved_view,
     resolving_view,
@@ -361,8 +362,15 @@ def handle_mem_fraction_static(server_args: Any):
 
     # TLX inherits AITER's long-context attention workspace reservation.
     model_config = model_config_of(server_args)
-    attention_backend = resolved_view(server_args).attention_backend
-    if attention_backend in ("aiter", "tlx") and model_config.context_len > 8192:
+    view = resolved_view(server_args)
+    if "tlx" in attention_backends_of(view):
+        attention_backend = "tlx"
+    elif view.attention_backend == "aiter":
+        attention_backend = "aiter"
+    else:
+        return
+
+    if model_config.context_len > 8192:
         if (
             caller_supplied(server_args, "mem_fraction_static")
             and envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get()
