@@ -26,40 +26,6 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 
 
-def get_hunyuan_vl_mrope_positions(
-    num_tokens: int,
-    image_spans: list[tuple[int, int]],
-    image_grid_thw: list[list[int]],
-    spatial_merge_size: int,
-) -> torch.Tensor:
-    """[width, height, image index] rows; tokens off an image grid keep their index.
-
-    `image_spans` are the inclusive placeholder spans, in prompt order.
-    """
-    positions = torch.arange(num_tokens).repeat(3, 1)
-    if len(image_spans) != len(image_grid_thw):
-        raise ValueError(
-            f"HunYuanVL prompt has {len(image_spans)} image placeholder span(s) "
-            f"for {len(image_grid_thw)} image grid(s)"
-        )
-    for image_index, (span, grid) in enumerate(zip(image_spans, image_grid_thw)):
-        start, end = span
-        rows = grid[1] // spatial_merge_size
-        # Each grid row ends with a newline embedding.
-        cols = grid[2] // spatial_merge_size + 1
-        if end - start + 1 != rows * cols + 2:
-            raise ValueError(
-                f"HunYuanVL image placeholder span of {end - start + 1} tokens does "
-                f"not match its {rows}x{cols} grid"
-            )
-        # The span opens with the image-begin embedding and closes with image-end.
-        grid_slice = slice(start + 1, end)
-        positions[0, grid_slice] = torch.arange(cols).repeat(rows)
-        positions[1, grid_slice] = torch.arange(rows).repeat_interleave(cols)
-        positions[2, grid_slice] = image_index
-    return positions
-
-
 def _image_spans_and_grids(
     mm_items: List[MultimodalDataItem],
 ) -> tuple[list[tuple[int, int]], list[list[int]]]:
@@ -84,6 +50,36 @@ def _image_spans_and_grids(
     )
 
 
+def get_hunyuan_vl_mrope_positions(
+    num_tokens: int,
+    mm_items: List[MultimodalDataItem],
+    spatial_merge_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """[width, height, image index] rows and the decode delta.
+
+    Tokens off an image grid keep their index.
+    """
+    image_spans, image_grid_thw = _image_spans_and_grids(mm_items)
+    positions = torch.arange(num_tokens).repeat(3, 1)
+    for image_index, (span, grid) in enumerate(zip(image_spans, image_grid_thw)):
+        start, end = span
+        rows = grid[1] // spatial_merge_size
+        # Each grid row ends with a newline embedding.
+        cols = grid[2] // spatial_merge_size + 1
+        if end - start + 1 != rows * cols + 2:
+            raise ValueError(
+                f"HunYuanVL image placeholder span of {end - start + 1} tokens does "
+                f"not match its {rows}x{cols} grid"
+            )
+        # The span opens with the image-begin embedding and closes with image-end.
+        grid_slice = slice(start + 1, end)
+        positions[0, grid_slice] = torch.arange(cols).repeat(rows)
+        positions[1, grid_slice] = torch.arange(rows).repeat_interleave(cols)
+        positions[2, grid_slice] = image_index
+    # Generated tokens continue from the prompt length on every row.
+    return positions, torch.zeros((1, 1), dtype=torch.long)
+
+
 class HunYuanVLMultimodalProcessor(BaseMultimodalProcessor):
     models = [HunYuanVLForConditionalGeneration]
 
@@ -99,15 +95,11 @@ class HunYuanVLMultimodalProcessor(BaseMultimodalProcessor):
         ).build(_processor)
 
     def compute_mrope_positions(self, input_ids, mm_items):
-        image_spans, image_grid_thw = _image_spans_and_grids(mm_items)
-        mrope_positions = get_hunyuan_vl_mrope_positions(
+        return get_hunyuan_vl_mrope_positions(
             num_tokens=len(input_ids),
-            image_spans=image_spans,
-            image_grid_thw=image_grid_thw,
+            mm_items=mm_items,
             spatial_merge_size=self.hf_config.vision_config.spatial_merge_size,
         )
-        # Generated tokens continue from the prompt length on every row.
-        return mrope_positions, torch.zeros((1, 1), dtype=torch.long)
 
     async def process_mm_data_async(
         self,

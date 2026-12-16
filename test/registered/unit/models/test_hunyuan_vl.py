@@ -10,6 +10,9 @@ import torch.nn.functional as F
 from safetensors.torch import load_file
 from transformers import HunYuanVLConfig
 from transformers import HunYuanVLForConditionalGeneration as ReferenceModel
+from transformers.models.hunyuan_vl.modeling_hunyuan_vl import (
+    HunYuanVLRotaryEmbedding as ReferenceRotary,
+)
 
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import base as rope_base
@@ -17,7 +20,7 @@ from sglang.srt.layers.rotary_embedding import factory
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.models import hunyuan, hunyuan_vl
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors.hunyuan_vl import HunYuanVLMultimodalProcessor
+from sglang.srt.multimodal.processors.hunyuan_vl import get_hunyuan_vl_mrope_positions
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -107,9 +110,18 @@ def _image_item(spans, grids) -> MultimodalDataItem:
 
 
 def _mrope_positions(num_tokens: int, mm_items: list[MultimodalDataItem]):
-    processor = object.__new__(HunYuanVLMultimodalProcessor)
-    processor.hf_config = _tiny_config()
-    return processor.compute_mrope_positions([0] * num_tokens, mm_items)
+    return get_hunyuan_vl_mrope_positions(
+        num_tokens=num_tokens,
+        mm_items=mm_items,
+        spatial_merge_size=_tiny_config().vision_config.spatial_merge_size,
+    )
+
+
+def _paired_recomposition(self, freq: torch.Tensor) -> torch.Tensor:
+    # Tencent's XD-RoPE layout: both halves of a rotation pair read one row.
+    axes = len(self.mrope_section)
+    chunks = torch.cat((freq, freq), dim=-1).split(list(self.mrope_section) * 2, dim=-1)
+    return torch.cat([chunk[i % axes] for i, chunk in enumerate(chunks)], dim=-1)
 
 
 def _dense_causal_attention(self, q, k, v, forward_batch, **kwargs):
@@ -168,13 +180,17 @@ def test_logits_match_transformers(reference, runtime):
     is_image = input_ids == IMAGE
     torch.manual_seed(1)
     pixel_values = torch.randn(sum(h * w for _, h, w in GRIDS), 3 * PATCH * PATCH)
-    expected = reference_model(
-        input_ids=input_ids[None],
-        attention_mask=torch.ones_like(input_ids)[None],
-        pixel_values=pixel_values,
-        image_grid_thw=torch.tensor(GRIDS),
-        mm_token_type_ids=is_image.long()[None],
-    ).logits[0]
+    # transformers 5.x splits rotation pairs across rows; compare with Tencent's layout.
+    with patch.object(
+        ReferenceRotary, "recomposition_frequencies", _paired_recomposition
+    ):
+        expected = reference_model(
+            input_ids=input_ids[None],
+            attention_mask=torch.ones_like(input_ids)[None],
+            pixel_values=pixel_values,
+            image_grid_thw=torch.tensor(GRIDS),
+            mm_token_type_ids=is_image.long()[None],
+        ).logits[0]
 
     image_item = _image_item(spans, GRIDS)
     image_item.feature = pixel_values

@@ -35,9 +35,12 @@ _VISION_PREFIXES = ("vit.vit.", "model.vit.", "vit.")
 
 def xdrope_axis_of_dim(mrope_section: list[int]) -> torch.Tensor:
     """The position row each rotary dim reads, for one head."""
-    # transformers repeats the half-head angles, then cuts doubled sections in row order.
-    doubled = 2 * torch.tensor(mrope_section)
-    return torch.arange(len(mrope_section)).repeat_interleave(doubled)
+    # Both halves of a rotation pair read one row, as in Tencent's release and vLLM 0.28;
+    # transformers 5.x splits them across rows, which scores worse on OmniDocBench.
+    half = torch.arange(len(mrope_section)).repeat_interleave(
+        torch.tensor(mrope_section)
+    )
+    return half.repeat(2)
 
 
 class HunYuanVLRotaryEmbedding(nn.Module):
