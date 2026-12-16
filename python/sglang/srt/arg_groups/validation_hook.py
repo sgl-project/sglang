@@ -155,7 +155,6 @@ RUST_SERVER_UNSUPPORTED_ARGS = (
     "enable_lora",
     "lora_paths",
     "tokenizer_mode",
-    "tokenizer_backend",
     "tokenizer_metrics_allowed_custom_labels",
     # The Rust multimodal pipelines keep no preprocessing-artifact cache, and
     # Python's changes the pad values of the items it serves. A model package
@@ -552,10 +551,15 @@ def check_server_args(server_args: Any):
             "lof",
             "lpm",
             "shortest-prefill-first",
+            "uniboost",
         ], (
-            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm' or 'shortest-prefill-first'. "
+            f"To use priority scheduling, schedule_policy must be 'fcfs', 'lof', 'lpm', 'shortest-prefill-first' or 'uniboost'. "
             f"'{cfg.schedule_policy}' is not supported."
         )
+        if cfg.enable_uniboost_gamma_ada:
+            raise ValueError(
+                "--enable-uniboost-gamma-ada is incompatible with --enable-priority-scheduling"
+            )
         if cfg.enable_unified_memory and not cfg.disable_priority_preemption:
             logger.warning(
                 "--enable-unified-memory turns priority preemption off: a "

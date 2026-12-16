@@ -94,7 +94,7 @@ For image tags, see [Docker image versions](/docs/hardware-platforms/ascend-npus
 <Tabs>
   <Tab title="A3 Series">
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   IMAGE: SGLang image for A3 Series
@@ -128,7 +128,7 @@ docker exec -it "$NAME" bash
   </Tab>
   <Tab title="950PR/DT Series">
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   IMAGE: SGLang image for 950PR/DT Series
