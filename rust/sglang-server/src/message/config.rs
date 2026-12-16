@@ -186,6 +186,8 @@ pub struct ServerArgs {
     /// Pinned tokenizer threads / detok shards (Python asserts both ≥ 1).
     pub tokenizer_worker_num: usize,
     pub detokenizer_worker_num: usize,
+    /// `--tokenizer-backend`: `huggingface` or `fastokens`.
+    pub tokenizer_backend: String,
     /// Token-ids-in / token-ids-out mode: no tokenizer load, raw `output_ids`
     /// frames.
     pub skip_tokenizer_init: bool,
@@ -330,6 +332,7 @@ impl ServerArgs {
         enable_cache_report,
         tokenizer_worker_num,
         detokenizer_worker_num,
+        tokenizer_backend,
         skip_tokenizer_init,
         skip_server_warmup,
         vlm_warmup_image_base64,
@@ -403,6 +406,7 @@ impl ServerArgs {
         enable_cache_report: bool,
         tokenizer_worker_num: usize,
         detokenizer_worker_num: usize,
+        tokenizer_backend: String,
         skip_tokenizer_init: bool,
         skip_server_warmup: bool,
         vlm_warmup_image_base64: Option<String>,
@@ -478,6 +482,7 @@ impl ServerArgs {
             enable_cache_report,
             tokenizer_worker_num,
             detokenizer_worker_num,
+            tokenizer_backend,
             skip_tokenizer_init,
             skip_server_warmup,
             vlm_warmup_image_base64,
@@ -565,6 +570,7 @@ impl Default for ServerArgs {
             enable_cache_report: false,
             tokenizer_worker_num: 1,
             detokenizer_worker_num: 1,
+            tokenizer_backend: "huggingface".into(),
             skip_tokenizer_init: false,
             skip_server_warmup: false,
             vlm_warmup_image_base64: None,
@@ -695,6 +701,11 @@ pub struct DeploymentInfo {
     pub hicache_write_policy: Option<String>,
     pub hicache_host_total_tokens: Option<u64>,
     pub kv_event_sources: Vec<KvEventSource>,
+    /// The scheduler publisher's private PUB socket this listener relays as
+    /// `sglang.api.v1.KvEvents`; set only when it publishes and gRPC is on. Reported
+    /// only as gRPC's `grpc_kv_events_block_size`.
+    #[serde(skip_serializing)]
+    pub kv_event_relay: Option<KvEventRelaySource>,
     pub rust_server_endpoints: Vec<RustServerEndpoint>,
     /// Every Rust listener of this launch on this node; the same table on each.
     pub node_listeners: Vec<NodeRustListener>,
@@ -742,6 +753,14 @@ pub struct KvEventSource {
     pub dp_rank: u32,
     pub endpoint: String,
     pub topic: String,
+    pub block_size: u32,
+}
+
+/// The private socket the listener relays, and its events' block size, which
+/// Python computes as for `kv_event_sources`.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct KvEventRelaySource {
+    pub endpoint: String,
     pub block_size: u32,
 }
 

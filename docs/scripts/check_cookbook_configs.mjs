@@ -541,20 +541,8 @@ for (const path of walkMdx(DIFFUSION_COOKBOOK)) {
     continue;
   }
 
-  const importPattern = /import\s+\{\s*DiffusionModelTags\s*\}\s+from\s+['"]\/src\/snippets\/diffusion\/model-tags\.jsx['"]/;
-  if (!importPattern.test(src.slice(0, sectionOne.index))) {
-    fail(where, "missing the shared DiffusionModelTags import before section 1");
-  }
-
-  const tagMatch = /<DiffusionModelTags\s+tags=\{\[([^\]]+)]}\s*\/>/.exec(src.slice(0, sectionOne.index));
-  if (!tagMatch) {
-    fail(where, "missing `<DiffusionModelTags tags={[...]} />` before section 1");
-  } else {
-    const tags = [...tagMatch[1].matchAll(/["']([^"']+)["']/g)].map((m) => m[1].trim());
-    if (tags.length < 4 || tags.length > 6) {
-      fail(where, `tag widget has ${tags.length} tags; expected 4–6`);
-    }
-    if (tags.some((tag) => !tag)) fail(where, "tag widget contains an empty tag");
+  if (!src.slice(0, sectionOne.index).includes('className="not-prose sgc-recipe-tags"')) {
+    fail(where, "missing recipe tags before section 1; run node docs/scripts/gen_cookbook_model_index.mjs");
   }
 
   if (quickStart) {
