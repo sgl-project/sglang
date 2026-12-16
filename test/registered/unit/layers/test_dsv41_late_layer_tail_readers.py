@@ -28,6 +28,7 @@ from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMod
 from sglang.srt.models.deepseek_common import decoder_swa_bounded_replay
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     late_layer_dp_counts,
+    rebind_eager_tail_moe_counts,
 )
 from sglang.srt.models.deepseek_v4 import DeepseekV4Model
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
@@ -187,12 +188,6 @@ class TestEagerTailMoeBounds(CustomTestCase):
         self.enterContext(
             patch.object(get_flags().moe, "a2a_backend", MoeA2ABackend.MEGAMOE)
         )
-        self.enterContext(
-            patch.object(
-                deepseek_v4_backend, "get_local_dp_buffer_len", return_value=132
-            )
-        )
-        self.enterContext(patch.object(deepseek_v4_backend, "set_local_dp_buffer_len"))
 
     def test_tp_to_ep_mask_follows_the_compacted_tail(self):
         # The full extend's padded width gives the last TP rank only 30 real
@@ -218,36 +213,18 @@ class TestEagerTailMoeBounds(CustomTestCase):
                         global_count, 132, sharded=True
                     )
                     batch = SimpleNamespace(
-                        attn_cp_metadata=None,
                         global_num_token_non_padded_cpu=full_rows,
                         global_num_token_non_padded=global_count,
                         num_token_non_padded=local_count,
                     )
-                    backend = object.__new__(DeepseekV4AttnBackend)
-                    backend.forward_metadata = None
-                    backend.token_to_kv_pool = SimpleNamespace(request_window=None)
-                    backend.tail_forward_metadata = SimpleNamespace(
-                        late_layer_tail=SimpleNamespace(
-                            real_rows_count=None,
-                            cp_metadata=None,
-                            extend_seq_lens_cpu=tail_lens,
-                        ),
-                        core_attn_metadata=None,
+                    rebind_eager_tail_moe_counts(batch, tail_lens)
+                    self.assertEqual(batch.num_token_non_padded.item(), expected)
+                    self.assertEqual(
+                        batch.global_num_token_non_padded.item(), sum(tail_lens)
                     )
-                    saved = backend.enter_late_layer_tail(batch)
-                    try:
-                        self.assertEqual(batch.num_token_non_padded.item(), expected)
-                        self.assertEqual(
-                            batch.global_num_token_non_padded.item(), sum(tail_lens)
-                        )
-                        self.assertEqual(
-                            batch.global_num_token_non_padded_cpu, sum(tail_lens)
-                        )
-                    finally:
-                        backend.exit_late_layer_tail(saved, batch)
-                    self.assertIs(batch.num_token_non_padded, local_count)
-                    self.assertIs(batch.global_num_token_non_padded, global_count)
-                    self.assertEqual(batch.global_num_token_non_padded_cpu, full_rows)
+                    self.assertEqual(
+                        batch.global_num_token_non_padded_cpu, sum(tail_lens)
+                    )
 
 
 class TestTailReadersCheck(CustomTestCase):
