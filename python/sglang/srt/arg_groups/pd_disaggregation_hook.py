@@ -44,6 +44,13 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "with MC_FORCE_TCP=1 (TCP transport, no RDMA)"
         )
 
+    if cfg.disaggregation_mode != "null" and cfg.allow_auto_truncate:
+        raise ValueError(
+            "--allow-auto-truncate is not supported with PD disaggregation: "
+            "prefill and decode truncate to their own KV capacity and never "
+            "cross-check the prompt length, so the decode KV would be wrong."
+        )
+
     if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
         _validate_prefill_complete(server_args)
         if (
@@ -102,6 +109,16 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 "mooncake, nixl, mori, ascend, or fake for synthetic benchmarking, got "
                 f"{cfg.disaggregation_transfer_backend!r}."
             )
+
+    if cfg.disaggregation_decode_radix_cache_prompt_only and not (
+        cfg.disaggregation_mode == "decode"
+        and cfg.disaggregation_decode_enable_radix_cache
+    ):
+        raise ValueError(
+            "--disaggregation-decode-radix-cache-prompt-only requires "
+            "--disaggregation-mode decode and "
+            "--disaggregation-decode-enable-radix-cache"
+        )
 
     if cfg.disaggregation_mode == "decode":
         if cfg.disaggregation_decode_enable_radix_cache:
@@ -219,19 +236,14 @@ def _validate_prefill_complete(server_args: ServerArgs) -> None:
     unsupported = []
     if cfg.disaggregation_mode not in ("prefill", "decode"):
         unsupported.append("aggregated serving")
-    if cfg.disaggregation_transfer_backend != "mooncake":
-        unsupported.append("transfer backends other than Mooncake")
-    if cfg.attn_cp_size != 1 or cfg.dcp_size != 1:
+    if cfg.disaggregation_transfer_backend not in ("mooncake", "nixl"):
+        unsupported.append("transfer backends other than Mooncake and NIXL")
+    if cfg.attn_cp_size != 1:
         unsupported.append("attention context parallelism")
     if cfg.disaggregation_mode == "decode" and cfg.pp_size != 1:
         unsupported.append("decode pipeline parallelism")
-    # Compared as a product, not divided: the validators that reject
-    # non-positive or non-dividing widths run after this hook.
-    if cfg.tp_size != cfg.attn_dp_size * cfg.attn_cp_size:
-        unsupported.append(
-            "attention tensor parallelism other than one "
-            "(tp_size must equal attn_dp_size * attn_cp_size)"
-        )
+    if cfg.disaggregation_transfer_backend == "nixl" and cfg.pp_size != 1:
+        unsupported.append("pipeline parallelism with NIXL")
     if cfg.decoupled_spec_role != "null":
         unsupported.append("decoupled speculation")
     if cfg.enable_pd_role_switch:
@@ -323,6 +335,7 @@ def handle_encoder_disaggregation(server_args: Any):
     from sglang.srt.arg_groups.model_hook import handle_language_model_only
     from sglang.srt.arg_groups.validation_hook import validate_ib_devices
     from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+    from sglang.srt.configs.model_config import is_encoderless_language_only_model
     from sglang.srt.server_args import resolve_encoder_transfer_backend
 
     cfg = resolving_view(server_args)
@@ -409,7 +422,7 @@ def handle_encoder_disaggregation(server_args: Any):
         )
 
     if (
-        model_arch in ("MuseSparkForConditionalGeneration", *INKLING2_ARCHS)
+        is_encoderless_language_only_model([model_arch])
         and cfg.language_only
         and cfg.enable_adaptive_dispatch_to_encoder
     ):
