@@ -194,6 +194,10 @@ class SpeculativeAlgorithm(Enum):
         graphs in the decode cuda graph runner."""
         return self.is_dflash_family()
 
+    def supports_watermark_block_verify(self) -> bool:
+        """Whether this algorithm supports both Gumbel and SynthID block verification."""
+        return self.is_dflash()
+
     def supports_sampling_barrier(self) -> bool:
         # Whether verify() calls the sampling barrier. Needs a GPU draft phase to
         # hide its CPU work under: NGRAM drafts on the host, so it stays sync.
@@ -380,8 +384,19 @@ class SpeculativeAlgorithm(Enum):
         if self.is_dflash():
             # V2 worker drives both overlap and non-overlap (scheduler runs it
             # synchronously when overlap is disabled), same as EAGLE.
+            from sglang.srt.hf_transformers import get_config
+            from sglang.srt.speculative.dflash_utils import is_dmtp_draft_config
             from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 
+            draft_hf_config = get_config(
+                cfg.speculative_draft_model_path,
+                trust_remote_code=cfg.trust_remote_code,
+                revision=cfg.speculative_draft_model_revision,
+            )
+            if is_dmtp_draft_config(draft_hf_config):
+                from sglang.srt.speculative.dmtp_worker import DMTPWorkerV2
+
+                return DMTPWorkerV2
             return DFlashWorkerV2
 
         if self.is_dfly():
