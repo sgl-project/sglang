@@ -2812,11 +2812,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 )
             return True
 
+        ple_int8_initialized = getattr(self, "_ple_int8_initialized", False)
+
         ple_int8_weight_seen = set()
         ple_int8_scale_seen = set()
         ple_int8_completed = set()
 
         ple_int8_pending_scales = {}
+        ple_int8_pending_weights = {}
 
         PLE_INT8_GROUP_SIZE = 32
         PLE_DEQUANT_CHUNK_ROWS = 131072
@@ -2862,6 +2865,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         @torch.no_grad()
         def dequantize_ple_int8_shard(
             dst: torch.Tensor,
+            local_weight: torch.Tensor,
             local_scale: torch.Tensor,
         ) -> None:
             n_rows, embedding_dim = dst.shape
@@ -2877,7 +2881,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 end = min(start + PLE_DEQUANT_CHUNK_ROWS, n_rows)
 
                 weight_chunk = (
-                    dst[start:end].float().reshape(end - start, num_groups, group_size)
+                    local_weight[start:end]
+                    .to(device=dst.device, dtype=torch.float32)
+                    .reshape(end - start, num_groups, group_size)
                 )
 
                 scale_chunk = (
@@ -2975,13 +2981,19 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             )
 
             if tensor_type == "weight":
-                # BF16 represents all INT8 values exactly while waiting for scale.
-                copy_ple_rows_to_tp_embedding(
-                    emb, loaded_weight, shard_start, shard_end
-                )
-
                 ple_int8_weight_seen.add(key)
+                if not ple_int8_initialized:
+                    # On initial load, BF16 storage can stage INT8 values exactly.
+                    copy_ple_rows_to_tp_embedding(
+                        emb, loaded_weight, shard_start, shard_end
+                    )
                 if key not in ple_int8_scale_seen:
+                    if ple_int8_initialized and n_rows:
+                        # Keep live rows intact until the matching scale arrives.
+                        local_weight = loaded_weight[src_start : src_start + n_rows]
+                        ple_int8_pending_weights[key] = local_weight.detach().to(
+                            device="cpu", copy=True
+                        )
                     return
             else:
                 ple_int8_scale_seen.add(key)
@@ -2995,14 +3007,20 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     return
 
             if n_rows:
+                dst = emb.weight[local_start : local_start + n_rows]
+                local_weight = dst
+                if ple_int8_initialized:
+                    local_weight = (
+                        loaded_weight[src_start : src_start + n_rows]
+                        if tensor_type == "weight"
+                        else ple_int8_pending_weights.pop(key)
+                    )
                 local_scale = (
                     ple_int8_pending_scales.pop(key)
                     if tensor_type == "weight"
                     else loaded_weight[src_start : src_start + n_rows]
                 )
-                dequantize_ple_int8_shard(
-                    emb.weight[local_start : local_start + n_rows], local_scale
-                )
+                dequantize_ple_int8_shard(dst, local_weight, local_scale)
 
             ple_int8_completed.add(key)
             loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
@@ -3303,12 +3321,15 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         continue
             loaded_params.add(name)
 
-        expected_int8_shards = {
-            (mod_prefix, shard_idx)
-            for mod_prefix in ple_modules
-            for shard_idx in range(ple_num_sync_shards)
-            if get_ple_quant_type(mod_prefix, shard_idx) == "INT8_SYM"
-        }
+        if ple_int8_initialized:
+            expected_int8_shards = ple_int8_weight_seen | ple_int8_scale_seen
+        else:
+            expected_int8_shards = {
+                (mod_prefix, shard_idx)
+                for mod_prefix in ple_modules
+                for shard_idx in range(ple_num_sync_shards)
+                if get_ple_quant_type(mod_prefix, shard_idx) == "INT8_SYM"
+            }
 
         if expected_int8_shards:
             missing_weights = expected_int8_shards - ple_int8_weight_seen
@@ -3351,6 +3372,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+
+        if not ple_int8_initialized and expected_int8_shards:
+            self._ple_int8_initialized = True
 
         return loaded_params
 
