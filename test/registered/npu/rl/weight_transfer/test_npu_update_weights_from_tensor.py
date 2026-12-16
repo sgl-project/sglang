@@ -7,6 +7,7 @@ becomes its own test class, so new models only add a ``WeightUpdateModelCase``.
 
 import os
 import unittest
+from types import SimpleNamespace
 
 from sglang.test.ascend import test_npu_rl_weights as weights
 from sglang.test.ascend.test_npu_rl_utils import (
@@ -69,10 +70,8 @@ def _ids(signature):
     return [item[0] for item in signature]
 
 
-class TestNpuNZWeightCopy(CustomTestCase):
-    def test_packed_projection_preserves_other_half(self):
-        from types import SimpleNamespace
-
+class TestNpuNzWeightCopy(CustomTestCase):
+    def test_nz_copy_preserves_adjacent_weights(self):
         import torch
         import torch_npu
 
@@ -99,7 +98,7 @@ class TestNpuNZWeightCopy(CustomTestCase):
             with self.subTest(shard=shard):
                 expected = torch.full((2, 512, 512), -1, dtype=weight.dtype)
                 dst = torch_npu.npu_format_cast(expected.npu(), nz.value)
-                self.assertEqual(torch_npu.get_npu_format(dst), nz)
+                self.assertEqual(torch.ops.npu.get_npu_format(dst), nz)
                 FusedMoE._load_w13(layer, dst[1], 0, shard, src)
                 expected[1].chunk(2)[half].copy_(weight)
                 torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
@@ -245,20 +244,19 @@ class _TensorSuite:
         )
         self._assert_reference("restoring the subset did not restore the output")
 
-    def test_05_packed_single_expert_tensor(self):
-        # The shared server starts with dummy weights, even when run in isolation.
+    def test_05_single_expert_flattened_bucket(self):
+        # Initialize the dummy server independently of test order.
         update_full_checkpoint_per_rank(
             self.lane_url, self.checkpoint, TP_SIZE, flattened_bucket=False
         )
         self._assert_reference("per-tensor baseline did not reproduce startup loading")
 
-        # A single tensor fills the bucket and has zero storage offset.
         name = _pick_tensor(self.manifest, [".mlp.experts.0.gate_proj.weight"])
         original = load_checkpoint_tensor(self.tensor_index, name)
         update_weights_from_tensor_per_rank(
             self.lane_url, [(name, original)], TP_SIZE, flattened_bucket=True
         )
-        self._assert_reference("single-expert packed refit changed the output")
+        self._assert_reference("single-expert bucket refit changed the output")
 
 
 def _make_suite(case):

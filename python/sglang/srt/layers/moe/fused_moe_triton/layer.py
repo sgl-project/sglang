@@ -977,12 +977,9 @@ class FusedMoE(torch.nn.Module):
 
         loaded_weight = _maybe_copy_weight_view_before_h2d(loaded_weight)
         if _is_npu:
-            from sglang.srt.hardware_backend.npu.utils import (
-                maybe_materialize_nz_weight,
-            )
+            from sglang.srt.hardware_backend.npu.utils import maybe_clone_nz_weight
 
-            loaded_weight = maybe_materialize_nz_weight(loaded_weight, expert_data)
-
+            loaded_weight = maybe_clone_nz_weight(loaded_weight, expert_data)
         # loaded_weight may be smaller than expert_data along shard_dim when
         # the buffer is padded. Initialize padding even if a runner fallback
         # disabled use_padded_loading. Rank-mismatched tensors (bias / scalar
