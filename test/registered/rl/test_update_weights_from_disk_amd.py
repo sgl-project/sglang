@@ -21,7 +21,10 @@ class TestServerUpdateWeightsFromDiskAiterMXFP4(
     and leave the decode logprobs unchanged."""
 
     model = "openai/gpt-oss-20b"
-    backend_test_suites = ({"name": "aiter_mxfp4"},)
+    backend_test_suites = (
+        # gpt-oss on ROCm disables prefill CUDA graphs by default.
+        {"name": "aiter_mxfp4", "prefill_cuda_graph": False},
+    )
 
     # torch_memory_saver is not available on ROCm: reload without offloading.
     def _launch_server(self, backend_test_suite):
