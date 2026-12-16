@@ -240,8 +240,9 @@ pub struct ServerArgs {
     /// slots, every attempt and backoff. Past it the request answers 400.
     #[arg(long, default_value_t = MmPrefetchConfig::default().total_timeout_secs)]
     pub mm_prefetch_total_timeout_secs: u64,
-    /// Bytes of downloaded images the router keeps, keyed by the whole URL;
-    /// 0 disables the cache.
+    /// Byte budget for cached base64 data URLs and keys. Leave extra memory
+    /// for cache metadata, concurrent downloads and rewritten request bodies.
+    /// Set to 0 to disable caching while keeping prefetch enabled.
     #[arg(long, default_value_t = MmPrefetchConfig::default().cache_bytes)]
     pub mm_prefetch_cache_bytes: u64,
     /// Seconds a cached image is served.

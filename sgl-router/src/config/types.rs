@@ -62,13 +62,13 @@ impl Default for MmPrefetchConfig {
             enabled: true,
             timeout_secs: 20,
             retries: 3,
-            max_image_bytes: 20 << 20,
+            max_image_bytes: 64 << 20,
             max_request_bytes: 64 << 20,
             max_images: 256,
             concurrency: 8,
             global_concurrency: 256,
             total_timeout_secs: 90,
-            cache_bytes: 8 << 30,
+            cache_bytes: 512 << 20,
             cache_ttl_secs: 3600,
         }
     }

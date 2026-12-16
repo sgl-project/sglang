@@ -760,12 +760,14 @@ impl PreparedRequest {
         let value = match self.parsed_body.take() {
             Some(value) => value,
             None if !may_carry_http_image(&self.body) => return Ok(()),
-            None => crate::off_worker::run(|| serde_json::from_slice::<Value>(&self.body))
-                .map_err(|_| {
-                    ApiError::BadRequest(
-                        "request body is not valid JSON; its image URLs cannot be checked".into(),
-                    )
-                })?,
+            None => match crate::off_worker::run(|| serde_json::from_slice::<Value>(&self.body)) {
+                Ok(value) => value,
+                // `parse_routing_fields` already accepted this body (for example
+                // an out-of-range float literal such as `1e400` that serde_json
+                // rejects). Skip prefetch and let the engine apply its own
+                // media URL policy.
+                Err(_) => return Ok(()),
+            },
         };
         let Some(media) = prefetcher.prefetch(&value, &self.model.0, &policy).await? else {
             self.parsed_body = Some(value);

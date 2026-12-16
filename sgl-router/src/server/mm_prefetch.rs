@@ -137,6 +137,12 @@ struct Downloaded {
     cache_until: Option<Instant>,
 }
 
+/// Upper bound on raw http(s) `image_url` references scanned per request before
+/// URL parsing or cache lookup, keeping `--mm-prefetch-max-images` focused on
+/// distinct uncached downloads while preventing huge bodies from stalling
+/// planning or the shared cache lock.
+const MAX_IMAGE_REFERENCES_PER_REQUEST: usize = 4096;
+
 impl MmPrefetcher {
     pub fn new(cfg: MmPrefetchConfig, metrics: Arc<MetricsRegistry>) -> anyhow::Result<Self> {
         let ladder = Duration::from_secs(cfg.timeout_secs)
@@ -210,9 +216,15 @@ impl MmPrefetcher {
         model: &str,
         policy: &MediaUrlPolicy,
     ) -> Result<Option<PrefetchedMedia>, ApiError> {
-        let urls = http_image_urls(request);
+        let max_refs = self.cfg.max_images.max(MAX_IMAGE_REFERENCES_PER_REQUEST);
+        let urls = collect_http_image_urls(request, max_refs);
         if urls.is_empty() {
             return Ok(None);
+        }
+        if urls.len() > max_refs {
+            return Err(self.fail_request(format!(
+                "the request references more than {max_refs} http(s) images"
+            )));
         }
         let Some(clients) = self.clients_for(policy) else {
             return Ok(None);
@@ -236,7 +248,7 @@ impl MmPrefetcher {
         clients: &PolicyClients,
         urls: &[&str],
     ) -> Result<Option<PrefetchedMedia>, ApiError> {
-        let (wanted, by_raw) = self.plan(clients, urls)?;
+        let (wanted, by_raw) = crate::off_worker::run(|| self.plan(clients, urls))?;
         let mut resolved: Vec<Option<Arc<str>>> = vec![None; wanted.len()];
         let mut total_bytes: u64 = 0;
         let mut to_fetch: Vec<usize> = Vec::new();
@@ -283,7 +295,8 @@ impl MmPrefetcher {
             self.metrics.add_mm_prefetch_bytes(raw_len);
             total_bytes += raw_len * image.references;
             self.check_request_bytes(total_bytes)?;
-            let data_url: Arc<str> = media_data_url(image.shown, &fetched).into();
+            let data_url: Arc<str> =
+                crate::off_worker::run(|| media_data_url(image.shown, &fetched)).into();
             {
                 let mut cache = self.cache.lock();
                 if let Some(cache_until) = fetched.cache_until {
@@ -1065,6 +1078,7 @@ fn image_url_parts(request: &Value) -> impl Iterator<Item = &Value> {
         .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
 }
 
+#[cfg(test)]
 pub(crate) fn http_image_urls(request: &Value) -> Vec<&str> {
     image_url_parts(request)
         .filter_map(|part| match part.get("image_url") {
@@ -1073,6 +1087,18 @@ pub(crate) fn http_image_urls(request: &Value) -> Vec<&str> {
             _ => None,
         })
         .filter(|url| is_http(url))
+        .collect()
+}
+
+fn collect_http_image_urls(request: &Value, max_refs: usize) -> Vec<&str> {
+    image_url_parts(request)
+        .filter_map(|part| match part.get("image_url") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
+            _ => None,
+        })
+        .filter(|url| is_http(url))
+        .take(max_refs.saturating_add(1))
         .collect()
 }
 

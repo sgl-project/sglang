@@ -373,11 +373,14 @@ router forwards bodies unchanged. The settings:
   asks for an uncompressed response; a gzip or deflate response is decompressed,
   and the size limit applies to the decompressed bytes. Other content encodings
   are refused.
-- `--mm-prefetch-max-image-bytes` (20 MiB) and
+- `--mm-prefetch-max-image-bytes` (64 MiB) and
   `--mm-prefetch-max-request-bytes` (64 MiB): the largest image, and the largest
-  total per request. When the engines report a smaller
-  `--media-url-max-file-size-mb`, that smaller value is the image limit. The total counts an image once for each part that names
-  it, because the body carries it that many times.
+  total of prefetched images per request, measured before base64 encoding.
+  A smaller positive engine `--media-url-max-file-size-mb` lowers the image
+  limit. Setting it to 0 leaves both router limits in place. To prefetch a
+  single image larger than 64 MiB, raise both router limits and ensure the
+  engines allow it. The total counts every reference, including cache hits
+  and repeated URLs, because the body carries each copy.
 - `--mm-prefetch-max-images` (256): the most images one request may download.
   Cache hits do not count.
 - `--mm-prefetch-concurrency` (8): parallel downloads per request.
@@ -386,11 +389,18 @@ router forwards bodies unchanged. The settings:
   hangs cannot stall the downloads from other hosts. A redirect counts against
   the host it goes to.
 - `--mm-prefetch-total-timeout-secs` (90): the whole prefetch of one request,
-  including waits for a download slot and every retry. Keep it above
-  `timeout x (retries + 1)`, or the last retries never run.
-- `--mm-prefetch-cache-bytes` (8 GiB, 0 turns the cache off) and
-  `--mm-prefetch-cache-ttl-secs` (3600): downloaded images kept for all
-  requests. The cache key is the whole URL without its fragment. A signed URL
+  including slot waits, retries and backoff. A shorter budget can cut off
+  later attempts. With the defaults, a stalled image host can take four
+  20-second attempts plus 0.7 seconds of backoff
+  before the router returns 400. The Python engine's standard image loader
+  defaults to one 3-second download attempt when neither `--media-url-timeout`
+  nor `REQUEST_TIMEOUT` is set. The router uses its own timeouts.
+- `--mm-prefetch-cache-bytes` (512 MiB, 0 turns the cache off) and
+  `--mm-prefetch-cache-ttl-secs` (3600) control reuse across requests. The
+  budget counts base64 data URLs and their keys. Allow additional memory for
+  cache metadata, concurrent downloads and rewritten request bodies. On
+  small pods, consider disabling the cache and reducing download concurrency.
+  The cache key is the whole URL without its fragment. A signed URL
   that changes on every turn therefore misses the cache and downloads again;
   the engine still matches the image by its bytes. The image host's
   `Cache-Control` applies: `no-store`, `no-cache`, `private` and

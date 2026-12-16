@@ -438,6 +438,18 @@ async fn too_many_images_is_rejected_before_downloading() {
 }
 
 #[tokio::test]
+async fn too_many_image_references_is_rejected_before_planning() {
+    let (p, metrics) = prefetcher(MmPrefetchConfig {
+        max_images: 2,
+        ..cfg()
+    });
+    let urls = vec!["http://127.0.0.1/a"; MAX_IMAGE_REFERENCES_PER_REQUEST + 1];
+    let err = p.prefetch(&image_request(&urls), "tiny").await.unwrap_err();
+    assert!(err.to_string().contains("references more than"), "{err}");
+    assert_eq!(metric(&metrics, "failed"), 1);
+}
+
+#[tokio::test]
 async fn repeated_references_count_against_the_request_cap() {
     let host = image_host(|_| Reply::Ok("image/png", png(1))).await;
     let (p, _) = prefetcher(MmPrefetchConfig {
