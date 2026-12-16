@@ -41,11 +41,14 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.utils import copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disabled
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import (
+    get_context,
+    get_disagg,
     get_exec,
     get_lora,
     get_platform,
@@ -486,6 +489,22 @@ def precompile_sm107_splitk_tactics() -> bool:
     )
 
 
+def _bf16_low_m_kernels_reachable() -> bool:
+    """Whether a forward of this process can take _bf16_low_m_autotune's kernels.
+
+    They run only under CUDA graph capture, torch.compile or a prefill graph. A
+    server with neither (e.g. a PD prefill worker whose prefill graph is off)
+    would otherwise compile and profile every tactic during autotune for nothing.
+    """
+    if get_exec().graph.enable_torch_compile or not cuda_graph_fully_disabled():
+        return True
+    # A role switch to decode captures decode graphs later.
+    return (
+        not get_context().is_config_namespace_published("disagg")
+        or get_disagg().enable_pd_role_switch
+    )
+
+
 def initialize_bf16_gemm_config() -> None:
     global _BF16_GEMM_BACKEND
     global _cutedsl_bf16_gemm, _use_cutedsl_bf16_gemm
@@ -589,7 +608,10 @@ def initialize_bf16_gemm_config() -> None:
                 **_BF16_SM107_WARP_SPLITK_TUNED_TACTICS,
             }
             _use_sm107_splitk_tactics = True
-        elif not get_exec().kernel.disable_flashinfer_autotune:
+        elif (
+            not get_exec().kernel.disable_flashinfer_autotune
+            and _bf16_low_m_kernels_reachable()
+        ):
             from flashinfer.autotuner import AutoTuner
             from flashinfer.gemm import mm_bf16
 
