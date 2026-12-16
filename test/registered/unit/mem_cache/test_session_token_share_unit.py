@@ -32,9 +32,12 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
 )
-from sglang.srt.model_executor.forward_batch_info import _build_forward_token_modalities
+from sglang.srt.model_executor.forward_batch_info import (
+    ForwardBatch,
+    _build_forward_token_modalities,
+)
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import Session, SessionController
 from sglang.test.test_utils import CustomTestCase
@@ -149,6 +152,124 @@ class TestSessionTokenShare(CustomTestCase):
                 if not rejected:
                     self.assertIs(child.multimodal_inputs, inherited)
                 self.assertIs(parent.multimodal_inputs, media)
+
+    @staticmethod
+    def _branch_mrope_rows(branch):
+        length = len(branch.origin_input_ids) + len(branch.output_ids)
+        batch = SimpleNamespace(
+            multimodal_inputs=[branch.multimodal_inputs],
+            extend_lens=[length],
+            prefix_lens=[0],
+            reqs=[branch],
+        )
+        return ForwardBatch.extend_mrope_positions_cpu(
+            batch=batch, seq_lens_cpu=torch.tensor([length])
+        )
+
+    def test_offset_branch_positions_stop_at_the_cut(self):
+        """A text-only branch that drops a later image continues its M-RoPE
+        positions from the kept tokens, not from the dropped image's rows."""
+        session = Session(capacity_of_str_len=0, session_id="s", streaming=False)
+        parent = session.create_req(
+            req=_recv(rid="a", input_ids=list(range(10, 22))),
+            tokenizer=None,
+            vocab_size=VOCAB,
+        )
+        parent.output_ids.extend([1, 2])
+        parent.finished_reason = object()
+        # Image A at 2..4 and image B at 8..11, each on one temporal position.
+        positions = torch.tensor([0, 1, 2, 2, 2, 3, 4, 5, 6, 6, 6, 6])
+        delta = torch.tensor([[-5]])
+        parent.multimodal_inputs = MultimodalInputs(
+            mm_items=[
+                MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 4)]),
+                MultimodalDataItem(modality=Modality.IMAGE, offsets=[(8, 11)]),
+            ],
+            mrope_positions=positions.expand(3, -1),
+            mrope_position_delta=delta,
+            # A text append and decode have already cached the parent's delta.
+            mrope_position_delta_repeated_cache=(delta - 1).repeat(3, 1),
+            mrope_position_delta_device_cache=delta.flatten(),
+        )
+        # Both offsets cut just before image B. Its first two positions are 6, 6.
+        for i, offset in enumerate((8, -6)):
+            with self.subTest(offset=offset), get_context().override_server_args():
+                request = _recv(
+                    rid=f"b{i}", input_ids=[99, 100], parent="a", offset=offset
+                )
+                branch = session.create_req(
+                    req=request, tokenizer=None, vocab_size=VOCAB
+                )
+                mm = branch.multimodal_inputs
+                self.assertEqual(len(mm.mm_items), 1)
+                rows = self._branch_mrope_rows(branch)
+                self.assertEqual(rows.tolist(), [[0, 1, 2, 2, 2, 3, 4, 5, 6, 7]] * 3)
+                for length, expected in ((10, 7), (11, 8), (12, 9)):
+                    pos = ForwardBatch._expand_mrope_from_input(
+                        mm_input=mm, seq_len=length
+                    )
+                    self.assertEqual(pos.flatten().tolist(), [expected] * 3)
+                self.assertEqual(
+                    mm.get_mrope_position_delta_on_device("cpu").tolist(), [-2]
+                )
+                branch.output_ids.append(101)
+                branch.is_retracted = True
+                branch.init_next_round_input()
+                rows = self._branch_mrope_rows(branch)
+                self.assertEqual(rows[:, 10].tolist(), [8, 8, 8])
+                self.assertEqual(
+                    parent.multimodal_inputs.mrope_positions[0].tolist(),
+                    positions.tolist(),
+                )
+
+    def test_offset_branch_reprefill_after_last_image_pad(self):
+        """After retraction, text following an image starts past its largest
+        spatial position, not just past its temporal position."""
+        session = Session(capacity_of_str_len=0, session_id="s", streaming=False)
+        parent = session.create_req(
+            req=_recv(rid="a", input_ids=list(range(10, 22))),
+            tokenizer=None,
+            vocab_size=VOCAB,
+        )
+        parent.finished_reason = object()
+        # Two 2x2 images. The cut keeps A's last pad at [2, 3, 3] but not B.
+        parent.multimodal_inputs = MultimodalInputs(
+            mm_items=[
+                MultimodalDataItem(modality=Modality.IMAGE, offsets=[(2, 5)]),
+                MultimodalDataItem(modality=Modality.IMAGE, offsets=[(8, 11)]),
+            ],
+            mrope_positions=torch.tensor(
+                [
+                    [0, 1, 2, 2, 2, 2, 4, 5, 6, 6, 6, 6],
+                    [0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 7, 7],
+                    [0, 1, 2, 3, 2, 3, 4, 5, 6, 7, 6, 7],
+                ]
+            ),
+            mrope_position_delta=torch.tensor([[-4]]),
+        )
+        with get_context().override_server_args():
+            branch = session.create_req(
+                req=_recv(rid="b", input_ids=[99], parent="a", offset=6),
+                tokenizer=None,
+                vocab_size=VOCAB,
+            )
+            branch.output_ids.append(100)
+            branch.is_retracted = True
+            branch.init_next_round_input()
+            rows = self._branch_mrope_rows(branch)
+        self.assertEqual(
+            rows.T.tolist(),
+            [
+                [0, 0, 0],
+                [1, 1, 1],
+                [2, 2, 2],
+                [2, 2, 3],
+                [2, 3, 2],
+                [2, 3, 3],
+                [4, 4, 4],
+                [5, 5, 5],
+            ],
+        )
 
     def test_full_media_namespace_survives_text_only_turns(self):
         first = self._create("first", [1, 2, 3])
