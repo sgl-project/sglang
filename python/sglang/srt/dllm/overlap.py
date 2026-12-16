@@ -1,8 +1,7 @@
 """One-step lookahead for fixed-width FDFO.
 
-The CPU processes result N after submitting N+1. A row can participate in
-both only when its input proves N cannot finish the block. Otherwise wait for
-that row's device completion bit while continuing to schedule other rows.
+The CPU can queue N+1 before reading result N for rows that must run again.
+The forward stream carries their tokens and state across batch reordering.
 """
 
 from __future__ import annotations
@@ -24,7 +23,8 @@ if TYPE_CHECKING:
 
 @dataclass(eq=False, slots=True)
 class DllmBlock:
-    # A row of the latest launch, owned by this block, never by a pool index.
+    """Device views for one block. Its identity survives batch reordering."""
+
     can_lookahead: Callable[[Sequence[int], int], bool]
     tokens: Optional[torch.Tensor] = None
     state: Optional[DeviceState] = None
@@ -42,7 +42,7 @@ class DllmBlock:
         return not self.done and (not req.inflight_steps or not self.may_finish)
 
     def consume(self, req: Req, tokens: list[int], done: bool) -> bool:
-        """Only a valid, KV-ready device result can commit a generated block."""
+        """Return whether this result can commit the current block."""
         if req.finished() or req.dllm_block is not self or self.done:
             return False
         if not done:
@@ -69,8 +69,8 @@ def resolve_dllm_inputs(batch: ScheduleBatch) -> None:
         batch.input_ids = fresh
         return
 
-    # stack makes a new allocation. Denoising it in place cannot race the
-    # copy stream reading an earlier row, even for identical consecutive batches.
+    # The copy stream may still be reading the previous rows. Stack into
+    # fresh storage even when the batch order is unchanged.
     if fresh is not None:
         fresh = fresh.view(len(blocks), -1)
     batch.input_ids = torch.stack(
@@ -87,7 +87,7 @@ def run_overlap(
     forward_batch: ForwardBatch,
     batch: ScheduleBatch,
 ) -> GenerationBatchResult:
-    """Launch, bind device rows to requests and snapshot identities before D2H."""
+    """Keep device rows on their blocks and record the launch order for the CPU."""
     from sglang.srt.managers.utils import GenerationBatchResult
 
     state = algorithm.gather_device_state(
@@ -104,13 +104,12 @@ def run_overlap(
     for i, (req, row) in enumerate(zip(batch.reqs, tokens.unbind(), strict=True)):
         block = req.dllm_block
         if block is None:
-            # A pure prompt (including committed output after retraction) needs
-            # just this forward. The scheduler can stage its successor at once.
+            # A prompt-only row needs one forward, including after retraction.
             block = req.dllm_block = DllmBlock(
                 algorithm.can_lookahead, done=req.extend_end <= req.seqlen
             )
             if not block.done:
-                # Reserve the original CPU row for admission and KV reuse.
+                # Keep the CPU row for admission. The GPU supplies the next input.
                 req.dllm_incomplete_ids = req.get_extend_ids()
                 block.observe_input(req, req.dllm_incomplete_ids)
         if not block.done:

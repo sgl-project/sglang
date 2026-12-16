@@ -195,21 +195,16 @@ DeviceState = dict[str, torch.Tensor]
 
 
 class DeviceStepAlgorithm(DllmAlgorithm):
-    """Fixed-width FDFO with a tensor-only denoise step and final KV on exit.
+    """Share a tensor-only denoising step across sync and fixed-width FDFO.
 
-    Implement step_device once for sync, FDFO and overlapped FDFO. Stateful
-    algorithms also implement init_device_state. Each field has a leading
-    batch dimension and stays on device across steps and batch reordering.
-    A step must preserve committed tokens and use only the current block,
-    logits and its own row state. A pure prompt takes exactly one forward.
-
-    Optionally prove from the CPU input that this step cannot finish. Without
-    a proof, overlap is limited to work on independent rows.
+    Each row uses only its block, logits and optional device state. State
+    tensors have a leading batch dimension so they can follow reordered rows.
+    Preserve committed tokens. A prompt-only block takes one forward.
     """
 
     @staticmethod
     def can_lookahead(tokens: Sequence[int], mask_id: int) -> bool:
-        """True guarantees step_device will return False for this generated suffix."""
+        """Return True only if this input guarantees another forward."""
         return False
 
     def init_device_state(self, forward_batch: ForwardBatch) -> DeviceState:
@@ -232,8 +227,7 @@ class DeviceStepAlgorithm(DllmAlgorithm):
         if all(row is None for row in rows):
             return self.init_device_state(forward_batch)
         fresh = self.init_device_state(forward_batch) if None in rows else None
-        # Always stack into new storage. A previous step's done tensor may
-        # alias a state field whose asynchronous D2H copy is still pending.
+        # A state field may alias a completion bit still being copied to the CPU.
         keys = fresh if fresh is not None else rows[0]
         return {
             name: torch.stack(
@@ -266,7 +260,7 @@ class DeviceStepAlgorithm(DllmAlgorithm):
         full_logits: torch.Tensor,
         states: List[Any],
     ) -> List[bool]:
-        """Adapter for the two execution loops that consume results immediately."""
+        """Adapt the device step for synchronous and non-overlapped FDFO loops."""
         state = (
             self.gather_device_state(forward_batch, states) if self.fdfo else states[0]
         )

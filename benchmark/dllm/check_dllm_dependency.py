@@ -1,8 +1,4 @@
-"""CPU-only probes for the local dLLM patch. These are not speed measurements.
-
-From the patched checkout, use PYTHONPATH=python:test/registered/unit/dllm python benchmark/dllm/check_dllm_dependency.py
-The model, native FlashInfer kernels, and physical KV allocator are replaced.
-"""
+"""Replay FDFO scheduling on CPU with synthetic logits and mocked KV allocation."""
 
 from types import SimpleNamespace as NS
 from unittest.mock import Mock

@@ -37,9 +37,9 @@ class TestFdfoBenchmark(CustomTestCase):
 
     def test_one_server_without_joint_threshold_defaults(self):
         server, client = self.preview(
-            "--dllm-algorithm", "FillMasks", "--overlap", "on", "--port", "65535"
+            "--dllm-algorithm", "LowConfidence", "--overlap", "on", "--port", "65535"
         )
-        self.assertIn("FillMasks", server)
+        self.assertIn("LowConfidence", server)
         self.assertNotIn("--dllm-algorithm-config", server)
         self.assertNotIn("--disable-overlap-schedule", server)
         self.assertIn("http://127.0.0.1:65535", client)

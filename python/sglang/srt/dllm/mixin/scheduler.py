@@ -141,8 +141,7 @@ class SchedulerDllmMixin:
             or result.accept_length_per_req_cpu is not None
         ), "FDFO dLLM result is missing accept lengths."
 
-        # FDFO retains unfinished blocks for KV reuse. Only a completed block
-        # can be appended to the output.
+        # Unfinished FDFO blocks retain their KV until commit.
         if fdfo_mode or result.next_token_ids:
             block_size = self.dllm_config.block_size
             algo_states = result.dllm_algo_state
@@ -353,8 +352,7 @@ class SchedulerDllmMixin:
                 running_batch=running_batch,
             )
             if not adder.can_run_list and get_schedule().launches_before_result:
-                # A blocked prefill must not starve a denoise or refresh that
-                # can free the very pages it needs.
+                # Retained blocks can free KV pages that prefill needs.
                 retained = [
                     req
                     for req in self.dllm_manager.get_decode_requests()
@@ -483,8 +481,7 @@ class SchedulerDllmMixin:
     ) -> AddReqResult:
         """Process staging DLLM requests with resource allocation."""
         if get_schedule().launches_before_result:
-            # Rows already holding their KV can still run when a fresh block
-            # would stop admission for lack of free pages.
+            # Admit retained rows before a new allocation can exhaust the budget.
             reqs.sort(key=lambda req: req.dllm_block is None)
         for req in reqs:
             res = adder.add_dllm_staging_req(req)
@@ -538,9 +535,7 @@ class DllmManager:
     def staged_reqs(self, last_batch: Optional[ScheduleBatch]) -> List[Req]:
         """Return rows that need a KV handoff and input preparation."""
         if get_schedule().launches_before_result:
-            # A refresh can finish while another batch is running, or on a
-            # drain tick with no launch. Retained rows keep their position,
-            # reservation and device tokens until the block is committed.
+            # A refresh may finish after its batch has left last_batch.
             return [
                 req
                 for req in self.waiting_queue
