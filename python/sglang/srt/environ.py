@@ -1365,8 +1365,7 @@ class Envs:
     # memory pool so host NPUGraph.update() overlaps with the prior slot's NPU
     # execution instead of stalling on its completion fence.
     SGLANG_NPU_GRAPH_PINGPONG = EnvBool(False)
-    # When SGLANG_NPU_GRAPH_PINGPONG=1, defer awaiting NPUGraph.update() until
-    # the same slot is reused two steps later to avoid blocking the main thread.
+    # In ping-pong mode, defer waiting for unfinished host updates until slot reuse.
     SGLANG_NPU_GRAPH_ASYNC_UPDATE = EnvBool(False)
 
     # ===================================================================
