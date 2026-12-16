@@ -3,6 +3,7 @@
 
 import importlib.util
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -47,6 +48,20 @@ class TestMiniMaxM3Gfx950Head(CustomTestCase):
                 self.assertLess(
                     (err / torch.linalg.vector_norm(ref.float())).item(), 1e-3
                 )
+
+        # MiniMax native uses a specialized quant_method even for BF16.
+        from sglang.srt.layers.quantization.minimax_m3_nvfp4_hip import (
+            AiterTunedLmHeadMethod,
+        )
+        from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+
+        method = AiterTunedLmHeadMethod()
+        self.assertTrue(should_apply_lm_head_quant_method(head, method))
+        with patch.object(method, "_tgemm", new=None):
+            actual = method.apply(head, x[:8])
+        torch.testing.assert_close(
+            actual, minimax_gfx950_lm_head(x[:8], head), rtol=0, atol=0
+        )
 
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g):

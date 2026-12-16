@@ -33,7 +33,16 @@ class AiterTunedLmHeadMethod(UnquantizedEmbeddingMethod):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         dtype = layer.weight.dtype
-        return self._tgemm.mm(x.to(dtype), layer.weight, bias, otype=dtype)
+        x = x.to(dtype)
+        # The native checkpoint reaches this method before either the
+        # target or DSpark's generic unquantized projection.
+        if bias is None and hasattr(layer, "_minimax_gfx950_weight"):
+            from sglang.srt.layers.logits_processor import minimax_gfx950_lm_head
+
+            logits = minimax_gfx950_lm_head(x, layer)
+            if logits is not None:
+                return logits
+        return self._tgemm.mm(x, layer.weight, bias, otype=dtype)
 
 
 def uses_aiter_tuned_lm_head(layer: torch.nn.Module) -> bool:
