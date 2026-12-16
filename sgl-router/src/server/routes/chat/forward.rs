@@ -10,7 +10,9 @@ use super::preparation::{
 };
 use crate::config::DpRankPolicy;
 use crate::discovery::{ModelId, WorkerId, WorkerMode};
-use crate::policies::dp_rank::{expected_rank_tokens, select_dp_rank, PrefillKey};
+use crate::policies::dp_rank::{
+    expected_rank_tokens, select_dp_rank, PrefillKey, PromptGuard, Reservation,
+};
 use crate::proxy::grpc::{Additions, GrpcResponse};
 use crate::proxy::sse::{self, ErrorEventScanner, PumpItem, StreamEnd, StreamEndReason};
 use crate::proxy::{ClosedConnection, Proxy};
@@ -43,6 +45,12 @@ const X_SGL_DECODE_URL: HeaderName = HeaderName::from_static("x-sgl-decode-url")
 // SGLang's DP controller dispatches to this rank; it outranks `routed_dp_rank` in the body.
 const X_DATA_PARALLEL_RANK: HeaderName = HeaderName::from_static("x-data-parallel-rank");
 type LoadGuards = (LoadGuard, RouterInflightLoadGuard, Option<DpRankGuard>);
+
+struct ResponseGuards {
+    _load: LoadGuards,
+    _reservation: Option<Box<Reservation>>,
+    first_byte_prompt: Option<PromptGuard>,
+}
 
 /// A plain worker, or a prefill worker paired with a decode worker for PD.
 #[derive(Clone)]
@@ -246,7 +254,7 @@ async fn dispatch_once<T: Transport>(
     // The engine gives fan-out item i the room `room + i`, so in PD decode looks
     // for each item on a different prefill rank; one pinned rank would break that.
     let unpin_prefill = dp_aware && decode.is_some() && request.fans_out;
-    let (prefill_rank, prefill_guard) = (dp_aware && !unpin_prefill)
+    let (prefill_rank, mut prefill_guard) = (dp_aware && !unpin_prefill)
         .then(|| prompt_dp_rank(ctx, request, &headers, &prefill))
         .flatten()
         .unzip();
@@ -308,6 +316,14 @@ async fn dispatch_once<T: Transport>(
         None,
         pd_closed,
     );
+    // Session affinity follows the response, even if PD prefill finishes early.
+    // A fan-out stream's first chunk only accounts for one item, so keep its
+    // whole prompt charge in the reservation until the response ends.
+    let mut reservation = prefill_guard.as_mut().and_then(|g| g.prefill.take());
+    let mut prompt = reservation
+        .as_mut()
+        .filter(|_| !request.fans_out)
+        .and_then(|r| r.prompt.take());
     let prefill_load_guards = (worker_load_guard, active_request_guard, prefill_guard);
 
     // In PD mode, prefill runs independently and decode supplies the client response.
@@ -325,7 +341,7 @@ async fn dispatch_once<T: Transport>(
                 path,
                 prefill_leg,
                 engine_rid.clone(),
-                prefill_load_guards,
+                (prefill_load_guards, prompt.take()),
                 bootstrap.room,
                 stream_abort.clone(),
                 decode_slot.clone(),
@@ -390,7 +406,11 @@ async fn dispatch_once<T: Transport>(
         path,
         response_leg,
         engine_rid.as_deref(),
-        response_load_guards,
+        ResponseGuards {
+            _load: response_load_guards,
+            _reservation: reservation,
+            first_byte_prompt: prompt,
+        },
         &metrics,
         expiration_token.clone(),
         stream_abort,
@@ -494,15 +514,10 @@ impl Drop for ReleaseOnDrop {
 
 fn release_on_first_byte(
     slot: Option<DecodeSlot>,
-    guards: &mut LoadGuards,
+    guards: &mut ResponseGuards,
     first_byte: Box<dyn FnOnce() + Send + 'static>,
 ) -> Box<dyn FnOnce() + Send + 'static> {
-    // Keep rank occupancy and session affinity until the stream ends.
-    let prompt = guards
-        .2
-        .as_mut()
-        .and_then(|g| g.prefill.as_mut())
-        .and_then(|r| r.prompt.take());
+    let prompt = guards.first_byte_prompt.take();
     if slot.is_none() && prompt.is_none() {
         return first_byte;
     }
@@ -537,7 +552,7 @@ trait Transport: Clone + Send + Sync + 'static {
         path: &'static str,
         leg: Leg,
         engine_rid: Option<&str>,
-        load_guards: LoadGuards,
+        load_guards: ResponseGuards,
         metrics: &DispatchMetrics,
         expiration: CancellationToken,
         stream_abort: CancellationToken,
@@ -638,7 +653,7 @@ impl Transport for Http {
         path: &'static str,
         leg: Leg,
         engine_rid: Option<&str>,
-        load_guards: LoadGuards,
+        load_guards: ResponseGuards,
         metrics: &DispatchMetrics,
         expiration: CancellationToken,
         stream_abort: CancellationToken,
@@ -754,7 +769,7 @@ impl Transport for Grpc {
         _path: &'static str,
         leg: Leg,
         engine_rid: Option<&str>,
-        mut load_guards: LoadGuards,
+        mut load_guards: ResponseGuards,
         metrics: &DispatchMetrics,
         expiration: CancellationToken,
         stream_abort: CancellationToken,
@@ -1078,7 +1093,7 @@ fn spawn_prefill_request<T: Transport>(
     path: &'static str,
     leg: Leg,
     engine_rid: Option<String>,
-    load_guards: LoadGuards,
+    load_guards: (LoadGuards, Option<PromptGuard>),
     bootstrap_room: u64,
     stream_abort: CancellationToken,
     slot: Option<DecodeSlot>,
@@ -1245,7 +1260,7 @@ async fn forward_to_response_worker(
     headers: &HeaderMap,
     body: Bytes,
     engine_rid: Option<&str>,
-    mut load_guards: LoadGuards,
+    mut load_guards: ResponseGuards,
     metrics: &DispatchMetrics,
     expiration: CancellationToken,
     stream_abort: CancellationToken,

@@ -177,8 +177,27 @@ async fn submit_pending(
 
 #[tokio::test]
 async fn least_prefill_streaming_prompt() {
-    use futures::StreamExt;
+    let mut prompt = body();
+    prompt["stream"] = json!(true);
+    prompt["messages"][0]["content"] = json!("hi ".repeat(2000));
     let chunk = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
+    check_streaming_prompt("/v1/chat/completions", prompt, chunk, false).await;
+}
+
+#[tokio::test]
+async fn least_prefill_streaming_batch_keeps_prompt_charge() {
+    let batch = json!({"model": MODEL, "input_ids": [[1], vec![2; 32000]], "stream": true});
+    let chunk = "data: {\"index\":0,\"text\":\"hi\"}\n\n";
+    check_streaming_prompt("/generate", batch, chunk, true).await;
+}
+
+async fn check_streaming_prompt(
+    path: &str,
+    prompt: serde_json::Value,
+    chunk: &'static str,
+    batch: bool,
+) {
+    use futures::StreamExt;
     let w = MockWorker::start_slow_stream(vec![chunk; 30], Duration::from_millis(100)).await;
     let mut cfg = config();
     cfg.model.dp_aware = true;
@@ -186,10 +205,7 @@ async fn least_prefill_streaming_prompt() {
     cfg.model.cache_aware = None;
     cfg.model.dp_rank_policy = DpRankPolicy::LeastPrefill;
     let app = router(cfg, &[(&w, WorkerMode::Plain, 2)], Default::default());
-    let mut prompt = body();
-    prompt["stream"] = json!(true);
-    prompt["messages"][0]["content"] = json!("hi ".repeat(2000));
-    let req = Request::post("/v1/chat/completions")
+    let req = Request::post(path)
         .header("content-type", "application/json")
         .body(Body::from(prompt.to_string()))
         .unwrap();
@@ -202,10 +218,8 @@ async fn least_prefill_streaming_prompt() {
     let short = submit_pending(&app, &w, false, false).await;
     assert_ne!(short, long);
     let next = submit_pending(&app, &w, false, false).await;
-    assert_eq!(
-        next, long,
-        "already decoding={long}, short={short}, next={next}"
-    );
+    // The first chunk only proves the short item in a batch finished prefill.
+    assert_eq!(next, if batch { short } else { long });
     drop(stream);
 }
 
@@ -223,6 +237,61 @@ async fn least_prefill_sticky_prompt_cost() {
         next, short,
         "sticky long={long}, short={short}, next={next}"
     );
+}
+
+#[tokio::test]
+async fn least_prefill_pd_keeps_session_during_decode() {
+    use futures::StreamExt;
+    use sgl_router::config::AffinityConfig;
+    let chunk = "data: {\"index\":0,\"text\":\"hi\"}\n\n";
+    let prefill = MockWorker::start(vec![chunk]).await;
+    let decode = MockWorker::start_slow_stream(vec![chunk; 30], Duration::from_millis(100)).await;
+    let mut cfg = config();
+    cfg.model.dp_aware = true;
+    cfg.model.policy = PolicyKind::SessionAware;
+    cfg.model.cache_aware = None;
+    cfg.model.dp_rank_policy = DpRankPolicy::LeastPrefill;
+    cfg.model.affinity = Some(AffinityConfig {
+        session_id_header: KEY.into(),
+        session_idle_secs: 0,
+        ..Default::default()
+    });
+    cfg.proxy.stream_after_prefill = true;
+    let workers = [
+        (&prefill, WorkerMode::Prefill, 2),
+        (&decode, WorkerMode::Decode, 1),
+    ];
+    let ctx = context(
+        cfg,
+        &workers,
+        Default::default(),
+        EngineReportedLoadTable::new(),
+    );
+    let worker = ctx.registry.get(&WorkerId(prefill.url.clone())).unwrap();
+    let app = build_router(Arc::new(ctx));
+    let req = Request::post("/generate")
+        .header("content-type", "application/json")
+        .header(KEY, "session-42")
+        .body(Body::from(
+            json!({"model": MODEL, "input_ids": [1], "stream": true}).to_string(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert!(response.status().is_success());
+    let mut stream = response.into_body().into_data_stream();
+    stream.next().await.unwrap().unwrap();
+    let rank = prefill.captured.lock().unwrap().headers[RANK].clone();
+    let first = rank.parse::<u32>().unwrap();
+    // Prefill released both its rank slot and prompt charge. An unrelated
+    // request can pick that rank when the other has one in-flight request.
+    assert_eq!(worker.dp_rank_inflight(first), 0);
+    let busy = worker.dp_rank_guard(1 - first);
+    assert_eq!(submit_pending(&app, &prefill, false, false).await, rank);
+    drop(busy);
+    // With zero idle timeout, only the live decode can keep the session here.
+    let _busy = worker.dp_rank_guard(first);
+    assert_eq!(submit_pending(&app, &prefill, false, true).await, rank);
+    drop(stream);
 }
 
 #[tokio::test]
