@@ -16,7 +16,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
 )
 from sglang.multimodal_gen.runtime.loader.utils import component_residency_bytes
 from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    component_residency_strategies,
+    component_residency_strategies as residency_strategies,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers import (
     host_memory_breakdown,
     host_memory_budget,
 )
@@ -181,12 +183,12 @@ def test_component_offload_xpu_prefetch_only_when_it_fits(monkeypatch, free_gib,
     monkeypatch.setattr(current_platform, "is_xpu", lambda: True)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
     monkeypatch.setattr(
-        component_residency_strategies,
+        residency_strategies,
         "get_local_torch_device",
         lambda: torch.device("cpu"),
     )
     monkeypatch.setattr(
-        component_residency_strategies,
+        residency_strategies,
         "_module_ready_on_local_device",
         lambda *a, **k: False,
     )
@@ -381,14 +383,10 @@ def test_component_offload_keeps_preferred_component_after_warmup(
     monkeypatch, strategy_cls, free_bytes
 ):
     empty_cache = Mock()
+    monkeypatch.setattr(residency_strategies, "_empty_device_cache", empty_cache)
+    monkeypatch.setattr(residency_strategies, "_device_free_bytes", lambda: free_bytes)
     monkeypatch.setattr(
-        component_residency_strategies, "_empty_device_cache", empty_cache
-    )
-    monkeypatch.setattr(
-        component_residency_strategies, "_device_free_bytes", lambda: free_bytes
-    )
-    monkeypatch.setattr(
-        component_residency_strategies,
+        residency_strategies,
         "_module_ready_on_local_device",
         lambda *args, **kwargs: False,
     )
@@ -415,14 +413,10 @@ def test_component_offload_keeps_preferred_component_after_warmup(
 def test_component_offload_warmup_rechecks_memory_after_releasing_cache(monkeypatch):
     empty_cache = Mock()
     free_bytes = Mock(side_effect=[0, 8 * 1024**3])
+    monkeypatch.setattr(residency_strategies, "_empty_device_cache", empty_cache)
+    monkeypatch.setattr(residency_strategies, "_device_free_bytes", free_bytes)
     monkeypatch.setattr(
-        component_residency_strategies, "_empty_device_cache", empty_cache
-    )
-    monkeypatch.setattr(
-        component_residency_strategies, "_device_free_bytes", free_bytes
-    )
-    monkeypatch.setattr(
-        component_residency_strategies,
+        residency_strategies,
         "_module_ready_on_local_device",
         lambda *args, **kwargs: False,
     )
@@ -449,12 +443,8 @@ def test_component_offload_warmup_keeps_ready_component_without_budget_check(
 ):
     empty_cache = Mock()
     free_bytes = Mock(return_value=0)
-    monkeypatch.setattr(
-        component_residency_strategies, "_empty_device_cache", empty_cache
-    )
-    monkeypatch.setattr(
-        component_residency_strategies, "_device_free_bytes", free_bytes
-    )
+    monkeypatch.setattr(residency_strategies, "_empty_device_cache", empty_cache)
+    monkeypatch.setattr(residency_strategies, "_device_free_bytes", free_bytes)
     strategy = ComponentOffloadStrategy()
     strategy.prepare_for_use = Mock()
     strategy.wait_for_use = Mock()
@@ -473,18 +463,14 @@ def test_component_offload_warmup_keeps_ready_component_without_budget_check(
 
 
 def test_component_offload_warmup_propagates_non_oom_errors(monkeypatch):
+    monkeypatch.setattr(residency_strategies, "_device_free_bytes", lambda: 8 * 1024**3)
     monkeypatch.setattr(
-        component_residency_strategies, "_device_free_bytes", lambda: 8 * 1024**3
-    )
-    monkeypatch.setattr(
-        component_residency_strategies,
+        residency_strategies,
         "_module_ready_on_local_device",
         lambda *args, **kwargs: False,
     )
     empty_cache = Mock()
-    monkeypatch.setattr(
-        component_residency_strategies, "_empty_device_cache", empty_cache
-    )
+    monkeypatch.setattr(residency_strategies, "_empty_device_cache", empty_cache)
     strategy = ComponentOffloadStrategy()
     strategy.prepare_for_use = Mock(side_effect=RuntimeError("invalid dtype"))
     strategy.finish_use = Mock()
@@ -519,7 +505,7 @@ def test_component_offload_warmup_preload_failure_leaves_component_offloaded(
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
     monkeypatch.setattr(
-        component_residency_strategies,
+        residency_strategies,
         "_module_ready_on_local_device",
         lambda *args, **kwargs: False,
     )
@@ -560,7 +546,7 @@ def test_component_offload_warmup_preload_sizes_cast_to_target_dtype(monkeypatch
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
     monkeypatch.setattr(
-        component_residency_strategies,
+        residency_strategies,
         "_module_ready_on_local_device",
         lambda *args, **kwargs: False,
     )
@@ -1520,7 +1506,7 @@ def test_component_offload_restores_cpu_after_failed_device_transfer():
 
     with (
         patch.object(
-            component_residency_strategies,
+            residency_strategies,
             "_module_to_local_device",
             side_effect=error,
         ),
