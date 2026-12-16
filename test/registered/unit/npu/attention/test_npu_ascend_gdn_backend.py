@@ -387,7 +387,7 @@ class TestForwardExtend(CustomTestCase):
         ):
             states = backend.state_layer_cache.return_value.temporal
             states.copy_(torch.arange(states.numel()).view_as(states))
-            for slots in ([0, 1], [-1, 0], [2, 2]):
+            for slots in ([0, 1], [states.size(0) - 1, 0], [2, 2]):
                 with self.subTest(slots=slots):
                     indices = torch.tensor(slots, dtype=torch.int32)
                     backend.forward_metadata.mamba_cache_indices = indices
