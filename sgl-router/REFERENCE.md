@@ -381,8 +381,10 @@ router forwards bodies unchanged. The settings:
   single image larger than 64 MiB, raise both router limits and ensure the
   engines allow it. The total counts every reference, including cache hits
   and repeated URLs, because the body carries each copy.
-- `--mm-prefetch-max-images` (256): the most images one request may download.
-  Cache hits do not count.
+- `--mm-prefetch-max-images` (256): the most distinct uncached images one
+  request may download; cache hits and repeated URLs do not count toward this
+  limit. Raw http(s) image references in a single request are also capped at
+  `max(--mm-prefetch-max-images, 4096)` before URL parsing and cache lookup.
 - `--mm-prefetch-concurrency` (8): parallel downloads per request.
 - `--mm-prefetch-global-concurrency` (256): downloads in flight across the
   router. One image host can hold at most a quarter of them, so a host that

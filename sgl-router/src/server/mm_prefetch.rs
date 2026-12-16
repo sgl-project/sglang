@@ -1080,14 +1080,7 @@ fn image_url_parts(request: &Value) -> impl Iterator<Item = &Value> {
 
 #[cfg(test)]
 pub(crate) fn http_image_urls(request: &Value) -> Vec<&str> {
-    image_url_parts(request)
-        .filter_map(|part| match part.get("image_url") {
-            Some(Value::String(s)) => Some(s.as_str()),
-            Some(Value::Object(o)) => o.get("url").and_then(Value::as_str),
-            _ => None,
-        })
-        .filter(|url| is_http(url))
-        .collect()
+    collect_http_image_urls(request, usize::MAX)
 }
 
 fn collect_http_image_urls(request: &Value, max_refs: usize) -> Vec<&str> {

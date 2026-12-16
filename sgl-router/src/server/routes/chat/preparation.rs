@@ -1361,35 +1361,37 @@ fn build_outgoing_body(
             return Ok(spliced);
         }
     }
-    let parsed = match parsed_body {
-        Some(cached_body) => cached_body,
-        None => serde_json::from_slice(body).map_err(|_| invalid_request())?,
-    };
-    let mut body_fields = match parsed {
-        Value::Object(map) => map,
-        _ => {
-            return Err(invalid_request());
+    crate::off_worker::run_for_body(body.len(), || {
+        let parsed = match parsed_body {
+            Some(cached_body) => cached_body,
+            None => serde_json::from_slice(body).map_err(|_| invalid_request())?,
+        };
+        let mut body_fields = match parsed {
+            Value::Object(map) => map,
+            _ => {
+                return Err(invalid_request());
+            }
+        };
+        if let Some(rid) = rid {
+            body_fields.insert("rid".into(), Value::String(rid.to_owned()));
         }
-    };
-    if let Some(rid) = rid {
-        body_fields.insert("rid".into(), Value::String(rid.to_owned()));
-    }
-    for (field, default) in sampling_defaults {
-        body_fields.insert(field.wire_name().into(), default.clone().into());
-    }
-    if let Some(token_ids) = input_ids {
-        body_fields.insert("input_ids".into(), json!(token_ids));
-    }
-    if let Some(bootstrap) = bootstrap {
-        body_fields.insert("bootstrap_host".into(), json!(bootstrap.host));
-        // A missing port must be JSON null, not omitted; the engine's validator distinguishes them.
-        body_fields.insert("bootstrap_port".into(), json!(bootstrap.port));
-        body_fields.insert("bootstrap_room".into(), json!(bootstrap.room));
-    }
-    let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
-        ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
-    })?;
-    Ok(Bytes::from(bytes))
+        for (field, default) in sampling_defaults {
+            body_fields.insert(field.wire_name().into(), default.clone().into());
+        }
+        if let Some(token_ids) = input_ids {
+            body_fields.insert("input_ids".into(), json!(token_ids));
+        }
+        if let Some(bootstrap) = bootstrap {
+            body_fields.insert("bootstrap_host".into(), json!(bootstrap.host));
+            // A missing port must be JSON null, not omitted; the engine's validator distinguishes them.
+            body_fields.insert("bootstrap_port".into(), json!(bootstrap.port));
+            body_fields.insert("bootstrap_room".into(), json!(bootstrap.room));
+        }
+        let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
+            ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
+        })?;
+        Ok(Bytes::from(bytes))
+    })
 }
 
 /// Forward generated IDs only for request shapes verified against the engine.
