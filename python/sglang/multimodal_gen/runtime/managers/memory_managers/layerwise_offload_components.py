@@ -14,6 +14,20 @@ RESIDENCY_POLICY_LEADING = "leading"
 RESIDENCY_POLICY_STRIDED = "strided"
 RESIDENCY_POLICIES = (RESIDENCY_POLICY_LEADING, RESIDENCY_POLICY_STRIDED)
 
+# How long those layers stay. `stage`: placed when the component's stage starts
+# running its layers for a request, released when that stage finishes, host
+# copy kept. `permanent`: placed at load, no host copy, never released.
+RESIDENCY_LIFETIME_STAGE = "stage"
+RESIDENCY_LIFETIME_PERMANENT = "permanent"
+RESIDENCY_LIFETIMES = (RESIDENCY_LIFETIME_STAGE, RESIDENCY_LIFETIME_PERMANENT)
+# `forward` was the first name of `stage` and is still accepted.
+RESIDENCY_LIFETIME_ALIASES = {"forward": RESIDENCY_LIFETIME_STAGE}
+
+
+def normalize_residency_lifetime(value: str) -> str:
+    return RESIDENCY_LIFETIME_ALIASES.get(value, value)
+
+
 # Components whose layerwise policy has been validated as a better default than
 # component-level CPU offload when the user has not pinned their placement.
 LAYERWISE_OFFLOAD_DEFAULT_GROUP_COMPONENTS = (
@@ -46,6 +60,7 @@ VAE_COMPONENT_NAMES = frozenset(
         "audio_vae",
         "vocoder",
         "spatial_upsampler",
+        "latent_upscaler",
         "condition_image_encoder",
         "delight_vae",
         "diffusion_decoder",

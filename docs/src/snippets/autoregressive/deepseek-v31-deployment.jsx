@@ -28,7 +28,7 @@ export const DeepSeekV31Deployment = () => {
       type: 'checkbox',
       items: [
         { id: 'tp', label: 'TP', default: true, required: true },
-        { id: 'dp', label: 'DP attention', default: false, disabledWhen: (v) => v.hardware === 'xeon' },
+        { id: 'dp', label: 'DP attention', default: false },
         { id: 'ep', label: 'EP', default: false, disabledWhen: (v) => v.hardware === 'xeon' },
         { id: 'mtp', label: 'Multi-token Prediction', default: false, disabledWhen: (v) => v.hardware === 'xeon' }
       ]
@@ -88,9 +88,7 @@ export const DeepSeekV31Deployment = () => {
     setValues(prev => {
       const next = { ...prev, [optionName]: value };
       if (optionName === 'hardware') {
-        if (next.hardware === 'xeon') {
-          next.modelname = 'v31terminusint8';
-        } else {
+        if (next.hardware !== 'xeon') {
           const m = options.modelname.items.find(i => i.id === next.modelname);
           if (m && m.xeonOnly) {
             next.modelname = options.modelname.items.find(i => !i.xeonOnly && i.default)?.id || 'v31';
@@ -148,7 +146,13 @@ export const DeepSeekV31Deployment = () => {
     // TP is mandatory
     cmd += isXeon ? ` \\\n  --tp 6` : ` \\\n  --tp 8`;
     if (strategyArray.includes('dp')) {
-      cmd += ` \\\n  --dp 8 \\\n  --enable-dp-attention`;
+      if(!isXeon){
+        cmd += ` \\\n  --attn-dp-size 8`;
+      }
+      else{
+        cmd += ` \\\n  --attn-dp-size 6`;
+      }
+
     }
     if (strategyArray.includes('ep')) {
       cmd += ` \\\n  --ep 8`;

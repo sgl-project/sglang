@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import _register_op, register_kernel
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import (
-    CapabilityRequirement,
-    FormatSignature,
+    CUDA_ONLY,
+    CUDA_SM12X,
+    CUDA_SM89_PLUS,
+    HIP_ONLY,
     KernelBackend,
     KernelSpec,
 )
@@ -16,24 +18,20 @@ from sglang.kernels.spec import (
 if TYPE_CHECKING:
     import torch
 
-_CUDA = frozenset({CapabilityRequirement.CUDA})
+_register_op(
+    "quantization.groupwise_int8_dequant", KernelBackend.TRITON, capabilities=CUDA_ONLY
+)
+
 
 register_kernel(
     KernelSpec(
         op="quantization.sgl_per_token_quant_fp8",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.quantization.per_token_quant_fp8:per_token_quant_fp8",
-        capabilities=_CUDA,
-        format_signature=FormatSignature(
-            supported_dtypes=("float8_e4m3fn",),
-            in_place=True,
-            description="per-token FP8 quantization into output_q/output_s",
-        ),
-        description="Per-token FP8 quantization (sglang.kernels.jit).",
+        capabilities=CUDA_ONLY,
     )
 )
-# fp8 / int8 are legacy aliases of the same 8bit kernel in the wheel; register
-# each public name so runtime imports resolve to a stable spec.
+# fp8 / int8 are legacy aliases of the same 8bit kernel in the wheel.
 for _name in (
     "sgl_per_token_group_quant_8bit",
     "sgl_per_token_group_quant_fp8",
@@ -44,33 +42,22 @@ for _name in (
             op=f"quantization.{_name}",
             backend=KernelBackend.AOT,
             target=f"sgl_kernel:{_name}",
-            format_signature=FormatSignature(
-                in_place=True,
-                description="per-token-group 8-bit quantization",
-            ),
-            description=f"{_name} (sgl_kernel wheel).",
         )
     )
 del _name
 
-register_kernel(
-    KernelSpec(
-        op="quantization.per_token_group_quant",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.quantization.per_token_group_quant:per_token_group_quant",
-        capabilities=_CUDA,
-        format_signature=FormatSignature(
-            supported_dtypes=("float8_e4m3fn", "int8"),
-            in_place=True,
-            description=(
-                "trait-driven per-token-group quantization: bf16/fp16 input, "
-                "group size 16..256, fp32 or packed-UE8M0 scales in row/col-major "
-                "layouts, optional fused silu_and_mul and masked EP-MoE schedule"
-            ),
-        ),
-        description="Unified per-token-group quantization (sglang.kernels.jit).",
-    )
+_register_op(
+    "quantization.per_token_group_quant", KernelBackend.JIT, capabilities=CUDA_ONLY
 )
+
+for _name in ("pack_moe_fp8", "unpack_moe_fp8"):
+    _register_op(
+        f"quantization.{_name}",
+        KernelBackend.TRITON,
+        module="moe_fp8_packet",
+        capabilities=CUDA_ONLY,
+    )
+del _name
 
 
 def sgl_per_token_quant_fp8(
@@ -113,53 +100,9 @@ def sgl_per_token_group_quant_8bit(
     )
 
 
-# Legacy aliases kept for source compatibility with existing call sites.
-sgl_per_token_group_quant_fp8 = sgl_per_token_group_quant_8bit
-sgl_per_token_group_quant_int8 = sgl_per_token_group_quant_8bit
-
-
-def per_token_group_quant(
-    input: torch.Tensor,
-    output_q: Optional[torch.Tensor] = None,
-    output_s: Optional[torch.Tensor] = None,
-    group_size: int = 128,
-    scale_ue8m0: bool = False,
-    fuse_silu_and_mul: bool = False,
-    masked_m: Optional[torch.Tensor] = None,
-    expected_m: Optional[int] = None,
-    *,
-    out_dtype: Optional[torch.dtype] = None,
-    column_major_scales: bool = False,
-):
-    """Unified per-token-group quantization (JIT). Returns ``(x_q, x_s)``.
-
-    bf16/fp16 input, fp8_e4m3/int8 output, group size 16..256, fp32 or
-    packed-UE8M0 scales in row-/col-major layouts, optional fused
-    ``silu_and_mul`` and masked EP-MoE schedule (``masked_m`` +
-    ``expected_m`` grid hint). Pass ``output_q``/``output_s`` to quantize into
-    caller-owned buffers (layout inferred from their dtype/strides), or omit
-    both to have them allocated.
-    """
-    return get_kernel("quantization.per_token_group_quant", KernelBackend.JIT)(
-        input,
-        output_q,
-        output_s,
-        group_size,
-        scale_ue8m0,
-        fuse_silu_and_mul,
-        masked_m,
-        expected_m,
-        out_dtype=out_dtype,
-        column_major_scales=column_major_scales,
-    )
-
-
 __all__ = [
     "sgl_per_token_quant_fp8",
     "sgl_per_token_group_quant_8bit",
-    "sgl_per_token_group_quant_fp8",
-    "sgl_per_token_group_quant_int8",
-    "per_token_group_quant",
 ]
 
 
@@ -167,43 +110,93 @@ __all__ = [
 # srt/layers/quantization (RFC #29630, Phase 2.5); registered for inventory.
 # Import them from their modules.
 _TRITON_KERNELS = [
-    ("fp8_kernel", "per_token_group_quant_8bit"),
     ("fp8_kernel", "sglang_per_token_group_quant_fp8"),
-    ("fp8_kernel", "sglang_per_token_group_quant_8bit"),
     ("fp8_kernel", "sglang_per_token_quant_fp8"),
     ("fp8_kernel", "static_quant_fp8"),
-    ("fp8_kernel", "w8a8_block_fp8_matmul"),
+    ("fp8_kernel", "dequant_group_fp8_to_bf16"),
     ("fp8_kernel", "per_tensor_quant_mla_fp8"),
     ("fp8_kernel", "per_token_group_quant_mla_deep_gemm_masked_fp8"),
-    ("fp8_kernel", "per_token_group_quant_fp8_hopper_moe_mn_major"),
-    ("fp8_kernel", "per_group_transpose"),
-    ("fp8_kernel", "triton_scaled_mm"),
+    ("fp8_kernel", "block_quant_fp8"),
     ("int8_kernel", "per_token_quant_int8"),
     ("int8_kernel", "per_token_group_quant_int8"),
-    ("int8_kernel", "w8a8_block_int8_matmul"),
     ("awq_triton", "awq_dequantize_triton"),
-    ("awq_triton", "awq_gemm_triton"),
+    ("rocm_upscale", "upscale"),
+    ("rocm_upscale", "upscale_mxfp4"),
     ("mxfp8_amd_gfx95", "mxfp8_e4m3_quantize"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
-    register_kernel(
-        KernelSpec(
-            op=f"quantization.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.quantization.{_mod}:{_fn}",
-        )
-    )
+    _register_op(f"quantization.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
+_register_op(
+    "quantization.mxfp8_quantize_swizzled",
+    KernelBackend.TRITON,
+    module="mxfp8_swizzled_triton",
+    capabilities=CUDA_ONLY,
+)
+_register_op(
+    "quantization.mxfp8_group_quant", KernelBackend.JIT, capabilities=CUDA_ONLY
+)
+_register_op("quantization.mxfp4_dequant", KernelBackend.JIT, capabilities=CUDA_ONLY)
+_register_op(
+    "quantization.quantize_fp4_indexer_tensor",
+    KernelBackend.TRITON,
+    module="fp4_indexer_quant",
+)
+_register_op(
+    "quantization.downcast_to_mxfp4",
+    KernelBackend.TRITON,
+    module="sail_mxfp4",
+    capabilities=CUDA_SM89_PLUS,
+)
+_register_op(
+    "quantization.preprocess_mxfp4_w4a16_mma_scales",
+    KernelBackend.TORCH,
+    module="sail_mxfp4",
+)
+
+# act_quant also has a TileLang implementation (act_quant_tilelang, used on HIP);
+# KernelBackend has no TileLang provenance, so only the Triton one is inventoried.
+_register_op("quantization.act_quant", KernelBackend.TRITON, module="act_quant_triton")
+_register_op(
+    "quantization.split_fp32_to_bf16x3",
+    KernelBackend.TRITON,
+    module="bf16x3_split",
+    capabilities=CUDA_ONLY,
+)
+
+
+# Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
+# Triton attention backends dispatch to by shape; registered for inventory.
+_MUSE_SPARK_GFX950_KERNELS = [
+    (
+        "mxfp4_quant_rows",
+        "mxfp4_quant_rows",
+        "per-row MXFP4 (E8M0 per 32) activation quant, runtime M",
+    ),
+]
+for _mod, _fn, _desc in _MUSE_SPARK_GFX950_KERNELS:
+    _register_op(
+        f"quantization.{_fn}", KernelBackend.TRITON, module=_mod, capabilities=HIP_ONLY
+    )
+del _mod, _fn, _desc
 register_kernel(
     KernelSpec(
-        op="quantization.nvfp4_gemm_swiglu_nvfp4_quant",
-        backend=KernelBackend.CUTE_DSL,
-        target=(
-            "sglang.kernels.ops.quantization.nvfp4_gemm_swiglu_nvfp4_quant"
-            ":nvfp4_gemm_swiglu_nvfp4_quant"
-        ),
-        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
-        description="Fused NVFP4 GEMM + SwiGLU + NVFP4 quant (CuTe DSL, SM100).",
+        op="quantization.inkling2_mxfp8_weight_scales_sm120",
+        backend=KernelBackend.TORCH,
+        target="sglang.kernels.ops.quantization.inkling2_mxfp8_scales_sm120:mxfp8_weight_scales",
+        capabilities=CUDA_SM12X,
     )
 )
+# E4M3 rows with one FP32 scale per (token, head), grouped by rank for a Ulysses
+# all-to-all (multimodal_gen's FP8 exchange).
+for _fn in ("quantize_records", "dequantize_records"):
+    register_kernel(
+        KernelSpec(
+            op=f"quantization.ulysses_fp8_{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.quantization.ulysses_fp8:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn

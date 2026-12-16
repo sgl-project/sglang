@@ -19,7 +19,7 @@ an explicit address); off by default so an upgrade never reserves a port a
 co-hosted neighbor's KV publisher binds. The port comes from
 `resolve_load_pub_range` (the same function `/server_info` advertises with,
 so the two cannot drift). With `auto`, a worker's ZMQ footprint is
-`2 * dp_size` ports after its KV base (`2 * dp_size + 1` with the
+`2 * num_dp_ranks` ports after its KV base (`2 * num_dp_ranks + 1` with the
 conventional adjacent replay), so co-hosted workers must space their KV
 bases that far apart or move the range with an explicit address.
 """
@@ -42,10 +42,10 @@ from sglang.srt.disaggregation.kv_events import (
     resolve_load_pub_range,
     select_kv_publisher_dp_rank,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.network import NetworkAddress, is_zmq_endpoint_ipv6
 
 if TYPE_CHECKING:
-    from sglang.srt.distributed.parallel_state_wrapper import ParallelState
     from sglang.srt.managers.load_snapshot import LoadSnapshot
 
 logger = logging.getLogger(__name__)
@@ -99,6 +99,13 @@ class LoadStat(
     max_running_requests: int = 0  # Scheduler running-request limit
     total_prefill_uncached_tokens: int = 0  # Cumulative uncached prefill tokens
     total_prefill_busy_us: int = 0  # Cumulative prefill step time in microseconds
+    num_waiting_prefetch_tokens: int = 0  # L3 tokens queued/running in prefetch
+    total_prefetch_tokens: int = 0  # Cumulative L3 tokens loaded via prefetch
+    total_prefetch_busy_us: int = 0  # Cumulative L3 prefetch transfer time in us
+    total_prefill_steps: int = 0  # Cumulative prefill forward steps
+    total_decode_steps: int = 0  # Cumulative decode forward steps
+    total_decode_busy_us: int = 0  # Cumulative decode step time in us
+    total_prefetch_reqs: int = 0  # Cumulative L3 prefetch requests completed
 
 
 def _open_pub_socket(endpoint: str) -> zmq.Socket:
@@ -132,7 +139,6 @@ class SchedulerLoadPublisher:
         self,
         *,
         kv_events_config: Optional[str],
-        ps: ParallelState,
         load_publish_endpoint: Optional[str] = None,
         publish_interval: int = LOAD_PUBLISH_INTERVAL,
     ) -> None:
@@ -147,7 +153,7 @@ class SchedulerLoadPublisher:
         self._last_counts: Optional[tuple] = None
         self._last_publish_ts = 0.0
         self._publish_failed = False
-        if not is_kv_publisher_rank(kv_events_config, ps):
+        if not is_kv_publisher_rank(kv_events_config):
             return
         try:
             cfg = KVEventsConfig.from_cli(kv_events_config)
@@ -165,7 +171,7 @@ class SchedulerLoadPublisher:
         resolved, reason = resolve_load_pub_range(
             kv_endpoint=cfg.endpoint,
             replay_endpoint=cfg.replay_endpoint,
-            dp_size=ps.dp_size,
+            dp_size=get_parallel().num_dp_ranks,
             load_publish_endpoint=load_publish_endpoint,
         )
         if resolved is None:
@@ -173,8 +179,9 @@ class SchedulerLoadPublisher:
                 logger.warning("load-publisher disabled: %s", reason)
             return
         host, base = resolved
+        parallel = get_parallel()
         self._rank = select_kv_publisher_dp_rank(
-            ps.attn_dp_size, ps.attn_dp_rank, ps.dp_rank
+            parallel.attn_dp_size, parallel.attn_dp_rank, parallel.dp_rank
         )
         endpoint = NetworkAddress(host, base + self._rank).to_tcp()
         try:
@@ -230,6 +237,8 @@ class SchedulerLoadPublisher:
         now = time.monotonic()
         try:
             load = snapshot if snapshot is not None else load_provider()
+            decode_steps = int(load.decode_moments[0]) if load.decode_moments else 0
+            decode_busy_us = int(load.decode_moments[2]) if load.decode_moments else 0
             counts = (
                 load.num_running_reqs,
                 load.num_waiting_reqs,
@@ -240,26 +249,20 @@ class SchedulerLoadPublisher:
                 load.max_running_requests,
                 load.total_prefill_uncached_tokens,
                 load.total_prefill_busy_us,
+                load.num_waiting_prefetch_tokens,
+                load.total_prefetch_tokens,
+                load.total_prefetch_busy_us,
+                load.total_prefill_steps,
+                decode_steps,
+                decode_busy_us,
+                load.total_prefetch_reqs,
             )
             if (
                 counts == self._last_counts
                 and now - self._last_publish_ts < LOAD_PUBLISH_HEARTBEAT_S
             ):
                 return
-            payload = _encoder.encode(
-                LoadStat(
-                    num_running_reqs=counts[0],
-                    num_waiting_reqs=counts[1],
-                    num_tokens=counts[2],
-                    max_total_num_tokens=counts[3],
-                    attn_dp_rank=self._rank,
-                    num_waiting_uncached_tokens=counts[4],
-                    num_total_tokens=counts[5],
-                    max_running_requests=counts[6],
-                    total_prefill_uncached_tokens=counts[7],
-                    total_prefill_busy_us=counts[8],
-                )
-            )
+            payload = _encoder.encode(LoadStat(*counts[:4], self._rank, *counts[4:]))
             seq = next(self._seq).to_bytes(8, "big")
             # PUB never blocks — it sheds at HWM. A silently dropped reading is
             # superseded by the next heartbeat.

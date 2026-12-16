@@ -2,7 +2,11 @@
 title: Qwen2.5-VL
 metatags:
     description: "Deploy Qwen2.5-VL vision-language models with SGLang on AMD MI300X - available in 3B to 72B sizes with enhanced visual understanding."
+modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a></div>
 
 import { Qwen25VLDeployment } from '/src/snippets/autoregressive/qwen25-vl-deployment.jsx';
 
@@ -37,7 +41,7 @@ This section provides deployment configurations optimized for AMD MI300X, MI325X
 
 ### 3.1 Basic Configuration
 
-The Qwen2.5-VL series offers models in various sizes. The following configurations have been verified on AMD MI300X, MI325X and MI355X GPUs as well as Intel Xeon CPUs.
+The Qwen2.5-VL series offers models in various sizes. The following configurations have been verified on AMD MI300X, MI325X and MI355X GPUs as well as Intel Xeon CPUs and Arc Pro B-Series GPUs(codename: BMG (Battlemage)).
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform and model size.
 
@@ -211,7 +215,7 @@ python -m sglang.launch_server \
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \
@@ -281,7 +285,7 @@ Max ITL (ms):                            23.60
 - Benchmark Command:
 
 ```shell Command
-python3 -m sglang.bench_serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \

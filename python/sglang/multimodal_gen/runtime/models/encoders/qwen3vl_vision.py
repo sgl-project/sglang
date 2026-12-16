@@ -8,16 +8,20 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from sglang.multimodal_gen.runtime.models.encoders.qwen_vl_vision import (
     PackedSequenceMetadata,
-    QwenVLVisionAttention,
+    qwen_vl_vision_attention,
 )
+from sglang.srt.layers.linear import LinearParallelGroup
 from sglang.srt.models.qwen3_vl import (
     Qwen3_VisionMLP,
     Qwen3VLMoeVisionPatchMerger,
     Qwen3VLVisionPatchEmbed,
+)
+from sglang.srt.models.utils import (
+    compute_cu_seqlens_from_grid_numpy,
+    vision_position_ids,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -30,12 +34,29 @@ class Qwen3VLVisionOutput:
 
 
 class Qwen3VLVisionRotaryEmbedding(nn.Module):
+    recompute_on_device_change = False
+
     def __init__(self, dim: int, theta: float = 10000.0) -> None:
         super().__init__()
+        self.dim = dim
+        self.theta = theta
         inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self._inv_freq_device = inv_freq.device
 
     def forward(self, sequence_length: int) -> torch.Tensor:
+        if (
+            self.recompute_on_device_change
+            and self.inv_freq.device != self._inv_freq_device
+        ):
+            # match resident initialization: CPU and GPU pow round differently
+            indices = torch.arange(
+                0, self.dim, 2, dtype=torch.float32, device=self.inv_freq.device
+            )
+            self.inv_freq = (1.0 / (self.theta ** (indices / self.dim))).to(
+                self.inv_freq.dtype
+            )
+            self._inv_freq_device = self.inv_freq.device
         positions = torch.arange(
             sequence_length,
             device=self.inv_freq.device,
@@ -51,16 +72,20 @@ class Qwen3VLVisionBlock(nn.Module):
         layer_idx: int,
         quant_config: Any = None,
         prefix: str = "visual",
+        *,
+        allow_fa3: bool,
+        parallel_group: LinearParallelGroup = "tp",
     ) -> None:
         super().__init__()
-        parallel = get_parallel()
         self.norm1 = nn.LayerNorm(config.hidden_size, eps=1e-6)
         self.norm2 = nn.LayerNorm(config.hidden_size, eps=1e-6)
-        self.attn = QwenVLVisionAttention(
+        self.attn = qwen_vl_vision_attention(
             config,
             prefix=f"{prefix}.blocks.{layer_idx}.attn",
             model_name="Qwen3-VL",
+            allow_fa3=allow_fa3,
             quant_config=quant_config,
+            replicated=parallel_group == "replicated",
         )
         self.mlp = Qwen3_VisionMLP(
             config.hidden_size,
@@ -69,8 +94,7 @@ class Qwen3VLVisionBlock(nn.Module):
             hidden_act=config.hidden_act,
             prefix=f"{prefix}.blocks.{layer_idx}.mlp",
             quant_config=quant_config,
-            tp_rank=parallel.tp_rank,
-            tp_size=parallel.tp_size,
+            parallel_group=parallel_group,
         )
 
     def forward(
@@ -82,41 +106,10 @@ class Qwen3VLVisionBlock(nn.Module):
     ) -> torch.Tensor:
         hidden_states = hidden_states + self.attn(
             self.norm1(hidden_states),
-            metadata=metadata,
             position_embeddings=position_embeddings,
+            forward_metadata=metadata,
         )
         return hidden_states + self.mlp(self.norm2(hidden_states))
-
-
-def _vision_position_ids(
-    grid_thw: torch.Tensor, spatial_merge_size: int
-) -> torch.Tensor:
-    position_ids = []
-    device = grid_thw.device
-    for temporal, height, width in grid_thw.tolist():
-        merged_height = height // spatial_merge_size
-        merged_width = width // spatial_merge_size
-        block_rows = torch.arange(merged_height, device=device)
-        block_cols = torch.arange(merged_width, device=device)
-        intra_rows = torch.arange(spatial_merge_size, device=device)
-        intra_cols = torch.arange(spatial_merge_size, device=device)
-        rows = (
-            block_rows[:, None, None, None] * spatial_merge_size
-            + intra_rows[None, None, :, None]
-        )
-        cols = (
-            block_cols[None, :, None, None] * spatial_merge_size
-            + intra_cols[None, None, None, :]
-        )
-        rows = rows.expand(
-            merged_height, merged_width, spatial_merge_size, spatial_merge_size
-        ).reshape(-1)
-        cols = cols.expand(
-            merged_height, merged_width, spatial_merge_size, spatial_merge_size
-        ).reshape(-1)
-        coordinates = torch.stack((rows, cols), dim=-1)
-        position_ids.append(coordinates.repeat(temporal, 1))
-    return torch.cat(position_ids)
 
 
 def _vision_bilinear_indices_and_weights(
@@ -176,22 +169,20 @@ def _vision_bilinear_indices_and_weights(
     return indices, weights
 
 
-def _vision_cu_seqlens(grid_thw: torch.Tensor) -> torch.Tensor:
-    cu_seqlens = torch.repeat_interleave(
-        grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]
-    ).cumsum(dim=0, dtype=torch.int32)
-    return F.pad(cu_seqlens, (1, 0), value=0)
-
-
 class Qwen3VLVisionTransformer(nn.Module):
+    fp32_position_interpolation = True
+
     def __init__(
         self,
         config: Any,
         quant_config: Any = None,
         prefix: str = "visual",
+        replicated: bool = False,
     ) -> None:
         super().__init__()
-        parallel = get_parallel()
+        parallel_group = (
+            "replicated" if replicated and get_parallel().tp_size > 1 else "tp"
+        )
         self.config = config
         self.spatial_merge_size = config.spatial_merge_size
         self.spatial_merge_unit = config.spatial_merge_size**2
@@ -204,7 +195,16 @@ class Qwen3VLVisionTransformer(nn.Module):
         head_dim = config.hidden_size // config.num_heads
         self.rotary_pos_emb = Qwen3VLVisionRotaryEmbedding(head_dim // 2)
         self.blocks = nn.ModuleList(
-            Qwen3VLVisionBlock(config, layer_idx, quant_config, prefix)
+            Qwen3VLVisionBlock(
+                config,
+                layer_idx,
+                quant_config,
+                prefix,
+                # H3 video requires native vision math even at TP1, where the
+                # replicated tower uses the ordinary TP projection layout.
+                allow_fa3=not replicated,
+                parallel_group=parallel_group,
+            )
             for layer_idx in range(config.depth)
         )
         self.merger = Qwen3VLMoeVisionPatchMerger(
@@ -214,8 +214,7 @@ class Qwen3VLVisionTransformer(nn.Module):
             spatial_merge_size=config.spatial_merge_size,
             use_postshuffle_norm=False,
             prefix="visual.merger",
-            tp_rank=parallel.tp_rank,
-            tp_size=parallel.tp_size,
+            parallel_group=parallel_group,
         )
         self.deepstack_visual_indexes = tuple(config.deepstack_visual_indexes)
         self.deepstack_merger_list = nn.ModuleList(
@@ -226,8 +225,7 @@ class Qwen3VLVisionTransformer(nn.Module):
                 spatial_merge_size=config.spatial_merge_size,
                 use_postshuffle_norm=True,
                 prefix=f"visual.deepstack_merger_list.{merger_idx}",
-                tp_rank=parallel.tp_rank,
-                tp_size=parallel.tp_size,
+                parallel_group=parallel_group,
             )
             for merger_idx, _ in enumerate(self.deepstack_visual_indexes)
         )
@@ -250,7 +248,14 @@ class Qwen3VLVisionTransformer(nn.Module):
             num_grid_per_side=self.num_grid_per_side,
             spatial_merge_size=self.spatial_merge_size,
         )
-        return (self.pos_embed(indices) * weights[:, :, None]).sum(0)
+        if self.fp32_position_interpolation:
+            return (self.pos_embed(indices) * weights[:, :, None]).sum(0)
+        # Transformers 4.57 rounds each corner and each addition in the weight dtype
+        corners = (
+            self.pos_embed(indices)
+            * weights.to(self.pos_embed.weight.dtype)[:, :, None]
+        )
+        return corners[0] + corners[1] + corners[2] + corners[3]
 
     def forward(
         self,
@@ -259,17 +264,23 @@ class Qwen3VLVisionTransformer(nn.Module):
         **_: Any,
     ) -> Qwen3VLVisionOutput:
         hidden_states = hidden_states.to(device=self.device, dtype=self.dtype)
-        grid_thw = grid_thw.to(self.device)
+        grid_thw = grid_thw.cpu()
         hidden_states = self.patch_embed(hidden_states)
-        position_embeddings = self._interpolate_position_embeddings(grid_thw)
+        # the interpolation grid stays on the device: CPU and GPU linspace differ
+        position_embeddings = self._interpolate_position_embeddings(
+            grid_thw.to(self.device)
+        )
         hidden_states = hidden_states + position_embeddings.to(hidden_states.dtype)
 
-        position_ids = _vision_position_ids(grid_thw, self.spatial_merge_size)
+        position_ids = vision_position_ids(grid_thw, self.spatial_merge_size)
+        position_ids = position_ids.to(self.device, non_blocking=True)
         rotary = self.rotary_pos_emb(int(grid_thw[:, 1:].max()))[position_ids]
         rotary = rotary.flatten(1)
         rotary = torch.cat((rotary, rotary), dim=-1)
         position_embeddings = (rotary.cos(), rotary.sin())
-        metadata = PackedSequenceMetadata.from_cu_seqlens(_vision_cu_seqlens(grid_thw))
+        metadata = PackedSequenceMetadata.from_bounds(
+            compute_cu_seqlens_from_grid_numpy(grid_thw).tolist(), self.device
+        )
 
         deepstack_features = []
         for layer_idx, block in enumerate(self.blocks):

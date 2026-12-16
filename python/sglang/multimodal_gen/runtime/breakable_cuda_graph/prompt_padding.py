@@ -138,20 +138,6 @@ def pad_nested_dim(
     return obj
 
 
-def bucket_txt_seq_lens(txt_seq_lens: Any, bucket: int) -> Any:
-    if txt_seq_lens is None:
-        return txt_seq_lens
-    if torch.is_tensor(txt_seq_lens):
-        return torch.full_like(txt_seq_lens, bucket)
-    if isinstance(txt_seq_lens, list):
-        return [bucket_txt_seq_lens(seq_len, bucket) for seq_len in txt_seq_lens]
-    if isinstance(txt_seq_lens, tuple):
-        return tuple(bucket_txt_seq_lens(seq_len, bucket) for seq_len in txt_seq_lens)
-    if isinstance(txt_seq_lens, int):
-        return bucket
-    return txt_seq_lens
-
-
 def prompt_seq_and_dim(call_kwargs: dict) -> tuple[int, int] | None:
     """Return ``(text_seq_len, seq_dim)`` inferred from the prompt embeddings or
     a prompt mask, or ``None`` when no text conditioning is present."""
@@ -249,6 +235,14 @@ def pad_masked_prompt_kwargs(call_kwargs: dict, buckets: tuple[int, ...]) -> dic
     return out
 
 
+def unwrap_model(current_model: Any) -> Any:
+    for attr in ("module", "_orig_mod"):
+        wrapped = getattr(current_model, attr, None)
+        if wrapped is not None:
+            current_model = wrapped
+    return current_model
+
+
 def transformer_class_name_matches(current_model: Any, needle: str) -> bool:
     """True when ``current_model`` (or its ``module`` / ``_orig_mod`` wrapper)
     is a transformer whose qualified class name contains ``needle``."""
@@ -266,27 +260,42 @@ def transformer_class_name_matches(current_model: Any, needle: str) -> bool:
 
 
 # --- Model-specific prompt-padder registry ------------------------------- #
-# Each model that needs custom prompt padding registers a (predicate, padder)
-# pair from its own module in ``model_specific_stages`` so the base denoising
-# stage stays model-agnostic. ``padder(call_kwargs, current_model, buckets)``
-# returns the padded kwargs.
+# Each model registers a predicate and prompt padder; it may also provide
+# additional warmup kwargs. This keeps the base denoising stage model-agnostic.
 PromptPadder = Callable[[dict, Any, tuple], dict]
-_PROMPT_PADDERS: list[tuple[Callable[[Any, dict], bool], PromptPadder]] = []
+WarmupKwargsProvider = Callable[[dict, Any], dict | None]
+_PROMPT_PADDERS: list[
+    tuple[Callable[[Any, dict], bool], PromptPadder, WarmupKwargsProvider | None]
+] = []
 
 
 def register_prompt_padder(
-    predicate: Callable[[Any, dict], bool], padder: PromptPadder
+    predicate: Callable[[Any, dict], bool],
+    padder: PromptPadder,
+    *,
+    warmup_kwargs_provider: WarmupKwargsProvider | None = None,
 ) -> None:
-    _PROMPT_PADDERS.append((predicate, padder))
+    _PROMPT_PADDERS.append((predicate, padder, warmup_kwargs_provider))
 
 
 def select_prompt_padder(current_model: Any, call_kwargs: dict) -> PromptPadder | None:
     """Return the registered model-specific padder for ``current_model``, or
     ``None`` to fall back to :func:`pad_masked_prompt_kwargs`."""
     _ensure_model_padders_registered()
-    for predicate, padder in _PROMPT_PADDERS:
+    for predicate, padder, _ in _PROMPT_PADDERS:
         if predicate(current_model, call_kwargs):
             return padder
+    return None
+
+
+def select_warmup_kwargs_provider(
+    current_model: Any, call_kwargs: dict
+) -> WarmupKwargsProvider | None:
+    """Return an optional model-specific additional warmup signature hook."""
+    _ensure_model_padders_registered()
+    for predicate, _, provider in _PROMPT_PADDERS:
+        if provider is not None and predicate(current_model, call_kwargs):
+            return provider
     return None
 
 
@@ -300,10 +309,13 @@ def _ensure_model_padders_registered() -> None:
         return
     _model_padders_registered = True
     from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders import (  # noqa: F401
+        hunyuanvideo15,
         ideogram,
         longcat_image,
+        ming_image,
         minimax_h3,
         qwen_image,
+        qwen_image21,
         sana_video,
         zimage,
     )
