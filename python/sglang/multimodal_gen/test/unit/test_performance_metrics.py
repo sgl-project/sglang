@@ -1123,6 +1123,26 @@ def test_stage_call_attributes_warmup_steps_to_the_profiled_stage(
     assert metrics.steps_by_stage == {"custom_denoise": [1.0, 1.0]}
 
 
+@pytest.mark.parametrize("explicit_iterations", [True, False])
+def test_warmup_metrics_without_requested_steps(monkeypatch, explicit_iterations):
+    req = Req(
+        sampling_params=SamplingParams(num_inference_steps=2, perf_dump_path="metrics"),
+        is_warmup=True,
+        extra={"warmup_target_num_inference_steps": None},
+    )
+    stage = _warmup_denoising_stage(monkeypatch)
+
+    def forward(batch, args):
+        if explicit_iterations:
+            batch.record_stage_iterations(3)
+        return batch
+
+    monkeypatch.setattr(stage, "forward", forward)
+    assert stage(req, stage.server_args) is req
+    iterations = 3 if explicit_iterations else 2
+    assert req.metrics.stage_iterations == {"custom_denoise": (iterations, iterations)}
+
+
 @pytest.mark.parametrize("is_warmup", [True, False])
 @pytest.mark.parametrize("explicit_iterations", [True, False])
 def test_real_stage_metrics_reach_warmup_record(

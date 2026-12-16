@@ -83,9 +83,7 @@ def record_default_workload_iterations(stage, batch) -> None:
     measured = stage.default_workload_iterations(batch, int(batch.num_inference_steps))
     if measured is None:
         return
-    target_steps = int(
-        batch.extra.get("warmup_target_num_inference_steps", batch.num_inference_steps)
-    )
+    target_steps = batch.warmup_target_num_inference_steps()
     target = stage.default_workload_iterations(batch, target_steps)
     metrics.record_stage_iterations(
         max(1, int(measured)), max(1, int(measured if target is None else target))

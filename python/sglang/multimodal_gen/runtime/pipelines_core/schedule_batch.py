@@ -404,11 +404,7 @@ class Req:
         measured = max(1, int(measured_iterations))
         if target_iterations is None:
             measured_request_steps = max(1, int(self.num_inference_steps))
-            target_request_steps = int(
-                self.extra.get(
-                    "warmup_target_num_inference_steps", measured_request_steps
-                )
-            )
+            target_request_steps = self.warmup_target_num_inference_steps()
             target_iterations = (
                 measured * max(1, target_request_steps) + measured_request_steps - 1
             ) // measured_request_steps
