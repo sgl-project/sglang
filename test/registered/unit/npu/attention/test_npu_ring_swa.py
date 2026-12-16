@@ -78,6 +78,10 @@ class TestRingRegionAllocator(CustomTestCase):
         with self.assertRaises(ValueError):
             self._allocator(pages=1)
 
+    def test_requires_page_size_greater_than_one(self):
+        with self.assertRaises(ValueError):
+            RingRegionAllocator(page_size=1, window=WINDOW, total_pages=64)
+
     def test_free_tokens_releases_each_run_by_its_base_only(self):
         """Only a run base token releases the whole run."""
         regions = self._allocator()
