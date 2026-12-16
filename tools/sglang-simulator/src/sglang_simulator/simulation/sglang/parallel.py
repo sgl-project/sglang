@@ -113,12 +113,12 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
     distribution = ConfigManager.get_correct_drafts_distribution(0)
     if distribution.enabled:
         algorithm = (server_args.speculative_algorithm or "NEXTN").upper()
-        if algorithm not in (
-            "NEXTN",
-            "EAGLE",
-        ) or server_args.speculative_eagle_topk not in (None, 1):
+        if algorithm not in ("NEXTN", "EAGLE", "DFLASH") or (
+            algorithm != "DFLASH"
+            and server_args.speculative_eagle_topk not in (None, 1)
+        ):
             raise ValueError(
-                "spec_correct_drafts_histogram models a linear NEXTN/EAGLE draft chain"
+                "spec_correct_drafts_histogram models a linear NEXTN/EAGLE/DFLASH draft chain"
             )
         steps = server_args.speculative_num_steps
         width = server_args.speculative_num_draft_tokens
@@ -127,13 +127,14 @@ def simulation_server_args(server_args: "ServerArgs") -> "ServerArgs":
                 steps + 1 if steps is not None else distribution.max_correct_drafts + 1
             )
         if width <= distribution.max_correct_drafts or (
-            steps is not None and width != steps + 1
+            algorithm != "DFLASH" and steps is not None and width != steps + 1
         ):
             raise ValueError(
                 "Speculative verify width must cover spec_correct_drafts_histogram and equal speculative_num_steps + 1 when steps are set"
             )
         # The mock target worker performs verification and native KV allocation.
         server_args.speculative_algorithm = None
+        server_args.speculative_draft_model_path = None
         server_args.speculative_num_draft_tokens = None
         server_args.speculative_num_steps = None
         server_args.enable_mixed_chunk = False
