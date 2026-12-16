@@ -256,6 +256,8 @@ def _qsa_shadow_check(q, cache, table, lengths, max_model_len, k, logits, indice
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 _Q38C_SCORE_Q4 = os.environ.get("SGLANG_Q38C_SCORE_Q4", "0") == "1"
 _Q38C_MK_QSA = os.environ.get("SGLANG_Q38C_MK_QSA", "0") == "1"
+# LLQSA1 SP1: score_mk's math with page-table / K prefetch ahead of the PDL wait on the fold (read per call).
+_QSA_SCORE_PDL = os.environ.get("SGLANG_QSA_SCORE_PDL", "0") == "1"
 # qsa/prefill_select.py: the same prefill selection with fewer, fuller launches.
 _QSA_PREFILL_FAST_SELECT = _qsa_env_flag("SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT", "0")
 
@@ -1108,7 +1110,11 @@ class QSAIndexer(MultiPlatformOp):
             _log_grouped_cap_once(q.shape[0] // rows_per_group)
         use_mk = _Q38C_MK_QSA and score_q4_requests is not None and not is_batch_invariant_mode_enabled()
         if score_q4_requests is not None and not is_batch_invariant_mode_enabled():
-            if use_mk:
+            if use_mk and _QSA_SCORE_PDL:
+                from sglang.srt.layers.attention.qsa.score_pdl import score_pdl as score_q4
+
+                _log_decode_path_once("score_pdl", q.shape[0])
+            elif use_mk:
                 from sglang.kernels.ops.attention.q38_mk_score import score_mk as score_q4
 
                 _log_decode_path_once("mk_score", q.shape[0])
