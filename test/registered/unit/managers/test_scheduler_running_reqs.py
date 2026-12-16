@@ -7,6 +7,8 @@ from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
+import torch
+
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
     CustomTestCase,
@@ -116,6 +118,35 @@ def _scheduler():
     s._maybe_clear_mm_inputs = Mock()
     s.maybe_send_health_check_signal = Mock()
     return s
+
+
+def _batch(reqs, mode, chunked_req=None):
+    batch = ScheduleBatch(reqs=reqs, forward_mode=mode, chunked_req=chunked_req)
+    n = len(reqs)
+    batch.device = "cpu"
+    batch.model_config = MagicMock(is_encoder_decoder=False)
+    batch.sampling_info = MagicMock()
+    batch.req_pool_indices = torch.arange(n)
+    batch.req_pool_indices_cpu = torch.arange(n)
+    batch.seq_lens = torch.full((n,), 4)
+    batch.seq_lens_cpu = torch.full((n,), 4)
+    batch.orig_seq_lens = torch.full((n,), 4, dtype=torch.int32)
+    return batch
+
+
+def _schedule_without_admission(s):
+    s.process_pending_chunked_abort = Mock()
+    s._process_hicache_events = Mock()
+    s.require_mlp_sync = False
+    s.spec_algorithm = SpeculativeAlgorithm.NONE
+    s._should_defer_prefill = Mock(return_value=True)
+    s.update_running_batch = lambda b: b
+    s.dp_attn_adapter = SimpleNamespace(
+        maybe_prepare_mlp_sync_batch=lambda b, **_: b,
+        maybe_convert_decode_to_extend=lambda b: b,
+    )
+    s._arm_prefill_decode_interval = Mock()
+    s.ngram_embedding_manager = SimpleNamespace(prepare_for_forward=lambda b, **_: b)
 
 
 class TestRequestListsCheck(CustomTestCase):
@@ -566,7 +597,7 @@ class TestPendingPrefillAdmission(CustomTestCase):
         """Adapter A loaded in a pool of `slots`; returns the per-slot weights."""
         s = self.s
         pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.max_loras_per_batch = slots
+        pool.max_device_loras = slots
         pool.uid_to_buffer_id = {"A": 0}
         pool.buffer_id_to_uid = ["A", *[None] * (slots - 1)]
         pool.eviction_policy = LRUEvictionPolicy()
@@ -578,7 +609,7 @@ class TestPendingPrefillAdmission(CustomTestCase):
         manager = LoRAManager.__new__(LoRAManager)
         manager.device = "cpu"
         manager.memory_pool = pool
-        manager.max_loras_per_batch = slots
+        manager.max_device_loras = slots
         manager.num_pinned_loras = len(pinned)
         manager.lora_refs = {
             uid: SimpleNamespace(pinned=uid in pinned) for uid in ("A", "B")
@@ -721,7 +752,7 @@ class TestPendingPrefillAdmission(CustomTestCase):
         b.lora_id = "B"
         b.sampling_params.max_new_tokens = 1
         weights = self._enable_lora(slots=1)
-        s.lora_drainer = LoRADrainer(max_loras_per_batch=1, max_wait_time_secs=0.0)
+        s.lora_drainer = LoRADrainer(max_device_loras=1, max_wait_time_secs=0.0)
         submitted_a1 = self._launch_score(a1)
         move([b, a2], s.waiting_queue)
         now = time.monotonic()
