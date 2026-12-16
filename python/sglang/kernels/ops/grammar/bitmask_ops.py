@@ -1,6 +1,7 @@
 # Adapt from
 # https://github.com/mlc-ai/xgrammar/blob/v0.1.17/python/xgrammar/kernels/apply_token_bitmask_inplace_triton.py
 
+import functools
 from typing import List, Optional, Union
 
 import torch
@@ -81,6 +82,17 @@ def apply_token_bitmask_inplace_kernel(
         )
 
 
+@functools.cache
+def _wide_block() -> int:
+    """SGLANG_OPT_GRAMMAR_BITMASK_BLOCK (0: the persistent one-CTA-an-SM launch)."""
+    try:
+        from sglang.srt.environ import envs
+
+        return max(0, int(envs.SGLANG_OPT_GRAMMAR_BITMASK_BLOCK.get()))
+    except Exception:  # noqa: BLE001 - outside an SGLang runtime: the default launch
+        return 0
+
+
 def apply_token_bitmask_inplace_triton(
     logits: torch.Tensor,
     bitmask: torch.Tensor,
@@ -118,6 +130,31 @@ def apply_token_bitmask_inplace_triton(
             f"batch size mismatch: logits {logits_shape[0]} vs bitmask {bitmask_shape[0]}"
         )
         num_rows = logits_shape[0]
+
+    block = _wide_block()
+    if block > 0 and logits.is_cuda:
+        # SGLANG_OPT_GRAMMAR_BITMASK_BLOCK: one program per (row, block of `block`
+        # tokens), 4 warps. The persistent launch walks its 4096-token blocks one
+        # after another, a dependent 512-byte mask load each. GB300 L0 at 32 / 64
+        # rows of 262144: 5.8 / 10.2 us with a few banned ids a row (thinking-phase
+        # masks), 3.8 / 6.2 at block 2048; 12.3 / 21.2 with a 5 %-allowed mask,
+        # 9.9 / 17.8 at block 2048. Same stores: the same logits become -inf.
+        num_blocks = triton.cdiv(vocab_size, block)
+        grid = (num_rows * num_blocks,)
+        apply_token_bitmask_inplace_kernel[grid](
+            logits,
+            bitmask,
+            indices,
+            num_rows,
+            vocab_size,
+            logits_shape[1],
+            bitmask_shape[1],
+            triton.next_power_of_2(grid[0]),
+            block,
+            num_warps=4,
+            num_stages=1,
+        )
+        return
 
     if NUM_SMS > 0:
         grid = (NUM_SMS,)

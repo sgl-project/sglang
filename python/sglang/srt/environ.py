@@ -688,6 +688,12 @@ class Envs:
     # many CTAs (kernels/ops/sampling/csrc/air_top_p_split_apply.cu, FlashInfer JIT).
     # Bit-identical output; ~-78 us a call at vocab 262144 on GB300.
     SGLANG_OPT_AIR_TOP_P_SPLIT_APPLY = EnvBool(False)
+    # The grammar bitmask apply (Triton apply_token_bitmask_inplace; on the Ergo
+    # servers here it runs at every verify, over all verify rows): one program per
+    # (row, this many tokens) instead of the persistent one-CTA-an-SM loop over
+    # 4096-token blocks (2048: -2..-4 us at 32..64 rows on GB300). Same stores.
+    # 0 = the persistent launch.
+    SGLANG_OPT_GRAMMAR_BITMASK_BLOCK = EnvInt(0)
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
