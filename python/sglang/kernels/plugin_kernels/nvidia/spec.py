@@ -409,6 +409,16 @@ class SupportsPrefixReady(Protocol):
 
 
 @runtime_checkable
+class SupportsVerifyIds(Protocol):
+    """A DSpark draft sampler factory (``draft_sampler``) whose steps can also write
+    the verify ids buffer ([max_bs, gamma + 1]: the anchor, then the draft tokens)
+    passed to it as ``verify_ids``. takes_verify_ids: whether they do; the sampler
+    then skips its own concat where they run."""
+
+    takes_verify_ids: bool
+
+
+@runtime_checkable
 class SupportsDSparkRuntime(Protocol):
     """A target build naming its whole-round DSpark runtime as module:attribute.
 

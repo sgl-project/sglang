@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
+from sglang.kernels.plugin_kernels.nvidia.spec import SupportsVerifyIds
 from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_agree,
     megakernel_draft_sampler,
@@ -112,7 +113,7 @@ def bind_dspark_draft_strategy(
     if verify_ids is not None:
         # A megakernel that predates the verify ids buffer does not take it: the
         # sampler then keeps its own concat.
-        if not getattr(factory, "takes_verify_ids", False):
+        if not (isinstance(factory, SupportsVerifyIds) and factory.takes_verify_ids):
             verify_ids = None
         logger.info(
             "NVIDIA megakernel: %s",

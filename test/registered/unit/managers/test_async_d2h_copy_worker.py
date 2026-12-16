@@ -177,8 +177,8 @@ class TestSchedulerReadbackRouting(CustomTestCase):
             copy_stream_ctx=torch.cuda.stream(copy_stream),
             enable_async_d2h_copy=cc,
             async_d2h_worker=self.worker if cc else None,
-            # No worker fences the readback (note_result_readback).
-            model_worker=None,
+            # A worker that fences nothing: the base workers' no-op.
+            model_worker=SimpleNamespace(note_result_readback=lambda done: None),
         )
         # Distinct per case, so a reused host block cannot pass a stale value.
         value = 7 + cc + hidden + 2 * dspark

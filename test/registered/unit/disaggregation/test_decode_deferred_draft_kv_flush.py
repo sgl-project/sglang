@@ -48,10 +48,9 @@ class TestPreallocFlush(CustomTestCase):
         self.assertEqual(worker.calls, 1)
         stream_ctx.__enter__.assert_not_called()
 
-    def test_no_draft_worker_or_another_worker_is_a_no_op(self):
-        for worker in (None, SimpleNamespace()):
-            stream_ctx = self._flush(worker, launches_before_result=True)
-            stream_ctx.__enter__.assert_not_called()
+    def test_no_draft_worker_is_a_no_op(self):
+        stream_ctx = self._flush(None, launches_before_result=True)
+        stream_ctx.__enter__.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -3131,14 +3131,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         deferred draft KV store still points at them, so that store is written now,
         on the forward stream. A no-op without a DSpark worker or a pending store."""
         worker = self.scheduler.draft_worker
-        flush = getattr(type(worker), "flush_deferred_draft_kv_before_slot_reuse", None)
-        if flush is None:
+        if worker is None:
             return
         if get_schedule().launches_before_result:
             with self.scheduler.forward_stream_ctx:
-                flush(worker)
+                worker.flush_deferred_draft_kv_before_slot_reuse()
         else:
-            flush(worker)
+            worker.flush_deferred_draft_kv_before_slot_reuse()
 
     def _pre_alloc(
         self,

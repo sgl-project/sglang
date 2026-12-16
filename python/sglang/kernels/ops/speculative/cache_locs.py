@@ -718,12 +718,9 @@ def assign_extend_cache_locs_uniform_func(
         draft_len = anchor_out.shape[1]
         assert 0 < draft_len <= draft_token_num
         n = batch_size * draft_len
-        for name in ("input_ids", "positions", "out_cache_loc"):
-            slot = getattr(draft_slots, name)
-            assert slot.shape == (n,) and slot.is_contiguous(), name
-        for name in ("req_pool_indices", "seq_lens"):
-            slot = getattr(draft_slots, name)
-            assert slot.shape == (batch_size,) and slot.is_contiguous(), name
+        for name, slot in draft_slots._asdict().items():
+            rows = batch_size if name in ("req_pool_indices", "seq_lens") else n
+            assert slot.shape == (rows,) and slot.is_contiguous(), name
     assert (relay_seq_lens is None and relay_output_tokens is None) or (
         relay_index is not None and relay_index.numel() == batch_size
     )

@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import pkgutil
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, ClassVar, Optional, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, Protocol, runtime_checkable
 
 import msgspec
 import torch
@@ -64,11 +64,15 @@ class DSparkRuntime(Protocol):
     def reset_cache(self) -> None:
         """The worker's ``clear_cache_pool``: the KV slots were just freed."""
 
-    # Optional, read from the class: ``flush_before_slot_reuse(self) -> None``. PD
-    # decode only, on the forward stream, before the prealloc queue hands KV slots to
-    # an incoming transfer or a retracted request's restore: write any draft KV store
-    # the runtime deferred past its last verify. A runtime that defers none across a
-    # slot reuse does not define it.
+
+@runtime_checkable
+class SupportsSlotReuseFlush(Protocol):
+    """An optional DSparkRuntime phase. PD decode only, on the forward stream, before
+    the prealloc queue hands KV slots to an incoming transfer or a retracted request's
+    restore: write any draft KV store the runtime deferred past its last verify. A
+    runtime that defers none across a slot reuse does not define it."""
+
+    def flush_before_slot_reuse(self) -> None: ...
 
 
 # ---- Binding: the worker state a runtime may read.
@@ -122,7 +126,7 @@ BINDINGS: dict[str, WorkerMember] = {
     "note_relay_step_inputs": WorkerMember("_note_relay_step_inputs", Callable),
     # (*, bs, req_pool_indices, seq_lens) -> DraftSlots | None: the draft graph's input
     # slots, for alloc_verify_window(draft_slots=) with anchor_ids.
-    "fused_input_slots": WorkerMember("_proposer.fused_input_slots", Callable),
+    "fused_input_slots": WorkerMember("_fused_input_slots", Callable),
 }
 
 
@@ -142,10 +146,7 @@ class DSparkBinding:
             raise KeyError(f"the DSPARK runtime pulls {name!r} without declaring it")
         member = BINDINGS[name]
         # Not through the worker's __getattr__, which falls back to the target worker.
-        head, *rest = member.attr.split(".")
-        value = object.__getattribute__(self._worker, head)
-        for attr in rest:
-            value = getattr(value, attr)
+        value = object.__getattribute__(self._worker, member.attr)
         if not isinstance(value, member.type):
             raise TypeError(
                 f"DSPARK binding {name!r} is {type(value).__name__}, not {member.type}"

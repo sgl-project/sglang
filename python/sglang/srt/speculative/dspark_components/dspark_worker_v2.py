@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkabl
 
 import torch
 
+from sglang.kernels.ops.speculative.cache_locs import DraftSlots
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     make_rejection_noise,
 )
@@ -11,7 +12,10 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
+from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import (
+    SupportsSlotReuseFlush,
+    bind_dspark_runtime,
+)
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.lora.layers import unwrap_lora_layer
@@ -189,7 +193,7 @@ class DSparkWorkerV2(BaseSpecWorker):
     _runtime = None
     _runtime_gathers_step_inputs = False
     _runtime_waits_for_readback = False
-    _runtime_flush = None
+    _runtime_flushes = False
     _result_readback = None
 
     def note_result_readback(self, copy_done) -> None:
@@ -644,8 +648,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             self._runtime_waits_for_readback = (
                 "wait_result_readback" in runtime_cls.bindings
             )
-            # an optional runtime phase (DSparkRuntime)
-            self._runtime_flush = getattr(runtime_cls, "flush_before_slot_reuse", None)
+            self._runtime_flushes = isinstance(self._runtime, SupportsSlotReuseFlush)
             self.model_runner.decode_graph_runner_cls = (
                 self._runtime.target_graph_runner
             )
@@ -854,8 +857,8 @@ class DSparkWorkerV2(BaseSpecWorker):
         """PD decode, before the prealloc queue hands KV slots to an incoming transfer
         or a retracted request's restore: a bound runtime that deferred a draft KV
         store past its last verify writes it now, on the current stream."""
-        if self._runtime_flush is not None:
-            self._runtime_flush(self._runtime)
+        if self._runtime_flushes:
+            self._runtime.flush_before_slot_reuse()
 
     def clear_cache_pool(self):
         if not self._hosts_draft:
@@ -937,6 +940,14 @@ class DSparkWorkerV2(BaseSpecWorker):
             return None
         return StepInputRelay(
             index=draft_input.future_indices, seq_lens=seq_lens_relay, bonus=bonus_relay
+        )
+
+    def _fused_input_slots(
+        self, *, bs: int, req_pool_indices: torch.Tensor, seq_lens: torch.Tensor
+    ) -> Optional[DraftSlots]:
+        """The proposer's draft graph input slots (the ``fused_input_slots`` binding)."""
+        return self._proposer.fused_input_slots(
+            bs=bs, req_pool_indices=req_pool_indices, seq_lens=seq_lens
         )
 
     def _note_relay_step_inputs(self, relay: StepInputRelay) -> None:

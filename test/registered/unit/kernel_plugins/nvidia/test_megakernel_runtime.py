@@ -642,24 +642,6 @@ class TestDSparkBinding(CustomTestCase):
         publish(server_args(enable_nvidia_megakernel=False), role="test")
         self.assertIsNone(self._bind(names))
 
-    def test_a_name_through_a_worker_member_is_read_from_it(self):
-        names = SimpleNamespace(dspark_runtime="_fakes:FakeDSparkRuntime")
-        runtime_cls = type(
-            "Runtime",
-            (FakeDSparkRuntime,),
-            {"bindings": frozenset({"fused_input_slots"})},
-        )
-        slots = lambda **kw: "slots"  # noqa: E731
-        runtime = self._bind(
-            names,
-            runtime=runtime_cls,
-            _proposer=SimpleNamespace(fused_input_slots=slots),
-        )
-        self.assertIs(runtime.binding.pull("fused_input_slots"), slots)
-        # the member itself is read without the target-worker fallback
-        with self.assertRaises(AttributeError):
-            self._bind(names, runtime=runtime_cls).binding.pull("fused_input_slots")
-
     def test_names_sglang_lacks_and_disagreeing_ranks_raise(self):
         names = SimpleNamespace(dspark_runtime="_fakes:FakeDSparkRuntime")
         lacks = type(
@@ -701,8 +683,7 @@ class TestDSparkBinding(CustomTestCase):
             for node in ast.walk(worker)
             if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
         }
-        paths = [member.attr for member in dspark_runtime_binding.BINDINGS.values()]
-        attrs = {path.split(".")[0] for path in paths}
+        attrs = {member.attr for member in dspark_runtime_binding.BINDINGS.values()}
         # what the class or a base defines (methods, properties)
         defined = {
             name
@@ -710,14 +691,6 @@ class TestDSparkBinding(CustomTestCase):
             for name in vars(cls)
         }
         self.assertEqual(sorted(attrs - assigned - defined), [])
-        # a name read through the worker's proposer: a DraftBlockProposer method
-        from sglang.srt.speculative.dspark_components.dspark_draft import (
-            DraftBlockProposer,
-        )
-
-        for path in paths:
-            if path.startswith("_proposer."):
-                self.assertTrue(callable(getattr(DraftBlockProposer, path[10:])), path)
 
 
 def _runtime(bindings=frozenset(), **members):

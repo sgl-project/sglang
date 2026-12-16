@@ -6685,7 +6685,7 @@ class Scheduler(
         # A worker whose next replay rewrites the graph buffers this copy reads waits
         # for it there (copy_stream does not order with forward_stream).
         fence = (
-            getattr(self.model_worker, "note_result_readback", None)
+            self.model_worker.note_result_readback
             if self.copy_stream is not self.forward_stream
             else None
         )

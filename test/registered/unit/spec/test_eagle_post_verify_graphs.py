@@ -741,8 +741,8 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
             copy_stream_ctx=torch.cuda.stream(copy_stream),
             enable_async_d2h_copy=True,
             async_d2h_worker=worker,
-            # No worker fences the readback (note_result_readback).
-            model_worker=None,
+            # A worker that fences nothing: the base workers' no-op.
+            model_worker=SimpleNamespace(note_result_readback=lambda done: None),
         )
         eagle_batch = SimpleNamespace(
             return_logprob=False,
