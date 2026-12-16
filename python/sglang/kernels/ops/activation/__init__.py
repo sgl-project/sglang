@@ -13,10 +13,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.fused_op import BaseFusedOp, register_fused_op
-from sglang.kernels.registry import register_kernel
+from sglang.kernels.registry import _register_op, register_kernel
 from sglang.kernels.spec import (
     CUDA_ONLY,
-    CapabilityRequirement,
+    CUDA_OR_HIP,
+    CUDA_SM12X,
+    CUDA_SM89_PLUS,
+    HIP_ONLY,
     KernelBackend,
     KernelSpec,
 )
@@ -40,11 +43,9 @@ class SiluAndMulOp(BaseFusedOp):
         KernelBackend.TORCH,
     )
     capabilities = {
-        KernelBackend.AOT: frozenset(
-            {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
-        ),
+        KernelBackend.AOT: CUDA_OR_HIP,
         KernelBackend.JIT: CUDA_ONLY,
-        KernelBackend.AITER: frozenset({CapabilityRequirement.HIP}),
+        KernelBackend.AITER: HIP_ONLY,
     }
 
     def forward_native(
@@ -118,8 +119,52 @@ def situ_and_mul(
     return impl(input, out, beta, linear_beta, cast)
 
 
+def situ_and_mul_masked(
+    input: torch.Tensor,
+    out: Optional[torch.Tensor],
+    masked_m: torch.Tensor,
+    beta: float,
+    linear_beta: Optional[float],
+    topk: int = 8,
+    expected_m: Optional[int] = None,
+) -> torch.Tensor:
+    from .kimi_k3_situ_and_mul import situ_and_mul_masked as impl
+
+    return impl(input, out, masked_m, beta, linear_beta, topk, expected_m)
+
+
+def situ_and_mul_post_quant_mxfp4(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    output_scale: torch.Tensor,
+    beta: float,
+    linear_beta: Optional[float],
+) -> None:
+    from .kimi_k3_situ_and_mul import situ_and_mul_post_quant_mxfp4 as impl
+
+    impl(input, output, output_scale, beta, linear_beta)
+
+
+def situ_and_mul_masked_post_quant_mxfp4(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    output_scale: torch.Tensor,
+    masked_m: torch.Tensor,
+    beta: float,
+    linear_beta: Optional[float],
+    topk: int = 8,
+    expected_m: Optional[int] = None,
+) -> None:
+    from .kimi_k3_situ_and_mul import situ_and_mul_masked_post_quant_mxfp4 as impl
+
+    impl(input, output, output_scale, masked_m, beta, linear_beta, topk, expected_m)
+
+
 __all__ = [
     "situ_and_mul",
+    "situ_and_mul_masked",
+    "situ_and_mul_post_quant_mxfp4",
+    "situ_and_mul_masked_post_quant_mxfp4",
     "SiluAndMulOp",
     "silu_and_mul",
 ]
@@ -127,90 +172,101 @@ __all__ = [
 
 # Triton kernel migrated into this group (from layers/triton_ops/softcap);
 # registered for inventory. Import it from its module.
-register_kernel(
-    KernelSpec(
-        op="activation.softcap_inplace_logits",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.activation.softcap:softcap_inplace_logits",
-    )
+_register_op(
+    "activation.softcap_inplace_logits", KernelBackend.TRITON, module="softcap"
 )
 
+for _op in (
+    "activation.softcap_to_float32_logits",
+    "activation.cast_to_float32_logits",
+):
+    _register_op(_op, KernelBackend.TRITON, module="softcap", capabilities=CUDA_ONLY)
+del _op
 
-register_kernel(
-    KernelSpec(
-        op="activation.softcap_to_float32_logits",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.activation.softcap:softcap_to_float32_logits",
-        capabilities=CUDA_ONLY,
-    )
-)
-register_kernel(
-    KernelSpec(
-        op="activation.cast_to_float32_logits",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.activation.softcap:cast_to_float32_logits",
-        capabilities=CUDA_ONLY,
-    )
-)
-
-
-register_kernel(
-    KernelSpec(
-        op="activation.multimax",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.activation.multimax:multimax",
-        capabilities=CUDA_ONLY,
-    )
-)
+_register_op("activation.multimax", KernelBackend.TRITON, capabilities=CUDA_ONLY)
 
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
-register_kernel(
-    KernelSpec(
-        op="activation.situ_and_mul",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.activation.kimi_k3_situ_and_mul:situ_and_mul",
+_register_op(
+    "activation.situ_and_mul",
+    KernelBackend.JIT,
+    module="kimi_k3_situ_and_mul",
+    capabilities=CUDA_ONLY,
+)
+
+
+# The new SiTU producers still belong to activation; device implementations stay
+# lazily imported.
+for _fn in (
+    "situ_and_mul_masked",
+    "situ_and_mul_post_quant_mxfp4",
+    "situ_and_mul_masked_post_quant_mxfp4",
+):
+    _register_op(
+        f"activation.{_fn}",
+        KernelBackend.JIT,
+        module="kimi_k3_situ_and_mul",
         capabilities=CUDA_ONLY,
     )
+del _fn
+
+_register_op(
+    "activation.silu_and_mul_with_fp32_gate",
+    KernelBackend.JIT,
+    module="activation",
+    capabilities=CUDA_ONLY,
 )
 
 
 # MXFP8-quantizing SwiGLU producers; registered for inventory.
-register_kernel(
-    KernelSpec(
-        op="activation.silu_mul_mxfp8",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.activation.swiglu_mxfp8_swizzled:silu_mul_mxfp8",
-        capabilities=CUDA_ONLY,
-    )
+_register_op(
+    "activation.silu_mul_mxfp8",
+    KernelBackend.TRITON,
+    module="swiglu_mxfp8_swizzled",
+    capabilities=CUDA_ONLY,
 )
 for _fn in ("swiglu_oai_mxfp8", "swiglu_oai_mxfp8_deepgemm"):
-    register_kernel(
-        KernelSpec(
-            op=f"activation.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.activation.swiglu_mxfp8_swizzled:{_fn}",
-        )
+    _register_op(
+        f"activation.{_fn}", KernelBackend.TRITON, module="swiglu_mxfp8_swizzled"
+    )
+del _fn
+# SAIL goes through the CUDA interface; the dedicated-instruction constraint is
+# checked by each implementation's cached factory.
+for _fn in (
+    "silu_and_mul_post_quant_mxfp4",
+    "silu_and_mul_post_per_token_quant_fp8",
+    "silu_and_mul_masked_post_quant_mxfp4",
+):
+    _register_op(
+        f"activation.{_fn}",
+        KernelBackend.JIT,
+        module="silu_mul_quant",
+        capabilities=CUDA_ONLY,
     )
 del _fn
 for _fn in ("silu_and_mul_clamp", "silu_and_mul_contig_post_quant"):
-    register_kernel(
-        KernelSpec(
-            op=f"activation.{_fn}",
-            backend=KernelBackend.JIT,
-            target=f"sglang.kernels.ops.activation.silu_and_mul_clamp:{_fn}",
-            capabilities=frozenset(
-                {CapabilityRequirement.CUDA, CapabilityRequirement.HIP}
-            ),
-        )
+    _register_op(
+        f"activation.{_fn}",
+        KernelBackend.JIT,
+        module="silu_and_mul_clamp",
+        capabilities=CUDA_OR_HIP,
     )
 del _fn
 
+_register_op(
+    "activation.silu_and_mul_block_quant_two_group",
+    KernelBackend.TRITON,
+    module="silu_and_mul_block_quant",
+    capabilities=CUDA_SM89_PLUS,
+)
 register_kernel(
     KernelSpec(
-        op="activation.silu_and_mul_block_quant_two_group",
-        backend=KernelBackend.TRITON,
-        target="sglang.kernels.ops.activation.silu_and_mul_block_quant:silu_and_mul_block_quant_two_group",
-        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 9))}),
+        op="activation.inkling2_nvfp4_swiglu_quant_bf16_lowm_sm120",
+        backend=KernelBackend.JIT,
+        target=(
+            "sglang.kernels.ops.activation.inkling2_swiglu_quant_lowm_sm120:"
+            "nvfp4_swiglu_quant_bf16_lowm"
+        ),
+        capabilities=CUDA_SM12X,
     )
 )

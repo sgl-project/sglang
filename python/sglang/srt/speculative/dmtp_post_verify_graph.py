@@ -21,9 +21,9 @@ import torch
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
-from sglang.srt.model_executor.runner import get_global_graph_memory_pool
+from sglang.srt.model_executor.runner_utils.pool import get_global_graph_memory_pool
 from sglang.srt.runtime_context import get_memory, get_schedule
-from sglang.srt.sampling.sampling_batch_info import adjusts_logits
+from sglang.srt.sampling.verify_accept import BlockAccept
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -77,9 +77,6 @@ class DMTPPostVerifyGraphs:
         self._mamba_pending = False
         # Hold presized worker scratch so later regrowth cannot free captured addresses.
         self._keepalive: list[torch.Tensor] = []
-        # Dedicated decode-sized FusedKVMaterializeHelper workspace bound during
-        # df_kv capture so later prefill regrowth cannot free or alias its buffers.
-        self._df_kv_workspace: Optional[tuple] = None
         self._presized = False
 
     @property
@@ -141,16 +138,17 @@ class DMTPPostVerifyGraphs:
         self,
         *,
         batch: ScheduleBatch,
-        logits_output: Any,
+        logits: torch.Tensor,
+        hidden_states: torch.Tensor,
         draft_tokens: torch.Tensor,
         draft_input: Any,
         positions: torch.Tensor,
         verify_cache_loc: torch.Tensor,
-    ) -> Optional[tuple]:
-        """Return `(accept_len, commit_lens, bonus, out_tokens, new_seq_lens)`,
-        or `None` to fall back to the eager post-verify path."""
+    ) -> Optional[BlockAccept]:
+        """The accept of a round the graphs ran, or `None` to fall back to the
+        eager post-verify path."""
         self.join_all()
-        base_key = self._key(batch, logits_output, draft_tokens, draft_input)
+        base_key = self._key(batch, logits, hidden_states, draft_tokens, draft_input)
         if base_key is None or base_key in self._failed:
             return None
         forced = self._draw_forced_len()
@@ -162,28 +160,30 @@ class DMTPPostVerifyGraphs:
             state = self._states[key] = SimpleNamespace(
                 warmups=0, turn=0, slots=[None, None]
             )
-        self._presize(logits_output)
+        self._presize(logits)
         inputs = self._inputs(batch, positions, verify_cache_loc)
         turn, state.turn = state.turn, state.turn ^ 1
         slot = state.slots[turn]
         if slot is None:
             slot = state.slots[turn] = self._make_slot(
-                batch, logits_output, draft_tokens, draft_input, inputs, forced
+                batch, logits, hidden_states, draft_tokens, draft_input, inputs, forced
             )
         self._ensure_streams(batch.seq_lens.device)
         _load(slot, inputs)
         if not slot.captured:
             if state.warmups >= _NUM_WARMUP * 2 and self._capture(slot, batch):
-                return self._replay(slot)
+                return _block_accept(self._replay(slot))
             if not slot.captured and state.warmups >= _NUM_WARMUP * 2:
                 self._failed.add(base_key)
             state.warmups += 1
-            return self._run_warmup(slot, self._batch_view(batch, slot))
-        return self._replay(slot)
+            return _block_accept(self._run_warmup(slot, self._batch_view(batch, slot)))
+        return _block_accept(self._replay(slot))
 
     # -- eligibility and staging ----------------------------------------------
 
-    def _key(self, batch, logits_output, draft_tokens, draft_input) -> Optional[tuple]:
+    def _key(
+        self, batch, logits, hidden_states, draft_tokens, draft_input
+    ) -> Optional[tuple]:
         worker = self._worker
         info = batch.sampling_info
         runner = worker._mtp.cuda_graph_runner_for_draft_extend
@@ -194,26 +194,25 @@ class DMTPPostVerifyGraphs:
             or bs > worker._t1_proposer.max_bs
             or batch.forward_mode.is_idle()
             or info is None
-            or adjusts_logits(info, has_grammar=batch.has_grammar)
-            or info.sampling_seed is not None
-            or info.need_min_p_sampling
+            or info.facts.edits_logits
+            or info.facts.seeded
+            or info.facts.need_min_p
             or any(x is not None for x in (batch.multimodal_inputs or ()))
-            or logits_output.next_token_logits is None
-            or logits_output.hidden_states is None
+            or hidden_states is None
         ):
             return None
         selector = worker._selector_sample
         return (
             bs,
-            bool(info.is_all_greedy),
-            bool(info.need_top_k_sampling),
-            bool(info.need_top_p_sampling),
+            info.facts.all_greedy,
+            info.facts.need_top_k,
+            info.facts.need_top_p,
             draft_input.max_top_k,
             draft_input.uniform_top_k_value,
             batch.mamba_track_indices is not None,
             # read in place: the verify graph's outputs and the draft buffers
-            logits_output.next_token_logits.data_ptr(),
-            logits_output.hidden_states.data_ptr(),
+            logits.data_ptr(),
+            hidden_states.data_ptr(),
             draft_tokens.data_ptr(),
             None if selector is None else selector[0].data_ptr(),
             None if selector is None else selector[1].data_ptr(),
@@ -245,7 +244,7 @@ class DMTPPostVerifyGraphs:
             "verify_cache_loc": verify_cache_loc,
             "positions": positions,
         }
-        if not info.is_all_greedy:
+        if not info.facts.all_greedy:
             inputs.update(
                 temperatures=info.temperatures, top_ks=info.top_ks, top_ps=info.top_ps
             )
@@ -258,14 +257,13 @@ class DMTPPostVerifyGraphs:
             inputs["state_slots"] = slots.working
             if slots.track is not None:
                 inputs["track_state_slots"] = slots.track
-            if slots.ring is not None:
-                inputs["ring_rows"] = slots.ring
+            if slots.request_units is not None:
+                inputs["request_units"] = slots.request_units
         return inputs
 
-    def _presize(self, logits_output) -> None:
+    def _presize(self, logits) -> None:
         """Grow the worker's shared accept scratch to the largest graph batch once
-        and allocate an isolated fused-KV workspace before any capture, so later
-        rounds or larger prefills cannot reallocate captured addresses."""
+        before any capture, so later rounds cannot reallocate captured addresses."""
         if self._presized:
             return
         from sglang.srt.speculative.dflash_utils import (
@@ -275,8 +273,8 @@ class DMTPPostVerifyGraphs:
         worker = self._worker
         max_bs = worker._mtp.cuda_graph_runner_for_draft_extend.max_bs
         block = int(worker.block_size)
-        vocab = int(logits_output.next_token_logits.shape[-1])
-        device = logits_output.next_token_logits.device
+        vocab = int(logits.shape[-1])
+        device = logits.device
         buffer = worker._draft_probs_buf
         if (
             buffer is None
@@ -296,18 +294,10 @@ class DMTPPostVerifyGraphs:
                 bs=max_bs, draft_token_num=block, device=device
             )
         )
-        helper = getattr(worker, "_fused_kv_helper", None)
-        if helper is not None and hasattr(helper, "_ensure_workspace"):
-            self._df_kv_workspace = _allocate_fused_kv_workspace(helper, max_bs * block)
-            cos_sin_cache = getattr(
-                getattr(helper, "rotary_emb", None), "cos_sin_cache", None
-            )
-            if cos_sin_cache is not None:
-                self._keepalive.append(cos_sin_cache)
         self._presized = True
 
     def _make_slot(
-        self, batch, logits_output, draft_tokens, draft_input, inputs, forced
+        self, batch, logits, hidden_states, draft_tokens, draft_input, inputs, forced
     ) -> SimpleNamespace:
         worker = self._worker
         bs = len(batch.seq_lens)
@@ -326,10 +316,10 @@ class DMTPPostVerifyGraphs:
             load_plan=SmallFieldCopyPlan(),
             sampling_view=sampling_view,
             draft_input=draft_input,
-            logits=logits_output.next_token_logits,
-            hidden=logits_output.hidden_states,
+            logits=logits,
+            hidden=hidden_states,
             draft_tokens=draft_tokens,
-            # (accept_len, commit_lens, bonus, out_tokens, new_seq_lens)
+            # (num_correct_drafts, accept_lens, bonus_tokens, tokens, new_seq_lens)
             # Dedicated per-slot buffers outside the graph memory pool so
             # alternating slots never alias while the scheduler reads outputs.
             accept_buffers=(
@@ -383,17 +373,22 @@ class DMTPPostVerifyGraphs:
     def _body_accept(self, slot: SimpleNamespace) -> tuple:
         worker = self._worker
         staged = slot.staged
-        accept_len, commit_lens, bonus, out_tokens, new_seq_lens, _ = (
-            worker._accept_block(
-                candidates=slot.draft_tokens,
-                next_token_logits=slot.logits,
-                sampling_info=slot.sampling_view,
-                draft_input=slot.draft_input,
-                prefix_lens=staged["seq_lens"],
-                bs=slot.bs,
-                out_buffers=slot.accept_buffers,
-                forced_num_accept_tokens=slot.forced,
-            )
+        accept = worker._accept_block(
+            candidates=slot.draft_tokens,
+            next_token_logits=slot.logits,
+            sampling_info=slot.sampling_view,
+            draft_input=slot.draft_input,
+            prefix_lens=staged["seq_lens"],
+            bs=slot.bs,
+            out_buffers=slot.accept_buffers,
+            forced_num_accept_tokens=slot.forced,
+        )
+        accept_len, commit_lens, bonus, out_tokens, new_seq_lens = (
+            accept.num_correct_drafts,
+            accept.accept_lens,
+            accept.bonus_tokens,
+            accept.tokens,
+            accept.new_seq_lens,
         )
         # Ensure all 5 outputs reside in this slot's dedicated buffers (outside
         # the shared graph memory pool) so alternating slots never alias.
@@ -430,7 +425,7 @@ class DMTPPostVerifyGraphs:
             state_slots=ForwardStateSlots(
                 staged["state_slots"],
                 staged.get("track_state_slots"),
-                staged.get("ring_rows"),
+                staged.get("request_units"),
             ),
             commit_buffers=slot.commit_buffers,
         )
@@ -467,21 +462,6 @@ class DMTPPostVerifyGraphs:
         self._body_df_kv(slot, outputs)
         self._body_mtp(slot, batch_view, outputs)
         return outputs
-
-    @contextlib.contextmanager
-    def _df_kv_capture_workspace(self):
-        """Bind the dedicated decode-sized workspace onto `_fused_kv_helper` while
-        recording `df_kv`, isolating captured graphs from later prefill regrowth."""
-        helper = getattr(self._worker, "_fused_kv_helper", None)
-        if helper is None or self._df_kv_workspace is None:
-            yield
-            return
-        saved = _get_fused_kv_workspace(helper)
-        _set_fused_kv_workspace(helper, self._df_kv_workspace)
-        try:
-            yield
-        finally:
-            _set_fused_kv_workspace(helper, saved)
 
     @contextlib.contextmanager
     def _mtp_capture_hooks(self, slot: SimpleNamespace):
@@ -550,7 +530,7 @@ class DMTPPostVerifyGraphs:
         if self._overlap_mode == 0:
             graph = torch.cuda.CUDAGraph()
             try:
-                with self._mtp_capture_hooks(slot), self._df_kv_capture_workspace():
+                with self._mtp_capture_hooks(slot):
                     outputs = record(
                         graph,
                         self._pool,
@@ -602,8 +582,7 @@ class DMTPPostVerifyGraphs:
                 main_stream,
                 lambda: self._body_accept(slot),
             )
-            with self._df_kv_capture_workspace():
-                record(tail_graph, self._pool, main_stream, tail_body)
+            record(tail_graph, self._pool, main_stream, tail_body)
 
             self._mtp_stream.wait_stream(main_stream)
             with self._mtp_capture_hooks(slot):
@@ -704,33 +683,13 @@ def _load(slot: SimpleNamespace, inputs: dict[str, torch.Tensor]) -> None:
         torch._foreach_copy_(dsts, srcs, non_blocking=True)
 
 
-def _get_fused_kv_workspace(helper) -> tuple:
-    return (
-        helper._workspace_capacity,
-        helper._workspace_dtype,
-        helper._proj_workspace,
-        helper._k_workspace,
-        helper._v_workspace,
+def _block_accept(outputs: tuple) -> BlockAccept:
+    num_correct_drafts, accept_lens, bonus_tokens, tokens, new_seq_lens = outputs
+    return BlockAccept(
+        num_correct_drafts=num_correct_drafts,
+        bonus_tokens=bonus_tokens,
+        accept_lens=accept_lens,
+        tokens=tokens,
+        cap_trim_lens=None,
+        new_seq_lens=new_seq_lens,
     )
-
-
-def _set_fused_kv_workspace(helper, workspace: tuple) -> None:
-    (
-        helper._workspace_capacity,
-        helper._workspace_dtype,
-        helper._proj_workspace,
-        helper._k_workspace,
-        helper._v_workspace,
-    ) = workspace
-
-
-def _allocate_fused_kv_workspace(helper, capacity: int) -> tuple:
-    """Allocate an isolated workspace via `helper._ensure_workspace` without
-    perturbing the helper's live prefill/eager workspace."""
-    saved = _get_fused_kv_workspace(helper)
-    try:
-        _set_fused_kv_workspace(helper, (0, None, None, None, None))
-        helper._ensure_workspace(capacity, helper.flat_kv_weight.dtype)
-        return _get_fused_kv_workspace(helper)
-    finally:
-        _set_fused_kv_workspace(helper, saved)

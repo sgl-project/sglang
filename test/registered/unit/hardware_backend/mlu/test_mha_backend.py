@@ -96,6 +96,7 @@ class TestMLUMHABackend(CustomTestCase):
             mixed_prefill_reqs=mixed_prefill_reqs,
             forward_mode=mode,
             out_cache_loc=loc,
+            _attn_output=None,
         )
         backend.init_forward_metadata(forward_batch)
         q = torch.randn(sum(query_lens), 8, 128, device="mlu", dtype=k.dtype)

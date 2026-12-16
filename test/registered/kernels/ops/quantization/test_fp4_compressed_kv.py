@@ -54,6 +54,41 @@ def test_store_matches_v41_fp4_cache(tokens: int):
     assert torch.equal(out.reshape(-1), ref.reshape(-1))
 
 
+def _random_fp4(shape, seed: int):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    codes = torch.randint(0, 256, (*shape, DIM // 2), generator=g, device="cuda")
+    scales = torch.randint(0, 127, (*shape, DIM // 16), generator=g, device="cuda")
+    return codes.to(torch.uint8), scales.to(torch.uint8)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("shape", [(0, HEADS), (7, HEADS), (3, 5, HEADS)])
+def test_dequant_cuda_matches_cpu(shape, dtype):
+    codes, scales = _random_fp4(shape, 0)
+    out = dequantize_compressed_kv_fp4(codes, scales.view(torch.float8_e4m3fn), dtype)
+    ref = dequantize_compressed_kv_fp4(codes.cpu(), scales.cpu(), dtype)
+    assert out.dtype == dtype and out.shape == (*shape, DIM)
+    assert torch.equal(out.cpu(), ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_dequant_captures_and_replays_in_cuda_graph():
+    codes, scales = _random_fp4((33, HEADS), 1)
+    dequantize_compressed_kv_fp4(codes, scales)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = dequantize_compressed_kv_fp4(codes, scales)
+    new_codes, new_scales = _random_fp4((33, HEADS), 2)
+    codes.copy_(new_codes)
+    scales.copy_(new_scales)
+    graph.replay()
+    torch.cuda.synchronize()
+    ref = dequantize_compressed_kv_fp4(new_codes.cpu(), new_scales.cpu())
+    assert torch.equal(out.cpu(), ref)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_store_pair_matches_single_stores():
     k, v = _kv(37, 7), _kv(37, 8)
