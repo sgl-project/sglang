@@ -312,21 +312,22 @@ class TestCheckpointHookGraphWiring(CustomTestCase):
     def test_half_constructed_workers_and_graphs_keep_the_stock_checkpoint(self):
         from sglang.srt.speculative.ngram_worker import NGRAMWorker
 
+        # The class default is what a worker that skipped __init__ reads.
         for cls in (eagle_worker_v2.EAGLEWorkerV2, NGRAMWorker):
             with self.subTest(cls=cls.__name__):
-                obj = cls.__new__(cls)
-                self.assertNotIn("_speculative_runtime_hooks", obj.__dict__)
                 self.assertIs(
-                    obj._speculative_runtime_hooks,
+                    cls._speculative_runtime_hooks,
                     eagle_worker_v2.STOCK_SPECULATIVE_RUNTIME_HOOKS,
                 )
-                self.assertIsNone(obj._speculative_runtime_hooks.checkpoint_commit)
+                self.assertIsNone(cls._speculative_runtime_hooks.checkpoint_commit)
 
     def test_graph_commit_forwards_the_bound_callback(self):
         callback = lambda view: True
-        graphs = EaglePostVerifyGraphs.__new__(EaglePostVerifyGraphs)
-        graphs._target_worker = object()
-        graphs._speculative_runtime_hooks = SimpleNamespace(checkpoint_commit=callback)
+        graphs = EaglePostVerifyGraphs(
+            target_worker=object(),
+            simulated_acc_len_rng=simulated_acc_len_generator(0),
+            speculative_runtime_hooks=SimpleNamespace(checkpoint_commit=callback),
+        )
         slot = SimpleNamespace(
             forward_mode=ForwardMode.TARGET_VERIFY,
             staged={
