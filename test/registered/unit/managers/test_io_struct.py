@@ -160,9 +160,7 @@ class TestTokenizedReqInputMsgpack(unittest.TestCase):
         rust_only = {"HealthCheckReq"}
         for name, body in messages:
             if name not in rust_only:
-                self._assert_lockstep(
-                    getattr(io_struct, name), self._rust_fields(body)
-                )
+                self._assert_lockstep(getattr(io_struct, name), self._rust_fields(body))
 
     def _make_mm_inputs(self, device="cpu"):
         return MultimodalProcessorOutput(
