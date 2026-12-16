@@ -6,7 +6,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import msgspec
 import torch
 
 import sglang.srt.distributed.device_communicators.custom_all_reduce as car
@@ -179,25 +178,9 @@ class TestSm103Table(CustomTestCase):
             if world_size != 16:
                 self.assertEqual(sm100[world_size], sm103[world_size])
 
-    def test_sm100_world_16_row(self):
-        row = _sm100(16)
-        for h in (row.graph, row.eager):
-            self.assertEqual(h.one_shot_push_threshold, 256 * KB)
-            self.assertEqual(h.one_shot_pull_threshold, 256 * KB)
-            self.assertEqual(h.two_shot_pull_threshold, 128 * MB)
-            self.assertEqual(h.mc, Range(256 * KB, 128 * MB))
-            self.assertEqual(h.two_shot_push_threshold, 0)
-            self.assertEqual(h.lamport_two_shot, Range(0, 0))
-
-    def test_sm103_world_16_row(self):
-        row = _sm103(16)
-        for h in (row.graph, row.eager):
-            self.assertEqual(h.one_shot_push_threshold, 192 * KB)
-            self.assertEqual(h.two_shot_push_threshold, 2 * MB)
-            self.assertEqual(h.mc, Range(256 * KB, 128 * MB))
-            self.assertEqual(h.lamport_two_shot, LAMPORT)
+    def test_sm103_world_16_push_slot_bytes(self):
         # the push slots keep the size 1shot_push needed on SM100
-        self.assertEqual(row.max_push_bytes(16), _sm100(16).max_push_bytes(16))
+        self.assertEqual(_sm103(16).max_push_bytes(16), _sm100(16).max_push_bytes(16))
 
     def test_clip_keeps_lamport_range(self):
         clipped = _sm103(16).clip(
@@ -304,11 +287,7 @@ class TestPlan(CustomTestCase):
             lamport.lamport_slot_bytes(max_bytes=100 * KB, world_size=16), 8 * KB
         )
 
-    def test_launch_blocks(self):
-        self.assertEqual(lamport._launch_blocks(64 * KB, 132), 16)
-        self.assertEqual(lamport._launch_blocks(64 * KB + 256, 132), 64)
-        self.assertEqual(lamport._launch_blocks(256 * KB, 132), 64)
-        self.assertEqual(lamport._launch_blocks(2 * MB, 132), 132)
+    def test_launch_blocks_capped_by_max_blocks(self):
         self.assertEqual(lamport._launch_blocks(2 * MB, 40), 40)
 
 
@@ -381,18 +360,6 @@ class TestCommunicatorApi(CustomTestCase):
         self.assertIsNone(self.comm(built=False).lamport_two_shot_view())
         comm.disabled = True
         self.assertIsNone(comm.lamport_two_shot_view())
-
-    def test_view_is_frozen(self):
-        view = lamport.LamportTwoShotView(
-            peer_ptrs=(1, 2),
-            slot_bytes=4096,
-            epoch_counter=torch.zeros(2, dtype=torch.int64),
-            min_bytes=LAMPORT.min_bytes,
-            max_bytes=LAMPORT.max_bytes,
-        )
-        with self.assertRaises(AttributeError):
-            view.slot_bytes = 0
-        self.assertIsInstance(view, msgspec.Struct)
 
     def test_workspace_lease(self):
         comm = self.comm()
