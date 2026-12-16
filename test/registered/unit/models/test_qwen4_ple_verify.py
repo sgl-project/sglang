@@ -32,6 +32,7 @@ class TestQwen4QSAIdle(CustomTestCase):
             indexer=indexer,
             layer_id=0,
             is_qsa=True,
+            kv_fp4_quant=False,
             alt_stream=None,
             _prepare_qkv_gate=Mock(return_value=(None, None, None, None)),
             _compute_qsa_topk_indices=lambda *args: compute(layer, *args),
@@ -105,6 +106,7 @@ class TestQwen4QSAIdle(CustomTestCase):
         indexer = Mock(return_value=torch.zeros(8, 5, dtype=torch.int32))
         layer = SimpleNamespace(
             is_qsa=True,
+            kv_fp4_quant=False,
             alt_stream=None,
             _prepare_qkv_gate=Mock(
                 side_effect=lambda **kw: (kw["hidden_states"], None, None, None)
