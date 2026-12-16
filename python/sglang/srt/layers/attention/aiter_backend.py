@@ -2039,6 +2039,201 @@ class AiterAttnBackend(AttentionBackend):
         )
         return o.view(-1, hq * d)
 
+    def _store_extend_kv_swa(
+        self, layer: RadixAttention, k, v, cache_loc, k_descale, v_descale
+    ) -> None:
+        """Store this step's K/V of a unified-attention layer into the paged cache (through the SWA sub-pool's
+        slot mapping on a sliding layer), as ``forward_extend`` stores them."""
+        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+        slot_mapping_swa = self.swa_kv_pool.full_to_swa_index_mapping
+
+        launch_reshape_and_cache_flash(
+            k.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
+            v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
+            k_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim),
+            v_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim),
+            cache_loc,
+            (slot_mapping_swa.long() if layer.sliding_window_size > 0 else None),
+            k_scale=k_descale,
+            v_scale=v_descale,
+        )
+
+    def _extend_unified_tables(self, q: torch.Tensor, forward_batch: ForwardBatch):
+        """(page_table, swa_page_table, cu_seqlens_q) of a plain extend for the unified / Muse extend kernels:
+        the tables ``init_forward_metadata`` built when the Muse extend metadata is reused, else built here."""
+        bs = forward_batch.batch_size
+        if self.muse_reuse_extend_metadata and self.page_size > 1:
+            # init_forward_metadata already built both block page tables, and the
+            # prefill updater wrote this batch's query offsets before any layer ran.
+            fm = self.forward_metadata
+            page_table = fm.kv_indices
+            swa_page_table = fm.swa_page_table
+            cu_seqlens_q = fm.qo_indptr
+            assert page_table.ndim == 2 and cu_seqlens_q is not None
+            return page_table, swa_page_table, cu_seqlens_q
+        batch_max_kv_len = int(forward_batch.seq_lens_cpu.max().item())
+        page_table, swa_page_table = self._build_extend_unified_page_table(
+            bs,
+            forward_batch.seq_lens,
+            forward_batch.req_pool_indices,
+            batch_max_kv_len,
+        )
+
+        # Build cu_seqlens_q from this batch's extend lengths. The standard
+        # prefill metadata path leaves self.qo_indptr unset (qo_indptr=None in
+        # ForwardMetadata), so relying on it corrupts multi-sequence batches
+        # (only bs=1 happens to work).
+        cu_seqlens_q = torch.zeros(bs + 1, dtype=torch.int32, device=q.device)
+        cu_seqlens_q[1:] = torch.cumsum(
+            forward_batch.extend_seq_lens.to(torch.int32), dim=0
+        )
+        return page_table, swa_page_table, cu_seqlens_q
+
+    # Muse Spark SP last-layer attention tail (SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL): the model's last decoder
+    # layer stores every token's K/V but attends only each request's trailing query tile, through the gfx1250
+    # Triton Muse extend kernel on the kept rows alone.
+    def serves_trailing_rows(self, layer: RadixAttention) -> bool:
+        """Whether ``forward_extend_trailing_rows`` can serve this layer: the gfx1250 Triton Muse extend
+        (``muse_extend_attention_gfx1250``: FP8 Q over the paged FP8 cache, head dim 64, 8 query heads per KV
+        head, a full layer or the 2047-key sliding layer) on a backend whose ``forward_extend`` is this class's
+        own (no subclass override that would run the full extend through another kernel), for a causal
+        self-attention layer without a soft cap or per-layer KV scales."""
+        window = layer.sliding_window_size
+        return (
+            type(self).forward_extend is _STOCK_FORWARD_EXTEND
+            and self.muse_extend_gfx1250
+            and self.use_triton_unified_attention
+            and self.use_sliding_window_kv_pool
+            and not self.use_mla
+            and not self.kv_cache_is_vectorized_5d
+            and self.kv_cache_dtype == fp8_dtype == torch.float8_e4m3fn
+            and self.page_size in (16, 32, 64, 128)
+            and self.k_scale is not None
+            and self.v_scale is not None
+            and self.k_scale.numel() == self.v_scale.numel() == 1
+            and layer.k_scale is None
+            and layer.v_scale is None
+            and layer.qk_head_dim == layer.v_head_dim == 64
+            and layer.tp_q_head_num == 8 * layer.tp_k_head_num
+            and layer.tp_k_head_num == layer.tp_v_head_num
+            and not layer.is_cross_attention
+            and not layer.logit_cap
+            and (window is None or window <= -1 or window == 2047)
+        )
+
+    def fly_serves_extend(
+        self, layer: RadixAttention, forward_batch: ForwardBatch, num_tokens: int
+    ) -> bool:
+        """Whether this batch's full extend of ``layer`` goes through the FlyDSL gfx1250 kernel
+        (``_muse_extend_fly``), whose values differ from the Triton kernel's at rounding level: a prefix-free
+        plain extend of at least ``_MUSE_EXTEND_FP8_MIN_Q`` tokens on a full layer or the 2047-key sliding
+        layer (the static gates of ``_muse_extend_fly`` assumed)."""
+        if not self.muse_extend_fly_gfx1250:
+            return False
+        window = layer.sliding_window_size
+        return (
+            forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch.spec_info is None
+            and forward_batch.extend_prefix_lens_cpu is not None
+            and not any(forward_batch.extend_prefix_lens_cpu)
+            and num_tokens >= _MUSE_EXTEND_FP8_MIN_Q
+            and (window is None or window <= -1 or window == 2047)
+        )
+
+    def can_attend_trailing_rows(
+        self,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        num_tokens: int,
+        over_fly: bool = False,
+    ) -> bool:
+        """``serves_trailing_rows`` for this batch: a plain extend of ``num_tokens`` query rows (no prefix chunk,
+        no speculative or context-parallel metadata), wide enough for the full extend to take the FP8 Muse
+        kernel, outside graph capture, and not served by the FlyDSL kernel unless ``over_fly`` (the kept rows
+        are then bitwise the Triton extend, not the FlyDSL one the other layers run)."""
+        return (
+            self.forward_metadata is not None
+            and forward_batch.forward_mode == ForwardMode.EXTEND
+            and forward_batch.spec_info is None
+            and not forward_batch.attn_attend_prefix_cache
+            and getattr(forward_batch, "attn_cp_metadata", None) is None
+            and forward_batch.extend_seq_lens_cpu is not None
+            and num_tokens >= _MUSE_EXTEND_FP8_MIN_Q
+            and not torch.cuda.is_current_stream_capturing()
+            and self.serves_trailing_rows(layer)
+            and (
+                over_fly or not self.fly_serves_extend(layer, forward_batch, num_tokens)
+            )
+        )
+
+    def forward_extend_trailing_rows(
+        self,
+        q: torch.Tensor,
+        k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor],
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        rows: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        save_kv_cache: bool = True,
+    ) -> torch.Tensor:
+        """Attention for each request's trailing query rows of a plain extend, bitwise those rows of the full
+        extend through the gfx1250 Triton Muse kernel.
+
+        ``q`` [tokens, heads * 64] holds every token's query (the per-tensor FP8 scale is the full extend's);
+        ``rows`` [n] (int64) are the kept token rows and ``cu_seqlens_q`` [bs + 1] (int32) counts them per
+        request: the last ``cu_seqlens_q[i + 1] - cu_seqlens_q[i]`` extend rows of request i, starting on a
+        16-row (the kernel's BLOCK_Q) boundary from the request's first extend row. The kernel tiles each
+        request's queries from its first row and places them at ``seq_len - q_len + i``, so the kept rows form
+        the same query blocks with the same key positions and KV tile loop as in the full extend. With
+        ``save_kv_cache`` every token's ``k`` / ``v`` is stored first, as ``forward_extend`` stores them.
+        Returns [n, heads * 64]."""
+        k_descale, v_descale = self.k_scale, self.v_scale
+        if save_kv_cache and k is not None:
+            self._store_extend_kv_swa(
+                layer, k, v, forward_batch.out_cache_loc, k_descale, v_descale
+            )
+        page_table, swa_page_table, _ = self._extend_unified_tables(q, forward_batch)
+        window = 0
+        if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
+            window = layer.sliding_window_size
+            if swa_page_table is not None:
+                page_table = swa_page_table
+        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+        q_u = _unified_extend_q(q, layer.tp_q_head_num, layer.qk_head_dim)
+        # The scale of every token's query, then the kept rows of its FP8 form (index_select on the bytes).
+        q8, q_descale = quantize_q_fp8(q_u.view(q_u.shape[0], -1), layer.tp_q_head_num)
+        q8 = q8.view(torch.uint8).index_select(0, rows).view(q8.dtype)
+        k_paged = k_cache.view(
+            -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
+        )
+        v_paged = v_cache.view(
+            -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
+        )
+        if not muse_extend_gfx1250_applies(q8, k_paged):
+            raise RuntimeError(
+                "forward_extend_trailing_rows: the gfx1250 Muse extend kernel does not serve "
+                f"q {tuple(q8.shape)} over cache {tuple(k_paged.shape)}"
+            )
+        o = q.new_empty(
+            (q8.shape[0], layer.tp_q_head_num, layer.v_head_dim), dtype=self.input_dtype
+        )
+        muse_extend_attention_gfx1250(
+            q8,
+            k_paged,
+            v_paged,
+            o,
+            cu_seqlens_q,
+            forward_batch.seq_lens,
+            page_table,
+            q_descale,
+            k_descale,
+            v_descale,
+            layer.scaling,
+            window=window,
+        )
+        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
     def _forward_extend_unified(
         self,
         q: torch.Tensor,
@@ -2055,32 +2250,9 @@ class AiterAttnBackend(AttentionBackend):
         Gemma-4's 512-wide full-attention layers. unified_attention pads the head
         dim to the next power of two and reads the same paged KV the decode path
         reads, so one kernel serves prefill and decode."""
-        bs = forward_batch.batch_size
-        if self.muse_reuse_extend_metadata and self.page_size > 1:
-            # init_forward_metadata already built both block page tables, and the
-            # prefill updater wrote this batch's query offsets before any layer ran.
-            fm = self.forward_metadata
-            page_table = fm.kv_indices
-            swa_page_table = fm.swa_page_table
-            cu_seqlens_q = fm.qo_indptr
-            assert page_table.ndim == 2 and cu_seqlens_q is not None
-        else:
-            batch_max_kv_len = int(forward_batch.seq_lens_cpu.max().item())
-            page_table, swa_page_table = self._build_extend_unified_page_table(
-                bs,
-                forward_batch.seq_lens,
-                forward_batch.req_pool_indices,
-                batch_max_kv_len,
-            )
-
-            # Build cu_seqlens_q from this batch's extend lengths. The standard
-            # prefill metadata path leaves self.qo_indptr unset (qo_indptr=None in
-            # ForwardMetadata), so relying on it corrupts multi-sequence batches
-            # (only bs=1 happens to work).
-            cu_seqlens_q = torch.zeros(bs + 1, dtype=torch.int32, device=q.device)
-            cu_seqlens_q[1:] = torch.cumsum(
-                forward_batch.extend_seq_lens.to(torch.int32), dim=0
-            )
+        page_table, swa_page_table, cu_seqlens_q = self._extend_unified_tables(
+            q, forward_batch
+        )
 
         # unified_attention uses (left, right) window = (window-1, 0), NOT the
         # CK convention (window, -1). Match the decode path (`de_window`).
@@ -5006,26 +5178,8 @@ class AiterAttnBackend(AttentionBackend):
                     self.use_triton_unified_attention
                     and self.use_sliding_window_kv_pool
                 ):
-                    k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
-                    slot_mapping_swa = self.swa_kv_pool.full_to_swa_index_mapping
-
-                    launch_reshape_and_cache_flash(
-                        k.view(-1, layer.tp_k_head_num, layer.qk_head_dim),
-                        v.view(-1, layer.tp_v_head_num, layer.v_head_dim),
-                        k_cache.view(
-                            -1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim
-                        ),
-                        v_cache.view(
-                            -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
-                        ),
-                        cache_loc,
-                        (
-                            slot_mapping_swa.long()
-                            if layer.sliding_window_size > 0
-                            else None
-                        ),
-                        k_scale=k_descale,
-                        v_scale=v_descale,
+                    self._store_extend_kv_swa(
+                        layer, k, v, cache_loc, k_descale, v_descale
                     )
                 elif self.use_mla:
                     if self.dcp_world_size > 1:
@@ -6266,6 +6420,10 @@ class AiterAttnBackend(AttentionBackend):
                 )
 
         return o
+
+
+# AiterAttnBackend.serves_trailing_rows: the full extend must be this class's own forward_extend.
+_STOCK_FORWARD_EXTEND = AiterAttnBackend.forward_extend
 
 
 class AiterIndicesUpdaterPrefill:

@@ -779,8 +779,13 @@ def muse_moe_triton(
     has_norm: bool = True,  # False -> plain weighted sum (no per-expert RMSNorm)
     w13_scale: torch.Tensor | None = None,  # MXFP4: [E_local, 2I, K//32] uint8 e8m0
     w2_scale: torch.Tensor | None = None,  # MXFP4: [E_local, H, I//32] uint8 e8m0
+    tile_rows: int
+    | None = None,  # pick the tile and K split as for this many rows (see below)
 ) -> torch.Tensor:
+    """``tile_rows``: a row subset of a wider batch run with that batch's tile and K split (no decode split-K),
+    so each of its rows comes out bitwise the row of the wider run."""
     M, K = hidden_states.shape
+    pick_rows = M if tile_rows is None else tile_rows
     topk = topk_ids.shape[1]
     mxfp4 = w13.dtype == torch.uint8
     E, two_i, kw = w13.shape
@@ -806,7 +811,7 @@ def muse_moe_triton(
         )
     else:
         assert K == kw and I == iw, "shape mismatch between w13/w2/hidden"
-    cfg = cfg or _pick_config(M, topk, E, mxfp4)
+    cfg = cfg or _pick_config(pick_rows, topk, E, mxfp4)
     assert (
         K % cfg["BLOCK_K"] == 0 and I % cfg["BLOCK_K"] == 0 and cfg["BLOCK_K"] % 32 == 0
     )
@@ -826,7 +831,9 @@ def muse_moe_triton(
     # Decode-sized batches: the per-program K loop (K/BLOCK_K serial MFMA steps on a mostly
     # empty M tile) is latency bound, so split K across programs and reduce fp32 partials.
     split_k = (
-        SPLIT_K_SMALL if (num_valid <= SPLIT_K_MAX_SLOTS and SPLIT_K_SMALL > 1) else 1
+        SPLIT_K_SMALL
+        if (pick_rows * topk <= SPLIT_K_MAX_SLOTS and SPLIT_K_SMALL > 1)
+        else 1
     )
     while split_k > 1 and (
         K % (split_k * cfg["BLOCK_K"]) or I % (split_k * cfg["BLOCK_K"])

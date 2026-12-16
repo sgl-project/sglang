@@ -2756,6 +2756,30 @@ class Envs:
     SGLANG_ROCM_MUSE_GFX1250_A8W4 = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_SP = EnvBool(True)
     SGLANG_ROCM_MUSE_PREFILL_ULYSSES = EnvBool(True)
+    # SP prefill: the last decoder layer's BF16 experts run only on the rows the logits read (each request's last
+    # token) with the wide batch's kernel tile, so those rows are bitwise the full computation; the other rows'
+    # expert output is zero (never read). Off for the forward whenever something reads those rows: input logprobs,
+    # hidden-state capture, a DFlash capture of the last layer, position / multi-item scoring.
+    SGLANG_ROCM_MUSE_LAST_LAYER_LOGITS_ROWS = EnvBool(True)
+    # SP prefill, gfx1250: when the logits are the last decoder layer's only reader (the LOGITS_ROWS gate above),
+    # that layer stores every token's K/V but attends only each request's trailing 128-row query tile (its rows
+    # from the last multiple of 128 counted from its first extend row) through the Triton Muse extend kernel;
+    # the kept rows are bitwise the full extend's. Only when that Triton kernel serves the batch's full extend
+    # (the FlyDSL gfx1250 extend, SGLANG_ROCM_MUSE_GFX1250_EXTEND_FLY, takes precedence), unless
+    # ..._OVER_FLY=1 runs the tail on the Triton kernel anyway (its rows then differ from the FlyDSL extend's
+    # at rounding level). Engages after the first online expert placement; on a last layer whose experts cannot
+    # narrow to the logits rows (quantized experts) only after the joint prefill + verify placement, since the
+    # rows the tail leaves out would otherwise route as noise into the load counters. Both default off until
+    # validated.
+    SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL = EnvBool(False)
+    SGLANG_ROCM_MUSE_LAST_LAYER_ATTN_TAIL_OVER_FLY = EnvBool(False)
+    # SP prefill, gfx1250, Ulysses: with the LOGITS_ROWS gate, the whole last decoder layer from its O projection
+    # on -- O GEMM, attention boundary, router / pooler, experts, unpooler, FFN boundary with the final norm --
+    # runs on the logits rows alone, each rank on the ones its shard holds; the experts' partials of those rows
+    # are summed in fp32 in rank order on every rank (one small all-gather) instead of the zero-filled
+    # reduce-scatter of every shard row. Same values up to the dense GEMMs' re-association at the smaller M (the
+    # experts keep the wide tile); every token's K/V is still stored. Default off until validated.
+    SGLANG_ROCM_MUSE_LAST_LAYER_ROWS = EnvBool(False)
     # Ulysses keeps the attention output gate on the token shard: the QKV all-to-all carries only q|k|v and the
     # per-head norm-gate runs after the output all-to-all (same kernel, same values); =0 sends the gate along.
     SGLANG_ROCM_MUSE_ULYSSES_LOCAL_GATE = EnvBool(True)
