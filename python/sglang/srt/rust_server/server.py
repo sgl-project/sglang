@@ -24,8 +24,8 @@ from array import array
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
+import meteorjson
 import msgspec
-import orjson
 import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
@@ -520,6 +520,9 @@ class RustServer:
 
         # Force turn off HF tokenizers rayon's unpinned global thread pool.
         os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+        if get_serving().tokenizer_backend == "fastokens":
+            # The frontend already parallelizes across tokenizer workers.
+            os.environ.setdefault("FASTOKENS_BPE_THREADS", "1")
         warmup_names = rust_server_warmup_names(get_serving().warmups)
         check_rust_server_warmups(warmup_names)
 
@@ -1420,17 +1423,17 @@ class RustServer:
 
     def _customized_info_json(self, customized_info: Optional[dict]) -> bytes:
         """The batch's customized_info as the JSON text Python's responses
-        carry it in (orjson, with `dumps_json`'s options), a value orjson has
+        carry it in (meteorjson, with `dumps_json`'s options), a value it has
         no form for as its `str`; empty when there is none. A batch even that
         cannot encode (say, an int past 64 bits) goes without it, logged, so a
         model's values never fail the scheduler step."""
         if not customized_info:
             return b""
         try:
-            return orjson.dumps(
+            return meteorjson.dumps(
                 customized_info, option=ORJSON_RESPONSE_OPTIONS, default=str
             )
-        except orjson.JSONEncodeError as error:
+        except meteorjson.JSONEncodeError as error:
             self._dropped_customized_info += 1
             count = self._dropped_customized_info
             if count & (count - 1) == 0:
