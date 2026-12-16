@@ -46,6 +46,8 @@ def _pool(scales: bool = True, chunk_size: int = 3) -> MHATokenToKVPool:
         pool.v_scale_buffer = [
             torch.zeros(SLOTS, SCALE_ROW, dtype=torch.uint8) for _ in range(LAYERS)
         ]
+    pool.quant_method = None
+    pool.native_k_scale_buffer = pool.native_v_scale_buffer = None
     return pool
 
 
