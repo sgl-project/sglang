@@ -291,6 +291,7 @@ class TestSmallMFp8ProjGfx950(CustomTestCase):
             layer = types.SimpleNamespace(
                 is_qsa=False,
                 alt_stream=None,
+                kv_fp4_quant=False,
                 o_proj=_quark_row_linear(n_heads * head_dim, hidden),
             )
             layer.self_attention = types.MethodType(

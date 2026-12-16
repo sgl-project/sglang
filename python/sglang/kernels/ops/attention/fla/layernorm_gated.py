@@ -144,7 +144,10 @@ def _layer_norm_fwd_1pass_kernel(
 
     # Map the program id to the starting row of X and Y it should compute. A QUANT
     # program owns the QUANT_HEADS rows of one token; the tile pads them to a power of two.
-    row_start = tl.program_id(0) * (QUANT_HEADS if QUANT else ROWS_PER_BLOCK)
+    # int64: rows * stride overflows int32.
+    row_start = tl.program_id(0).to(tl.int64) * (
+        QUANT_HEADS if QUANT else ROWS_PER_BLOCK
+    )
     group = tl.program_id(1)
 
     # Create 2D tile: [ROWS_PER_BLOCK, BLOCK_N]
