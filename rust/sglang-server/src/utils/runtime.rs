@@ -58,6 +58,8 @@ pub struct Runtime {
     mm_wiring: crate::multi_modality::worker::MmWiring,
     /// The shared core, which runs the MM pool processor's media hooks.
     core: crate::api_server::handlers::CoreHandle,
+    /// Intake's generation push count (see [`crate::Server::pushed_counters`]).
+    pub(crate) pushed: Arc<crate::tokenizer_manager::channel::PushedCounters>,
     /// Worker join handles, joined by `request_shutdown` / `Drop`.
     threads: Mutex<Vec<JoinHandle<()>>>,
     /// Where the workers' panics are recorded, for health to read.
@@ -413,6 +415,9 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     // --- rings (Rust ↔ Python) ---
     let (to_scheduler_tx, to_scheduler_rx): (ToSchedulerTx, ToSchedulerRx) =
         to_scheduler(cfg.rust_server_args.to_scheduler_cap);
+    // Intake's generation push count, which `/v1/loads` reports against the
+    // scheduler's snapshot.
+    let pushed = to_scheduler_tx.pushed();
     let (from_scheduler_tx, from_scheduler_rx): (FromSchedulerTx, FromSchedulerRx) =
         from_scheduler(cfg.rust_server_args.from_scheduler_cap);
 
@@ -627,6 +632,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         },
     );
     core.set_graceful_close_timeout(cfg.rust_server_args.graceful_close_timeout);
+    core.set_pushed_counters(pushed.clone());
     if cfg.server_args.custom_warmups_pending {
         core.hold_for_custom_warmups();
     }
@@ -679,6 +685,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         cfg.rust_server_args.metrics_listener,
                         http_layer,
                         cfg.generate_hook.clone(),
+                        cfg.generate_body_hook.clone(),
                         shutdown_rx.clone(),
                         fatal_failure_tx,
                         hicache_manager,
@@ -737,6 +744,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             tokenizer: mm_tokenizer,
         },
         core,
+        pushed,
         threads: Mutex::new(threads),
         thread_panics: panics,
         shutdown_tx: Mutex::new(Some(shutdown_tx)),
@@ -780,6 +788,7 @@ mod tests {
             },
             server_args: Arc::new(test_server_args()),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -1319,6 +1328,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -1470,6 +1480,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -1548,6 +1559,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -2134,6 +2146,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),

@@ -11,7 +11,10 @@ import numpy as np
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
+from sglang.srt.layers.dcp.layout import (
+    dsa_shards_index_k,
+    maybe_dcp_kernel_indices,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -805,17 +808,36 @@ def _build_mamba_device_pool_group(
         MLATokenToKVPool,
     )
 
-    # TODO(alphabetc1): support other full-attention pools and packed draft KV.
     full_kv_pool = kvcache.full_kv_pool
-    if (
-        type(kvcache) is not HybridLinearKVPool
-        or type(full_kv_pool)
-        not in (MLATokenToKVPool, DSATokenToKVPool, MHATokenToKVPool)
-        or params.mtp_draft_device_pools
+    if type(kvcache) is not HybridLinearKVPool or type(full_kv_pool) not in (
+        MLATokenToKVPool,
+        DSATokenToKVPool,
+        MHATokenToKVPool,
     ):
         raise ValueError(
-            "The direct external linker supports MAMBA + FULL models only with a "
-            "plain MLA, MHA or DSA pool, without packed draft KV."
+            "The direct external linker supports FULL + MAMBA models only with a "
+            "plain MLA, MHA or DSA pool."
+        )
+    if params.mtp_draft_device_pools and type(full_kv_pool) is MHATokenToKVPool:
+        raise ValueError(
+            "The direct external linker does not support packed draft KV with an "
+            "MHA full pool yet."
+        )
+    draft_pools = [
+        draft.layer_router.wrapped_view() or draft
+        for draft in params.mtp_draft_device_pools
+    ]
+    if any(
+        type(draft) not in (MLATokenToKVPool, DSATokenToKVPool)
+        or draft.page_size != full_kv_pool.page_size
+        or (
+            type(draft) is DSATokenToKVPool
+            and type(full_kv_pool) is not DSATokenToKVPool
+        )
+        for draft in draft_pools
+    ):
+        raise ValueError(
+            "Packed draft KV must follow the target's MLA/DSA page layout."
         )
     parallel = get_parallel()
     dcp_size = parallel.attn_dcp_size
@@ -845,12 +867,17 @@ def _build_mamba_device_pool_group(
             PoolName.KV, full_kv_pool, full_mapping, page_size
         )
     else:
+        full_buffers = full_kv_pool.kv_buffer
+        draft_buffers = [buffer for draft in draft_pools for buffer in draft.kv_buffer]
         full_entry = DevicePoolEntry(
             name=PoolName.KV,
             indices_from_pool=PoolName.KV,
             device_pool=full_kv_pool,
-            components=[full_kv_pool.kv_buffer],
-            layer_mapping=full_mapping,
+            components=[[*full_buffers, *draft_buffers]],
+            layer_mapping=_with_draft_buffers(
+                full_mapping,
+                range(len(full_buffers), len(full_buffers) + len(draft_buffers)),
+            ),
             page_size=page_size // dcp_size,
             rows_are_pages=False,
             tp_replicated=True,
@@ -860,7 +887,9 @@ def _build_mamba_device_pool_group(
     entries = [
         full_entry,
         _mamba_device_pool_entry(
-            params.token_to_kv_pool_allocator.state, kvcache.start_layer
+            params.token_to_kv_pool_allocator.state,
+            kvcache.start_layer,
+            params.mtp_draft_mamba_pools,
         ),
     ]
     if type(full_kv_pool) is DSATokenToKVPool:
@@ -873,18 +902,38 @@ def _build_mamba_device_pool_group(
                 layer for layer, buffer in enumerate(buffers) if buffer.numel()
             )
         }
-        if active:
+        draft_indexer_buffers = [
+            buffer
+            for draft in draft_pools
+            if type(draft) is DSATokenToKVPool
+            for buffer in draft.index_k_with_scale_buffer
+            if buffer.numel()
+        ]
+        if active or draft_indexer_buffers:
+            if dcp_sharded and not dsa_shards_index_k():
+                raise ValueError(
+                    "The direct external linker requires sharded DSA index-K "
+                    "when attention DCP is enabled."
+                )
+            indexer_mapping = {
+                layer: active[index]
+                for layer, index in full_mapping.items()
+                if index in active
+            }
+            draft_rows = range(len(active), len(active) + len(draft_indexer_buffers))
+            if indexer_mapping:
+                indexer_mapping = _with_draft_buffers(indexer_mapping, draft_rows)
+            else:
+                indexer_mapping = {max(full_mapping): tuple(draft_rows)}
             entries.append(
                 DevicePoolEntry(
                     name=PoolName.INDEXER,
                     indices_from_pool=PoolName.KV,
                     device_pool=full_kv_pool,
-                    components=[[buffers[layer] for layer in active]],
-                    layer_mapping={
-                        layer: active[index]
-                        for layer, index in full_mapping.items()
-                        if index in active
-                    },
+                    components=[
+                        [buffers[layer] for layer in active] + draft_indexer_buffers
+                    ],
+                    layer_mapping=indexer_mapping,
                     page_size=page_size // dcp_size,
                     rows_are_pages=True,
                     # Indexer bytes are identical across attention TP ranks, so

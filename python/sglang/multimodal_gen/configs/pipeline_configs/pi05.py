@@ -78,9 +78,11 @@ class Pi05PipelineConfig(PipelineConfig):
     parallel_layout_version: str = "pi05-split-prefix-action-v1"
 
     skip_unused_lm_head: bool = True
-    # Online W8A8 INT8 projections (SM8x or SM90), applied after BF16 weights load; lossy.
+    # Online W8A8 INT8 projections (sm80+), applied after BF16 weights load; lossy.
     # Components: "paligemma", "action_expert", "vision", "projector". Empty keeps BF16.
     int8_components: list[str] = field(default_factory=list)
+    # Online W8A8 FP8 (E4M3) projections (sm89+), same components and contract; lossy.
+    fp8_components: list[str] = field(default_factory=list)
     materialize_dtype: str = "bf16"
     loader_component_map: dict[str, tuple[str, ...]] = field(
         default_factory=lambda: {
@@ -104,9 +106,17 @@ class Pi05PipelineConfig(PipelineConfig):
         self._validate_int8_config()
 
     def _validate_int8_config(self) -> None:
-        from sglang.multimodal_gen.runtime.vla.pi05_int8 import validate_int8_components
+        from sglang.multimodal_gen.runtime.vla.pi05_int8 import (
+            validate_int8_components,
+            validate_w8a8_components,
+        )
 
         self.int8_components = validate_int8_components(list(self.int8_components))
+        self.fp8_components = validate_w8a8_components(
+            list(self.fp8_components), "fp8_components"
+        )
+        if self.int8_components and self.fp8_components:
+            raise ValueError("int8_components and fp8_components are exclusive")
 
     def _validate_cuda_graph_config(self) -> None:
         try:
