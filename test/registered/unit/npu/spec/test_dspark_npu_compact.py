@@ -446,7 +446,8 @@ class TestNpuCompactExecution(CustomTestCase):
         )
         seen_lengths = []
 
-        def prepare(verify_input, batch, target_worker):
+        def prepare(verify_input, batch, target_worker, *, defer_metadata_init):
+            self.assertFalse(defer_metadata_init)
             return (
                 SimpleNamespace(
                     batch_size=batch.seq_lens.numel(),

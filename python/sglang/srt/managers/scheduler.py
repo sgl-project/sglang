@@ -2090,6 +2090,8 @@ class Scheduler(
         self._sched_to_fwd_event = self.device_module.Event()
         self._fwd_to_sched_event = self.device_module.Event()
         self._fwd_to_copy_event = self.device_module.Event()
+        # Overlap keeps at most two unconsumed results. Keep four events so
+        # each result can wait for its own copy before the event is reused.
         self._copy_done_events = tuple(self.device_module.Event() for _ in range(4))
         self._copy_done_idx = 0
         self._d2h_pinned_ring = PinnedSmallD2HRing()

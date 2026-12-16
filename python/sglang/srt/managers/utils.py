@@ -113,7 +113,11 @@ def _async_d2h_rows(rows: List[Any]) -> List[Any]:
 
 
 class PinnedSmallD2HRing:
-    """Reusable ring of pinned host buffers for small per-step async D2H copies."""
+    """Reusable pinned host buffers for small per-step async D2H copies.
+
+    Callers must finish reading a step's tensors before its slot wraps after
+    eight steps. The overlap scheduler keeps at most two results in flight.
+    """
 
     _RING_SIZE = 8
     _MAX_NUMEL = 4096
