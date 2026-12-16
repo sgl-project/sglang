@@ -38,8 +38,6 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
 
-_is_npu = is_npu()
-
 # ROCm uses the same imports: causal_conv1d.py falls back to the Triton kernels there.
 if is_cuda() or is_hip():
     from sglang.kernels.ops.mamba.causal_conv1d_triton import (
@@ -52,7 +50,7 @@ if is_cuda() or is_hip():
         causal_conv1d_fn,
         causal_conv1d_update,
     )
-elif _is_npu:
+elif is_npu():
     from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
 elif is_xpu():
     # XPU has no native causal_conv1d kernel yet; use the portable Triton
@@ -454,6 +452,7 @@ class MambaMixer2(torch.nn.Module):
         mup_vector: Optional[torch.Tensor] = None,
         use_triton_causal_conv: bool = False,
         intermediate_state_indices: Optional[torch.Tensor] = None,
+        conv_state_view: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     ):
         # Returns the projected result. When `output` is given it is also
         # written into that buffer (required by the cuda-graph split ops, which
@@ -465,9 +464,8 @@ class MambaMixer2(torch.nn.Module):
         # stay the same and reused for all mamba layers in the same iteration
         state_indices_tensor = metadata.mamba_cache_indices
         conv_state = layer_cache.conv[0]
-        if _is_npu:
-            # NPU MambaPool stores [pool, window, channels]; transpose to [pool, channels, window].
-            conv_state = conv_state.transpose(-1, -2)
+        if conv_state_view is not None:
+            conv_state = conv_state_view(conv_state)
         ssm_state = layer_cache.temporal
         intermediate_states = None
         track_states = None

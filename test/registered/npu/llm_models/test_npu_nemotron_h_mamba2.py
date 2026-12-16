@@ -152,13 +152,66 @@ def _run_mode(model_dir, disable_cuda_graph):
             sampling_params=sampling,
             return_logprob=True,
         )
+        assert cached_resp["meta_info"]["cached_tokens"] > 0
         engine.flush_cache()
         fresh_resp = engine.generate(
             input_ids=prompt_a,
             sampling_params=sampling,
             return_logprob=True,
         )
+        assert fresh_resp["meta_info"]["cached_tokens"] == 0
         assert cached_resp["output_ids"] == fresh_resp["output_ids"]
+
+        # Verify a mixed prefill batch (one prefix-cached request + one fresh
+        # request) followed by decode steps matches running each request alone.
+        prompt_cached_cont = prompt_a + fresh_resp["output_ids"] + [61, 92, 134, 219]
+        prompt_fresh = [((i * 53 + 701) % 900) + 10 for i in range(32)]
+
+        engine.flush_cache()
+        solo_fresh_resp = engine.generate(
+            input_ids=prompt_fresh,
+            sampling_params=sampling,
+            return_logprob=True,
+        )
+        assert solo_fresh_resp["meta_info"]["cached_tokens"] == 0
+
+        engine.flush_cache()
+        solo_cached_cont_resp = engine.generate(
+            input_ids=prompt_cached_cont,
+            sampling_params=sampling,
+            return_logprob=True,
+        )
+        assert solo_cached_cont_resp["meta_info"]["cached_tokens"] == 0
+
+        # Warm only prompt_a so prompt_cached_cont hits Radix Cache while
+        # prompt_fresh remains completely uncached in the same prefill batch.
+        engine.flush_cache()
+        warm_resp = engine.generate(
+            input_ids=prompt_a,
+            sampling_params=sampling,
+            return_logprob=True,
+        )
+        assert warm_resp["meta_info"]["cached_tokens"] == 0
+
+        mixed_cached_resp, mixed_fresh_resp = engine.generate(
+            input_ids=[prompt_cached_cont, prompt_fresh],
+            sampling_params=sampling,
+            return_logprob=True,
+        )
+        assert mixed_cached_resp["meta_info"]["cached_tokens"] > 0
+        assert mixed_fresh_resp["meta_info"]["cached_tokens"] == 0
+        assert mixed_cached_resp["output_ids"] == solo_cached_cont_resp["output_ids"]
+        assert mixed_fresh_resp["output_ids"] == solo_fresh_resp["output_ids"]
+        for label, mixed_r, solo_r in (
+            ("mixed_cached", mixed_cached_resp, solo_cached_cont_resp),
+            ("mixed_fresh", mixed_fresh_resp, solo_fresh_resp),
+        ):
+            mixed_lps = [
+                row[0] for row in mixed_r["meta_info"]["output_token_logprobs"]
+            ]
+            solo_lps = [row[0] for row in solo_r["meta_info"]["output_token_logprobs"]]
+            lp_diff = max(abs(a - b) for a, b in zip(mixed_lps, solo_lps))
+            assert lp_diff < 0.05, f"{label}: max logprob diff {lp_diff} >= 0.05"
         return outputs
     finally:
         engine.shutdown()

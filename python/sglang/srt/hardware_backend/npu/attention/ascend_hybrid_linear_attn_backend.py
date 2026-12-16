@@ -251,6 +251,11 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
 class AscendMamba2AttnBackend(AscendMambaAttnBackendBase, Mamba2AttnBackend):
     _native_causal_conv_only = True
 
+    @staticmethod
+    def _conv_state_view(conv_state: torch.Tensor) -> torch.Tensor:
+        # NPU MambaPool stores [..., window, channels]; transpose to [..., channels, window].
+        return conv_state.transpose(-1, -2)
+
 
 class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
     def __init__(

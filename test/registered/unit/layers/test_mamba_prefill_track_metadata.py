@@ -27,30 +27,43 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 class TestMamba2ConvLayout(unittest.TestCase):
     def test_tracking_uses_window_length_on_each_platform(self):
-        """NPU channels must not become the checkpoint's convolution window."""
+        """Metadata and mixer share the backend's _conv_state_view layout."""
         settings = SimpleNamespace(
             mamba=SimpleNamespace(
                 enable_mamba_extra_buffer=True, mamba_track_interval=128
             )
         )
         module = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
-        for npu_layout in (False, True):
-            with self.subTest(npu_layout=npu_layout):
-                shape = (1, 2, 3, 768) if npu_layout else (1, 2, 768, 3)
 
-                def init_base(backend, model_runner):
+        class TransposedConvMamba2(Mamba2AttnBackend):
+            @staticmethod
+            def _conv_state_view(conv_state: torch.Tensor) -> torch.Tensor:
+                return conv_state.transpose(-1, -2)
+
+        for backend_cls, shape in (
+            (Mamba2AttnBackend, (1, 2, 768, 3)),
+            (TransposedConvMamba2, (1, 2, 3, 768)),
+        ):
+            with self.subTest(backend=backend_cls.__name__):
+                pool = torch.empty(shape)
+
+                def init_base(backend, model_runner, _pool=pool):
                     backend.device = "cpu"
                     backend._mamba_chunk_size = 128
                     backend.state_pool = SimpleNamespace(
-                        mamba_cache=SimpleNamespace(conv=[torch.empty(shape)])
+                        mamba_cache=SimpleNamespace(conv=[_pool])
                     )
 
                 with (
                     patch.object(MambaAttnBackendBase, "__init__", init_base),
-                    patch(f"{module}.is_npu", return_value=npu_layout),
                     patch(f"{module}.get_exec", return_value=settings),
                 ):
-                    backend = Mamba2AttnBackend(None)
+                    backend = backend_cls(None)
+                self.assertEqual(backend.conv_states_shape, (1, 2, 768, 3))
+                self.assertEqual(
+                    backend._conv_state_view(pool[0]).shape,
+                    backend.conv_states_shape[1:],
+                )
                 batch = SimpleNamespace(
                     mamba_track_aligned_lens=lambda: torch.tensor([128]),
                     mamba_track_mask=torch.tensor([True]),
@@ -99,6 +112,10 @@ class TestMamba2ConvLayout(unittest.TestCase):
         class NativeOnlyMamba2(Mamba2AttnBackend):
             _native_causal_conv_only = True
 
+            @staticmethod
+            def _conv_state_view(conv_state: torch.Tensor) -> torch.Tensor:
+                return conv_state.transpose(-1, -2)
+
         backend = object.__new__(NativeOnlyMamba2)
         captured = {}
 
@@ -128,6 +145,7 @@ class TestMamba2ConvLayout(unittest.TestCase):
                 use_triton_causal_conv=True,
             )
         self.assertFalse(captured["use_triton_causal_conv"])
+        self.assertIs(captured["conv_state_view"], NativeOnlyMamba2._conv_state_view)
 
         backend.forward_metadata.is_target_verify = True
         with patch(f"{module}.get_memory", return_value=mem):
