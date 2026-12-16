@@ -68,7 +68,7 @@ For multi-node deployment, download the weights to a shared directory accessible
 
 <Info>
 The W4A8 checkpoint (1.49TB) exceeds the roughly 1TB of device memory available on one A3 Series node. The best-practice
-configurations use four A3 Series nodes (32 cards, 64 dies).
+configurations therefore use four A3 Series nodes (32 cards, 64 dies).
 </Info>
 
 For the hardware specifications (memory per die and dies per card),
@@ -91,7 +91,7 @@ The command requires
 [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name

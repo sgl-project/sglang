@@ -11,6 +11,7 @@ import sglang.srt.layers.dcp.comm as dcp_comm
 import sglang.srt.layers.dcp.layout as dcp_layout
 import sglang.srt.model_executor.forward_context as forward_context
 import sglang.srt.runtime_context as runtime_context
+from sglang.srt.configs.model_config import get_dsa_index_topk
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.dcp import (
     forward_mla_attention_npu,
@@ -23,6 +24,7 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
 )
 from sglang.srt.hardware_backend.npu.dcp_extend_gather import (
     NPUDecodeContextParallelMetadata,
+    dcp_extend_crop_free,
     dcp_extend_gather_buffer,
     dcp_extend_gathers_kv,
 )
@@ -462,8 +464,6 @@ def forward_dsa_prepare_npu(
                 m.alt_stream.wait_stream(torch.npu.current_stream())
                 with torch.npu.stream(m.alt_stream):
                     q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
-                    # record q to ensure memory space will not be released
-                    q.record_stream(m.alt_stream)
                     q_event = m.alt_stream.record_event()
             else:
                 q = m.q_b_proj(q_lora)[0].view(-1, m.num_local_heads, m.qk_head_dim)
@@ -472,9 +472,11 @@ def forward_dsa_prepare_npu(
                 [m.kv_lora_rank, m.qk_rope_head_dim], dim=-1
             )
             k_nope = m.kv_a_layernorm(k_nope)
-            # main stream waits for the completion of the event on the alt stream to ensure data dependency is complete
             if q_event is not None:
-                torch.npu.current_stream().wait_event(q_event)
+                forward_stream = torch.npu.current_stream()
+                forward_stream.wait_event(q_event)
+                # The split and projection below read the auxiliary-stream query.
+                q.record_stream(forward_stream)
         else:
             if (
                 fused_qkv_a_proj_out.shape[0] < 65535
@@ -591,7 +593,10 @@ def prepare_dcp_extend_metadata_npu(
 
     # The gathered-KV operator path is bf16/fp16 only; any other KV dtype keeps
     # the query gather rather than raising there.
-    if not m.use_dsa or kv_cache_dtype not in (torch.bfloat16, torch.float16):
+    if not getattr(m, "use_dsa", False) or kv_cache_dtype not in (
+        torch.bfloat16,
+        torch.float16,
+    ):
         return None
     parallel = runtime_context.get_parallel()
     prefix_sum = sum(int(p) for p in extend_prefix_lens_cpu)
@@ -603,6 +608,10 @@ def prepare_dcp_extend_metadata_npu(
         m.config.qk_rope_head_dim,
         kv_cache_dtype.itemsize,
     ):
+        return None
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+    # Draft workers keep a replicated KV pool even with a DCP target.
+    if getattr(backend, "is_draft_worker", False):
         return None
     metadata = prepare_decode_context_parallel_metadata(
         kv_cache_dtype=kv_cache_dtype,
@@ -617,7 +626,11 @@ def prepare_dcp_extend_metadata_npu(
         return None
     # The gather plan needs extend_seq_lens_cpu, so the backend fills it in.
     return NPUDecodeContextParallelMetadata(
-        **{f.name: getattr(metadata, f.name) for f in fields(metadata)}
+        **{f.name: getattr(metadata, f.name) for f in fields(metadata)},
+        extend_crop_free=dcp_extend_crop_free(
+            extend_prefix_lens_cpu,
+            get_dsa_index_topk(m.config),
+        ),
     )
 
 
@@ -722,8 +735,8 @@ def forward_dsa_core_npu(
             m, dcp_metadata, k_nope, k_pe
         )
     backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-    # Never set under DCP: the plan refuses it, so a forward never takes both
-    # paths.
+    # Under DCP, set only for an extend that gathers the KV: the plan refuses
+    # the query gather, so a forward never takes both paths.
     dsa_token_shard_plan = get_dsa_token_shard_plan(forward_batch)
     if dsa_token_shard_plan is None:
         attn_output = forward_mla_attention_npu(
@@ -901,15 +914,7 @@ def npu_mla_preprocess(
                 [m.q_lora_rank, m.kv_lora_rank + m.qk_rope_head_dim], dim=-1
             )
             q_lora = m.q_a_layernorm(q)
-            forward_stream = torch.npu.current_stream()
-            forward_stream.wait_stream(m.alt_stream)
-            backend = get_mla_dcp_backend(forward_context.get_attn_backend())
-            if getattr(backend, "use_fused_sparse_kv", False) and (
-                not forward_batch.forward_mode.is_extend_without_speculative()
-            ):
-                # Keep the original query storage alive through forward-stream reads.
-                q_nope_out.record_stream(forward_stream)
-                q_pe.record_stream(forward_stream)
+            torch.npu.current_stream().wait_stream(m.alt_stream)
         else:
             (
                 q_pe,
