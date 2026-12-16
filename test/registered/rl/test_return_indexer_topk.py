@@ -37,8 +37,7 @@ class TestReturnIndexerTopk(CustomTestCase):
     """Indexer-topk capture e2e test for DSv3.2 (DSA).
 
     Single server with `--enable-return-indexer-topk` and `index_topk_freq=2`.
-    Validates the native `/generate` endpoint only — OpenAI-protocol surface
-    (`SglExt.indexer_topk`) not yet wired up; follow-up PR.
+    Exercises the native `/generate` endpoint.
 
     Per response, validates:
       1. Captured tensor decodes to (seqlen-1, num_indexer_layers, index_topk).
@@ -124,7 +123,7 @@ class TestReturnIndexerTopk(CustomTestCase):
             },
         ).json()
         topk = extract_indexer_topk_from_meta_info(res).reshape(
-            -1, NUM_INDEXER_LAYERS, INDEX_TOPK
+            -1, res["meta_info"]["indexer_topk_num_layers"], INDEX_TOPK
         )
         return topk, res["meta_info"]["cached_tokens"]
 
