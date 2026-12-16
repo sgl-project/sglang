@@ -97,6 +97,19 @@ KEYS = {
     "SGLANG_Q38_HC_SS_PUSH_LANES": [(_TF, "SS_PUSH_LANES", lambda v: int("1" if v is None else v))],
     "SGLANG_Q38_HC_SS_PUSH_TMA": [(_TF, "SS_PUSH_TMA", _b())],
     "SGLANG_Q38_MID_ROWS_INPROJ_CTA2": [],  # _INPROJ table: _cta2() below (DENSE3 tree)
+    # EAGER1 / EAGER2 (as in the depstack ds10 tree 62536d6d4aa): module constants read per call
+    "SGLANG_Q38_EAGER_EH": [("sglang.srt.speculative.eagle_worker_v2", "_EAGER_EH", _b())],
+    "SGLANG_Q38_EAGER_H2D": [("sglang.srt.speculative.eagle_utils", "_EAGER_H2D", _b())],
+    "SGLANG_Q38_EAGER2_R1": [("sglang.kernels.ops.speculative.eager2_prep", "R1", _b())],
+    "SGLANG_Q38_EAGER2_R3": [("sglang.kernels.ops.speculative.eager2_prep", "R3", _b())],
+    # LLK2 QSA KV prestore (qwen4_exp reads it per call; get_bool_env_var semantics)
+    "SGLANG_QSA_QPF_KV_PRESTORE": [("sglang.srt.models.qwen4_exp", "_Q38_QSA_KV_PRESTORE",
+                                    lambda v: (v or "false").lower() in ("true", "1"))],
+    # LLMK1 GDN front split-K: q38_mkgdn_front reads os.environ per call; its compile key holds split and stages
+    "SGLANG_Q38_GDN_FRONT_SPLITK": [],
+    "SGLANG_Q38_GDN_FRONT_SPLITK_TP1": [],
+    "SGLANG_Q38_GDN_FRONT_SPLITK_MIN_ROWS": [],
+    "SGLANG_Q38_GDN_FRONT_SPLITK_STAGES": [],
     # R1C tree (q38fn-rubin-r1c): hc_tm64 reads both at call time; hc_r1c compiles per plan on first use
     "SGLANG_Q38_HC_R1C_K1": [(_HC, "R1C_K1", lambda v: {"0": "", "1": "t128"}.get("0" if v is None else v, v))],
     "SGLANG_Q38_HC_R1C_K2": [(_HC, "R1C_K2", lambda v: {"0": ""}.get("0" if v is None else v, v))],
