@@ -491,7 +491,7 @@ class _NixlEPDispatcherImpl(_NixlEPDispatcherImplBase):
         hidden_states: torch.Tensor,
         topk_output: TopKOutput,
     ):
-        buffer = self._get_buffer()
+        self._get_buffer()
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
         topk_ids = topk_ids.to(self.topk_indices_dtype)
         state = NixlEPBuffer._state()

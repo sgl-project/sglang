@@ -183,7 +183,7 @@ class EagleDraftWorkerBase(ABC):
 
     def init_attention_backends(self):
         """Subclasses wrap this with their context managers (draft_tp_context,
-        speculative_moe_backend_context, etc.) rather than reimplementing it."""
+        draft_model_scope, etc.) rather than reimplementing it."""
         self.draft_worker.init_attention_backends()
         self.init_attention_backend()
 

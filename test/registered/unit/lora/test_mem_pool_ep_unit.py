@@ -16,7 +16,7 @@ Usage:
 from sglang.test.ci.ci_register import register_cpu_ci
 
 # CPU-only unit test; no CUDA/distributed dependencies.
-register_cpu_ci(est_time=7, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 import types
 import unittest
@@ -146,7 +146,7 @@ class TestDeterministicPoolSlots(unittest.TestCase):
     @staticmethod
     def _prepare(iteration_order):
         pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.max_loras_per_batch = 4
+        pool.max_device_loras = 4
         pool.uid_to_buffer_id = {}
         pool.buffer_id_to_uid = [EMPTY_SLOT] * 4
         pool.eviction_policy = get_eviction_policy("lru")
@@ -187,7 +187,7 @@ class TestDeterministicPoolSlots(unittest.TestCase):
     @staticmethod
     def _evict_after_touch(iteration_order):
         pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.max_loras_per_batch = 4
+        pool.max_device_loras = 4
         pool.uid_to_buffer_id = {
             None: 0,
             "adapter-a": 1,

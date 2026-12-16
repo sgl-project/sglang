@@ -148,6 +148,68 @@ async fn buffered_message() {
 }
 
 #[tokio::test]
+async fn mistral_common_thinking_requires_support_from_every_worker() {
+    let capable = EngineProfile {
+        openai: Some(Arc::new(
+            serde_json::from_value(json!({"supports_mistral_common_thinking": true})).unwrap(),
+        )),
+        ..WireProtocol::default().into()
+    };
+    for mixed in [false, true] {
+        let first = MockWorker::start(vec![]).await;
+        let second = MockWorker::start(vec![]).await;
+        let ctx = build_ctx_with_workers(
+            config(),
+            [
+                (first.url.clone(), capable.clone()),
+                (
+                    second.url.clone(),
+                    if mixed {
+                        WireProtocol::default().into()
+                    } else {
+                        capable.clone()
+                    },
+                ),
+            ],
+        );
+        for (kind, kwargs, effort, expected) in [
+            ("enabled", json!({}), None, Some("high")),
+            (
+                "adaptive",
+                json!({"reasoning_effort":null}),
+                None,
+                Some("high"),
+            ),
+            ("disabled", json!({}), None, Some("none")),
+            ("enabled", json!({"reasoning_effort":"none"}), None, None),
+            ("disabled", json!({}), Some("high"), Some("high")),
+        ] {
+            let mut req = json!({"model": MODEL, "max_tokens": 2048, "thinking": {"type":kind},
+                "chat_template_kwargs":kwargs,"messages":[{"role":"user","content":"hi"}]});
+            if kind == "enabled" {
+                req["thinking"]["budget_tokens"] = json!(1024);
+            }
+            if let Some(e) = effort {
+                req["output_config"] = json!({"effort":e});
+            }
+            first.captured.lock().unwrap().last_body = None;
+            second.captured.lock().unwrap().last_body = None;
+            let (status, _, body) = post(ctx.clone(), "/v1/messages", req).await;
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let sent = captured(&first).or_else(|| captured(&second)).unwrap();
+            assert_eq!(
+                sent["reasoning_effort"].as_str(),
+                if mixed { effort } else { expected }
+            );
+            assert_eq!(
+                sent["chat_template_kwargs"]["reasoning_effort"],
+                kwargs["reasoning_effort"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn streaming_event_sequence() {
     let mock = MockWorker::start(vec![
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\n",
@@ -301,7 +363,8 @@ async fn count_tokens() {
     }
 
     // The worker does not report rendering a later system message, so an
-    // inline system turn is lifted to the front and the template accepts it.
+    // inline system turn's text goes in the user turn before it and the
+    // template accepts it.
     let inline_system = json!({"model": MODEL, "messages": [
         {"role": "user", "content": "hello"},
         {"role": "system", "content": "env"},
@@ -325,8 +388,9 @@ async fn count_tokens() {
     );
 }
 
-/// An inline system turn reaches the engine in place only when every worker
-/// reports a template that renders it there; one that does not lifts it.
+/// An inline system turn reaches the engine as a system message only when
+/// every worker reports a template that renders it there; otherwise its text
+/// goes in the user turn before it.
 #[tokio::test]
 async fn inline_system_turns_follow_every_workers_template() {
     let req = json!({"model": MODEL, "max_tokens": 8, "messages": [
@@ -335,12 +399,11 @@ async fn inline_system_turns_follow_every_workers_template() {
         {"role": "user", "content": "b"},
     ]});
     let in_place = req["messages"].clone();
-    let lifted = json!([
-        {"role": "system", "content": "env"},
-        {"role": "user", "content": "a"},
+    let attached = json!([
+        {"role": "user", "content": "a\n\n<system>env</system>"},
         {"role": "user", "content": "b"},
     ]);
-    for (reports, want) in [(&[true][..], in_place), (&[true, false], lifted)] {
+    for (reports, want) in [(&[true][..], in_place), (&[true, false], attached)] {
         let mut mocks = Vec::new();
         for _ in reports {
             mocks.push(MockWorker::start(vec![]).await);
