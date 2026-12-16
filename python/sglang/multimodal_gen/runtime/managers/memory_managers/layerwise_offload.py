@@ -2431,6 +2431,34 @@ class LayerwiseOffloadManager:
         # sequentially. Layers still on the device were never evicted.
         self._first_pass = drop_resident
 
+    def rollback_materialization(self) -> None:
+        """Restore streaming after a failed attempt to load every layer."""
+        self.enabled = True
+        try:
+            # Don't bind mapped weights or retry a failed transfer while
+            # recovering from an allocation failure.
+            courier = self._mapped_courier
+            for index in list(self._courier_inflight):
+                self._courier_inflight.discard(index)
+                if courier is not None and courier.pending(index):
+                    try:
+                        event, tensors = courier.collect(index)
+                        event.synchronize()
+                        del tensors
+                    except Exception:
+                        logger.warning(
+                            "Discarding failed mapped transfer for layer %d", index
+                        )
+                        self._courier_retired = True
+            # The last layer can have some tensors bound before it is counted
+            # in _gpu_layers. Reset all host-backed bindings on this cold path.
+            self._gpu_layers.update(self._weight_metadata)
+            self.release_all()
+            if courier is not None and getattr(self, "_courier_retired", False):
+                self._reset_mapped_courier()
+        finally:
+            self.register_forward_hooks()
+
     @torch.compiler.disable
     def load_all_layers(self) -> None:
         """Load all layers from CPU to GPU."""
@@ -3273,30 +3301,23 @@ class LayerwiseOffloadableModuleMixin:
         """
         if self.layerwise_offload_managers is None:
             return
-        disabled: list[LayerwiseOffloadManager] = []
+        touched: list[LayerwiseOffloadManager] = []
         try:
             for manager in self.layerwise_offload_managers:
                 if not manager.enabled:
                     continue
                 manager.remove_forward_hooks()
-                try:
-                    # whoever disables offload edits the weights the host stores hold
-                    manager.set_use_dtype(None)
-                    manager.load_all_layers()
-                except Exception:
-                    # hook-less and enabled, release_all() would leave (1,)
-                    # placeholders that nothing streams back in
-                    manager.release_all()
-                    manager.register_forward_hooks()
-                    raise
+                touched.append(manager)
+                # whoever disables offload edits the weights the host stores hold
+                manager.set_use_dtype(None)
+                manager.load_all_layers()
                 manager.enabled = False
-                disabled.append(manager)
         except Exception:
-            # keep every layer group streaming rather than a resident/streaming mix
-            for manager in reversed(disabled):
-                manager.enabled = True
-                manager.release_all()
-                manager.register_forward_hooks()
+            for manager in reversed(touched):
+                try:
+                    manager.rollback_materialization()
+                except Exception:
+                    logger.exception("Failed to restore layerwise offload")
             raise
 
     def enable_offload(self) -> None:

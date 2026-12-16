@@ -79,6 +79,14 @@ class _FakeEvent:
 
 
 class _FakeDeviceModule:
+    @staticmethod
+    def synchronize():
+        pass
+
+    @staticmethod
+    def empty_cache():
+        pass
+
     Stream = _FakeStream
     Event = _FakeEvent
 
@@ -1824,6 +1832,72 @@ def test_failed_disable_offload_keeps_the_module_streaming(monkeypatch, failing_
 
     assert torch.equal(model(x), expected)
     assert all(manager.enabled for manager in model.layerwise_offload_managers)
+
+
+def test_failed_disable_releases_partially_bound_layer(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    block = model.first[1]
+    block.weight = torch.nn.Parameter(block.weight.detach().t())
+    block.other = torch.nn.Parameter(torch.ones(4, 4).t())
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[0]
+    manager.release_all()
+    original = torch.empty_strided
+    allocations = 0
+
+    def fail_second_allocation(*args, **kwargs):
+        nonlocal allocations
+        allocations += 1
+        if allocations == 2:
+            assert block.weight.numel() == 16
+            raise RuntimeError("second strided allocation")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "empty_strided", fail_second_allocation)
+        with pytest.raises(RuntimeError, match="second strided allocation"):
+            model.disable_offload()
+
+    assert block.weight.numel() == block.other.numel() == 1
+    assert not manager._gpu_layers
+    assert torch.equal(model(x), expected)
+
+
+def test_failed_disable_does_not_retry_failed_courier(monkeypatch):
+    _patch_fake_device(monkeypatch)
+    model = _TwoGroupLinearStack()
+    x = torch.randn(2, 4)
+    expected = model(x)
+    model.configure_layerwise_offload(_server_args())
+    manager = model.layerwise_offload_managers[1]
+    collected = []
+
+    def collect(index):
+        collected.append(index)
+        raise RuntimeError("courier failed")
+
+    def fail_load():
+        manager._mapped_courier = SimpleNamespace(
+            pending=lambda index: True, collect=collect, close=lambda: None
+        )
+        manager._courier_inflight.add(1)
+        raise RuntimeError("original allocation failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "load_all_layers", fail_load)
+        patch.setattr(
+            manager, "prefetch_layer", lambda *a, **kw: pytest.fail("retried transfer")
+        )
+        with pytest.raises(RuntimeError, match="original allocation failure"):
+            model.disable_offload()
+
+    assert collected == [1]
+    assert not manager._courier_inflight
+    assert manager._mapped_courier is None
+    assert torch.equal(model(x), expected)
 
 
 def test_lora_context_re_enables_targets_disabled_before_a_failure(monkeypatch):
