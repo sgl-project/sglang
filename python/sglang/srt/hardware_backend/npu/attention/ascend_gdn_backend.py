@@ -9,6 +9,7 @@ from sgl_kernel_npu.operators.attention.gdn import (
 )
 from sgl_kernel_npu.operators.attention.gdn.gdn_utils import prepare_chunk_indices
 from sgl_kernel_npu.operators.mamba import causal_conv1d
+from sgl_kernel_npu.operators.mem_cache import scatter_nd_update_
 from sgl_kernel_npu.operators.norm import l2norm_fwd
 
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
@@ -320,7 +321,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False
                 )
-                ssm_states[cache_indices] = last_recurrent_state
+                scatter_nd_update_(
+                    ssm_states, cache_indices.unsqueeze(-1), last_recurrent_state
+                )
             if h is not None:
                 self._track_mamba_state_extend(
                     forward_batch, h, ssm_states, forward_metadata
