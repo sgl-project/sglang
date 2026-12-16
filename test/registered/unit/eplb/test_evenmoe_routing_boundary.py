@@ -126,6 +126,23 @@ class TestRoutingBoundary(CustomTestCase):
                     route.call_args.kwargs["topk_output"].topk_ids.shape, (0, 2)
                 )
 
+    def test_custom_routers_reject_evenmoe_before_weight_loading(self):
+        from sglang.srt.models.llada2 import LLaDA2MoeSparseMoeBlock
+        from sglang.srt.models.transformers import TransformersMoEForCausalLM
+
+        config = SimpleNamespace(
+            num_experts_per_tok=2,
+            norm_topk_prob=True,
+            hidden_size=4,
+            num_shared_experts=0,
+            expert_capacity=2,
+        )
+        with get_context().override_server_args(moe_load_balancer_algorithm="static"):
+            with self.assertRaisesRegex(ValueError, "Transformers MoE"):
+                TransformersMoEForCausalLM(config=config)
+            with self.assertRaisesRegex(ValueError, "LLaDA2 block routing"):
+                LLaDA2MoeSparseMoeBlock(0, config)
+
     def test_idle_sarvam_rank_routes_and_dispatches_with_balancer(self):
         from sglang.srt.models.sarvam_moe import SarvamMoESparseMoeBlock
 

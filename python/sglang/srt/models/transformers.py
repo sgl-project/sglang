@@ -50,7 +50,10 @@ from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorO
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
-from sglang.srt.layers.moe.utils import filter_moe_weight_param_global_expert
+from sglang.srt.layers.moe.utils import (
+    filter_moe_weight_param_global_expert,
+    is_draft_moe_model,
+)
 from sglang.srt.layers.pooler import EmbeddingPoolerOutput, Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -1140,6 +1143,14 @@ class EmbeddingMixin:
 
 class MoEMixin:
     def __init__(self, *args, **kwargs):
+        if (
+            get_exec().moe.moe_load_balancer_algorithm is not None
+            and not is_draft_moe_model()
+        ):
+            raise ValueError(
+                "The Transformers MoE backend supplies its own expert IDs and "
+                "does not support --moe-load-balancer-algorithm."
+            )
         super().__init__(*args, **kwargs)
 
     def release_moe_layer_registry(self) -> None:
