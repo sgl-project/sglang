@@ -1059,6 +1059,70 @@ def test_log_request_summary_records_requested_tag(monkeypatch, tmp_path):
     assert "custom_tag" in (tmp_path / "performance.log").read_text()
 
 
+def _warmup_denoising_stage(monkeypatch):
+    stage = DenoisingStage.__new__(DenoisingStage)
+    stage.server_args = SimpleNamespace(
+        enable_layerwise_nvtx_marker=False, comfyui_mode=False
+    )
+    stage.set_registered_stage_name("denoise")
+    stage.set_profile_stage_name("custom_denoise")
+    monkeypatch.setattr(
+        stage, "verify_input", PipelineStage.verify_input.__get__(stage)
+    )
+    monkeypatch.setattr(
+        stage, "verify_output", PipelineStage.verify_output.__get__(stage)
+    )
+    return stage
+
+
+def test_request_metrics_attribute_steps_to_the_active_stage():
+    metrics = RequestMetrics("request")
+    metrics.record_step(0.125)
+    metrics.active_stage_name = "ShapeStage"
+    metrics.record_step(0.25)
+    metrics.active_stage_name = "PaintStage"
+    metrics.record_step(0.5)
+
+    assert metrics.steps == [125.0, 250.0, 500.0]
+    assert metrics.steps_by_stage == {"ShapeStage": [250.0], "PaintStage": [500.0]}
+
+
+@pytest.mark.parametrize(
+    "is_warmup,suppressed",
+    [(False, False), (True, True), (True, False)],
+    ids=["serving", "default-warmup", "residency-warmup"],
+)
+def test_stage_call_attributes_warmup_steps_to_the_profiled_stage(
+    is_warmup, suppressed, monkeypatch
+):
+    req = Req(
+        sampling_params=SamplingParams(num_inference_steps=2, perf_dump_path="metrics"),
+        is_warmup=is_warmup,
+    )
+    metrics = req.metrics
+    metrics.suppress_stage_breakdown = suppressed
+    stage = _warmup_denoising_stage(monkeypatch)
+    active_during_forward = []
+
+    def forward(batch, args):
+        active_during_forward.append(batch.metrics.active_stage_name)
+        for _ in range(2):
+            batch.metrics.record_step(0.001)
+        return batch
+
+    monkeypatch.setattr(stage, "forward", forward)
+    assert stage(req, stage.server_args) is req
+
+    assert active_during_forward == ["custom_denoise" if is_warmup else None]
+    assert metrics.active_stage_name is None
+    assert metrics.steps == ([] if suppressed else [1.0, 1.0])
+    if suppressed or not is_warmup:
+        assert metrics.steps_by_stage == {}
+        return
+    assert "custom_denoise" in metrics.stages
+    assert metrics.steps_by_stage == {"custom_denoise": [1.0, 1.0]}
+
+
 @pytest.mark.parametrize("is_warmup", [True, False])
 @pytest.mark.parametrize("explicit_iterations", [True, False])
 def test_real_stage_metrics_reach_warmup_record(
@@ -1072,25 +1136,13 @@ def test_real_stage_metrics_reach_warmup_record(
             self.blocks = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
 
     req = Req(
-        sampling_params=SamplingParams(num_inference_steps=2),
+        sampling_params=SamplingParams(num_inference_steps=2, perf_dump_path="metrics"),
         is_warmup=is_warmup,
-        perf_dump_path="metrics",
         extra={"warmup_target_num_inference_steps": 8},
     )
     metrics = req.metrics
     model = TinyTransformer()
-    stage = DenoisingStage.__new__(DenoisingStage)
-    stage.server_args = SimpleNamespace(
-        enable_layerwise_nvtx_marker=False, comfyui_mode=False
-    )
-    stage.set_registered_stage_name("denoise")
-    stage.set_profile_stage_name("custom_denoise")
-    monkeypatch.setattr(
-        stage, "verify_input", PipelineStage.verify_input.__get__(stage)
-    )
-    monkeypatch.setattr(
-        stage, "verify_output", PipelineStage.verify_output.__get__(stage)
-    )
+    stage = _warmup_denoising_stage(monkeypatch)
 
     def forward(batch, args):
         for _ in range(2):
@@ -1119,17 +1171,18 @@ def test_real_stage_metrics_reach_warmup_record(
         assert uses_by_stage == {}
         return
 
-    assert metrics.steps_by_stage == {"denoise": [1.0, 1.0]}
-    assert metrics.stage_iterations == {"denoise": (2, 8)}
-    assert uses_by_stage == {"denoise": {"transformer": {"blocks": (2,)}}}
-    worker = GPUWorker.__new__(GPUWorker)
-    worker._auto_residency_warmup_records = []
-    worker.pipeline = SimpleNamespace(stages=[stage])
+    assert metrics.steps_by_stage == {"custom_denoise": [1.0, 1.0]}
+    assert metrics.stage_iterations == {"custom_denoise": (2, 8)}
+    assert uses_by_stage == {"custom_denoise": {"transformer": {"blocks": (2,)}}}
+    worker = SimpleNamespace(
+        _auto_residency_warmup_records=[], pipeline=SimpleNamespace(stages=[stage])
+    )
     device = SimpleNamespace(
         max_memory_allocated=lambda: 8, max_memory_reserved=lambda: 9
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device)
-    worker._record_server_warmup_memory(
+    GPUWorker._record_server_warmup_memory(
+        worker,
         req=req,
         workload=(64, 64, 1, 2),
         baseline_allocated_bytes=3,
@@ -1143,4 +1196,6 @@ def test_real_stage_metrics_reach_warmup_record(
     assert record.stage_iterations == {"denoise": (2, 8)}
     assert record.step_duration_ms_by_stage == {"denoise": (1.0, 1.0)}
     assert record.stage_duration_ms.keys() == {"denoise"}
-    assert record.layerwise_layer_uses_by_stage == uses_by_stage
+    assert record.layerwise_layer_uses_by_stage == {
+        "denoise": uses_by_stage["custom_denoise"]
+    }

@@ -377,6 +377,7 @@ class Req:
         self.suppress_logs = True
         self.metrics.suppress_stage_breakdown = True
         self.extra["cache_dit_num_inference_steps"] = self.num_inference_steps
+        self.extra["warmup_target_num_inference_steps"] = self.num_inference_steps
         floor = getattr(type(self.sampling_params), "min_num_inference_steps", 1)
         self.num_inference_steps = max(warmup_steps, floor)
 
@@ -412,6 +413,11 @@ class Req:
                 measured * max(1, target_request_steps) + measured_request_steps - 1
             ) // measured_request_steps
         self.metrics.record_stage_iterations(measured, target_iterations)
+
+    def warmup_target_num_inference_steps(self) -> int:
+        """Step count of the request this warmup stands in for."""
+        target = self.extra.get("warmup_target_num_inference_steps")
+        return int(self.num_inference_steps if target is None else target)
 
     def validate(self):
         """Initialize dependent fields after dataclass initialization."""

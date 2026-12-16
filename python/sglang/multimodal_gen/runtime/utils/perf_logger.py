@@ -64,6 +64,8 @@ class RequestMetrics:
         self.stages: Dict[str, float] = {}
         self.denoising_stages: set[str] = set()
         self.steps: list[float] = []
+        # Warmup only: step durations keyed by the stage that is running,
+        # which sets active_stage_name.
         self.steps_by_stage: Dict[str, list[float]] = {}
         self.stage_iterations: Dict[str, tuple[int, int]] = {}
         self.active_stage_name: str | None = None
