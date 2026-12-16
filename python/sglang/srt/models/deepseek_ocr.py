@@ -966,8 +966,6 @@ class NoTPAttention(torch.nn.Module):
             cfg["hidden_size"], cfg["hidden_size"], bias=True
         )
 
-        # self.core_attention = CoreAttention(cfg, AttnType.self_attn)
-
         self.attn_drop = cfg["attention_dropout"]
 
     def forward(
@@ -978,36 +976,15 @@ class NoTPAttention(torch.nn.Module):
         xqkv = self.qkv_proj(x)
         xqkv = xqkv.view(bsz, seqlen, 3, self.num_heads, self.head_dim)
 
-        if self.use_flash_attention:
-            xq, xk, xv = torch.split(xqkv, 1, dim=2)
-            xq = xq.squeeze(2)
-            xk = xk.squeeze(2)
-            xv = xv.squeeze(2)
-            # xq, xk, xv = xqkv[:, :, 0, ...], xqkv[:, :, 1, ...], xqkv[:, :, 2, ...]
-
-            # （B, num_head, S, head_size)
-            xq = xq.permute(0, 2, 1, 3)
-            xk = xk.permute(0, 2, 1, 3)
-            xv = xv.permute(0, 2, 1, 3)
-            output = torch.nn.functional.scaled_dot_product_attention(
-                xq, xk, xv, attn_mask=None
-            )
-            output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
-        else:
-            xq, xk, xv = torch.split(xqkv, 1, dim=2)
-            xq = xq.squeeze(2)
-            xk = xk.squeeze(2)
-            xv = xv.squeeze(2)
-
-            xq = xq.permute(0, 2, 1, 3)
-            xk = xk.permute(0, 2, 1, 3)
-            xv = xv.permute(0, 2, 1, 3)
-            output = torch.nn.functional.scaled_dot_product_attention(
-                xq, xk, xv, attn_mask=None
-            )
-            output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
-        output = self.out_proj(output)
-        return output
+        xq, xk, xv = torch.split(xqkv, 1, dim=2)
+        xq = xq.squeeze(2).permute(0, 2, 1, 3)
+        xk = xk.squeeze(2).permute(0, 2, 1, 3)
+        xv = xv.squeeze(2).permute(0, 2, 1, 3)
+        output = torch.nn.functional.scaled_dot_product_attention(
+            xq, xk, xv, attn_mask=None
+        )
+        output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
+        return self.out_proj(output)
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend())

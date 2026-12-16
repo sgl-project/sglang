@@ -17,10 +17,10 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.prefill_kv_plan 
     prepare_prefill_gather_rows,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, stage="base-a", runner_config="cpu")
+register_npu_ci(est_time=3, suite="extra-a-test-npu")
 
 
 class TestLIMState(CustomTestCase):
