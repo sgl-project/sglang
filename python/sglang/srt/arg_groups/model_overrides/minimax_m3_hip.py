@@ -177,18 +177,27 @@ def _m31_gfx950_all_reduce(cfg: Any) -> None:
 def _require_attention_tp_within_kv_heads(
     cfg: Any, hf_config: Any, *, allow_kv_replication: bool
 ) -> None:
-    # KV and index heads replicate past one per rank; only M3.1 Quark has run that way
+    # Past one KV / index head per rank the heads are replicated. With custom
+    # all-reduce that was refused after NUL-byte output of unknown cause; only 2x
+    # replication of the M3.1 Quark export has been validated since.
     kv_heads = getattr(hf_config, "text_config", hf_config).num_key_value_heads
     attn_tp = derive_attn_tp_size(
         tp_size=cfg.tp_size,
         attn_cp_size=cfg.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
-    if attn_tp <= kv_heads or (allow_kv_replication and attn_tp % kv_heads == 0):
+    if attn_tp <= kv_heads or (allow_kv_replication and attn_tp == 2 * kv_heads):
         return
+    if allow_kv_replication:
+        detail = f"its KV heads are replicated only at attention TP {2 * kv_heads}"
+    else:
+        detail = "this checkpoint does not replicate KV heads"
+    dp_hint = (
+        f", or divide the attention TP with --attn-dp-size {cfg.tp_size // kv_heads}"
+        if cfg.tp_size % kv_heads == 0
+        else ""
+    )
     raise ValueError(
-        f"M3.1 attention TP is {attn_tp} but the model has {kv_heads} KV heads, and "
-        "replicating them is allowed only for the M3.1 Quark export, at a multiple "
-        f"of {kv_heads}. Use --tp-size {kv_heads} or fewer, or divide the attention "
-        f"TP with --attn-dp-size {cfg.tp_size // kv_heads}."
+        f"M3.1 attention TP is {attn_tp} with {kv_heads} KV heads, but {detail}. "
+        f"Use --tp-size {kv_heads} or fewer{dp_hint}."
     )

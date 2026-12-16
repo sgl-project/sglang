@@ -19,6 +19,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 register_amd_ci(est_time=80, stage="base-a-jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=80, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 DEVICE = get_device()
 RTOL = 5e-3

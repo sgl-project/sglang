@@ -437,8 +437,7 @@ def test_sparse_cache_fusion_matches_unfused_pool_store(
         assert torch.equal(got_idx, ref_idx)
 
 
-# a tp4 and a tp8 rank
-@pytest.mark.parametrize("q_heads", [16, 8])
+@pytest.mark.parametrize("q_heads", [16, 8], ids=["tp4", "tp8"])
 @torch.inference_mode()
 def test_sparse_cache_kernel_matches_the_per_head_kernel_on_a_prefill_chunk(q_heads):
     """The fused kernel's bf16 outputs equal the per-head kernel's bit for bit, so its
