@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from json.decoder import WHITESPACE
 from typing import List
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -66,6 +67,9 @@ class Llama32Detector(BaseFormatDetector):
         all_actions = []
         action_text_len = len(action_text)
         while idx < action_text_len:
+            idx = WHITESPACE.match(action_text, idx).end()
+            if idx == action_text_len:
+                break
             try:
                 obj, end = decoder.raw_decode(action_text, idx)
             except json.JSONDecodeError:

@@ -102,14 +102,45 @@ class TestLlama32Detector(CustomTestCase):
 
     def test_trailing_text_without_separator_preserves_first_character(self):
         """A JSON prefix in trailing text must not swallow text or lose the call."""
-        call = '<|python_tag|>{"name":"search","arguments":{"query":"x"}}'
-        for suffix in ("Done", "1 result found", '{"count":1}', "{'count': 1}"):
-            with self.subTest(suffix=suffix):
+        json_call = '{"name":"search","arguments":{"query":"x"}}'
+        tagged_call = "<|python_tag|>" + json_call
+        python_call = "{'name': 'search', 'arguments': {'query': 'x'}}"
+        for call, suffix in (
+            (tagged_call, "Done"),
+            (tagged_call, "1 result found"),
+            (tagged_call, '{"count":1}'),
+            (tagged_call, "{'count': 1}"),
+            (json_call, "Done"),
+            (python_call, "1 result found"),
+        ):
+            with self.subTest(call=call, suffix=suffix):
                 result = self.detector.detect_and_parse(call + suffix, self.tools)
                 self.assertEqual(len(result.calls), 1)
                 self.assertEqual(result.calls[0].name, "search")
                 self.assertEqual(json.loads(result.calls[0].parameters), {"query": "x"})
                 self.assertEqual(result.normal_text, suffix)
+
+    def test_space_before_trailing_json_with_nested_call(self):
+        """A nested example in whitespace-separated JSON must stay normal text."""
+        call = '{"name":"search","arguments":{"query":"x"}}'
+        suffix = '{"ok":true,"example":{"name":"search","arguments":{"query":"y"}}}'
+        result = self.detector.detect_and_parse(call + " " + suffix, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(result.calls[0].name, "search")
+        self.assertEqual(json.loads(result.calls[0].parameters), {"query": "x"})
+        self.assertEqual(result.normal_text, suffix)
+
+    def test_newline_before_pretty_printed_call(self):
+        """A newline must not hide a second JSON call with a Boolean argument."""
+        first = '{"name":"get_weather","arguments":{"city":"Tokyo"}}'
+        args = {"query": "x", "exact": True}
+        second = json.dumps({"name": "search", "arguments": args}, indent=2)
+        result = self.detector.detect_and_parse(first + "\n" + second, self.tools)
+        self.assertEqual(
+            [call.name for call in result.calls], ["get_weather", "search"]
+        )
+        self.assertEqual(json.loads(result.calls[1].parameters), args)
+        self.assertEqual(result.normal_text, "")
 
     def test_tool_call_with_multiple_arguments(self):
         text = '<|python_tag|>{"name": "get_weather", "arguments": {"city": "London", "unit": "celsius"}}'
