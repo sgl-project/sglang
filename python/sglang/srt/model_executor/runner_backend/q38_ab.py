@@ -168,6 +168,12 @@ KEYS = {
     # GLUE1 (q38fn-rubin-glue1): read per call through os.environ (the post-verify graph key carries both)
     "SGLANG_Q38_RACE_ARGMAX": [],
     "SGLANG_Q38_TOP20_V2": [],
+    # GLUE1: L44 spec glue (boot at 1: spec_glue imports only when on); every module copies the flag at import
+    "SGLANG_Q38_SPEC_GLUE": [(m, "_SPEC_GLUE", _b()) for m in (
+        "sglang.srt.model_executor.cuda_graph_buffer_registry", "sglang.srt.model_executor.forward_batch_info",
+        "sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner",
+        "sglang.srt.speculative.eagle_draft_cuda_graph_runner", "sglang.srt.layers.vocab_parallel_embedding",
+        "sglang.srt.models.qwen4_exp")] + [("sglang.kernels.ops.memory.spec_glue", "ENABLED", _b())],
     # MOEC1: trtllm-gen FC1 / FC2 PDL at MoE TP 1 (TEP4); the SM107 gate reads _EP at each capture
     "SGLANG_TRTLLM_MOE_SM107_PDL_EP": [("sglang.srt.layers.moe.moe_runner.flashinfer_trtllm_pdl", "_EP", _b())],
 }
@@ -176,7 +182,8 @@ _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load",
             "SGLANG_Q38_TP1_LOWM_ROUTES": "the TP1 keys are installed and checked against stock at load",
             "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on",
-            "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on"}
+            "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on",
+            "SGLANG_Q38_SPEC_GLUE": "spec_glue and its constants import only when on at boot"}
 
 _cur = 0
 _round = 0
