@@ -2718,6 +2718,9 @@ class Envs:
     SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS = EnvBool(True)
     # DSpark sampling accept on ROCm: split the vocabulary over CTAs, with the softmax folded in.
     SGLANG_ROCM_DSPARK_SPLIT_ACCEPT = EnvBool(True)
+    # Dense speculative verification for large vocabularies. Fixed reduction
+    # geometry keeps top-p stable when verification is split into sub-batches.
+    SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX = EnvBool(False)
     # ROCm Muse Spark model (sglang.srt.rocm_muse_spark): fused QKV projection /
     # QK norm / RoPE / FP8 cache write, QK norm / RoPE / cache write, unpooler +
     # FFN-boundary fusion, compact A4 verify MoE, a4w4 prefill MoE, sequence-

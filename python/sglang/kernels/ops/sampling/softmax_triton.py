@@ -87,7 +87,7 @@ def _split_geometry(rows: int, vocab_size: int):
 
 
 def temperature_softmax(
-    logits: torch.Tensor, temperatures: torch.Tensor
+    logits: torch.Tensor, temperatures: torch.Tensor, *, batch_invariant: bool = False
 ) -> torch.Tensor:
     """Apply temperature softmax, splitting eligible rows across CTAs."""
     if (
@@ -110,7 +110,13 @@ def temperature_softmax(
     ):
         return torch.softmax(logits / temperatures, dim=-1)
 
-    block, num_splits = _split_geometry(rows, vocab_size)
+    if batch_invariant:
+        # A speculative step can process the same logits together or a request
+        # at a time. The reduction order must agree before top-p thresholding.
+        block = _MAX_BLOCK
+        num_splits = triton.cdiv(vocab_size, block)
+    else:
+        block, num_splits = _split_geometry(rows, vocab_size)
     if num_splits == 1:
         return torch.softmax(logits / temperatures, dim=-1)
 

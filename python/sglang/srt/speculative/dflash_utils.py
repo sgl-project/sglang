@@ -1330,7 +1330,19 @@ def build_speculative_verify_target_probs(
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+        if (
+            torch.version.hip is not None
+            and not need_top_k
+            and next_token_logits.shape[-1] >= 65536
+            and envs.SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX.get()
+        ):
+            from sglang.kernels.ops.sampling.softmax_triton import temperature_softmax
+
+            target_probs = temperature_softmax(
+                next_token_logits, expanded_temperature, batch_invariant=True
+            )
+        else:
+            target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
         if need_top_p:
             target_probs = request_top_p_renorm(
                 target_probs,
