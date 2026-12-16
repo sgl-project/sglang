@@ -70,6 +70,7 @@ def _recv(
         return_hidden_states=False,
         return_routed_experts=False,
         routed_experts_start_len=0,
+        return_indexer_topk=False,
         bootstrap_host=None,
         bootstrap_port=None,
         bootstrap_room=None,
@@ -253,6 +254,15 @@ class TestSessionTokenShare(CustomTestCase):
                 expected = history + [0, 0, 0] if first_image else None
                 self.assertEqual(labels((third, 0, 7)), expected)
                 self.assertIsNone(labels((third, 6, 1)))
+
+    def test_indexer_topk_opt_in_is_per_turn(self):
+        for rid, enabled in (("first", False), ("second", True), ("third", False)):
+            with self.subTest(rid=rid):
+                request = _recv(rid, [1, 2])
+                request.return_indexer_topk = enabled
+                req = self.session.create_req(request, tokenizer=None, vocab_size=VOCAB)
+                self.assertEqual(req.return_indexer_topk, enabled)
+                self._decode_and_finish(req, [3])
 
     def test_normal_multi_turn_share_and_carry(self):
         in1, out1 = list(range(100, 110)), [1, 2, 3]
