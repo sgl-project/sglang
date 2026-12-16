@@ -85,7 +85,10 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     TopLogprob,
 )
-from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+from sglang.srt.entrypoints.openai.serving_base import (
+    OpenAIServingBase,
+    request_chat_template_error,
+)
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
@@ -260,6 +263,7 @@ def _inject_supernode_peer_hint(
     raw_request: Optional[Request], sampling_params: dict[str, Any]
 ) -> None:
     peer_hint = raw_request.headers.get("x-sgl-supernode-peer") if raw_request else None
+    # Arbitrary cap to bound untrusted header length.
     if peer_hint and len(peer_hint) <= 256:
         sampling_params["custom_params"] = {
             **(sampling_params.get("custom_params") or {}),
@@ -1483,20 +1487,16 @@ class OpenAIServingChat(OpenAIServingBase):
         if not request.messages:
             return "Messages cannot be empty."
 
+        template_error = request_chat_template_error(
+            request.chat_template_kwargs, self.default_chat_template_kwargs
+        )
+        if template_error is not None:
+            return template_error
         if (
-            request.chat_template_kwargs
-            and "chat_template" in request.chat_template_kwargs
+            self.is_qwen4_tokenizer
+            and (request.chat_template_kwargs or {}).get("chat_template") is not None
         ):
-            if not get_serving().trust_request_chat_template:
-                return (
-                    "Request-supplied chat_template is not allowed. Start the server "
-                    "with --trust-request-chat-template to permit it."
-                )
-            if (
-                self.is_qwen4_tokenizer
-                and request.chat_template_kwargs.get("chat_template") is not None
-            ):
-                return _QWEN4_CHAT_TEMPLATE_UNSUPPORTED_ERROR
+            return _QWEN4_CHAT_TEMPLATE_UNSUPPORTED_ERROR
 
         if request.return_sampling_mask and not request.return_meta_info:
             return "return_sampling_mask requires return_meta_info=true."
@@ -2465,8 +2465,15 @@ class OpenAIServingChat(OpenAIServingBase):
         return result
 
     def _apply_request_defaults(self, request: ChatCompletionRequest) -> None:
-        """Settle the thinking and effort that rendering reads; repeating it
-        changes nothing."""
+        """Reject a request-supplied chat_template, then settle the thinking and
+        effort that rendering reads; repeating it changes nothing. Every render of
+        a chat-shaped request starts here, including routes that build a
+        ChatCompletionRequest without running _validate_request."""
+        template_error = request_chat_template_error(
+            request.chat_template_kwargs, self.default_chat_template_kwargs
+        )
+        if template_error is not None:
+            raise ValueError(template_error)
         requested_efforts = (
             request.reasoning_effort,
             (request.chat_template_kwargs or {}).get("reasoning_effort"),
@@ -4150,22 +4157,16 @@ class OpenAIServingChat(OpenAIServingBase):
         Some reasoning parsers rely on special-token delimiters that would be
         removed during detokenization when ``skip_special_tokens=True``.
         """
-        if self.reasoning_parser == "apertus2509":
-            request.skip_special_tokens = False
-        if self.reasoning_parser == "kimi_k3" or self.chat_encoding_spec == "kimi_k3":
-            request.skip_special_tokens = False
-        if self.reasoning_parser == "xing4_0":
-            request.skip_special_tokens = False
-
+        parser = self.reasoning_parser
         if (
-            self.reasoning_parser == "mistral" or self._uses_mistral_common_tokenizer
-        ) and request.reasoning_effort not in (None, "none"):
-            request.skip_special_tokens = False
-        elif self.reasoning_parser == "inkling":
-            request.skip_special_tokens = False
-        elif self.reasoning_parser in ("muse", "qwen4"):
-            request.skip_special_tokens = False
-        elif self.reasoning_parser == "gigachat4" and request.separate_reasoning:
+            parser in ("apertus2509", "kimi_k3", "xing4_0", "inkling", "muse", "qwen4")
+            or self.chat_encoding_spec == "kimi_k3"
+            or (
+                (parser == "mistral" or self._uses_mistral_common_tokenizer)
+                and request.reasoning_effort not in (None, "none")
+            )
+            or (parser == "gigachat4" and request.separate_reasoning)
+        ):
             request.skip_special_tokens = False
 
     def supports_native_reasoning_history(self) -> bool:
