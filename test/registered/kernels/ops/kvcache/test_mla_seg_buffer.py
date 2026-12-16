@@ -301,19 +301,6 @@ def test_quant_pad_q_dynamic_scale():
     )
 
 
-def _seg_layout_pool():
-    from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
-
-    pool = object.__new__(MLATokenToKVPool)
-    pool.dtype = torch.float8_e4m3fn
-    pool.page_size = PAGE
-    pool.kv_lora_rank = NOPE
-    pool.qk_rope_head_dim = ROPE
-    pool.use_dsa = False
-    pool.kv_cache_dim = DIM
-    return pool
-
-
 def _startup_guard(
     backends=("aiter", "aiter"),
     hicache=False,
@@ -342,7 +329,17 @@ def _startup_guard(
         mock.patch.object(memory_pool, "get_disagg", lambda: disagg),
         mock.patch.object(memory_pool, "get_parallel", lambda: parallel),
     ):
-        return _seg_layout_pool()._want_mla_seg_page_layout()
+        pool = memory_pool.MLATokenToKVPool(
+            size=PAGE,
+            page_size=PAGE,
+            dtype=torch.float8_e4m3fn,
+            kv_lora_rank=NOPE,
+            qk_rope_head_dim=ROPE,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        return pool.mla_seg_page_layout
 
 
 def test_startup_guard_accepts_aiter():
