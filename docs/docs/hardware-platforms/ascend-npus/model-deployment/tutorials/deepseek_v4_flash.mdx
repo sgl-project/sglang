@@ -1,7 +1,7 @@
 ---
 title: "DeepSeek-V4-Flash"
 metatags:
-  description: "Deploy DeepSeek-V4-Flash model with SGLang on A3 and 950PR/DT series NPUs, including single-node PD mixed deployment, DSpark Compact, and HiCache."
+  description: "Deploy DeepSeek-V4-Flash model with SGLang on A3 and 950PR/DT Series NPUs, including single-node PD mixed deployment, DSpark Compact, and HiCache."
 ---
 
 ## Introduction
@@ -105,7 +105,7 @@ on the host; each selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 <Tabs>
   <Tab title="910(A3)">
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name
@@ -134,7 +134,7 @@ docker exec -it "$NAME" bash
   </Tab>
   <Tab title="950(A5)">
 
-```bash Command
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name
