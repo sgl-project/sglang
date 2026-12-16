@@ -17,6 +17,7 @@ from torch.nn import Conv1d, ConvTranspose1d, Parameter
 from torch.nn.utils.parametrizations import weight_norm
 
 from sglang.kernels.ops.diffusion import BitExactFusionGate, conv1d_fp64acc
+from sglang.multimodal_gen.runtime.layers.custom_op import CustomOp
 from sglang.multimodal_gen.runtime.models.vaes.alias_free import Activation1d
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
@@ -57,8 +58,34 @@ def _conv1d(conv: Conv1d, x: torch.Tensor) -> torch.Tensor:
     return _MIOPEN_NAIVE_CONV1D.run(fused, lambda: conv(x), sig=sig, logger=logger)
 
 
-class _NpuPolyphaseConvTranspose1d(ConvTranspose1d):
-    """Keep checkpoint parameters; evaluate FP32 NPU inference with conv1d."""
+class CustomConvTranspose1d(ConvTranspose1d, CustomOp):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._forward_method = self.dispatch_forward()
+
+    def forward(self, x, output_size=None):
+        return CustomOp.forward(self, x, output_size=output_size)
+
+    def forward_native(self, x, output_size=None):
+        return super().forward(x, output_size=output_size)
+
+    def forward_cuda(self, x, output_size=None):
+        return self.forward_native(x, output_size=output_size)
+
+    def forward_npu(self, x, output_size=None):
+        if (
+            x.dtype == torch.float32
+            and x.ndim == 3
+            and self.groups == 1
+            and self.dilation == (1,)
+            and self.output_padding == (0,)
+            and output_size is None
+        ):
+            weight = self.weight
+            if weight.dtype == x.dtype:
+                return self._forward_polyphase(x, weight)
+
+        return self.forward_native(x, output_size=output_size)
 
     def _forward_polyphase(self, x, weight):
         batch, _, length = x.shape
@@ -84,21 +111,6 @@ class _NpuPolyphaseConvTranspose1d(ConvTranspose1d):
         if self.bias is not None:
             out = out + self.bias.reshape(1, -1, 1)
         return out
-
-    def forward(self, x, output_size=None):
-        if (
-            x.device.type == "npu"
-            and x.dtype == torch.float32
-            and x.ndim == 3
-            and self.groups == 1
-            and self.dilation == (1,)
-            and self.output_padding == (0,)
-            and output_size is None
-        ):
-            weight = self.weight
-            if weight.dtype == x.dtype:
-                return self._forward_polyphase(x, weight)
-        return super().forward(x, output_size=output_size)
 
 
 def get_padding(kernel_size, dilation=1):
@@ -273,7 +285,7 @@ class BigVGAN(torch.nn.Module):
                 nn.ModuleList(
                     [
                         weight_norm(
-                            _NpuPolyphaseConvTranspose1d(
+                            CustomConvTranspose1d(
                                 h.upsample_initial_channel // (2**i),
                                 h.upsample_initial_channel // (2 ** (i + 1)),
                                 k,
