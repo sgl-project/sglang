@@ -19,7 +19,11 @@ import torch.nn.functional as F
 
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.logprob_test_utils import finalized
-from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
+from sglang.test.test_utils import (
+    CustomTestCase,
+    maybe_stub_sgl_kernel,
+    published_topology,
+)
 
 maybe_stub_sgl_kernel()  # must precede imports that transitively pull sgl_kernel
 
@@ -47,16 +51,21 @@ register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
 
 
 def _make_sampler(*, enable_deterministic: bool) -> Sampler:
-    s = Sampler.__new__(Sampler)
-    s.tp_sync_group = None
-    s.cp_sync_group = None
-    s.rl_on_policy_target = None
-    s.enable_deterministic = enable_deterministic
-    s.use_log_softmax_logprob = False
-    s.use_ascend_backend = False
-    s.sampling_mask_max_tokens = 0
-    s.output_logprob_processor = OutputLogprobProcessor()
-    return s
+    fake_parallel = SimpleNamespace(tp_group=SimpleNamespace(device_group=None))
+    fake_exec = SimpleNamespace(
+        deterministic=SimpleNamespace(
+            rl_on_policy_target=None,
+            enable_deterministic_inference=enable_deterministic,
+        ),
+        kernel=SimpleNamespace(sampling_backend="pytorch"),
+        features=SimpleNamespace(sampling_mask_max_tokens=0),
+    )
+    with (
+        patch.object(sampler_module, "get_parallel", return_value=fake_parallel),
+        patch.object(sampler_module, "is_dp_attention_enabled", return_value=False),
+        patch.object(sampler_module, "get_exec", return_value=fake_exec),
+    ):
+        return Sampler()
 
 
 def _make_sampling_info(
@@ -508,7 +517,8 @@ class TestTrainerExactLogprobsCPU(CustomTestCase):
             )
 
             # 2. LogitsProcessor.compute_logprobs_for_multi_item_scoring & at_positions
-            lp = LogitsProcessor.__new__(LogitsProcessor)
+            with published_topology():
+                lp = LogitsProcessor(SimpleNamespace(vocab_size=bf16_logits.shape[-1]))
             lp._get_logits = lambda hidden, *a, **kw: hidden
             input_ids = torch.arange(5, dtype=torch.long, device="cpu")
             meta = LogitsMetadata(
