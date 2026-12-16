@@ -123,7 +123,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.extend_rows: Optional[SdsaRows] = None
         self.extend_is_sparse = False
         self.decode_select_enabled = (
-            envs.SGLANG_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT.get()
+            envs.SGLANG_OPT_NEMOTRON_SHORTCUT_SDSA_DECODE_SELECT.get()
         )
         if self.decode_select_enabled and not self.is_draft_runner:
             from sglang.srt.layers.attention.sdsa_decode_select import (

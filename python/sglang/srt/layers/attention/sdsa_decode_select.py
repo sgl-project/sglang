@@ -12,10 +12,9 @@
 # limitations under the License.
 """Fused-glue Top-K selection for SDSA decode and target-verify rows.
 
-The generic path per layer gathers ``req_to_token[req_pool_indices]`` (a
-``[B, context_len]`` int32 copy, ~64 MB at a 1M-token pool row), launches one scorer
-group per row (each verify row re-reads its request's keys) and runs a generic Top-K
-whose cost scales with the full score width. This path:
+The generic path per layer launches one scorer group per row (each verify row re-reads its
+request's keys) and runs a generic Top-K whose cost scales with the full score width.
+This path:
 
 1. builds the per-forward tables once (page table = strided columns of ``req_to_token``,
    group lengths, flat-table offsets) and shares them across layers;
@@ -29,8 +28,9 @@ whose cost scales with the full score width. This path:
 Everything is device-side and graph-capture safe (fixed shapes, no host sync). Scoring
 and Top-K run over chunks of whole requests, each chunk's FP32 scores bounded by the
 generic path's score-chunk byte budget (one reusable score buffer per call), plus a
-persistent Top-K overflow buffer of ``TOPK_CHUNK_ROWS`` rows. The selected set is exact up to the order of ties at the cutoff. ``applicable`` returns
-False when its conditions are not met and the caller falls back to the generic path.
+persistent Top-K overflow buffer of ``TOPK_CHUNK_ROWS`` rows. The selected set is exact up
+to the order of ties at the cutoff. ``applicable`` returns False when its conditions are
+not met and the caller falls back to the generic path.
 """
 
 from __future__ import annotations
