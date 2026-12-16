@@ -15,6 +15,7 @@ from sglang.srt.hardware_backend.npu.afd.config import (
 from sglang.srt.hardware_backend.npu.afd.packets import (
     HEADER,
     Packets,
+    record_mega,
     record_packets,
 )
 
@@ -368,6 +369,17 @@ class TestAFD(unittest.TestCase):
             Shape.from_model(self.model, replace(valid, ffn=1))
         with self.assertRaises(ValueError):
             Shape.from_model(self.model, replace(valid, max_tokens=16384))
+
+    def test_mega_graph_error(self):
+        def failed():
+            raise RuntimeError("device failure")
+
+        link = SimpleNamespace(check_status=failed)
+        with record_packets() as replay:
+            record_mega(link)
+        replay.submit()
+        with self.assertRaisesRegex(RuntimeError, "device failure"):
+            replay.finish()
 
     def test_shared_pool_resize(self):
         cfg = replace(

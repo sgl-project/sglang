@@ -306,10 +306,10 @@ def validate_attention(args, model):
         or getattr(args, "dcp_size", 1) != 1
     ):
         raise ValueError("AFD uses static expert placement with PP=CP=DCP=1")
-    if (cfg.elastic_dir or cfg.executor == "mega") and not (
+    if cfg.elastic_dir and not (
         args.disable_decode_cuda_graph and args.disable_prefill_cuda_graph
     ):
-        raise ValueError("Online resize and Mega require eager attention")
+        raise ValueError("Online resize requires eager attention")
     if cfg.transport == "camp2p" and args.tp_size != 1:
         # A graph is served atomically. A collective across two such graphs
         # would wait for another A source that cannot enter the FFN yet.

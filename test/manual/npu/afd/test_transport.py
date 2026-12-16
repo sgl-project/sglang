@@ -59,14 +59,14 @@ def main():
         else replace(second, executor="mega")
     )
     for mode in (cfg, second):
-        sync_graph = mode.transport == "camp2p" and mode.graph
+        replay = mode.graph and mode == second
         if rank:
-            serve_cam(mode, shape, rank - 1, bank, 24 if sync_graph else 6)
+            serve_cam(mode, shape, rank - 1, bank, 24 if replay else 6)
             continue
         link = open_cam(mode, shape, rank)
         results = [link.combine(link.dispatch(*data)).float().cpu() for data in inputs]
-        if sync_graph:
-            # Eager headers warm up both sides. Capture all six transactions,
+        if replay:
+            # Eager calls warm up both sides. Capture all six transactions,
             # then reuse the same graph with new activations and live routes.
             stream = torch.npu.Stream()
             graph = torch.npu.NPUGraph()
@@ -76,6 +76,7 @@ def main():
                     out = [link.combine(link.dispatch(*data)) for data in inputs]
                 packets.submit()
                 graph.replay()
+                packets.finish()
                 torch.testing.assert_close(
                     torch.cat(out).float().cpu(), torch.cat(results)
                 )
@@ -84,13 +85,16 @@ def main():
                     ids.copy_(ids.flip(1))
                 packets.submit()
                 graph.replay()
+                packets.finish()
                 replayed = torch.cat(out).float().cpu()
                 eager = [
                     link.combine(link.dispatch(*data)).float().cpu() for data in inputs
                 ]
                 torch.testing.assert_close(replayed, torch.cat(eager))
                 assert not torch.equal(replayed, torch.cat(results))
-                print("PASS CAMP2P graph replay with changed activations and routes")
+                if mode.executor == "mega":
+                    assert packets.mega is link
+                print("PASS graph replay with changed activations and routes")
         link.close()
         outputs.append(torch.cat(results))
     if rank == 0:

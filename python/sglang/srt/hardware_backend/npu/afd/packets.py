@@ -1,4 +1,4 @@
-"""Order eager calls and captured CAMP2P sequences on all FFN shards."""
+"""Host actions for CAMP2P and Mega graph replay."""
 
 from collections import deque
 from contextlib import contextmanager
@@ -6,12 +6,12 @@ from contextvars import ContextVar
 from struct import Struct
 
 HEADER = Struct("!III")
-_capture = ContextVar("sglang_camp2p_capture", default=None)
+_capture = ContextVar("sglang_afd_capture", default=None)
 
 
 @contextmanager
 def record_packets():
-    """Record CPU sends that NPU graph replay would otherwise skip."""
+    """Record host actions that NPU graph replay would otherwise skip."""
     recorded = _Replay()
     token = _capture.set(recorded)
     try:
@@ -20,9 +20,17 @@ def record_packets():
         _capture.reset(token)
 
 
+def record_mega(link):
+    recorded = _capture.get()
+    if recorded is None:
+        raise RuntimeError("Mega graph needs the NPU graph backend")
+    recorded.mega = link
+
+
 class _Replay:
     def __init__(self):
         self.channel = None
+        self.mega = None
         self.data = bytearray()
 
     def append(self, channel, header):
@@ -32,7 +40,12 @@ class _Replay:
         self.data.extend(header)
 
     def submit(self):
-        self.channel.submit(self.data)
+        if self.data:
+            self.channel.submit(self.data)
+
+    def finish(self):
+        if self.mega is not None:
+            self.mega.check_status()
 
 
 def v2_tbo_lengths(lengths, key, model):

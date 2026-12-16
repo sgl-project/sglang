@@ -485,7 +485,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             out = forward_fn()
 
         self._afd_packets.pop(shape_key, None)
-        if packets is not None and packets.data:
+        if packets is not None and (packets.data or packets.mega is not None):
             self._afd_packets[shape_key] = packets
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
@@ -577,9 +577,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                     attr_name=attr_name,
                     attr_type=[],
                 )
-        if shape_key in self._afd_packets:
-            self._afd_packets[shape_key].submit()
+        packets = self._afd_packets.get(shape_key)
+        if packets is not None:
+            packets.submit()
         self._graphs[shape_key].replay()
+        if packets is not None:
+            packets.finish()
         return self._outputs[shape_key]
 
     def _eagle_draft_extend_update_lengths(self, runner, forward_batch):
@@ -634,10 +637,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         update_future = self._update_executor.submit(
             graph.update, cpu_update_input=cpu_update_input
         )
-        if shape_key in self._afd_packets:
-            self._afd_packets[shape_key].submit()
+        packets = self._afd_packets.get(shape_key)
+        if packets is not None:
+            packets.submit()
         graph.replay()
         update_future.result()
+        if packets is not None:
+            packets.finish()
 
         fence = self._device_module.Event()
         fence.record()

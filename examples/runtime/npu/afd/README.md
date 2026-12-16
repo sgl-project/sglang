@@ -161,8 +161,10 @@ If traffic stops mid-batch, a receive can remain blocked. Keep the default
 for online EP replacement or for per-transaction progress reporting.
 
 The layered path uses Push CAM. Mega uses Pull CAM and a fused FFN
-transaction. It requires static EP and eager attention. The A3 native
-kernel applies the V4 SwiGLU clamp only to its packed W4A8 plan.
+transaction. It requires static EP. The A3 native kernel applies the V4
+SwiGLU clamp only to its packed W4A8 plan. With attention graphs, the
+worker reads the persistent device error word after each replay.
+Eager attention checks it after each combine.
 
 For W8A8, keep the default layered path or use grouped execution to
 respect the checkpoint clamp. To reproduce the AFD plugin's native W8A8
@@ -572,8 +574,10 @@ ASCEND_RT_VISIBLE_DEVICES=6,7,8 torchrun --nproc-per-node 3 --master-port 29650 
 ```
 
 For the native W8A8 Pull vs Push comparison, use W8A8 weights and add
-`--expert-quant w8a8`. Run `test_experts.py --model-path "$MODEL_PATH"
---w8a8-unclipped` separately to compare against CPU arithmetic.
+`--expert-quant w8a8`. With `--graph` the Pull test also captures the
+attention transactions and changes the inputs and routes between replays.
+Run `test_experts.py` separately with `--model-path "$MODEL_PATH"` and
+`--w8a8-unclipped` to compare against CPU arithmetic.
 
 To compare CAMP2P against Push, use the same command with `--camp2p`
 and set `--expert-quant` to `w8a8` or `w4a8`. The W8A8 test uses 32

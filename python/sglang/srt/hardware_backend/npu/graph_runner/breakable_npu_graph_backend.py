@@ -55,12 +55,13 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
         )
         self._afd_packets = {}
         self._camp2p = False
+        self._mega = False
         if get_disagg().afd_config is not None:
             from sglang.srt.hardware_backend.npu.afd.config import AFDConfig
 
-            self._camp2p = (
-                AFDConfig.parse(get_disagg().afd_config).transport == "camp2p"
-            )
+            cfg = AFDConfig.parse(get_disagg().afd_config)
+            self._camp2p = cfg.transport == "camp2p"
+            self._mega = cfg.executor == "mega"
         # torch.compile cannot contain the eager break points this backend
         # depends on (NPU decode still compiles through NPUGraphRunner).
         assert not get_flags().capture.enable_torch_compile, (
@@ -83,7 +84,7 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
     def capture_one(
         self, shape_key, forward_fn, capture_inputs=None, post_warmup_hook=None
     ):
-        if not self._camp2p:
+        if not (self._camp2p or self._mega):
             return super().capture_one(
                 shape_key, forward_fn, capture_inputs, post_warmup_hook
             )
@@ -93,6 +94,9 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
         # indexer and attention metadata. Require an uninterrupted body.
         with record_packets() as packets:
             super().capture_one(shape_key, forward_fn, capture_inputs, post_warmup_hook)
+        if self._mega:
+            self._afd_packets[shape_key] = packets
+            return
         graph = self._graphs[shape_key]
         if len(graph._segments) != 1 or graph._break_fns or not packets.data:
             raise RuntimeError(
@@ -108,7 +112,10 @@ class BreakableNPUGraphBackend(BreakableCudaGraphBackend):
     def replay(self, shape_key, static_forward_batch, **kwargs):
         if self._camp2p:
             self._afd_packets[shape_key].submit()
-        return super().replay(shape_key, static_forward_batch, **kwargs)
+        out = super().replay(shape_key, static_forward_batch, **kwargs)
+        if self._mega:
+            self._afd_packets[shape_key].finish()
+        return out
 
     def cleanup(self):
         self._afd_packets.clear()

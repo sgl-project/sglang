@@ -9,6 +9,7 @@ import secrets
 import torch
 
 from .cam import CAM
+from .packets import record_mega
 
 _PULL_ID = 0x41464401
 _FAILURE_WORD = 24
@@ -98,7 +99,12 @@ class MegaCAM(CAM):
             self.cfg.max_tokens,
             1,
         )
-        self.check_status()
+        if torch.npu.is_current_stream_capturing():
+            # Pull::FAILURE is sticky for this session. Read it once after
+            # replay, since .item() would synchronize inside graph capture.
+            record_mega(self)
+        else:
+            self.check_status()
         return out
 
     def transaction(self, bank):
