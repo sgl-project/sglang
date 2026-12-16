@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative import eagle_disaggregation
 from sglang.srt.speculative.eagle_disaggregation import (
     build_eagle_disagg_draft_input,
@@ -20,7 +21,7 @@ from sglang.srt.speculative.eagle_disaggregation import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 VOCAB = 11
 
@@ -49,7 +50,6 @@ def _batch(tokens):
     return SimpleNamespace(
         reqs=reqs,
         device="cpu",
-        enable_overlap=False,
         # A model without DSA seed metadata: no MTP index sharing.
         model_config=SimpleNamespace(vocab_size=VOCAB, hf_config=SimpleNamespace()),
     )
@@ -57,7 +57,10 @@ def _batch(tokens):
 
 class TestPdEagleDraftProposal(CustomTestCase):
     def build(self, spec, tokens=(3, 7)):
-        with patch.object(eagle_disaggregation, "get_spec", return_value=spec):
+        with (
+            patch.object(eagle_disaggregation, "get_spec", return_value=spec),
+            get_context().override_server_args(disable_overlap_schedule=True),
+        ):
             return build_eagle_disagg_draft_input(
                 _batch(tokens), torch.tensor([1, 2]), future_map=None
             )
