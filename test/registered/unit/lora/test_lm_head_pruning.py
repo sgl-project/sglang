@@ -141,6 +141,41 @@ class TestLMHeadPruning(CustomTestCase):
                 actual_lens = torch.bincount(rows[:, 0].long(), minlength=2).tolist()
                 self.assertEqual(get_lm_head_pruned_lens(batch), actual_lens)
 
+    def test_lora_manager_rejects_prefill_cuda_graph_for_pooled_prefill(self):
+        from sglang.srt.lora.lora_manager import LoRAManager
+
+        manager = SimpleNamespace(
+            attn_dp_enabled=False,
+            lora_backend=SimpleNamespace(
+                prefill_cuda_graph_max_bs=8,
+                prefill_cuda_graph_max_tokens=128,
+            ),
+        )
+        base_kwargs = dict(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=1,
+            input_ids=torch.arange(4),
+            req_pool_indices=torch.tensor([0]),
+            seq_lens=torch.tensor([4]),
+            out_cache_loc=torch.arange(4),
+            seq_lens_sum=4,
+            extend_num_tokens=4,
+        )
+        self.assertFalse(
+            LoRAManager.can_use_prefill_cuda_graph(
+                manager,
+                ForwardBatch(
+                    token_indices_to_pool=[torch.tensor([1, 3])], **base_kwargs
+                ),
+            )
+        )
+        self.assertTrue(
+            LoRAManager.can_use_prefill_cuda_graph(
+                manager,
+                ForwardBatch(token_indices_to_pool=None, **base_kwargs),
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

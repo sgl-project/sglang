@@ -1,0 +1,284 @@
+---
+title: PPLX-Decider-v1.2
+description: "Deploy PPLX-Decider-v1.2 (27B) and PPLX-Decider-Flash-v1.2 (4B) with SGLang. Perplexity's protocol-v3 decision models answer all questions of a request from one joint prefill with noncausal full attention on /v1/systemone."
+modalities: [text]
+use_cases: [decision-making]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=decision-making">Decision Scoring</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx"
+import { Playground } from "/src/snippets/_playground.jsx"
+import { config } from "/src/snippets/configs/perplexity-ai/pplx-decider-v1.2.jsx"
+import { benchmarks } from "/src/snippets/configs/perplexity-ai/pplx-decider-v1.2-benchmarks.jsx"
+
+## Deployment
+
+Install SGLang from a [nightly build](/docs/get-started/install#nightly-builds) or from source using the [installation guide](/docs/get-started/install), then pick your GPU and variant to generate a single-GPU BF16 launch command. SGLang reads `decision_config.json` and `joint_config.json`, unties tied language-model heads before loading `readout.safetensors`, turns off the radix cache and chunked prefill automatically, and answers all questions of a `/v1/systemone` request in one joint prefill.
+
+<Deployment config={config} benchmarks={benchmarks} />
+
+<Note>
+  Both H200 recipes (`PPLX-Decider-v1.2` and `PPLX-Decider-Flash-v1.2`) were verified end to end on one NVIDIA H200 in BF16 for reference parity, speed sweeps, image inputs, and lifecycle checks. The GB300 commands use the same flags and remain unverified.
+</Note>
+
+## Playground
+
+Use the Playground to layer tensor parallelism, data-parallel replicas, or explicit attention and Gated DeltaNet backends on top of the selected recipe. Any override changes the badge to **Not Verified** until that combination is measured end to end.
+
+<Playground config={config} />
+
+## 1. Model introduction
+
+**PPLX-Decider-v1.2** (`perplexity-ai/pplx-decider-v1.2`, 27B on Qwen3.8-27B) and **PPLX-Decider-Flash-v1.2** (`perplexity-ai/pplx-decider-flash-v1.2`, 4B distilled on Qwen3.5-4B) are Perplexity's protocol-v3 multimodal decision models under the Apache-2.0 license. Both replace the language model head with a 255-code BF16 readout (`readout.safetensors`) and return calibrated probabilities for `choice`, `noul` (yes or no), and `score` questions without generating text.
+
+Compared with [PPLX-Decider-v1.1-27B](/cookbook/autoregressive/Perplexity/PPLX-Decider-v1.1-27B), v1.2 packs all questions of a request into one prompt (`joint_config.json` protocol version 3, `joint-question-inline-readout-v1`) and reads the decision head inline at every `<|fim_suffix|>` marker in a single prefill pass. Multi-question requests therefore read the shared text state and images once per request.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "30%"}} />
+    <col style={{width: "70%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Property</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Checkpoints</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://huggingface.co/perplexity-ai/pplx-decider-v1.2">perplexity-ai/pplx-decider-v1.2</a> (27B, BF16) and <a href="https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2">perplexity-ai/pplx-decider-flash-v1.2</a> (4B, BF16)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Backbones</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Qwen3.8-27B (27B) and Qwen3.5-4B (Flash 4B, distilled from 27B)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Protocol</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}><code>format_version: 2</code>, <code>joint_config.json</code> version 3 (<code>joint-question-inline-readout-v1</code>), single prefill per request</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Attention</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Noncausal full-attention layers paired with causal Gated DeltaNet layers</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Calibration temperature</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>1.3823 (27B) and 1.5539 (Flash 4B), loaded from <code>decision_config.json</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Question types and inputs</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}><code>choice</code> (1 to 255 options), <code>noul</code> (yes or no), <code>score</code> (2 to 10 levels), text or JSON state, optional images up to 1.6 MP</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>License</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Apache-2.0</td>
+    </tr>
+  </tbody>
+</table>
+
+## 2. Configuration tips and limits
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "28%"}} />
+    <col style={{width: "72%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Feature</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Support or constraint</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Endpoint</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Send requests to <code>/v1/systemone</code>. <code>/v1/decisions</code> returns HTTP 400 directing callers to <code>/v1/systemone</code>.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Automatic defaults</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>SGLang disables the radix cache and chunked prefill automatically so noncausal full-attention layers read the complete prompt, and unties tied embeddings on <code>pplx-decider-flash-v1.2</code> before loading <code>readout.safetensors</code>.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Images</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Pass images in <code>images</code> as base64 bytes, data URLs, or HTTP(S) URLs. SGLang reads each URL once, computes its resized patch count (up to 1,638,400 pixels by default), and shifts every readout marker position accordingly.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Prompt cap and refusals</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Over-length prompts return HTTP 400 without truncation even when <code>--allow-auto-truncate</code> is set. Custom chat templates, request or server-default <code>chat_template_kwargs</code>, 1-level scores, speculative decoding, <code>--enable-mis</code>, <code>--dllm-algorithm</code>, and LoRA adapter suffixes return HTTP 400.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Scaling</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Use <code>--dp-size N</code> to scale request throughput across GPUs and <code>--tp N</code> to lower latency on long prompts. Both <code>--dp-size 2</code> and <code>--tp 2</code> were validated on 2x H200.</td>
+    </tr>
+  </tbody>
+</table>
+
+## 3. Request example
+
+<Accordion title="System One API (Python)">
+
+```python Example
+import json
+import requests
+
+response = requests.post(
+    "http://localhost:30000/v1/systemone",
+    json={
+        "model": "perplexity-ai/pplx-decider-v1.2",
+        "state": "My integration keeps failing with a 401 since we rotated our API key. Please help.",
+        "questions": {
+            "team": {
+                "type": "choice",
+                "instructions": "Which team should handle this request?",
+                "criteria": {
+                    "billing": "Charges and refunds",
+                    "support": "Technical integration errors",
+                    "sales": "Questions about buying a product",
+                },
+            },
+            "urgent": {"type": "noul", "instructions": "Is the customer blocked right now?"},
+            "frustration": {
+                "type": "score",
+                "criteria": ["calm", "mildly annoyed", "frustrated", "angry"],
+            },
+        },
+    },
+    timeout=120,
+)
+response.raise_for_status()
+print(json.dumps(response.json(), indent=2))
+```
+
+</Accordion>
+
+## 4. Benchmarks
+
+All measurements below were collected on one NVIDIA H200 (141 GB) in BF16 using the default launch recipe with zero extra flags (`perplexity-ai/pplx-decider-v1.2` revision `9ae201ab9bf1` and `perplexity-ai/pplx-decider-flash-v1.2` revision `281b36bf3a11`). Each multi-question request runs in one joint prefill, so end-to-end P50 latency equals TTFT and throughput is measured in prompt tokens per second per GPU.
+
+### 4.1 Speed (1x H200, BF16)
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "26%"}} />
+    <col style={{width: "24%"}} />
+    <col style={{width: "10%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "15%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Variant</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Workload</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Conc.</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>P50 latency</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Req/s</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Prompt tok/s</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>PPLX-Decider-v1.2 (27B)</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Short 3Q (187 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>82.3 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>12.1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>2,266</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Short 3Q (188 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>64</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>1,062.2 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>60.0</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>11,250</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Long 5Q (9,063 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>797.6 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1.25</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>11,368</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Long 5Q (9,064 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>16</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>12,651.8 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>1.26</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>11,449</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Image 2Q (445 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>93.8 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>10.5</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>4,685</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Image 2Q (446 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>16</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>673.8 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>23.6</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>10,541</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>PPLX-Decider-Flash-v1.2 (4B)</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Short 3Q (187 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>42.3 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>23.6</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>4,401</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Short 3Q (188 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>64</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>274.7 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>217.4</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>40,784</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Long 5Q (9,063 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>153.2 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>6.49</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>58,786</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Long 5Q (9,064 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>16</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>2,309.4 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>6.92</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>62,745</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Image 2Q (445 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>54.5 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>18.0</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>7,994</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Image 2Q (446 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>16</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>190.5 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>77.4</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>34,501</td>
+    </tr>
+  </tbody>
+</table>
+
+### 4.2 Reference parity
+
+Across a six-request parity suite (16 questions covering `choice`, `noul`, `score`, JSON state with special-token escapes, 255-option Unicode choice, 9,059-token long context, and one- and two-image lossless PNG inputs), both variants matched Perplexity's bundled PyTorch reference `Decider` with 100% exact `usage.input_tokens` counts and 16/16 top-choice agreement. On 1x H200, maximum probability differences stayed within BF16 noise: `0.0122` on text and `0.0162` on images for `PPLX-Decider-v1.2`, and `0.0129` on text and `0.0095` on images for `PPLX-Decider-Flash-v1.2`.
+
+On 2x H200 under 8-way concurrency (`32/32` HTTP 200), `PPLX-Decider-v1.2` matched the reference with `16/16` top-choice agreement, exact token counts, and maximum probability differences `0.0162` (`--dp-size 2`) and `0.0155` (`--tp 2`). Under `--tp 2 --attn-dp-size 2`, `PPLX-Decider-Flash-v1.2` also passed `16/16` top-choice parity (maximum probability difference `0.0045` on text and single-image inputs, `0.0284` on the two-image input) and `32/32` concurrent HTTP 200. SGLang decodes JPEG inputs on GPU with `torchcodec` (nvJPEG), whose nearest-neighbor chroma upsampling can differ from Pillow's CPU `libjpeg-turbo` fancy upsampling on sharp synthetic edges, so lossless PNG inputs isolate pure model parity.

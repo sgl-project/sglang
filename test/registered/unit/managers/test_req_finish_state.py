@@ -87,12 +87,14 @@ class TestReqFinishMethods(CustomTestCase):
             routed_experts_start_len=-1,
         )
         req.logprob_start_len = 2
+        req.token_indices_to_pool = [1, 2]
         with patch("sglang.srt.managers.req.get_parallel") as parallel:
             parallel().tp_rank = 0
             req.set_finish_with_abort("rejected at intake")
         self.assertEqual(list(req.origin_input_ids), [0])
         self.assertEqual(req.logprob_start_len, -1)
         self.assertEqual(req.routed_experts_start_len, 0)
+        self.assertIsNone(req.token_indices_to_pool)
 
 
 if __name__ == "__main__":

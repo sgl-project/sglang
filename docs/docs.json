@@ -1555,6 +1555,8 @@
                   {
                     "group": "Perplexity",
                     "pages": [
+                      "cookbook/autoregressive/Perplexity/PPLX-Decider-v1.3",
+                      "cookbook/autoregressive/Perplexity/PPLX-Decider-v1.2",
                       "cookbook/autoregressive/Perplexity/PPLX-Decider-v1.1-27B",
                       "cookbook/autoregressive/Perplexity/PPLX-Decider-v1-27B"
                     ]

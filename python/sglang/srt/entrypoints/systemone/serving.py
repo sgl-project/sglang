@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import json
 import math
 import string
 from io import BytesIO
@@ -33,6 +32,14 @@ from sglang.srt.entrypoints.systemone.joint_schema import (
     joint_schema_options,
 )
 from sglang.srt.entrypoints.systemone.kev import encode_kev
+from sglang.srt.entrypoints.systemone.pplx_decider import (
+    check_readout_codes,
+    describe,
+    encode_pplx_v3,
+    encode_pplx_v4,
+    pplx_options,
+    pplx_prompt_order,
+)
 from sglang.srt.entrypoints.systemone.protocol import (
     NemotronDecisionRequest,
     SystemOneChoiceAnswer,
@@ -46,13 +53,13 @@ from sglang.srt.entrypoints.systemone.protocol import (
     SystemOneUsage,
 )
 from sglang.srt.layers.joint_schema_head import max_joint_prompt_tokens
-from sglang.srt.managers.io_struct import EmbeddingReqInput
+from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
 from sglang.srt.multimodal.media_io import (
     CLIENT_MEDIA_EXCEPTIONS,
     ImageData,
     get_image_bytes,
 )
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_exec, get_schedule
 from sglang.srt.utils.json_response import ORJSONResponse
 
 # Beyond A to Z, every option gets a two-letter label, in this fixed order.
@@ -77,15 +84,30 @@ class SystemOneServing(OpenAIServingDecisions):
     /v1/decisions, or, for a Clef or Kev checkpoint, with its own head."""
 
     route = "/v1/systemone"
+    _validated_readout_codes = None
+    _readout_code_lock = None
 
     def _request_id_prefix(self) -> str:
         return "systemone-"
+
+    @property
+    def _pplx_joint_protocol_version(self) -> Optional[int]:
+        if (
+            self.decision_config is None
+            or self.decision_config.get("format_version", 1) != 2
+        ):
+            return None
+        return self.decision_config["joint_config"]["version"]
 
     def _validate_request(self, request: SystemOneRequest) -> Optional[str]:
         error = self._validate_read_kwargs(request.read_kwargs)
         if error is not None:
             return error
-        if self.joint_head_config is not None or self.pointer_head is not None:
+        if (
+            self.joint_head_config is not None
+            or self.pointer_head is not None
+            or self._pplx_joint_protocol_version is not None
+        ):
             return self._validate_joint_schema_request(request)
         if self.question_encoder is not None:
             error = self.question_encoder.validate_request(request)
@@ -109,8 +131,34 @@ class SystemOneServing(OpenAIServingDecisions):
     def _validate_joint_schema_request(
         self, request: SystemOneRequest
     ) -> Optional[str]:
-        """A Clef or Kev checkpoint renders its own prompt, without the chat template."""
         route = self.route
+        if self._pplx_joint_protocol_version is not None:
+            if not self.tokenizer_manager.is_generation:
+                return f"{route} requires a generation model"
+            if self.tokenizer_manager.config_value("speculative_algorithm") is not None:
+                return f"{route} decision readout does not support speculative decoding"
+            if get_exec().features.enable_mis:
+                return f"{route} does not support --enable-mis"
+            if get_exec().dllm.dllm_algorithm is not None:
+                return (
+                    f"{route} does not support diffusion language models "
+                    "served with --dllm-algorithm"
+                )
+            if (
+                self.template_manager.chat_template_name is not None
+                or self.tokenizer_manager.config_value("chat_template") is not None
+                or self.tokenizer_manager.config_value("hf_chat_template_name")
+                is not None
+            ):
+                return (
+                    f"{route} renders the prompt this checkpoint's decision readout "
+                    "was trained with, which does not support custom chat templates"
+                )
+            if self.default_chat_template_kwargs:
+                return (
+                    f"{route} renders the prompt this checkpoint's decision readout "
+                    "was trained with, which takes no server-default chat_template_kwargs"
+                )
         if self.tokenizer_manager.tokenizer is None:
             return f"{route} requires the server tokenizer"
         _, adapter = self._parse_model_parameter(request.model)
@@ -122,10 +170,15 @@ class SystemOneServing(OpenAIServingDecisions):
         if request.images and self.tokenizer_manager.mm_processor is None:
             return f"{route} images require a model served with multimodal input"
         if request.chat_template_kwargs:
+            if self.pointer_head is not None:
+                scorer = "pointer head"
+            elif self.joint_head_config is not None:
+                scorer = "joint schema head"
+            else:
+                scorer = "decision readout"
             return (
-                f"{route} renders the prompt this checkpoint's "
-                f"{'pointer' if self.pointer_head is not None else 'joint schema'} "
-                "head was trained with, which takes no chat_template_kwargs"
+                f"{route} renders the prompt this checkpoint's {scorer} was "
+                "trained with, which takes no chat_template_kwargs"
             )
         return None
 
@@ -142,6 +195,14 @@ class SystemOneServing(OpenAIServingDecisions):
             return self._joint_schema_request(request, views), (request, views)
         if self.pointer_head is not None:
             return self._pointer_request(request, views), (request, views)
+        protocol_version = self._pplx_joint_protocol_version
+        if protocol_version == 3:
+            return (
+                GenerateReqInput(image_data=self._pplx_image_data(request, views)),
+                (request, views),
+            )
+        if protocol_version == 4:
+            return self._pplx_image_data(request, views), (request, views)
         encode = (
             self._encoded_systemone_questions
             if self.decision_config is None
@@ -149,6 +210,179 @@ class SystemOneServing(OpenAIServingDecisions):
         )
         # Lazy, so the async handler can yield to other requests between questions.
         return encode(request, views), (request, views)
+
+    def _max_pplx_prompt_length(self) -> int:
+        tokenizer_manager = self.tokenizer_manager
+        return (
+            tokenizer_manager.max_req_input_len
+            if tokenizer_manager.max_req_input_len is not None
+            else tokenizer_manager.model_config.context_len - 1
+        )
+
+    async def _ensure_readout_codes_validated(self) -> None:
+        tokenizer_manager = self.tokenizer_manager
+        codes = self.decision_config["codes"]
+        all_token_ids = self.decision_config["token_ids"]
+        code_key = (
+            id(tokenizer_manager.tokenizer),
+            tuple(codes),
+            tuple(all_token_ids),
+        )
+        if self._validated_readout_codes != code_key:
+            lock = self._readout_code_lock
+            if lock is None:
+                lock = asyncio.Lock()
+                self._readout_code_lock = lock
+            async with lock:
+                if self._validated_readout_codes != code_key:
+                    await asyncio.to_thread(
+                        check_readout_codes,
+                        tokenizer_manager.tokenizer,
+                        codes,
+                        all_token_ids,
+                    )
+                    self._validated_readout_codes = code_key
+
+    def _pplx_image_data(
+        self, request: SystemOneRequest, views: List[QuestionView]
+    ) -> Optional[List[ImageData]]:
+        for question_id, view in zip(request.questions, views):
+            if view.kind == "score":
+                _check_legend(question_id, view)
+        return [
+            ImageData(url=image.url, detail=image.detail or "auto")
+            for image in request.images
+        ] or None
+
+    async def _answer_pplx_v3(
+        self,
+        adapted_request: GenerateReqInput,
+        request: SystemOneRequest,
+        views: List[QuestionView],
+        raw_request: Request,
+    ) -> ORJSONResponse:
+        tokenizer_manager = self.tokenizer_manager
+        image_token_counts: List[int] = []
+        if adapted_request.image_data:
+            adapted_request.image_data, image_token_counts = await self._read_images(
+                adapted_request.image_data
+            )
+        await self._ensure_readout_codes_validated()
+        codes = self.decision_config["codes"]
+        all_token_ids = self.decision_config["token_ids"]
+        input_ids, positions = await asyncio.to_thread(
+            encode_pplx_v3,
+            tokenizer_manager.tokenizer,
+            request,
+            views,
+            codes,
+            image_token_counts,
+        )
+        length = len(input_ids) + sum(count - 1 for count in image_token_counts)
+        max_length = self._max_pplx_prompt_length()
+        if length > max_length:
+            raise ValueError(
+                f"the prompt has {length} tokens, which exceeds the maximum "
+                f"length of {max_length} tokens"
+            )
+        token_ids = all_token_ids[: max(len(view.names) for view in views)]
+        adapted_request.input_ids = input_ids
+        adapted_request.token_ids_logprob = token_ids
+        adapted_request.return_logprob = True
+        adapted_request.logprob_start_len = 0
+        adapted_request.sampling_params = {"max_new_tokens": 0}
+        adapted_request.token_indices_to_pool = positions
+        ret = await tokenizer_manager.generate_request(
+            adapted_request, raw_request
+        ).__anext__()
+        readouts = ret["meta_info"].get("input_token_ids_logprobs") or []
+        if len(readouts) != len(views):
+            raise RuntimeError("the decision readout did not score every question")
+        temperature = self.decision_config["temperature"]
+        answers = {}
+        for question_id, view, readout in zip(request.questions, views, readouts):
+            logprobs = {token: logprob for logprob, token, _ in readout}
+            order = pplx_prompt_order(view)
+            scores = [logprobs[token] for token in token_ids[: len(order)]]
+            top = max(scores)
+            weights = [math.exp((score - top) / temperature) for score in scores]
+            total = math.fsum(weights)
+            probabilities = [0.0] * len(order)
+            for weight, name_index in zip(weights, order):
+                probabilities[name_index] = weight / total
+            answers[question_id] = _answer(
+                view=view,
+                probabilities=probabilities,
+                mass=1.0,
+                question_id=question_id,
+            )
+        response = SystemOneResponse(
+            model=tokenizer_manager.served_model_name,
+            answers=answers,
+            usage=SystemOneUsage(input_tokens=ret["meta_info"]["prompt_tokens"]),
+        )
+        # The readout scores only the answer codes, so there is no label mass.
+        return ORJSONResponse(
+            content=response.model_dump(
+                exclude={"answers": {"__all__": {"x_label_mass"}}}
+            )
+        )
+
+    async def _answer_pplx_v4(
+        self,
+        image_data: Optional[List[ImageData]],
+        request: SystemOneRequest,
+        views: List[QuestionView],
+        raw_request: Request,
+    ) -> ORJSONResponse:
+        tokenizer_manager = self.tokenizer_manager
+        resolved_images: List[ImageData] = []
+        image_token_counts: List[int] = []
+        if image_data:
+            resolved_images, image_token_counts = await self._read_images(image_data)
+        await self._ensure_readout_codes_validated()
+        prompts, label_token_ids = await asyncio.to_thread(
+            encode_pplx_v4,
+            tokenizer_manager.tokenizer,
+            request,
+            views,
+            self.decision_config["codes"],
+            self.decision_config["token_ids"],
+            image_token_counts,
+            self._max_pplx_prompt_length(),
+        )
+        result = await tokenizer_manager.score_prompts(
+            prompts=prompts,
+            label_token_ids=label_token_ids,
+            apply_softmax=True,
+            request=raw_request,
+            temperature=self.decision_config["temperature"],
+            return_token_logprobs=False,
+            image_data=[resolved_images for _ in prompts] if resolved_images else None,
+        )
+        if len(result.scores) != len(views):
+            raise RuntimeError("the decision readout did not score every question")
+        answers = {
+            question_id: _answer(
+                view=view,
+                probabilities=probabilities,
+                mass=1.0,
+                question_id=question_id,
+            )
+            for question_id, view, probabilities in zip(
+                request.questions, views, result.scores
+            )
+        }
+        response = SystemOneResponse(
+            model=tokenizer_manager.served_model_name,
+            answers=answers,
+            usage=SystemOneUsage(input_tokens=result.prompt_tokens),
+        )
+        return ORJSONResponse(
+            content=response.model_dump(
+                exclude={"answers": {"__all__": {"x_label_mass"}}}
+            )
+        )
 
     def _joint_schema_request(
         self, request: SystemOneRequest, views: List[QuestionView]
@@ -376,7 +610,7 @@ class SystemOneServing(OpenAIServingDecisions):
         """Prompt and code ids for each question, as the decision checkpoint was trained."""
         codes = self.decision_config["codes"]
         code_ids = dict(zip(codes, self.decision_config["token_ids"]))
-        text = _describe(request.state)
+        text = describe(request.state)
         chat_template_kwargs = self._chat_template_kwargs(request.chat_template_kwargs)
         for question_id, view in zip(request.questions, views):
             try:
@@ -446,6 +680,15 @@ class SystemOneServing(OpenAIServingDecisions):
             )
         if self.pointer_head is not None:
             return await self._answer_pointer(
+                adapted_request, request, views, raw_request
+            )
+        protocol_version = self._pplx_joint_protocol_version
+        if protocol_version == 3:
+            return await self._answer_pplx_v3(
+                adapted_request, request, views, raw_request
+            )
+        if protocol_version == 4:
+            return await self._answer_pplx_v4(
                 adapted_request, request, views, raw_request
             )
         adapter = (
@@ -550,30 +793,15 @@ def _answer(
     )
 
 
-def _describe(value: Any) -> str:
-    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-
-
 def _decider_question(
     text: str, view: QuestionView, codes: List[str]
 ) -> Tuple[List[str], str]:
     """Codes in view order, and the user message of the checkpoint's decision_messages."""
-    if view.kind == "yes_no":
-        # The checkpoint lists false first, while the view lists yes first.
-        labels = [codes[1], codes[0]]
-        options = [view.details[1] or "No / false", view.details[0] or "Yes / true"]
-    else:
-        labels = codes[: len(view.names)]
-        options = view.details
-        if view.kind == "choice":
-            options = [
-                name if detail is None else f"{name}: {_describe(detail)}"
-                for name, detail in zip(view.names, view.details)
-            ]
+    labels = [codes[1], codes[0]] if view.kind == "yes_no" else codes[: len(view.names)]
     lines = "\n".join(
-        f"{code}: {_describe(option)}" for code, option in zip(codes, options)
+        f"{code}: {describe(option)}" for code, option in zip(codes, pplx_options(view))
     )
-    question = _describe(view.question or "Choose the best matching option.")
+    question = describe(view.question or "Choose the best matching option.")
     return labels, (
         f"State:\n{text}\n\nQuestion:\n{question}\n\nOptions:\n{lines}"
         "\n\nReturn only the letter code of the best option."
