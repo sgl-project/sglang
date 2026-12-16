@@ -25,6 +25,7 @@ from sglang.srt.disaggregation.mooncake.conn import (
     MooncakeKVManager,
     MooncakeKVSender,
     _mix_room_id,
+    _StalledSendGuard,
 )
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
@@ -1270,6 +1271,44 @@ class TestMooncakeStalledSession(CustomTestCase):
             self._wait(lambda: manager.request_status[11] == KVPoll.Success)
         )
         self.assertNotIn(("slow", 1100), self.sends)
+
+    def test_guard_deadline_follows_its_samples(self):
+        """The deadline a worker gives its next send of n KV indices, after
+        the sends of each row: (KV indices moved, seconds) each."""
+        rows = [
+            # Floor: no sample yet.
+            ("first", [], 4, 0.05),
+            # 4 x 10 ms per index x 4 indices.
+            ("normal", [(4, 0.04), (4, 0.04)], 4, 0.16),
+            # 8x the indices, 8x the deadline.
+            ("large", [(4, 0.04), (4, 0.04)], 32, 1.28),
+            # The 10 s send is sampled at its 160 ms deadline, not at 10 s
+            # (that would give 21.1 s).
+            ("slow", [(4, 0.04), (4, 10.0)], 4, 0.4126),
+            # Aux / state only, or failed before any transfer: not a sample.
+            ("no KV", [(4, 0.04), (0, 0.02)], 4, 0.16),
+        ]
+        for case, sends, n, expected in rows:
+            with self.subTest(case):
+                lock = Lock()
+                manager = SimpleNamespace(
+                    session_lock=lock,
+                    stalled_send_done=Condition(lock),
+                    sends_in_flight={},
+                    failed_sessions=set(),
+                )
+                guard = _StalledSendGuard(manager, 0)
+                for moved, seconds in sends:
+                    with lock:
+                        guard.begin("s", self.now, 4)
+                    if moved:  # Set once the send reaches a KV transfer.
+                        guard.n = moved
+                    self.now += seconds
+                    guard.end(sample=True)
+                with lock:
+                    guard.begin("s", self.now, n)
+                deadline = manager.sends_in_flight[0][1] - self.now
+                self.assertAlmostEqual(deadline, expected, places=4)
 
 
 class TestMooncakeDcpPackWindows(CustomTestCase):
