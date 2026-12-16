@@ -17,6 +17,7 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.speculative import eager2_prep
 from sglang.srt.layers.attention.qsa.metadata import pending_ring_rows
 
 
@@ -173,6 +174,37 @@ def launch_graph_metadata(
     pool,
     seq_offset=0,
 ) -> None:
+    # SGLANG_Q38_EAGER2_R*: inside a runner's eager2 region the job joins the region's single launch
+    if eager2_prep.active():
+        kw = dict(
+            mode=mode, bs=bs, num_rows=num_rows, seq_lens=seq_lens, req_pool_indices=req_pool_indices,
+            extend_lens=extend_lens, extend_len=extend_len, num_padding=num_padding, metadata=metadata,
+            req_to_token=req_to_token, pool=pool, seq_offset=seq_offset,
+        )
+        if eager2_prep.defer_qsa(**kw, fallback=lambda: _launch_graph_metadata(**kw)):
+            return
+    _launch_graph_metadata(
+        mode=mode, bs=bs, num_rows=num_rows, seq_lens=seq_lens, req_pool_indices=req_pool_indices,
+        extend_lens=extend_lens, extend_len=extend_len, num_padding=num_padding, metadata=metadata,
+        req_to_token=req_to_token, pool=pool, seq_offset=seq_offset,
+    )
+
+
+def _launch_graph_metadata(
+    *,
+    mode,
+    bs,
+    num_rows,
+    seq_lens,
+    req_pool_indices,
+    extend_lens,
+    extend_len,
+    num_padding,
+    metadata,
+    req_to_token,
+    pool,
+    seq_offset=0,
+) -> None:
 
     indexer = metadata.indexer_metadata
     max_pages = indexer.graph_compressed_page_table.shape[1]
@@ -295,9 +327,18 @@ def prepare_draft_graph_metadata(metadata, req_to_token, pool):
 
 
 def launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_padding):
-    buffers, req_to_token, row_stride, max_pages, ratio, full_page = args
     if bs == 0:
         return
+    if eager2_prep.active() and eager2_prep.defer_draft_qsa(
+        args, seq_lens, req_pool_indices, bs, num_padding,
+        fallback=lambda: _launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_padding),
+    ):
+        return
+    _launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_padding)
+
+
+def _launch_draft_graph_metadata(args, seq_lens, req_pool_indices, bs, num_padding):
+    buffers, req_to_token, row_stride, max_pages, ratio, full_page = args
     _qsa_draft_graph_metadata_kernel[(bs, triton.cdiv(max_pages, 128), len(buffers))](
         buffers,
         seq_lens,

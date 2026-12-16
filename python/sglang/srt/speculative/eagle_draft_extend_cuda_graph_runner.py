@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
+from sglang.kernels.ops.speculative import eager2_prep as _eager2
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_graph_variants,
@@ -797,6 +798,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             buffers.extend_seq_lens.fill_(self.captured_req_width)
 
         global_filled = False
+        e2 = False
         staged = inputs_staged or (
             _GRAPH_INPUTS
             and unpadded
@@ -876,7 +878,12 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     copy_dsts += [dst for dst, _ in pairs]
                     copy_srcs += [src for _, src in pairs]
                     global_filled = True
-            _grouped_foreach_copy_(copy_dsts, copy_srcs)
+            # SGLANG_Q38_EAGER2_R1 (read per call): this copy and the QSA extend metadata below as one launch
+            e2 = _eager2.R1
+            if e2:
+                _eager2.begin("R1")
+            if not (e2 and _eager2.defer_copy(copy_dsts, copy_srcs)):
+                _grouped_foreach_copy_(copy_dsts, copy_srcs)
         if host_trace.ENABLED:
             host_trace.mark(host_trace.EXA)
 
@@ -959,6 +966,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             spec_info=forward_batch.spec_info,
         )
         self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)
+        if e2:
+            _eager2.end()
         if host_trace.ENABLED:
             host_trace.mark(host_trace.EXB)
 
