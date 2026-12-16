@@ -8,11 +8,8 @@ from types import ModuleType
 
 import sglang.srt.arg_groups.deepseek_v4_hook as deepseek_v4_hook
 import sglang.srt.layers.engram as engram
-from sglang.srt.layers.engram import (
-    EngramConfig,
-    EngramLookup,
-    resolve_engram_config,
-)
+from sglang.srt.arg_groups.engram_config import EngramConfig, EngramLookup
+from sglang.srt.layers.engram import resolve_engram_config
 from sglang.srt.runtime_context import get_context, override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
