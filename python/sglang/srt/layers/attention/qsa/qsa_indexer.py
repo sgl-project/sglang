@@ -1100,24 +1100,25 @@ class QSAIndexer(MultiPlatformOp):
         pt = page_table if page_table.dtype == torch.int32 and page_table.stride(1) == 1 else (
             page_table.to(torch.int32).contiguous())
         cl = compressed_lengths.to(torch.int32).contiguous()
-        if not (
-            plain_scorer
-            and rows_per_group == 4
-            and is_sm103_tep()
-            and (is_sm103() or is_sm107())
-            and self.block_topk == 512
-            and not is_batch_invariant_mode_enabled()
-            and q.is_cuda
-            and max_model_len > 0
-            and k_cache.dim() == 3
-            and FS.applies(fs_args["qk"], fs_args["positions"], fs_args["cos_sin_cache"], fs_args["axis_map"],
-                           fs_args["cache_loc"], fs_args["key_state_buffer"], fs_args["rope_position_buffer"],
-                           fs_args["group_locs"], fs_args["write_locs"], fs_args["compressed_k_buffer"], k_cache,
-                           pt, cl, None, fs_args["rotary_dim"], self.index_n_heads,
-                           self.compress_ratio, fs_args["is_neox_style"], self.block_topk)
-        ):
+        fs_check = (fs_args["qk"], fs_args["positions"], fs_args["cos_sin_cache"], fs_args["axis_map"],
+                    fs_args["cache_loc"], fs_args["key_state_buffer"], fs_args["rope_position_buffer"],
+                    fs_args["group_locs"], fs_args["write_locs"], fs_args["compressed_k_buffer"], k_cache,
+                    pt, cl, None, fs_args["rotary_dim"], self.index_n_heads,
+                    self.compress_ratio, fs_args["is_neox_style"], self.block_topk)
+        gate = (
+            ("plain_scorer", plain_scorer),
+            ("rpg4", rows_per_group == 4),
+            ("sm103_tep", is_sm103_tep() and (is_sm103() or is_sm107())),
+            ("block_topk", self.block_topk == 512),
+            ("batch_invariant", not is_batch_invariant_mode_enabled()),
+            ("cuda", q.is_cuda and max_model_len > 0),
+            ("k_cache_dim", k_cache.dim() in (3, 4)),  # get_decode_mqa_inputs: [pages, 16, kv_heads, D]
+        )
+        if not (all(ok for _, ok in gate) and FS.applies(*fs_check)):
             if not getattr(self, "_fs_fallback_logged", False):
-                logger.info("QSA4_FS fallback layer=%s rows=%s rpg=%s", self.layer_id, rows, rows_per_group)
+                why = [n for n, ok in gate if not ok] + FS.reasons(*fs_check)
+                logger.info("QSA4_FS fallback layer=%s rows=%s rpg=%s why=%s", self.layer_id, rows, rows_per_group,
+                            ",".join(why))
                 self._fs_fallback_logged = True
             return None
         logits = torch.empty((rows, max_model_len), dtype=torch.float32, device=q.device)
@@ -1129,7 +1130,8 @@ class QSAIndexer(MultiPlatformOp):
             math.sqrt(q.shape[-1]), self.block_topk,
         )
         if not getattr(self, "_fs_logged", False):
-            logger.info("QSA4_FS_ACTIVE layer=%s rows=%s max_model_len=%s", self.layer_id, rows, max_model_len)
+            logger.info("QSA4_FS_ACTIVE layer=%s rows=%s max_model_len=%s positions=%s", self.layer_id, rows,
+                        max_model_len, tuple(fs_args["positions"].shape))
             self._fs_logged = True
         return logits
 

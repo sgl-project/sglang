@@ -655,36 +655,55 @@ def warm(device_index: int, ctas: int = C_DEFAULT, tpc: int = TPC_DEFAULT):
         _compiled(device_index, int(ctas), True, nax, False, int(tpc), False)
 
 
-def applies(qk, positions, cos_sin_cache, axis_map, cache_loc, key_state_buffer, rope_position_buffer,
+def _checks(qk, positions, cos_sin_cache, axis_map, cache_loc, key_state_buffer, rope_position_buffer,
             group_locs, write_locs, compressed_k_buffer, k_cache, page_table, context_lens, logits,
-            rotary_dim, num_q_heads, compress_ratio, is_neox_style, min_scored_len) -> bool:
-    """Layouts the kernel addresses directly (logits None: checked by the caller's allocation)."""
+            rotary_dim, num_q_heads, compress_ratio, is_neox_style, min_scored_len):
     n = qk.shape[0]
     if positions.dim() == 1:
         positions = positions.unsqueeze(0)
     return (
-        qk.dtype == torch.bfloat16 and qk.dim() == 2 and qk.shape[1] >= (num_q_heads + 1) * D and qk.stride(1) == 1
-        and num_q_heads == 4 and compress_ratio == RATIO and rotary_dim == RD and is_neox_style
-        and 0 < n <= 32 and n % 4 == 0
-        and positions.dtype == torch.int64 and positions.dim() == 2 and positions.shape[0] in (1, 3)
-        and positions.stride(1) == 1
-        and cos_sin_cache.dtype == torch.float32 and cos_sin_cache.is_contiguous() and cos_sin_cache.shape[1] == RD
-        and axis_map.dtype == torch.int32 and axis_map.numel() == RD // 2 and axis_map.is_contiguous()
-        and axis_map.data_ptr() % 16 == 0
-        and cache_loc.dtype == torch.int64 and cache_loc.numel() >= n and cache_loc.is_contiguous()
-        and key_state_buffer.dtype == torch.bfloat16 and key_state_buffer.is_contiguous()
-        and key_state_buffer.shape[-1] == D and compressed_k_buffer.shape[-1] == D
-        and rope_position_buffer.dtype == torch.int64 and rope_position_buffer.is_contiguous()
-        and group_locs.dtype == torch.int32 and group_locs.is_contiguous() and group_locs.shape == (n, RATIO)
-        and write_locs.dtype == torch.int32 and write_locs.is_contiguous() and write_locs.shape == (n,)
-        and compressed_k_buffer.dtype == torch.float8_e4m3fn and compressed_k_buffer.is_contiguous()
-        and k_cache.dtype == torch.float8_e4m3fn and k_cache.data_ptr() == compressed_k_buffer.data_ptr()
-        and k_cache.stride(0) == 16 * D and k_cache.stride(1) == D and k_cache.shape[1] == 16
-        and page_table.dtype == torch.int32 and page_table.stride(1) == 1 and page_table.shape[0] >= n
-        and context_lens.dtype == torch.int32 and context_lens.is_contiguous() and context_lens.numel() >= n
-        and (logits is None or (logits.dtype == torch.float32 and logits.stride(1) == 1 and logits.shape[0] >= n))
-        and int(min_scored_len) >= 0
+        ("qk", qk.dtype == torch.bfloat16 and qk.dim() == 2 and qk.shape[1] >= (num_q_heads + 1) * D
+         and qk.stride(1) == 1),
+        ("model", num_q_heads == 4 and compress_ratio == RATIO and rotary_dim == RD and bool(is_neox_style)),
+        ("rows", 0 < n <= 32 and n % 4 == 0),
+        ("positions", positions.dtype == torch.int64 and positions.dim() == 2 and positions.shape[0] in (1, 3)
+         and positions.stride(1) == 1),
+        ("cos_sin", cos_sin_cache.dtype == torch.float32 and cos_sin_cache.is_contiguous()
+         and cos_sin_cache.shape[1] == RD),
+        ("axis_map", axis_map.dtype == torch.int32 and axis_map.numel() == RD // 2 and axis_map.is_contiguous()
+         and axis_map.data_ptr() % 16 == 0),
+        ("cache_loc", cache_loc.dtype == torch.int64 and cache_loc.numel() >= n and cache_loc.is_contiguous()),
+        ("ring", key_state_buffer.dtype == torch.bfloat16 and key_state_buffer.is_contiguous()
+         and key_state_buffer.shape[-1] == D),
+        ("rope_buf", rope_position_buffer.dtype == torch.int64 and rope_position_buffer.is_contiguous()),
+        ("group_locs", group_locs.dtype == torch.int32 and group_locs.is_contiguous()
+         and tuple(group_locs.shape) == (n, RATIO)),
+        ("write_locs", write_locs.dtype == torch.int32 and write_locs.is_contiguous()
+         and tuple(write_locs.shape) == (n,)),
+        ("compressed", compressed_k_buffer.dtype == torch.float8_e4m3fn and compressed_k_buffer.is_contiguous()
+         and compressed_k_buffer.shape[-1] == D),
+        ("k_cache", k_cache.dtype == torch.float8_e4m3fn and k_cache.data_ptr() == compressed_k_buffer.data_ptr()
+         and k_cache.stride(0) == 16 * D and k_cache.stride(1) == D and k_cache.shape[1] == 16),
+        ("page_table", page_table.dtype == torch.int32 and page_table.stride(1) == 1 and page_table.shape[0] >= n),
+        ("context_lens", context_lens.dtype == torch.int32 and context_lens.is_contiguous()
+         and context_lens.numel() >= n),
+        ("logits", logits is None or (logits.dtype == torch.float32 and logits.stride(1) == 1
+                                      and logits.shape[0] >= n)),
+        ("min_scored_len", int(min_scored_len) >= 0),
     )
+
+
+def applies(*args) -> bool:
+    """Layouts the kernel addresses directly (logits None: checked by the caller's allocation). Same arguments as
+    _checks: qk, positions, cos_sin_cache, axis_map, cache_loc, key_state_buffer, rope_position_buffer, group_locs,
+    write_locs, compressed_k_buffer, k_cache, page_table, context_lens, logits, rotary_dim, num_q_heads,
+    compress_ratio, is_neox_style, min_scored_len."""
+    return all(ok for _, ok in _checks(*args))
+
+
+def reasons(*args):
+    """Names of the failed applies() checks (for the caller's fallback log)."""
+    return [name for name, ok in _checks(*args) if not ok]
 
 
 def fold_score(qk, positions, cos_sin_cache, axis_map, q_weight, cache_loc, key_state_buffer,
