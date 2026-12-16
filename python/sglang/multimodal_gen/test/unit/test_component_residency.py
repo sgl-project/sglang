@@ -946,6 +946,36 @@ def test_failed_on_device_cast_is_not_taken_for_ready(monkeypatch, in_between):
         assert torch.equal(tensor, expected[name]), name
 
 
+def test_failed_cast_of_a_module_keeping_a_host_buffer_is_marked(monkeypatch):
+    """A module on the device may keep a buffer on the host on purpose; its cast does not
+    look for host tensors to point back, so a failure after that buffer moved must still
+    leave the module marked, not ready, and loaded whole by the next use."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    failing = _OutOfMemoryOnFirstMove()
+    failing.failures_left = 0
+    module = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Module(), failing)
+    module.to(device)
+    failing.failures_left = 1
+    module[1].register_buffer("freqs", torch.ones(4))
+    use = ComponentUse("TextEncodingStage", "text_encoder", target_dtype=torch.bfloat16)
+    strategy = ResidentStrategy()
+
+    with pytest.raises(torch.OutOfMemoryError):
+        strategy.prepare_for_use(module, use, ResidencyState())
+
+    assert residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
+    assert not residency_strategies._module_ready_on_local_device(
+        module, dtype=torch.bfloat16
+    )
+    strategy.prepare_for_use(module, use, ResidencyState())
+    _assert_whole_module_on(module, device)
+    assert {
+        tensor.dtype for tensor in chain(module.parameters(), module.buffers())
+    } == {torch.bfloat16}
+    assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
+
+
 @pytest.mark.skipif(
     torch.accelerator.current_accelerator() is None, reason="requires an accelerator"
 )
