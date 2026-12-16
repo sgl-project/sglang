@@ -541,6 +541,24 @@ mod tests {
         }
     }
 
+    /// The whitespace retry decodes inside the strict decode's reservation, so
+    /// a wrapped payload is charged once (Python: `test_wrapped_base64_is_charged_once`).
+    #[test]
+    fn wrapped_base64_is_charged_once() {
+        let raw: Vec<u8> = (0..=255u8).cycle().take(1000).collect();
+        let wrapped: String = (base64::engine::general_purpose::STANDARD.encode(&raw))
+            .as_bytes()
+            .chunks(76)
+            .map(|line| std::str::from_utf8(line).unwrap().to_owned() + "\n")
+            .collect();
+        // One reservation (1,015 bytes: the estimate counts the line breaks)
+        // fits; a second one would not.
+        let budget = ByteBudget::new(1500);
+        let src = format!("data:image/png;base64,{wrapped}");
+        assert_eq!(fetch_bytes_budgeted(&src, &budget).unwrap(), raw);
+        assert_eq!(budget.remaining(), 500);
+    }
+
     #[test]
     fn missing_file_fails() {
         assert!(fetch_bytes("file:///definitely/not/here.jpg").is_err());
