@@ -1,21 +1,12 @@
-"""Unit tests for token embedding override support.
-
-Covers:
-- PositionalEmbeds dataclass (embed_types.py)
-- convert_embeds_to_tensors (utils.py)
-- TokenizerManager._resolve_embed_overrides (tokenizer_manager.py)
-- positional_embed_overrides on GenerateReqInput/EmbeddingReqInput (io_struct.py)
-- Score mixin override resolution (tokenizer_manager_score_mixin.py)
-"""
+"""Unit tests for token embedding overrides and score input assembly."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
 from sglang.srt.constants import MIS_DELIMITER_TOKEN_ID
-from sglang.srt.managers.embed_types import (
-    PositionalEmbeds,
-)
+from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.managers.tokenizer_manager_score_mixin import (
@@ -36,29 +27,6 @@ def _vec(val: float = 1.0) -> torch.Tensor:
     return torch.full((HIDDEN_DIM,), val, dtype=torch.float32)
 
 
-# ========================================================================
-# PositionalEmbeds
-# ========================================================================
-
-
-class TestPositionalEmbeds(CustomTestCase):
-    def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-
-
-# ========================================================================
-# validate_positional_embed_overrides
-# ========================================================================
-
-
-# ========================================================================
-# TokenizerManager._resolve_embed_overrides
-# ========================================================================
-
-
 class TestResolveEmbedOverrides(CustomTestCase):
     def setUp(self):
         # The code under test reads its config from the bags.
@@ -76,16 +44,6 @@ class TestResolveEmbedOverrides(CustomTestCase):
         self.assertIsInstance(pe, PositionalEmbeds)
         self.assertEqual(pe.positions, [1, 3])
         self.assertEqual(pe.embeds.shape, (2, HIDDEN_DIM))
-
-
-# ========================================================================
-# io_struct: positional_embed_overrides on GenerateReqInput
-# ========================================================================
-
-
-# ========================================================================
-# io_struct: embed override fields on EmbeddingReqInput
-# ========================================================================
 
 
 class TestEmbeddingReqInputEmbedOverride(CustomTestCase):
@@ -135,6 +93,7 @@ class _FakeMixin(TokenizerManagerScoreMixin):
         self.server_args = _FakeServerArgs(enable_mis)
         self.tokenizer = None
         self.is_generation = True
+        self.model_config = SimpleNamespace(token_id_vocab_size=128)
 
 
 class TestResolveOverridesForSequence(CustomTestCase):
