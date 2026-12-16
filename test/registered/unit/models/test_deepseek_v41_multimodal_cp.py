@@ -210,6 +210,7 @@ class TestDSV41MultimodalCP(CustomTestCase):
                     batch.mm_inputs = [None, MultimodalInputs(mm_items=[])]
                     model = _PreparedModel(
                         vision=object(),
+                        dsv41_multimodal_enabled=True,
                         config=NS(image_token_id=IMAGE_ID),
                         get_input_embeddings=Mock(
                             side_effect=AssertionError(
@@ -267,6 +268,7 @@ class TestDSV41MultimodalCP(CustomTestCase):
                 ids = torch.tensor([4, 5, 6])
                 model = NS(
                     vision=object(),
+                    dsv41_multimodal_enabled=True,
                     config=NS(image_token_id=IMAGE_ID),
                     _prepare_mm_embeddings=Mock(),
                 )
@@ -278,12 +280,33 @@ class TestDSV41MultimodalCP(CustomTestCase):
                 self.assertIsNone(embeds)
                 model._prepare_mm_embeddings.assert_not_called()
 
+    def test_downstream_pp_stage_normalizes_image_ids_without_vision(self):
+        ids = torch.tensor([7, MM_PAD_SHIFT_VALUE + 11, 8])
+        model = NS(
+            vision=None,
+            dsv41_multimodal_enabled=True,
+            config=NS(image_token_id=IMAGE_ID),
+        )
+        batch = NS(
+            forward_mode=ForwardMode.EXTEND,
+            mm_inputs=[MultimodalInputs(mm_items=[])],
+        )
+
+        model_ids, embeds = DeepseekV4ForCausalLM.prepare_language_model_inputs(
+            model, ids, batch
+        )
+
+        torch.testing.assert_close(model_ids, torch.tensor([7, IMAGE_ID, 8]))
+        self.assertEqual(ids[1].item(), MM_PAD_SHIFT_VALUE + 11)
+        self.assertIsNone(embeds)
+
     def test_decode_idle_and_verify_preserve_vocab_ids(self):
         for mode in (ForwardMode.DECODE, ForwardMode.IDLE, ForwardMode.TARGET_VERIFY):
             with self.subTest(mode=mode):
                 ids = torch.tensor([4, IMAGE_ID, 6])
                 model = NS(
                     vision=object(),
+                    dsv41_multimodal_enabled=True,
                     config=NS(image_token_id=IMAGE_ID),
                     _prepare_mm_embeddings=Mock(),
                 )
@@ -325,6 +348,7 @@ class TestDSV41MultimodalInputs(CustomTestCase):
         self.embeds = torch.arange(15, dtype=torch.float32).reshape(5, 3)
         self.model = _PreparedModel(
             vision=object(),
+            dsv41_multimodal_enabled=True,
             config=NS(image_token_id=129264),
             _prepare_mm_embeddings=Mock(return_value=self.embeds),
         )

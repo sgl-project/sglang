@@ -86,6 +86,12 @@ def should_run_flashinfer_autotune(
     mr = model_runner
     if mr.device != "cuda":
         return False
+    if (
+        get_parallel().pp_size > 1
+        and getattr(mr.model_config.hf_config, "model_type", None) == "deepseek_v41"
+    ):
+        # The standalone dummy does not carry the upstream stage's model state.
+        return False
     if get_parallel().enable_kv_cache_sharding:
         # The generic dummy uses decode-shaped metadata and physical page zero.
         # Sharded P pools only implement logical-page extend; warm them through

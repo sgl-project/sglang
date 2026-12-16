@@ -156,6 +156,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
+    get_req_to_token_pool,
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
@@ -4283,8 +4284,9 @@ class DeepseekV4Model(nn.Module):
         input_ids_global: torch.Tensor,
         capture_dspark: bool,
         dspark_aux_hidden_states: Optional[AuxHiddenStatePacker],
+        prev_pre: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[LateLayerTail]]:
-        assert self.pp_group.world_size == 1, "pre-mix hand-off across PP is not wired"
+        assert self.pp_group.world_size == 1 or self.config.model_type == "deepseek_v41"
         hash_ids = None
         cp_extend = (
             is_cp_active(forward_batch) and forward_batch.forward_mode.is_extend()
@@ -4362,7 +4364,7 @@ class DeepseekV4Model(nn.Module):
         # its producer update explicitly before these readers below.
         # mHC assumes full token rows per rank; LayerNorm SP needs its own path.
         assert not get_forward().sp_active
-        state = mhc.HcState(hidden_states)
+        state = mhc.HcState(hidden_states, prev_pre)
         fused_step = _is_hip and _hip.fused_boundary_this_step(forward_batch)
         if _is_cuda:
             residual_batch.start(forward_batch)
@@ -4721,6 +4723,167 @@ class DeepseekV4Model(nn.Module):
                 for child in forward_batch.tbo_children:
                     residual_batch.clear(child)
 
+    def _pp_source_page_ids(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        req_to_token = get_req_to_token_pool().req_to_token
+        page_size = get_token_to_kv_pool().page_size
+        # The receiving stage already has earlier pages. Include the page
+        # containing the prefix boundary when the current chunk extends it.
+        pages = [
+            req_to_token[
+                request,
+                torch.arange(
+                    int(prefix) // page_size * page_size,
+                    int(length),
+                    page_size,
+                    device=req_to_token.device,
+                ),
+            ]
+            // page_size
+            for request, prefix, length in zip(
+                forward_batch.req_pool_indices.unbind(),
+                forward_batch.extend_prefix_lens_cpu,
+                forward_batch.seq_lens_cpu,
+            )
+            if int(length) > int(prefix)
+        ]
+        if not pages:
+            return torch.empty(0, dtype=torch.int64, device=req_to_token.device)
+        return torch.cat(pages).to(torch.int64)
+
+    def _export_pp_state(
+        self,
+        tensors: dict,
+        forward_batch: ForwardBatch,
+        incoming: Optional[PPProxyTensors] = None,
+    ) -> None:
+        from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
+            _SparsePrefillTable,
+        )
+
+        pool = get_token_to_kv_pool()
+        metadata = get_attn_backend().forward_metadata
+        received = incoming.tensors if incoming is not None else {}
+        page_ids = None
+        for ratio in (1, 2):
+            next_layer = next(
+                (
+                    layer
+                    for layer in range(self.end_layer, self.config.num_hidden_layers)
+                    if self.config.compress_ratios[layer] == ratio
+                ),
+                None,
+            )
+            if next_layer is None:
+                continue
+            if next_layer not in self.config.kv_source_layer_ids:
+                source = max(
+                    layer
+                    for layer in self.config.kv_source_layer_ids
+                    if layer < next_layer
+                    and self.config.compress_ratios[layer] == ratio
+                )
+                prefix = f"pp_source_{source}_"
+                if source in pool.sources_by_ratio.get(ratio, ()):
+                    if page_ids is None:
+                        page_ids = self._pp_source_page_ids(forward_batch)
+                    for name, (buf, pages) in pool.pp_source_page_views(
+                        source, page_ids
+                    ).items():
+                        tensors[prefix + name] = buf.index_select(0, pages)
+                else:
+                    # A stage with no layers of this ratio has no local mirror.
+                    # Relay the payload in logical page order to the next stage.
+                    tensors.update(
+                        (name, value)
+                        for name, value in received.items()
+                        if name.startswith(prefix)
+                    )
+            if next_layer not in self.config.index_source_layer_ids:
+                key = f"pp_raw_indices_{ratio}"
+                raw = (
+                    metadata.core_metadata.sparse_raw_indices(ratio)
+                    if ratio in pool.sources_by_ratio
+                    else received.get(key)
+                )
+                if raw is not None:
+                    tensors[key] = raw
+        candidate = metadata.candidate_metadata
+        if candidate is None:
+            tensors.update(
+                (name, value)
+                for name, value in received.items()
+                if name.startswith("pp_candidate_")
+            )
+        else:
+            if isinstance(candidate, _SparsePrefillTable):
+                torch.cuda.current_stream().wait_event(candidate.ready)
+                for name in ("compress_lens", "request_ids", "valid_lens"):
+                    tensors[f"pp_candidate_{name}"] = getattr(candidate, name)
+                # The PP host metadata also carries non-tensor values such as a dtype.
+                tensors["pp_candidate_dtype"] = candidate.q_dtype
+            tensors["pp_candidate_blocks"] = candidate.blocks
+
+    def _install_pp_state(
+        self, proxy: PPProxyTensors, forward_batch: ForwardBatch
+    ) -> None:
+        from sglang.srt.layers.attention.dsv4.metadata import expand_index_page_table
+        from sglang.srt.layers.attention.dsv4.v41_indexer.dense_blocks import BlockIds
+        from sglang.srt.layers.attention.dsv4.v41_indexer.sparse_table import (
+            _build_prefill_table,
+        )
+
+        tensors = proxy.tensors
+        pool = get_token_to_kv_pool()
+        page_ids = None
+        for ratio in (1, 2):
+            for source in pool.sources_by_ratio.get(ratio, ()):
+                if f"pp_source_{source}_kv" not in tensors:
+                    continue
+                if page_ids is None:
+                    page_ids = self._pp_source_page_ids(forward_batch)
+                for name, (buf, pages) in pool.pp_source_page_views(
+                    source, page_ids
+                ).items():
+                    buf.index_copy_(0, pages, tensors[f"pp_source_{source}_{name}"])
+
+        metadata = get_attn_backend().forward_metadata
+        core = metadata.core_metadata
+        for ratio in (1, 2):
+            raw = tensors.get(f"pp_raw_indices_{ratio}")
+            if raw is None or ratio not in pool.sources_by_ratio:
+                continue
+            slots_per_page = pool.page_size // ratio
+            logical = raw.clamp_min(0).to(torch.int64)
+            pages = core.page_table.gather(1, logical // slots_per_page)
+            physical = pages * slots_per_page + logical % slots_per_page
+            core.sparse_raw_indices(ratio).copy_(raw)
+            core.sparse_page_indices(ratio).copy_(physical.masked_fill(raw < 0, -1))
+        blocks = tensors.get("pp_candidate_blocks")
+        if blocks is None:
+            return
+        rows_per_request = list(forward_batch.extend_seq_lens_cpu)
+        if "pp_candidate_dtype" not in tensors:
+            metadata.candidate_metadata = BlockIds(blocks, rows_per_request)
+            return
+        if 1 not in pool.index_pools:
+            return
+        index_page_size = pool.index_pools[1].page_size
+        metadata.candidate_metadata = _build_prefill_table(
+            blocks=blocks,
+            compress_lens=tensors["pp_candidate_compress_lens"],
+            page_table=expand_index_page_table(
+                core.page_table,
+                full_page_size=pool.page_size,
+                compress_ratio=1,
+                index_page_size=index_page_size,
+            ),
+            page_size=index_page_size,
+            request_ids=tensors["pp_candidate_request_ids"],
+            rows_per_request=rows_per_request,
+            q_dtype=tensors["pp_candidate_dtype"],
+            valid_lens=tensors["pp_candidate_valid_lens"],
+        )
+
     @torch.no_grad()
     def forward(
         self,
@@ -4794,6 +4957,12 @@ class DeepseekV4Model(nn.Module):
         )
 
         attn_backend = get_attn_backend()
+        if (
+            pp_proxy_tensors is not None
+            and self.config.model_type == "deepseek_v41"
+            and forward_batch.forward_mode.is_extend()
+        ):
+            self._install_pp_state(pp_proxy_tensors, forward_batch)
         if _is_npu and forward_batch.attn_cp_metadata is not None:
             attn_backend.prepare_dsv4_cp_metadata(forward_batch)
             local_positions = getattr(forward_batch, "dsv4_cp_local_positions", None)
@@ -4839,6 +5008,12 @@ class DeepseekV4Model(nn.Module):
                 input_ids_global,
                 capture_dspark,
                 dspark_aux_hidden_states,
+                (
+                    pp_proxy_tensors["prev_pre"]
+                    if pp_proxy_tensors is not None
+                    and self.config.model_type == "deepseek_v41"
+                    else None
+                ),
             )
         elif run_tbo:
             # Two-batch-overlap prefill (EP / mori). Cross-layer mHC fusion is
@@ -4914,7 +5089,13 @@ class DeepseekV4Model(nn.Module):
 
         if not self.pp_group.is_last_rank:
             # Flatten 3D mHC tensor for PP IPC.
-            return PPProxyTensors({"hidden_states": hidden_states.flatten(1)})
+            tensors = {"hidden_states": hidden_states.flatten(1)}
+            if self.config.model_type == "deepseek_v41":
+                if last_pre is not None:
+                    tensors["prev_pre"] = last_pre
+                if forward_batch.forward_mode.is_extend():
+                    self._export_pp_state(tensors, forward_batch, pp_proxy_tensors)
+            return PPProxyTensors(tensors)
 
         pre_hc_head = hidden_states.flatten(1)
 
@@ -5037,20 +5218,16 @@ class DeepseekV4ForCausalLM(
         self.use_npu_arch35_mxfp8_wo_a = use_npu_arch35_mxfp8_wo_a(quant_config)
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
-        self.vision = None
-        if (
+        self.pp_group = get_parallel().pp_group
+        self.dsv41_multimodal_enabled = (
             config.model_type == "deepseek_v41"
             and config.vision_n_layers > 0
             and not getattr(config, "language_model_only", False)
-        ):
-            if (
-                get_parallel().pp_group.world_size != 1
-                or not _v41_vision_a2a_supported()
-            ):
-                raise ValueError(
-                    "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
-                    "MoE A2A requires CUDA MegaMoE"
-                )
+        )
+        self.vision = None
+        if self.dsv41_multimodal_enabled and self.pp_group.is_first_rank:
+            if not _v41_vision_a2a_supported():
+                raise ValueError("V4.1 vision with MoE A2A requires CUDA MegaMoE")
 
             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
             self.vision = ViT(args)
@@ -5061,7 +5238,6 @@ class DeepseekV4ForCausalLM(
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
-        self.pp_group = get_parallel().pp_group
         if self.pp_group.is_last_rank:
             if self.pp_group.world_size == 1 and config.tie_word_embeddings:
                 self.lm_head = self.model.embed_tokens
@@ -5302,7 +5478,8 @@ class DeepseekV4ForCausalLM(
             if input_embeds is not None:
                 raise ValueError("Cannot combine input_embeds and image inputs")
             input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
-        if getattr(self, "vision", None) is not None and not (
+        # Later PP stages have no vision tower but still route image tokens.
+        if self.dsv41_multimodal_enabled and not (
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
         ):
@@ -5722,7 +5899,7 @@ class DeepseekV4ForCausalLM(
                         ("vision.", "aligner.", "image_")
                     ):
                         skip_group = "vision"
-                    elif self.vision is None and name.endswith(
+                    elif not self.dsv41_multimodal_enabled and name.endswith(
                         ".gate.e_score_correction_bias_vl"
                     ):
                         skip_group = "gate.bias_vl"
