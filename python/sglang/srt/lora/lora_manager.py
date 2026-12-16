@@ -38,11 +38,11 @@ from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_module
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.mem_pool import LoRAMemoryPool
 from sglang.srt.lora.utils import (
-    _KNOWN_LORA_TARGET_MODULES,
     DSA_INDEXER_LORA_NAMES,
     EMBEDDING_NAMES,
     LoRAType,
     auto_detect_lora_target_modules,
+    get_known_lora_target_modules,
     get_target_module_name,
     is_routed_only_fused_moe,
     kv_b_lora_prefix_cache_error,
@@ -994,7 +994,9 @@ class LoRAManager:
                 # Otherwise, infer target_modules from adapter configs.
                 self.target_modules.update(adapter_target_modules)
 
-        unsupported_targets = self.target_modules - _KNOWN_LORA_TARGET_MODULES
+        unsupported_targets = self.target_modules - get_known_lora_target_modules(
+            self.base_model
+        )
         if unsupported_targets:
             raise ValueError(
                 f"Unsupported normalized LoRA targets: {sorted(unsupported_targets)}"

@@ -19,6 +19,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.token_dispatcher.base import CombineInput, DispatchOutput
 from sglang.srt.layers.moe.topk import TopKOutput
 from sglang.srt.layers.moe.utils import should_skip_mlp_all_reduce
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -1264,6 +1265,14 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
             self._quant_info = base_layer.quant_method.get_moe_quant_info(
                 base_layer, runner_backend
             )
+            if runner_backend.is_deep_gemm():
+                from sglang.srt.layers.moe.moe_runner.deep_gemm import (
+                    DeepGemmRunnerCore,
+                )
+
+                DeepGemmRunnerCore.check_lora_supported(
+                    base_layer.moe_runner_config, self._quant_info.w13_weight.dtype
+                )
 
     def reserve_lora_stage_slab(self, **kwargs) -> None:
         """MoeLoraRunner.reserve_stage_slab; other runners keep no stage slab."""
@@ -1354,6 +1363,26 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
 
         # run lora moe_runner
         return self._forward_with_lora(hidden_states, topk_output, lora_info, **kwargs)
+
+    def run_moe_core(self, dispatch_output: DispatchOutput) -> CombineInput:
+        """The expert computation between dispatch and combine, for models
+        that dispatch and combine themselves."""
+        if (
+            self._lora_runner_backend.is_lora()
+            or self.lora_backend.get_batch_info(LoRABatchLayout.TP_GLOBAL) is None
+        ):
+            # The lora_* backends patched the base layer's run_moe_core.
+            return self.base_layer.run_moe_core(dispatch_output=dispatch_output)
+        if (
+            self._lora_runner_backend.is_experimental_sgl_trtllm()
+            or self._lora_runner_backend.is_experimental_sgl_marlin()
+        ):
+            raise NotImplementedError(
+                "Experimental MoE LoRA engines run only through forward()"
+            )
+        return self._lora_runner.run(
+            dispatch_output, self._quant_info, lora_info=self._get_lora_info()
+        )
 
     def _run_moe_core_base_only(self, dispatch_output):
         batch_info = self.lora_backend.get_batch_info(LoRABatchLayout.TP_GLOBAL)

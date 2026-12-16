@@ -12,7 +12,10 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     PermuteMethodPool,
 )
-from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmRunnerCore
+from sglang.srt.layers.moe.moe_runner.deep_gemm import (
+    DeepGemmRunnerCore,
+    DeepGemmRunnerInput,
+)
 from sglang.srt.layers.moe.moe_runner.triton import TritonRunnerCore, TritonRunnerInput
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackendLike,
@@ -251,11 +254,11 @@ class MoeRunner:
         assert self.runner_core is not None
 
         def _maybe_build_lora_hooks(
-            _runner_input: DispatchOutput | TritonRunnerInput,
+            _runner_input: DispatchOutput | TritonRunnerInput | DeepGemmRunnerInput,
         ) -> Optional[LoRAHooks]:
             # Bail out before touching the runner input: LoRA is only wired up
-            # for the Triton runner, so every other backend (deep_gemm,
-            # triton_kernels, aiter, ascend, ...) gets here with LoRA disabled
+            # for the Triton, Marlin and DeepGEMM runners, so every other backend
+            # (triton_kernels, aiter, ascend, ...) gets here with LoRA disabled
             # and its runner input carries no topk_ids to read.
             if not self.lora_enabled or lora_info is None:
                 return None
@@ -268,6 +271,9 @@ class MoeRunner:
                     _runner_input.hidden_states,
                     _runner_input.topk_output.topk_ids,
                 )
+            elif isinstance(_runner_input, DeepGemmRunnerInput):
+                hidden_states = running_state["lora_hidden_states"]
+                topk_ids = running_state["topk_ids"]
             else:
                 assert isinstance(_runner_input, TritonRunnerInput), type(_runner_input)
                 hidden_states = _runner_input.hidden_states
@@ -297,6 +303,9 @@ class MoeRunner:
             running_state["down_gemm_overlap_args"] = self.down_gemm_overlap_args
         if self.meta_overlap_args is not None:
             running_state["meta_overlap_args"] = self.meta_overlap_args
+        if self.lora_enabled and lora_info is not None:
+            # DeepGEMM consumes quantized rows; its LoRA hooks read the BF16 tokens.
+            running_state["lora_hidden_states"] = dispatch_output.hidden_states
 
         runner_input = self.pre_permute_func(
             dispatch_output, quant_info, self.config, running_state

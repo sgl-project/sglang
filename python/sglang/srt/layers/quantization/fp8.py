@@ -149,7 +149,9 @@ from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.moe_runner.aiter import AiterMoeQuantInfo
+    from sglang.srt.layers.moe.moe_runner.base import MoeQuantInfo
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
+    from sglang.srt.layers.moe.utils import MoeRunnerBackendLike
     from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config
     from sglang.srt.model_loader.auto_loader import WeightsMapper
 
@@ -3689,6 +3691,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         ):
             return RoutingMethodType.DeepSeekV3
         return requested_method
+
+    def get_moe_quant_info(
+        self, layer: torch.nn.Module, runner_backend: MoeRunnerBackendLike
+    ) -> MoeQuantInfo:
+        if runner_backend.is_deep_gemm():
+            return self.get_deep_gemm_quant_info(layer)
+        return super().get_moe_quant_info(layer, runner_backend)
 
     def get_triton_quant_info(self, layer: torch.nn.Module) -> TritonMoeQuantInfo:
         use_rocm_mxfp8 = self.use_mxfp8 and _is_hip and _is_gfx95_supported

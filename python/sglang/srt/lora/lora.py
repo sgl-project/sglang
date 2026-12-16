@@ -89,6 +89,12 @@ class LoRAAdapter(nn.Module):
             "_moe_is_gated_by_layer",
             self._build_moe_gated_map(base_model) if base_model is not None else {},
         )
+        # mem_pool imports this module.
+        from sglang.srt.lora.mem_pool import local_expert_range
+
+        self._local_expert_range = (
+            local_expert_range(base_model) if base_model is not None else None
+        )
 
         self.layers: List[LoRALayer] = nn.ModuleList(
             [
@@ -194,7 +200,9 @@ class LoRAAdapter(nn.Module):
 
         layer_id = get_layer_id(name)
         if layer_id is not None:
-            self.layers[layer_id].weights[name] = self._stage_weight(loaded_weight)
+            self.layers[layer_id].weights[name] = self._stage_weight(
+                self._keep_local_experts(name, loaded_weight)
+            )
         elif "embed_tokens" in name or "lm_head" in name:
             # Check if this module is declared in target_modules before loading.
             # When normalized_target_modules is {"all"} (e.g. target_modules was
@@ -218,6 +226,21 @@ class LoRAAdapter(nn.Module):
                 f"but the loaded weight '{name}' has shape {loaded_weight.shape[0]} in first dimension"
             )
 
+    def _keep_local_experts(self, name: str, weight: torch.Tensor) -> torch.Tensor:
+        """A routed expert stack [num_experts, ...] cut to this EP rank's experts,
+        copied so the full stack is not retained."""
+        if (
+            self._local_expert_range is None
+            or weight.dim() != 3
+            or not _ROUTED_EXPERT_PATTERN.search(name)
+        ):
+            return weight
+        first, end, num_experts = self._local_expert_range
+        # Shared-outer factors are [1, ...], shared by every expert.
+        if weight.shape[0] != num_experts:
+            return weight
+        return weight[first:end].clone()
+
     def _normalize_weights(self):
         # qkv / qkvr / MLA qkv_a / dense gate_up stay per member: the memory pool writes each
         # member into its slot of the fused buffer (LORA_FUSED_MEMBERS).
@@ -230,8 +253,17 @@ class LoRAAdapter(nn.Module):
             self._normalize_in_proj_qkvz(layer.weights)
             # Stack in_proj_b + in_proj_a → in_proj_ba for GDN layers
             self._normalize_in_proj_ba(layer.weights)
+            self._normalize_packed_wqkv(layer.weights)
             weight_names = list(layer.weights.keys())
             self.normalize_gate_up_proj(weight_names, layer.weights)
+
+    @staticmethod
+    def _normalize_packed_wqkv(weights: Dict[str, torch.Tensor]):
+        """Ergo trains its packed [q|k|v] projection with one lora_A; the QKV
+        kernel reads one A block per q/k/v slice."""
+        for name, weight in weights.items():
+            if ".wqkv.lora_A." in name:
+                weights[name] = weight.repeat(3, 1)
 
     def _normalize_shared_expert_moe(self, weights: Dict[str, torch.Tensor]):
         """Reshape flat Inkling shared-sink factors to shared-outer 3D form."""
@@ -441,7 +473,10 @@ class LoRAAdapter(nn.Module):
     ):
         """Stack routed- and shared-expert gate/up factors; dense gate/up load per member."""
         for weight_name in weight_names:
-            if not _MOE_EXPERT_PATTERN.search(weight_name):
+            # An earlier gate_proj may have consumed its placeholder up_proj.
+            if weight_name not in weights or not _MOE_EXPERT_PATTERN.search(
+                weight_name
+            ):
                 continue
             if "gate_proj" in weight_name:
                 up_name = weight_name.replace("gate_proj", "up_proj")
@@ -476,6 +511,14 @@ class LoRAAdapter(nn.Module):
                     repeat_dims[ndim - 2] = 2
                     weights[gate_up_name] = weights[gate_up_name].repeat(*repeat_dims)
                 # else: no-op as LoRA B weight is already stacked.
+            elif ".up_proj." in weight_name and self._is_non_gated_moe_weight(
+                weight_name
+            ):
+                # A non-gated expert's only up projection (Ergo) fills the
+                # gate_up_proj_moe buffer, as a lone gate_proj does above.
+                weights[weight_name.replace(".up_proj.", ".gate_up_proj.")] = (
+                    weights.pop(weight_name)
+                )
         # Orphan up_proj weights (no matching gate_proj) are kept as-is.
         # Models with non-gated MLP/shared-experts declare up_proj in
         # supported_lora_modules so they get their own buffer and wrapping.

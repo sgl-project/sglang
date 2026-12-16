@@ -382,6 +382,8 @@ ROW_PARALLELISM_LINEAR_LORA_NAMES = [
     "down_proj_shared_moe",
     "wo_ud",
     "wo_b",
+    "wo",
+    "shared_down_proj",
 ]
 DSA_INDEXER_LORA_NAMES = frozenset(
     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
@@ -419,6 +421,8 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
         "wq_b",
         "wo_a",
         "wo_b",
+        "wqkv",
+        "wo",
     }
 )
 
@@ -460,6 +464,16 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
     | DSA_INDEXER_LORA_NAMES
     | PRESERVED_LORA_TARGET_NAMES
 )
+
+
+def get_known_lora_target_modules(
+    base_model: Optional[torch.nn.Module],
+) -> frozenset:
+    """Shared known targets plus ``base_model``'s own; a leaf name such as ``wqkv``
+    packs differently across models, so only the model LoRA implements declares it."""
+    if base_model is not None and hasattr(base_model, "model_lora_target_modules"):
+        return _KNOWN_LORA_TARGET_MODULES | base_model.model_lora_target_modules
+    return _KNOWN_LORA_TARGET_MODULES
 
 
 def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
@@ -506,13 +520,14 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
                 raw_names.add(leaf_name)
 
     normalized = get_normalized_target_modules(raw_names, base_model=model)
-    result = normalized & _KNOWN_LORA_TARGET_MODULES
+    known = get_known_lora_target_modules(model)
+    result = normalized & known
 
     # Allow models to declare additional LoRA-compatible modules that
     # cannot be auto-discovered or need to bypass normalization
     # (e.g. Mamba in_proj, non-gated up_proj).
     if hasattr(model, "supported_lora_modules"):
-        result.update(set(model.supported_lora_modules) & _KNOWN_LORA_TARGET_MODULES)
+        result.update(set(model.supported_lora_modules) & known)
 
     return result
 

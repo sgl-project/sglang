@@ -141,6 +141,21 @@ def _moe_runner_keeps_global_expert_ids() -> bool:
         return False
 
 
+def local_expert_range(base_model: torch.nn.Module) -> Optional[Tuple[int, int, int]]:
+    """``(first, end, num_experts)`` of this rank's routed experts when the pool
+    keys expert LoRA by local id, else None."""
+    moe_ep_size, moe_ep_rank = _get_moe_ep_context()
+    num_experts = LoRAMemoryPool._get_num_experts(base_model)
+    if (
+        moe_ep_size == 1
+        or _moe_runner_keeps_global_expert_ids()
+        or num_experts % moe_ep_size != 0
+    ):
+        return None
+    num_local = num_experts // moe_ep_size
+    return moe_ep_rank * num_local, (moe_ep_rank + 1) * num_local, num_experts
+
+
 class LoRAMemoryPool:
     """Class for memory pool management of lora modules"""
 
@@ -198,12 +213,7 @@ class LoRAMemoryPool:
         # happen in practice) is also treated as globally-keyed so we don't
         # silently truncate experts.
         self.moe_ep_size, self.moe_ep_rank = _get_moe_ep_context()
-        num_experts_global = self._get_num_experts(base_model)
-        self.moe_use_local_expert_ids = (
-            self.moe_ep_size > 1
-            and not _moe_runner_keeps_global_expert_ids()
-            and num_experts_global % self.moe_ep_size == 0
-        )
+        self.moe_use_local_expert_ids = local_expert_range(base_model) is not None
 
         # Per-expert MoE weights are sharded by `moe_tp_size`, NOT the outer
         # `tp_size`: `moe_tp_size = tp_size // ep_size // moe_dp_size`, so under
@@ -490,13 +500,16 @@ class LoRAMemoryPool:
             total = weights.shape[0]
             if self.moe_use_local_expert_ids and localize:
                 start = self.moe_ep_rank * self._num_experts_local
-                count = max(0, min(self._num_experts_local, total - start))
+                # LoRAAdapter keeps only this rank's experts of a routed stack.
+                offset = 0 if total == self._num_experts_local else start
+                count = max(0, min(self._num_experts_local, total - offset))
             else:
-                start, count = 0, total
+                start = offset = 0
+                count = total
             for i in range(count):
                 yield (
                     i,
-                    weights[start + i],
+                    weights[offset + i],
                     append_cache_key_suffix(cache_keys, f"expert{start + i}"),
                 )
             return
@@ -590,7 +603,7 @@ class LoRAMemoryPool:
         buffer and produces a shape mismatch when the
         :meth:`QKVParallelLinearWithLoRA.slice_lora_b_weights` slice runs.
         """
-        if module_name != "qkv_proj":
+        if module_name not in ("qkv_proj", "wqkv"):
             return divide(total_output_dim, effective_tp_size)
 
         cfg = self.base_hf_config
@@ -1279,7 +1292,14 @@ class LoRAMemoryPool:
                         if buffer[target_module] is None:
                             buffer[target_module] = {}
                             cache_keys[target_module] = {}
-                        for expert_id, weight in enumerate(weights):
+                        first_expert = (
+                            self.moe_ep_rank * self._num_experts_local
+                            if self.moe_use_local_expert_ids
+                            and weights.shape[0] == self._num_experts_local
+                            else 0
+                        )
+                        for idx, weight in enumerate(weights):
+                            expert_id = first_expert + idx
                             buffer[target_module][expert_id] = weight
                             cache_keys[target_module][expert_id] = (
                                 append_cache_key_suffix(

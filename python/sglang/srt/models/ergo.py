@@ -49,11 +49,15 @@ from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
-from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
+from sglang.srt.layers.quantization.fp8_utils import (
+    mxfp8_group_quantize,
+    pack_mxfp8_weight_scale_for_deepgemm,
+)
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -63,6 +67,12 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
+
+# LoRA targets only Ergo's modules carry; other models' `wqkv` packs differently.
+_MODEL_LORA_TARGETS = ("wqkv", "wo", "shared_up_proj", "shared_down_proj")
+# The leading dense feed-forward has no LoRA path.
+_ROUTED_EXPERT_LORA_TARGETS = ("up_proj", "down_proj")
+_LORA_TARGET_MODULES = (*_MODEL_LORA_TARGETS, *_ROUTED_EXPERT_LORA_TARGETS)
 
 
 class ErgoModel(nn.Module):
@@ -98,6 +108,8 @@ class ErgoModel(nn.Module):
 
 
 class ErgoForCausalLM(nn.Module):
+    model_lora_target_modules = frozenset(_MODEL_LORA_TARGETS)
+
     def __init__(self, config: ErgoConfig, quant_config=None, prefix: str = "") -> None:
         super().__init__()
         self.config, self.model = config, ErgoModel(config, quant_config, prefix)
@@ -112,6 +124,48 @@ class ErgoForCausalLM(nn.Module):
         lp = self.logits_processor
         return lp(input_ids, h, self.output, forward_batch, aux_hidden_states=aux)
 
+    @staticmethod
+    def get_lora_target_module_name(name: str) -> str:
+        leaf_name = name.rpartition(".")[2]
+        if leaf_name not in _LORA_TARGET_MODULES:
+            raise ValueError(
+                f"Ergo LoRA supports the targets {list(_LORA_TARGET_MODULES)}, "
+                f"not {name!r}"
+            )
+        # The DeepGEMM runner's LoRA hooks read the Standard dispatcher's route map.
+        if leaf_name in _ROUTED_EXPERT_LORA_TARGETS and (
+            not get_moe_a2a_backend().is_none()
+        ):
+            raise NotImplementedError(
+                "Ergo routed-expert LoRA supports --moe-a2a-backend none only, "
+                f"not {get_moe_a2a_backend().value}"
+            )
+        return name
+
+    @staticmethod
+    def get_stacked_multiply(module_name: str) -> int:
+        # Non-gated experts: gate_up_proj_moe holds the up projection alone.
+        return 3 if module_name == "wqkv" else 1
+
+    def get_hidden_dim(self, module_name: str, layer_idx: int) -> tuple[int, int]:
+        """(input, output) sizes of a LoRA target, unsharded."""
+        config = self.config
+        attention_size = config.num_attention_heads * config.head_dim
+        if module_name == "wqkv":
+            kv_size = config.num_key_value_heads * config.head_dim
+            return config.hidden_size, attention_size + 2 * kv_size
+        if module_name == "wo":
+            return attention_size, config.hidden_size
+        if module_name == "shared_up_proj":
+            return config.hidden_size, config.shared_intermediate_size
+        if module_name == "shared_down_proj":
+            return config.shared_intermediate_size, config.hidden_size
+        if module_name == "gate_up_proj_moe":
+            return config.hidden_size, config.moe_intermediate_size
+        if module_name == "down_proj_moe":
+            return config.moe_intermediate_size, config.hidden_size
+        raise NotImplementedError(f"No Ergo LoRA target {module_name!r}")
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
         expected, loaded, local_ex = _checkpoint_weight_names(self), set(), {}
         p = get_parallel()
@@ -122,7 +176,7 @@ class ErgoForCausalLM(nn.Module):
             if name not in expected:
                 raise ValueError(f"Unexpected Ergo weight: {ckpt_name} (r={p.tp_rank})")
             mod_name, _, leaf = name.rpartition(".")
-            mod = self.get_submodule(mod_name)
+            mod = unwrap_lora_layer(self.get_submodule(mod_name))
             is_ex = isinstance(mod, ErgoMoEFeedForward)
             if is_ex and leaf in _expert_stack_params(mod):
                 seen = local_ex.setdefault(name, set())
@@ -140,7 +194,9 @@ class ErgoForCausalLM(nn.Module):
                 loaded.add(name)
         if not self._weights_loaded:
             for name, cov in local_ex.items():
-                mod_e = self.get_submodule(name.rpartition(".")[0]).experts
+                mod_e = unwrap_lora_layer(
+                    self.get_submodule(name.rpartition(".")[0]).experts
+                )
                 if len(cov) != (n_loc := mod_e.num_local_experts):
                     msg = f"Ergo {name}: {len(cov)}/{n_loc} (ep={p.moe_ep_rank})"
                     raise ValueError(msg)
@@ -201,6 +257,9 @@ class ErgoAttention(nn.Module):
         kw = {"bias": False, "parallel_group": "attn_tp"}
         wp, op = add_prefix("wqkv", prefix), add_prefix("wo", prefix)
         self.wqkv = _lin.QKVParallelLinear(h, hd, nh, nkv, prefix=wp, **kw)
+        # A LoRA wrapper replaces `wqkv` without its shard sizes.
+        self.q_size = self.wqkv.q_proj_shard_size
+        self.kv_size = self.wqkv.kv_proj_shard_size
         wo_kw = {"prefix": op, "use_dp_attention_reduce": True, **kw}
         self.wo = _lin.RowParallelLinear(nh * hd, h, **wo_kw)
         self.q_norm, self.k_norm = ErgoRMSNorm(hd, eps), ErgoRMSNorm(hd, eps)
@@ -220,8 +279,7 @@ class ErgoAttention(nn.Module):
         if hidden_states.shape[0] == 0:
             return hidden_states
         qkv, _ = self.wqkv(hidden_states)
-        qs, kvs = self.wqkv.q_proj_shard_size, self.wqkv.kv_proj_shard_size
-        q, k, v = qkv.split([qs, kvs, kvs], dim=-1)
+        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = self._norm_heads(q, self.q_norm), self._norm_heads(k, self.k_norm)
         if self.rotary_emb is not None:
             q, k = self.rotary_emb(positions, q, k)
@@ -653,11 +711,14 @@ def _rms_norm_rows_(rows: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Te
 
 def _checkpoint_weight_names(model: nn.Module) -> set[str]:
     sfx = _SHARED_EXPERT_WEIGHT_SUFFIXES
-    names = {
-        n.removesuffix(".weight") if n.endswith(sfx) else n
-        for n, _ in model.named_parameters()
-        if ".experts." not in n
-    }
+    names = set()
+    for n, _ in model.named_parameters():
+        if ".experts." in n:
+            continue
+        n = n.replace(".base_layer.", ".")
+        if n.endswith(sfx):
+            n = n.removesuffix(".weight")
+        names.add(n)
     for name, mod in model.named_modules():
         if isinstance(mod, ErgoMoEFeedForward):
             names |= {f"{name}.{leaf}" for leaf in _expert_stack_params(mod)}
@@ -665,7 +726,8 @@ def _checkpoint_weight_names(model: nn.Module) -> set[str]:
 
 
 def _expert_stack_params(mod: ErgoMoEFeedForward) -> dict[str, nn.Parameter]:
-    ex, qm = mod.experts, mod.experts.quant_method
+    ex = unwrap_lora_layer(mod.experts)
+    qm = getattr(ex, "quant_method", None)
     params = {"up_proj": ex.w13_weight, "down_proj": ex.w2_weight}
     online = mod.quantize_experts_on_load or isinstance(qm, Mxfp4OnlineMoEMethod)
     if not online and ex.w13_weight.element_size() == 1:
@@ -698,7 +760,7 @@ def _load_checkpoint_weight(mod: nn.Module, leaf: str, weight: torch.Tensor) -> 
     ):
         mod.weight_loader(mod.weight, weight)
     elif leaf in ("shared_up_proj", "shared_down_proj"):
-        lin = getattr(mod, leaf)
+        lin = unwrap_lora_layer(getattr(mod, leaf))
         lin.weight_loader(lin.weight, weight.t())
     elif leaf == "gate_kernel":
         mod.gate_kernel.data.copy_(weight.t().to(torch.bfloat16))
@@ -712,8 +774,9 @@ def _load_checkpoint_weight(mod: nn.Module, leaf: str, weight: torch.Tensor) -> 
 
 
 def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
-    ex = mod.experts
-    qm, param = ex.quant_method, _expert_stack_params(mod)[leaf_name]
+    ex = unwrap_lora_layer(mod.experts)
+    qm = getattr(ex, "quant_method", None)
+    param = _expert_stack_params(mod)[leaf_name]
     is_mxfp4_online = isinstance(qm, Mxfp4OnlineMoEMethod)
     bad_f = not (experts.is_floating_point() and param.dtype == torch.uint8)
     if is_mxfp4_online and bad_f:
@@ -741,7 +804,16 @@ def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
         loc = loc.to(param.device, ex.params_dtype).contiguous()
         qw, su8 = mxfp8_group_quantize(loc.view(-1, loc.shape[-1]))
         param.data[loc_sl].copy_(qw.view(loc.shape))
-        scale.data[loc_sl].copy_(su8.view(scale.data[loc_sl].shape))
+        local_scale = scale.data[loc_sl]
+        if local_scale.dtype == torch.uint8:
+            local_scale.copy_(su8.view(local_scale.shape))
+        else:
+            # process_weights_after_loading packed the scales for DeepGEMM, so a
+            # weight update packs its slab the same way, in place.
+            packed_scale = pack_mxfp8_weight_scale_for_deepgemm(
+                su8, n=su8.shape[0], k=loc.shape[-1]
+            )
+            local_scale.copy_(packed_scale.view(local_scale.shape))
     return range(lo, hi)
 
 

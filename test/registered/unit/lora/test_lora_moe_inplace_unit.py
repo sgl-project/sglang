@@ -72,6 +72,32 @@ class FusedMoEWithLoRAInplaceTest(CustomTestCase):
         layer = FusedMoEWithLoRA(base_layer, types.SimpleNamespace(name="triton"))
         self.assertIs(layer.runner, base_layer.runner)
 
+    def test_deep_gemm_rejects_unsupported_experts_at_construction(self):
+        """DeepGEMM MoE LoRA serves only non-gated FP8 experts (Ergo); any other
+        layer must fail when the wrapper is built, not on the first adapter batch."""
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+        from sglang.srt.lora.layers import FusedMoEWithLoRA
+
+        def deep_gemm_layer(**config):
+            base_layer = _make_base_layer()
+            for name, value in config.items():
+                setattr(base_layer.moe_runner_config, name, value)
+            base_layer.runner = types.SimpleNamespace(
+                runner_backend=MoeRunnerBackend.DEEP_GEMM
+            )
+            quant_info = types.SimpleNamespace(
+                w13_weight=torch.zeros(8, 32, 64, dtype=torch.float8_e4m3fn)
+            )
+            base_layer.quant_method.get_moe_quant_info.return_value = quant_info
+            return base_layer
+
+        with self.assertRaisesRegex(NotImplementedError, "non-gated ReLU2"):
+            FusedMoEWithLoRA(deep_gemm_layer(), types.SimpleNamespace(name="triton"))
+        FusedMoEWithLoRA(
+            deep_gemm_layer(activation="relu2", is_gated=False),
+            types.SimpleNamespace(name="triton"),
+        )
+
     def test_online_weight_updates_follow_the_provider_cache(self):
         from sglang.srt.layers.moe.utils import MoeRunnerBackend
         from sglang.srt.lora.layers import FusedMoEWithLoRA

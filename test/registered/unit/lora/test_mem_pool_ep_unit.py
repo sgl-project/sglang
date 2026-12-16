@@ -399,6 +399,33 @@ class TestIterLocalExpertWeightsTensor(unittest.TestCase):
             ["weights#expert2", "weights#expert3"],
         )
 
+    def test_presliced_stack_loads_like_the_full_stack(self):
+        """LoRAAdapter cuts a routed stack to this rank's experts at load; the
+        pool must place that slice exactly where it places the full stack."""
+        pool = _make_pool(
+            num_experts_global=4,
+            moe_ep_size=2,
+            moe_ep_rank=1,
+            moe_use_local_expert_ids=True,
+        )
+        full = torch.arange(4 * 2 * 3, dtype=torch.float32).reshape(4, 2, 3)
+
+        def load(weights):
+            return [
+                (lid, w.clone(), cache_key)
+                for lid, w, cache_key in pool._iter_local_expert_weights(
+                    weights, "weights"
+                )
+            ]
+
+        from_full, from_slice = load(full), load(full[2:4].clone())
+        self.assertEqual(
+            [(lid, key) for lid, _, key in from_slice],
+            [(lid, key) for lid, _, key in from_full],
+        )
+        for (_, w_slice, _), (_, w_full, _) in zip(from_slice, from_full):
+            self.assertTrue(torch.equal(w_slice, w_full))
+
 
 @mock.patch.dict(
     "sys.modules", {"sglang.srt.layers.moe.fused_moe_triton.layer": _FUSED_MOE_STUB}
