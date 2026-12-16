@@ -1802,6 +1802,14 @@ def _handle_ngram(server_args: ServerArgs) -> None:
 
     view = resolved_view(server_args)
     if (
+        "trtllm_mha" in attention_backends_of(view)
+        and cfg.speculative_eagle_topk > 1
+    ):
+        raise ValueError(
+            "trtllm_mha backend only supports linear target verification "
+            "(set --speculative-ngram-max-bfs-breadth 1 for NGRAM)."
+        )
+    if (
         cfg.speculative_eagle_topk > 1
         and view.page_size > 1
         and view.attention_backend != "flashinfer"

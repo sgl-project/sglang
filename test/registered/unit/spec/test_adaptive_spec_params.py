@@ -425,6 +425,8 @@ class TestAdaptiveSupportAndNgramArgs(CustomTestCase):
             page_size=1,
             attention_backend="triton",
             enable_lora=False,
+            cuda_graph_config=None,
+            dcp_size=1,
         )
         defaults.update(overrides)
         return SimpleNamespace(**defaults)
@@ -488,6 +490,50 @@ class TestAdaptiveSupportAndNgramArgs(CustomTestCase):
         )
         self.assertIn("two_batch_overlap", self._run_unsupported_check(sa_tbo))
 
+    def test_full_prefill_cuda_graph_and_dcp_are_unsupported(self):
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            CudaGraphConfig,
+            PhaseConfig,
+        )
+
+        full_prefill_cg = CudaGraphConfig(
+            prefill=PhaseConfig(backend=Backend.FULL),
+            decode=PhaseConfig(backend=Backend.FULL),
+        )
+        breakable_prefill_cg = CudaGraphConfig(
+            prefill=PhaseConfig(backend=Backend.BREAKABLE),
+            decode=PhaseConfig(backend=Backend.FULL),
+        )
+        disabled_prefill_cg = CudaGraphConfig(
+            prefill=PhaseConfig(backend=Backend.DISABLED),
+            decode=PhaseConfig(backend=Backend.FULL),
+        )
+
+        for algo in ("NGRAM", "EAGLE3"):
+            topk = 10 if algo == "NGRAM" else 1
+            sa_full = self._fake_server_args(
+                speculative_algorithm=algo,
+                speculative_eagle_topk=topk,
+                cuda_graph_config=full_prefill_cg,
+            )
+            self.assertIn("prefill.backend='full'", self._run_unsupported_check(sa_full))
+
+            for ok_cg in (breakable_prefill_cg, disabled_prefill_cg):
+                sa_ok = self._fake_server_args(
+                    speculative_algorithm=algo,
+                    speculative_eagle_topk=topk,
+                    cuda_graph_config=ok_cg,
+                )
+                self.assertIsNone(self._run_unsupported_check(sa_ok))
+
+            sa_dcp = self._fake_server_args(
+                speculative_algorithm=algo,
+                speculative_eagle_topk=topk,
+                dcp_size=2,
+            )
+            self.assertIn("dcp_size > 1", self._run_unsupported_check(sa_dcp))
+
     def _run_ngram_resolution(self, sa):
         from sglang.srt.arg_groups import speculative_hook
 
@@ -500,6 +546,11 @@ class TestAdaptiveSupportAndNgramArgs(CustomTestCase):
             patch.object(speculative_hook, "resolved_view", return_value=sa),
             patch.object(speculative_hook, "declare_resolution", side_effect=_fake_declare),
             patch.object(speculative_hook, "attn_dp_enabled_of", return_value=False),
+            patch.object(
+                speculative_hook,
+                "attention_backends_of",
+                return_value=[sa.attention_backend],
+            ),
             patch(
                 "sglang.srt.arg_groups.model_override_base.resolving_view",
                 return_value=sa,
@@ -594,6 +645,22 @@ class TestAdaptiveSupportAndNgramArgs(CustomTestCase):
         with patch.object(lora_hook, "resolving_view", return_value=sa):
             with self.assertRaisesRegex(ValueError, "--speculative-adaptive"):
                 lora_hook.check_lora_speculative_compatibility(sa)
+
+    def test_ngram_trtllm_mha_requires_breadth_1(self):
+        with self.assertRaisesRegex(ValueError, "trtllm_mha"):
+            self._run_ngram_resolution(
+                self._fake_server_args(
+                    attention_backend="trtllm_mha",
+                    speculative_ngram_max_bfs_breadth=10,
+                )
+            )
+        sa_ok = self._run_ngram_resolution(
+            self._fake_server_args(
+                attention_backend="trtllm_mha",
+                speculative_ngram_max_bfs_breadth=1,
+            )
+        )
+        self.assertEqual(sa_ok.speculative_eagle_topk, 1)
 
     def test_ngram_decode_ahead_is_invariant_across_adaptive_steps(self):
         from sglang.srt.mem_cache import allocation_sizing

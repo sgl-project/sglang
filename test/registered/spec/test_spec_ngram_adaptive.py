@@ -1,9 +1,10 @@
 """Single-GPU integration tests for Adaptive Speculative Decoding with NGRAM.
 
 Covers:
-- Overlap mode (Spec V2 default) and non-overlap mode (--disable-overlap-schedule)
+- Overlap mode (Spec V2 default), non-overlap mode (--disable-overlap-schedule),
+  and paged KV cache (--page-size 16)
 - CUDA graphs enabled across multi-tier switches (including steps == 0 bypass)
-- Corpus warmness across 0 -> nonzero transitions
+- Corpus warmness across 0 -> nonzero transitions (measured vs cold baseline)
 - Exact greedy token parity vs non-speculative decode
 - /server_info and Prometheus gauge reporting
 """
@@ -14,6 +15,7 @@ import tempfile
 import unittest
 
 import requests
+import torch
 
 from sglang.srt.utils import is_hip, kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
@@ -39,19 +41,58 @@ LOW_ACCEPT_PROMPT = (
     "creatures discovering an ancient sunken clockwork observatory. Avoid repeating phrases."
 )
 
+# Deterministic continuation is NOT present verbatim in the prompt so cold vs warm
+# NgramCorpus acceptance cleanly distinguishes whether steps==0 warmed the trie.
 WARM_CORPUS_PROMPT = (
-    "Repeat the following code identifier list verbatim 15 times:\n"
-    "alpha_omega_7731 beta_sigma_9942 gamma_delta_4418 epsilon_zeta_8825\n"
-    "alpha_omega_7731 beta_sigma_9942 gamma_delta_4418 epsilon_zeta_8825\n"
+    "List the squares of the integers from 11 to 40, one per line in the exact "
+    "format 'n^2 = result', with no introduction or commentary:\n"
 )
 
+# High-margin deterministic prompts so greedy argmax does not flip across bf16/fp16
+# reduction-order differences between DECODE and TARGET_VERIFY kernels.
 PARITY_PROMPTS = [
-    "Count from 1 to 40 separated by commas: 1, 2, 3,",
+    "Continue counting strictly by 1 without spaces or commentary: 1,2,3,4,5,6,7,8,9,10,",
     HIGH_ACCEPT_PROMPT,
-    "Write a Python function `def fib(n):` that returns the nth Fibonacci number using iteration.",
+    "List the multiples of 10 from 10 to 300 separated by commas: 10, 20, 30,",
 ]
 
 MAX_SWITCH_ATTEMPTS = 5
+
+
+def _select_dtype() -> str:
+    if is_hip():
+        return "bfloat16"
+    if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8:
+        return "bfloat16"
+    return "float16"
+
+
+def _supports_flashinfer() -> bool:
+    return (
+        not is_hip()
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability()[0] >= 8
+    )
+
+
+def _memory_and_graph_args() -> list[str]:
+    low_vram = (
+        torch.cuda.is_available()
+        and (torch.cuda.get_device_properties(0).total_memory / (1024**3)) < 20.0
+    )
+    if low_vram:
+        return [
+            "--mem-fraction-static",
+            "0.6",
+            "--cuda-graph-max-bs-decode",
+            "12",
+        ]
+    return [
+        "--mem-fraction-static",
+        "0.7",
+        "--cuda-graph-max-bs-decode",
+        "16",
+    ]
 
 
 def _generate(base_url: str, prompt, max_new_tokens: int = 64) -> dict:
@@ -69,6 +110,12 @@ def _generate(base_url: str, prompt, max_new_tokens: int = 64) -> dict:
     if resp.status_code != 200:
         raise AssertionError(f"/generate failed ({resp.status_code}): {resp.text}")
     return resp.json()
+
+
+def _flush_cache(base_url: str) -> None:
+    resp = requests.post(base_url + "/flush_cache", timeout=30)
+    if resp.status_code != 200:
+        raise AssertionError(f"/flush_cache failed ({resp.status_code}): {resp.text}")
 
 
 def _get_internal_state(base_url: str) -> dict:
@@ -154,11 +201,10 @@ class TestAdaptiveNgramOverlapServer(_AdaptiveNgramServerMixin, CustomTestCase):
                 [
                     "--trust-remote-code",
                     "--dtype",
-                    "bfloat16",
+                    _select_dtype(),
                     "--attention-backend",
                     cls.attention_backend,
-                    "--cuda-graph-max-bs-decode",
-                    "16",
+                    *_memory_and_graph_args(),
                     "--max-running-requests",
                     "32",
                     "--speculative-algorithm",
@@ -172,8 +218,6 @@ class TestAdaptiveNgramOverlapServer(_AdaptiveNgramServerMixin, CustomTestCase):
                     "--decode-log-interval",
                     "1",
                     "--skip-server-warmup",
-                    "--mem-fraction-static",
-                    "0.7",
                     *cls.extra_server_args,
                 ]
             )
@@ -226,17 +270,20 @@ class TestAdaptiveNgramOverlapServer(_AdaptiveNgramServerMixin, CustomTestCase):
         self.assertEqual(state["speculative_num_steps"], 7)
 
     def test_zero_step_bypass_keeps_corpus_warm(self):
-        # Phase 1: BS=1 runs speculative decode.
-        res1 = _generate(self.base_url, HIGH_ACCEPT_PROMPT, max_new_tokens=64)
+        # Phase 1: Flush corpus to measure cold acceptance on a prompt whose
+        # deterministic continuation does not appear verbatim in the prompt.
+        _flush_cache(self.base_url)
+        res_cold = _generate(self.base_url, WARM_CORPUS_PROMPT, max_new_tokens=96)
         self.assertGreater(
             _get_internal_state(self.base_url)["speculative_num_steps"], 0
         )
-        self.assertGreater(res1["meta_info"].get("spec_accept_rate", 0.0), 0.0)
+        cold_rate = res_cold["meta_info"].get("spec_accept_rate", 0.0)
 
-        # Phase 2: BS=10 routes into slot "8" -> steps=0 (plain-decode bypass).
-        # Generates tokens for a novel pattern while at steps=0 to warm the trie.
+        # Phase 2: Flush corpus back to empty, then run BS=10 -> slot "8" -> steps=0
+        # (plain-decode bypass). Generated tokens must still populate NgramCorpus.
+        _flush_cache(self.base_url)
         res_batch = _generate(
-            self.base_url, [WARM_CORPUS_PROMPT] * 10, max_new_tokens=64
+            self.base_url, [WARM_CORPUS_PROMPT] * 10, max_new_tokens=96
         )
         self.assertEqual(len(res_batch), 10)
         state_zero = _get_internal_state(self.base_url)
@@ -247,48 +294,61 @@ class TestAdaptiveNgramOverlapServer(_AdaptiveNgramServerMixin, CustomTestCase):
         )
         self.assertEqual(state_zero["speculative_num_draft_tokens"], 1)
 
-        # Phase 3: BS=1 transitions 0 -> nonzero and immediately benefits from the
-        # warm corpus populated during Phase 2.
-        res3 = _generate(self.base_url, WARM_CORPUS_PROMPT, max_new_tokens=64)
+        # Phase 3: Without flushing, BS=1 transitions 0 -> nonzero and should see
+        # substantially higher acceptance than the cold baseline.
+        res_warm = _generate(self.base_url, WARM_CORPUS_PROMPT, max_new_tokens=96)
         state_back = _get_internal_state(self.base_url)
         self.assertGreater(
             state_back["speculative_num_steps"],
             0,
             f"Expected BS=1 to return to steps>0, got {state_back}",
         )
+        warm_rate = res_warm["meta_info"].get("spec_accept_rate", 0.0)
         self.assertGreater(
-            res3["meta_info"].get("spec_accept_rate", 0.0),
-            0.3,
-            f"Expected warm corpus acceptance after 0 -> nonzero switch: {res3['meta_info']}",
+            warm_rate,
+            cold_rate + 0.15,
+            f"Expected steps==0 bypass to warm corpus (cold={cold_rate:.3f}, warm={warm_rate:.3f})",
         )
+        self.assertGreater(
+            warm_rate,
+            0.35,
+            f"Expected high warm corpus acceptance after 0 -> nonzero switch: {res_warm['meta_info']}",
+        )
+        self.assertEqual(res_warm["text"], res_cold["text"])
 
 
-class TestAdaptiveNgramParityAndNoOverlap(CustomTestCase):
-    """Exact greedy parity vs non-speculative decode in both overlap and non-overlap modes."""
+class TestAdaptiveNgramParityAndModes(CustomTestCase):
+    """Exact greedy parity vs non-speculative decode across overlap, no-overlap, and paged KV."""
 
     model = DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN
     base_url = DEFAULT_URL_FOR_TEST
 
-    def _run_server_and_collect(self, extra_args: list[str], adaptive_cfg: dict | None):
+    def _run_server_and_collect(
+        self,
+        extra_args: list[str],
+        adaptive_cfg: dict | None,
+        *,
+        attention_backend: str | None = None,
+    ):
         cfg_path = None
         if adaptive_cfg is not None:
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
                 json.dump(adaptive_cfg, f)
                 cfg_path = f.name
 
+        backend = attention_backend or (
+            "flashinfer" if _supports_flashinfer() else "triton"
+        )
         args = [
             "--trust-remote-code",
             "--dtype",
-            "bfloat16",
+            _select_dtype(),
             "--attention-backend",
-            "triton" if is_hip() else "flashinfer",
-            "--cuda-graph-max-bs-decode",
-            "16",
+            backend,
+            *_memory_and_graph_args(),
             "--max-running-requests",
             "32",
             "--skip-server-warmup",
-            "--mem-fraction-static",
-            "0.7",
             *extra_args,
         ]
         if cfg_path is not None:
@@ -304,7 +364,9 @@ class TestAdaptiveNgramParityAndNoOverlap(CustomTestCase):
             outputs = []
             # Single-request prompts (BS=1) + batch prompt (BS=6 -> triggers steps=0).
             for prompt in PARITY_PROMPTS:
-                outputs.append(_generate(self.base_url, prompt, max_new_tokens=48)["text"])
+                outputs.append(
+                    _generate(self.base_url, prompt, max_new_tokens=48)["text"]
+                )
             batch_res = _generate(
                 self.base_url, [PARITY_PROMPTS[0]] * 6, max_new_tokens=48
             )
@@ -320,7 +382,7 @@ class TestAdaptiveNgramParityAndNoOverlap(CustomTestCase):
             if cfg_path is not None and os.path.exists(cfg_path):
                 os.unlink(cfg_path)
 
-    def test_greedy_parity_overlap_and_no_overlap(self):
+    def test_greedy_parity_overlap_no_overlap_and_paged(self):
         adaptive_cfg = {
             "1": {
                 "candidate_steps": [1, 3, 7],
@@ -353,6 +415,17 @@ class TestAdaptiveNgramParityAndNoOverlap(CustomTestCase):
         )
         self.assertEqual(no_overlap_outputs, baseline_outputs)
         self.assertGreater(no_overlap_state["speculative_num_steps"], 0)
+
+        # Paged KV cache (--page-size 16) coverage. Non-flashinfer backends require
+        # linear verification (breadth=1) when page_size > 1.
+        paged_args = ngram_args + ["--page-size", "16"]
+        if not _supports_flashinfer():
+            paged_args.extend(["--speculative-ngram-max-bfs-breadth", "1"])
+        paged_outputs, paged_state = self._run_server_and_collect(
+            paged_args, adaptive_cfg=adaptive_cfg
+        )
+        self.assertEqual(paged_outputs, baseline_outputs)
+        self.assertGreater(paged_state["speculative_num_steps"], 0)
 
 
 if __name__ == "__main__":

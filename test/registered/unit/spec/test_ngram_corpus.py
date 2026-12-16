@@ -852,7 +852,7 @@ class TestNgramCorpusDynamicDraftTokenNum(CustomTestCase):
 
     def test_invalid_draft_token_num_raises(self):
         corpus = _make_corpus("BFS", draft_token_num=4)
-        for bad in (0, -1, True, False, "4"):
+        for bad in (0, -1, 46341, True, False, "4"):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     corpus.set_draft_token_num(bad)

@@ -13,6 +13,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING
 
 from sglang.srt.arg_groups.model_override_base import resolved_view, resolving_view
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import attn_dp_enabled_of
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import log_info_on_rank0
@@ -95,6 +96,23 @@ def adaptive_unsupported_reason(server_args: ServerArgs) -> str | None:
         return (
             "enable_two_batch_overlap=True is not supported "
             "(adaptive state swap would discard the TboAttnBackend wrapper)"
+        )
+    view = resolved_view(server_args)
+    cg_cfg = getattr(view, "cuda_graph_config", None)
+    if (
+        cg_cfg is not None
+        and getattr(getattr(cg_cfg, "prefill", None), "backend", None) == Backend.FULL
+    ):
+        return (
+            "cuda_graph_config.prefill.backend='full' is not supported "
+            "(per-tier adaptive attention backends do not capture full "
+            "prefill CUDA graph metadata)"
+        )
+    if (getattr(view, "dcp_size", 1) or 1) > 1:
+        return (
+            "decode context parallel (dcp_size > 1) is not supported "
+            "(per-tier adaptive attention backends do not initialize DCP "
+            "prefill crossover)"
         )
     return None
 

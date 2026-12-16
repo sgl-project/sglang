@@ -8,13 +8,16 @@
 #include "ngram.h"
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <vector>
 
 namespace sglang {
+
+// Upper bound ensuring draft_token_num * draft_token_num fits within int32/size_t
+// without overflow (floor(sqrt(INT32_MAX)) == 46340).
+constexpr int64_t kMaxDraftTokenNum = 46340;
 
 struct NgramCorpusObj : public tvm::ffi::Object {
  public:
@@ -30,9 +33,10 @@ struct NgramCorpusObj : public tvm::ffi::Object {
       int64_t match_type,
       int64_t external_sam_budget,
       int64_t external_corpus_max_tokens) {
-    if (draft_token_num <= 0 || draft_token_num > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+    if (draft_token_num <= 0 || draft_token_num > kMaxDraftTokenNum) {
       throw std::runtime_error(
-          "draft_token_num must be a positive 32-bit integer, current value: " + std::to_string(draft_token_num));
+          "draft_token_num must be in [1, " + std::to_string(kMaxDraftTokenNum) +
+          "], current value: " + std::to_string(draft_token_num));
     }
     ngram::Param param;
     param.max_trie_depth = static_cast<size_t>(max_trie_depth);
@@ -58,9 +62,10 @@ struct NgramCorpusObj : public tvm::ffi::Object {
   }
 
   void update_draft_token_num(int64_t draft_token_num) {
-    if (draft_token_num <= 0 || draft_token_num > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+    if (draft_token_num <= 0 || draft_token_num > kMaxDraftTokenNum) {
       throw std::runtime_error(
-          "draft_token_num must be a positive 32-bit integer, current value: " + std::to_string(draft_token_num));
+          "draft_token_num must be in [1, " + std::to_string(kMaxDraftTokenNum) +
+          "], current value: " + std::to_string(draft_token_num));
     }
     ngram_->setDraftTokenNum(static_cast<size_t>(draft_token_num));
   }
@@ -83,9 +88,10 @@ struct NgramCorpusObj : public tvm::ffi::Object {
       const tvm::ffi::TensorView out_tokens,
       const tvm::ffi::TensorView out_mask,
       int64_t draft_token_num) {
-    if (draft_token_num <= 0 || draft_token_num > static_cast<int64_t>(std::numeric_limits<int>::max())) {
+    if (draft_token_num <= 0 || draft_token_num > kMaxDraftTokenNum) {
       throw std::runtime_error(
-          "draft_token_num must be a positive 32-bit integer, current value: " + std::to_string(draft_token_num));
+          "draft_token_num must be in [1, " + std::to_string(kMaxDraftTokenNum) +
+          "], current value: " + std::to_string(draft_token_num));
     }
     batch_match_stateful_impl_(
         state_ids_tv,

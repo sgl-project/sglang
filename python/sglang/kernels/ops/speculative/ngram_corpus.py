@@ -10,7 +10,9 @@ import tvm_ffi
 from sglang.kernels.jit.utils import cache_once, load_jit
 
 _MATCH_TYPE_MAP = {"BFS": 0, "PROB": 1}
-_INT32_MAX = (1 << 31) - 1
+# Upper bound ensuring draft_token_num * draft_token_num fits within int32
+# without overflow (floor(sqrt(INT32_MAX)) == 46340).
+_MAX_DRAFT_TOKEN_NUM = 46340
 
 
 def _validate_draft_token_num(draft_token_num: int) -> int:
@@ -18,10 +20,11 @@ def _validate_draft_token_num(draft_token_num: int) -> int:
         isinstance(draft_token_num, bool)
         or not isinstance(draft_token_num, int)
         or draft_token_num <= 0
-        or draft_token_num > _INT32_MAX
+        or draft_token_num > _MAX_DRAFT_TOKEN_NUM
     ):
         raise ValueError(
-            f"draft_token_num must be a positive 32-bit integer, got {draft_token_num!r}."
+            f"draft_token_num must be an int in [1, {_MAX_DRAFT_TOKEN_NUM}], "
+            f"got {draft_token_num!r}."
         )
     return draft_token_num
 

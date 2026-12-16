@@ -11,9 +11,12 @@ from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_f
 from sglang.kernels.ops.speculative.reconstruct_tree import (
     reconstruct_indices_from_tree_mask_func,
 )
+from sglang.srt.configs.model_config import is_deepseek_dsa
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
 )
+from sglang.srt.layers.cp.cp_decode_attn_tp import can_defer_cp_decode_attn_tp
+from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -57,7 +60,12 @@ from sglang.srt.speculative.spec_utils import (
     prepare_mamba_track_for_verify,
     record_stream_for_v2_verify,
 )
-from sglang.srt.utils import get_available_gpu_memory, is_cpu, log_info_on_rank0
+from sglang.srt.utils import (
+    ceil_align,
+    get_available_gpu_memory,
+    is_cpu,
+    log_info_on_rank0,
+)
 
 _is_cpu = is_cpu()
 
@@ -155,6 +163,7 @@ class NGRAMWorker(BaseSpecWorker):
         self.prev_token_stride: int = 0
         self._batch_views: dict[int, _NgramBatchViews] = {}
         self._has_target_decode_graph: bool = False
+        self._zero_step_full_mask: Optional[torch.Tensor] = None
 
         self.adaptive_controller: Optional[AdaptiveController] = None
         if get_spec().speculative_adaptive:
@@ -292,6 +301,53 @@ class NGRAMWorker(BaseSpecWorker):
             return None
         return current_platform.get_graph_runner_cls()
 
+    @staticmethod
+    def _filter_aligned_cuda_graph_bs(
+        target_model_runner,
+        cuda_graph_bs: list[int],
+        draft_token_num: int,
+    ) -> list[int]:
+        """Filter per-tier batch sizes using DecodeCudaGraphRunner's alignment rule.
+
+        Prevents AssertionError(capture_bs=[]) when pruned batch sizes have no
+        elements satisfying ``bs * draft_token_num % mul_base == 0``.
+        """
+        if not cuda_graph_bs:
+            return []
+
+        gather_fn = getattr(
+            target_model_runner, "decode_graph_gather_requirements", None
+        )
+        gathered_buffer_required = any(gather_fn()) if gather_fn is not None else None
+
+        decode_uses_tp_rows = False
+        if can_defer_cp_decode_attn_tp():
+            model_cfg = getattr(target_model_runner, "model_config", None)
+            hf_config = getattr(model_cfg, "hf_config", None)
+            if hf_config is not None:
+                decode_uses_tp_rows = (
+                    is_deepseek_dsa(hf_config)
+                    and getattr(hf_config, "q_lora_rank", None) is not None
+                )
+
+        mul_base = get_cuda_graph_batch_size_alignment(
+            gathered_buffer_required=gathered_buffer_required,
+            include_cp_alignment=not decode_uses_tp_rows,
+        )
+        capture_bs = list(cuda_graph_bs)
+        pool = getattr(target_model_runner, "req_to_token_pool", None)
+        max_reqs = getattr(pool, "size", None)
+        if max_reqs is not None:
+            num_max_requests = ceil_align(max_reqs, mul_base)
+            if max(capture_bs) > num_max_requests:
+                capture_bs.append(num_max_requests)
+            capture_bs = [bs for bs in capture_bs if bs <= num_max_requests]
+
+        capture_bs = [
+            bs for bs in capture_bs if bs > 0 and bs * draft_token_num % mul_base == 0
+        ]
+        return sorted(set(capture_bs))
+
     def build_adaptive_runtime_state(
         self,
         speculative_num_steps: int,
@@ -302,12 +358,26 @@ class NGRAMWorker(BaseSpecWorker):
         tic = time.perf_counter()
         before_mem = get_available_gpu_memory(self.device, self.gpu_id)
 
+        target_model_runner = self._target_worker.model_runner
+        effective_cuda_graph_bs = cuda_graph_bs
+        if self._has_target_decode_graph and not check_cuda_graph_backend(
+            Phase.DECODE, Backend.DISABLED
+        ):
+            candidate_bs = cuda_graph_bs
+            if candidate_bs is None:
+                cg_cfg = get_exec().graph.cuda_graph_config
+                candidate_bs = list(cg_cfg.decode.bs) if cg_cfg is not None else []
+            effective_cuda_graph_bs = self._filter_aligned_cuda_graph_bs(
+                target_model_runner,
+                candidate_bs,
+                speculative_num_draft_tokens,
+            )
+
         with self._override_worker_state(
             speculative_num_steps,
             speculative_num_draft_tokens,
-            cuda_graph_bs=cuda_graph_bs,
+            cuda_graph_bs=effective_cuda_graph_bs,
         ):
-            target_model_runner = self._target_worker.model_runner
             backup_init = target_model_runner.init_new_workspace
             try:
                 target_attn_backend = target_model_runner._get_attention_backend(
@@ -588,6 +658,9 @@ class NGRAMWorker(BaseSpecWorker):
         self._zero_step_neg_ones = torch.full(
             (self.max_batch_size, 1), -1, dtype=torch.int64, device=self.device
         )
+        self._zero_step_full_mask = torch.empty(
+            (0,), dtype=torch.bool, device=self.device
+        )
 
         candidate_draft_nums = {self.draft_token_num}
         if self.adaptive_controller is not None:
@@ -725,9 +798,21 @@ class NGRAMWorker(BaseSpecWorker):
                 seq_lens_sum = int(batch.seq_lens_cpu.sum())
             else:
                 seq_lens_sum = int(batch.seq_lens.sum().item())
-            tree_mask = torch.ones(
-                seq_lens_sum + bs, dtype=torch.bool, device=self.device
-            )
+            needed = seq_lens_sum + bs
+            if (
+                self._zero_step_full_mask is None
+                or self._zero_step_full_mask.numel() < needed
+            ):
+                cur = (
+                    0
+                    if self._zero_step_full_mask is None
+                    else self._zero_step_full_mask.numel()
+                )
+                new_cap = max(needed, cur * 2)
+                self._zero_step_full_mask = torch.ones(
+                    new_cap, dtype=torch.bool, device=self.device
+                )
+            tree_mask = self._zero_step_full_mask[:needed]
         else:
             tree_mask = self.tree_mask_batch[bs]
             tree_mask.fill_(True)

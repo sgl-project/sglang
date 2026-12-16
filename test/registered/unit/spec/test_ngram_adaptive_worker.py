@@ -61,6 +61,7 @@ def _make_stub_worker(
     worker.prev_token_stride = 0
     worker._batch_views = {}
     worker._has_target_decode_graph = has_decode_graph
+    worker._zero_step_full_mask = None
 
     worker.ngram_corpus = MagicMock()
     worker.ngram_corpus.draft_token_num = worker.draft_token_num
@@ -75,6 +76,8 @@ def _make_stub_worker(
         decode_cuda_graph_runner=init_runner,
         decode_cuda_graph_capture_bs=[1, 2, 4, 8] if has_decode_graph else [],
         req_to_token_pool=SimpleNamespace(size=16),
+        model_config=SimpleNamespace(hf_config=None),
+        decode_graph_gather_requirements=Mock(return_value=(False, False)),
         prefill_attention_backend_str="triton",
         decode_attention_backend_str="triton",
         runner_ids=runner_ids,
@@ -350,6 +353,92 @@ class TestNgramAdaptiveRuntimeState(CustomTestCase):
             self.assertIsNotNone(state.target_attn_backend)
             self.assertEqual(captured_graphs, [])
 
+    def test_alignment_filter_skips_graph_capture_when_no_bs_divisible_by_mul_base(self):
+        worker = _make_stub_worker(
+            initial_steps=3, candidate_steps=[0, 3], has_decode_graph=True
+        )
+        with (
+            self._mock_runtime(cuda_graph_bs=[1, 2, 4, 8]) as (
+                captured_graphs,
+                orig_cg_cfg,
+            ),
+            patch.object(nw, "get_cuda_graph_batch_size_alignment", return_value=4),
+        ):
+            # bs=[1, 2] at draft_token_num=1 -> 1*1%4 != 0, 2*1%4 != 0 -> empty -> skip capture!
+            state0 = worker.build_adaptive_runtime_state(0, 1, cuda_graph_bs=[1, 2])
+            self.assertIsNone(state0.target_graph_runner)
+            self.assertEqual(captured_graphs, [])
+            self.assertEqual(
+                get_exec().graph.cuda_graph_config.decode.bs, orig_cg_cfg.decode.bs
+            )
+
+            # bs=[1, 2] at draft_token_num=4 -> 1*4%4 == 0, 2*4%4 == 0 -> captures [1, 2].
+            state3 = worker.build_adaptive_runtime_state(3, 4, cuda_graph_bs=[1, 2])
+            self.assertIsNotNone(state3.target_graph_runner)
+            self.assertEqual(len(captured_graphs), 1)
+            self.assertEqual(captured_graphs[0].captured_bs, [1, 2])
+
+    def test_get_attention_backend_supports_ssm_arch(self):
+        from sglang.srt.configs.model_config import AttentionArch
+        from sglang.srt.model_executor.model_runner_components import (
+            attention_backend_setup,
+        )
+
+        fake_mamba_cls = Mock(return_value="mamba2_backend_instance")
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(attention_arch=AttentionArch.SSM)
+        )
+        with patch(
+            "sglang.srt.layers.attention.hybrid_linear_attn_backend.Mamba2AttnBackend",
+            fake_mamba_cls,
+        ):
+            backend = attention_backend_setup.get_attention_backend(
+                model_runner=runner, init_new_workspace=True
+            )
+        self.assertEqual(backend, "mamba2_backend_instance")
+        fake_mamba_cls.assert_called_once_with(runner)
+
+    def test_reserve_rope_cache_uses_max_adaptive_draft_tokens(self):
+        from sglang.srt.model_executor.model_runner_components import load_model_utils
+
+        recorded = []
+
+        class _FakeRope:
+            cos_sin_cache = True
+
+            def children(self):
+                return ()
+
+            def _ensure_cos_sin_cache_length(self, idx):
+                recorded.append(idx)
+
+        class _FakeModel:
+            def children(self):
+                return (_FakeRope(),)
+
+        spec = SimpleNamespace(
+            speculative_num_steps=0,
+            speculative_num_draft_tokens=1,
+            speculative_adaptive=True,
+        )
+        with (
+            patch.object(
+                load_model_utils,
+                "get_model",
+                return_value=SimpleNamespace(context_length=1024),
+            ),
+            patch.object(load_model_utils, "get_spec", return_value=spec),
+            patch.object(
+                load_model_utils, "max_speculative_num_draft_tokens", return_value=8
+            ),
+        ):
+            load_model_utils.reserve_rope_cache_for_long_sequences(
+                _FakeModel(), SimpleNamespace()
+            )
+        # Even when initial_steps == 0 / draft == 1, headroom covers max tier (7 * 8).
+        self.assertEqual(len(recorded), 1)
+        self.assertGreater(recorded[0], 1024 + 7 * 8)
+
 
 class TestNgramZeroStepBypass(CustomTestCase):
     def _make_zero_step_worker(self):
@@ -486,6 +575,67 @@ class TestNgramZeroStepBypass(CustomTestCase):
         self.assertEqual(mock_assign.call_args.kwargs["draft_token_num"], 8)
         self.assertEqual(batch.spec_info.draft_token_num, 8)
 
+    def test_zero_step_full_mask_reuses_and_grows_buffer(self):
+        worker = self._make_zero_step_worker()
+        req = Req("r-mask", "", array("q", [1, 2, 3]), SamplingParams())
+        req.output_ids = array("q", [4])
+        req.inflight_steps = 1
+
+        def _run_step(seq_len: int):
+            batch = SimpleNamespace(
+                reqs=[req],
+                forward_mode=ForwardMode.DECODE,
+                seq_lens=torch.tensor([seq_len], dtype=torch.int64),
+                seq_lens_cpu=torch.tensor([seq_len], dtype=torch.int64),
+                seq_lens_sum=seq_len,
+                req_pool_indices=torch.tensor([0], dtype=torch.int64),
+                req_to_token_pool=SimpleNamespace(
+                    req_to_token=torch.zeros((8, 64), dtype=torch.int32)
+                ),
+                spec_info=None,
+                input_ids=None,
+                out_cache_loc=None,
+            )
+            with (
+                patch.object(nw, "_is_cpu", False),
+                patch.object(nw, "USE_FULL_MASK", True),
+                patch.object(
+                    nw,
+                    "assign_extend_cache_locs_func",
+                    return_value=torch.tensor([10], dtype=torch.int64),
+                ),
+                patch.object(nw, "prepare_mamba_track_for_verify"),
+            ):
+                worker._prepare_for_speculative_decoding(batch)
+            return batch.spec_info.custom_mask
+
+        m1 = _run_step(16)
+        self.assertEqual(m1.shape, (17,))
+        self.assertTrue(bool(m1.all()))
+        ptr1 = m1.data_ptr()
+
+        # Smaller or equal needed length reuses the exact same backing storage.
+        m2 = _run_step(12)
+        self.assertEqual(m2.shape, (13,))
+        self.assertTrue(bool(m2.all()))
+        self.assertEqual(m2.data_ptr(), ptr1)
+
+        # Exceeding capacity grows the reusable buffer cleanly and stays all-True.
+        m3 = _run_step(40)
+        self.assertEqual(m3.shape, (41,))
+        self.assertTrue(bool(m3.all()))
+        self.assertGreaterEqual(worker._zero_step_full_mask.numel(), 41)
+        ptr3 = m3.data_ptr()
+
+        m4 = _run_step(41)
+        self.assertEqual(m4.shape, (42,))
+        self.assertTrue(bool(m4.all()))
+        # Grown capacity was max(41, 17*2)=41 -> grows again cleanly for 42.
+        self.assertGreaterEqual(worker._zero_step_full_mask.numel(), 42)
+        m5 = _run_step(30)
+        self.assertEqual(m5.data_ptr(), m4.data_ptr())
+        self.assertNotEqual(ptr3, 0)
+
 
 class TestNgramRelayAndVerifyInputStride(CustomTestCase):
     def test_verify_input_merge_and_filter_across_mismatched_strides(self):
@@ -523,15 +673,21 @@ class TestNgramRelayAndVerifyInputStride(CustomTestCase):
         self.assertEqual(v_wide.accept_lens.tolist(), [4, 1])
 
     def test_future_map_ngram_relay_handles_variable_tier_widths(self):
+        from sglang.srt.managers import overlap_utils
+
         pool = SimpleNamespace(
             req_to_token=torch.zeros((8, 16), dtype=torch.int32),
             req_generation=torch.zeros((8,), dtype=torch.int64),
         )
-        with get_context().override_server_args(
-            speculative_algorithm="NGRAM",
-            speculative_num_steps=3,
-            speculative_num_draft_tokens=4,
-            max_speculative_num_draft_tokens=8,
+        with (
+            get_context().override_server_args(
+                speculative_algorithm="NGRAM",
+                speculative_num_steps=3,
+                speculative_num_draft_tokens=4,
+                speculative_adaptive=True,
+            ),
+            patch.object(overlap_utils, "_is_cuda", False),
+            patch.object(overlap_utils, "_is_npu", False),
         ):
             fmap = FutureMap(
                 device=torch.device("cpu"),
