@@ -1,6 +1,7 @@
 """SM103a fast mHC HC-mix and Sinkhorn decode kernel tests."""
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -41,44 +42,31 @@ def _hc_mix_inputs(m: int, *, large_logits: bool = False, seed: int = 100):
 def test_hc_mix_sinkhorn_sm103_matches_fallback(
     m: int, large_logits: bool, monkeypatch: pytest.MonkeyPatch
 ):
+    from sglang.kernels.ops.layernorm import mhc_mix_sinkhorn_sm103 as sm103
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats_sinkhorn_bf16x3,
         split_bf16_hc_weight,
-    )
-    from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
-        pack_hc_weight_sm103,
     )
 
     x, w, scale, base = _hc_mix_inputs(m, large_logits=large_logits)
 
     parts = split_bf16_hc_weight(w)
-    w_packed = pack_hc_weight_sm103(parts[0], parts[1])
+    w_packed = sm103.pack_hc_weight_sm103(parts[0], parts[1])
 
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "0")
-    pre_ref, post_ref, comb_ref = hc_mix_stats_sinkhorn_bf16x3(
-        x,
-        parts,
-        scale,
-        base,
-        20,
-        EPS,
-        EPS,
-        decode_grid=True,
-        sm103_packed=w_packed,
-    )
+    with patch.object(
+        sm103, "hc_mix_stats_sinkhorn_sm103", wraps=sm103.hc_mix_stats_sinkhorn_sm103
+    ) as spy:
+        monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "0")
+        pre_ref, post_ref, comb_ref = hc_mix_stats_sinkhorn_bf16x3(
+            x, parts, scale, base, 20, EPS, EPS, decode_grid=True, sm103_packed=w_packed
+        )
+        spy.assert_not_called()
 
-    monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "1")
-    pre, post, comb = hc_mix_stats_sinkhorn_bf16x3(
-        x,
-        parts,
-        scale,
-        base,
-        20,
-        EPS,
-        EPS,
-        decode_grid=True,
-        sm103_packed=w_packed,
-    )
+        monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "1")
+        pre, post, comb = hc_mix_stats_sinkhorn_bf16x3(
+            x, parts, scale, base, 20, EPS, EPS, decode_grid=True, sm103_packed=w_packed
+        )
+        spy.assert_called_once()
 
     torch.testing.assert_close(pre, pre_ref, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(post, post_ref, rtol=1e-4, atol=1e-4)
@@ -88,12 +76,10 @@ def test_hc_mix_sinkhorn_sm103_matches_fallback(
 def test_hc_mix_sinkhorn_sm103_repack_and_cuda_graph(
     monkeypatch: pytest.MonkeyPatch,
 ):
+    from sglang.kernels.ops.layernorm import mhc_mix_sinkhorn_sm103 as sm103
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats_sinkhorn_bf16x3,
         split_bf16_hc_weight,
-    )
-    from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
-        pack_hc_weight_sm103,
     )
 
     monkeypatch.setenv("SGLANG_ENABLE_SM103_MHC_MIX", "1")
@@ -101,13 +87,13 @@ def test_hc_mix_sinkhorn_sm103_repack_and_cuda_graph(
     _, w2, _, _ = _hc_mix_inputs(48, seed=53)
 
     parts1 = split_bf16_hc_weight(w1)
-    w_packed1 = pack_hc_weight_sm103(parts1[0], parts1[1])
-    pre1, post1, comb1 = hc_mix_stats_sinkhorn_bf16x3(
+    w_packed1 = sm103.pack_hc_weight_sm103(parts1[0], parts1[1])
+    _, _, comb1 = hc_mix_stats_sinkhorn_bf16x3(
         x, parts1, scale, base, 20, EPS, EPS, decode_grid=True, sm103_packed=w_packed1
     )
 
     parts2 = split_bf16_hc_weight(w2)
-    w_packed2 = pack_hc_weight_sm103(parts2[0], parts2[1])
+    w_packed2 = sm103.pack_hc_weight_sm103(parts2[0], parts2[1])
     pre2, post2, comb2 = hc_mix_stats_sinkhorn_bf16x3(
         x, parts2, scale, base, 20, EPS, EPS, decode_grid=True, sm103_packed=w_packed2
     )
@@ -115,7 +101,14 @@ def test_hc_mix_sinkhorn_sm103_repack_and_cuda_graph(
 
     # CUDA Graph capture & replay.
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    with (
+        patch.object(
+            sm103,
+            "hc_mix_stats_sinkhorn_sm103",
+            wraps=sm103.hc_mix_stats_sinkhorn_sm103,
+        ) as spy,
+        torch.cuda.graph(g),
+    ):
         g_pre, g_post, g_comb = hc_mix_stats_sinkhorn_bf16x3(
             x,
             parts2,
@@ -127,6 +120,7 @@ def test_hc_mix_sinkhorn_sm103_repack_and_cuda_graph(
             decode_grid=True,
             sm103_packed=w_packed2,
         )
+    spy.assert_called_once()
     g.replay()
     torch.testing.assert_close(g_pre, pre2, rtol=0, atol=0)
     torch.testing.assert_close(g_post, post2, rtol=0, atol=0)
