@@ -129,7 +129,7 @@ class DeepseekMHARocmForwardMixin:
                     )
                 else:
                     maybe_capture_previous_layer_topk(
-                        self.layer_id, num_rows=hidden_states.shape[0]
+                        self.layer_id, num_rows=q.shape[0]
                     )
             elif _use_aiter_gfx95 and self.q_b_proj.weight.dtype == torch.uint8:
                 # MXFP4: fused RMSNorm + quant

@@ -236,7 +236,7 @@ class DeepseekMHAForwardMixin:
                     )
                 else:
                     maybe_capture_previous_layer_topk(
-                        self.layer_id, num_rows=hidden_states.shape[0]
+                        self.layer_id, num_rows=q.shape[0]
                     )
             else:
                 q = self.q_a_layernorm(q)
