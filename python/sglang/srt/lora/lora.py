@@ -305,6 +305,19 @@ class LoRAAdapter(nn.Module):
                 f"LoRA adapter {self.uid} targets {sorted(target_module)} without "
                 "v_proj, but the base model fuses them into qkv_proj."
             )
+        # Only an entirely absent projection is zero-filled below.
+        for weight_name in weight_names:
+            if not any(p in weight_name for p in (".q_proj.", ".k_proj.", ".v_proj.")):
+                continue
+            pair = (
+                weight_name.replace("lora_A", "lora_B")
+                if "lora_A" in weight_name
+                else weight_name.replace("lora_B", "lora_A")
+            )
+            if pair not in weights:
+                raise ValueError(
+                    f"LoRA adapter {self.uid} has {weight_name} without {pair}."
+                )
 
         for weight_name in weight_names:
             # Keyed on v_proj, so a standalone q_proj (Mistral Large 4 MLA) stays unpacked.

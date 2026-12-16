@@ -85,6 +85,26 @@ class _DummyLlama(nn.Module):
         self.model.layers = nn.ModuleList([layer])
 
 
+def _llama_adapter(uid: str, target_modules: str) -> LoRAAdapter:
+    """A rank-2 adapter on a one-layer Llama (hidden 16, q_dim 16, kv_dim 8)."""
+    return LoRAAdapter(
+        uid=uid,
+        config=LoRAConfig.from_dict(
+            dict(peft_type="LORA", r=2, lora_alpha=2, target_modules=target_modules)
+        ),
+        base_hf_config=SimpleNamespace(
+            num_hidden_layers=1,
+            hidden_size=16,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=4,
+        ),
+        load_config=None,
+        lora_backend=None,
+        base_model=_DummyLlama(),
+    )
+
+
 def _adapter_with(weights: dict) -> SimpleNamespace:
     return SimpleNamespace(layers=[SimpleNamespace(weights=weights)])
 
@@ -219,27 +239,7 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         hidden, r, q_dim, kv_dim = 16, 2, 16, 8
         prefix = "base_model.model.model.layers.0.self_attn."
         v_a, v_b = torch.randn(r, hidden), torch.randn(kv_dim, r)
-        adapter = LoRAAdapter(
-            uid="v_only",
-            config=LoRAConfig.from_dict(
-                dict(
-                    peft_type="LORA",
-                    r=r,
-                    lora_alpha=r,
-                    target_modules=r".*\.self_attn\.v_proj$",
-                )
-            ),
-            base_hf_config=SimpleNamespace(
-                num_hidden_layers=1,
-                hidden_size=hidden,
-                num_attention_heads=4,
-                num_key_value_heads=2,
-                head_dim=4,
-            ),
-            load_config=None,
-            lora_backend=None,
-            base_model=_DummyLlama(),
-        )
+        adapter = _llama_adapter("v_only", r".*\.self_attn\.v_proj$")
         adapter.initialize_weights_from_tensors(
             {prefix + "v_proj.lora_A.weight": v_a, prefix + "v_proj.lora_B.weight": v_b}
         )
@@ -273,6 +273,18 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         expected = torch.zeros(3, q_dim + 2 * kv_dim)
         expected[:, q_dim + kv_dim :] = x @ v_a.T @ v_b.T
         torch.testing.assert_close(delta, expected)
+
+    def test_qv_adapter_missing_v_lora_b_is_rejected(self):
+        prefix = "base_model.model.model.layers.0.self_attn."
+        adapter = _llama_adapter("qv_no_v_b", r".*\.self_attn\.(q|v)_proj$")
+        with self.assertRaisesRegex(ValueError, r"v_proj\.lora_A\.weight without"):
+            adapter.initialize_weights_from_tensors(
+                {
+                    prefix + "q_proj.lora_A.weight": torch.randn(2, 16),
+                    prefix + "q_proj.lora_B.weight": torch.randn(16, 2),
+                    prefix + "v_proj.lora_A.weight": torch.randn(2, 16),
+                }
+            )
 
     def test_regex_resolves_attention_slices_of_a_fused_qkv_proj(self):
         self.assertEqual(
