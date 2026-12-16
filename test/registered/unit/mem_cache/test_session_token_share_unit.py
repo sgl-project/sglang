@@ -68,6 +68,7 @@ def _recv(
         sampling_logprobs_mode="selected",
         require_reasoning=False,
         return_hidden_states=False,
+        return_activation_monitors=False,
         return_routed_experts=False,
         routed_experts_start_len=0,
         bootstrap_host=None,

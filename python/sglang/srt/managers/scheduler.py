@@ -580,6 +580,10 @@ class Scheduler(
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
+    has_activation_monitors: bool = False
+    has_activation_monitor_sidecar_probes: bool = False
+    _sidecar_lifecycle: Optional[Callable[..., None]] = None
+    _sidecar_decode_admitted: Optional[Callable[[Req], None]] = None
     _last_empty_schedule_decision: Optional[Tuple[int, ...]] = None
     # PP0 linker arrivals of the receive round in progress, awaiting one batched
     # store probe; None outside a round or when not batching.
@@ -1550,7 +1554,19 @@ class Scheduler(
         self.gracefully_exit = False
         self.waiting_queue = IndexedReqList(ListKind.WAITING, abort=self._abort_waiting)
         # Read on every prefill pass, so cache it.
-        self.log_schedule_decisions = get_observability().log_schedule_decisions
+        obs = get_observability()
+        self.log_schedule_decisions = obs.log_schedule_decisions
+        self.has_activation_monitors = bool(obs.activation_monitors)
+        self.has_activation_monitor_sidecar_probes = bool(
+            obs.activation_monitor_sidecar_probes
+        )
+        monitors = self.tp_worker.model_runner.activation_monitors
+        self._sidecar_lifecycle = (
+            monitors.sidecar_lifecycle_callback if monitors is not None else None
+        )
+        self._sidecar_decode_admitted = (
+            monitors.sidecar_decode_admitted_callback if monitors is not None else None
+        )
         # The running decoding batch for continuous batching
         self.running_batch: ScheduleBatch = ScheduleBatch(reqs=[], batch_is_full=False)
         # Requests merged into a running batch, until they finish or a retract,
@@ -1934,6 +1950,7 @@ class Scheduler(
                 draft_kv_ring=draft_kv_ring,
                 corrector_context=corrector_context,
                 corrector_on_wire=corrector_on_wire,
+                on_sidecar_decode_admitted=self._sidecar_decode_admitted,
             )
 
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -3389,6 +3406,7 @@ class Scheduler(
             ),
             rust_server=self.rust_server,
             uocr_runtime=self.uocr_runtime,
+            on_sidecar_lifecycle=self._sidecar_lifecycle,
         )
 
     def get_output_streamer_class(self) -> type[SchedulerOutputStreamer]:
@@ -3428,6 +3446,7 @@ class Scheduler(
             sampling_params_pool=self.sampling_params_pool,
             send_abort_output=self.send_abort_output,
             stream_output=self.output_streamer.stream_output,
+            on_sidecar_lifecycle=self._sidecar_lifecycle,
         )
 
     def maybe_wire_uniboost_gamma_ada(self) -> None:
@@ -3900,6 +3919,7 @@ class Scheduler(
                 bidir_prefix_len=recv_req.bidir_prefix_len,
                 require_reasoning=recv_req.require_reasoning,
                 return_hidden_states=recv_req.return_hidden_states,
+                return_activation_monitors=recv_req.return_activation_monitors,
                 return_routed_experts=recv_req.return_routed_experts,
                 routed_experts_start_len=recv_req.routed_experts_start_len,
                 return_indexer_topk=recv_req.return_indexer_topk,
@@ -4095,17 +4115,22 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
-        if self._lacks_decode_peer(req) and req.sampling_params.max_new_tokens not in (
-            0,
-            1,
-        ):
-            self._reject_bad_request(
-                req,
-                "A prefill request without a bootstrap host has no decode to "
-                "continue it, so max_new_tokens must be 0 or 1; got "
-                f"max_new_tokens={req.sampling_params.max_new_tokens}.",
-            )
-            return
+        if self._lacks_decode_peer(req):
+            if self.has_activation_monitor_sidecar_probes:
+                self._reject_bad_request(
+                    req,
+                    "Activation-monitor sidecar does not support prefill requests "
+                    "without a bootstrap host.",
+                )
+                return
+            if req.sampling_params.max_new_tokens not in (0, 1):
+                self._reject_bad_request(
+                    req,
+                    "A prefill request without a bootstrap host has no decode to "
+                    "continue it, so max_new_tokens must be 0 or 1; got "
+                    f"max_new_tokens={req.sampling_params.max_new_tokens}.",
+                )
+                return
 
         if (
             self.disaggregation_mode != DisaggregationMode.NULL
@@ -4956,6 +4981,7 @@ class Scheduler(
             tree_cache=self.tree_cache,
             model_config=self.model_config,
             spec_algorithm=self.spec_algorithm,
+            has_activation_monitors=self.has_activation_monitors,
         )
 
         req_pool_indices = [r.kv.req_pool_idx for r in reqs]
@@ -5755,6 +5781,7 @@ class Scheduler(
             self.spec_algorithm,
             chunked_req=batch_chunked_req,
             has_bidir_reqs=batch_has_bidir,
+            has_activation_monitors=self.has_activation_monitors,
         )
 
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
@@ -6029,6 +6056,8 @@ class Scheduler(
             retracted_reqs, new_token_ratio, reqs_to_abort = retract_decode(
                 batch=batch, request_retirer=self.request_retirer
             )
+            if self._sidecar_lifecycle is not None:
+                self._sidecar_lifecycle(retracted_reqs, "retracted")
             new_available_tokens = self.token_to_kv_pool_allocator.available_size()
             new_token_gained = new_available_tokens - old_available_tokens
             mamba_num_gained = (
@@ -7604,6 +7633,12 @@ class Scheduler(
             reqs_to_abort = retract_all(
                 reqs=retract_reqs, request_retirer=self.request_retirer
             )
+            if self._sidecar_lifecycle is not None:
+                aborted = set(reqs_to_abort)
+                self._sidecar_lifecycle(
+                    [req for req in retract_reqs if req not in aborted],
+                    "retracted",
+                )
         for running_batch, _ in batches:
             # Empties the batch through filter_batch so a beam tail goes with the reqs.
             running_batch.filter_batch(keep_indices=[])
@@ -7618,6 +7653,11 @@ class Scheduler(
                 self.disagg_decode_prealloc_queue.hold_rebootstrap(req)
             else:
                 self._add_request_to_queue(req)
+
+    def close_activation_monitors(self) -> None:
+        monitors = self.tp_worker.model_runner.activation_monitors
+        if monitors is not None:
+            monitors.close()
 
     def _publish_paused_state(self):
         # Surface the paused state to dashboards immediately. The scheduler
@@ -8247,6 +8287,7 @@ def run_scheduler_process(
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
             scheduler.metrics_reporter._shutdown_fpm()
+            scheduler.close_activation_monitors()
             # Stop the async D2H copy worker thread if any.
             if scheduler.async_d2h_worker is not None:
                 scheduler.async_d2h_worker.shutdown()

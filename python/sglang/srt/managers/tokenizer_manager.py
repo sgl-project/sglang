@@ -62,6 +62,15 @@ import zmq.asyncio
 from fastapi import BackgroundTasks
 from transformers import PreTrainedTokenizerFast
 
+from sglang.srt.activation_monitors.output import (
+    MonitorOutputBuffer,
+    accumulate_monitor_output,
+    format_monitor_output,
+)
+from sglang.srt.activation_monitors.request_id import (
+    reject_reserved_caller_rids,
+    tag_generated_rids,
+)
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
@@ -470,6 +479,7 @@ class ReqState:
     # Accumulated keys written to meta_info. Cumulative streams re-report only
     # these, so a subclass can accumulate values it keeps out of responses.
     customized_info_reported_keys: Set[str] = dataclasses.field(default_factory=set)
+    activation_monitor_output: Optional[MonitorOutputBuffer] = None
 
     # For return_prompt_token_ids: stores prompt token IDs captured after tokenization
     prompt_token_ids: Optional[List[int]] = None
@@ -729,6 +739,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     tokenized_generate_req_type = TokenizedGenerateReqInput
     batch_tokenized_generate_req_type = BatchTokenizedGenerateReqInput
     canary_info_hook: Optional[CanaryInfoTokenizerManagerHook] = None
+    has_activation_monitors: bool = False
+    _activation_monitor_score_owner: Optional[str] = None
+    has_activation_monitor_score_owner: bool = False
+    has_activation_monitor_sidecar_probes: bool = False
 
     # Set by whoever owns the event loop, and left None for Engine and grpc,
     # which own no server. Class-level to leave the frozen __init__ alone.
@@ -810,7 +824,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         # Staged grow: targets still owed, caller's start width (stage 2 can shrink).
         self.elastic_pending_stages: List[int] = []
         self.elastic_staged_from: Optional[int] = None
-        self.enable_metrics = get_observability().enable_metrics
+        obs = get_observability()
+        self.enable_metrics = obs.enable_metrics
+        self.has_activation_monitors = bool(obs.activation_monitors)
+        self._activation_monitor_score_owner = (
+            get_serving().activation_monitor_score_owner
+        )
+        self.has_activation_monitor_score_owner = bool(
+            self._activation_monitor_score_owner
+        )
+        self.has_activation_monitor_sidecar_probes = bool(
+            obs.activation_monitor_sidecar_probes
+        )
         self.incremental_streaming_output = get_serving().incremental_streaming_output
         self.enable_lora = get_lora().enable_lora
         self.enable_trace = get_observability().enable_trace
@@ -1333,9 +1358,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         if has_health_check_rid(obj.rid):
             # Before any state is created for the request.
             self._health_check_rids.admit(obj.rid)
+        had_caller_rid = obj.rid is not None
+        if self.has_activation_monitor_score_owner and had_caller_rid:
+            reject_reserved_caller_rids(obj, owner=self._activation_monitor_score_owner)
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
+        if (
+            self.has_activation_monitor_score_owner
+            and isinstance(obj, GenerateReqInput)
+            and not had_caller_rid
+        ):
+            tag_generated_rids(obj, self._activation_monitor_score_owner)
         self._set_default_priority(obj)
         if (
             isinstance(obj, GenerateReqInput)
@@ -2191,6 +2225,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._validate_token_ids_logprob(obj)
             self._validate_top_logprobs_num(obj)
             self._validate_logprob_start_len(obj)
+            if obj.return_activation_monitors and not self.has_activation_monitors:
+                raise ValueError("The server has no activation monitors configured")
             self._validate_token_ids_logprob_rows(obj)
             requested_hidden_mode = get_request_return_hidden_states_mode(
                 obj.return_hidden_states
@@ -2609,12 +2645,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             )
             if bootstrap_room is None and (
                 transfer_backend == TransferBackend.FAKE
-                or lacks_decode_peer(
-                    obj,
-                    disaggregation_mode=DisaggregationMode(
-                        get_disagg().disaggregation_mode
-                    ),
-                    transfer_backend=transfer_backend,
+                or (
+                    lacks_decode_peer(
+                        obj,
+                        disaggregation_mode=DisaggregationMode(
+                            get_disagg().disaggregation_mode
+                        ),
+                        transfer_backend=transfer_backend,
+                    )
+                    and not self.has_activation_monitor_sidecar_probes
                 )
             ):
                 bootstrap_room = self.fake_bootstrap_room_counter
@@ -2659,6 +2698,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 ),
                 require_reasoning=obj.require_reasoning,
                 return_hidden_states=obj.return_hidden_states,
+                return_activation_monitors=obj.return_activation_monitors,
                 return_routed_experts=obj.return_routed_experts,
                 routed_experts_start_len=obj.routed_experts_start_len,
                 return_indexer_topk=obj.return_indexer_topk,
@@ -3121,6 +3161,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 del self.encoder_dispatch_ready[rid]
             dispatch_ready.set()
 
+    def _regenerate_rid(self, obj: Union[GenerateReqInput, EmbeddingReqInput]):
+        rid = obj.regenerate_rid()
+        if self.has_activation_monitor_score_owner and isinstance(
+            obj, GenerateReqInput
+        ):
+            return tag_generated_rids(obj, self._activation_monitor_score_owner)
+        return rid
+
     async def _send_batch_request(
         self,
         tokenized_objs: List[
@@ -3306,6 +3354,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         # Not all request types have `stream` (e.g., EmbeddingReqInput). Default to non-streaming.
         is_stream = getattr(obj, "stream", False)
+        monitor_token_start = 0
+        wants_monitor_output = (
+            self.has_activation_monitors
+            and isinstance(obj, GenerateReqInput)
+            and bool(obj.return_activation_monitors)
+        )
         # 0.0 polls on the first output, catching a client lost while queued.
         next_disconnect_poll = 0.0
         while True:
@@ -3376,6 +3430,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     # Intermediate beam output; skip until finished.
                     continue
                 out = build_beam_search_out(out)
+
+            if wants_monitor_output and (finished or is_stream):
+                monitor_token_start = format_monitor_output(
+                    out["meta_info"],
+                    state.activation_monitor_output,
+                    requested=True,
+                    stream=is_stream,
+                    token_start=monitor_token_start,
+                )
 
             if finished:
                 # Record response sent time right before we log finished results and metrics.
@@ -3524,7 +3587,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     tokenized_obj.mm_inputs.mm_items = [
                         copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
                     ]
-                tokenized_obj.rid = tmp_obj.regenerate_rid()
+                tokenized_obj.rid = self._regenerate_rid(tmp_obj)
                 tokenized_obj.sampling_params = copy.copy(tokenized_obj.sampling_params)
                 tokenized_obj.sampling_params.max_new_tokens = 0
                 tokenized_obj.stream = False
@@ -3568,7 +3631,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                         tokenized_obj.mm_inputs.mm_items = [
                             copy.copy(item) for item in tokenized_obj.mm_inputs.mm_items
                         ]
-                    tokenized_obj.rid = tmp_obj.regenerate_rid()
+                    tokenized_obj.rid = self._regenerate_rid(tmp_obj)
                     self._init_req_state(tmp_obj)
                     state = self.rid_to_state[tmp_obj.rid]
                     # Initial states own the references until every sample exists.
@@ -3992,8 +4055,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     ):
         if isinstance(recv_obj, (BatchStrOutput, BatchTokenIDOutput)):
             customized_info = unwrap_from_pickle(recv_obj.customized_info)
+            activation_monitor_output = (
+                recv_obj.activation_monitor_output
+                if self.has_activation_monitors
+                else None
+            )
         else:
             customized_info = None
+            activation_monitor_output = None
         pending_notify: dict[str, ReqState] = {}
         batch_notify_size = get_serving().batch_notify_size
         for i, rid in enumerate(recv_obj.rids):
@@ -4109,6 +4178,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 if request_stats.video_tokens:
                     meta_info["video_tokens"] = request_stats.video_tokens
 
+            if activation_monitor_output is not None:
+                state.activation_monitor_output = accumulate_monitor_output(
+                    state.activation_monitor_output,
+                    activation_monitor_output[i],
+                )
             if getattr(recv_obj, "output_hidden_states", None):
                 hidden_states = recv_obj.output_hidden_states[i]
                 if hidden_states is not None:

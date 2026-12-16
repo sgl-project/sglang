@@ -55,6 +55,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
+    from sglang.srt.activation_monitors.output import MonitorOutputChunk
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
     )
@@ -103,8 +104,10 @@ class SchedulerOutputStreamer:
     # Set when the scheduler first defers a response; see deferred_output.
     defer_outputs: bool = False
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    on_sidecar_lifecycle: Optional[Callable[..., None]] = None
     _test_stream_output_count: int = 0
     output_sink: OutputSink = field(init=False)
+    has_activation_monitors: bool = field(init=False)
 
     def __post_init__(self, skip_tokenizer_init: bool) -> None:
         if self.rust_server is not None:
@@ -118,6 +121,7 @@ class SchedulerOutputStreamer:
                 "a streamer's additional customized_info needs TokenizerManager "
                 "hooks (update_request_meta_info) the Rust frontend does not run"
             )
+        self.has_activation_monitors = bool(get_observability().activation_monitors)
 
     def _get_storage_backend_type(self) -> str:
         """Get storage backend type from tree_cache."""
@@ -287,6 +291,10 @@ class SchedulerOutputStreamer:
             return_logprob=return_logprob,
             return_hidden_states=return_hidden_states,
             return_routed_experts=return_routed_experts,
+            return_activation_monitors=self.has_activation_monitors
+            and any(
+                req.return_activation_monitors for req in reqs if req is not skip_req
+            ),
             return_indexer_topk=return_indexer_topk,
             return_sampling_mask=return_sampling_mask,
             spec_algorithm=self.spec_algorithm,
@@ -307,6 +315,8 @@ class SchedulerOutputStreamer:
                 self.get_request_stats if self.rust_server is not None else None
             ),
         )
+        if self.on_sidecar_lifecycle is not None:
+            self.on_sidecar_lifecycle(reqs)
         for req in reqs:
             if req is skip_req:
                 continue
@@ -461,6 +471,7 @@ class _GenerationStreamAccumulator:
     return_routed_experts: bool
     return_indexer_topk: bool
     return_sampling_mask: bool = False
+    return_activation_monitors: bool = False
     spec_algorithm: Any
     disaggregation_mode: DisaggregationMode
     default_stream_interval: int
@@ -504,6 +515,7 @@ class _GenerationStreamAccumulator:
     output_hidden_states: Optional[list] = None
     routed_experts: Optional[list] = None
     indexer_topk: Optional[list] = None
+    activation_monitor_output: Optional[list[Optional[MonitorOutputChunk]]] = None
     customized_info: dict = field(default_factory=dict)
     beam_search_output: list = field(default_factory=list)
     input_token_logprobs_val: Optional[list] = None
@@ -556,6 +568,8 @@ class _GenerationStreamAccumulator:
             self.routed_experts = []
         if self.return_indexer_topk:
             self.indexer_topk = []
+        if self.return_activation_monitors:
+            self.activation_monitor_output = []
 
         if self.return_logprob:
             self.input_token_logprobs_val = []
@@ -858,6 +872,12 @@ class _GenerationStreamAccumulator:
 
         offsets = self.output_ids_offsets
         current_output_len = offsets[-1] - offsets[-2]
+        if self.activation_monitor_output is not None:
+            self.activation_monitor_output.append(
+                req.activation_monitor_output.take(send_token_offset, len(output_ids_))
+                if req.activation_monitor_output is not None
+                else None
+            )
         if req.customized_info is not None:
             for key, req_values in req.customized_info.items():
                 is_request_level = self.is_request_level_customized_info_key(key)
@@ -977,6 +997,7 @@ class _GenerationStreamAccumulator:
                 if customized_info
                 else None
             ),
+            activation_monitor_output=self.activation_monitor_output,
             placeholder_tokens_idx=None,
             placeholder_tokens_val=None,
             # All-None means no beam item in this batch; drop the list so

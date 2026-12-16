@@ -122,6 +122,8 @@ RUST_SERVER_HANDLED_ELSEWHERE: Dict[str, str] = {
     "language_model_only": "Passed as model_config.is_multimodal (_build_server_args).",
     "image_processor_backend": "Selects the HF image processor the Rust resize mirrors (RustMmFamily).",
     "enable_watermark": "Refused in Rust-server mode (check_watermark_server_args).",
+    "activation_monitors": "Refused in Rust-server mode (validate_configuration).",
+    "activation_monitor_sidecar_probes": "Scheduler rejects prefill requests without a bootstrap host (handle_generate_request).",
     "enable_adaptive_dispatch_to_encoder": "Refused with external encoder handoff (validate_rust_server_unsupported_args).",
     "encoder_transfer_backend": "Selects the scheduler's receiver; external encoder handoff requires zmq_to_scheduler (RustServer.launch).",
     "encoder_urls": "Restricts the encoders a request's encoder_handoff may name (RustServer._attach_buffers).",
