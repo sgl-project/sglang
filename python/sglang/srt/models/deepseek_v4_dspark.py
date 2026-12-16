@@ -27,7 +27,10 @@ from sglang.srt.hardware_backend.npu.utils import is_npu_arch22, is_npu_arch35
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
-from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.dp_attention import (
+    is_dp_attention_enabled,
+    lm_head_vp_spans_replicas,
+)
 from sglang.srt.layers.layer_boundary import layer_stack
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -44,6 +47,7 @@ from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
+    lm_head_vp_group,
 )
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -503,12 +507,10 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
             )
         # Follow lm_head's group choice; attn_tp_group degenerates to size 1
         # under prefill CP while lm_head still shards over the full TP group.
-        parallel = get_parallel()
-        shard_group = (
-            parallel.attn_tp_group
-            if getattr(lm_head, "use_attn_tp_group", False)
-            else parallel.tp_group
-        )
+        if isinstance(lm_head, VocabParallelEmbedding) and lm_head.tp_group is not None:
+            shard_group = lm_head.tp_group
+        else:
+            shard_group = get_parallel().tp_group
         shard_group_size = shard_group.world_size
         if shard_group_size != tp_size:
             raise ValueError(
@@ -893,6 +895,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
         if not self.uses_own_vocab_modules:
+            if lm_head_vp_spans_replicas():
+                raise ValueError(
+                    "DSpark does not support an --lm-head-vp-size group wider than "
+                    "one attention replica."
+                )
             self.embed_tokens = embed_tokens
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
@@ -1068,6 +1075,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             local_logits = project_through_lm_head(x, self.lm_head)
         if self._opt_markov_w2_tp_shard:
             return local_logits
+        vp_group = lm_head_vp_group()
+        if (
+            vp_group is not None
+            and isinstance(self.lm_head, VocabParallelEmbedding)
+            and self.lm_head.tp_group is vp_group
+        ):
+            return vp_group.all_gather(local_logits, dim=-1)[
+                ..., : self.lm_head.org_vocab_size
+            ]
         return gather_and_crop_vocab(local_logits, self.lm_head)
 
     def compute_confidence(
