@@ -106,7 +106,7 @@ class Mm(msgspec.Struct):
         "decoded set in memory per slot. 0 selects the default: the processor "
         "worker count, plus one when the processor's GPU temporaries are freed "
         "between calls (2 with the CPU feature transport, 1 with CUDA IPC). "
-        "Applies to video in processors that decode it off the event loop.",
+        "Applies to video requests of the MiniMax-M3 processor.",
     ] = 0
     allowed_media_domains: A[
         List[str],

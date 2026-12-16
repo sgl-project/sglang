@@ -16,6 +16,7 @@ from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.processors.minimax_m3_vl import (
     MiniMaxM3VLProcessor,
     _compute_sampled_frame_indices,
@@ -364,6 +365,74 @@ class TestMediaWorkOffTheEventLoop(_ProcessorCase):
         self.assertNotEqual(threads["image"], threading.main_thread().name)
         self.assertIsNone(outputs["a"].videos)
         self.assertIsNone(outputs["b"].videos)
+
+    def test_a_cancelled_video_request_keeps_its_slot_until_its_processor_call_returns(
+        self,
+    ):
+        """A video request cancelled during its processor call keeps the decode slot
+        until that call returns, so the next video does not decode beside its frames."""
+        self.processor._requests_in_flight = 2
+        workers = MultimodalProcessorExecutor(lambda: None, max_workers=2)
+        self.addCleanup(workers.shutdown)
+        events, outputs = [], {}
+        started, release = threading.Event(), threading.Event()
+        decoders = {name: FakeDecoder(30, 10.0, 56, 56) for name in ("a", "b")}
+        for name, decoder in decoders.items():
+            decode = decoder.get_frames_as_tensor.side_effect
+
+            def record_decode(indices, name=name, decode=decode):
+                events.append(("decode", name))
+                return decode(indices)
+
+            decoder.get_frames_as_tensor.side_effect = record_decode
+
+        async def load_mm_data(*, video_data, **kwargs):
+            name = video_data[0]
+            outputs[name] = SimpleNamespace(images=[], videos=[decoders[name]])
+            return outputs[name]
+
+        def processor_call(name, processor):
+            if name == "a":
+                started.set()
+                release.wait(5)
+            events.append(("processed", name))
+            return [], [1, 2, 3], {}
+
+        async def process_and_combine(*, base_output, **kwargs):
+            name = next(n for n, o in outputs.items() if o is base_output)
+            # through the processor workers, as with --mm-processor-worker-num
+            return await workers.run(processor_call, name)
+
+        self.processor.load_mm_data = load_mm_data
+        self.processor.process_and_combine_mm_data_async = process_and_combine
+
+        def request(name):
+            return self.processor.process_mm_data_async(
+                image_data=None,
+                audio_data=None,
+                input_text="prompt",
+                request_obj=SimpleNamespace(video_data=[name]),
+            )
+
+        async def cancel_a_during_its_processor_call():
+            a = asyncio.create_task(request("a"))
+            while not started.is_set():
+                await asyncio.sleep(0.005)
+            b = asyncio.create_task(request("b"))
+            await asyncio.sleep(0.05)
+            a.cancel()
+            await asyncio.sleep(0.1)
+            events.append(("release", "a"))
+            release.set()
+            return await asyncio.gather(a, b, return_exceptions=True)
+
+        results = asyncio.run(cancel_a_during_its_processor_call())
+        self.assertIsInstance(results[0], asyncio.CancelledError)
+        self.assertNotIsInstance(results[1], BaseException)
+        # b decodes once a's processor call returns, not once a is cancelled
+        self.assertLess(events.index(("release", "a")), events.index(("decode", "b")))
+        self.assertLess(events.index(("processed", "a")), events.index(("decode", "b")))
+        self.assertIsNone(outputs["a"].videos)
 
 
 class TestMiniMaxM31Processor(CustomTestCase):

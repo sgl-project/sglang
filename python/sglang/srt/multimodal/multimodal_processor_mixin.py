@@ -2,8 +2,8 @@ import asyncio
 import concurrent.futures
 import threading
 import time
-from contextlib import contextmanager
-from typing import Any, List, Optional, Tuple
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, AsyncIterator, List, Optional, Tuple
 
 import torch
 
@@ -304,6 +304,18 @@ class MultimodalProcessorMixin:
             "--mm-decode-slots" if self.requested_mm_decode_slots else "auto",
         )
         self.media_decode_slots = asyncio.Semaphore(slots)
+
+    @asynccontextmanager
+    async def _hold_decode_slot(self, base_output) -> AsyncIterator[None]:
+        """Hold a decode slot while ``base_output``'s videos are decoded and processed.
+
+        The videos are dropped before the slot is released, on cancellation too.
+        """
+        async with self.media_decode_slots:
+            try:
+                yield
+            finally:
+                base_output.videos = None
 
     def _auto_mm_decode_slots(self) -> int:
         # One per processor worker. While a worker's GPU temporaries sit in a

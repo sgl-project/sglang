@@ -704,7 +704,9 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
 
         images_resized, video_metadata = False, None
         decodes_videos = bool(base_output.videos)
-        async with self.media_decode_slots if decodes_videos else nullcontext():
+        async with (
+            self._hold_decode_slot(base_output) if decodes_videos else nullcontext()
+        ):
             if base_output.images or base_output.videos:
                 resize = partial(
                     self._resize_loaded_media,
@@ -715,15 +717,14 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 )
                 # On the event loop this per-image work stalls the other requests;
                 # a lone request skips the worker round trip, which costs it latency.
-                if self._requests_in_flight > 1:
+                if self._requests_in_flight > 1 and decodes_videos:
                     # one video request decodes at a time, as on the event loop
+                    resized = await self.video_preprocess_executor.run_to_completion(
+                        resize
+                    )
+                elif self._requests_in_flight > 1:
                     resized = await asyncio.get_running_loop().run_in_executor(
-                        (
-                            self.video_preprocess_executor
-                            if decodes_videos
-                            else self.io_executor
-                        ),
-                        resize,
+                        self.io_executor, resize
                     )
                 else:
                     resized = resize()
@@ -742,9 +743,6 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 **({"images_resized": True} if images_resized else {}),
                 **({"input_ids": input_text} if isinstance(input_text, list) else {}),
             )
-            if decodes_videos:
-                # the slot bounds the decoded frames, so they go before it is released
-                base_output.videos = None
 
         return MultimodalProcessorOutput(
             input_ids=input_ids.tolist() if hasattr(input_ids, "tolist") else input_ids,
