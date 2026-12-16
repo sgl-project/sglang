@@ -7555,6 +7555,9 @@ impl ::serde::Serialize for GenerateRequest {
                     .unwrap_or(::serde_json::Value::Null),
             )?;
         }
+        if let Some(v) = &self.mm_routing_labels {
+            ::serde::ser::SerializeMap::serialize_entry(&mut map, "mm_routing_labels", v)?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -7611,6 +7614,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                 let mut f_return_sampling_mask = None;
                 let mut f_modalities = None;
                 let mut f_encoder_handoff = None;
+                let mut f_mm_routing_labels = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "rid" => {
@@ -7904,6 +7908,15 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                                     .map(|v| v.to_string()),
                             );
                         }
+                        "mm_routing_labels" => {
+                            if f_mm_routing_labels.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "mm_routing_labels",
+                                ));
+                            }
+                            f_mm_routing_labels =
+                                Some(map.next_value::<Option<MmRoutingLabelsList>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -7950,6 +7963,7 @@ impl<'de> ::serde::Deserialize<'de> for GenerateRequest {
                     return_sampling_mask: f_return_sampling_mask.flatten(),
                     modalities: f_modalities.flatten(),
                     encoder_handoff: f_encoder_handoff.flatten(),
+                    mm_routing_labels: f_mm_routing_labels.flatten(),
                 })
             }
         }
@@ -9341,6 +9355,34 @@ impl<'de> ::serde::Deserialize<'de> for MediaItem {
             }
         }
         deserializer.deserialize_any(V)
+    }
+}
+
+impl ::serde::Serialize for OptionalMmRoutingLabels {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.labels.serialize(serializer)
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for OptionalMmRoutingLabels {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(OptionalMmRoutingLabels {
+            labels: <Option<StringOrList> as ::serde::Deserialize>::deserialize(deserializer)?,
+        })
+    }
+}
+
+impl ::serde::Serialize for MmRoutingLabelsList {
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.items.iter())
+    }
+}
+
+impl<'de> ::serde::Deserialize<'de> for MmRoutingLabelsList {
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(MmRoutingLabelsList {
+            items: <::prost::alloc::vec::Vec<OptionalMmRoutingLabels> as ::serde::Deserialize>::deserialize(deserializer)?,
+        })
     }
 }
 
@@ -24593,6 +24635,13 @@ impl ::serde::Serialize for GetServerInfoResponse {
             &self.num_reserved_tokens,
         )?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "instance_id", &self.instance_id)?;
+        if !self.supported_generate_fields.is_empty() {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "supported_generate_fields",
+                &self.supported_generate_fields,
+            )?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -24625,6 +24674,7 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                 let mut f_skip_tokenizer_init = None;
                 let mut f_num_reserved_tokens = None;
                 let mut f_instance_id = None;
+                let mut f_supported_generate_fields = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "model_path" => {
@@ -24750,6 +24800,17 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                             f_instance_id =
                                 Some(map.next_value::<::prost::alloc::string::String>()?);
                         }
+                        "supported_generate_fields" => {
+                            if f_supported_generate_fields.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "supported_generate_fields",
+                                ));
+                            }
+                            f_supported_generate_fields = Some(
+                                map.next_value::<Option<Vec<::prost::alloc::string::String>>>()?
+                                    .unwrap_or_default(),
+                            );
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -24773,6 +24834,7 @@ impl<'de> ::serde::Deserialize<'de> for GetServerInfoResponse {
                     skip_tokenizer_init: f_skip_tokenizer_init.unwrap_or_default(),
                     num_reserved_tokens: f_num_reserved_tokens.unwrap_or_default(),
                     instance_id: f_instance_id.unwrap_or_default(),
+                    supported_generate_fields: f_supported_generate_fields.unwrap_or_default(),
                 })
             }
         }
@@ -25147,6 +25209,7 @@ impl ::serde::Serialize for KvEventSource {
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "endpoint", &self.endpoint)?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "topic", &self.topic)?;
         ::serde::ser::SerializeMap::serialize_entry(&mut map, "block_size", &self.block_size)?;
+        ::serde::ser::SerializeMap::serialize_entry(&mut map, "format", &self.format)?;
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -25167,6 +25230,7 @@ impl<'de> ::serde::Deserialize<'de> for KvEventSource {
                 let mut f_endpoint = None;
                 let mut f_topic = None;
                 let mut f_block_size = None;
+                let mut f_format = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "dp_rank" => {
@@ -25193,6 +25257,12 @@ impl<'de> ::serde::Deserialize<'de> for KvEventSource {
                             }
                             f_block_size = Some(map.next_value::<u32>()?);
                         }
+                        "format" => {
+                            if f_format.is_some() {
+                                return Err(::serde::de::Error::duplicate_field("format"));
+                            }
+                            f_format = Some(map.next_value::<::prost::alloc::string::String>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -25203,6 +25273,7 @@ impl<'de> ::serde::Deserialize<'de> for KvEventSource {
                     endpoint: f_endpoint.unwrap_or_default(),
                     topic: f_topic.unwrap_or_default(),
                     block_size: f_block_size.unwrap_or_default(),
+                    format: f_format.unwrap_or_default(),
                 })
             }
         }

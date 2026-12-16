@@ -70,6 +70,18 @@ def _reported_deployment_info() -> api_types.DeploymentInfo:
     )
 
 
+def test_kv_event_sources_report_the_configured_format():
+    """Clients pick their event decoder from this field; the publisher sets it
+    only on sources it advertises to other hosts."""
+    config = json.dumps({"publisher": "zmq", "format": "dynamo"})
+    with (
+        get_context().override_server_args(kv_events_config=config),
+        get_parallel().override(attn_dp_rank=0, dp_rank=None),
+    ):
+        (source,) = _reported_deployment_info().kv_event_sources
+    assert source.format == "dynamo"
+
+
 @pytest.mark.parametrize(
     "server_args,ranks,expected",
     [
