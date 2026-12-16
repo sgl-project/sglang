@@ -317,19 +317,14 @@ class Qwen3OmniMoeAudioEncoder(PreTrainedModel):
             cu_chunk_lens.extend([window_aftercnn] * num_full_chunks)
             if remainder:
                 cu_chunk_lens.append(remainder)
+        # Use host chunk lengths to avoid reading the maximum back from the device.
+        max_seqlen = max(cu_chunk_lens)
         cu_seqlens = torch.tensor(cu_chunk_lens, device=aftercnn_lens.device).cumsum(
             -1, dtype=torch.int32
         )
         # cu_seqlens must be on cpu because of npu_flash_attention_unpad operator restriction
         if is_npu():
             cu_seqlens = cu_seqlens.to("cpu")
-
-        # Compute the longest chunk once instead of letting every encoder layer
-        # derive it again: each `.item()` on a device tensor forces a device->host
-        # synchronization, so a 32-layer encoder paid one synchronization per
-        # layer (31 redundant ones) for every audio request.
-        seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
-        max_seqlen = int(seq_lens.max().item()) if seq_lens.numel() else 0
 
         for encoder_layer in self.layers:
             layer_outputs = encoder_layer(
