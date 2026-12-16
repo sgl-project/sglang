@@ -198,7 +198,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                     is_draft_worker=False,
                     spec_algorithm=spec_algorithm,
                 )
-                runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
+                runners = []
                 with (
                     get_context().override_server_args(
                         cuda_graph_config=SimpleNamespace(
@@ -206,10 +206,12 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                         ),
                     ),
                     get_parallel().override(attn_dp_enabled=False),
+                    # The base constructor hands over the runner being built.
                     patch.object(
                         runner_module.BaseCudaGraphRunner,
                         "__init__",
-                        return_value=None,
+                        autospec=True,
+                        side_effect=lambda runner, _: runners.append(runner),
                     ),
                     patch.object(
                         runner_module,
@@ -218,8 +220,9 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
                     ),
                     self.assertRaisesRegex(RuntimeError, "policy flags are set"),
                 ):
-                    runner.__init__(model_runner)
+                    PrefillCudaGraphRunner(model_runner)
 
+                (runner,) = runners
                 self.assertEqual(runner._qwen_bcg_multimodal_eager, multimodal_eager)
 
     def test_dummy_batch_sharding_tracks_forward_token_width(self):
