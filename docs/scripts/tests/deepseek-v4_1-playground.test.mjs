@@ -32,7 +32,7 @@ const rendererStart = playgroundSource.indexOf("  const renderCommandLines =");
 const rendererEnd = playgroundSource.indexOf("\n  // ===", rendererStart);
 assert.ok(rendererStart >= 0 && rendererEnd > rendererStart, "Could not locate renderCommandLines");
 const rendererSource = playgroundSource.slice(rendererStart, rendererEnd);
-const renderCommandLines = new Function(
+const createRenderCommandLines = (cfg) => new Function(
   "config",
   "resolveModelName",
   "interpolate",
@@ -43,21 +43,22 @@ const renderCommandLines = new Function(
   "findFlagArg",
   "resolveRouter",
   "matchConstraint",
-  `${rendererSource}\nreturn renderCommandLines;`,
+  `${rendererSource}\nreturn renderCommandLines`,
 )(
-  config,
-  (selection) => config.modelNames[`${selection.variant}|${selection.quant}`] || "test-model",
+  cfg,
+  (selection) => cfg.modelNames?.[`${selection.variant}|${selection.quant}`] || "test-model",
   (text, values, modelName) => text
     .replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => values[key] ?? `{{${key}}}`)
     .replaceAll("{{MODEL_NAME}}", modelName),
   (nodes) => Number.parseInt(nodes, 10) || 1,
   ["--attn-dp-size", "--attention-data-parallel-size"],
   {},
-  config.playgroundFeatures || {},
+  cfg.playgroundFeatures || {},
   () => null,
   () => null,
   () => true,
 );
+const renderCommandLines = createRenderCommandLines(config);
 
 const selection = {
   hw: "a5",
@@ -271,4 +272,54 @@ test("Vera Rubin recipe uses the Hugging Face checkpoint and model context defau
     assert.ok(rendered.includes("--model-path deepseek-ai/DeepSeek-V4.1-Flash-1017"));
     assert.ok(!rendered.includes("--context-length"));
   }
+});
+
+test("Playground Docker mode emits HF_TOKEN only when declared in config.placeholders", () => {
+  const nemotronSource = readFileSync(
+    new URL("src/snippets/configs/nvidia/nemotron-3.5-decision.jsx", root),
+    "utf8",
+  );
+  const nemotronConfig = new Function(`return (${nemotronSource
+    .slice(nemotronSource.indexOf("export const config =") + "export const config =".length)
+    .trim()
+    .replace(/;\s*$/, "")})`)();
+  const nemotronCell = nemotronConfig.cells[0];
+  const noPlaceholdersConfig = { ...nemotronConfig, placeholders: undefined };
+  const gatedConfig = {
+    ...nemotronConfig,
+    placeholders: {
+      ...nemotronConfig.placeholders,
+      HF_TOKEN: { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
+    },
+  };
+  for (const cfg of [nemotronConfig, noPlaceholdersConfig]) {
+    const publicRender = createRenderCommandLines(cfg);
+    for (const values of [
+      { HOST_IP: "0.0.0.0", PORT: "30000" },
+      { HOST_IP: "0.0.0.0", PORT: "30000", HF_TOKEN: "saved-token" },
+    ]) {
+      const cmd = publicRender(
+        nemotronCell,
+        nemotronCell.flags,
+        nemotronCell.env || [],
+        nemotronCell.match,
+        values,
+        null,
+        "docker",
+      );
+      assert.doesNotMatch(cmd, /HF_TOKEN/);
+      assert.ok(cmd.includes("-v ~/.cache/huggingface:/root/.cache/huggingface"));
+    }
+  }
+  const gatedRender = createRenderCommandLines(gatedConfig);
+  const gatedCmd = gatedRender(
+    nemotronCell,
+    nemotronCell.flags,
+    nemotronCell.env || [],
+    nemotronCell.match,
+    { HOST_IP: "0.0.0.0", PORT: "30000", HF_TOKEN: "test-token" },
+    null,
+    "docker",
+  );
+  assert.ok(gatedCmd.includes('--env "HF_TOKEN=test-token"'));
 });

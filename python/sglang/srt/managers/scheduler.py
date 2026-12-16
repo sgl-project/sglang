@@ -620,7 +620,7 @@ class Scheduler(
         )
         self.enable_lora = get_lora().enable_lora
         self.enable_lora_overlap_loading = get_lora().enable_lora_overlap_loading
-        self.max_loras_per_batch = get_lora().max_loras_per_batch
+        self.max_device_loras = get_lora().max_device_loras
         self.enable_overlap_mlx = (
             not get_schedule().disable_overlap_schedule and use_mlx()
         )
@@ -2986,7 +2986,7 @@ class Scheduler(
     def init_lora_drainer(self) -> None:
         if get_lora().lora_drain_wait_threshold > 0.0:
             self.lora_drainer = LoRADrainer(
-                get_lora().max_loras_per_batch,
+                get_lora().max_device_loras,
                 get_lora().lora_drain_wait_threshold,
             )
         else:
@@ -3311,6 +3311,7 @@ class Scheduler(
     def init_load_inquirer(self) -> None:
         self.total_prefill_uncached_tokens = 0
         self.total_prefill_busy_us = 0
+        self.total_prefill_steps = 0
         self.decode_moment_totals: list[float] = [0.0] * 6
         self._prev_step: Optional[Tuple[int, float, bool]] = None
         self._prev_prefill_end_ts: Optional[float] = None
@@ -3318,6 +3319,8 @@ class Scheduler(
         global_tokens = self.max_total_num_tokens * self.kv_shard_widening
         if is_cp_sharded_padded():
             global_tokens = from_cp_sharded(global_tokens)
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
         self.load_inquirer = SchedulerLoadInquirer(
             # The worker reports logical DCP capacity; add KV shard widening.
             max_total_num_tokens=global_tokens,
@@ -3348,6 +3351,7 @@ class Scheduler(
                 self.total_prefill_uncached_tokens
             ),
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
+            get_total_prefill_steps=lambda: self.total_prefill_steps,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
             # The embedded Rust listener counts its generations as it drains
@@ -3362,6 +3366,11 @@ class Scheduler(
             ),
             get_gpu_cache_eviction_age_s=getattr(
                 self.tree_cache, "gpu_cache_eviction_age_s", None
+            ),
+            get_prefetch_load_stats=(
+                self.tree_cache.get_prefetch_load_stats
+                if isinstance(self.tree_cache, UnifiedRadixCache)
+                else None
             ),
         )
 
@@ -3815,6 +3824,9 @@ class Scheduler(
         if req.session:
             if isinstance(req.finished_reason, FINISH_ABORT):
                 req.release_mm_inputs_on_abort()
+            else:
+                # The session outlives the request; its EmbeddingPool slot must not.
+                mm_inputs.offload_embedding_pool_views()
             return
         # For non-session requests, clear features and mm_inputs
         mm_inputs.release_features()
@@ -4730,10 +4742,13 @@ class Scheduler(
             deadline = time.perf_counter() - timeout_s
             inflight_batches = self._collect_inflight_batches()
             seen_rids = set()
-            for batch in inflight_batches:
-                if batch is None:
-                    continue
-                for req in batch.reqs:
+            for reqs in [
+                *(b.reqs for b in inflight_batches if b is not None),
+                # A chunked request that ran no chunk in the last pass is in no
+                # batch, whether it waited for memory or the planner skipped it.
+                self.chunked_reqs,
+            ]:
+                for req in reqs:
                     # Polling must not re-emit an abort awaiting result processing.
                     if (
                         req.rid in seen_rids
@@ -5023,8 +5038,8 @@ class Scheduler(
             # only finished requests to running_batch.
             reqs_to_exclude.add(self.chunked_req)
 
-            # A parked chunk (add_chunked_req found no budget) leaves extend_end
-            # at prefix_len: it computed no new KV, so nothing to stash.
+            # A chunk that waited or was skipped leaves extend_end at
+            # prefix_len: it computed no new KV, so nothing to stash.
             if (
                 not self.chunked_req.pp_linker_verdict_pending
                 and self.chunked_req.extend_end > self.chunked_req.prefix_len
@@ -5468,14 +5483,21 @@ class Scheduler(
         resumed_req = self.chunked_req
         if resumed_req is not None:
             resumed_req.init_next_round_input()
-            adder.chunked_req_limit = self.schedule_planner.chunked_req_limit(
-                resumed_req,
-                self.waiting_queue,
-                adder.rem_chunk_tokens or 0,
-                self.page_size,
-                processed_tokens=self.processed_tokens_counter,
-            )
-            if adder.add_chunked_req(resumed_req, self.truncation_align_size) is None:
+            chunk_tokens = adder.chunk_budget(resumed_req)
+            if adder.has_chunk_budget:
+                chunk_tokens = self.schedule_planner.next_chunk_tokens(
+                    resumed_req,
+                    self.waiting_queue,
+                    chunk_tokens,
+                    self.page_size,
+                    processed_tokens=self.processed_tokens_counter,
+                )
+            if (
+                adder.add_chunked_req(
+                    resumed_req, chunk_tokens, self.truncation_align_size
+                )
+                is None
+            ):
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
 
@@ -5486,13 +5508,13 @@ class Scheduler(
             running_loras = {req.lora_id for req in running_reqs if not req.finished()}
 
             # Account for LoRAs that are already loaded in the adder, such as chunked requests
-            running_loras.update(req.lora_id for req in adder.can_run_list)
+            running_loras.update(req.lora_id for req in adder.counted_reqs)
 
             if self.lora_drainer:
                 lora_manager = self.tp_worker.model_runner.lora_manager
                 self.lora_drainer.update_draining_state(
                     self.waiting_queue,
-                    [*running_reqs, *adder.can_run_list],
+                    [*running_reqs, *adder.counted_reqs],
                     pinned_loras=(
                         {
                             uid
@@ -5515,13 +5537,8 @@ class Scheduler(
         if use_mamba_alloc_group:
             mamba_allocator.alloc_group_begin(len(self.waiting_queue))
         buffer_pipeline = self.tree_cache.buffer_pipeline
-        # A parked chunk found no budget in this pass: admit no one ahead of it,
-        # so no batch carries a chunked request it does not run.
-        chunk_parked = (
-            self.chunked_req is not None and self.chunked_req not in adder.can_run_list
-        )
         if (
-            chunk_parked
+            adder.chunked_req_waits
             and self.disaggregation_mode == DisaggregationMode.PREFILL
             and self.has_bootstrapped_parked_chunk()
         ):
@@ -5550,7 +5567,7 @@ class Scheduler(
                 break
             # A spent pass budget admits no one, even before the first
             # candidate: the resumed chunk or mixed decode rows can spend it.
-            if chunk_parked or adder.budget_state() == AddReqResult.OTHER:
+            if adder.chunked_req_waits or adder.budget_state() == AddReqResult.OTHER:
                 break
             if self.enable_lora and not self.can_schedule_lora_req(req, running_loras):
                 if bounded_active:
@@ -5575,22 +5592,22 @@ class Scheduler(
             candidate_beam_width = (
                 req.beam_group.beam_width if req.beam_group is not None else None
             )
-            num_held_rows = sum(r.kv.holds_kv for r in adder.can_run_list)
+            counted_reqs = adder.counted_reqs
+            num_held_rows = sum(r.kv.holds_kv for r in counted_reqs)
             allocatable = self.get_num_allocatable_reqs(
                 running_bs,
                 candidate_beam_width,
                 running_batch=running_batch,
                 num_held_rows=num_held_rows,
-                admitted_reqs=adder.can_run_list,
+                admitted_reqs=counted_reqs,
             )
             if reserve_hicache_row and (
-                candidate_beam_width is not None
-                or len(adder.can_run_list) + 1 >= allocatable
+                candidate_beam_width is not None or len(counted_reqs) + 1 >= allocatable
             ):
                 # A reserved row must be reconsidered next pass, including
                 # while every running request is still decoding.
                 break
-            if len(adder.can_run_list) >= allocatable:
+            if len(counted_reqs) >= allocatable:
                 running_batch.batch_is_full = True
 
             if running_batch.batch_is_full:
@@ -5753,6 +5770,9 @@ class Scheduler(
 
         set_time_batch(can_run_list, "set_forward_entry_time")
 
+        batch_chunked_req = (
+            self.chunked_req if self.chunked_req in can_run_set else None
+        )
         # Create a new batch
         new_batch = ScheduleBatch.init_new(
             can_run_list,
@@ -5761,13 +5781,12 @@ class Scheduler(
             self.tree_cache,
             self.model_config,
             self.spec_algorithm,
-            chunked_req=self.chunked_req,
+            chunked_req=batch_chunked_req,
             has_bidir_reqs=batch_has_bidir,
         )
 
-        # A parked chunked request runs no chunk in this batch.
         new_batch.contains_last_prefill_chunk = len(can_run_list) != int(
-            self.chunked_req in can_run_set
+            batch_chunked_req is not None
         )
         new_batch.hisparse_coordinator = self.hisparse_coordinator
 
@@ -5791,7 +5810,7 @@ class Scheduler(
             self.enable_priority_scheduling,
             num_pending_tokens=self.load_inquirer._get_num_pending_tokens(
                 chunk_deduct=(
-                    self.chunked_req.extend_len if self.chunked_req is not None else 0
+                    batch_chunked_req.extend_len if batch_chunked_req is not None else 0
                 ),
             ),
         )
@@ -6792,6 +6811,7 @@ class Scheduler(
         if is_prefill:
             self.total_prefill_busy_us += step_us
             self.total_prefill_uncached_tokens += batch.extend_num_tokens
+            self.total_prefill_steps += 1
         else:
             batch_size = len(batch.reqs)
             _accumulate_decode_moment(
