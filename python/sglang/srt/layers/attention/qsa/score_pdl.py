@@ -52,6 +52,7 @@ struct Params {
   int32_t pages;
   int32_t margin;
   int32_t request64;
+  int32_t long_min;  // score_mk: 8192 (per-row path at or below it); the TP1 verify scorer: 0 (always one group)
   float scale;
 };
 
@@ -88,7 +89,7 @@ __global__ __launch_bounds__(kThreads) void score_pdl_kernel(const Params __grid
     shortest = min(shortest, len[r]);
   }
   const int64_t r0 = req_at(p, 0);
-  const bool ok = 8192 < longest && r0 != 0 && r0 == req_at(p, 1) && r0 == req_at(p, 2) && r0 == req_at(p, 3);
+  const bool ok = p.long_min < longest && r0 != 0 && r0 == req_at(p, 1) && r0 == req_at(p, 2) && r0 == req_at(p, 3);
   if (!ok) {
     // score_mk's per-row path: 256 CTAs per row, the row's own page table, all 8 q heads (one n8 tile).
     const int row = blockIdx.x >> 8, cta = blockIdx.x & 255;
@@ -278,7 +279,7 @@ struct QsaScorePdlKernel {
 
   static void run(const tvm::ffi::TensorView q, const tvm::ffi::TensorView k, const tvm::ffi::TensorView table,
                   const tvm::ffi::TensorView lengths, const tvm::ffi::TensorView request,
-                  const tvm::ffi::TensorView logits, double scale, int64_t margin) {
+                  const tvm::ffi::TensorView logits, double scale, int64_t margin, int64_t long_min) {
     using namespace host;
     auto P = SymbolicSize{"pages"};
     auto MP = SymbolicSize{"max_pages"};
@@ -303,6 +304,7 @@ struct QsaScorePdlKernel {
         .pages = static_cast<int32_t>(P.unwrap()),
         .margin = static_cast<int32_t>(margin),
         .request64 = request.dtype().bits == 64 ? 1 : 0,
+        .long_min = static_cast<int32_t>(long_min),
         .scale = static_cast<float>(scale),
     };
     LaunchKernel(1024u, qsa_score_pdl_detail::kThreads, device.unwrap(), 0).enable_pdl(kUsePDL)(kernel, params);
@@ -342,14 +344,14 @@ def _module(pdl: bool):
 
 
 def score_pdl(q, k_cache, page_table, lengths, max_model_len, req_pool_indices, score_scale=None, min_scored_len=512,
-              margin=64, out=None):
+              margin=64, out=None, long_min=8192):
     """Drop-in for ``score_mk`` (rows 4); PDL launch. Adds no kernel when the index tensors are already int32."""
     assert min_scored_len == 512 and req_pool_indices.dtype in (torch.int32, torch.int64)
     logits = out if out is not None else torch.empty((4, max_model_len), dtype=torch.float32, device=q.device)
     _module(is_arch_support_pdl()).score_pdl(
         q.contiguous(), k_cache.contiguous(), page_table.to(torch.int32).contiguous(),
         lengths.to(torch.int32).contiguous(), req_pool_indices.contiguous(), logits,
-        float(score_scale or math.sqrt(128)), int(margin))
+        float(score_scale or math.sqrt(128)), int(margin), int(long_min))
     return logits
 
 

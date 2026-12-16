@@ -1087,6 +1087,7 @@ class QSAIndexer(MultiPlatformOp):
         return_logits: bool = False,
         grouped4_only: bool = False,
         sampled_verify_topk: bool = False,
+        score_pdl_requests: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # fast_topk (k = 512) writes 0..length-1 for rows that fit k without reading
         # their scores, and never reads past a row's length.
@@ -1109,7 +1110,17 @@ class QSAIndexer(MultiPlatformOp):
         elif q.shape[0] // rows_per_group > 16:
             _log_grouped_cap_once(q.shape[0] // rows_per_group)
         use_mk = _Q38C_MK_QSA and score_q4_requests is not None and not is_batch_invariant_mode_enabled()
-        if score_q4_requests is not None and not is_batch_invariant_mode_enabled():
+        if (score_pdl_requests is not None and _QSA_SCORE_PDL and use_fast_topk and rows_per_group == 4
+                and not is_batch_invariant_mode_enabled()):
+            # LLQSA1 SP1, TP1 target verify: one 4-row group, same bits as the grouped TileLang scorer.
+            from sglang.srt.layers.attention.qsa.score_pdl import score_pdl
+
+            _log_decode_path_once("score_pdl_verify", q.shape[0])
+            logits = score_pdl(
+                q, compressed_cache, compressed_page_table, compressed_lengths,
+                max_model_len, score_pdl_requests, long_min=0,
+            )
+        elif score_q4_requests is not None and not is_batch_invariant_mode_enabled():
             if use_mk and _QSA_SCORE_PDL:
                 from sglang.srt.layers.attention.qsa.score_pdl import score_pdl as score_q4
 
@@ -1499,6 +1510,27 @@ class QSAIndexer(MultiPlatformOp):
                 and indexer_metadata.req_pool_indices.numel() == 4
             ):
                 score_q4_requests = indexer_metadata.req_pool_indices
+            score_pdl_requests = None
+            if (
+                _QSA_SCORE_PDL
+                and score_q4_requests is None
+                and is_target_verify
+                and rows_per_group == 4
+                and indexer_metadata.is_cuda_graph
+                and q.is_cuda
+                and is_sm100_supported()
+                and q.shape == (4, 8, 128)
+                and q.dtype == torch.bfloat16
+                and compressed_cache.dtype == torch.bfloat16
+                and compressed_cache.shape[1:3] == (16, 1)
+                and self.index_n_heads == 4
+                and self.block_topk == 512
+                and self.compress_ratio == 4
+                and forward_batch.req_pool_indices.numel() == 1
+                and indexer_metadata.req_pool_indices is not None
+                and indexer_metadata.req_pool_indices.numel() == 4
+            ):
+                score_pdl_requests = indexer_metadata.req_pool_indices
             selected = self.select_decode_tokens(
                 q,
                 compressed_cache,
@@ -1511,6 +1543,7 @@ class QSAIndexer(MultiPlatformOp):
                 score_q4_requests=score_q4_requests,
                 rows_per_group=rows_per_group,
                 grouped4_only=grouped4_only,
+                score_pdl_requests=score_pdl_requests,
                 # SGLANG_QSA_VERIFY_TOPK=sampled: fast_topk's exact output, faster at verify rows;
                 # SGLANG_ENABLE_QSA_DRAFT_EXTEND_UNION takes it for the grouped4 draft extend too.
                 sampled_verify_topk=(
