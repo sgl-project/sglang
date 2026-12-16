@@ -33,7 +33,7 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 _BS = 3
 
 
-def _pool(geometry=None, full_tokens=256):
+def _pool(geometry=None, full_tokens=512):
     storage, _, _ = _build(
         state=True, gamma=3, geometry=geometry, full_tokens=full_tokens
     )
@@ -93,7 +93,7 @@ class TestVerifyScratchAudit(CustomTestCase):
         self.assertTrue((backend.request_units_list[_BS - 1] == -1).all())
         self.assertTrue((backend.verify_scratch_rows_list[_BS - 1] == 0).all())
         for part in audit._scratch_parts(pool):
-            self.assertFalse(audit._written(part[:, 4:16]).any())
+            self.assertFalse(audit._written(part[:, 5:17]).any())
 
     def test_a_writer_that_rolls_its_committed_state_passes(self):
         """Verify rolls the committed conv window at its slots in place; the
@@ -193,7 +193,7 @@ class TestVerifyScratchAudit(CustomTestCase):
         """An arena backed after graph capture has only part of its reserved
         bytes backed at warmup: the audit's units and slots stay inside them,
         and it does not run when only the sink is backed."""
-        pool = _pool(full_tokens=8192)
+        pool = _pool(full_tokens=16384)
         arena = pool._arena
         raw = arena.raw
         backed = raw.numel() // 2
