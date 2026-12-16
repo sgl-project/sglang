@@ -55,7 +55,6 @@ _is_musa = current_platform.is_musa()
 _is_cpu = current_platform.is_cpu()
 _is_xpu = current_platform.is_xpu()
 _use_rocm_flydsl = get_bool_env_var("SGLANG_USE_ROCM_FLYDSL")
-_npu_layer_norm = None
 
 if _is_cuda or _is_xpu:
     from sgl_kernel import fused_add_rmsnorm, rmsnorm
@@ -63,26 +62,6 @@ if _is_cuda or _is_xpu:
 if _is_npu:
     import torch_npu
     from sgl_kernel_npu.operators.norm import fused_rmsnorm_without_weight
-
-    try:
-        from sgl_kernel_npu.operators.norm import layer_norm as _npu_layer_norm
-
-        # An older sgl_kernel_npu may provide the Python facade without the
-        # CANN layernorm operator, so probe the registered torch op as well.
-        if not hasattr(torch.ops.npu, "layernorm"):
-            _npu_layer_norm = None
-    except (ImportError, RuntimeError):
-        _npu_layer_norm = None
-
-    if _npu_layer_norm is None:
-        from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-
-        logger = init_logger(__name__)  # pylint: disable=invalid-name
-        logger.warning_once(
-            "The NPU layernorm operator is unavailable. Falling back to native layernorm. "
-            "Upgrade sgl_kernel_npu to enable it. "
-            "See: sgl-project/sgl-kernel-npu"
-        )
 
 if _is_musa:
     from sgl_kernel import fused_add_rmsnorm
@@ -506,9 +485,6 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         )
         self._forward_method = self.dispatch_forward()
 
-        if _is_npu and _npu_layer_norm is None:
-            self._forward_method = self.forward_native
-
     def _cached_fp32_param(
         self, attr: str, param: torch.Tensor | None, device: torch.device
     ) -> torch.Tensor | None:
@@ -557,15 +533,14 @@ class FP32LayerNorm(CustomOp, nn.LayerNorm):
         weight = self._cached_fp32_param("_weight_fp32_cache", self.weight, device)
         bias = self._cached_fp32_param("_bias_fp32_cache", self.bias, device)
 
-        output, _, _ = _npu_layer_norm(
-            input=inputs,
-            normalized_shape=list(self.normalized_shape),
-            weight=weight,
-            bias=bias,
-            eps=self.eps,
-            impl_mode=0,
-        )
-        return output.to(origin_dtype)
+        with torch.autocast(device_type=inputs.device.type, enabled=False):
+            return F.layer_norm(
+                inputs,
+                self.normalized_shape,
+                weight,
+                bias,
+                self.eps,
+            )
 
     def forward_xpu(self, inputs: torch.Tensor) -> torch.Tensor:
         def matches_input(param: torch.Tensor | None) -> bool:

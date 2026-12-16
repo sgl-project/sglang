@@ -11,8 +11,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
-
-# LASER stores unscaled QK scores and V in FP16.
+# Laser attention stores unscaled QK scores and V in FP16.
 _BF16_LASER_SCALE = 256.0
 
 
@@ -43,7 +42,7 @@ class LaserAttentionImpl(AttentionImpl):
     ) -> None:
         if causal or extra_impl_args.get("dropout_p", 0.0) != 0:
             raise NotImplementedError(
-                "LASER attention requires non-causal attention with zero dropout"
+                "Laser attention requires non-causal attention with zero dropout"
             )
         self.softmax_scale = (
             head_size**-0.5 if softmax_scale is None else float(softmax_scale)
@@ -76,10 +75,15 @@ class LaserAttentionImpl(AttentionImpl):
         )
         scale = self.softmax_scale
         if input_scale != 1.0:
-            # LASER stores unscaled QK and V in FP16. Compensate for both scalings.
+            # Laser attention stores unscaled QK and V in FP16. Compensate for both scalings.
             scale = scale * input_scale**2
             if abs(scale) > torch.finfo(torch.float16).max:
-                raise ValueError("Scaled LASER softmax scale exceeds the FP16 range")
+                raise ValueError(
+                    "Scaled Laser attention softmax scale exceeds the FP16 range."
+                    "Laser attention stores unscaled QK and V in FP16, "
+                    "so the softmax scale must be less than torch.finfo(torch.float16).max / 2**16 to avoid overflow, "
+                    f"but got scale={scale} > {torch.finfo(torch.float16).max / 2**16}."
+                )
             query = query / input_scale
             key = key / input_scale
             value = value / input_scale
@@ -112,7 +116,7 @@ class LaserAttentionImpl(AttentionImpl):
         cu_seqlens_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         if any(tensor.ndim != 3 for tensor in (query, key, value)):
-            raise ValueError("Packed LASER attention requires TND inputs")
+            raise ValueError("Packed Laser attention requires TND inputs")
         total = query.shape[0]
         if key.shape[0] != total or value.shape[0] != total:
             raise ValueError("Packed Q/K/V must have matching token counts")
