@@ -16,6 +16,8 @@ from unittest.mock import mock_open, patch
 import safetensors.torch
 import torch
 
+from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.model_loader.weight_utils import (
     _get_fs_type,
     _prefetch_all_checkpoints,
@@ -447,8 +449,71 @@ class TestAutoPrefetchDetection(CustomTestCase):
         self.assertFalse(should_auto_prefetch_checkpoints([]))
 
 
-class TestAutoPrefetchDispatch(TestPrefetchDispatch):
-    """The ``auto`` default must consult detection only when left unset."""
+class TestAutoPrefetchDispatch(CustomTestCase):
+    """The ``auto`` default must consult detection only when left unset.
+
+    Self-contained after #53964 pruned TestPrefetchDispatch: only the
+    detection-consulting pair of the dispatch contract lives here, with
+    the loader/patch scaffolding it needs inlined below.
+    """
+
+    def _make_loader(self, extra_config, load_format=LoadFormat.SAFETENSORS):
+        load_config = LoadConfig(
+            load_format=load_format,
+            model_loader_extra_config=extra_config,
+        )
+        return DefaultModelLoader(load_config)
+
+    def _make_source(self):
+        # model_config=None skips maybe_add_mtp_safetensors. A real Source
+        # (not a stand-in) so new fields with defaults are picked up.
+        return DefaultModelLoader.Source(
+            model_or_path="/dummy",
+            revision=None,
+            fall_back_to_pt=False,
+        )
+
+    def _server_args(self, prefetch, disable_mmap=False, drop_cache=False):
+        return SimpleNamespace(
+            weight_loader_disable_mmap=disable_mmap,
+            weight_loader_prefetch_checkpoints=prefetch,
+            weight_loader_prefetch_num_threads=4,
+            weight_loader_drop_cache_after_load=drop_cache,
+        )
+
+    def _run(self, loader, **iterator_kwargs):
+        # _get_weights_iterator returns a generator wrapping the chosen
+        # iterator; consuming it forces the eager dispatch (the if/elif/else
+        # that calls the iterator factory) to execute.
+        list(
+            loader._get_weights_iterator(
+                self._make_source(),
+                **iterator_kwargs,
+            )
+        )
+
+    def _patch_dispatch(self, prefetch, disable_mmap=False, drop_cache=False):
+        return (
+            patch.object(
+                DefaultModelLoader,
+                "_prepare_weights",
+                return_value=("/dummy", ["f.safetensors"], True),
+            ),
+            patch(
+                "sglang.srt.model_loader.loader.get_model",
+                return_value=self._server_args(prefetch, disable_mmap, drop_cache),
+            ),
+            patch(
+                "sglang.srt.model_loader.loader."
+                "buffered_multi_thread_safetensors_weights_iterator",
+                return_value=iter([]),
+            ),
+            patch(
+                "sglang.srt.model_loader.loader.safetensors_weights_iterator",
+                return_value=iter([]),
+            ),
+            patch("sglang.srt.model_loader.loader.logger.debug"),
+        )
 
     def test_unset_prefetch_consults_auto_detection(self):
         loader = self._make_loader({})
