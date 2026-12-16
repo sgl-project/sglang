@@ -76,7 +76,7 @@ pub struct ServerInfo {
     pub grpc_port: Option<u16>,
     /// Whether a prefill engine computes a request before its decode peer
     /// bootstraps: `--optimistic-prefill-attempts` above 0 or
-    /// `--disaggregation-decode-allocation-policy prefill_complete`.
+    /// `--disaggregation-decode-allocation-policy` set to `prefill_complete` or `prefill_start`.
     /// `--decode-dispatch-limit` holds decode back until earlier KV has
     /// arrived, so a prefill without either never starts. `None` when
     /// `/server_info` predates the field or did not answer.
