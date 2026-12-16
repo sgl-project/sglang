@@ -66,6 +66,8 @@ from sglang.srt.managers.scheduler_components.request_list import (
     assert_empty,
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    _direct_weight_update_error,
+    tensor_update_rejection,
     unwrap_local_serialized_tensors,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
@@ -142,6 +144,10 @@ class SchedulerWeightUpdaterManager:
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
+    # Under PP, the first refusal of a direct tensor update by role, over every
+    # stage (gather_pp_direct_update_errors), so that each stage refuses one
+    # another stage's runner would refuse before copying into its own.
+    pp_direct_update_errors: Dict[str, str] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
     def __post_init__(self) -> None:
@@ -224,6 +230,23 @@ class SchedulerWeightUpdaterManager:
         """Destroy the online model parameter update group."""
         success, message = self.tp_worker.destroy_weights_update_group(recv_req)
         return DestroyWeightsUpdateGroupReqOutput(success=success, message=message)
+
+    def gather_pp_direct_update_errors(self, pp_cpu_group, pp_size: int) -> None:
+        """Share each stage's direct-update refusals before serving starts; the
+        refusals are fixed at load, so no update has to wait for another stage."""
+        local: Dict[str, str] = {}
+        for role in ("target", "draft"):
+            for _, runner in self._select_runners(role):
+                error = _direct_weight_update_error(runner.weight_updater.get_model())
+                if error is not None:
+                    local.setdefault(role, error)
+        stages: List[Optional[Dict[str, str]]] = [None] * pp_size
+        torch.distributed.all_gather_object(stages, local, group=pp_cpu_group)
+        merged: Dict[str, str] = {}
+        for stage in stages:
+            for role, error in stage.items():
+                merged.setdefault(role, error)
+        self.pp_direct_update_errors = merged
 
     def _select_runners(self, selector: str = "all") -> List[Tuple[str, Any]]:
         roles = _parse_runner_selector(selector)
@@ -324,13 +347,32 @@ class SchedulerWeightUpdaterManager:
                 recv_req.serialized_named_tensors
             )
             runners = self._select_runners(recv_req.selector)
+            success, message = True, "Success"
+            # Check every selected runner before copying into any, so a draft
+            # that rejects the update leaves the target's weights unchanged.
+            # Under PP, a runner on another stage refuses through the table
+            # every stage shares, so no stage copies.
+            roles = _parse_runner_selector(recv_req.selector)
+            rejections = [
+                self.pp_direct_update_errors.get(role)
+                for role in ("target", "draft")
+                if role in roles and recv_req.load_format == "direct"
+            ]
+            rejections += [
+                tensor_update_rejection(
+                    runner.weight_updater.get_model(), recv_req.load_format
+                )
+                for _, runner in runners
+            ]
+            rejection = next((r for r in rejections if r is not None), None)
+            if rejection is not None:
+                success, message = False, rejection
             # A PP stage hosting none of the selected runners must not open the handles.
-            if runners and recv_req.load_format != "flattened_bucket":
+            if success and runners and recv_req.load_format != "flattened_bucket":
                 named_tensors = unwrap_local_serialized_tensors(
                     named_tensors, device=self.tp_worker.model_runner.device
                 )
-            success, message = True, "Success"
-            for _, runner in runners:
+            for _, runner in runners if success else ():
                 success, message = runner.weight_updater.update_weights_from_tensor(
                     named_tensors=named_tensors,
                     load_format=recv_req.load_format,
