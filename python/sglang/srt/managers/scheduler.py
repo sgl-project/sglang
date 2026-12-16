@@ -372,6 +372,8 @@ from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.scheduler_components.weight_updater import (
     RPC_METHODS,
     SchedulerWeightUpdaterManager,
+    gather_pp_weight_update_rejection,
+    stage_weight_update_rejection,
 )
 from sglang.srt.managers.scheduler_input_blocker import SchedulerInputBlocker
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
@@ -2943,6 +2945,11 @@ class Scheduler(
             is_fully_idle=self.is_fully_idle,
             scheduler=self,
             metrics_collector=self.metrics_collector,
+            pp_weight_update_rejection=gather_pp_weight_update_rejection(
+                get_parallel().pp_group,
+                stage_weight_update_rejection(self.tp_worker),
+                tp_group=get_parallel().tp_group,
+            ),
         )
 
     def init_checkpoint_manager(self) -> None:
