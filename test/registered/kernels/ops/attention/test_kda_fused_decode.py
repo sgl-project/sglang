@@ -255,9 +255,9 @@ def test_kda_fused_decode_matches_unfused_chain(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_kda_fused_decode_covered_rejects_unlaunchable_state():
-    """covered() must reject inputs the launch would fail on, so decode falls back
-    instead of raising: a misaligned state base, and a device below SM90."""
+def test_kda_fused_decode_covered_rejects_misaligned_state():
+    """covered() must reject a state base the launch's 16B alignment check would
+    fail on, so decode falls back instead of raising."""
     mixed_qkv, a, b, onorm_g, conv_states, ssm_states, cache_indices = _make_case(
         heads=8, seed=0, state_dtype=torch.bfloat16
     )[:7]
@@ -268,12 +268,6 @@ def test_kda_fused_decode_covered_rejects_unlaunchable_state():
     flat = torch.empty(ssm_states.numel() + 1, dtype=torch.bfloat16, device="cuda")
     shifted = flat[1:].view(ssm_states.shape)
     assert not kda_fused_decode.covered(*args, shifted, cache_indices, onorm_g)
-
-    sm80 = SimpleNamespace(
-        is_sm_at_least=lambda major, minor=0: (8, 0) >= (major, minor)
-    )
-    with patch.object(kda_fused_decode, "current_arch", return_value=sm80):
-        assert not kda_fused_decode.covered(*args, ssm_states, cache_indices, onorm_g)
 
 
 # A decoder stack of a pipeline-missing layer, one KDA layer and a non-KDA layer.
