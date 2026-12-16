@@ -85,19 +85,45 @@ def _module_to_local_device(
     except BaseException as error:
         # Module._apply's frames would hold a device copy for as long as the error lives
         traceback.clear_frames(error.__traceback__)
-        try:
-            if current_platform.is_cuda():
-                # copies queued on this stream (the prefetch one when prefetching) still
-                # write the device tensors dropped or read after this
-                torch.get_device_module().current_stream().synchronize()
-        finally:
-            # a failed wait (an async CUDA error, Ctrl-C) must not leave it split unmarked
-            if original_tensors is not None:
-                _restore_original_tensors(module, original_tensors)
-            _mark_partial_move(module, device=device, dtype=dtype)
+        _undo_failed_move(
+            module, device=device, dtype=dtype, original_tensors=original_tensors
+        )
         raise
     if dtype is not None or module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:
         module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
+
+
+_UNMARKED = object()
+
+
+def _undo_failed_move(
+    module: nn.Module,
+    *,
+    device: torch.device,
+    dtype: torch.dtype | None,
+    original_tensors: tuple[list[_ParameterRef], list[_BufferRef]] | None,
+) -> None:
+    mark_before = module.__dict__.get(_PARTIAL_MOVE_ATTR, _UNMARKED)
+    # stays if the wait or the rollback raises; a needless mark only costs a reload
+    _set_partial_move_mark(module, dtype=dtype)
+    try:
+        if current_platform.is_cuda():
+            # copies queued on this stream (the prefetch one when prefetching) still
+            # write the device tensors dropped or read after this
+            torch.get_device_module().current_stream().synchronize()
+    except BaseException:
+        # the device may be unusable (an async CUDA error) or the wait cut short
+        # (Ctrl-C): only repoint, without copying or emptying the cache
+        if original_tensors is not None:
+            _point_at_original_tensors(*original_tensors)
+        raise
+    if original_tensors is not None:
+        _restore_original_tensors(module, original_tensors)
+    if mark_before is _UNMARKED:
+        module.__dict__.pop(_PARTIAL_MOVE_ATTR)
+    else:
+        module.__dict__[_PARTIAL_MOVE_ATTR] = mark_before
+    _mark_partial_move(module, device=device, dtype=dtype)
 
 
 def _mark_partial_move(
@@ -107,11 +133,16 @@ def _mark_partial_move(
         _same_device(tensor.device, device)
         for tensor in chain(module.parameters(), module.buffers())
     ):
-        if dtype is not None or _PARTIAL_MOVE_ATTR not in module.__dict__:
-            module.__dict__[_PARTIAL_MOVE_ATTR] = dtype
+        _set_partial_move_mark(module, dtype=dtype)
     elif module.__dict__.get(_PARTIAL_MOVE_ATTR) is None:
         # pointed back whole; a dtype an earlier failure left mixed stays pending
         module.__dict__.pop(_PARTIAL_MOVE_ATTR, None)
+
+
+def _set_partial_move_mark(module: nn.Module, *, dtype: torch.dtype | None) -> None:
+    # a failure without a dtype keeps the cast an earlier failure left pending
+    if dtype is not None or _PARTIAL_MOVE_ATTR not in module.__dict__:
+        module.__dict__[_PARTIAL_MOVE_ATTR] = dtype
 
 
 def _original_tensors(

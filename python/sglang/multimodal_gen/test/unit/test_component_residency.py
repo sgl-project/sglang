@@ -958,6 +958,9 @@ def test_failed_on_device_cast_is_not_taken_for_ready(
         module[1].failures_left = 1
         with pytest.raises(torch.OutOfMemoryError):
             strategy.prepare_for_use(module, use_without_dtype, ResidencyState())
+        assert (
+            module.__dict__[residency_strategies._PARTIAL_MOVE_ATTR] is torch.bfloat16
+        )
     if in_between.endswith("use"):
         strategy.prepare_for_use(module, use_without_dtype, ResidencyState())
 
@@ -1095,7 +1098,8 @@ def test_failed_prefetch_waits_for_its_stream_before_dropping_device_copies(
     """Copies queued on the prefetch stream write the device tensors a failed prefetch
     drops, or, on a shared pool, the only copy later reads on the default stream use,
     so that stream must finish before the error leaves the prefetch. A wait that fails
-    itself (an async CUDA error, Ctrl-C) must still leave the module pointed back or marked."""
+    itself (an async CUDA error, Ctrl-C) must still leave the module pointed back and
+    marked without touching the device again; either way the next use loads it whole."""
     device = torch.device("meta")
     monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
@@ -1135,22 +1139,33 @@ def test_failed_prefetch_waits_for_its_stream_before_dropping_device_copies(
     # an event left by an earlier prefetch no longer describes this load
     strategy._ready_events["text_encoder"] = Mock()
 
+    use = ComponentUse("TextEncodingStage", "text_encoder", target_dtype=torch.bfloat16)
+
     with pytest.raises(
         KeyboardInterrupt if wait_fails else torch.OutOfMemoryError
     ) as e:
-        strategy.prefetch_for_use(
-            module, ComponentUse("TextEncodingStage", "text_encoder"), ResidencyState()
-        )
+        strategy.prefetch_for_use(module, use, ResidencyState())
 
     if wait_fails:
         assert isinstance(e.value.__context__, torch.OutOfMemoryError)
     assert devices_at_sync == [device]
     default_stream.synchronize.assert_not_called()
-    if shared_pool:
-        assert residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
-    else:
+    if not shared_pool:
         _assert_points_at_original_tensors(refs)
+    # a rollback that completed leaves no mark; a cut-short one leaves it conservatively
+    marked = residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
+    assert marked is (shared_pool or wait_fails)
+    assert device_module.empty_cache.called is not (shared_pool or wait_fails)
     assert strategy._ready_events == {}
+
+    moves = _record_moves_to(monkeypatch, module, device)
+    strategy.prepare_for_use(module, use, ResidencyState())
+    assert len(moves) == 1
+    _assert_whole_module_on(module, device)
+    assert {
+        tensor.dtype for tensor in chain(module.parameters(), module.buffers())
+    } == {torch.bfloat16}
+    assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
 
 
 def test_request_tail_uses_dynamic_component_instance():
