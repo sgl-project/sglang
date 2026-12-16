@@ -45,7 +45,7 @@ export const config = {
     "flash|fp4": "deepseek-ai/DeepSeek-V4.1-Flash",
     "flash-1017|fp4": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
     "flash-1214|fp4": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-    "flash-1214|w4a8": "DeepSeek-V4.1-Flash-1214-w4a8-Ascend",
+    "flash-1214|w4a8": "x0ken0/DeepSeek-V4.1-Flash-1214-w4a8-Ascend",
     "flash-1017|w8a8": "Eco-Tech/DeepSeek-V4.1-Flash-1017-w8a8",
   },
 
@@ -68,7 +68,7 @@ export const config = {
   curl: (sel) => {
     const ascend1214 = (sel.hw === "a3" || sel.hw === "a5") && sel.variant === "flash-1214";
     const port = ascend1214 || sel.hw === "a3" ? "8001" : "{{CURL_PORT}}";
-    const model = ascend1214 ? "dsv4" : sel.hw === "a5" ? "dsv41" : sel.hw === "a3" ? "{{A3_MODEL_PATH}}" : "{{MODEL_NAME}}";
+    const model = ascend1214 || sel.hw === "a5" ? "dsv41" : sel.hw === "a3" ? "{{A3_MODEL_PATH}}" : "{{MODEL_NAME}}";
     return `curl http://{{CURL_HOST}}:${port}/v1/chat/completions \\
 -H 'Content-Type: application/json' \\
 -d '{ "model": "${model}", "messages": [{"role":"user","content":"Hello"}] }'`;
@@ -1133,7 +1133,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
       ],
       flags: [
         "--model-path {{A3_1214_MODEL_PATH}}",
-        "--served-model-name dsv4",
+        "--served-model-name dsv41",
         "--page-size 128",
         "--tp-size 16",
         "--trust-remote-code",
@@ -1212,7 +1212,7 @@ if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfa
       ],
       flags: [
         "--model-path {{A5_1214_MODEL_PATH}}",
-        "--served-model-name dsv4",
+        "--served-model-name dsv41",
         "--host 127.0.0.1",
         "--port 8001",
         "--tp-size 8",

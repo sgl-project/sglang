@@ -102,10 +102,10 @@ for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
     assert.ok(command.includes(`--attn-dp-size ${tp}`));
     assert.ok(command.includes("--speculative-algorithm DSPARK"));
     assert.ok(command.includes("SGLANG_RAGGED_VERIFY_MODE=static"));
-    assert.ok(command.includes("--served-model-name dsv4"));
+    assert.ok(command.includes("--served-model-name dsv41"));
     assert.ok(command.includes("--port 8001"));
     assert.ok(config.curl(sel).includes(":8001/v1/chat/completions"));
-    assert.ok(config.curl(sel).includes('"model": "dsv4"'));
+    assert.ok(config.curl(sel).includes('"model": "dsv41"'));
     if (hw === "a3") {
       assert.ok(command.includes("--speculative-draft-model-path " + inputs.A3_1214_MODEL_PATH));
       assert.ok(command.includes("--speculative-draft-model-quantization modelslim"));
