@@ -40,6 +40,14 @@ struct PrefillServerInfo {
     pp_size: i64,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
+    /// Omitted, as a server that predates version negotiation answers, when
+    /// the prefill ranks did not register them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transfer_backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    header_vers: Option<Vec<u16>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transport_vers: Option<Vec<[u16; 2]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kv_layout: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -53,6 +61,9 @@ struct PrefillServerInfo {
     /// Each stage's state entries, by stage, when the stages differ.
     #[serde(skip_serializing_if = "Option::is_none")]
     state_wires: Option<Vec<Option<serde_json::Value>>>,
+    /// Non-checksum metadata row sizes registered by prefill. Older peers may omit them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aux_item_lens: Option<Vec<i64>>,
     follow_bootstrap_room: bool,
     enable_dsa_cache_layer_split: bool,
     stores_to_linker: bool,
@@ -120,12 +131,18 @@ struct Topology {
     pp_size: Option<i64>,
     page_size: Option<i64>,
     kv_cache_dtype: Option<String>,
+    transfer_backend: Option<String>,
+    /// Header layout versions (`Header Ver`) the ranks speak.
+    header_vers: Option<Vec<u16>>,
+    /// Inclusive `[min, max]` `Transport Ver` under each `header_vers` entry.
+    transport_vers: Option<Vec<[u16; 2]>>,
     kv_layout: Option<String>,
     dsv41_spec_layout: Option<serde_json::Value>,
     spec_kv_layout: Option<serde_json::Value>,
     /// Each pipeline stage's PD state entries (`state_wire`), as its ranks
     /// registered them; every rank of a stage registers the same ones.
     state_wire_by_stage: BTreeMap<i64, Option<serde_json::Value>>,
+    aux_item_lens: Option<Vec<i64>>,
     follow_bootstrap_room: Option<bool>,
     enable_dsa_cache_layer_split: Option<bool>,
     stores_to_linker: Option<bool>,
@@ -218,6 +235,12 @@ struct Route {
     #[serde(default)]
     kv_cache_dtype: Option<String>,
     #[serde(default)]
+    transfer_backend: Option<String>,
+    #[serde(default)]
+    header_vers: Option<Vec<u16>>,
+    #[serde(default)]
+    transport_vers: Option<Vec<[u16; 2]>>,
+    #[serde(default)]
     kv_layout: Option<String>,
     #[serde(default)]
     dsv41_spec_layout: Option<serde_json::Value>,
@@ -235,6 +258,8 @@ struct Route {
     /// a rank that registers none.
     #[serde(default)]
     state_wire: Option<serde_json::Value>,
+    #[serde(default)]
+    aux_item_lens: Option<Vec<i64>>,
 }
 
 async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) -> Response {
@@ -252,11 +277,17 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
 
     // Copy-on-write update. `rcu` may re-run the closure under write
     // contention, so it only reads `body` and clones what it stores.
+    let mut wire_mismatch = false;
     let mut layout_mismatch = false;
     let mut spec_mismatch = false;
     let mut state_wire_mismatch = false;
+    let mut aux_item_lens_mismatch = false;
     state.topology.rcu(|current| {
         let mut topo = (**current).clone();
+        wire_mismatch = topo.registered_count > 0
+            && (topo.transfer_backend != body.transfer_backend
+                || topo.header_vers != body.header_vers
+                || topo.transport_vers != body.transport_vers);
         layout_mismatch =
             topo.registered_count > 0 && topo.dsv41_spec_layout != body.dsv41_spec_layout;
         spec_mismatch = topo.spec_kv_layout.is_some()
@@ -266,15 +297,26 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
             .state_wire_by_stage
             .get(&body.pp_rank)
             .is_some_and(|wire| *wire != body.state_wire);
-        if layout_mismatch || spec_mismatch || state_wire_mismatch {
+        aux_item_lens_mismatch =
+            topo.registered_count > 0 && topo.aux_item_lens != body.aux_item_lens;
+        if wire_mismatch
+            || layout_mismatch
+            || spec_mismatch
+            || state_wire_mismatch
+            || aux_item_lens_mismatch
+        {
             return topo;
         }
+        topo.transfer_backend = body.transfer_backend.clone();
+        topo.header_vers = body.header_vers.clone();
+        topo.transport_vers = body.transport_vers.clone();
         topo.dsv41_spec_layout = body.dsv41_spec_layout.clone();
         if topo.spec_kv_layout.is_none() {
             topo.spec_kv_layout = body.spec_kv_layout.clone();
         }
         topo.state_wire_by_stage
             .insert(body.pp_rank, body.state_wire.clone());
+        topo.aux_item_lens = body.aux_item_lens.clone();
         topo.attn_tp_size.get_or_insert(body.attn_tp_size);
         topo.attn_cp_size.get_or_insert(body.attn_cp_size);
         topo.dp_size.get_or_insert(dp_size);
@@ -310,6 +352,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         topo
     });
 
+    if wire_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Transfer backend or PD versions differ across prefill ranks",
+        );
+    }
     if layout_mismatch {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -326,6 +374,12 @@ async fn route_put(State(state): State<Arc<Registry>>, Json(body): Json<Route>) 
         return json_error(
             StatusCode::BAD_REQUEST,
             "PD state entries differ across the ranks of one pipeline stage",
+        );
+    }
+    if aux_item_lens_mismatch {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Disaggregation metadata buffer layout differs across prefill ranks",
         );
     }
 
@@ -383,6 +437,9 @@ async fn route_get(
             pp_size: topo.pp_size.unwrap(),
             page_size: topo.page_size,
             kv_cache_dtype: topo.kv_cache_dtype.clone(),
+            transfer_backend: topo.transfer_backend.clone(),
+            header_vers: topo.header_vers.clone(),
+            transport_vers: topo.transport_vers.clone(),
             kv_layout: topo.kv_layout.clone(),
             dsv41_spec_layout: topo.dsv41_spec_layout.clone(),
             spec_kv_layout: topo.spec_kv_layout.clone(),
@@ -390,6 +447,7 @@ async fn route_get(
             // them answers, so an older decode reads a dense prefill's answer.
             state_wire: topo.state_wire().filter(truthy),
             state_wires: topo.state_wires().filter(|wires| !wires.is_empty()),
+            aux_item_lens: topo.aux_item_lens.clone(),
             follow_bootstrap_room: topo.follow_bootstrap_room.unwrap_or(true),
             enable_dsa_cache_layer_split: topo.enable_dsa_cache_layer_split.unwrap_or(false),
             stores_to_linker: topo.stores_to_linker.unwrap_or(false),
@@ -453,8 +511,8 @@ async fn query_dp_ranks(
     Json(result).into_response()
 }
 
-/// No `/health` here: the merged api router already serves it (same 200 "OK"
-/// the standalone Python bootstrap server answered, so probes are unchanged).
+/// No `/health` here: the merged api router serves it, answering the decode
+/// heartbeat without a generation probe like the standalone Python bootstrap server.
 fn router(state: Arc<Registry>) -> Router {
     Router::new()
         // Unmatched methods on a routed path get axum's built-in 405, matching
@@ -536,6 +594,8 @@ mod tests {
             "system_dp_size": 1, "system_dp_rank": 0,
             "rank_ip": "10.0.0.1", "rank_port": 17000,
             "page_size": 64, "kv_cache_dtype": "auto",
+            "transfer_backend": "mooncake",
+            "header_vers": [0], "transport_vers": [[0, 0]],
             "load_balance_method": "follow_bootstrap_room",
             "enable_dsa_cache_layer_split": false,
             "prefill_http_port": 30000,
@@ -580,6 +640,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -632,6 +693,8 @@ mod tests {
             serde_json::json!({
                 "attn_tp_size": 1, "attn_cp_size": 1, "dp_size": 1, "pp_size": 1,
                 "page_size": 64, "kv_cache_dtype": "auto",
+                "transfer_backend": "mooncake",
+                "header_vers": [0], "transport_vers": [[0, 0]],
                 "follow_bootstrap_room": true,
                 "enable_dsa_cache_layer_split": false,
                 "stores_to_linker": false,
@@ -679,6 +742,25 @@ mod tests {
         let (_, body) = request(addr, "GET", SENTINEL, None);
         let info: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(info["dsv41_spec_layout"], layout);
+    }
+
+    #[test]
+    fn aux_item_lens_round_trip_and_rank_mismatch() {
+        let (_rt, addr) = start_on_free_port();
+        let lens = serde_json::json!([8, 64, 128]);
+        let body = put_route(serde_json::json!({"aux_item_lens": lens}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&body)).0, 200);
+        assert_eq!(sentinel_info(addr)["aux_item_lens"], lens);
+
+        let incompatible = put_route(serde_json::json!({"aux_item_lens": [8, 64]}));
+        assert_eq!(request(addr, "PUT", "/route", Some(&incompatible)).0, 400);
+        let other_backend = put_route(serde_json::json!({
+            "transfer_backend": "nixl", "aux_item_lens": lens,
+        }));
+        assert_eq!(request(addr, "PUT", "/route", Some(&other_backend)).0, 400);
+        let info = sentinel_info(addr);
+        assert_eq!(info["aux_item_lens"], lens);
+        assert_eq!(info["transfer_backend"], "mooncake");
     }
 
     #[test]

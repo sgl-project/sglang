@@ -1,10 +1,8 @@
 import unittest
-from types import SimpleNamespace
-from urllib.parse import urlparse
 
 from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.run_eval import run_eval
+from sglang.test.run_eval import gsm8k_completion_args, run_eval
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
@@ -13,7 +11,7 @@ from sglang.test.test_utils import (
 )
 
 register_cuda_ci(est_time=73, stage="nightly", runner_config="1-gpu-large")
-register_amd_ci(est_time=94, suite="nightly-amd-1-gpu", nightly=True)
+register_amd_ci(est_time=94, suite="nightly-test-1-gpu-amd", nightly=True)
 
 
 class TestFP8KVCacheTritonBackend(CustomTestCase):
@@ -40,16 +38,7 @@ class TestFP8KVCacheTritonBackend(CustomTestCase):
         kill_process_tree(cls.process.pid)
 
     def test_gsm8k(self):
-        parsed_url = urlparse(self.base_url)
-        args = SimpleNamespace(
-            base_url=self.base_url,
-            model=self.model,
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=200,
-        )
+        args = gsm8k_completion_args(self.base_url, self.model, num_threads=200)
         metrics = run_eval(args)
         print(f"{metrics=}")
         self.assertGreater(metrics["score"], 0.70)

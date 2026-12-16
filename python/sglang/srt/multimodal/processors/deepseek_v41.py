@@ -37,7 +37,7 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
         self.preprocess_backend = "cpu"
         self.cpu_patchify = patchify_image
         backend = get_mm().image_processor_backend
-        if backend == "pil" or get_mm().disable_fast_image_processor:
+        if backend == "pil":
             self.preprocess_backend = "cpu"
         elif envs.SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU.get():
             self.preprocess_backend = "gpu"
@@ -73,15 +73,30 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
     async def process_mm_data_async(
         self, image_data, input_text, request_obj, *args, **kwargs
     ):
-        base = await self.load_mm_data(
-            input_text, image_data=image_data, multimodal_tokens=self.mm_tokens
-        )
-        ids = (
-            input_text
-            if isinstance(input_text, list)
-            else self._processor.encode(input_text)
-        )
-        if ids.count(self.image_token_id) != len(base.images):
+        is_tokenized = isinstance(input_text, list)
+        ids = input_text if is_tokenized else self._processor.encode(input_text)
+        # Count request images before the legacy loader can drop unmatched ones.
+        # For tokenized prompts, the IDs distinguish placeholders from literal text.
+        num_placeholders = ids.count(self.image_token_id)
+        num_images = len(image_data or [])
+        if num_placeholders != num_images:
+            raise ValueError(
+                f"Prompt has {num_placeholders} image placeholders "
+                f"but {num_images} image inputs were provided"
+            )
+        if is_tokenized:
+            self.validate_mm_data(image_data)
+            base = await self.fast_load_mm_data(
+                input_text,
+                image_data=image_data,
+                multimodal_tokens=self.mm_tokens,
+                input_ids=ids,
+            )
+        else:
+            base = await self.load_mm_data(
+                input_text, image_data=image_data, multimodal_tokens=self.mm_tokens
+            )
+        if num_placeholders != len(base.images):
             raise ValueError("Image placeholders and images must match")
         images = iter(base.images)
         tokens, items = [], []
