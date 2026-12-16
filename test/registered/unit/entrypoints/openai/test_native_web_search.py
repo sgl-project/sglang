@@ -116,7 +116,9 @@ class TestWebSearchProviderSelection(unittest.TestCase):
 
 
 class TestEpochalClientAndBrowserTool(unittest.IsolatedAsyncioTestCase):
-    BOOM_URL = "https://example.com/boom"
+    BOOM_URL = "https://example.com/boom?signature=secret-token"
+    CREDENTIALED_URL = "https://demo:dummy-token@example.org/boom"
+    MALFORMED_URL = "https://[bad/boom"
     MISSING_URL = "https://example.com/missing"
     TARGET_URL = "https://example.com/article"
 
@@ -139,7 +141,7 @@ class TestEpochalClientAndBrowserTool(unittest.IsolatedAsyncioTestCase):
         async def handle_fetch(request: web.Request):
             body = await request.json()
             requests.append((request.path, body))
-            if body["url"] == self.BOOM_URL:
+            if "/boom" in body["url"]:
                 return web.json_response(
                     {"error": {"message": "upstream exploded"}}, status=500
                 )
@@ -282,19 +284,37 @@ class TestEpochalClientAndBrowserTool(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Opened page", out)
 
     async def test_batch_fetch_reports_failures_per_url(self):
-        """A URL whose request fails must not drop the pages fetched beside it."""
+        """A URL whose request fails must not drop the pages fetched beside it,
+        not even an unparsable one, and the log keeps only its origin."""
         requests: list[tuple[str, dict]] = []
         client = await self._epochal_client(requests)
 
-        pages = await client.contents(
-            [self.BOOM_URL, self.MISSING_URL, self.TARGET_URL]
-        )
-        self.assertEqual(len(pages["results"]), 3)
-        self.assertIn("500", pages["results"][0]["error"])
-        self.assertIn("404", pages["results"][1]["error"])
-        self.assertEqual(pages["results"][1]["text"], "")
-        self.assertIsNone(pages["results"][2]["error"])
-        self.assertIn("Built-in browser backend works", pages["results"][2]["text"])
+        with self.assertLogs(
+            "sglang.srt.entrypoints.search.epochal_client", "WARNING"
+        ) as logs:
+            pages = await client.contents(
+                [
+                    self.BOOM_URL,
+                    self.CREDENTIALED_URL,
+                    self.MALFORMED_URL,
+                    self.MISSING_URL,
+                    self.TARGET_URL,
+                ]
+            )
+        logged = "\n".join(logs.output)
+        self.assertIn("https://example.com", logged)
+        self.assertIn("https://example.org", logged)
+        self.assertIn("<invalid-url>", logged)
+        for secret in ("secret-token", "dummy-token", "demo:", "/boom"):
+            self.assertNotIn(secret, logged)
+
+        errors = [page["error"] for page in pages["results"]]
+        self.assertEqual(len(errors), 5)
+        self.assertTrue(all("500" in error for error in errors[:3]), errors)
+        self.assertIn("404", errors[3])
+        self.assertEqual(pages["results"][3]["text"], "")
+        self.assertIsNone(errors[4])
+        self.assertIn("Built-in browser backend works", pages["results"][4]["text"])
 
     async def test_keyless_requests_and_http_error_mapping(self):
         seen_keys: list[str] = []
@@ -395,15 +415,28 @@ class TestExaClient(unittest.IsolatedAsyncioTestCase):
 
 class TestNativeToolServer(unittest.IsolatedAsyncioTestCase):
     async def test_browser_session_is_opened_only_when_search_is_configured(self):
+        async def handle_search(request: web.Request):
+            return web.json_response({"request_id": "req_1", "results": []})
+
+        runner, base_url = await _start_mock_server({"/v1/search": handle_search})
+        self.addAsyncCleanup(runner.cleanup)
+
         with _search_env(epochal_key="ep-key"):
             server = NativeToolServer()
             self.assertTrue(server.has_tool("browser"))
             self.assertFalse(server.has_tool("python"))
             self.assertIsNotNone(server.get_tool_description("browser"))
-            async with server.get_tool_session("browser") as session:
-                self.assertTrue(session.enabled)
-                self.assertIsInstance(session.client, EpochalClient)
+            async with server.get_tool_session("browser") as tool:
+                self.assertTrue(tool.enabled)
+                self.assertIsInstance(tool.client, EpochalClient)
+                # Keep the request local, then hold the pooled HTTP session the
+                # call opened: close() drops the client's reference to it.
+                tool.client.base_url = base_url
+                await tool.client.search("sglang")
+                http_session = tool.client._session
+                self.assertFalse(http_session.closed)
             await server.aclose()
+            self.assertTrue(http_session.closed)
 
         with _search_env():
             server = NativeToolServer()

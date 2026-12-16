@@ -1775,6 +1775,31 @@ def _browse_request(**fields):
     return ResponsesRequest(model="x", input="what is sglang?", store=False, **fields)
 
 
+def test_a_tool_call_replayed_from_history_is_not_dispatched():
+    """A follow-up replays a previous response that can itself end in a refused
+    browser.search; only a call this request generated may be dispatched."""
+    history = [
+        Message.from_role_and_content(Role.USER, "what is sglang?"),
+        Message.from_role_and_content(Role.ASSISTANT, '{"query": "sglang"}')
+        .with_channel("analysis")
+        .with_recipient("browser.search"),
+    ]
+
+    context = HarmonyContext(list(history), {"browser": Mock()})
+    assert not context.need_builtin_tool_call()
+    # A turn that hits its token cap before completing a message changes nothing.
+    context.append_output(
+        {"output_ids": [], "meta_info": {"finish_reason": {"type": "length"}}}
+    )
+    assert not context.need_builtin_tool_call()
+
+    # Nor is the replayed call counted against this request's budget.
+    budgeted = HarmonyContext(list(history), {"browser": Mock()}, max_tool_calls=0)
+    budgeted.append_output({"output_ids": [], "meta_info": {}})
+    assert budgeted.unexecuted_tool_calls == set()
+    assert not budgeted.ends_with_unexecuted_tool_call()
+
+
 def test_harmony_browser_result_continues_a_non_streaming_response():
     """The parser cannot resume past the <|call|> that ended a tool-call turn,
     so the turn after a tool result has to start on a fresh one."""

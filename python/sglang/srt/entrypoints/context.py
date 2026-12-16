@@ -94,6 +94,7 @@ class HarmonyContext(ConversationContext):
 
         self.parser = get_streamable_parser_for_assistant()
         self.num_init_messages = len(messages)
+        self._num_checked_messages = self.num_history_messages
         # TODO
         self.num_prompt_tokens = 0
         self.num_cached_tokens = 0
@@ -130,6 +131,20 @@ class HarmonyContext(ConversationContext):
         self._messages.extend(output_msgs)
         self._record_unexecutable_tool_call()
 
+    @property
+    def num_history_messages(self) -> int:
+        """How many of ``messages`` this request replayed rather than generated."""
+        return self.num_init_messages
+
+    def _generated_index(self) -> int:
+        """Index of the newest message this request generated, or -1 for none.
+
+        Only such a message may be dispatched: the history a follow-up replays
+        can itself end in a tool call this server already refused.
+        """
+        index = len(self.messages) - 1
+        return index if index >= self.num_history_messages else -1
+
     def _record_unexecutable_tool_call(self) -> None:
         """Flag a trailing tool call this server will not dispatch.
 
@@ -138,9 +153,17 @@ class HarmonyContext(ConversationContext):
         call as soon as the turn ends, so the decision has to be recorded here,
         before the caller sees the message.
         """
-        if not self.messages:
+        messages = self.messages
+        if len(messages) == self._num_checked_messages:
+            # No message completed: a streamed turn lands in many chunks, and
+            # reading the parser's messages rebuilds the whole list.
             return
-        tool_name = _builtin_tool_for(self.messages[-1].recipient)
+        # The count starts at the history boundary, so a message counted here is
+        # always one this request generated.
+        self._num_checked_messages = len(messages)
+        index = len(messages) - 1
+
+        tool_name = _builtin_tool_for(messages[index].recipient)
         if tool_name is None:
             return
         if tool_name in self.tool_sessions and (
@@ -150,15 +173,13 @@ class HarmonyContext(ConversationContext):
         logger.warning(
             "Not dispatching %s: the request did not declare the tool, or spent "
             "its max_tool_calls budget",
-            self.messages[-1].recipient,
+            messages[index].recipient,
         )
-        self.unexecuted_tool_calls.add(len(self.messages) - 1)
+        self.unexecuted_tool_calls.add(index)
 
     def ends_with_unexecuted_tool_call(self) -> bool:
         """Whether the response stopped on a tool call, so it carries no answer."""
-        if not self.messages:
-            return False
-        return len(self.messages) - 1 in self.unexecuted_tool_calls
+        return self._generated_index() in self.unexecuted_tool_calls
 
     def _record_finish_reason(self, meta_info: dict) -> None:
         # Last non-null wins: a builtin-tool continuation turn supersedes the
@@ -172,9 +193,10 @@ class HarmonyContext(ConversationContext):
         return self._messages
 
     def need_builtin_tool_call(self) -> bool:
-        if not self.messages or self.ends_with_unexecuted_tool_call():
+        index = self._generated_index()
+        if index < 0 or index in self.unexecuted_tool_calls:
             return False
-        return _builtin_tool_for(self.messages[-1].recipient) is not None
+        return _builtin_tool_for(self.messages[index].recipient) is not None
 
     async def call_tool(self) -> list[Message]:
         if not self.messages:
@@ -243,10 +265,18 @@ class StreamingHarmonyContext(HarmonyContext):
 
         self.parser = get_streamable_parser_for_assistant()
         self.encoding = get_encoding()
+        # Reading the parser's messages rebuilds the whole list, so only look
+        # when a token that ends a message landed in the chunk.
+        self._message_end_tokens = frozenset(self.encoding.stop_tokens())
         self.last_tok = None
         self.num_processed_tokens = 0
         # Output tokens of the generation turns before the current one.
         self.num_prior_turns_output_tokens = 0
+
+    @property
+    def num_history_messages(self) -> int:
+        # ``messages`` is the parser's, which holds only this request's own.
+        return 0
 
     @property
     def messages(self) -> list:
@@ -289,6 +319,9 @@ class StreamingHarmonyContext(HarmonyContext):
             for token_id in new_token_ids:
                 self.parser.process(token_id)
 
+            if any(token in self._message_end_tokens for token in new_token_ids):
+                self._record_unexecutable_tool_call()
+
         else:
             # Handle the case of tool output in direct message format
             assert len(output) == 1, "Tool output should be a single message"
@@ -304,8 +337,6 @@ class StreamingHarmonyContext(HarmonyContext):
             for tok in toks:
                 self.parser.process(tok)
             self.last_tok = toks[-1]
-
-        self._record_unexecutable_tool_call()
 
     def render_for_completion(self) -> list[int]:
         # now this list of tokens as next turn's starting tokens

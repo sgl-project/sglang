@@ -3,6 +3,7 @@ import asyncio
 import logging
 import math
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import msgspec
 
@@ -93,6 +94,20 @@ def _extract_error_message(response_text: str) -> str:
         if isinstance(parsed.get("message"), str):
             return truncate_error_body(parsed["message"])
     return truncate_error_body(response_text)
+
+
+def _log_origin(url: str) -> str:
+    """Scheme and host only: a page URL can carry credentials and a signed query.
+
+    ``netloc`` would keep the userinfo, and a malformed URL makes ``urlsplit``
+    (or ``hostname``) raise, which would abort the whole batch from a log line.
+    """
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return "<invalid-url>"
+    return f"{parts.scheme}://{host}" if host else "<unknown-host>"
 
 
 def _page_error_message(page_error: Any) -> str:
@@ -245,7 +260,12 @@ class EpochalClient(SearchClient):
         results = []
         for url, page in zip(urls, pages):
             if isinstance(page, BaseException):
-                logger.warning("Web fetch failed for %s: %r", url, page)
+                # The failure detail can quote the request, so the log gets the
+                # origin and the kind of failure, never the URL or its query.
+                detail = type(page).__name__
+                if isinstance(page, SearchClientError) and page.status_code:
+                    detail = f"{detail} (HTTP {page.status_code})"
+                logger.warning("Web fetch failed for %s: %s", _log_origin(url), detail)
                 # An exception such as TimeoutError stringifies to "", which a
                 # caller would read as "no error".
                 page = _page_error_result(url, str(page) or type(page).__name__)
