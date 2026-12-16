@@ -767,7 +767,8 @@ export const Playground = ({ config }) => {
                     <span style={s.fieldLabel}>{knob.label || knob.id.toUpperCase()}</span>
                     {renderSelect(forced ? false : knobDisplay(knob), entriesFor(knob),
                       (nv) => setKnob(knob.id, nv), base, labelFor(knob),
-                      { hideValues: hideNullFor(knob),
+                      { selectId: `${axisId}-${knob.id}`,
+                        hideValues: hideNullFor(knob),
                         disabled: kc.disabled || !!forced,
                         disabledReason: forced ? forced.reason : kc.disableReason })}
                   </span>
@@ -943,7 +944,7 @@ export const Playground = ({ config }) => {
                   <span style={s.fieldLabel}>Backend</span>
                   {renderSelect(slotDisplay("backend"), fc.backend.options || [],
                     (v) => setSlot("backend", v), base, undefined,
-                    { hideValues: [...hideNull("backend"), ...(mmAvail ? [] : ["megamoe"])] })}
+                    { selectId: `${axisId}-backend`, hideValues: [...hideNull("backend"), ...(mmAvail ? [] : ["megamoe"])] })}
                 </span>
               )}
               {fc.megamoeQuant && backendIsMega
@@ -953,7 +954,8 @@ export const Playground = ({ config }) => {
                   {renderSelect(
                     value.mmQuant != null ? value.mmQuant : ((derived && derived.mmQuant) || "w4a8"),
                     fc.megamoeQuant.options || [],
-                    (v) => setSlot("mmQuant", v), base)}
+                    (v) => setSlot("mmQuant", v), base, undefined,
+                    { selectId: `${axisId}-megamoe` })}
                 </span>
               )}
               {epShown && (
@@ -961,7 +963,7 @@ export const Playground = ({ config }) => {
                   <span style={s.fieldLabel}>{fc.ep.label || "EP"}</span>
                   {renderSelect(epState.ep, epState.entries,
                     (v) => setSlot("ep", v), base, undefined,
-                    { hideValues: hideNull("ep") })}
+                    { selectId: `${axisId}-ep`, hideValues: hideNull("ep") })}
                 </span>
               )}
             </div>
@@ -1012,7 +1014,7 @@ export const Playground = ({ config }) => {
         return { flags, env };
       },
 
-      render: ({ axisId, value, setValue, fc, base, s, h, renderChip, derived }) => {
+      render: ({ axisId, value, setValue, fc, base, s, h, renderChip, renderAxisNote, derived }) => {
         const visible = (fc.items || [])
           .map((item) => ({ item, c: h.evaluateChip(item, base) }))
           .filter(({ c }) => !c.hidden);
@@ -1085,7 +1087,7 @@ export const Playground = ({ config }) => {
 
       apply: (args) => applySpeculativeOption(args),
 
-      render: ({ axisId, value, setValue, fc, base, s, h, renderChip, derived }) => {
+      render: ({ axisId, value, setValue, fc, base, s, h, renderChip, renderAxisNote, derived }) => {
         const opts = fc.options || [];
         if (!opts.length) return null;
         // Display: explicit pick (!= "current") > derived.
@@ -1115,7 +1117,7 @@ export const Playground = ({ config }) => {
                 </span>
               ))}
             </div>
-            {note && <div style={s.axisNote}>{note}</div>}
+            {note && renderAxisNote(note)}
           </div>
         );
       },
@@ -1313,7 +1315,7 @@ export const Playground = ({ config }) => {
         return null;
       },
 
-      render: ({ axisId, value, setValue, fc, base, s, h, renderSelect }) => {
+      render: ({ axisId, value, setValue, fc, base, s, h, renderSelect, renderAxisNote }) => {
         const setSlot = (k, v) => setValue({ ...value, [k]: v });
         const showModes = (fc.modes || []).length > 0 && !findCell(config.cells, base)?.pd;
         const showBackends = (fc.transferBackends || []).length > 0;
@@ -1334,25 +1336,28 @@ export const Playground = ({ config }) => {
                 <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Mode</span>
                   {renderSelect(value.mode, fc.modes,
-                    (v) => setSlot("mode", v), base)}
+                    (v) => setSlot("mode", v), base, undefined,
+                    { selectId: `${axisId}-mode` })}
                 </span>
               )}
               {showBackends && (
                 <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Transfer Backend</span>
                   {renderSelect(value.transferBackend, fc.transferBackends,
-                    (v) => setSlot("transferBackend", v), base)}
+                    (v) => setSlot("transferBackend", v), base, undefined,
+                    { selectId: `${axisId}-transfer` })}
                 </span>
               )}
               {showIb && (
                 <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>IB Device</span>
                   {renderSelect(value.ibDevice, fc.ibDevices,
-                    (v) => setSlot("ibDevice", v), base)}
+                    (v) => setSlot("ibDevice", v), base, undefined,
+                    { selectId: `${axisId}-ib` })}
                 </span>
               )}
             </div>
-            {note && <div style={s.axisNote}>{note.text}</div>}
+            {note && renderAxisNote(note.text)}
           </div>
         );
       },
@@ -1406,7 +1411,8 @@ export const Playground = ({ config }) => {
                 <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Host ratio</span>
                   {renderSelect(value.hostRatio, fc.hostRatios,
-                    (v) => setSlot("hostRatio", v), base)}
+                    (v) => setSlot("hostRatio", v), base, undefined,
+                    { selectId: `${axisId}-host-ratio` })}
                 </span>
               )}
             </div>
@@ -1564,14 +1570,16 @@ export const Playground = ({ config }) => {
                 <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Storage</span>
                   {renderSelect(backend, fc.backends,
-                    (v) => setSlot("backend", v), base)}
+                    (v) => setSlot("backend", v), base, undefined,
+                    { selectId: `${axisId}-backend` })}
                 </span>
               )}
               {hasPolicies && (
                 <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Write</span>
                   {renderSelect(writePolicy, fc.writePolicies,
-                    (v) => setSlot("writePolicy", v), base)}
+                    (v) => setSlot("writePolicy", v), base, undefined,
+                    { selectId: `${axisId}-write-policy` })}
                 </span>
               )}
             </div>
@@ -1657,7 +1665,7 @@ export const Playground = ({ config }) => {
         return { flags, env };
       },
 
-      render: ({ axisId, value, setValue, fc, base, s, h, renderChip, renderSelect, derived }) => {
+      render: ({ axisId, value, setValue, fc, base, s, h, renderChip, renderSelect, renderAxisNote, derived }) => {
         if (fc.onlyHw && !fc.onlyHw.includes(base.hw)) return null;
         const setSlot = (k, v) => setValue({ ...value, [k]: v });
         const roleOverride = umbpRoleOverride(fc, base, h);
@@ -1687,12 +1695,13 @@ export const Playground = ({ config }) => {
                 <span className="sg-pg-field" style={s.field}>
                   <span style={s.fieldLabel}>Backend</span>
                   {renderSelect(backend, fc.backends,
-                    (v) => setSlot("backend", v), base)}
+                    (v) => setSlot("backend", v), base, undefined,
+                    { selectId: `${axisId}-backend` })}
                 </span>
               )}
             </div>
             {enabled && !needsDp && roleOverride && roleOverride.note && (
-              <div style={s.axisNote}>{roleOverride.note}</div>
+              renderAxisNote(roleOverride.note)
             )}
           </div>
         );
@@ -1810,7 +1819,7 @@ export const Playground = ({ config }) => {
         return { flags, env };
       },
 
-      render: ({ axisId, value, setValue, fc, base, s, h, renderChip, derived }) => {
+      render: ({ axisId, value, setValue, fc, base, s, h, renderChip, renderAxisNote, derived }) => {
         const renderSpecTitle = (title) => {
           const m = typeof title === "string" ? /^(.+?)\s+\((--[^)]+)\)$/.exec(title) : null;
           if (!m) return title;
@@ -2331,18 +2340,16 @@ export const Playground = ({ config }) => {
       overflowWrap: "anywhere",
     },
     select: {
-      padding: "5px 26px 4px 10px",
+      padding: "0 10px",
+      minHeight: "28px",
       minWidth: "68px",
       maxWidth: "100%",
       boxSizing: "border-box",
-      overflow: "hidden",
-      textOverflow: "ellipsis",
-      whiteSpace: "nowrap",
       borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px",
       fontSize: "12px",
       cursor: "pointer",
-      lineHeight: "1.4",
+      lineHeight: "1",
     },
     rowFlex: { display: "flex", flexWrap: "wrap", gap: "6px", alignItems: "center", flex: 1, minWidth: 0 },
     subRow: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: "10px", minWidth: 0 },
@@ -2402,6 +2409,7 @@ export const Playground = ({ config }) => {
     // inside the axis card, so it reads as a condition on the pick rather
     // than on the composed command.
     axisNote: {
+      display: "flex", alignItems: "flex-start", gap: "7px",
       margin: "6px 0 0", padding: "6px 10px", borderRadius: "6px",
       fontSize: "11px", lineHeight: "1.65",
       background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
@@ -2412,11 +2420,15 @@ export const Playground = ({ config }) => {
     // override) command turns speculative decoding on without setting
     // --max-running-requests (SGLang then caps it at 48).
     mtpWarn: {
+      display: "flex", alignItems: "flex-start", gap: "8px",
       margin: "8px 12px", padding: "8px 12px", borderRadius: "8px",
       fontSize: "12px", lineHeight: "1.65",
       background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
       color: isDark ? "#fde68a" : "#92400e",
       border: `1px solid ${isDark ? "rgba(245, 158, 11, 0.28)" : "#fcd34d"}`,
+    },
+    mtpWarnIcon: {
+      display: "inline-flex", flexShrink: 0, marginTop: "2px",
     },
     diffLineUnchanged: { display: "block" },
     diffLineAdded: {
@@ -2675,6 +2687,35 @@ export const Playground = ({ config }) => {
       window.removeEventListener("sglang-deploy-sel", onSelEvent);
     };
   }, []);
+
+  const [openSelectKey, setOpenSelectKey] = useState(null);
+  const [openSelectActiveIdx, setOpenSelectActiveIdx] = useState(0);
+  const selectWrapRefs = useRef({});
+  const selectTriggerRefs = useRef({});
+  useEffect(() => {
+    setOpenSelectKey(null);
+  }, [base]);
+  useEffect(() => {
+    if (!openSelectKey) return;
+    const onPointerDown = (e) => {
+      const wrap = selectWrapRefs.current[openSelectKey];
+      if (wrap && !wrap.contains(e.target)) setOpenSelectKey(null);
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        const trigger = selectTriggerRefs.current[openSelectKey];
+        setOpenSelectKey(null);
+        if (trigger && typeof trigger.focus === "function") trigger.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openSelectKey]);
 
   // Calculator-computed --mamba-full-memory-ratio pair (K3): `eff` matches the
   // composed command (with playground overrides), `base` matches the base view.
@@ -3156,6 +3197,22 @@ export const Playground = ({ config }) => {
         </svg>
       );
     }
+    if (name === "warning") {
+      return (
+        <svg {...svgProps} width="16" height="16" strokeWidth="2">
+          <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+          <path d="M12 9v4" />
+          <path d="M12 17h.01" />
+        </svg>
+      );
+    }
+    if (name === "chevron") {
+      return (
+        <svg {...svgProps} width="12" height="12" strokeWidth="2">
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      );
+    }
     return (
       <svg {...svgProps}>
         <path d="M20 7h-9" />
@@ -3209,13 +3266,19 @@ export const Playground = ({ config }) => {
     );
   };
 
-  // Dropdown over a chip-schema `entries` array. Hidden entries excluded;
-  // disabled get a "(n/a)" suffix. Uses the option index as the <select>
-  // value to dodge form-value serialization; `onPick` gets the original
-  // value. `labelFor` is an optional label resolver; `opts.hideValues`
-  // suppresses values (e.g. the inherit sentinel when a base default exists).
-  // `opts.disabled` grays the whole select (knob-level gating), with
-  // `opts.disabledReason` as the hover tooltip.
+  // Custom accessible dropdown over a chip-schema `entries` array. Hidden
+  // entries are excluded; disabled entries show "(n/a)" and cannot be picked.
+  // Renders an anchored listbox matching trigger width and spawning below it.
+  const renderAxisNote = (text) => {
+    const clean = typeof text === "string" ? text.replace(/^⚠️?\s*/, "") : text;
+    return (
+      <div style={s.axisNote}>
+        <span style={{ ...s.mtpWarnIcon, marginTop: "1px" }} aria-hidden="true">{renderUiIcon("warning")}</span>
+        <div>{clean}</div>
+      </div>
+    );
+  };
+
   const renderSelect = (current, entries, onPick, base, labelFor, opts = {}) => {
     const hideSet = new Set(opts.hideValues || []);
     const items = [];
@@ -3231,28 +3294,117 @@ export const Playground = ({ config }) => {
     }
     let idx = items.findIndex((c) => c.value === current);
     if (idx === -1) idx = 0;
+    const selectKey = opts.selectId || items.map((c) => c.label).join("|");
+    const menuId = `sg-pg-select-menu-${String(selectKey).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+    const isDisabled = !!opts.disabled || items.length === 0;
+    const isOpen = !isDisabled && openSelectKey === selectKey;
+    const currentItem = items[idx] || { label: "" };
+    const currentText = `${currentItem.label}${currentItem.disabled ? " (n/a)" : ""}`;
+    const findNextEnabled = (start, delta) => {
+      if (!items.length) return 0;
+      for (let step = 1; step <= items.length; step += 1) {
+        const candidate = (start + delta * step + items.length) % items.length;
+        if (!items[candidate].disabled) return candidate;
+      }
+      return start;
+    };
+    const openMenu = () => {
+      if (isDisabled) return;
+      setOpenSelectActiveIdx(items[idx] && !items[idx].disabled ? idx : findNextEnabled(-1, 1));
+      setOpenSelectKey(selectKey);
+    };
+    const chooseItem = (item) => {
+      if (!item || item.disabled) return;
+      onPick(item.value);
+      setOpenSelectKey(null);
+      const trigger = selectTriggerRefs.current[selectKey];
+      if (trigger && typeof trigger.focus === "function") trigger.focus();
+    };
     return (
-      <select
-        className="sg-command-select"
-        style={{ ...s.select, ...(opts.disabled ? s.chipDisabled : {}) }}
-        disabled={!!opts.disabled}
-        title={opts.disabled ? (opts.disabledReason || "Not available") : ""}
-        value={idx}
-        onChange={(e) => {
-          const next = items[parseInt(e.target.value, 10)];
-          if (next && !next.disabled) onPick(next.value);
-        }}
+      <div
+        className="sg-command-select-wrap"
+        data-open={isOpen ? "true" : "false"}
+        ref={(el) => { selectWrapRefs.current[selectKey] = el; }}
       >
-        {items.map((c, i) => (
-          <option
-            key={i}
-            value={i}
-            disabled={c.disabled}
+        <button
+          type="button"
+          ref={(el) => { selectTriggerRefs.current[selectKey] = el; }}
+          className="sg-command-select"
+          role="combobox"
+          aria-haspopup="listbox"
+          aria-expanded={isOpen}
+          aria-controls={menuId}
+          aria-activedescendant={isOpen ? `${menuId}-opt-${openSelectActiveIdx}` : undefined}
+          style={{ ...s.select, ...(isDisabled ? s.chipDisabled : {}) }}
+          disabled={isDisabled}
+          title={opts.disabled ? (opts.disabledReason || "Not available") : ""}
+          onClick={() => {
+            if (isOpen) setOpenSelectKey(null);
+            else openMenu();
+          }}
+          onKeyDown={(e) => {
+            if (isDisabled) return;
+            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+              e.preventDefault();
+              if (!isOpen) openMenu();
+              else setOpenSelectActiveIdx((cur) => findNextEnabled(cur, e.key === "ArrowDown" ? 1 : -1));
+            } else if (e.key === "Home" && isOpen) {
+              e.preventDefault();
+              setOpenSelectActiveIdx(findNextEnabled(-1, 1));
+            } else if (e.key === "End" && isOpen) {
+              e.preventDefault();
+              setOpenSelectActiveIdx(findNextEnabled(0, -1));
+            } else if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              if (!isOpen) openMenu();
+              else chooseItem(items[openSelectActiveIdx]);
+            } else if (e.key === "Tab" && isOpen) {
+              setOpenSelectKey(null);
+            }
+          }}
+        >
+          <span className="sg-command-select-sizer" aria-hidden="true">
+            {items.map((c, i) => (
+              <span key={i}>{c.label}{c.disabled ? " (n/a)" : ""}</span>
+            ))}
+          </span>
+          <span className="sg-command-select-value">{currentText}</span>
+          <span className="sg-command-select-chevron" aria-hidden="true">{renderUiIcon("chevron")}</span>
+        </button>
+        {isOpen && (
+          <div
+            id={menuId}
+            role="listbox"
+            className="sg-command-select-menu"
           >
-            {c.label}{c.disabled ? " (n/a)" : ""}
-          </option>
-        ))}
-      </select>
+            {items.map((c, i) => {
+              const active = i === idx;
+              const highlighted = i === openSelectActiveIdx;
+              return (
+                <button
+                  key={i}
+                  id={`${menuId}-opt-${i}`}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  disabled={c.disabled}
+                  aria-disabled={c.disabled ? "true" : undefined}
+                  data-highlighted={!c.disabled && highlighted ? "true" : "false"}
+                  className="sg-command-select-option"
+                  onMouseEnter={() => { if (!c.disabled) setOpenSelectActiveIdx(i); }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => chooseItem(c)}
+                >
+                  <span className="sg-command-select-option-label">
+                    {c.label}{c.disabled ? " (n/a)" : ""}
+                  </span>
+                  {active && <span className="sg-command-select-check" aria-hidden="true">{renderUiIcon("check")}</span>}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
     );
   };
 
@@ -3309,10 +3461,13 @@ export const Playground = ({ config }) => {
   // nothing to compose on top of it; show the same banner as the Deploy panel.
   if (baseCell && baseCell.redirect) return (
     <div style={s.container} className="not-prose sg-command-visualizer" data-sg-playground="true">
-      <div style={{ ...s.baseStrip, display: "block", lineHeight: "1.55" }}>
-        ⚠️ {baseCell.warn
-          ? renderWarn(baseCell.warn)
-          : "This platform is not configured through the Playground."}
+      <div style={{ ...s.baseStrip, display: "flex", alignItems: "flex-start", gap: "8px", lineHeight: "1.55" }}>
+        <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+        <div>
+          {baseCell.warn
+            ? renderWarn(baseCell.warn)
+            : "This platform is not configured through the Playground."}
+        </div>
       </div>
     </div>
   );
@@ -3383,7 +3538,7 @@ export const Playground = ({ config }) => {
         const rendered = handler.render({
           axisId, value: deltas[axisId], setValue,
           // constraintBase = 5 cell dims + cross-axis facts (dpAttnOn, pdMode).
-          fc, base: constraintBase, s, h: helpers, renderChip, renderSelect,
+          fc, base: constraintBase, s, h: helpers, renderChip, renderSelect, renderAxisNote,
           derived: derivedMap[axisId] || null,
         });
         const group = exclusiveGroupsFor(axisId, constraintBase).find(
@@ -3503,16 +3658,22 @@ export const Playground = ({ config }) => {
           </pre>
           {pgSpecHint && (
             <div style={s.mtpWarn}>
-              {pgPdRole ? (
-                <>⚠️ Speculative decoding ({pgSpecAlgoName}) is on. For a target concurrency of N, set <code>--max-running-requests &lt;N*2&gt;</code> on <strong>both</strong> the prefill and decode roles. That ceiling is server-wide and floor-divided by <code>attn_dp_size</code>, so size the decode graphs to the per-rank batch it leaves: <code>--cuda-graph-bs-decode</code> up to <code>N*2 / dp_size</code>.</>
-              ) : (
-                <>⚠️ Speculative decoding ({pgSpecAlgoName}) is on. SGLang resets <code>--max-running-requests</code> to <strong>48</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</>
-              )}
+              <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+              <div>
+                {pgPdRole ? (
+                  <>Speculative decoding ({pgSpecAlgoName}) is on. For a target concurrency of N, set <code>--max-running-requests &lt;N*2&gt;</code> on <strong>both</strong> the prefill and decode roles. That ceiling is server-wide and floor-divided by <code>attn_dp_size</code>, so size the decode graphs to the per-rank batch it leaves: <code>--cuda-graph-bs-decode</code> up to <code>N*2 / dp_size</code>.</>
+                ) : (
+                  <>Speculative decoding ({pgSpecAlgoName}) is on. SGLang resets <code>--max-running-requests</code> to <strong>48</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</>
+                )}
+              </div>
             </div>
           )}
           {pgCpDpHint && (
             <div style={s.mtpWarn}>
-              ⚠️ Interleave prefill-CP together with DP-Attention: current SGLang releases assert <code>attn_dp_size == 1</code> for the interleave layout, so this command fails at startup. Combined CP + DP-Attention support is planned upstream. Keep one of the two off until it lands.
+              <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+              <div>
+                Interleave prefill-CP together with DP-Attention: current SGLang releases assert <code>attn_dp_size == 1</code> for the interleave layout, so this command fails at startup. Combined CP + DP-Attention support is planned upstream. Keep one of the two off until it lands.
+              </div>
             </div>
           )}
         </div>

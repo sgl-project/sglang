@@ -29,11 +29,39 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
   const [expandedCards, setExpandedCards] = useState({});
   const [popoverState, setPopoverState] = useState({ open: null, dismissed: [], guard: null });
   const [tagRowMetrics, setTagRowMetrics] = useState({ width: 204, font: "" });
+  const [mobileSelectOpen, setMobileSelectOpen] = useState(false);
+  const [mobileSelectIdx, setMobileSelectIdx] = useState(0);
   const dirRef = useRef(null);
+  const mobileSelectWrapRef = useRef(null);
+  const mobileSelectTriggerRef = useRef(null);
   const popoverTimerRef = useRef(null);
   const popoverStateRef = useRef(popoverState);
   popoverStateRef.current = popoverState;
   const lastPointerRef = useRef({ x: null, y: null });
+
+  useEffect(() => {
+    if (!mobileSelectOpen) return;
+    const onPointerDown = (e) => {
+      if (mobileSelectWrapRef.current && !mobileSelectWrapRef.current.contains(e.target)) {
+        setMobileSelectOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setMobileSelectOpen(false);
+        if (mobileSelectTriggerRef.current && typeof mobileSelectTriggerRef.current.focus === "function") {
+          mobileSelectTriggerRef.current.focus();
+        }
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [mobileSelectOpen]);
 
   const openPopover = popoverState.open;
   const dismissedPopovers = popoverState.dismissed;
@@ -1025,27 +1053,137 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
 
         <div className="sgc-dir-row">
           <span className="sgc-dir-label">{isUseCases ? "Use case" : "Modality"}</span>
-          <select
-            className="sgc-dir-mobile-select"
-            aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
-            value={roleModality
+          {(() => {
+            const mobileVal = roleModality
               ? (roleModality === "action" ? "action-policies" : "world-models-and-simulation")
-              : (selected || "")}
-            onChange={(e) => navigate(e.target.value, filters)}
-          >
-            <option value="">{isUseCases ? "All use cases" : `All (${matches.length})`}</option>
-            {roleModality === "action" ? (
-              <option value="action-policies">Action policies ({filtered.length})</option>
-            ) : null}
-            {roleModality === "video" ? (
-              <option value="world-models-and-simulation">World models and simulation ({filtered.length})</option>
-            ) : null}
-            {keys.map((tag) => (
-              <option key={tag} value={tag}>
-                {labels[tag] || tag} ({counts[tag] || 0})
-              </option>
-            ))}
-          </select>
+              : (selected || "");
+            const mobileOptions = [
+              { value: "", label: isUseCases ? "All use cases" : `All (${matches.length})` },
+              ...(roleModality === "action" ? [{ value: "action-policies", label: `Action policies (${filtered.length})` }] : []),
+              ...(roleModality === "video" ? [{ value: "world-models-and-simulation", label: `World models and simulation (${filtered.length})` }] : []),
+              ...keys.map((tag) => ({ value: tag, label: `${labels[tag] || tag} (${counts[tag] || 0})` })),
+            ];
+            const currentIdx = Math.max(0, mobileOptions.findIndex((opt) => opt.value === mobileVal));
+            const currentOpt = mobileOptions[currentIdx] || mobileOptions[0];
+            const openMobileMenu = () => {
+              setMobileSelectIdx(currentIdx);
+              setMobileSelectOpen(true);
+            };
+            const pickMobileOption = (opt) => {
+              if (!opt) return;
+              navigate(opt.value, filters);
+              setMobileSelectOpen(false);
+              if (mobileSelectTriggerRef.current && typeof mobileSelectTriggerRef.current.focus === "function") {
+                mobileSelectTriggerRef.current.focus();
+              }
+            };
+            return (
+              <div
+                ref={mobileSelectWrapRef}
+                className="sgc-dir-mobile-select-wrap"
+                data-open={mobileSelectOpen ? "true" : "false"}
+              >
+                <button
+                  type="button"
+                  ref={mobileSelectTriggerRef}
+                  className="sgc-dir-mobile-select"
+                  role="combobox"
+                  aria-haspopup="listbox"
+                  aria-expanded={mobileSelectOpen}
+                  aria-controls="sgc-dir-mobile-menu"
+                  aria-activedescendant={mobileSelectOpen ? `sgc-dir-mobile-opt-${mobileSelectIdx}` : undefined}
+                  aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
+                  onClick={() => {
+                    if (mobileSelectOpen) setMobileSelectOpen(false);
+                    else openMobileMenu();
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      if (!mobileSelectOpen) openMobileMenu();
+                      else {
+                        const delta = e.key === "ArrowDown" ? 1 : -1;
+                        setMobileSelectIdx((idx) => (idx + delta + mobileOptions.length) % mobileOptions.length);
+                      }
+                    } else if (e.key === "Home" && mobileSelectOpen) {
+                      e.preventDefault();
+                      setMobileSelectIdx(0);
+                    } else if (e.key === "End" && mobileSelectOpen) {
+                      e.preventDefault();
+                      setMobileSelectIdx(mobileOptions.length - 1);
+                    } else if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      if (!mobileSelectOpen) openMobileMenu();
+                      else pickMobileOption(mobileOptions[mobileSelectIdx]);
+                    } else if (e.key === "Tab" && mobileSelectOpen) {
+                      setMobileSelectOpen(false);
+                    }
+                  }}
+                >
+                  <span className="sgc-dir-mobile-select-value">{currentOpt ? currentOpt.label : ""}</span>
+                  <svg
+                    className="sgc-dir-mobile-select-chevron"
+                    width="12"
+                    height="12"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                </button>
+                {mobileSelectOpen ? (
+                  <div
+                    id="sgc-dir-mobile-menu"
+                    role="listbox"
+                    aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
+                    className="sgc-dir-mobile-select-menu"
+                  >
+                    {mobileOptions.map((opt, idx) => {
+                      const active = opt.value === mobileVal;
+                      const highlighted = idx === mobileSelectIdx;
+                      return (
+                        <button
+                          key={opt.value || "__all__"}
+                          id={`sgc-dir-mobile-opt-${idx}`}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          data-highlighted={highlighted ? "true" : "false"}
+                          className="sgc-dir-mobile-select-option"
+                          onMouseEnter={() => setMobileSelectIdx(idx)}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => pickMobileOption(opt)}
+                        >
+                          <span>{opt.label}</span>
+                          {active ? (
+                            <svg
+                              className="sgc-dir-mobile-select-check"
+                              width="13"
+                              height="13"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2.1"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path d="M20 6 9 17l-5-5" />
+                            </svg>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })()}
           <div className="sgc-dir-pills" role="group" aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}>
             <button
               type="button"

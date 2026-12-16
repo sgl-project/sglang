@@ -595,7 +595,7 @@ export const AgentX = ({ data: input }) => {
   const S = {
     wrap: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "6px" },
     card: {
-      padding: "8px 12px", border: `1px solid ${border}`, borderLeft: `3px solid ${accent}`,
+      padding: "8px 12px", border: `1px solid ${border}`,
       borderRadius: "8px", display: "flex", alignItems: "flex-start", gap: "12px",
       background: isDark ? "#242424" : "#ffffff",
     },
@@ -646,7 +646,7 @@ export const AgentX = ({ data: input }) => {
     },
     meta: { fontSize: "12px", color: muted, lineHeight: 1.75, overflowWrap: "anywhere" },
     window: {
-      border: `1px solid ${border}`, borderLeft: `3px solid ${accent}`,
+      border: `1px solid ${border}`,
       borderRadius: "8px", overflow: "hidden", background: isDark ? "#181818" : "#fafafa",
     },
     winBar: {

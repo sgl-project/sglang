@@ -297,7 +297,7 @@ export const KimiK3MambaRatioCalculator = () => {
 
   if (ratioNotApplicable) {
     return (
-      <div className="not-prose sg-command-visualizer sg-mamba-calc" style={{ padding: "14px", border: `1px solid ${colors.border}`, borderLeft: `3px solid ${colors.accent}`, borderRadius: "8px", background: colors.panel, color: colors.muted, fontSize: "13px" }}>
+      <div className="not-prose sg-command-visualizer sg-mamba-calc" style={{ padding: "14px", border: `1px solid ${colors.border}`, borderRadius: "8px", background: colors.panel, color: colors.muted, fontSize: "13px" }}>
         {explicitSizing
           ? <>This recipe sizes the KDA state pool explicitly with <code style={{ color: colors.text }}>--max-mamba-cache-size</code>, so the ratio calculator does not apply.</>
           : <>This recipe runs on Ascend NPUs, which size the KDA state pool and the MLA KV pool internally and never set <code style={{ color: colors.text }}>--mamba-full-memory-ratio</code>, so the ratio calculator does not apply.</>}
@@ -314,7 +314,6 @@ export const KimiK3MambaRatioCalculator = () => {
         gap: "12px",
         padding: "14px",
         border: `1px solid ${colors.border}`,
-        borderLeft: `3px solid ${colors.accent}`,
         borderRadius: "8px",
         background: colors.panel,
         color: colors.text,

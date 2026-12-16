@@ -327,7 +327,6 @@ export const Qwen38MambaRatioCalculator = () => {
         gap: "12px",
         padding: "14px",
         border: `1px solid ${colors.border}`,
-        borderLeft: `3px solid ${colors.accent}`,
         borderRadius: "8px",
         background: colors.panel,
         color: colors.text,

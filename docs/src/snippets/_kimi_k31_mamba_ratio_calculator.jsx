@@ -300,7 +300,7 @@ export const KimiK31MambaRatioCalculator = () => {
 
   if (ratioNotApplicable) {
     return (
-      <div className="not-prose sg-command-visualizer sg-mamba-calc" style={{ padding: "14px", border: `1px solid ${colors.border}`, borderLeft: `3px solid ${colors.accent}`, borderRadius: "8px", background: colors.panel, color: colors.muted, fontSize: "13px" }}>
+      <div className="not-prose sg-command-visualizer sg-mamba-calc" style={{ padding: "14px", border: `1px solid ${colors.border}`, borderRadius: "8px", background: colors.panel, color: colors.muted, fontSize: "13px" }}>
         {deviceRecipe
           ? <>This platform's recipe sizes the KDA state and KV pools itself, so the ratio calculator does not apply.</>
           : explicitSizing
@@ -321,7 +321,6 @@ export const KimiK31MambaRatioCalculator = () => {
         gap: "12px",
         padding: "14px",
         border: `1px solid ${colors.border}`,
-        borderLeft: `3px solid ${colors.accent}`,
         borderRadius: "8px",
         background: colors.panel,
         color: colors.text,

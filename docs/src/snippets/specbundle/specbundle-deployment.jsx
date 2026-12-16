@@ -122,7 +122,7 @@ export const SpecBundleDeployment = () => {
 
   // Styles
   const containerStyle = { maxWidth: '900px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '4px' };
-  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`, borderLeft: '3px solid #D45D44', borderRadius: '6px', display: 'flex', alignItems: 'flex-start', gap: '12px', background: isDark ? '#242424' : '#ffffff' };
+  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`, borderRadius: '6px', display: 'flex', alignItems: 'flex-start', gap: '12px', background: isDark ? '#242424' : '#ffffff' };
   const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '180px', flexShrink: 0, color: isDark ? '#ededed' : 'inherit', paddingTop: '4px' };
   const contentStyle = { flex: 1 };
   const itemsStyle = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '6px', alignItems: 'stretch' };
