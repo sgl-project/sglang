@@ -37,7 +37,6 @@ from sglang.multimodal_gen.runtime.distributed import (
     sequence_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.async_tp import (
-    AsyncTpPlan,
     PendingPartials,
 )
 from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
@@ -58,6 +57,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8_step_precision import (
+    GENERATION_PATH,
     MODELOPT_FP8_QUANT_CONFIGS,
     StepMixedPrecisionController,
     install_step_mixed_precision,
@@ -73,6 +73,7 @@ from sglang.multimodal_gen.runtime.layers.vocab_parallel_embedding import (
 )
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows,
     request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
@@ -80,6 +81,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.models.dits.cosmos3_async_tp import (
+    ProjectionPlan,
     Tp2Plan,
     cosmos3_row_parallel,
     plan_tp2,
@@ -90,6 +92,7 @@ from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
 )
+from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.environ import envs
 from sglang.srt.layers.utils.common import add_prefix
@@ -99,6 +102,44 @@ logger = init_logger(__name__)
 
 def is_cosmos_layer(name: str, _module: object) -> bool:
     return is_module_list_entry_in(name, ("layers", "gen_layers"))
+
+
+def _plan_async_tp(layers, hidden, controller) -> list[Tp2Plan] | None:
+    """Select the Cosmos3 projections that can be chunked for this request."""
+    if (
+        torch.compiler.is_compiling()
+        or not hidden.is_cuda
+        or hidden.numel() == 0
+        or get_tp_world_size() != 2
+    ):
+        return None
+    args = get_global_server_args()
+    if (
+        not args.enable_async_tp
+        or not request_allows_lossless()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+
+    if controller is not None and not controller.use_high_precision(GENERATION_PATH):
+        # Cosmos3's AOT FP8 projection is independent of PyTorch BF16 reduction.
+        precision = "w8a8"
+        allowed = True
+    else:
+        # Both native and dequantized weights use BF16 mm. Changing M can
+        # change how cuBLAS reduces partial sums for these projections.
+        precision = "bf16" if controller is None else "w8a16"
+        allowed = not args.allow_bf16_reduced_precision_reduction or request_allows(
+            "high"
+        )
+        if not allowed:
+            logger.info_once(
+                "Cosmos3 uses standard TP for lossless steps with BF16 GEMMs "
+                "when reduced-precision reduction is enabled. Set "
+                "--allow-bf16-reduced-precision-reduction false to allow chunking."
+            )
+
+    return plan_tp2(layers, hidden, controller, precision, allowed=allowed)
 
 
 def _can_enable_t1_fused_qk_norm_rope(
@@ -587,7 +628,7 @@ class Cosmos3GatedMLP(nn.Module):
         x: torch.Tensor,
         *,
         gate_up: torch.Tensor | None = None,
-        output_plan: AsyncTpPlan | None = None,
+        output_plan: ProjectionPlan | None = None,
     ) -> torch.Tensor | PendingPartials:
         if gate_up is None:
             gate_up, _ = self.gate_up_proj(x)
@@ -865,7 +906,7 @@ class Cosmos3CrossAttention(nn.Module):
         multiview_layout: Any | None = None,
         *,
         qkv: torch.Tensor | None = None,
-        output_plan: AsyncTpPlan | None = None,
+        output_plan: ProjectionPlan | None = None,
     ) -> torch.Tensor | PendingPartials:
         """Cross-attention from GEN to cached UND K/V.
 
@@ -1987,7 +2028,7 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
         )
         plans = (
-            plan_tp2(self.gen_layers, hidden_gen, self.step_precision_controller)
+            _plan_async_tp(self.gen_layers, hidden_gen, self.step_precision_controller)
             if multiview_layout is None and not self._gen_layers_torch_compiled
             else None
         )
@@ -2293,7 +2334,8 @@ class Cosmos3OmniTransformer(CachableDiT, LayerwiseOffloadableModuleMixin):
         if self.modelopt_fp8_checkpoint:
             return "fp8" if self.step_precision_controller is not None else None
         if self.step_precision_controller is None and all(
-            type(layer.mlp) is Cosmos3GatedMLP and supports_tp2_projections(layer, None)
+            type(layer.mlp) is Cosmos3GatedMLP
+            and supports_tp2_projections(layer, None, "bf16")
             for layer in self.gen_layers
         ):
             return "bf16"

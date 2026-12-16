@@ -86,7 +86,7 @@ class AsyncTp(TpPeerPartials):
         like: torch.Tensor,
         *,
         plan: AsyncTpPlan,
-        write_rows: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+        write_rows: Callable[[torch.Tensor, torch.Tensor], None],
     ) -> PartialSum | PendingPartials | None:
         """Stage a rank-agreed plan, or return None before acquiring a slot.
 
@@ -95,7 +95,6 @@ class AsyncTp(TpPeerPartials):
         if (
             layer.tp_size != 2
             or not layer.reduce_results
-            or (write_rows is None and not layer.supports_partial_into(hidden))
             or like.numel() == 0
             or not self.ready(layer.tp_group)
         ):
@@ -119,8 +118,6 @@ class AsyncTp(TpPeerPartials):
         self.pending = plan
         mine, theirs, peer_recv = super().next_slot(like.numel(), like.dtype)
         parts = PartialSum(mine.view(-1, dim), theirs.view(-1, dim))
-        if write_rows is None:
-            write_rows = layer.partial_into
         publish_stream = stream
         if peer_recv is not None:
             peer_recv = peer_recv.view(-1, dim)

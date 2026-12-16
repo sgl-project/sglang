@@ -12,7 +12,7 @@ from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
 from sglang.kernels.ops.gemm import fp8_scaled_mm_out
 from sglang.kernels.ops.quantization.fp8_kernel import static_quant_fp8
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.runtime.distributed import get_tp_group, get_tp_world_size
+from sglang.multimodal_gen.runtime.distributed import get_tp_group
 from sglang.multimodal_gen.runtime.distributed.device_communicators.async_tp import (
     ASYNC_TP,
     AsyncTpPlan,
@@ -31,10 +31,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8_step_precisi
     StepMixedPrecisionFp8LinearMethod,
     dequantize_fp8_w8a16_weight,
 )
-from sglang.multimodal_gen.runtime.managers.forward_context import (
-    request_allows_lossless,
-)
-from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.srt.batch_invariant_ops.batch_invariant_ops import (
     is_batch_invariant_mode_enabled,
 )
@@ -43,9 +39,14 @@ from sglang.srt.layers.quantization.fp8_utils import use_triton_w8a8_fp8_kernel
 # Execution plan
 
 
+class ProjectionPlan(NamedTuple):
+    precision: str
+    schedule: AsyncTpPlan
+
+
 class Tp2Plan(NamedTuple):
-    attention: AsyncTpPlan
-    down: AsyncTpPlan
+    attention: ProjectionPlan
+    down: ProjectionPlan
 
 
 def _band_plan(rows: int) -> AsyncTpPlan:
@@ -72,10 +73,9 @@ def _standard_norm(norm) -> bool:
     )
 
 
-def supports_tp2_projections(layer, controller, group=None) -> bool:
+def supports_tp2_projections(layer, controller, precision: str, group=None) -> bool:
     """Check all four native projections before bypassing their forwards."""
     attn, mlp = layer.cross_attention, layer.mlp
-    w8a8 = _precision(controller) == "w8a8"
     for projection, expected in (
         (attn.to_qkv, MergedColumnParallelLinear),
         (attn.to_out, RowParallelLinear),
@@ -102,13 +102,13 @@ def supports_tp2_projections(layer, controller, group=None) -> bool:
             and method.path == GENERATION_PATH
             and type(method.base_method) in MODELOPT_FP8_LINEAR_METHODS
             and method.base_method.cutlass_fp8_supported
-            and (not w8a8 or _supports_fp8_out(projection))
+            and (precision != "w8a8" or _supports_fp8_out(projection))
         ):
             return False
     return True
 
 
-def _standard_layer(layer, controller, group, width) -> bool:
+def _standard_layer(layer, controller, precision, group, width) -> bool:
     from sglang.multimodal_gen.runtime.models.dits.cosmos3video import (
         Cosmos3CrossAttention,
         Cosmos3GatedMLP,
@@ -127,7 +127,7 @@ def _standard_layer(layer, controller, group, width) -> bool:
         and _standard_norm(layer.post_attention_layernorm)
         and type(mlp.act_fn) is SiluAndMul
         and mlp.act_fn._forward_method == mlp.act_fn.forward_cuda
-        and supports_tp2_projections(layer, controller, group)
+        and supports_tp2_projections(layer, controller, precision, group)
         and attn.to_qkv.input_size_per_partition == width
         and mlp.gate_up_proj.input_size_per_partition == width
         and attn.to_out.output_size == width
@@ -156,12 +156,6 @@ def _standard_layer(layer, controller, group, width) -> bool:
     )
 
 
-def _precision(controller) -> str:
-    if controller is None:
-        return "bf16"
-    return "w8a16" if controller.use_high_precision(GENERATION_PATH) else "w8a8"
-
-
 def _agree_on_mode(group, device, eligible: bool, precision: str) -> bool:
     # Both ranks must agree on the same precision before publishing any slices.
     modes = torch.tensor(
@@ -173,44 +167,42 @@ def _agree_on_mode(group, device, eligible: bool, precision: str) -> bool:
     return any(modes.tolist())
 
 
-def plan_tp2(layers, hidden, controller) -> list[Tp2Plan] | None:
-    """Agree on one schedule before starting this forward's TP2 collectives."""
-    if (
-        torch.compiler.is_compiling()
-        or not hidden.is_cuda
-        or hidden.numel() == 0
-        or get_tp_world_size() != 2
-        or not get_global_server_args().enable_async_tp
-        or not request_allows_lossless()
-        or torch.cuda.is_current_stream_capturing()
-    ):
-        return None
+def plan_tp2(
+    layers, hidden, controller, precision: str, *, allowed: bool
+) -> list[Tp2Plan] | None:
+    """Both ranks must accept the model's choice before publishing any rows."""
     group = get_tp_group()
     width = hidden.shape[-1]
-    # Hooks or unsupported projections on either rank require a common fallback.
     eligible = (
-        envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS
+        allowed
+        and envs.SGLANG_DIFFUSION_TP_PEER_PARTIALS
         and hidden.dtype is torch.bfloat16
         and hidden.is_contiguous()
         and not torch.is_grad_enabled()
         and not is_batch_invariant_mode_enabled()
         and get_fused_op_backend() is None
         and (controller is None or not use_triton_w8a8_fp8_kernel)
-        and all(_standard_layer(layer, controller, group, width) for layer in layers)
+        and all(
+            _standard_layer(layer, controller, precision, group, width)
+            for layer in layers
+        )
     )
-    precision = _precision(controller)
     if not _agree_on_mode(group, hidden.device, eligible, precision):
         return None
     if not ASYNC_TP.ready(group):
         return None
     if precision == "w8a16":
         # At M=10560, swapping these counts changes cuBLAS accumulation order.
-        return [Tp2Plan(AsyncTpPlan(5), AsyncTpPlan(4))] * len(layers)
+        attention = ProjectionPlan(precision, AsyncTpPlan(5))
+        down = ProjectionPlan(precision, AsyncTpPlan(4))
+        return [Tp2Plan(attention, down)] * len(layers)
 
     bands = _band_plan(hidden.numel() // width)
+    early = ProjectionPlan(precision, bands)
     # Only the last down projection has no subsequent QKV consumer.
+    final = ProjectionPlan(precision, AsyncTpPlan(bands.chunks))
     return [
-        Tp2Plan(bands, bands if i + 1 < len(layers) else AsyncTpPlan(bands.chunks))
+        Tp2Plan(early, early if i + 1 < len(layers) else final)
         for i in range(len(layers))
     ]
 
@@ -218,18 +210,29 @@ def plan_tp2(layers, hidden, controller) -> list[Tp2Plan] | None:
 def _supports_fp8_out(layer) -> bool:
     weight = layer.weight
     scale_a, scale_b = layer.input_scale, layer.weight_scale
+    k, n = layer.input_size_per_partition, layer.output_size_per_partition
     return (
         weight.dtype is torch.float8_e4m3fn
-        and weight.stride(0) == 1
-        and weight.shape[0] % 16 == weight.shape[1] % 16 == 0
+        and weight.shape == (k, n)
+        and weight.stride() == (1, k)
+        and k % 16 == n % 16 == 0
+        and weight.data_ptr() % 16 == 0
         and scale_a is not None
         and scale_b is not None
         and scale_a.numel() == 1
-        and scale_b.numel() == layer.output_size_per_partition
+        and scale_b.numel() == n
         and scale_a.device == scale_b.device == weight.device
         and scale_a.dtype is scale_b.dtype is torch.float32
         and scale_a.is_contiguous()
         and scale_b.is_contiguous()
+        # SM100+ loads column scales elementwise in fp8_scaled_mm_out.
+        and (
+            scale_b.data_ptr() % 16 == 0
+            or (
+                weight.is_cuda
+                and torch.cuda.get_device_capability(weight.device)[0] >= 10
+            )
+        )
     )
 
 
@@ -270,17 +273,17 @@ def cosmos3_row_parallel(
     hidden: torch.Tensor,
     like: torch.Tensor,
     *,
-    plan: AsyncTpPlan | None = None,
+    plan: ProjectionPlan | None = None,
 ) -> torch.Tensor | PendingPartials:
     """Only a rank-agreed plan may bypass the row projection's all-reduce."""
     if plan is None or type(layer) is not RowParallelLinear:
         return layer(hidden)[0]
 
-    method = layer.quant_method
-    precision = _precision(getattr(method, "controller", None))
     rows = hidden.reshape(-1, hidden.shape[-1]).contiguous()
-    activation, write_rows = _prepare_projection(layer, rows, precision)
-    result = ASYNC_TP.submit(layer, activation, like, write_rows=write_rows, plan=plan)
+    activation, write_rows = _prepare_projection(layer, rows, plan.precision)
+    result = ASYNC_TP.submit(
+        layer, activation, like, write_rows=write_rows, plan=plan.schedule
+    )
     if result is None:
         return layer(hidden)[0]
     if isinstance(result, PendingPartials):

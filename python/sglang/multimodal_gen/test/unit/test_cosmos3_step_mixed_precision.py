@@ -332,9 +332,19 @@ class TestCosmos3AsyncTP(CustomTestCase):
             weight=torch.empty((32, 16), dtype=quantized.dtype).t(),
             input_scale=torch.tensor(1.0),
             weight_scale=torch.ones(32, 1),
+            input_size_per_partition=16,
             output_size_per_partition=32,
         )
         self.assertTrue(cosmos3_async_tp._supports_fp8_out(layer))
+        # Reject offload placeholders and unsupported views before the TP vote.
+        for weight in (
+            layer.weight.new_empty(1),
+            layer.weight.new_empty(32, 32)[:, :16].t(),
+            layer.weight.new_empty(32 * 16 + 1)[1:].view(32, 16).t(),
+        ):
+            with self.subTest(shape=weight.shape, stride=weight.stride()):
+                with mock.patch.object(layer, "weight", weight):
+                    self.assertFalse(cosmos3_async_tp._supports_fp8_out(layer))
         with mock.patch.object(layer, "input_scale", None):
             self.assertFalse(cosmos3_async_tp._supports_fp8_out(layer))
         output = torch.empty(7, 32, dtype=rows.dtype)[4:]
@@ -360,8 +370,12 @@ class TestCosmos3AsyncTP(CustomTestCase):
         )
 
     @torch.no_grad()
-    def test_async_tp_follows_each_request_quality(self):
-        args = SimpleNamespace(enable_async_tp=True)
+    def test_async_tp_plans_for_request_quality_and_step_precision(self):
+        from sglang.multimodal_gen.runtime.models.dits import cosmos3video
+
+        args = SimpleNamespace(
+            enable_async_tp=True, allow_bf16_reduced_precision_reduction=False
+        )
         hidden = mock.Mock(
             is_cuda=True, device="cpu", dtype=torch.bfloat16, shape=(7, 4)
         )
@@ -369,18 +383,22 @@ class TestCosmos3AsyncTP(CustomTestCase):
         hidden.is_contiguous.return_value = True
         layers = [object(), object()]
 
-        def plan(quality):
+        def plan(quality, controller=None):
             batch = SimpleNamespace(sampling_params=SimpleNamespace(quality=quality))
             with set_forward_context(0, None, batch):
-                return cosmos3_async_tp.plan_tp2(layers, hidden, None)
+                return cosmos3video._plan_async_tp(layers, hidden, controller)
 
         with (
             mock.patch.multiple(
-                cosmos3_async_tp,
+                cosmos3video,
                 get_global_server_args=lambda: args,
                 get_tp_world_size=lambda: 2,
+            ),
+            mock.patch.multiple(
+                cosmos3_async_tp,
                 get_tp_group=mock.Mock(),
                 _standard_layer=lambda *_: True,
+                use_triton_w8a8_fp8_kernel=False,
             ),
             mock.patch.object(
                 torch.cuda, "is_current_stream_capturing", return_value=False
@@ -388,16 +406,40 @@ class TestCosmos3AsyncTP(CustomTestCase):
             mock.patch.object(torch.distributed, "all_reduce") as vote,
             mock.patch.object(cosmos3_async_tp.ASYNC_TP, "ready", return_value=True),
         ):
-            plans = plan("lossless")
-            self.assertTrue(plans[0].attention.publish_after)
-            self.assertTrue(plans[0].down.publish_after)
-            self.assertFalse(plans[-1].down.publish_after)
+            self.assertIsNone(cosmos3video._plan_async_tp(layers, hidden, None))
             self.assertIsNone(plan("exact"))
-            self.assertEqual(plan("high"), plans)
-            self.assertIsNone(cosmos3_async_tp.plan_tp2(layers, hidden, None))
             args.enable_async_tp = False
             self.assertIsNone(plan("high"))
-            self.assertEqual(vote.call_count, 2)
+            vote.assert_not_called()
+            args.enable_async_tp = True
+
+            plans = plan("lossless")
+            self.assertEqual(plans[0].attention.precision, "bf16")
+            self.assertTrue(plans[0].attention.schedule.publish_after)
+            self.assertTrue(plans[0].down.schedule.publish_after)
+            self.assertFalse(plans[-1].down.schedule.publish_after)
+            args.allow_bf16_reduced_precision_reduction = True
+            vote.reset_mock()
+            self.assertIsNone(plan("lossless"))
+            vote.assert_called_once()
+            self.assertFalse(vote.call_args.args[0].any())
+            self.assertEqual(plan("high"), plans)
+
+            controller = StepMixedPrecisionController(first_steps=1, last_steps=1)
+            for step, precision in enumerate(("w8a16", "w8a8", "w8a16")):
+                controller.set_step(step_index=step, num_steps=3)
+                with self.subTest(step=step):
+                    args.allow_bf16_reduced_precision_reduction = False
+                    plans = plan("lossless", controller)
+                    for layer_plan in plans:
+                        self.assertEqual(layer_plan.attention.precision, precision)
+                        self.assertEqual(layer_plan.down.precision, precision)
+                    args.allow_bf16_reduced_precision_reduction = True
+                    self.assertEqual(plan("high", controller), plans)
+                    self.assertEqual(
+                        plan("lossless", controller),
+                        plans if precision == "w8a8" else None,
+                    )
 
     def test_tp2_fallback_preserves_wrapped_forward_and_hooks(self):
         class WrappedProjection(torch.nn.Module):
@@ -408,7 +450,8 @@ class TestCosmos3AsyncTP(CustomTestCase):
         layer.register_forward_hook(lambda _, args, result: (result[0] * 2, None))
         hidden = torch.ones(2, 3, dtype=torch.bfloat16)
         expected = torch.full_like(hidden, 4)
-        for plan in (None, AsyncTpPlan(4, (1, 2))):
+        output_plan = cosmos3_async_tp.ProjectionPlan("bf16", AsyncTpPlan(4, (1, 2)))
+        for plan in (None, output_plan):
             with self.subTest(plan=plan):
                 actual = cosmos3_async_tp.cosmos3_row_parallel(
                     layer, hidden, hidden, plan=plan

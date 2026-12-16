@@ -2647,7 +2647,9 @@ class ServerArgs(DisaggServerArgsMixin):
             default=ServerArgs.enable_async_tp,
             help=(
                 "Enable asynchronous tensor parallelism for Cosmos3 BF16 and "
-                "ModelOpt FP8 requests with lossless or high quality."
+                "ModelOpt FP8 at TP size 2. Cosmos3 allows chunked projections "
+                "at high quality. At lossless quality, BF16 GEMMs (including "
+                "W8A16 steps) require --allow-bf16-reduced-precision-reduction false."
             ),
         )
         parser.add_argument(

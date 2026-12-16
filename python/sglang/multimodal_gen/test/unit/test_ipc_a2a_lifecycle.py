@@ -600,16 +600,18 @@ def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
     ):
         for invalid in ((0,), (2, 1), (1, 1), (4,)):
             with pytest.raises(ValueError):
-                state.submit(layer, x, x, plan=AsyncTpPlan(4, invalid))
+                state.submit(
+                    layer, x, x, plan=AsyncTpPlan(4, invalid), write_rows=write
+                )
         assert state.calls == state.signal == 0
 
-        pending = state.submit(layer, x, x, plan=plan)
+        pending = state.submit(layer, x, x, plan=plan, write_rows=write)
         sender = state.copy_stream if push else stream
         assert state.memops.mock_calls == [
             call.write(sender, state.peer_flag, i) for i in (1, 2, 3)
         ]
         with pytest.raises(RuntimeError, match="before another projection"):
-            state.submit(layer, x, x, plan=plan)
+            state.submit(layer, x, x, plan=plan, write_rows=write)
         current.return_value = other
         with pytest.raises(RuntimeError, match="producer"):
             pending.consume(MagicMock())
@@ -635,7 +637,6 @@ def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
 
         # A new projection on another stream must wait for previous reads.
         current.return_value = other
-        layer.supports_partial_into = lambda _: False
         activation = x.to(torch.float8_e4m3fn)
         whole = state.submit(
             layer, activation, x, write_rows=write, plan=AsyncTpPlan(4)
