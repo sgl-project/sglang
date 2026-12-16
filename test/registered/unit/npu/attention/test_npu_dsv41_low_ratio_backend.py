@@ -2982,12 +2982,9 @@ class TestV41DispatchMetadata(unittest.TestCase):
 class TestV41PrefillCapability(unittest.TestCase):
     """The contract gate is one switch for metadata, source and attention."""
 
-    def _backend(self, *, low_ratio=True):
-        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
-        backend._dsv4_has_low_ratio = low_ratio
-        backend._dsv4_is_v41_model = low_ratio
+    def _backend(self, *, ratios=(1, 2)):
+        backend = _low_ratio_backend(ratios=ratios)
         backend.is_draft_worker = False
-        backend._dsv41_candidate_source_layer = -1
         return backend
 
     def _patch(self, *, breakable=True, arch35=True, cp=1, dcp=1, pp=1):
@@ -3013,7 +3010,7 @@ class TestV41PrefillCapability(unittest.TestCase):
     def test_v4_path_is_unchanged(self):
         with self._patch():
             self.assertTrue(
-                self._backend(low_ratio=False)._supports_dsv4_prefill_graph_capture()
+                self._backend(ratios=(4, 128))._supports_dsv4_prefill_graph_capture()
             )
 
     def test_metadata_protocol_is_selected_by_generation(self):
@@ -3022,7 +3019,7 @@ class TestV41PrefillCapability(unittest.TestCase):
             Dsv41PrefillGraphMetadata,
         )
         self.assertIs(
-            self._backend(low_ratio=False)._prefill_graph_metadata_cls(),
+            self._backend(ratios=(4, 128))._prefill_graph_metadata_cls(),
             Dsv4PrefillGraphMetadata,
         )
 
