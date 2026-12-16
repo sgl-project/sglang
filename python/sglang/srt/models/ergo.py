@@ -14,7 +14,7 @@ from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
-from sglang.kernels.ops.moe.ergo import pack_shared_routed
+from sglang.kernels.ops.moe.ergo import finalize_local_routes, pack_shared_routed
 from sglang.srt.configs.ergo import ErgoConfig
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -497,6 +497,31 @@ class ErgoMoEFeedForward(nn.Module):
         ]
         if isinstance(routes, StandardCombineInput):
             local_topk = d_out.topk_output
+            rows = routes.hidden_states
+            if (
+                _is_gfx95
+                and self.allreduce_ep
+                and routes.route_index is None
+                and rows.shape[1:] == (8, 8192)
+                and rows.dtype == torch.bfloat16
+                and rows.is_contiguous()
+                and scales.is_contiguous()
+            ):
+                # AITER retains global IDs. Already-local IDs (remote = -1)
+                # must index this rank's scale slice without another offset.
+                first_expert = (
+                    self.first_local_expert_id if self.keeps_global_expert_ids else 0
+                )
+                return StandardCombineInput(
+                    hidden_states=finalize_local_routes(
+                        rows,
+                        local_topk.topk_ids,
+                        local_topk.topk_weights,
+                        scales,
+                        first_expert,
+                        self.rms_norm_eps,
+                    )
+                )
             local_ids = self._local_expert_ids(local_topk.topk_ids)
             if routes.route_index is not None:
                 return StandardCombineInput(
