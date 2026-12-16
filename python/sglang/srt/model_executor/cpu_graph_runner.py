@@ -1069,6 +1069,31 @@ def register_fake_ops(tp_size: int):
         assert initial_state is not None
         return output
 
+    @register_cpu_compile_fake("chunk_kda_cpu")
+    def _(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale,
+        initial_state,
+        initial_state_indices,
+        cu_seqlens,
+        use_qk_l2norm_in_kernel=False,
+        A_log=None,
+        dt_bias=None,
+        lower_bound=None,
+        beta_is_raw=False,
+        track_state=None,
+        track_chunk_idx=None,
+        eps=1e-6,
+        out=None,
+    ):
+        output = out if out is not None else torch.empty_like(value)
+        assert initial_state is not None
+        return output
+
     @register_cpu_compile_fake("conv3d_embed_cpu")
     def _(x, weight, bias=None, is_vnni=False):
         c_out = bias.shape[0] if bias is not None else weight.shape[0]

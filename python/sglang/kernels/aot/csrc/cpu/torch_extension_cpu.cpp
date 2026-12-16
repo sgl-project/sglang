@@ -337,6 +337,26 @@ at::Tensor chunk_gated_delta_rule_cpu(
     const at::Tensor& initial_state_indices,
     double eps = 1e-6);
 
+at::Tensor chunk_kda_cpu(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& g,
+    const at::Tensor& beta,
+    const std::optional<double>& scale,
+    at::Tensor& initial_state,
+    const at::Tensor& initial_state_indices,
+    const at::Tensor& cu_seqlens,
+    bool use_qk_l2norm_in_kernel,
+    const std::optional<at::Tensor>& A_log,
+    const std::optional<at::Tensor>& dt_bias,
+    const std::optional<double>& lower_bound,
+    bool beta_is_raw,
+    const std::optional<at::Tensor>& track_state,
+    const std::optional<at::Tensor>& track_chunk_idx,
+    double eps = 1e-6,
+    const std::optional<at::Tensor>& out = std::nullopt);
+
 // weight prepack
 at::Tensor convert_weight_packed(at::Tensor& weight);
 
@@ -950,6 +970,15 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
       "Tensor(a!) initial_state, bool output_final_state, Tensor cu_seqlens, bool head_first, "
       "bool use_qk_l2norm_in_kernel, Tensor initial_state_indices, float eps=1e-6) -> Tensor");
   m.impl("chunk_gated_delta_rule_cpu", torch::kCPU, &chunk_gated_delta_rule_cpu);
+
+  m.def(
+      "chunk_kda_cpu(Tensor query, Tensor key, Tensor value, Tensor g, Tensor beta, "
+      "float? scale, Tensor(a!) initial_state, Tensor initial_state_indices, "
+      "Tensor cu_seqlens, bool use_qk_l2norm_in_kernel=False, "
+      "Tensor? A_log=None, Tensor? dt_bias=None, float? lower_bound=None, "
+      "bool beta_is_raw=False, Tensor(b!)? track_state=None, "
+      "Tensor? track_chunk_idx=None, float eps=1e-6, Tensor(c!)? out=None) -> Tensor");
+  m.impl("chunk_kda_cpu", torch::kCPU, &chunk_kda_cpu);
 
   // weight prepack
   m.def("convert_weight_packed(Tensor weight) -> Tensor");

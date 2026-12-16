@@ -45,13 +45,14 @@ from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
 from sglang.srt.utils.device import is_gfx95_supported
 from sglang.srt.utils.log_utils import rank0_log
 
-# KDA always uses the triton causal_conv1d_fn (no CUDA override).
-# Only causal_conv1d_update needs platform-specific overrides for decode.
+# KDA uses the triton causal_conv1d_fn on GPU (no CUDA override).
+# CPU overrides both causal_conv1d_fn and causal_conv1d_update; NPU overrides decode.
 if is_npu():
     from sgl_kernel_npu.operators.mamba import causal_conv1d_update
 elif is_cpu():
-    from sgl_kernel.mamba import causal_conv1d_update_cpu
+    from sgl_kernel.mamba import causal_conv1d_fn_cpu, causal_conv1d_update_cpu
 
+    causal_conv1d_fn = causal_conv1d_fn_cpu
     causal_conv1d_update = causal_conv1d_update_cpu
 
 from sglang.srt.model_executor.cuda_graph_config import Backend as CudaGraphBackend
@@ -142,7 +143,7 @@ def _trim_kda_token_padding(
 def _compiled_conv_block_table(
     query_start_loc: torch.Tensor, num_tokens: int
 ) -> Optional[torch.Tensor]:
-    if not torch.compiler.is_compiling():
+    if is_cpu() or not torch.compiler.is_compiling():
         return None
     return prepare_chunk_indices(
         query_start_loc,
