@@ -117,6 +117,7 @@ def _controller_mix(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     TILES,
+    SINGLE_TILE: tl.constexpr,
     STAGES: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
@@ -126,7 +127,10 @@ def _controller_mix(
         tl.extra.cuda.gdc_launch_dependents()
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     m = tl.program_id(1).to(tl.int64)
-    COLS = TILES * BLOCK_N
+    if SINGLE_TILE:
+        COLS: tl.constexpr = BLOCK_N
+    else:
+        COLS = TILES * BLOCK_N
     first = tl.program_id(2) * COLS
     rank = tl.arange(0, BLOCK_R)
     row_ok = rows[:, None] < T
@@ -260,7 +264,7 @@ def message_controllers(dests, messages, down, gain, forget, eps=1e-6):
         if decode
         else max(1, col_tiles * row_blocks * num // (12 * _sm_count(dest.device.index)))
     )
-    # Passing the runtime tile count avoids recompiling for column partition sizes.
+    # Keep the single-tile loop static; avoid specialization for multi-tile partitions.
     _controller_mix[(row_blocks, num, triton.cdiv(col_tiles, tiles_per_program))](
         partials,
         gain,
@@ -278,6 +282,7 @@ def message_controllers(dests, messages, down, gain, forget, eps=1e-6):
         mix_m,
         mix_n,
         tiles_per_program,
+        tiles_per_program == 1,
         1 if decode else 3,
         pdl,
         num_warps=4 if decode else 8,
