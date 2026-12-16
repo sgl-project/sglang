@@ -4806,7 +4806,17 @@ class TestPerRoleParallelism(unittest.TestCase):
         self.assertEqual(args.derive_pool_result_endpoint(), "tcp://127.0.0.1:30002")
         self.assertEqual(
             args.derive_pool_work_endpoint(),
-            f"tcp://0.0.0.0:{args.scheduler_port}",
+            f"tcp://10.0.0.7:{args.scheduler_port}",
+        )
+
+    def test_pool_worker_defaults_to_loopback_independently_of_http_host(self):
+        args = self._from_dict({"model_path": "/fake", "host": "0.0.0.0"})
+        self.assertEqual(
+            args.derive_pool_work_endpoint(), f"tcp://127.0.0.1:{args.scheduler_port}"
+        )
+        args.disagg_p2p_hostname = "::1"
+        self.assertEqual(
+            args.derive_pool_work_endpoint(), f"tcp://[::1]:{args.scheduler_port}"
         )
 
     def test_pool_result_endpoint_validates_addr_and_role(self):
