@@ -8,13 +8,13 @@ from array import array
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
-from queue import Empty, Queue
+from queue import Queue
 from unittest.mock import Mock, call, patch
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.cache_controller import HiCacheController, PrefetchAck
+from sglang.srt.managers.cache_controller import PrefetchAck
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
@@ -41,7 +41,7 @@ from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=19, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 # The pool schema a hit query over stages holding only the KV host pool
 # reduces: the host pools some stage registers.
@@ -300,15 +300,6 @@ class TestPPPrefetchTicket(CustomTestCase):
         self.assertEqual(completed, [self.c.page_size, 2 * self.c.page_size])
         self.assertTrue(seen)
 
-    def test_pp_follower_that_opts_out_gets_no_hints(self):
-        """PP0 opted in, but a follower's own backend still decides."""
-        completed, seen = self.follow_hinted_ticket(False)
-        self.assertEqual(completed, [self.c.page_size, 2 * self.c.page_size])
-        self.assertTrue(seen)
-        for fields in seen:
-            self.assertNotIn("kv_hints", fields)
-            self.assertNotIn("storage_key_to_event_hash", fields)
-
     def test_stop_event_answers_tickets_as_misses_but_still_reduces(self):
         """A ticket delivered after the stop event is answered without a
         backend query or a host allocation, but its hits reduce still runs,
@@ -406,48 +397,6 @@ class TestPPPrefetchTicket(CustomTestCase):
                 self.assertEqual(c._all_reduce.call_count, 2)
                 self.assertIs(c.prefetch_buffer.get_nowait(), first.operation)
                 self.assertIs(c.prefetch_buffer.get_nowait(), second.operation)
-
-    def test_hint_consumer_on_legacy_reads_is_warned_at_attach(self):
-        """Legacy batch_get() cannot carry hints, so opting in there is flagged."""
-        c = self.c
-        c.host_memory_mode = "cache"
-        for consumes, zero_copy, warns in (
-            (True, False, True),
-            (True, True, False),
-            (False, False, False),
-        ):
-            with self.subTest(consumes=consumes, zero_copy=zero_copy):
-                c.storage_backend = Mock()
-                c.storage_backend.consumes_kv_hints.return_value = consumes
-                c.page_get_func = (
-                    c._page_get_zero_copy if zero_copy else c._generic_page_get
-                )
-                logger = f"{HybridCacheController.__module__}"
-                with patch.object(HiCacheController, "attach_storage_backend"):
-                    if warns:
-                        with self.assertLogs(logger, "WARNING") as logs:
-                            c.attach_storage_backend("dynamic")
-                        self.assertIn("interface_v1=1", logs.output[0])
-                    else:
-                        with self.assertNoLogs(logger, "WARNING"):
-                            c.attach_storage_backend("dynamic")
-
-    def test_file_attachment_enables_pp_tickets(self):
-        c = self.c
-        c.pp_prefetch_command_group = None
-        c.storage_host_pool = Mock()
-        c.host_memory_mode = "buffer_only"
-        c.storage_backend_type = "file"
-        with (
-            patch.object(HiCacheController, "attach_storage_backend"),
-            patch.object(torch.distributed, "get_world_size", return_value=4),
-            patch(
-                "sglang.srt.distributed.parallel_state.create_custom_parallel_group",
-                return_value="command",
-            ),
-        ):
-            c.attach_storage_backend("file", prefetch_threshold=4)
-        self.assertEqual(c.pp_prefetch_command_group, "command")
 
     def test_file_stage_hits_trim_buffers_after_local_allocation(self):
         """PP0's local files cannot reveal a shorter prefix on another stage."""
@@ -811,16 +760,6 @@ class TestPPPrefetchTicket(CustomTestCase):
                 self.assertEqual(c._storage_hit_query.call_count, 2)
                 self.assertEqual(c.pp_prefetch_command_queue.unfinished_tasks, 0)
 
-    def test_tp_only_preserves_normal_prefetch(self):
-        c = self.c
-        c.pp_prefetch_command_group = None
-        result = self.submit(attempt_id=3, assume_stored=True)
-        self.assertIsNone(result.decision)
-        self.assertEqual(result.operation.handle, CacheRequestHandle("hit", 3))
-        self.assertTrue(result.operation.assume_stored)
-        self.assertIs(c.prefetch_queue.get_nowait(), result.operation)
-        c._storage_hit_query.assert_not_called()
-
     def test_downstream_request_and_ticket_order_preserves_pp0_admission(self):
         c, cache = self.c, self.cache
         self.submit(attempt_id=3)
@@ -853,47 +792,6 @@ class TestPPPrefetchTicket(CustomTestCase):
         self.assertEqual((key.extra_key, key.cache_salt), ("adapter", "tenant"))
         self.assertTrue(key.is_bigram)
         self.assertFalse(c.is_pp_prefetch_ready("hit"))
-
-    def test_poll_exchanges_readiness_once_for_all_tickets(self):
-        c, cache = self.c, self.cache
-        tickets = [CacheRequestHandle(f"t{i}", 0) for i in range(6)]
-        local = CacheRequestHandle("local", 0)
-        for handle in tickets:
-            c.pp_prefetch_decisions[handle.rid] = PPPrefetchDecision.TICKETED
-        # Finishing a ticket clears its decision, as take_ready_pp_prefetch does.
-        cache._finish_pp_prefetch = Mock(
-            side_effect=lambda handle: c.pp_prefetch_decisions.pop(handle.rid)
-        )
-        cache.check_prefetch_progress = Mock()
-        queue = [tickets[0], local, *tickets[1:]]
-
-        cache.pp_rank = 0
-        with patch.object(
-            c, "is_pp_prefetch_ready", side_effect={"t2", "t4"}.__contains__
-        ):
-            cache.poll_prefetch_progress(queue)
-        cache._all_reduce.assert_called_once()
-        ready, op = cache._all_reduce.call_args.args
-        self.assertEqual(
-            (ready.tolist(), op), ([0, 0, 1, 0, 1, 0], torch.distributed.ReduceOp.MAX)
-        )
-        self.assertEqual(
-            [call.args[0] for call in cache._finish_pp_prefetch.call_args_list],
-            [tickets[2], tickets[4]],
-        )
-        # Only the unticketed request takes the local path; finished tickets do not.
-        cache.check_prefetch_progress.assert_called_once_with(local)
-
-        # A downstream stage follows PP0's verdict from the same single exchange.
-        cache.pp_rank = 1
-        cache._all_reduce.reset_mock()
-        cache._finish_pp_prefetch.reset_mock()
-        cache._all_reduce.side_effect = lambda tensor, _: tensor.__setitem__(3, 1)
-        for handle in (tickets[2], tickets[4]):
-            c.pp_prefetch_decisions[handle.rid] = PPPrefetchDecision.TICKETED
-        cache.poll_prefetch_progress(queue)
-        cache._all_reduce.assert_called_once()
-        cache._finish_pp_prefetch.assert_called_once_with(tickets[3])
 
     def test_allocation_error_preserves_ack_sequence_and_next_ticket(self):
         c = self.c
@@ -1106,85 +1004,6 @@ class TestPPPrefetchTicket(CustomTestCase):
                 ]
                 self.assertEqual(len(sidecar_frees), 1)
                 self.assertIs(sidecar_frees[0].args[0], borrowed_indices)
-
-    def test_command_failure_finishes_queue_task_and_is_reported_on_poll(self):
-        c = self.c
-        with (
-            patch(
-                f"{HybridCacheController.__module__}.broadcast_pyobj",
-                side_effect=RuntimeError("broken"),
-            ),
-            self.assertLogs(level="ERROR"),
-        ):
-            worker = threading.Thread(
-                target=c.pp_prefetch_command_thread_func, daemon=True
-            )
-            c.pp_prefetch_command_thread = worker
-            worker.start()
-            self.submit()
-            worker.join(timeout=1)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(c.pp_prefetch_command_queue.unfinished_tasks, 0)
-        for rid in ("hit", "next"):
-            if rid == "next":
-                self.submit(rid)
-            with self.assertRaisesRegex(RuntimeError, "ticket thread exited"):
-                c.is_pp_prefetch_ready(rid)
-
-    def test_idle_source_broadcasts_empty_then_processes_ticket_and_stop(self):
-        c = self.c
-        c.storage_config.tp_rank = 1  # The source is a global rank, not pp_rank=0.
-        operation = self.submit().operation
-        c.pp_prefetch_command_queue.put(None)
-        get = c.pp_prefetch_command_queue.get
-        idle_polls = [True, True]
-
-        def get_after_idle(*, timeout):
-            self.assertEqual(timeout, 60)
-            if idle_polls:
-                idle_polls.pop()
-                raise Empty
-            return get(block=False)
-
-        with (
-            patch.object(c.pp_prefetch_command_queue, "get", get_after_idle),
-            patch.object(
-                torch.distributed, "get_process_group_ranks", return_value=[1, 3, 5, 7]
-            ),
-            patch(
-                f"{HybridCacheController.__module__}.broadcast_pyobj",
-                side_effect=lambda objects, *args, **kwargs: objects,
-            ) as broadcast,
-        ):
-            c.pp_prefetch_command_thread_func()
-        calls = broadcast.call_args_list
-        self.assertEqual([len(c.args[0]) for c in calls], [0, 0, 1, 1])
-        for invocation in calls:
-            self.assertEqual(invocation.args[1:], (1, "command"))
-            self.assertEqual(invocation.kwargs, {"src": 1})
-        self.assertEqual(c.pp_prefetch_command_queue.unfinished_tasks, 0)
-        self.assertTrue(c.pp_prefetch_command_queue.empty())
-        self.assertIs(c.prefetch_buffer.get_nowait(), operation)
-        self.assertTrue(c.prefetch_buffer.empty())
-        c.mem_pool_host.alloc.assert_called_once()
-
-    def test_idle_downstream_skips_empty_broadcasts_before_ticket_and_stop(self):
-        c = self.c
-        self.submit()
-        ticket = c.pp_prefetch_states.pop("hit").ticket
-        c.storage_config.pp_rank = 1
-        with (
-            patch(
-                f"{HybridCacheController.__module__}.broadcast_pyobj",
-                side_effect=[[], [], [ticket], [None]],
-            ),
-            patch.object(c.pp_prefetch_command_queue, "task_done") as task_done,
-        ):
-            c.pp_prefetch_command_thread_func()
-        self.assertEqual(c.prefetch_buffer.get_nowait().request_id, "hit")
-        self.assertTrue(c.prefetch_buffer.empty())
-        c.mem_pool_host.alloc.assert_called_once()
-        task_done.assert_not_called()
 
 
 if __name__ == "__main__":

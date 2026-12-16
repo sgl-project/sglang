@@ -31,6 +31,9 @@ class Denoiser:
         self.core_model = SimpleNamespace(prepare_denoise_layout=lambda *a, **kw: None)
         self.times = []
 
+    def ragged_actions_supported(self, prefix):
+        return False
+
     def denoise_step(self, pc, x, t, **kwargs):
         assert kwargs["use_cuda_graph"] is False
         assert kwargs["action_sp_enabled"] is False
@@ -152,3 +155,37 @@ def test_rejects_incompatible_prefixes_and_duplicate_state():
     flow = Pi05FlowState.create(torch.zeros(1, 3, 4), a, 3)
     with pytest.raises(ValueError, match="distinct"):
         advance_pi05_segment(Denoiser(), [flow, flow], 1)
+
+
+class RaggedDenoiser(Denoiser):
+    def __init__(self):
+        super().__init__()
+        self.ragged_calls = []
+
+    def ragged_actions_supported(self, prefix):
+        return True
+
+    def ragged_denoise(self, prefix, x, timesteps, dts):
+        self.ragged_calls.append(([t.clone() for t in timesteps], list(dts)))
+        for t in timesteps:
+            velocity = 0.2 * x.sin() + 0.1 * t[:, None, None]
+            for row, dt in enumerate(dts):
+                x[row : row + 1].add_(velocity[row : row + 1], alpha=dt)
+        return x
+
+
+def test_ragged_segment_keeps_each_rows_grid_and_dt():
+    """The ragged path must see each request's own timesteps and step size."""
+    a = Pi05FlowState.create(torch.zeros(1, 3, 4), prefix(2), 3)
+    b = Pi05FlowState.create(torch.zeros(1, 3, 4), prefix(5), 5)
+    model = RaggedDenoiser()
+    advance_pi05_segment(model, [a, b], 2)
+
+    ((timesteps, dts),) = model.ragged_calls
+    torch.testing.assert_close(
+        torch.stack(timesteps),
+        torch.tensor([[1.0, 1.0], [2.0 / 3.0, 0.8]]),
+    )
+    assert dts == [a.dt, b.dt]
+    assert (a.steps_done, b.steps_done) == (2, 2)
+    assert a.x_t.shape == b.x_t.shape == (1, 3, 4)
