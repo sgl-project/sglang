@@ -366,6 +366,50 @@ class TestMediaWorkOffTheEventLoop(_ProcessorCase):
         self.assertIsNone(outputs["a"].videos)
         self.assertIsNone(outputs["b"].videos)
 
+    def test_a_video_request_that_waited_for_the_slot_decodes_off_the_loop(self):
+        """Two video requests in flight with one slot: the second waits for the first
+        and still decodes on the video thread, though it is alone once it runs."""
+        threads, outputs = {}, {}
+        decoders = {name: FakeDecoder(30, 10.0, 56, 56) for name in ("a", "b")}
+        for name, decoder in decoders.items():
+            decode = decoder.get_frames_as_tensor.side_effect
+
+            def record_decode(indices, name=name, decode=decode):
+                threads[name] = threading.current_thread().name
+                return decode(indices)
+
+            decoder.get_frames_as_tensor.side_effect = record_decode
+
+        async def load_mm_data(*, video_data, **kwargs):
+            # both requests are in flight once they have loaded
+            await asyncio.sleep(0)
+            name = video_data[0]
+            outputs[name] = SimpleNamespace(images=[], videos=[decoders[name]])
+            return outputs[name]
+
+        async def process_and_combine(*, base_output, **kwargs):
+            await asyncio.sleep(0.05)
+            return [], [1, 2, 3], {}
+
+        self.processor.load_mm_data = load_mm_data
+        self.processor.process_and_combine_mm_data_async = process_and_combine
+
+        def request(name):
+            return self.processor.process_mm_data_async(
+                image_data=None,
+                audio_data=None,
+                input_text="prompt",
+                request_obj=SimpleNamespace(video_data=[name]),
+            )
+
+        async def main():
+            await asyncio.gather(request("a"), request("b"))
+
+        asyncio.run(main())
+        self.assertTrue(threads["a"].startswith("sglang-mm-video"), threads)
+        self.assertTrue(threads["b"].startswith("sglang-mm-video"), threads)
+        self.assertEqual(self.processor._requests_in_flight, 0)
+
     def test_a_cancelled_video_request_keeps_its_slot_until_its_processor_call_returns(
         self,
     ):

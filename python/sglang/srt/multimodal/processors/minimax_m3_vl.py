@@ -704,6 +704,8 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
 
         images_resized, video_metadata = False, None
         decodes_videos = bool(base_output.videos)
+        # decided before the decode slot: a request that waited for it was not alone
+        offload = self._requests_in_flight > 1
         async with (
             self._hold_decode_slot(base_output) if decodes_videos else nullcontext()
         ):
@@ -717,12 +719,12 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
                 )
                 # On the event loop this per-image work stalls the other requests;
                 # a lone request skips the worker round trip, which costs it latency.
-                if self._requests_in_flight > 1 and decodes_videos:
+                if offload and decodes_videos:
                     # one video request decodes at a time, as on the event loop
                     resized = await self.video_preprocess_executor.run_to_completion(
                         resize
                     )
-                elif self._requests_in_flight > 1:
+                elif offload:
                     resized = await asyncio.get_running_loop().run_in_executor(
                         self.io_executor, resize
                     )
