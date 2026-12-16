@@ -7,6 +7,8 @@ from unittest.mock import Mock
 
 import torch
 
+from sglang.srt.disaggregation.mode import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -106,6 +108,35 @@ class TestFinalHiddenCache(CustomTestCase):
             req = request([1, 2])
             setattr(req, field, True)
             self.assertIsNone(self.cache.lookup(req), field)
+
+    def test_rejects_model_that_suppresses_tokens_after_projection(self):
+        set_global_server_args_for_scheduler(
+            ServerArgs(model_path="dummy", disable_overlap_schedule=True)
+        )
+        scheduler = Mock(
+            is_generation=True,
+            disaggregation_mode=DisaggregationMode.NULL,
+            disable_radix_cache=False,
+            enable_lora=False,
+            uocr_runtime=None,
+        )
+        scheduler.spec_algorithm.is_none.return_value = True
+        scheduler.model_config.is_encoder_decoder = False
+        runner = scheduler.tp_worker.model_runner
+        runner.forward_observer = None
+        runner.sampling_observer = None
+        runner.canary_manager = None
+        model = runner.model
+        model.suppress_token_ids = [42, 43]
+        model.logits_processor.retain_final_hidden = False
+        with envs.SGLANG_FINAL_HIDDEN_CACHE_ENTRIES.override(2):
+            with self.assertRaisesRegex(ValueError, "suppress_token_ids"):
+                Scheduler._init_final_hidden_cache(scheduler)
+            self.assertFalse(model.logits_processor.retain_final_hidden)
+            model.suppress_token_ids = []
+            self.assertIsInstance(
+                Scheduler._init_final_hidden_cache(scheduler), FinalHiddenCache
+            )
 
     def test_hit_uses_head_and_no_kv(self):
         processor = Mock()
