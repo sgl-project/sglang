@@ -179,7 +179,7 @@ class TestAscendFlashKDA(CustomTestCase):
             )
             with (
                 patch.object(KDAAttnBackend, "__init__", init_dispatcher),
-                envs.SGLANG_ASCEND_FLASH_KDA.override(enable),
+                envs.SGLANG_NPU_FLASH_KDA.override(enable),
             ):
                 backend = AscendKDAAttnBackend(model_runner)
             backend.forward_metadata = metadata

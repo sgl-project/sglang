@@ -283,7 +283,7 @@ class AscendKDAAttnBackend(KDAAttnBackend):
             )
         )
         self.kernel_dispatcher.extend_kernel = _AscendKDAExtendKernel(
-            use_flash_kda=envs.SGLANG_ASCEND_FLASH_KDA.get()
+            use_flash_kda=envs.SGLANG_NPU_FLASH_KDA.get()
         )
 
     def _get_conv_weights_t(
