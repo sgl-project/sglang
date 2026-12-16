@@ -90,14 +90,16 @@ def test_dispatch_preserves_inputs_and_rotates_once(
 
 def test_offline_rotation_is_respected_and_conflicts_rejected(adapter):
     config, provider, build = adapter
-    offline = SimpleNamespace(use_offline_qk_rotation=True)
-    impl = build(quant_config=offline)
+    buffers = {}
+    impl = build(get_rotation_buffer=buffers.get)
+    buffers.update(q_rot=torch.eye(64), k_rot=-torch.eye(64))
     query = torch.randn(1, 7, 4, 64)
     impl.forward(query, query, query, None)
-    assert provider.call_args.args[0] is query
-    assert provider.call_args.kwargs["q_rot"] is None
+    assert provider.call_args.kwargs["q_rot"] is buffers["q_rot"]
+    assert provider.call_args.kwargs["k_rot"] is buffers["k_rot"]
+
     config["qk_rotation"] = True
-    impl = build(quant_config=offline)
+    impl = build(get_rotation_buffer=buffers.get)
     with pytest.raises(ValueError, match="offline"):
         impl.forward(query, query, query, None)
 

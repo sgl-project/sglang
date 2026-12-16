@@ -453,13 +453,12 @@ class AscendQuantAttention:
             or self.head_chunk_size < 0
         ):
             raise ValueError("head_chunk_size must be a non-negative integer")
-        offline_rotation = getattr(
-            extra_impl_args.get("quant_config"), "use_offline_qk_rotation", False
-        )
-        self.qk_rotation = config.get("qk_rotation", not offline_rotation)
+        # Resolve checkpoint buffers at execution time, after loading and offload.
+        self._get_rotation_buffer = extra_impl_args.get("get_rotation_buffer")
+        self.qk_rotation = config.get("qk_rotation", self._get_rotation_buffer is None)
         if not isinstance(self.qk_rotation, bool):
             raise ValueError("qk_rotation must be a boolean")
-        if offline_rotation and self.qk_rotation:
+        if self._get_rotation_buffer is not None and self.qk_rotation:
             raise ValueError("qk_rotation=true conflicts with offline Q/K rotation")
 
         self.head_size = head_size
@@ -540,7 +539,11 @@ class AscendQuantAttention:
         return self._run_attention(query, key, value)
 
     def _run_attention(self, query, key, value) -> torch.Tensor:
-        rotation = self._get_rotation(query)
+        if self._get_rotation_buffer is not None:
+            q_rot = self._get_rotation_buffer("q_rot").to(query)
+            k_rot = self._get_rotation_buffer("k_rot").to(key)
+        else:
+            q_rot = k_rot = self._get_rotation(query)
         options = {}
         if self.precision == "fp8":
             options["fp8_fa_mode"] = self.fp8_fa_mode
@@ -553,8 +556,8 @@ class AscendQuantAttention:
             precision=self.precision,
             layout="BSND",
             scale=self.softmax_scale,
-            q_rot=rotation,
-            k_rot=rotation,
+            q_rot=q_rot,
+            k_rot=k_rot,
             pre_tokens=2147483647,
             next_tokens=2147483647,
             **options,

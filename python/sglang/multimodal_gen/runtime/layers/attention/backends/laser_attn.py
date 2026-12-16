@@ -13,6 +13,7 @@ from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 # Laser attention stores unscaled QK scores and V in FP16.
 _BF16_LASER_SCALE = 256.0
+_LASER_MIN_SEQLEN = 2048
 
 
 class LaserAttentionBackend(AttentionBackend):
@@ -44,6 +45,10 @@ class LaserAttentionImpl(AttentionImpl):
             raise NotImplementedError(
                 "Laser attention requires non-causal attention with zero dropout"
             )
+        if torch.npu.get_soc_version() >= 260:
+            raise NotImplementedError(
+                "Laser attention is not supported on Ascend 910 or Ascend FA"
+            )
         self.softmax_scale = (
             head_size**-0.5 if softmax_scale is None else float(softmax_scale)
         )
@@ -68,25 +73,23 @@ class LaserAttentionImpl(AttentionImpl):
         *,
         preserve_bf16_range: bool = False,
     ) -> torch.Tensor:
-        input_scale = (
-            _BF16_LASER_SCALE
-            if preserve_bf16_range and query.dtype == torch.bfloat16
-            else 1.0
+        # Preserve dense dispatch for cross-attention. The SDK also routes
+        # short sequences to fused attention, which needs no rescaling.
+        use_laser = (
+            query.shape[1] == key.shape[1]
+            and query.shape[1] >= _LASER_MIN_SEQLEN
         )
         scale = self.softmax_scale
-        if input_scale != 1.0:
-            # Laser attention stores unscaled QK and V in FP16. Compensate for both scalings.
-            scale = scale * input_scale**2
-            if abs(scale) > torch.finfo(torch.float16).max:
-                raise ValueError(
-                    "Scaled Laser attention softmax scale exceeds the FP16 range."
-                    "Laser attention stores unscaled QK and V in FP16, "
-                    "so the softmax scale must be less than torch.finfo(torch.float16).max / 2**16 to avoid overflow, "
-                    f"but got scale={scale} > {torch.finfo(torch.float16).max / 2**16}."
-                )
-            query = query / input_scale
-            key = key / input_scale
-            value = value / input_scale
+        rescale = use_laser and preserve_bf16_range and query.dtype == torch.bfloat16
+        if rescale:
+            scaled = scale * _BF16_LASER_SCALE**2
+            if abs(scaled) > torch.finfo(torch.float16).max:
+                use_laser = rescale = False
+            else:
+                scale = scaled
+                query = query / _BF16_LASER_SCALE
+                key = key / _BF16_LASER_SCALE
+                value = value / _BF16_LASER_SCALE
 
         output = attention_forward(
             query,
@@ -95,13 +98,13 @@ class LaserAttentionImpl(AttentionImpl):
             scale=scale,
             head_first=False,
             opt_mode="manual",
-            op_type="ascend_laser_attention",
+            op_type="ascend_laser_attention" if use_laser else "fused_attn_score",
             layout="BNSD",
             use_env_override=False,
         )
 
-        if input_scale != 1.0:
-            output = output * input_scale
+        if rescale:
+            output = output * _BF16_LASER_SCALE
 
         return output.contiguous()
 
@@ -145,12 +148,12 @@ class LaserAttentionImpl(AttentionImpl):
             return torch.zeros_like(query)
         if used is not None:
             output = self._forward_dense(
-                query[None],
+                query[None, :used],
                 key[None, :used],
                 value[None, :used],
                 preserve_bf16_range=True,
             )[0]
-            return torch.cat((output[:used], torch.zeros_like(output[used:])), dim=0)
+            return torch.cat((output, torch.zeros_like(query[used:])), dim=0)
 
         if any(stop - start > max_seqlen for start, stop in pairwise(bounds)):
             raise ValueError("Packed sequence length exceeds max_seqlen")

@@ -121,11 +121,10 @@ class NPUPlatformBase(Platform):
                 logger.info("Using Ascend sparse attention backend")
                 return "sglang.multimodal_gen.runtime.layers.attention.backends.ascend_sparse_attn.AscendSparseAttentionBackend"
             except ImportError as e:
-                logger.error(f"Failed to import Laser Attention backend: {e}")
+                logger.error(f"Failed to import Ascend sparse attention backend: {e}")
                 raise ImportError(
-                    "Ascend Sparse Attention backend is not installed."
-                    "It requires MindIE-SD. Make sure you install it."
-                    "You can install it using pip: 'pip install mindiesd==3.3.1'"
+                    "Ascend Sparse Attention requires a compatible MindIE-SD build. "
+                    "Install it with 'pip install mindiesd>=3.3.3'."
                 ) from e
         elif selected_backend == AttentionBackendEnum.LASER_ATTN:
             try:
@@ -139,9 +138,8 @@ class NPUPlatformBase(Platform):
             except ImportError as e:
                 logger.error(f"Failed to import Laser Attention backend: {e}")
                 raise ImportError(
-                    "Laser Attention backend is not installed. "
-                    "It requires MindIE-SD. Make sure you install it."
-                    "You can install it using pip: 'pip install mindiesd==3.3.1'"
+                    "Laser Attention requires a compatible MindIE-SD build. "
+                    "Install it with 'pip install mindiesd>=3.3.3'."
                 ) from e
 
         logger.info("Using Torch SDPA backend.")
