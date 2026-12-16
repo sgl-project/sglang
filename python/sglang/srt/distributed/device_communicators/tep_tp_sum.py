@@ -8,6 +8,7 @@ rank makes.
 """
 import logging
 import os
+import sys
 
 import torch
 
@@ -15,6 +16,7 @@ import torch
 _MAX_ROWS = min(max(16, int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))), 32)
 _WIDE_LOGGED: set = set()
 _STATE = {"op": None, "calls": 0}
+_HCPF_MOD = "sglang.srt.layers.q38_hcpf"
 
 
 def all_reduce(group, x):
@@ -35,6 +37,11 @@ def all_reduce(group, x):
         if capturing:
             return None
         _STATE["op"] = tep_allreduce.build_tp_sum(dist.get_rank(), True, early=True)
+        if _HCPF_MOD in sys.modules:  # LLHC2: compile the folded launch outside any capture
+            from sglang.kernels.ops.gemm import hcpf_kern
+
+            for npin in {hcpf_kern.NPIN, sys.modules[_HCPF_MOD].SLOTS}:
+                hcpf_kern._tp_fold_fn(dist.get_rank(), npin)
     if not capturing:
         return None
     x = x.contiguous()
@@ -43,4 +50,7 @@ def all_reduce(group, x):
         logging.getLogger(__name__).info("Q38_TEP_WIDE_ENGAGED site=tp_sum rows=%d", x.shape[0])
     slot = _STATE["calls"] % tep_allreduce.SLOTS
     _STATE["calls"] += 1
+    hcpf = sys.modules.get(_HCPF_MOD)
+    if hcpf is not None and hcpf.wants("attn", x.shape[0]):  # LLHC2: the attention write-back folded in
+        return hcpf.tp_sum(_STATE["op"], x, slot)
     return _STATE["op"](x, slot)

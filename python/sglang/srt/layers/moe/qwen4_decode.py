@@ -4,6 +4,7 @@ EP experts of any dtype, MTP included)."""
 from __future__ import annotations
 
 import logging
+import sys
 from functools import lru_cache
 from typing import TYPE_CHECKING
 
@@ -97,6 +98,13 @@ def qwen4_decode_moe(
     if rows > 16 and rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
         _WIDE_LOGGED.add(rows)
         logger.info("Q38_TEP_WIDE_ENGAGED site=decode_moe rows=%d", rows)
+    hcpf = sys.modules.get("sglang.srt.layers.q38_hcpf")
+    if hcpf is not None:  # LLHC2: the FFN write-back folded into the finalize all-reduce
+        if hcpf.wants("ffn", rows):
+            return hcpf.finalize(deferred.gemm2_out, deferred.expanded_idx_to_permuted_idx, deferred.expert_weights,
+                                 shared, gate, comm.obj)
+        if not torch.cuda.is_current_stream_capturing():  # compile the folded launch outside any capture
+            hcpf.warm_finalize(comm.obj, deferred.expert_weights.shape[1], deferred.expert_weights.dtype)
     return moe_finalize_shared_gate_all_reduce(
         deferred.gemm2_out,
         deferred.expanded_idx_to_permuted_idx,

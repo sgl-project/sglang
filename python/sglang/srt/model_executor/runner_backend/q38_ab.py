@@ -55,6 +55,10 @@ def _fold(v):
     return sys.modules.get(_HF) if v == "1" else None
 
 
+def _pfold(v):
+    return sys.modules.get("sglang.srt.layers.q38_hcpf") if v == "1" else None
+
+
 def _fold_rows(v):
     return tuple(int(x) for x in ("17:96" if v is None else v).split(":"))
 
@@ -127,6 +131,8 @@ KEYS = {
     # LLGF1 HC real smem (llgf1/ovl dense_bf16_gemm_sm100_splitk_epilogue.py): _get_compiled_splitk_kernel reads it per
     # call; HC down/up launch with the smem they allocate instead of the whole SM (same code and bits)
     "SGLANG_Q38_HC_REAL_SMEM": [],
+    # LLHC2 form c (llhc2/ovl): the qwen4_exp read / write-back sites test their module-level _HCPF handle per call
+    "SGLANG_Q38_HC_PFOLD": [("sglang.srt.models.qwen4_exp", "_HCPF", _pfold)],
     # SKEW1 split-K PDL trigger before the weight TMA loop (dense_bf16_gemm_sm100_splitk{,_epilogue}.py,
     # sm107_bf16_smallm._cluster_out): read per call, part of every compile-cache key on those paths
     "SGLANG_Q38_SPLITK_EARLY_TRIGGER": [],
@@ -188,6 +194,7 @@ _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
             "SGLANG_Q38_HEAD_SHARD_DIE_LOCAL": "the die-local shard copy is placed at load",
             "SGLANG_Q38_TP1_LOWM_ROUTES": "the TP1 keys are installed and checked against stock at load",
             "SGLANG_Q38_HC_OUT_PROJ_FOLD": "hc_fold is imported at boot only when on",
+            "SGLANG_Q38_HC_PFOLD": "q38_hcpf is imported at boot only when on",
             "SGLANG_Q38_FP8DD": "the FP8 copies are attached at load only when on",
             "SGLANG_Q38_SPEC_GLUE": "spec_glue and its constants import only when on at boot"}
 

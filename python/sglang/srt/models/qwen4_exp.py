@@ -1880,6 +1880,9 @@ _RS_INJECT = os.environ.get("SGLANG_Q38_DP_RS_INJECT", "0") == "1"  # arm C (nee
 _HC_FOLD = None
 if os.environ.get("SGLANG_Q38_HC_OUT_PROJ_FOLD", "0") == "1":  # L49: GDN out_proj + MoE-side HC site in 3 launches (TRT DP_OUT_PROJ_INJECT)
     from sglang.srt.layers.q38_dp import hc_fold as _HC_FOLD
+_HCPF = None
+if os.environ.get("SGLANG_Q38_HC_PFOLD", "0") == "1":  # LLHC2 form c: TEP4 decode HC write-back in the AR epilogues
+    from sglang.srt.layers import q38_hcpf as _HCPF
 # L42 (SGLANG_Q38_HC_QSA_FOLD=1): the L49 fold also at the attention o_proj (no-gate GEMM + HC inject; target layers only).
 _L42_QSA_FOLD = _HC_FOLD is not None and os.environ.get("SGLANG_Q38_HC_QSA_FOLD", "0") == "1"
 _l42_qsa_seen = set()
@@ -2142,6 +2145,18 @@ class Qwen4ExpLayerExtensionMixin:
         if self.ple is not None:
             residual = self._add_ple_embedding(residual)
         prepared = self._hc_norms is not None and self.ple is None
+        hcpf = _HCPF if prepared and not getattr(self, "_q38_mtp_is_nextn", False) else None
+        folded = (hcpf.mix(self._hc_norms.attn_input, self.attn_hyper_connection, self.mlp_hyper_connection)
+                  if hcpf is not None else None)
+        if folded is not None:  # LLHC2: the previous write-back was folded; this read is down' / up'
+            out = folded[0], (residual, self._hc_norms.attn_input, folded[1])
+        else:
+            out = self._attn_mix_served(residual, prepared)
+        if hcpf is not None:
+            hcpf.arm("attn", out[1][0], out[1][2], self.mlp_hyper_connection)
+        return out
+
+    def _attn_mix_served(self, residual, prepared):
         out = self.attn_hyper_connection.mix(
             residual,
             normalized_input=self._hc_norms.attn_input if prepared else None,
@@ -2165,6 +2180,12 @@ class Qwen4ExpLayerExtensionMixin:
     def _attn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
+        if _HCPF is not None:
+            fold = _HCPF.combine(hidden_states)
+            if fold is not None:  # LLHC2: the TP sum already wrote combined and y_w
+                self._hc_norms.ffn_partials = None
+                hidden_states, self._hc_norms.ffn_input = fold
+                return hidden_states
         if _HC_FOLD is not None:
             fold = _HC_FOLD.combine(hidden_states)
             if fold is not None:
@@ -2250,6 +2271,21 @@ class Qwen4ExpLayerExtensionMixin:
 
     def _ffn_mix(self, residual):
         prepared = self._hc_norms is not None
+        hcpf = _HCPF if prepared and not getattr(self, "_q38_mtp_is_nextn", False) else None
+        if hcpf is None:
+            return self._ffn_mix_served(residual, prepared)
+        nxt = (self._hc_norms.next_mix
+               if self._decode_moe_comm is not None and self._hc_norms.next_inject_weight is not None else None)
+        folded = hcpf.mix(self._hc_norms.ffn_input, self.mlp_hyper_connection, nxt)
+        if folded is not None:  # LLHC2: the attention write-back was folded; this read is down' / up'
+            out = folded[0], (residual, self._hc_norms.ffn_input, folded[1])
+        else:
+            out = self._ffn_mix_served(residual, prepared)
+        if nxt is not None:
+            hcpf.arm("ffn", out[1][0], out[1][2], nxt)
+        return out
+
+    def _ffn_mix_served(self, residual, prepared):
         if _HC_FOLD is not None and prepared:
             folded = _HC_FOLD.mix(self._hc_norms.ffn_input, self.mlp_hyper_connection)
             if folded is not None:
@@ -2265,6 +2301,12 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
     def _ffn_combine(self, hidden_states, residuals):
+        if _HCPF is not None and self._hc_norms is not None:
+            fold = _HCPF.combine(hidden_states)
+            if fold is not None:  # LLHC2: the decode MoE all-reduce already wrote combined and y_w
+                hidden_states, self._hc_norms.output = fold
+                self._hc_norms.output_partials = None
+                return hidden_states
         if _RS_INJECT and _dp_lamport.pending_for(hidden_states):
             # Arm C keeps the RS deferred only into the L42 shared-fold + L1B inject_norm route.
             # Arm C keeps the RS deferred only into the L1B inject_norm route (combine_and_normalize with
