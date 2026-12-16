@@ -19,8 +19,8 @@ from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
-# 32 of 400 720p frames take 1 GiB to resize where all of them take 6 GiB
-_RESIZE_RETRY_CHUNK_FRAMES = 32
+# 32 of 400 720p frames take 1 GiB of GPU memory to resize where all of them take 6 GiB
+_GPU_RESIZE_CHUNK_FRAMES = 32
 
 IMAGE_FACTOR = 28
 MIN_PIXELS = 4 * 28 * 28
@@ -221,32 +221,21 @@ def _decode_frames(vr, indices, retry_on_cpu_after_gpu_oom):
 
 
 def _resize_frames(video, size, retry_on_cpu_after_gpu_oom, **resize_kwargs):
-    """Resize frames, retrying a chunk of frames at a time after a GPU OOM.
+    """Resize frames, retrying on CPU after a GPU OOM when enabled.
 
-    Frames resize independently, so the chunked retry returns the same frames
-    with a fraction of the workspace. If it runs out of memory too, the resize
-    retries on CPU when enabled.
+    On a GPU, a long video resizes a chunk of frames at a time. Frames resize
+    independently, so this returns the same frames with a fraction of the
+    workspace on the GPU the tokenizer shares with the scheduler.
     """
 
     def resize(frames):
         return torchvision.transforms.functional.resize(frames, size, **resize_kwargs)
 
     def run():
-        try:
+        if video.device.type == "cpu" or video.shape[0] <= _GPU_RESIZE_CHUNK_FRAMES:
             return resize(video)
-        except RuntimeError as error:
-            if not is_cuda_out_of_memory(error):
-                raise
-        # outside the except block, so the failed attempt's workspace is freed first
-        logger.info(
-            "Video resize %s -> %s ran out of GPU memory on %s; retrying %d frames at a time",
-            tuple(video.shape),
-            size,
-            video.device,
-            _RESIZE_RETRY_CHUNK_FRAMES,
-        )
         return torch.cat(
-            [resize(frames) for frames in video.split(_RESIZE_RETRY_CHUNK_FRAMES)]
+            [resize(frames) for frames in video.split(_GPU_RESIZE_CHUNK_FRAMES)]
         )
 
     def run_on_cpu():
