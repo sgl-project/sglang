@@ -44,7 +44,10 @@ from sglang.srt.configs.step5 import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
-from sglang.srt.mem_cache.allocation_sizing import get_max_decode_ahead
+from sglang.srt.mem_cache.allocation_sizing import (
+    get_max_decode_ahead,
+    get_spec_decode_headroom,
+)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     collect_sources_by_ratio,
     get_compress_state_write_pad,
@@ -53,6 +56,10 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     get_swa_ring_size,
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
+)
+from sglang.srt.mem_cache.kv.alloc.demand import (
+    window_retire_interval,
+    window_retirement,
 )
 from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
 from sglang.srt.mem_cache.memory_pool import (
@@ -495,10 +502,12 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         # (e.g. MLA target, per-head K/V draft), so size from the draft config.
         if _charges_dflash_draft_kv_per_token(kvc):
             from sglang.srt.speculative.dflash_utils import (
+                is_dmtp_draft_config,
                 scale_kv_cell_size_per_token_for_dflash,
             )
 
             draft_num_layers = kvc.spec_aux_config.dflash_draft_num_layers
+            target_layer_cell_size = self._cell_size // max(int(num_layers), 1)
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
@@ -514,6 +523,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kvc.dflash_draft_loc_space_scale,
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
+            draft_model_config = kvc.spec_aux_config.draft_model_config
+            if (
+                kvc.spec_algorithm.is_dflash()
+                and draft_model_config is not None
+                and is_dmtp_draft_config(draft_model_config.hf_config)
+            ):
+                self._cell_size += target_layer_cell_size
 
     def _compute_cell_size(
         self,
@@ -567,6 +583,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     use_mla_backend=kvc.use_mla_backend,
                     num_layers=num_layers,
                     element_size=kv_size,
+                    kv_cache_dtype=kv_cache_dtype,
                     start_layer=kvc.layer_info.start_layer,
                     is_draft_worker=kvc.is_draft_worker,
                 )
@@ -759,7 +776,22 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             num_layers=num_layers,
             kv_shard_size=kvc.kv_shard_size,
         )
+        cell_size += self._compute_sdsa_cell_size(
+            hf_config=model_config.hf_config, num_layers=num_layers
+        )
         return cell_size
+
+    @staticmethod
+    def _compute_sdsa_cell_size(*, hf_config, num_layers: int) -> int:
+        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+        from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
+
+        index_head_dim = sdsa_index_head_dim(hf_config)
+        if index_head_dim is None or num_layers == 0:
+            return 0
+        return SdsaTokenToKVPool.sdsa_bytes_per_token(
+            index_head_dim=index_head_dim, num_layers=num_layers
+        )
 
     @staticmethod
     def _compute_qsa_cell_size(
@@ -810,6 +842,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         element_size = torch._utils._element_size(
             DSATokenToKVPool.index_k_with_scale_buffer_dtype
         )
+        dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
         if _is_npu:
             from sglang.srt.hardware_backend.npu.kv_capability import (
                 resolve_npu_kv_capability,
@@ -819,7 +852,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 resolve_indexer_quant_mode,
             )
 
-            dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
             # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
             if dtype != torch.float8_e4m3fn:
                 indexer_quant_mode = resolve_indexer_quant_mode(
@@ -850,7 +882,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         )
 
         if allocate_all_layers or not _should_elide_dsa_index_k(
-            is_draft_worker=kvc.is_draft_worker
+            is_draft_worker=kvc.is_draft_worker, kv_cache_dtype=dtype
         ):
             num_indexer_layers = num_layers
         else:
@@ -1316,18 +1348,31 @@ def compute_swa_request_cap(
     max_running_requests: int | None = None,
 ) -> int:
     """Worst-case SWA slots the scheduler holds live at max_running_requests."""
-    draft_tokens = get_spec().speculative_num_draft_tokens or 1
-    eviction_interval = max(1, envs.SGLANG_SWA_EVICTION_INTERVAL.get())
+    decode_node = get_disagg().disaggregation_mode == "decode"
+    if decode_node:
+        # Rows a decode keeps past the window between two retirements, as the
+        # demand prices them (`window_retirement`): the interval in rows, or where
+        # windows retire every interval forwards, every row those forwards commit;
+        # and the pages a step may take past its need.
+        retention = window_retirement(shares_prefixes=False).eviction_interval
+        headroom = get_spec_decode_headroom(page_size)
+    else:
+        # A draft step per interval row. A request between its last prefill chunk
+        # and its second decode step still holds up to two chunks; the in-flight
+        # term below covers one batch of them, the others borrow these rows.
+        draft_tokens = get_spec().speculative_num_draft_tokens or 1
+        retention = window_retire_interval() * draft_tokens
+        headroom = 0
 
-    # __________[padding][eviction_interval][window]
+    # __________[padding][retention][window]
     # Padding to make sure eviction point is page-aligned.
-    trailing_tokens = window + eviction_interval * draft_tokens + page_size
-    per_request = trailing_tokens + get_max_decode_ahead(page_size)
+    trailing_tokens = window + retention + page_size
+    per_request = trailing_tokens + get_max_decode_ahead(page_size) + headroom
 
     if max_running_requests is None:
         max_running_requests = get_schedule().max_running_requests
     num_reqs = max(1, max_running_requests // attn_dp_size)
-    if get_disagg().disaggregation_mode == "decode":
+    if decode_node:
         return (
             per_request * num_reqs
             + (window + page_size) * get_disagg().disaggregation_decode_extra_slots

@@ -4,12 +4,14 @@ These run on the B300 lane; the other model wrappers there run on H100.
 """
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import try_flux2_token_cat_nvfp4
+from sglang.multimodal_gen.runtime.layers.attention.backends import sdpa as sdpa_backend
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPathGate
 from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_cuda_opt import (
     FusedUpsample2xConv,
@@ -23,6 +25,46 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="These fast paths require Blackwell SM103",
 )
+
+
+@torch.no_grad()
+def test_packed_dynamic_cudnn_sdpa_runs_each_segment_alone():
+    # mixed lengths: dynamic cuDNN never batches them, and every segment must
+    # match its own call bitwise
+    lengths = [64, 0, 64, 32, 784, 32, 64]
+    bounds = [0]
+    for length in lengths:
+        bounds.append(bounds[-1] + length)
+    q, k, v = torch.randn(3, bounds[-1], 16, 80, device="cuda", dtype=torch.bfloat16)
+    attention = sdpa_backend.DynamicCudnnSDPAImpl(
+        16, 80, causal=False, softmax_scale=80**-0.5
+    )
+    previous = torch.backends.cuda.cudnn_sdp_enabled()
+    torch.backends.cuda.enable_cudnn_sdp(False)
+    try:
+        expected = torch.cat(
+            [
+                attention.forward(q[a:b][None], k[a:b][None], v[a:b][None], None)[0]
+                for a, b in zip(bounds[:-1], bounds[1:])
+                if a != b
+            ]
+        )
+        with (
+            patch.object(sdpa_backend, "torch_varlen_attn", None),
+            patch.object(attention, "forward", wraps=attention.forward) as forward,
+        ):
+            actual = attention.forward_varlen(
+                q,
+                k,
+                v,
+                cu_seqlens=torch.tensor(bounds, device="cuda", dtype=torch.int32),
+                max_seqlen=max(lengths),
+                cu_seqlens_host=tuple(bounds),
+            )
+    finally:
+        torch.backends.cuda.enable_cudnn_sdp(previous)
+    assert forward.call_count == sum(n > 0 for n in lengths)
+    assert torch.equal(actual, expected)
 
 
 @torch.no_grad()
@@ -103,6 +145,77 @@ def test_flux2_token_cat_nvfp4_matches_flashinfer():
     assert torch.equal(
         actual_scales.view(torch.uint8), expected_scales.view(torch.uint8)
     )
+
+
+@pytest.mark.parametrize("heads,tokens", [(8, 37), (16, 257), (16, 513)])
+@torch.inference_mode()
+def test_anima_rmsnorm_and_rotary_rounding(heads, tokens):
+    from sglang.kernels.ops.diffusion import prepare_rmsnorm_rope_rotate_half_fp32
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+    from sglang.multimodal_gen.runtime.models.dits.anima import _anima_rope_eager
+
+    generator = torch.Generator(device="cuda").manual_seed(1101)
+    shape = (2, tokens, heads, 128)
+    q, k = [
+        torch.randn(shape, device="cuda", dtype=torch.bfloat16, generator=generator)
+        for _ in range(2)
+    ]
+    q[..., 0] = -0.0
+    k[..., 64] = -0.0
+    norms = [RMSNorm(128, eps=1e-6).to(device="cuda", dtype=q.dtype) for _ in range(2)]
+    for norm in norms:
+        norm.weight.normal_(generator=generator)
+    theta = torch.randn(tokens, 128, generator=generator, device="cuda")
+    cos, sin = theta.cos(), theta.sin()
+    reference = _anima_rope_eager(norms[0](q), norms[1](k), cos, sin)
+    wq, wk = (norm.weight for norm in norms)
+    launch = prepare_rmsnorm_rope_rotate_half_fp32(q, k, wq, wk, cos, sin, 1e-6)
+    assert launch is not None
+    result = launch()
+    assert (
+        prepare_rmsnorm_rope_rotate_half_fp32(q, k, wq[:-1], wk, cos, sin, 1e-6) is None
+    )
+    for actual, expected in zip(result, reference):
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@torch.inference_mode()
+def test_anima_rotary_preserves_rmsnorm_forward_hook(monkeypatch):
+    from types import SimpleNamespace
+
+    import sglang.multimodal_gen.runtime.models.dits.anima as anima
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+
+    q = torch.ones(1, 7, 8, 128, device="cuda", dtype=torch.bfloat16)
+    k = -q
+    q_norm, k_norm = [
+        RMSNorm(128, eps=1e-6).to(device="cuda", dtype=q.dtype) for _ in range(2)
+    ]
+    site = SimpleNamespace(norm_q=q_norm, norm_k=k_norm)
+    cos = torch.ones(7, 128, device="cuda")
+    sin = torch.zeros_like(cos)
+    calls = []
+
+    gate = anima.BitExactFusionGate("Anima test", per_signature=True)
+    monkeypatch.setattr(anima, "_ANIMA_NORM_ROPE", gate)
+    anima.AnimaAttention._norm_rope(site, q, k, cos, sin)
+    assert gate.verified and not gate.disabled
+
+    def modify_q(module, args, output):
+        calls.append("q")
+        return output + 1
+
+    with k_norm.register_forward_hook(lambda *args: calls.append("k")):
+        with q_norm.register_forward_hook(modify_q):
+            actual = anima.AnimaAttention._norm_rope(site, q, k, cos, sin)
+    expected = anima._anima_rope_eager(q_norm(q) + 1, k_norm(k), cos, sin)
+    assert calls == ["k", "q"]
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected))
+
+    site.norm_k = torch.nn.Identity()
+    actual = anima.AnimaAttention._norm_rope(site, q, k, cos, sin)
+    expected = anima._anima_rope_eager(q_norm(q), k, cos, sin)
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected))
 
 
 @torch.no_grad()
