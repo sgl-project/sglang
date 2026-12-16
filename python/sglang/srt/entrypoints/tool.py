@@ -3,14 +3,13 @@ import logging
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
-import meteorjson
-
 from sglang.srt.entrypoints.search.exa_client import (
     ExaClient,
     ExaSearchConfig,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import print_info_once, print_warning_once
+from sglang.srt.utils.json_response import loads_strict_json
 
 if TYPE_CHECKING:
     # Avoid circular import.
@@ -51,7 +50,7 @@ class HarmonyBrowserTool(Tool):
             raise ValueError("No browser tool call found")
 
         try:
-            args = meteorjson.loads(last_msg.content[0].text)
+            args = loads_strict_json(last_msg.content[0].text)
             result_text = await self._dispatch_browser_call(context, recipient, args)
         except Exception as exc:
             logger.exception("Browser tool call failed")

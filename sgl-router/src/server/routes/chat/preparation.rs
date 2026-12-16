@@ -21,13 +21,14 @@ use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use axum::http::HeaderMap;
 use bytes::Bytes;
 use serde::de::IgnoredAny;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{json, Number, Value};
 use sglang_processor::openai::{
     has_reasoning_alias, lower_chat, lower_completion, GenerateRequest, OpenAiHeaders,
     OpenAiSettings, Responder, ROUTING_KEY_HEADER,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Startup-owned rendering and tokenization resources. Engine settings and routing
@@ -295,7 +296,6 @@ pub(super) struct PreparedRequest {
     input_ids_forwarding: Option<InputIdsForwarding>,
     /// Set by the first outgoing body, so a retry does not book it again.
     forwarding_booked: bool,
-    parsed_body: Option<Value>,
     sampling_defaults: Vec<(SamplingField, Number)>,
     /// Turns the engine's `/generate` response back into the OpenAI one.
     pub(super) responder: Option<Responder>,
@@ -368,8 +368,12 @@ impl Preprocessor {
         let can_forward_input_ids =
             forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
         let needs_tokens = should_tokenize_request(can_forward_input_ids, needs_request_tokens);
+        // Skip serde_json::Value parsing when the body contains integers beyond
+        // 64 bits: serde_json rounds them to f64 (or rejects > f64) where the
+        // engine keeps exact integers, so router-rendered input_ids would differ.
+        let has_bigint = std::str::from_utf8(&body).is_ok_and(sglang_processor::has_bigint_literal);
         // Parse the full body only when rendering or routing needs tokens.
-        let parsed_body = needs_tokens
+        let parsed_body = (needs_tokens && !has_bigint)
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
@@ -409,7 +413,6 @@ impl Preprocessor {
             media: fields.media,
             input_ids_forwarding: forwarding,
             forwarding_booked: false,
-            parsed_body,
             sampling_defaults,
             responder: None,
             prefill_metadata: PrefillMetadata {
@@ -525,7 +528,6 @@ impl Preprocessor {
             media: generate_media(&value),
             input_ids_forwarding: None,
             forwarding_booked: false,
-            parsed_body: Some(value),
             sampling_defaults: Vec::new(),
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
@@ -656,7 +658,6 @@ impl Preprocessor {
             forwarding_booked: false,
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
-            parsed_body: None,
             cache_namespace: CacheNamespace::default(),
             sampling_defaults,
         })
@@ -709,7 +710,6 @@ impl PreparedRequest {
             media: MediaCounts::default(),
             input_ids_forwarding: None,
             forwarding_booked: false,
-            parsed_body: None,
             sampling_defaults: Vec::new(),
             responder: None,
             prefill_metadata: PrefillMetadata::default(),
@@ -747,17 +747,15 @@ impl PreparedRequest {
             .as_ref()
             .filter(|_| self.input_ids_forwarding == Some(InputIdsForwarding::Forwarded))
             .map(|tokens| tokens.ids.as_slice());
-        // The first attempt consumes the cached parse; a retry re-parses `body`.
         let body = build_outgoing_body(
             &self.body,
-            self.parsed_body.take(),
             input_ids,
             bootstrap,
             &self.sampling_defaults,
             engine_rid,
         )?;
         // Book only after the outgoing body exists; a request rejected here
-        // (an f64-overflow literal re-parsed for PD bootstrap) was never dispatched.
+        // was never dispatched.
         if let (Some(forwarding), false) = (self.input_ids_forwarding, self.forwarding_booked) {
             self.forwarding_booked = true;
             metrics.record_input_ids_forwarding(&self.model.0, forwarding);
@@ -1269,10 +1267,16 @@ pub(super) fn append_fields(body: &Bytes, fields: &[(&str, String)]) -> Option<B
     Some(Bytes::from(output))
 }
 
-/// Preserve original bytes where possible; reuse parsed JSON for token or bootstrap injection.
+fn to_raw_field<T: Serialize>(value: &T) -> Result<Box<RawValue>, ApiError> {
+    serde_json::value::to_raw_value(value).map_err(|e| {
+        ApiError::Internal(anyhow::Error::new(e).context("serialize injected request field"))
+    })
+}
+
+/// Preserve original bytes where possible; keep untouched JSON values verbatim
+/// via `RawValue` when injecting token IDs or bootstrap fields.
 fn build_outgoing_body(
     body: &Bytes,
-    parsed_body: Option<Value>,
     input_ids: Option<&[u32]>,
     bootstrap: Option<&BootstrapFields>,
     sampling_defaults: &[(SamplingField, Number)],
@@ -1293,30 +1297,24 @@ fn build_outgoing_body(
             return Ok(spliced);
         }
     }
-    let parsed = match parsed_body {
-        Some(cached_body) => cached_body,
-        None => serde_json::from_slice(body).map_err(|_| invalid_request())?,
-    };
-    let mut body_fields = match parsed {
-        Value::Object(map) => map,
-        _ => {
-            return Err(invalid_request());
-        }
-    };
+    // Keep every untouched JSON value verbatim, including integers past 64 bits
+    // and numbers outside f64 range, rather than round-tripping through Value.
+    let mut body_fields: BTreeMap<String, Box<RawValue>> =
+        serde_json::from_slice(body).map_err(|_| invalid_request())?;
     if let Some(rid) = rid {
-        body_fields.insert("rid".into(), Value::String(rid.to_owned()));
+        body_fields.insert("rid".into(), to_raw_field(&rid)?);
     }
     for (field, default) in sampling_defaults {
-        body_fields.insert(field.wire_name().into(), default.clone().into());
+        body_fields.insert(field.wire_name().into(), to_raw_field(default)?);
     }
     if let Some(token_ids) = input_ids {
-        body_fields.insert("input_ids".into(), json!(token_ids));
+        body_fields.insert("input_ids".into(), to_raw_field(&token_ids)?);
     }
     if let Some(bootstrap) = bootstrap {
-        body_fields.insert("bootstrap_host".into(), json!(bootstrap.host));
+        body_fields.insert("bootstrap_host".into(), to_raw_field(&bootstrap.host)?);
         // A missing port must be JSON null, not omitted; the engine's validator distinguishes them.
-        body_fields.insert("bootstrap_port".into(), json!(bootstrap.port));
-        body_fields.insert("bootstrap_room".into(), json!(bootstrap.room));
+        body_fields.insert("bootstrap_port".into(), to_raw_field(&bootstrap.port)?);
+        body_fields.insert("bootstrap_room".into(), to_raw_field(&bootstrap.room)?);
     }
     let bytes = serde_json::to_vec(&body_fields).map_err(|e| {
         ApiError::Internal(anyhow::Error::new(e).context("re-serialize injected request body"))
@@ -2265,23 +2263,39 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .extend(fields.as_object().unwrap().clone());
-            for value in [None, Some(original.clone())] {
-                let out =
-                    build_outgoing_body(&body, value, ids, bootstrap.as_ref(), &[], None).unwrap();
-                assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), expected);
-            }
+            let out = build_outgoing_body(&body, ids, bootstrap.as_ref(), &[], None).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn outgoing_body_preserves_bigint_literals_when_injecting_bootstrap() {
+        let huge = "9".repeat(400);
+        let raw = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"extra":{{"u":18446744073709551616,"neg":-9223372036854775809,"huge":{huge}}}}}"#
+        );
+        let body = Bytes::from(raw);
+        let bootstrap = BootstrapFields {
+            host: "127.0.0.1".into(),
+            port: Some(8998),
+            room: 42,
+        };
+        let out = build_outgoing_body(&body, None, Some(&bootstrap), &[], Some("rid-1")).unwrap();
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.contains("18446744073709551616"), "got {text}");
+        assert!(text.contains("-9223372036854775809"), "got {text}");
+        assert!(text.contains(&huge), "got {text}");
+        assert!(text.contains(r#""bootstrap_room":42"#), "got {text}");
+        assert!(text.contains(r#""rid":"rid-1""#), "got {text}");
     }
 
     #[test]
     fn outgoing_body_without_injection_reuses_original_bytes() {
         for raw in [r#"{"model":"x"}"#, r#"{"model":"x","messages":[]}"#] {
             let body = Bytes::copy_from_slice(raw.as_bytes());
-            for value in [None, Some(serde_json::from_slice(&body).unwrap())] {
-                let out = build_outgoing_body(&body, value, None, None, &[], None).unwrap();
-                assert_eq!(out, body);
-                assert_eq!(out.as_ptr(), body.as_ptr());
-            }
+            let out = build_outgoing_body(&body, None, None, &[], None).unwrap();
+            assert_eq!(out, body);
+            assert_eq!(out.as_ptr(), body.as_ptr());
         }
     }
 
@@ -2773,7 +2787,7 @@ mod tests {
             &metrics(),
         )
         .unwrap();
-        let out = build_outgoing_body(&body, None, Some(&[1, 2, 3]), None, &inject, None).unwrap();
+        let out = build_outgoing_body(&body, Some(&[1, 2, 3]), None, &inject, None).unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&out).unwrap(),
             json!({
@@ -2904,13 +2918,11 @@ mod tests {
             let body = Bytes::copy_from_slice(raw.as_bytes());
             let inject = resolve_sampling_defaults(&config, &fields_of(raw), &metrics()).unwrap();
             assert_eq!(inject.len(), 2);
-            for value in [None, Some(serde_json::from_slice(&body).unwrap())] {
-                let out = build_outgoing_body(&body, value, None, None, &inject, None).unwrap();
-                assert_eq!(std::str::from_utf8(&out).unwrap(), expected, "{raw}");
-                let parsed: Value = serde_json::from_slice(&out).unwrap();
-                assert_eq!(parsed["temperature"], json!(1.0));
-                assert_eq!(parsed["n"], json!(1));
-            }
+            let out = build_outgoing_body(&body, None, None, &inject, None).unwrap();
+            assert_eq!(std::str::from_utf8(&out).unwrap(), expected, "{raw}");
+            let parsed: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(parsed["temperature"], json!(1.0));
+            assert_eq!(parsed["n"], json!(1));
         }
     }
 
