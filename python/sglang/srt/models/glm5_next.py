@@ -3,7 +3,7 @@ import logging
 import math
 from array import array
 from contextlib import nullcontext
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Iterable, List, Optional, Tuple, Union
 
 import torch
 from torch import nn
@@ -168,6 +168,9 @@ from sglang.srt.utils.aiter import use_aiter_gfx95
 from sglang.srt.utils.common import BumpAllocator, LazyValue
 from sglang.srt.utils.device import get_device_capability
 from sglang.srt.utils.log_utils import log_info_on_rank0
+
+if TYPE_CHECKING:
+    from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 
 _is_cuda = is_cuda()
 _device_sm = get_device_sm()
@@ -414,16 +417,14 @@ def _kda_cp_gathers_input() -> bool:
 
 
 def _try_kda_cp_fp8_projection(
-    hidden_states: torch.Tensor, linear: nn.Module, forward_batch: ForwardBatch
+    hidden_states: torch.Tensor,
+    linear: nn.Module,
+    *,
+    metadata: "InterleaveContextParallelMetadata",
+    cp_size: int,
 ) -> Optional[torch.Tensor]:
     """Return None before collectives when the ordinary FP8 path is required."""
-    from sglang.srt.layers.cp.interleave import is_interleave_extend
-
-    if not is_interleave_extend(forward_batch):
-        return None
     method = linear.quant_method
-    metadata = forward_batch.attn_cp_metadata
-    cp_size = get_parallel().attn_cp_size
     if (
         cp_size <= 1
         or metadata.gather_index is not None
@@ -1053,10 +1054,14 @@ class Glm5NextLinearAttention(nn.Module):
         gathered_rows = hidden_states.shape[0]
         projected_states = None
         if self._gathers_attn_cp_input and is_interleave_extend(forward_batch):
-            gathered_rows *= get_parallel().attn_cp_size
+            cp_size = get_parallel().attn_cp_size
+            gathered_rows *= cp_size
             if self.do_fuse_qkvbfg:
                 projected_states = _try_kda_cp_fp8_projection(
-                    hidden_states, self.fused_qkvbfg_a_proj, forward_batch
+                    hidden_states,
+                    self.fused_qkvbfg_a_proj,
+                    metadata=forward_batch.attn_cp_metadata,
+                    cp_size=cp_size,
                 )
             if projected_states is None:
                 hidden_states = attn_cp_interleave_gather(hidden_states)
