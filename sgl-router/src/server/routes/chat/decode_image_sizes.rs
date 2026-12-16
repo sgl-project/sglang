@@ -165,9 +165,9 @@ fn parse_png(bytes: &[u8]) -> Option<(u32, u32)> {
     let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
     let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
 
-    // Walk PNG chunks to detect any `eXIf` chunk (which may appear before or
-    // after IDAT). If `eXIf` is present, apply its TIFF orientation; if a
-    // malformed `eXIf` chunk is encountered, fail safe and return `None`.
+    // Walk PNG chunks to detect `eXIf` orientation and bail out on XMP
+    // (`iTXt`/`tEXt`/`zTXt` with `XML:com.adobe.xmp`), which Pillow's
+    // `getexif()` also inspects for `tiff:Orientation`.
     let mut pos = 8usize;
     let mut orientation = None;
     while pos + 12 <= bytes.len() {
@@ -186,9 +186,11 @@ fn parse_png(bytes: &[u8]) -> Option<(u32, u32)> {
             if orientation.is_none() && parse_tiff_header_valid(tiff).is_none() {
                 return None;
             }
-            break;
-        }
-        if chunk_type == b"IEND" {
+        } else if matches!(chunk_type, b"iTXt" | b"tEXt" | b"zTXt")
+            && bytes[data_start..data_end].starts_with(b"XML:com.adobe.xmp\0")
+        {
+            return None;
+        } else if chunk_type == b"IEND" {
             break;
         }
         pos = next_pos;
@@ -246,12 +248,18 @@ fn parse_webp(bytes: &[u8]) -> Option<(u32, u32)> {
         b"VP8X" => {
             let w = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1;
             let h = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1;
+            let has_xmp = (bytes[20] & 0x04) != 0;
+            if has_xmp {
+                // Pillow inspects XMP for `tiff:Orientation`; fall back to full image.
+                return None;
+            }
             let has_exif = (bytes[20] & 0x08) != 0;
             if !has_exif {
                 return Some((w, h));
             }
             // Walk RIFF chunks after the 12-byte header to find the `EXIF` chunk.
             let mut pos = 12usize;
+            let mut exif_orientation: Option<Option<u16>> = None;
             while pos + 8 <= bytes.len() {
                 let fourcc = &bytes[pos..pos + 4];
                 let chunk_len =
@@ -261,6 +269,9 @@ fn parse_webp(bytes: &[u8]) -> Option<(u32, u32)> {
                 if data_end > bytes.len() {
                     return None;
                 }
+                if fourcc == b"XMP " {
+                    return None;
+                }
                 if fourcc == b"EXIF" {
                     let chunk = &bytes[data_start..data_end];
                     let tiff = chunk.strip_prefix(b"Exif\0\0").unwrap_or(chunk);
@@ -268,13 +279,13 @@ fn parse_webp(bytes: &[u8]) -> Option<(u32, u32)> {
                     if orient.is_none() && parse_tiff_header_valid(tiff).is_none() {
                         return None;
                     }
-                    return Some(apply_exif_orientation(w, h, orient));
+                    exif_orientation = Some(orient);
                 }
                 // RIFF chunks are padded to even byte boundaries.
                 pos = data_end.checked_add(chunk_len & 1)?;
             }
-            // EXIF flag was set but no EXIF chunk was found — fail safe.
-            None
+            // EXIF flag was set: require an EXIF chunk to have been found.
+            Some(apply_exif_orientation(w, h, exif_orientation?))
         }
         _ => None,
     }
@@ -317,16 +328,20 @@ fn parse_jpeg(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         let seg = &bytes[pos + 2..pos + seg_len];
 
-        if marker == 0xe1 && exif_orientation.is_none() {
-            exif_orientation = parse_exif_orientation(seg);
+        if marker == 0xe1 {
+            if seg.starts_with(b"http://ns.adobe.com/xap/1.0/\0")
+                || seg.starts_with(b"http://ns.adobe.com/xmp/extension/\0")
+            {
+                // Pillow inspects XMP for `tiff:Orientation`; fall back to full image.
+                return None;
+            }
+            if exif_orientation.is_none() {
+                exif_orientation = parse_exif_orientation(seg);
+            }
         } else if is_jpeg_sof_marker(marker) && seg.len() >= 5 {
             let height = u16::from_be_bytes([seg[1], seg[2]]) as u32;
             let width = u16::from_be_bytes([seg[3], seg[4]]) as u32;
             dims = Some((width, height));
-            // If we already saw EXIF (it precedes SOF in JFIF/Exif), we're done.
-            if exif_orientation.is_some() {
-                break;
-            }
         }
 
         pos += seg_len;
@@ -586,6 +601,42 @@ mod tests {
             parse_image_dimensions(&make_webp_vp8x_with_exif(560, 280, 6)),
             Some((280, 560))
         );
+    }
+
+    #[test]
+    fn falls_back_when_xmp_metadata_present() {
+        // JPEG with APP1 XMP segment
+        let mut jpeg_xmp = vec![0xff, 0xd8];
+        let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+        jpeg_xmp.extend_from_slice(&[0xff, 0xe1]);
+        jpeg_xmp.extend_from_slice(&((xmp.len() + 2) as u16).to_be_bytes());
+        jpeg_xmp.extend_from_slice(xmp);
+        jpeg_xmp.extend_from_slice(&[0xff, 0xc0, 0x00, 0x08, 0x08]);
+        jpeg_xmp.extend_from_slice(&280u16.to_be_bytes());
+        jpeg_xmp.extend_from_slice(&560u16.to_be_bytes());
+        jpeg_xmp.extend_from_slice(&[0x03, 0xff, 0xd9]);
+        assert_eq!(parse_image_dimensions(&jpeg_xmp), None);
+
+        // PNG with iTXt XML:com.adobe.xmp chunk
+        let mut png_xmp = make_png_header(560, 280);
+        png_xmp.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png_xmp.extend_from_slice(&0u32.to_be_bytes());
+        let itxt = b"XML:com.adobe.xmp\0\0\0\0\0<x:xmpmeta/>";
+        png_xmp.extend_from_slice(&(itxt.len() as u32).to_be_bytes());
+        png_xmp.extend_from_slice(b"iTXt");
+        png_xmp.extend_from_slice(itxt);
+        png_xmp.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(parse_image_dimensions(&png_xmp), None);
+
+        // WebP VP8X with XMP flag (0x04) set
+        let mut webp_xmp = vec![0u8; 30];
+        webp_xmp[0..4].copy_from_slice(b"RIFF");
+        webp_xmp[8..12].copy_from_slice(b"WEBP");
+        webp_xmp[12..16].copy_from_slice(b"VP8X");
+        webp_xmp[20] = 0x04;
+        webp_xmp[24..27].copy_from_slice(&559u32.to_le_bytes()[0..3]);
+        webp_xmp[27..30].copy_from_slice(&279u32.to_le_bytes()[0..3]);
+        assert_eq!(parse_image_dimensions(&webp_xmp), None);
     }
 
     #[test]
