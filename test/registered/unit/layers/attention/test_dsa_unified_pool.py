@@ -139,6 +139,7 @@ def _metadata_backend(req_to_token, runner_ids):
         supports_mha_one_shot=False,
         use_mha=False,
         hisparse_coordinator=None,
+        hisparse_hicache_buffer=None,
         speculative_num_draft_tokens=0,
         dsa_topk_backend=DSATopKBackend.TORCH,
         _arange_buf=torch.arange(64, dtype=torch.int32),

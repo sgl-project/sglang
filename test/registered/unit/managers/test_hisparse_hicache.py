@@ -10,8 +10,8 @@ import torch
 from parameterized import parameterized_class
 
 from sglang.srt.managers.hisparse_coordinator import HiSparseHiCacheBackend
+from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams, MatchPrefixParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -499,17 +499,16 @@ class TestHiSparseHiCache(CustomTestCase):
         from sglang.srt.model_executor.model_runner import ModelRunner
 
         self._build()
-        runner = object.__new__(ModelRunner)
-        runner.enable_hisparse = False
-        runner.is_draft_worker = False
-        runner.req_to_token_pool = self.reqs
-        runner.token_to_kv_pool = self.pool
-        runner.token_to_kv_pool_allocator = self.allocator
-        runner.model_config = SimpleNamespace(
-            hf_text_config=SimpleNamespace(index_topk=64)
+        runner = SimpleNamespace(
+            enable_hisparse=False,
+            is_draft_worker=False,
+            req_to_token_pool=self.reqs,
+            token_to_kv_pool=self.pool,
+            token_to_kv_pool_allocator=self.allocator,
+            model_config=SimpleNamespace(hf_text_config=SimpleNamespace(index_topk=64)),
+            device="cuda",
         )
-        runner.device = "cuda"
-        runner.maybe_init_hisparse_coordinator()
+        ModelRunner.maybe_init_hisparse_coordinator(runner)
         self.cache = runner.hisparse_hicache_buffer
         self.coordinator = runner.hisparse_hicache_backend
         self.coordinator.attach_tree(self.tree)
