@@ -1286,6 +1286,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
     ) -> CombineInput:
         from sgl_kernel import silu_and_mul
         from triton_kernels.matmul import matmul
+        from triton_kernels.reduce import reduce
         from triton_kernels.tensor import make_ragged_tensor_metadata
 
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -1347,7 +1348,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             precision_config=self.w2_precision_config,
         )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
-        # rows) without reducing over top_k, so do the reduction here.
+        # rows) without reducing over top_k, so reduce here, in one kernel that
+        # skips the other ranks' slots and writes x.dtype.
         out = out.view(num_tokens, top_k, -1)
-        out = out.masked_fill(~valid.view(num_tokens, top_k, 1), 0).sum(dim=1)
-        return StandardCombineInput(hidden_states=out.to(x.dtype))
+        out = reduce(
+            out,
+            dim=1,
+            mask=valid.view(num_tokens, top_k, 1).expand(out.shape),
+            y_dtype=x.dtype,
+        )[0]
+        return StandardCombineInput(hidden_states=out)
