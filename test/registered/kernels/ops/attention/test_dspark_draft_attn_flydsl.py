@@ -181,6 +181,7 @@ def test_graph_replay_after_partials_growth(monkeypatch):
     old_ptrs = [t.data_ptr() for t in old_pair]
     del old_pair
     p7 = _problem([2047] * 4, 7, fp8=True, seed=1)
+    stream.wait_stream(torch.cuda.current_stream())  # p7 is built on the default stream
     with torch.cuda.stream(stream):  # grows the pair the graph was captured on
         assert _flydsl(p7, torch.empty_like(p7["q"]), max_bs=4)
     torch.cuda.synchronize()
