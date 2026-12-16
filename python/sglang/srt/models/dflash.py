@@ -102,6 +102,9 @@ _GFX950_HIPBLASLT_ROWS = range(33, 129)
 # Each draft layer's TP all-reduces fused with the residual add + RMSNorm after them
 # (one push kernel per boundary), for decode-sized blocks.
 _AR_NORM_FUSION = envs.SGLANG_OPT_DFLASH_AR_NORM_FUSION.get()
+# SGLANG_OPT_DFLASH_AR_NORM_TWO_SHOT_MIN_ROWS: the fused boundaries' 2-shot push from this
+# many rows (0 = always 1-shot).
+_AR_NORM_TWO_SHOT_MIN_ROWS = envs.SGLANG_OPT_DFLASH_AR_NORM_TWO_SHOT_MIN_ROWS.get()
 _AR_NORM_FUSION_MAX_TOKENS = 64
 logger = logging.getLogger(__name__)
 
@@ -1469,6 +1472,7 @@ class DFlashDraftModel(nn.Module):
         from sglang.kernels.ops.communication.fused_all_reduce import push
 
         cluster_size = hidden_states.shape[1] // 1024
+        two_shot = 0 < _AR_NORM_TWO_SHOT_MIN_ROWS <= hidden_states.shape[0]
 
         def boundary(partial, residual, norm):
             return push.all_reduce_residual_norm(
@@ -1478,7 +1482,7 @@ class DFlashDraftModel(nn.Module):
                 norm.weight,
                 norm.variance_epsilon,
                 cluster_size=cluster_size,
-                two_shot=False,
+                two_shot=two_shot,
                 residual_out=torch.empty_like(residual),
             )
 

@@ -2300,6 +2300,12 @@ class Envs:
     # TP all-reduce and the residual add + RMSNorm after it as one push kernel
     # (decode-sized blocks, plain pre-norm layers, TP 2/4/8 on CUDA).
     SGLANG_OPT_DFLASH_AR_NORM_FUSION = EnvBool(False)
+    # With SGLANG_OPT_DFLASH_AR_NORM_FUSION: the draft's fused boundaries run the 2-shot
+    # push (reduce-scatter + all-gather through the push slots) from this many rows,
+    # 1-shot below; 0 = always 1-shot (as before). The 2-shot sums each element in the
+    # same rank order: same values (only the sign of an exact zero may differ). The
+    # generic AR fusion measured GB300 TP8 2-shot from 17 rows (ar_fusion.py).
+    SGLANG_OPT_DFLASH_AR_NORM_TWO_SHOT_MIN_ROWS = EnvInt(0)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
     # Default per-direction workspace cap for CustomAllReduceV2; explicit
