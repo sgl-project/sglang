@@ -47,6 +47,7 @@ pub fn config() -> Config {
             id: MODEL.into(),
             tokenizer_path: Some("tests/fixtures/tiny_tokenizer.json".into()),
             disable_input_ids_forwarding: false,
+            disable_media_input_ids_forwarding: false,
             tokenizer: Default::default(),
             policy: PolicyKind::CacheAware,
             decode_policy: Default::default(),

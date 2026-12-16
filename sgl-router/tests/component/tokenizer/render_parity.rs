@@ -134,6 +134,7 @@ fn registry_with_defaults(
             id: model_id.into(),
             tokenizer_path: Some(tokenizer_path.to_str().unwrap().into()),
             disable_input_ids_forwarding: false,
+            disable_media_input_ids_forwarding: false,
             tokenizer: Default::default(),
             policy: PolicyKind::RoundRobin,
             decode_policy: Default::default(),
@@ -282,6 +283,37 @@ fn check_image_chat(
     );
 }
 
+fn protects_placeholder_text(
+    fixture: &serde_json::Value,
+    reg: &TokenizerRegistry,
+    model: &str,
+) -> bool {
+    let tokenizer = reg.get(model).unwrap();
+    let placeholders = reg.media_token_ids();
+    let spellings: Vec<String> = placeholders
+        .iter()
+        .map(|&id| adapter::decode_complete(&tokenizer, &[id], false).unwrap())
+        .collect();
+    fixture["cases"].as_array().unwrap().iter().any(|case| {
+        case["error"].is_null()
+            && case.get("with_images").is_none()
+            && spellings
+                .iter()
+                .any(|spelling| case["request"]["messages"].to_string().contains(spelling))
+            && reg
+                .encode_chat(model, &case["request"])
+                .is_some_and(|ids| !ids.iter().any(|id| placeholders.contains(id)))
+    })
+}
+
+fn renders_images(fixture: &serde_json::Value) -> bool {
+    fixture["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|case| case["with_images"] == true && case["error"].is_null())
+}
+
 /// The router's own render and tokenization (`encode_chat`, continuation prefixes
 /// included) reproduce `rust/sglang-processor`'s parity fixtures, which SGLang's
 /// Python serving path wrote: the ids of every case it renders, and no ids where it
@@ -328,7 +360,11 @@ fn processor_fixture_parity() {
             let ids = reg.encode_chat(model, &case["request"]);
             if !case["error"].is_null() {
                 if refuses_images_as_text_only(case) && !reg.media_token_ids().is_empty() {
-                    check_image_chat(reg, model, &name, &case["request"], ids);
+                    if protects_placeholder_text(&fixture, reg, model) {
+                        check_image_chat(reg, model, &name, &case["request"], ids);
+                    } else {
+                        assert!(renders_images(&fixture), "{name}: no image chat checked");
+                    }
                 } else {
                     assert!(ids.is_none(), "{name}: SGLang rejects this request");
                 }

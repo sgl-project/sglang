@@ -531,6 +531,7 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         ).build(_processor)
 
     preserve_processor_input_ids = True
+    input_ids_modalities = frozenset({Modality.IMAGE})
 
     @cached_property
     def feature_dtype(self) -> torch.dtype:
@@ -584,9 +585,20 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         # the entire prompt can change BPE boundaries and special-token IDs.
         result = {}
         if images:
+            processor_device = self._image_processor_device(processor)
+            if videos and self.video_preprocessing_device is not None:
+                processor_device = self.video_preprocessing_device
+            image_kwargs = {"images": images, "return_tensors": "pt", **image_config}
+            if processor_device is not None:
+                image_kwargs["device"] = processor_device
             result.update(
-                processor.image_processor(
-                    images=images, return_tensors="pt", **image_config
+                self._call_with_cpu_fallback(
+                    lambda device, kwargs: self._call_image_processor(
+                        processor, device, kwargs
+                    ),
+                    processor_device=processor_device,
+                    kwargs=image_kwargs,
+                    what=f"Multimodal preprocessing of {len(images)} image(s)",
                 )
             )
         if videos:
