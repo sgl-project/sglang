@@ -9,8 +9,8 @@ tokenizers (rayon) thread pool.
 
 A single message is often most of the prompt, so long gaps between added
 tokens are also cut at pre-token boundaries, but only for the exact
-Split-regex + ByteLevel + BPE pipeline of GLM / Llama-3 style tokenizers
-(``_INTRA_SPLIT_REGEX``). For that regex, a match containing a letter ends at
+Split-regex + ByteLevel + BPE pipelines below. For GLM / Llama-3 tokenizers
+(``_INTRA_SPLIT_REGEX``), a match containing a letter ends at
 the last letter of a run (only the ``'s``-style and ``?\p{L}+`` alternatives
 contain letters) and a match containing ``\n`` never continues into a letter,
 so "letter|space letter" and "\n|letter" are always pre-token boundaries.
@@ -85,6 +85,20 @@ _INTRA_SPLIT_REGEX = (
 # ASCII letters only: Python and Oniguruma agree on them for \p{L}.
 _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
+# MiniMax M3.1 uses NFC followed by an inverted, removed o200k split.
+# Neither word alternative nor a contraction spans a space after a letter.
+# A newline cannot consume a following letter, as for _INTRA_CUT. Space and
+# LF are NFC boundaries here. Require two ASCII letters on the right so a
+# combining mark cannot change the first one into a non-ASCII character.
+_O200K_SPLIT_REGEX = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*"
+    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+"
+    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_O200K_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z]{2})|(?<=\n)(?=[A-Za-z]{2})")
+
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
 # None: not yet checked; False: encode_batch consumed only one CPU (rayon
@@ -126,25 +140,39 @@ def _post_processor_safe(cfg):
     return processor_type in _ID_PRESERVING_POST_PROCESSORS
 
 
-def _intra_cut_safe(cfg):
+def _intra_cut_pattern(cfg, has_normalized_tokens):
     pre = cfg.get("pre_tokenizer") or {}
     subs = pre.get("pretokenizers") if pre.get("type") == "Sequence" else None
     if not subs or len(subs) != 2:
-        return False
+        return None
     split, bl = subs
     model = cfg.get("model") or {}
-    return (
-        cfg.get("normalizer") is None
-        and split.get("type") == "Split"
-        and split.get("pattern") == {"Regex": _INTRA_SPLIT_REGEX}
-        and split.get("behavior") == "Isolated"
-        and not split.get("invert")
+    if not (
+        split.get("type") == "Split"
         and bl.get("type") == "ByteLevel"
         and not bl.get("add_prefix_space")
         and not bl.get("use_regex")
         and model.get("type") == "BPE"
         and model.get("dropout") is None
-    )
+    ):
+        return None
+    if (
+        cfg.get("normalizer") is None
+        and split.get("pattern") == {"Regex": _INTRA_SPLIT_REGEX}
+        and split.get("behavior") == "Isolated"
+        and not split.get("invert")
+    ):
+        return _INTRA_CUT
+    # With NFC we cannot locate second-pass added tokens on the raw text.
+    if (
+        not has_normalized_tokens
+        and cfg.get("normalizer") == {"type": "NFC"}
+        and split.get("pattern") == {"Regex": _O200K_SPLIT_REGEX}
+        and split.get("behavior") == "Removed"
+        and split.get("invert") is True
+    ):
+        return _O200K_CUT
+    return None
 
 
 def _alternation(tokens):
@@ -197,7 +225,7 @@ def _build_plan(tokenizer):
     # Without a normalizer that text is the original, so their ends are cut
     # points too; with one, only the first-pass (raw) tokens are used.
     npattern = _alternation(normed) if backend.normalizer is None else None
-    intra = _INTRA_CUT if _intra_cut_safe(cfg) else None
+    intra = _intra_cut_pattern(cfg, bool(normed))
     if pattern is None and npattern is None and intra is None:
         return None
     pp = backend.post_processor
@@ -303,7 +331,10 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         # The segment encoder can split a long miss further for encode_batch.
         encoder = _segment_encoder_for(tokenizer)
         if encoder is not None and not getattr(backend.model, "dropout", None):
-            chunks = split_prompt(text, pattern, None, stable=True)
+            # Reuse the unchanged part of a long MiniMax turn. This plan
+            # excludes normalized added tokens, so only raw spans are needed.
+            stable_intra = intra if intra is _O200K_CUT else None
+            chunks = split_prompt(text, pattern, None, stable_intra, stable=True)
             if len(chunks) > 1:
                 return encoder.encode_layout(chunks, cache_budget)
     if _parallel_ok is False:

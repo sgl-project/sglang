@@ -30,6 +30,7 @@ from tokenizers import (
     Tokenizer,
     decoders,
     models,
+    normalizers,
     pre_tokenizers,
     processors,
     trainers,
@@ -71,7 +72,7 @@ _SPECIALS = [
 
 @lru_cache(maxsize=1)
 def _safe_backend_json():
-    """A GLM / Llama-3 shaped backend: the pipeline `_intra_cut_safe` accepts.
+    """A GLM / Llama-3 shaped backend: the pipeline `_intra_cut_pattern` accepts.
 
     Only the pre-tokenizer pipeline and the model type decide which cut points
     the helper takes, so a 900-token vocabulary exercises the same code path a
@@ -231,6 +232,127 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
         ):
             ppe.parallel_prompt_encode(self.tokenizer, text, {})
         return ppe._parallel_ok
+
+
+def _o200k_backend(backend, **kwargs):
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(
+                Regex(kwargs.get("pattern", ppe._O200K_SPLIT_REGEX)),
+                behavior=kwargs.get("behavior", "removed"),
+                invert=kwargs.get("invert", True),
+            ),
+            pre_tokenizers.ByteLevel(
+                add_prefix_space=kwargs.get("prefix", False),
+                use_regex=kwargs.get("regex", False),
+            ),
+        ]
+    )
+
+
+class TestNFCWordCuts(_EncodeCase):
+    def setUp(self):
+        super().setUp()
+        self._no_min_chars()
+
+    def test_every_cut_matches_single_encode(self):
+        def configure(backend):
+            _o200k_backend(backend)
+            # A raw added token can cover a would-be word boundary.
+            backend.add_tokens(
+                [AddedToken(t, normalized=False) for t in ("go now", "go now!")]
+            )
+
+        tokenizer = _tokenizer(configure)
+        self.assertIs(ppe._plan_for(tokenizer)[4], ppe._O200K_CUT)
+        self.assertEqual(
+            _chunk_ids(tokenizer, "go now!\nHello world", all_cuts=True)[1],
+            ["go now!", "\n", "Hello", " world"],
+        )
+        rng = random.Random(9)
+        atoms = [
+            "I'm",
+            " they'd",
+            " O'NEILL",
+            "foo BAR",
+            "a e\u0301",
+            "a fo\u0308",
+            "cafe\u0301",
+            "go now!",
+            "go now",
+            "，中文",
+            " 1234",
+            "🤗",
+            "β",
+            " \r\n",
+            "a!!/\n/",
+            "\nNext",
+            "\t\r\nWord",
+            "  \n",
+            "\u0301",
+            "\u1100\u1161",
+            "\u200b",
+            "<|user|>",
+            "<think>",
+            "\x00",
+        ]
+        texts = list(_EDGE_TEXTS)
+        texts.extend("".join(rng.choices(atoms, k=36)) for _ in range(300))
+        for text in texts:
+            self.assertEqual(
+                _chunk_ids(tokenizer, text, all_cuts=True)[0],
+                tokenizer.encode(text, add_special_tokens=False),
+            )
+
+    def test_unverified_pipelines_still_cut_only_at_raw_tokens(self):
+        variants = [
+            {"behavior": "isolated"},
+            {"invert": False},
+            {"prefix": True},
+            {"regex": True},
+            {"pattern": ppe._INTRA_SPLIT_REGEX},
+        ]
+        for options in variants:
+            with self.subTest(options):
+                tokenizer = _tokenizer(lambda b: _o200k_backend(b, **options))
+                self.assertIsNone(ppe._plan_for(tokenizer)[4])
+
+        def normalized(backend):
+            backend.add_tokens([AddedToken("café now", normalized=True)])
+
+        for mutate in (
+            normalized,
+            lambda b: setattr(b, "normalizer", normalizers.NFKC()),
+            lambda b: setattr(b.model, "dropout", 0.1),
+        ):
+
+            def configure(backend, mutate=mutate):
+                _o200k_backend(backend)
+                mutate(backend)
+
+            tokenizer = _tokenizer(configure)
+            self.assertIsNone(ppe._plan_for(tokenizer)[4])
+            text = "cafe\u0301 now see this\nnext turn"
+            self.assertEqual(_chunk_ids(tokenizer, text, all_cuts=True)[1], [text])
+
+    def test_cache_reuses_prefix_inside_one_long_turn(self):
+        tokenizer = _tokenizer(_o200k_backend)
+        encoder = ppe._segment_encoder_for(tokenizer)
+        text = "hello world, it's fine\r\nAnother line. " * 1100
+        with (
+            envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.override(1 << 20),
+            unittest.mock.patch.object(ppe, "_parallel_ok", False),
+            unittest.mock.patch.object(
+                encoder, "_encode", wraps=encoder._encode
+            ) as enc,
+        ):
+            self._assert_matches_encode(tokenizer, text)
+            self.assertEqual(enc.call_count, 1)
+            self.assertGreater(len(encoder.cache), 1)
+            self._assert_matches_encode(tokenizer, text + "new words")
+            self.assertEqual(enc.call_count, 2)
+            self.assertLess(sum(map(len, enc.call_args.args[0])), 4096)
 
 
 def _post_processor_adds_bos(backend):
@@ -439,8 +561,6 @@ class TestPromptSegments(_EncodeCase):
         self.assertEqual(ids, tokenizer.encode("".join(segments), **encode_kwargs))
 
     def test_rendered_history_reuses_stable_chunks_even_without_rayon(self):
-        from tokenizers import normalizers
-
         def configure(backend):
             backend.normalizer = normalizers.NFC()
             backend.add_tokens([AddedToken("<|user|>+", normalized=False)])
