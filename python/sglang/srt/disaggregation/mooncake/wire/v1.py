@@ -20,7 +20,7 @@ from sglang.srt.disaggregation.common.messages import (
     WireTransfer,
 )
 from sglang.srt.disaggregation.common.peer import PeerLayout
-from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeExport
+from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeBufferDesc
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
@@ -33,6 +33,21 @@ BODIES = {
     **common_v1.shared_bodies(TRANSPORT_VER),
     (MsgType.AUX_DATA, TRANSPORT_VER): WireAuxData,
 }
+
+
+class MooncakeExport(
+    msgspec.Struct,
+    array_like=True,
+    forbid_unknown_fields=True,
+    omit_defaults=True,
+    frozen=True,
+):
+    """A decode rank's Mooncake buffers, opaque to the shared protocol: one base
+    address per exported buffer, in the WireRegister's export order (KV, aux,
+    each state type's, then the staging ring when staging_total_size > 0)."""
+
+    session_id: str
+    bases: List[int]
 
 
 _export_encoder = msgspec.msgpack.Encoder()
@@ -60,9 +75,9 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         raise ValueError(
             f"REGISTER has a negative staging size: {layout.staging_total_size}"
         )
-    if len(info.export.bases) != len(info.export_keys):
+    if len(info.desc.bases) != len(info.export_keys):
         raise ValueError(
-            f"REGISTER exports {len(info.export.bases)} buffers, "
+            f"REGISTER exports {len(info.desc.bases)} buffers, "
             f"its keys say {len(info.export_keys)}"
         )
     register = WireRegister(
@@ -91,7 +106,8 @@ def encode_register(info: KVArgsRegisterInfo) -> Tuple[WireRegister, List[bytes]
         staging_total_size=layout.staging_total_size,
         staging_slot_layer_ids=layout.staging_slot_layer_ids,
     )
-    return register, [encode_export(info.export)]
+    export = MooncakeExport(session_id=info.desc.session_id, bases=info.desc.bases)
+    return register, [encode_export(export)]
 
 
 def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
@@ -104,7 +120,7 @@ def parse_register(inbound: Inbound) -> KVArgsRegisterInfo:
         endpoint=register.host,
         dst_port=register.port,
         keys=BufferKeys.for_buffers(bases.kv, bases.aux, bases.state),
-        export=export,
+        desc=MooncakeBufferDesc(session_id=export.session_id, bases=export.bases),
         layout=PeerLayout(
             aux_item_lens=(
                 None if register.aux_item_lens is None else list(register.aux_item_lens)

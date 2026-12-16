@@ -17,8 +17,8 @@ from sglang.srt.disaggregation.common.staging_handler import (
 from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
     BufferKeys,
+    MooncakeBufferDesc,
     MooncakeBufferKey,
-    MooncakeExport,
 )
 
 
@@ -44,7 +44,7 @@ class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
     endpoint: str
     dst_port: int
     keys: BufferKeys
-    export: MooncakeExport
+    desc: MooncakeBufferDesc
     layout: PeerLayout
 
     @property
@@ -53,7 +53,7 @@ class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
 
     @property
     def session_id(self) -> str:
-        return self.export.session_id
+        return self.desc.session_id
 
     @property
     def has_staging(self) -> bool:
@@ -61,6 +61,6 @@ class KVArgsRegisterInfo(msgspec.Struct, frozen=True):
 
     @property
     def export_keys(self) -> List[MooncakeBufferKey]:
-        """One key per export base, in the export's order: KV, aux, each state
+        """One key per base in desc, in the same order: KV, aux, each state
         type's, then the staging ring when the decode has one."""
         return self.keys.flat() + ([PEER_STAGING_KEY] if self.has_staging else [])

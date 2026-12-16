@@ -9,20 +9,13 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 
-from sglang.srt.disaggregation.transport.base import BufferExport, BufferKey
+from sglang.srt.disaggregation.transport.base import BufferDesc, BufferKey
 
 
-class MooncakeExport(
-    msgspec.Struct,
-    BufferExport,
-    array_like=True,
-    forbid_unknown_fields=True,
-    omit_defaults=True,
-    frozen=True,
-):
-    """A decode rank's Mooncake buffers, opaque to the shared protocol: one base
-    address per exported buffer, in the WireRegister's export order (KV, aux,
-    each state type's, then the staging ring when staging_total_size > 0)."""
+class MooncakeBufferDesc(msgspec.Struct, BufferDesc, frozen=True):
+    """A decode rank's Mooncake session and one base address per exported
+    buffer, in export order: KV, aux, each state type's, then the staging ring
+    when the decode has one. Not a wire format: each codec maps it to its own."""
 
     session_id: str
     bases: List[int]

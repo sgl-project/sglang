@@ -35,7 +35,7 @@ from sglang.srt.disaggregation.common.messages import (
 )
 from sglang.srt.disaggregation.common.peer import PeerLayout
 from sglang.srt.disaggregation.common.utils import pack_int_lists, unpack_int_lists
-from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeExport
+from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeBufferDesc
 from sglang.srt.disaggregation.mooncake.peer_info import (
     KVArgsRegisterInfo,
     TransferInfo,
@@ -85,7 +85,7 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
             f"REGISTER has a negative staging size: {layout.staging_total_size}"
         )
     staging = info.has_staging
-    bases = info.export.bases
+    bases = info.desc.bases
     if staging:
         if not bases:
             raise ValueError("Staging registration has no exported buffers")
@@ -109,7 +109,7 @@ def encode_register(info: KVArgsRegisterInfo) -> List[bytes]:
         pack_int_lists(layout.state_dim_per_tensor, "I"),
         struct.pack(f"{len(layout.kv_layer_ids)}I", *layout.kv_layer_ids),
         pack_int_lists(layout.state_layer_ids, "I"),
-        struct.pack("Q", info.export.bases[-1]) if staging else b"",
+        struct.pack("Q", info.desc.bases[-1]) if staging else b"",
         _ascii(layout.staging_total_size) if staging else b"",
         _ascii(layout.dcp_size),
         _ascii(layout.dcp_rank),
@@ -141,7 +141,7 @@ def parse_register(msg: List[bytes]) -> KVArgsRegisterInfo:
         endpoint=msg[1].decode("ascii"),
         dst_port=int(msg[2].decode("ascii")),
         keys=BufferKeys.for_buffers(kv, aux, state),
-        export=MooncakeExport(session_id=msg[3].decode("ascii"), bases=bases),
+        desc=MooncakeBufferDesc(session_id=msg[3].decode("ascii"), bases=bases),
         layout=PeerLayout(
             aux_item_lens=_unpack_u64s(msg[6]) if msg[6] else None,
             tp_rank=int(msg[8].decode("ascii")),

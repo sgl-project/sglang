@@ -33,9 +33,10 @@ class RemoteBuffers:
     compared by identity."""
 
 
-class BufferExport:
-    """Opaque description of registered buffers from export_buffers(); the
-    protocol carries it to the peer, which passes it to import_buffers()."""
+class BufferDesc:
+    """Opaque description of registered buffers from export_buffers(). Each wire
+    version encodes it in its own format; the peer passes the decoded value to
+    import_buffers()."""
 
 
 class Handle:
@@ -89,13 +90,13 @@ class Transport(ABC):
 
     # Not abstract: a backend whose protocol still exchanges registrations
     # itself does not implement the next three.
-    def export_buffers(self, keys: Sequence[BufferKey]) -> BufferExport:
+    def export_buffers(self, keys: Sequence[BufferKey]) -> BufferDesc:
         """Describe the buffers registered under `keys`, in that order, for a
         peer to write into. Covers registrations made before the call."""
         raise NotImplementedError
 
     def import_buffers(
-        self, desc: BufferExport, keys: Sequence[BufferKey]
+        self, desc: BufferDesc, keys: Sequence[BufferKey]
     ) -> RemoteBuffers:
         """Import a peer's export_buffers() result. `keys` names the peer's
         buffers for write(), in the peer's export order."""

@@ -5,7 +5,7 @@ from typing import Dict, List, Sequence, Tuple
 import msgspec
 import numpy as np
 
-from sglang.srt.disaggregation.mooncake.buffers import MooncakeExport
+from sglang.srt.disaggregation.mooncake.buffers import MooncakeBufferDesc
 from sglang.srt.disaggregation.transport.base import (
     BufferKey,
     Copy,
@@ -110,14 +110,14 @@ class MooncakeTransport(Transport):
         if unused_regions:
             self._engine.batch_deregister([ptr for ptr, _ in unused_regions])
 
-    def export_buffers(self, keys: Sequence[BufferKey]) -> MooncakeExport:
-        return MooncakeExport(
+    def export_buffers(self, keys: Sequence[BufferKey]) -> MooncakeBufferDesc:
+        return MooncakeBufferDesc(
             session_id=self.session_id,
             bases=[self._registrations[key][0] for key in keys],
         )
 
     def import_buffers(
-        self, desc: MooncakeExport, keys: Sequence[BufferKey]
+        self, desc: MooncakeBufferDesc, keys: Sequence[BufferKey]
     ) -> MooncakeRemoteBuffers:
         """The first write to the result triggers the engine handshake with
         the peer's session."""

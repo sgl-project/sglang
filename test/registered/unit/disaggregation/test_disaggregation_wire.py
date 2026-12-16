@@ -59,7 +59,7 @@ from sglang.srt.disaggregation.common.utils import (
 )
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
 from sglang.srt.disaggregation.mode import DisaggregationMode
-from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeExport
+from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeBufferDesc
 from sglang.srt.disaggregation.mooncake.conn import (
     FailedSessionProbe,
     MooncakeKVManager,
@@ -139,7 +139,7 @@ def _registration(
         endpoint="127.0.0.1",
         dst_port=1234,
         keys=keys,
-        export=MooncakeExport(
+        desc=MooncakeBufferDesc(
             session_id=session_id, bases=[ptr for _, ptr in keys.pair(*ptrs)]
         ),
         layout=peer_layout(**layout_fields),
@@ -2819,7 +2819,7 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
         info = mooncake_legacy.parse_register(msg)
 
         self.assertEqual(info.layout.num_draft_entries, 2)
-        kv_ptrs, _, _ = info.keys.unflatten(info.export.bases)
+        kv_ptrs, _, _ = info.keys.unflatten(info.desc.bases)
         self.assertEqual(kv_ptrs, [0x1000, 0x2000])
 
 
@@ -3070,7 +3070,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                 bases = [0x1000, 0x2000, 0x3000, 0x4000, 0x5000]
                 if staging:
                     bases.append(0x9000)
-                self.assertEqual(info.export.bases, bases)
+                self.assertEqual(info.desc.bases, bases)
                 manager.requires_dcp_relayout = Mock(return_value=False)
                 peer = manager._import_peer(info)
                 self.assertEqual(
@@ -3284,7 +3284,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                 endpoint="10.0.0.2",
                 dst_port=7000,
                 keys=keys,
-                export=MooncakeExport(session_id="decode", bases=bases),
+                desc=MooncakeBufferDesc(session_id="decode", bases=bases),
                 layout=peer_layout(staging_total_size=staging_size),
             )
             for encode in (
@@ -3468,7 +3468,7 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
             for (msg_type, transport_ver), body in MooncakeKVManager.wire_bodies.items()
             if transport_ver == 1
         }
-        schema["export"] = _describe_wire_struct(MooncakeExport)
+        schema["export"] = _describe_wire_struct(mooncake_v1.MooncakeExport)
         self.assertEqual(
             schema,
             {

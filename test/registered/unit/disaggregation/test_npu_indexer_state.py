@@ -9,7 +9,7 @@ import numpy as np
 
 from sglang.srt.disaggregation.ascend.conn import AscendKVManager
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
-from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeExport
+from sglang.srt.disaggregation.mooncake.buffers import BufferKeys, MooncakeBufferDesc
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 from sglang.srt.disaggregation.mooncake.peer_info import KVArgsRegisterInfo
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -147,7 +147,7 @@ class TestNpuIndependentIndexerState(CustomTestCase):
                     endpoint="127.0.0.1",
                     dst_port=1,
                     keys=BufferKeys.for_buffers(dst_kv_ptrs, [], []),
-                    export=MooncakeExport(session_id="decode", bases=dst_kv_ptrs),
+                    desc=MooncakeBufferDesc(session_id="decode", bases=dst_kv_ptrs),
                     layout=peer_layout(
                         dcp_size=2,
                         dcp_rank=0,

@@ -13,8 +13,8 @@ from sglang.srt.disaggregation.mooncake.buffers import (
     PEER_STAGING_KEY,
     BufferKeys,
     BufferKind,
+    MooncakeBufferDesc,
     MooncakeBufferKey,
-    MooncakeExport,
 )
 from sglang.srt.disaggregation.mooncake.peer import MooncakePeer
 from sglang.srt.disaggregation.mooncake.transport import (
@@ -262,7 +262,7 @@ def mooncake_peer(
         addr=addr,
         session_id=session_id,
         remote=transport.import_buffers(
-            MooncakeExport(session_id=session_id, bases=bases), export_keys
+            MooncakeBufferDesc(session_id=session_id, bases=bases), export_keys
         ),
         layout_rejection=None,
         layout=layout if layout is not None else peer_layout(),

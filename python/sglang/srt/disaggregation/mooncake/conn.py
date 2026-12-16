@@ -1053,7 +1053,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             addr=registration.addr,
             session_id=registration.session_id,
             remote=self.transport.import_buffers(
-                registration.export, registration.export_keys
+                registration.desc, registration.export_keys
             ),
             layout_rejection=None,
             layout=layout,
@@ -4070,7 +4070,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             endpoint=self.local_ip,
             dst_port=self.rank_port,
             keys=self._local_keys,
-            export=self.transport.export_buffers(keys),
+            desc=self.transport.export_buffers(keys),
             layout=PeerLayout(
                 aux_item_lens=(
                     list(self.kv_args.aux_item_lens)
