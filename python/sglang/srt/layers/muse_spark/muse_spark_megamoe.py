@@ -308,19 +308,8 @@ def _new_symm_buffer(group, capacity, config, base=None):
     import deep_gemm
 
     experts, top_k, hidden, intermediate, mma_type = config
-    if base is None:
-        # Collective: every rank allocates and rendezvouses the same shape.
-        return deep_gemm.get_symm_buffer_for_mega_moe(
-            group,
-            experts,
-            capacity,
-            top_k,
-            hidden,
-            intermediate,
-            mma_type=mma_type,
-            activation="swiglu",
-        )
-    # Local: re-slices the base allocation with this config's layout.
+    # Without a base this is collective: every rank allocates the same shape.
+    # With one it is a local view of the base with this config's layout.
     return deep_gemm.mega.SymmBuffer(
         group,
         experts,

@@ -58,14 +58,14 @@ class _FakeSymmBuffer:
 def _fake_deep_gemm():
     allocations = []
 
-    def get_symm_buffer_for_mega_moe(group, e, cap, k, h, i, mma_type, activation):
-        buf = _FakeSymmBuffer(group, e, cap, k, h, i, mma_type, activation)
-        allocations.append(buf)
+    def symm_buffer(*args, **kwargs):
+        buf = _FakeSymmBuffer(*args, **kwargs)
+        if buf.base is None:
+            allocations.append(buf)
         return buf
 
     module = types.ModuleType("deep_gemm")
-    module.get_symm_buffer_for_mega_moe = get_symm_buffer_for_mega_moe
-    module.mega = SimpleNamespace(SymmBuffer=_FakeSymmBuffer)
+    module.mega = SimpleNamespace(SymmBuffer=symm_buffer)
     module._C = SimpleNamespace(
         get_token_alignment_for_mega_moe=lambda: 64,
         get_symm_buffer_size_for_mega_moe=_fake_bytes,
