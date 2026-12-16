@@ -548,3 +548,183 @@ def test_adapter_events_become_half_second_chunks():
     assert len(inputs.condition_inputs[VIDU_REALTIME_PCM_CONDITION]) == CHUNK
     with pytest.raises(ValueError, match="after end"):
         _event(session, "audio", {"pcm": b"\x00\x00"})
+
+
+def _tiny_vidu_codec():
+    from collections import OrderedDict
+
+    from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_encode
+    from sglang.multimodal_gen.runtime.models.vaes.vidu_s3 import (
+        TileEncodeGraphs,
+        ViduS3VideoCodec,
+    )
+
+    class _Posterior:
+        def __init__(self, value):
+            self._value = value
+
+        def mode(self):
+            return self._value
+
+    class _TinyEncoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = torch.nn.Conv3d(3, 4, kernel_size=1, bias=False)
+            self.register_buffer("bias_buf", torch.zeros(1, 4, 1, 1, 1))
+            with torch.no_grad():
+                self.conv.weight.fill_(1.0)
+
+        @cached_vae_encode
+        def encode(self, x):
+            return _Posterior(self.conv(x) + self.bias_buf)
+
+    codec = ViduS3VideoCodec.__new__(ViduS3VideoCodec)
+    torch.nn.Module.__init__(codec)
+    codec.encoder = _TinyEncoder().to(device="cuda", dtype=torch.bfloat16).eval()
+    codec.register_buffer(
+        "encoder_mean",
+        torch.zeros(1, 4, 1, 1, 1, device="cuda", dtype=torch.bfloat16),
+    )
+    codec.register_buffer(
+        "encoder_inv_std",
+        torch.ones(1, 4, 1, 1, 1, device="cuda", dtype=torch.bfloat16),
+    )
+    codec.tile_graphs = TileEncodeGraphs()
+    codec._encode_graphs = OrderedDict()
+    codec._encode_shapes = set()
+    codec._encode_graphs_failed = False
+    codec._encode_graph_weights = None
+    codec.layerwise_offload_managers = []
+    return codec
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_vidu_s3_encode_tile_graph_invalidates_on_offload_and_replacement(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.vaes import vidu_s3 as vidu_vae
+
+    monkeypatch.setattr(vidu_vae, "_ENCODE_GRAPH_MIN_FREE", 0)
+    codec = _tiny_vidu_codec()
+    pixels = torch.ones(1, 3, 2, 8, 8, device="cuda", dtype=torch.bfloat16)
+
+    # First call warms up; second call captures a CUDA graph.
+    assert torch.equal(codec._encode_tile(pixels), codec._encode_tile_uncached(pixels))
+    assert not codec._encode_graphs
+    assert torch.equal(codec._encode_tile(pixels), codec._encode_tile_uncached(pixels))
+    assert len(codec._encode_graphs) == 1
+
+    # CPU offload -> allocator reclaim -> reload relocates weight addresses.
+    codec.to("cpu")
+    torch.cuda.empty_cache()
+    clobber = [
+        torch.full((4, 3, 1, 1, 1), 999.0, device="cuda", dtype=torch.bfloat16)
+        for _ in range(32)
+    ]
+    codec.to("cuda")
+
+    got = codec._encode_tile(pixels)
+    assert not codec._encode_graphs
+    assert torch.equal(got, codec._encode_tile_uncached(pixels))
+
+    # Second call after reload recaptures and replays cleanly on fresh inputs.
+    assert torch.equal(codec._encode_tile(pixels), codec._encode_tile_uncached(pixels))
+    assert len(codec._encode_graphs) == 1
+    fresh = torch.randn_like(pixels)
+    assert torch.equal(codec._encode_tile(fresh), codec._encode_tile_uncached(fresh))
+
+    # Replacing encoder weights, encoder buffers, or normalization buffers drops graphs.
+    codec.encoder.conv.weight = torch.nn.Parameter(
+        torch.full_like(codec.encoder.conv.weight, 2.5), requires_grad=False
+    )
+    assert torch.equal(codec._encode_tile(fresh), codec._encode_tile_uncached(fresh))
+    assert not codec._encode_graphs
+
+    assert torch.equal(codec._encode_tile(fresh), codec._encode_tile_uncached(fresh))
+    assert len(codec._encode_graphs) == 1
+    codec.encoder.register_buffer(
+        "bias_buf", torch.full_like(codec.encoder.bias_buf, 1.25)
+    )
+    assert torch.equal(codec._encode_tile(fresh), codec._encode_tile_uncached(fresh))
+    assert not codec._encode_graphs
+
+    assert torch.equal(codec._encode_tile(fresh), codec._encode_tile_uncached(fresh))
+    assert len(codec._encode_graphs) == 1
+    codec.register_buffer("encoder_mean", torch.full_like(codec.encoder_mean, 0.5))
+    assert torch.equal(codec._encode_tile(fresh), codec._encode_tile_uncached(fresh))
+    assert not codec._encode_graphs
+
+    assert torch.equal(codec._encode_tile(fresh), codec._encode_tile_uncached(fresh))
+    assert len(codec._encode_graphs) == 1
+    codec.register_buffer(
+        "encoder_inv_std", torch.full_like(codec.encoder_inv_std, 2.0)
+    )
+    assert torch.equal(codec._encode_tile(fresh), codec._encode_tile_uncached(fresh))
+    assert not codec._encode_graphs
+
+    # Recapture and verify explicit CUDA graph release clears cached graphs.
+    assert torch.equal(codec._encode_tile(fresh), codec._encode_tile_uncached(fresh))
+    assert len(codec._encode_graphs) == 1
+    codec.release_cuda_graphs()
+    assert not codec._encode_graphs
+    assert not codec._encode_shapes
+    del clobber
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_vidu_s3_encode_tile_graph_guards_offload_compile_and_capture(monkeypatch):
+    from sglang.multimodal_gen.runtime.models.vaes import vidu_s3 as vidu_vae
+
+    monkeypatch.setattr(vidu_vae, "_ENCODE_GRAPH_MIN_FREE", 0)
+    pixels = torch.randn(1, 3, 2, 8, 8, device="cuda", dtype=torch.bfloat16)
+
+    # Layerwise offload bypasses capture and drops any previously captured graphs.
+    codec = _tiny_vidu_codec()
+    codec.layerwise_offload_managers = [object()]
+    for _ in range(3):
+        assert torch.equal(
+            codec._encode_tile(pixels), codec._encode_tile_uncached(pixels)
+        )
+    assert not codec._encode_graphs
+
+    codec.layerwise_offload_managers = []
+    _ = codec._encode_tile(pixels)
+    _ = codec._encode_tile(pixels)
+    assert len(codec._encode_graphs) == 1
+    codec.layerwise_offload_managers = [object()]
+    assert torch.equal(codec._encode_tile(pixels), codec._encode_tile_uncached(pixels))
+    assert not codec._encode_graphs
+
+    # torch.compile bypasses CUDA graph capture without failing or capturing.
+    codec_compile = _tiny_vidu_codec()
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(torch.compiler, "is_compiling", lambda: True)
+        for _ in range(3):
+            assert torch.equal(
+                codec_compile._encode_tile(pixels),
+                codec_compile._encode_tile_uncached(pixels),
+            )
+    assert not codec_compile._encode_graphs
+
+    # Active outer CUDA graph capture bypasses nested graph capture.
+    codec_capture = _tiny_vidu_codec()
+    static_in = pixels.clone()
+    warmup = torch.cuda.Stream(pixels.device)
+    warmup.wait_stream(torch.cuda.current_stream(pixels.device))
+    with torch.cuda.stream(warmup):
+        _ = codec_capture._encode_tile(static_in)
+    torch.cuda.current_stream(pixels.device).wait_stream(warmup)
+    outer = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(outer):
+        outer_out = codec_capture._encode_tile(static_in)
+    assert not codec_capture._encode_graphs
+    assert not codec_capture._encode_graphs_failed
+    other = torch.randn_like(pixels)
+    static_in.copy_(other)
+    outer.replay()
+    assert torch.equal(outer_out, codec_capture._encode_tile_uncached(other))
+
+    # Non-CUDA weights skip graph capture without poisoning _encode_graphs_failed.
+    codec_cpu = _tiny_vidu_codec().to("cpu")
+    assert not codec_cpu._encode_graphs_usable(pixels.device)
+    assert not codec_cpu._encode_graphs_failed
