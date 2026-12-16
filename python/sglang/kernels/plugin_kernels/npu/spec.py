@@ -31,6 +31,11 @@ class NpuBinding(Protocol):
 
 @dataclass(frozen=True)
 class MegakernelSpec:
+    """Run ``prepare`` without TP collectives because a peer may decline locally.
+
+    SGLang calls ``build`` only after all TP ranks agree to use the binding.
+    """
+
     role: Literal["target", "nextn"]
     prepare: Callable[[PreparationView, Any], Union[NpuBinding, Decline, None]]
 
