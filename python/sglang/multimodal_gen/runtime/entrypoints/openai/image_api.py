@@ -3,8 +3,9 @@
 import contextlib
 import io
 import os
+import secrets
 import time
-from typing import List, Optional
+from typing import Any, List, Optional
 
 import pybase64
 from fastapi import (
@@ -61,7 +62,7 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.srt.observability.trace import extract_trace_headers
-from sglang.srt.utils.json_response import orjson_response
+from sglang.srt.utils.json_response import dumps_json, orjson_response
 
 router = APIRouter(prefix="/v1/images", tags=["images"])
 
@@ -88,12 +89,121 @@ def _needs_image_bytes(
     )
 
 
-def _b64_encode_images(images: list[bytes]) -> list[str]:
-    return [pybase64.b64encode(image).decode("utf-8") for image in images]
+_IMAGE_JSON_CHUNK_BYTES = 4 * 1024 * 1024
 
 
-def _json_response(response: ImageResponse) -> Response:
-    # fastapi's response_model pass would re-encode the multi-MB base64 body
+class _FramedImageJsonResponse(Response):
+    """Stream a framed JSON body so large base64 images avoid monolithic copies."""
+
+    def __init__(
+        self,
+        parts: list[bytes | memoryview],
+        *,
+        chunk_bytes: int = _IMAGE_JSON_CHUNK_BYTES,
+    ) -> None:
+        super().__init__(media_type="application/json")
+        self.headers["content-length"] = str(sum(len(part) for part in parts))
+        self.parts = parts
+        self._chunk_bytes = chunk_bytes
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": self.status_code,
+                    "headers": self.raw_headers,
+                }
+            )
+            if scope.get("method") == "HEAD" or not self.parts:
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": b"",
+                        "more_body": False,
+                    }
+                )
+            else:
+                for idx, part in enumerate(self.parts):
+                    more_parts = idx + 1 < len(self.parts)
+                    if self._chunk_bytes > 0 and len(part) > self._chunk_bytes:
+                        for start in range(0, len(part), self._chunk_bytes):
+                            end = start + self._chunk_bytes
+                            chunk = part[start:end]
+                            await send(
+                                {
+                                    "type": "http.response.body",
+                                    "body": (
+                                        chunk.tobytes()
+                                        if isinstance(chunk, memoryview)
+                                        else chunk
+                                    ),
+                                    "more_body": more_parts or end < len(part),
+                                }
+                            )
+                    else:
+                        body = part.tobytes() if isinstance(part, memoryview) else part
+                        await send(
+                            {
+                                "type": "http.response.body",
+                                "body": body,
+                                "more_body": more_parts,
+                            }
+                        )
+        finally:
+            for part in self.parts:
+                if isinstance(part, memoryview):
+                    part.release()
+            self.parts.clear()
+        if self.background is not None:
+            await self.background()
+
+
+def _b64_encode_image_payloads(
+    images: list[bytes],
+) -> tuple[list[str], dict[str, bytes]]:
+    nonce = secrets.token_hex(8)
+    markers: list[str] = []
+    payloads: dict[str, bytes] = {}
+    for idx, image in enumerate(images):
+        marker = f"__sglang_b64_{idx}_{nonce}__"
+        markers.append(marker)
+        payloads[marker] = pybase64.b64encode(image)
+    return markers, payloads
+
+
+def _json_response(
+    response: ImageResponse,
+    *,
+    b64_payloads: dict[str, bytes] | None = None,
+    chunk_bytes: int = _IMAGE_JSON_CHUNK_BYTES,
+) -> Response:
+    # FastAPI's response_model pass and monolithic dumps_json(...) would both
+    # copy and scan multi-MB base64 payloads. Frame pre-encoded ASCII base64
+    # bytes around the small metadata envelope and stream in bounded chunks.
+    if b64_payloads:
+        meta = dumps_json(response.model_dump(mode="json"))
+        parts: list[bytes | memoryview] = []
+        pos = 0
+        framed = True
+        for item in response.data:
+            key = item.b64_json
+            if key is None or key not in b64_payloads:
+                continue
+            marker = b'"' + key.encode("ascii") + b'"'
+            start = meta.find(marker, pos)
+            if start < 0 or meta.count(marker) != 1:
+                framed = False
+                break
+            parts.append(meta[pos : start + 1])
+            parts.append(memoryview(b64_payloads[key]))
+            pos = start + len(marker) - 1
+        if framed:
+            parts.append(meta[pos:])
+            return _FramedImageJsonResponse(parts, chunk_bytes=chunk_bytes)
+        for item in response.data:
+            if item.b64_json is not None and item.b64_json in b64_payloads:
+                item.b64_json = b64_payloads[item.b64_json].decode("ascii")
     return orjson_response(response.model_dump(mode="json"))
 
 
@@ -359,10 +469,10 @@ async def generations(
             result.output_image_bytes[0] if result.output_image_bytes else None,
         )
 
-        b64_list = (
-            _b64_encode_images(result.output_image_bytes)
+        b64_list, b64_payloads = (
+            _b64_encode_image_payloads(result.output_image_bytes)
             if resp_format == "b64_json"
-            else None
+            else (None, None)
         )
 
         is_persistent = server_args.output_path is not None
@@ -404,7 +514,7 @@ async def generations(
             resize=response_resize,
         )
 
-    return _json_response(ImageResponse(**response_kwargs))
+    return _json_response(ImageResponse(**response_kwargs), b64_payloads=b64_payloads)
 
 
 @router.post("/edits", response_model=ImageResponse)
@@ -564,10 +674,10 @@ async def edits(
             result.output_image_bytes[0] if result.output_image_bytes else None,
         )
 
-        b64_list = (
-            _b64_encode_images(result.output_image_bytes)
+        b64_list, b64_payloads = (
+            _b64_encode_image_payloads(result.output_image_bytes)
             if resp_format == "b64_json"
-            else None
+            else (None, None)
         )
 
         is_persistent = server_args.output_path is not None
@@ -612,7 +722,7 @@ async def edits(
             resize=response_resize,
         )
 
-    return _json_response(ImageResponse(**response_kwargs))
+    return _json_response(ImageResponse(**response_kwargs), b64_payloads=b64_payloads)
 
 
 @router.get("/{image_id}/content")
