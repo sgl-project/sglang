@@ -86,6 +86,7 @@ elif _is_xpu:
     from sglang.srt.mem_cache.pool_host._kvcacheio import (
         transfer_kv_all_layer,
         transfer_kv_all_layer_direct_lf_pf,
+        transfer_kv_all_layer_lf_page_unified,
         transfer_kv_all_layer_lf_pf,
         transfer_kv_all_layer_lf_ph,
         transfer_kv_all_layer_mla_lf_pf,
@@ -94,6 +95,7 @@ elif _is_xpu:
         transfer_kv_per_layer_direct_pf_lf,
         transfer_kv_per_layer_mla,
         transfer_kv_per_layer_mla_pf_lf,
+        transfer_kv_per_layer_page_unified_lf,
         transfer_kv_per_layer_pf_lf,
         transfer_kv_per_layer_ph_lf,
     )
@@ -516,6 +518,10 @@ class MHATokenToKVPoolHost(HostKVCache):
                     "transfer_kv_per_layer_ph_lf",
                     "transfer_kv_all_layer_lf_ph",
                 ),
+                "page_unified": (
+                    "transfer_kv_per_layer_page_unified_lf",
+                    "transfer_kv_all_layer_lf_page_unified",
+                ),
             },
             "direct": {
                 "layer_first": ("transfer_kv_direct",),
@@ -632,6 +638,23 @@ class MHATokenToKVPoolHost(HostKVCache):
                             "transfer_kv_per_layer_pf_lf", device_is_src=False
                         ),
                     )
+            elif self.layout == "page_unified" and _is_xpu:
+                transfer_kv_per_layer_page_unified_lf(
+                    src=self.kv_buffer,
+                    dst_k=device_k,
+                    dst_v=device_v,
+                    src_indices=host_indices,
+                    dst_indices=device_indices,
+                    layer_id=host_layer_id,
+                    num_layers=self.page_unified_layout.layer_num,
+                    num_groups=self.page_unified_layout.head_group_num,
+                    page_size=self.page_size,
+                    group_bytes=self.page_unified_layout.group_bytes,
+                    **self._device_row_stride_kwargs(
+                        "transfer_kv_per_layer_page_unified_lf",
+                        device_is_src=False,
+                    ),
+                )
             elif self.layout == "page_unified":
                 # Both directions read one byte order, so a loaded page is the
                 # page the write-back left, whichever side produced it.
@@ -812,6 +835,22 @@ class MHATokenToKVPoolHost(HostKVCache):
                             "transfer_kv_all_layer_lf_pf", device_is_src=True
                         ),
                     )
+            elif self.layout == "page_unified" and _is_xpu:
+                transfer_kv_all_layer_lf_page_unified(
+                    src_k_layers=device_k_data_ptrs,
+                    src_v_layers=device_v_data_ptrs,
+                    dst=self.kv_buffer,
+                    src_pages=self._page_ids(device_indices),
+                    dst_pages=self._page_ids(host_indices),
+                    num_layers=self.page_unified_layout.layer_num,
+                    num_groups=self.page_unified_layout.head_group_num,
+                    page_size=self.page_size,
+                    group_bytes=self.page_unified_layout.group_bytes,
+                    **self._device_row_stride_kwargs(
+                        "transfer_kv_all_layer_lf_page_unified",
+                        device_is_src=True,
+                    ),
+                )
             elif self.layout == "page_unified":
                 jit_transfer_hicache_all_layer_staged_lf_page_unified(
                     device_k_data_ptrs,
