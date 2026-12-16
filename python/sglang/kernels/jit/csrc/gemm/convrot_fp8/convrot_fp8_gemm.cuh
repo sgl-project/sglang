@@ -347,9 +347,9 @@ constexpr int64_t kL2Bytes = int64_t{126} << 20;
 
 // Clusters the tile scheduler takes together along the minor mode of its
 // raster (max_swizzle_size), 0 for the plain raster; the tile order is all
-// that changes. Bounds measured on B300 at K = 5120 and 5376.
+// that changes. Bounds measured on B300 under its power cap, K = 3072 to 14336.
 int pick_swizzle(int32_t M, int32_t N, int32_t K) {
-  return int64_t{M} * K >= kL2Bytes && N >= 13824 && int64_t{N} * K >= kL2Bytes / 2 ? 16 : 0;
+  return M >= 9216 && int64_t{M} * K >= kL2Bytes / 2 && N >= 13824 && int64_t{N} * K >= kL2Bytes / 2 ? 16 : 0;
 }
 #endif
 
