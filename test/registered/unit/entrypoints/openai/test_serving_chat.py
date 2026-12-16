@@ -1912,6 +1912,25 @@ class ServingChatTestCase(CustomTestCase):
                         f"top_logprobs must be in [0, 32000], got {top_logprobs}.",
                     )
 
+    def test_return_indexer_topk_reaches_the_generate_request(self):
+        """The indexer top-k comes back in meta_info, so chat takes the flag only
+        with return_meta_info and then hands it to the scheduler request."""
+        self.tm.tokenizer = None
+        req = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "user", "content": "Hi?"}],
+            input_ids=[101, 102, 103],
+            return_indexer_topk=True,
+        )
+        self.assertEqual(
+            self.chat._validate_request(req),
+            "return_indexer_topk requires return_meta_info=true.",
+        )
+
+        req.return_meta_info = True
+        adapted, _ = self.chat._convert_to_internal_request(req, self.fastapi_request)
+        self.assertTrue(adapted.return_indexer_topk)
+
     def test_convert_to_internal_request_rejects_stream_return_meta_info(self):
         req = ChatCompletionRequest(
             model="x",
