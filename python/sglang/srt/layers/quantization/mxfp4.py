@@ -353,9 +353,11 @@ def _check_aiter_reload_complete(layer: torch.nn.Module, prefix: str) -> None:
     if layer.aiter_mxfp4_scale_shapes is None:
         return
     num_experts = layer.w13_weight.shape[0]
-    loaded = layer.w13_weight.view(num_experts, -1).any(dim=1) & layer.w2_weight.view(
-        num_experts, -1
-    ).any(dim=1)
+    # any() keeps the uint8 dtype, where ~ would be a bitwise not.
+    loaded = (
+        layer.w13_weight.view(num_experts, -1).any(dim=1).bool()
+        & layer.w2_weight.view(num_experts, -1).any(dim=1).bool()
+    )
     if bool(loaded.all()):
         return
     missing = (~loaded).nonzero().flatten().tolist()
