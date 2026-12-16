@@ -422,6 +422,17 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return NPUMXFP8LinearMethod(self)
+            if (
+                _is_xpu
+                and not self.is_checkpoint_fp8_serialized
+                and not self.use_mxfp8
+                and self.weight_block_size is None
+            ):
+                from sglang.srt.hardware_backend.xpu.quantization.fp8_online_linear import (
+                    XPUOnlineFp8LinearMethod,
+                )
+
+                return XPUOnlineFp8LinearMethod(self)
             return Fp8LinearMethod(self)
         elif isinstance(layer, FusedMoE):
             if is_layer_skipped(
@@ -1349,6 +1360,21 @@ class Fp8LinearMethod(LinearMethodBase):
         self._process_mxfp8_linear_weight_scale(layer)
         layer.input_scale = None
 
+    def _prepare_xpu_weight_scale(self, layer: Module) -> None:
+        # A scale is row-wise iff it carries exactly one value per
+        # output channel, regardless of shape ([N], [1, N], [N, 1], ...).
+        num_channels = sum(layer.logical_widths)
+        is_rowwise = layer.weight_scale.numel() == num_channels
+        if is_rowwise and (
+            layer.weight_scale.shape != (num_channels, 1)
+            or not layer.weight_scale.t().is_contiguous()
+        ):
+            with torch.no_grad():
+                layer.weight_scale.set_(
+                    layer.weight_scale.data.reshape(num_channels, 1).contiguous()
+                )
+        self.use_per_token_if_dynamic = is_rowwise
+
     def process_weights_after_loading(self, layer: Module) -> None:
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
@@ -1482,21 +1508,7 @@ class Fp8LinearMethod(LinearMethodBase):
                     )
 
             if _is_xpu:
-                # A scale is row-wise iff it carries exactly one value per
-                # output channel, regardless of shape ([N], [1, N], [N, 1], ...).
-                num_channels = sum(layer.logical_widths)
-                is_rowwise = layer.weight_scale.numel() == num_channels
-                if is_rowwise and (
-                    layer.weight_scale.shape != (num_channels, 1)
-                    or not layer.weight_scale.t().is_contiguous()
-                ):
-                    with torch.no_grad():
-                        layer.weight_scale.set_(
-                            layer.weight_scale.data.reshape(
-                                num_channels, 1
-                            ).contiguous()
-                        )
-                self.use_per_token_if_dynamic = is_rowwise
+                self._prepare_xpu_weight_scale(layer)
 
             if _is_cpu:
                 assert _is_cpu_amx_available, (
