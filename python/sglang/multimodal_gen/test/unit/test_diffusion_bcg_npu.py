@@ -629,6 +629,40 @@ class TestNpuMaskedVarlenAttention(unittest.TestCase):
         )
         self.assertTrue(torch.all(out[~attn_mask] == 0))
 
+    def test_npu_masked_fa_bs2_missing_max_seqlen_falls_back_to_sdpa(self):
+        attention = self._make_usp_attention(head_dim=8)
+        q = torch.randn(2, 3, 2, 8, dtype=torch.bfloat16)
+        k = torch.randn_like(q)
+        v = torch.randn_like(q)
+        mask = torch.tensor([[True, True, False], [True, False, False]])
+        meta = attn_layer.build_varlen_mask_meta(mask)
+        del meta["max_seqlen"]
+
+        with (
+            patch.object(attn_layer, "_is_npu_tensor", return_value=True),
+            patch.object(
+                attn_layer,
+                "get_forward_context",
+                return_value=SimpleNamespace(attn_metadata=None),
+            ),
+            patch.object(attn_layer, "get_ring_parallel_world_size", return_value=1),
+            patch.object(
+                attn_layer, "get_sequence_parallel_world_size", return_value=1
+            ),
+            patch.object(
+                F, "scaled_dot_product_attention", wraps=F.scaled_dot_product_attention
+            ) as sdpa,
+        ):
+            out = attention(q, k, v, attn_mask=mask, attn_mask_meta=meta)
+            local = attention._masked_local_attention(
+                q, k, v, mask, attn_mask_meta=meta, attn_metadata=None
+            )
+
+        self.assertEqual(sdpa.call_count, 2)
+        self.assertEqual(attention.attn_impl.dense_calls, [])
+        self.assertEqual(attention.attn_impl.varlen_calls, [])
+        torch.testing.assert_close(out, local)
+
     def test_npu_masked_local_attention_routes_to_ascend_fa(self):
         torch.manual_seed(2)
         bs, seq, heads, head_dim = 1, 6, 2, 8

@@ -1023,6 +1023,8 @@ class USPAttention(nn.Module):
         )
         if indices.shape[0] == 0:
             return None
+        if bs > 1 and "max_seqlen" not in attn_mask_meta:
+            return None
 
         if segmented_prefix:
             q_full = torch.cat([q_prefix, q], dim=1)
