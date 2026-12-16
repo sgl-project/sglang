@@ -32,6 +32,7 @@ from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch, retract_all
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.inflight_steps import (
+    InflightStep,
     InflightSteps,
 )
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
@@ -319,6 +320,34 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.rust_server = None
         scheduler.output_streamer = MagicMock()
         scheduler.update_running_batch(batch)
+
+    def test_overlap_tick_after_live_admission_drains_results(self):
+        scheduler = self._new_scheduler()
+        self._publish_overlap(True)
+        batch, result = MagicMock(), object()
+        scheduler.last_batch = batch
+        scheduler.inflight_steps.push(InflightStep(batch, result))
+        scheduler.process_batch_result = MagicMock()
+        scheduler._drain_overlap_results()
+        scheduler.process_batch_result.assert_called_once_with(batch, result)
+        scheduler.gracefully_exit = False
+        scheduler.increment_scheduler_iterations = MagicMock()
+        scheduler.tick_elastic_scale = MagicMock()
+        scheduler.ingest_requests = MagicMock()
+        scheduler.invariant_checker = MagicMock()
+        scheduler.get_next_batch_to_run = MagicMock(
+            return_value=SimpleNamespace(
+                running_batch=scheduler.running_batch, batch_to_run=None
+            )
+        )
+        scheduler.invariant_checker.run.side_effect = lambda *_: setattr(
+            scheduler, "gracefully_exit", True
+        )
+        scheduler.event_loop_overlap()
+        scheduler.get_next_batch_to_run.assert_called_once_with(
+            running_batch=scheduler.running_batch, last_batch=batch
+        )
+        scheduler.process_batch_result.assert_called_once()
 
     def test_retract_takes_hisparse_staging_requests(self):
         scheduler = self._new_scheduler()

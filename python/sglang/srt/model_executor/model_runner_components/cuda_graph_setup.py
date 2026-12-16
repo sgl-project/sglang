@@ -218,6 +218,7 @@ class ElasticCudaGraphConfig(msgspec.Struct, frozen=True, kw_only=True):
     disable_padding: bool = False
     enable_two_batch_overlap: bool = False
     capture_hidden_mode: CaptureHiddenMode = CaptureHiddenMode.NULL
+    prefill_signature: tuple = ()
 
     def signature(self) -> tuple:
         if self.decode_backend != Backend.FULL:
@@ -232,14 +233,22 @@ class ElasticCudaGraphConfig(msgspec.Struct, frozen=True, kw_only=True):
             self.disable_padding,
             self.enable_two_batch_overlap,
             self.capture_hidden_mode,
+            self.prefill_signature,
         )
 
 
 def validate_elastic_cuda_graph_recapture() -> None:
-    if not check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
+    if check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
+        return
+    if (
+        not get_exec().moe.elastic_ep_reuse_cuda_graph
+        or not check_cuda_graph_backend(Phase.DECODE, Backend.FULL)
+        or get_exec().graph.cuda_graph_config.prefill.backend
+        not in (Backend.FULL, Backend.BREAKABLE)
+    ):
         raise ValueError(
-            "Elastic EP CUDA graph recapture supports decode graphs only; "
-            "prefill CUDA graphs must be disabled."
+            "Elastic EP prefill graphs require graph reuse, FULL decode "
+            "and a full or breakable prefill backend."
         )
 
 
@@ -260,8 +269,41 @@ def resolve_elastic_cuda_graph_config(
         capture_bs = tuple(resolved_capture_bs)
         compile_bs = tuple(resolved_compile_bs)
 
+    prefill = get_exec().graph.cuda_graph_config.prefill
+    prefill_signature = (prefill.backend,)
+    if prefill.backend != Backend.DISABLED:
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            get_prefill_num_tokens_to_capture,
+        )
+
+        slots, tokens = resolve_prefill_capture_shape(model_runner)
+        prefix_geometry = None
+        if prefill.backend == Backend.FULL:
+            enabled = (
+                not get_schedule().disable_chunked_prefix_cache
+                and model_runner.attn_backend.dllm_attention is None
+            )
+            prefix_geometry = (
+                enabled,
+                PrefillCudaGraphRunner._max_addressable_prefix_len(model_runner),
+                PrefillCudaGraphRunner._resolve_prefix_chunk_shape(model_runner, slots)
+                if enabled
+                else None,
+            )
+        prefill_signature += (
+            tuple(get_prefill_num_tokens_to_capture(tokens)),
+            # BCG replays live request metadata outside its token-shaped body.
+            # Its automatically sized request pool may differ across cohorts.
+            slots if prefill.backend == Backend.FULL else None,
+            prefill.max_context_size,
+            prefill.max_seq_len,
+            prefix_geometry,
+            model_runner.prefill_attention_backend_str,
+        )
+
     return ElasticCudaGraphConfig(
         decode_backend=decode_backend,
+        prefill_signature=prefill_signature,
         capture_bs=capture_bs,
         compile_bs=compile_bs,
         attn_tp_size=get_parallel().attn_tp_size,
@@ -400,17 +442,47 @@ def refresh_deep_gemm_layout_memory_budget(
 def recapture_elastic_cuda_graph(
     *,
     model_runner: ModelRunner,
-) -> GraphCapture:
+) -> CudaGraphsCapture:
     refresh_deep_gemm_layout_memory_budget(model_runner, joined=True)
     # Warmup may communicate, so every rank repeats it after the rendezvous.
     model_runner._kernel_warmed_up = False
-    capture = capture_decode_graph(model_runner=model_runner)
+    return capture_elastic_cuda_graphs(model_runner=model_runner)
+
+
+def capture_elastic_cuda_graphs(*, model_runner: ModelRunner) -> CudaGraphsCapture:
+    """Capture prefill before decode, sharing the eager runner's buffers."""
+    if not check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED):
+        model_runner.eager_runner.warmup()
+    prefill = capture_prefill_graph(
+        model_runner=model_runner,
+        eager_runner=model_runner.eager_runner,
+        elastic_recapture=True,
+    )
+    if get_exec().moe.elastic_ep_reuse_cuda_graph:
+        validate_elastic_prefill_runner(prefill.runner, model_runner.eager_runner)
+    capture = capture_decode_graph(
+        model_runner=model_runner, prefill_runner=prefill.runner
+    )
     if capture.runner is None:
         raise RuntimeError(
             "Elastic EP CUDA graph recapture did not create a decode graph runner."
         )
     current_platform.synchronize()
-    return capture
+    return CudaGraphsCapture(
+        eager_runner=model_runner.eager_runner, prefill=prefill, decode=capture
+    )
+
+
+def validate_elastic_prefill_runner(
+    runner: Optional[BaseRunner], eager_runner: EagerRunner
+) -> None:
+    if not check_cuda_graph_backend(Phase.PREFILL, Backend.DISABLED) and (
+        runner is None or runner is eager_runner
+    ):
+        raise ValueError(
+            "Elastic EP prefill graphs are enabled but this model/attention "
+            "configuration did not produce a prefill graph runner."
+        )
 
 
 def release_decode_cuda_graph(
@@ -426,9 +498,16 @@ def release_decode_cuda_graph(
 
 
 def drop_elastic_cuda_graph_state(
-    *, decode_runner: Optional[BaseRunner], eager_runner: EagerRunner
+    *,
+    decode_runner: Optional[BaseRunner],
+    eager_runner: EagerRunner,
+    prefill_runner: Optional[BaseRunner] = None,
 ) -> None:
     release_decode_cuda_graph(decode_runner=decode_runner, eager_runner=eager_runner)
+    if prefill_runner is not decode_runner:
+        release_decode_cuda_graph(
+            decode_runner=prefill_runner, eager_runner=eager_runner
+        )
     set_global_graph_memory_pool(None)
     gc.collect()
     current_platform.empty_cache()
@@ -467,8 +546,15 @@ def capture_cuda_graphs(
     # cuda-graph capture: prefill before decode, so both coalesce onto the
     # eager buffer allocated above. (capture_prefill_graph routes prefill
     # to the eager runner when the prefill graph is disabled.)
-    prefill = capture_prefill_graph(
-        model_runner=model_runner, eager_runner=eager_runner
+    prefill = (
+        capture_prefill_graph(model_runner=model_runner, eager_runner=eager_runner)
+        if not defer_distributed_setup
+        else GraphCapture(
+            runner=eager_runner,
+            memory_phase="prefill",
+            memory_usage_gb=0,
+            capture_time=0,
+        )
     )
 
     decode_phase = "draft_decode" if model_runner.is_draft_worker else "decode"
@@ -518,11 +604,25 @@ def finalize_cuda_graph_capture(model_runner: ModelRunner) -> None:
         model_runner.canary_manager.mark_init_finished()
 
 
+def resolve_prefill_capture_shape(model_runner: ModelRunner) -> tuple[int, list[int]]:
+    """Resolve the same effective shapes before and after deferred joiner capture."""
+    config = get_exec().graph.cuda_graph_config.prefill
+    slots = model_runner.req_to_token_pool.size
+    if config.backend == Backend.FULL:
+        requested = config.full_prefill_max_req
+        if requested is None:
+            requested = max(get_schedule().chunked_prefill_size // 512, 1)
+        slots = min(requested, slots)
+    limit = slots * model_runner.model_config.context_len
+    return slots, sorted(n for n in (config.bs or ()) if n <= limit)
+
+
 def capture_prefill_graph(
     *,
     model_runner: ModelRunner,
     eager_runner: EagerRunner,
     force_for_draft_worker: bool = False,
+    elastic_recapture: bool = False,
 ) -> GraphCapture:
     """Initialize a prefill graph and return its startup resource usage."""
 
@@ -651,29 +751,12 @@ def capture_prefill_graph(
             "with prefill context parallelism is not validated."
         )
         return result(eager_runner)
-    context_length = model_runner.model_config.context_len
-    if prefill_backend == Backend.FULL:
-        max_capture_requests = prefill_config.full_prefill_max_req
-        if max_capture_requests is None:
-            max_capture_requests = max(get_schedule().chunked_prefill_size // 512, 1)
-        max_capture_requests = min(
-            max_capture_requests, model_runner.req_to_token_pool.size
-        )
-        # Resolve Full's fixed request-axis shape once, just like bs below.
-        prefill_config.full_prefill_max_req = max_capture_requests
-    else:
-        max_capture_requests = model_runner.req_to_token_pool.size
-    # The capture dummy batch has at most max_capture_requests rows, and
-    # each row can contain at most context_length tokens. Their product is
-    # therefore the largest aggregate-token bucket capture can represent.
-    max_capture_tokens = max_capture_requests * context_length
-    capture_num_tokens = sorted(
-        num_tokens
-        for num_tokens in prefill_config.bs
-        if num_tokens <= max_capture_tokens
+    max_capture_requests, capture_num_tokens = resolve_prefill_capture_shape(
+        model_runner
     )
-    # Resolve the context- and request-capacity-bounded buckets once before
-    # constructing the runner so every backend consumes the same config.
+    max_capture_tokens = max_capture_requests * model_runner.model_config.context_len
+    if prefill_backend == Backend.FULL:
+        prefill_config.full_prefill_max_req = max_capture_requests
     prefill_config.bs = capture_num_tokens
     if not capture_num_tokens:
         logger.warning(
@@ -683,7 +766,7 @@ def capture_prefill_graph(
             prefill_backend,
             max_capture_tokens,
             max_capture_requests,
-            context_length,
+            model_runner.model_config.context_len,
             model_runner.req_to_token_pool.size,
         )
         return result(eager_runner)
@@ -769,7 +852,9 @@ def capture_prefill_graph(
         f"avail mem={before_mem:.2f} GB"
     )
 
-    prefill_runner = PrefillCudaGraphRunner(model_runner)
+    prefill_runner = PrefillCudaGraphRunner(
+        model_runner, elastic_recapture=elastic_recapture
+    )
 
     after_mem = get_available_gpu_memory(model_runner.device, model_runner.gpu_id)
     mem_usage = before_mem - after_mem
