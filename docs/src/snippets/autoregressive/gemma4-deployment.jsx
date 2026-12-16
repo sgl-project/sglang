@@ -25,11 +25,13 @@ export const Gemma4Deployment = () => {
       getDynamicItems: (values) => {
         const size = values.modelSize;
         const showMI300X = size === '31b' || size === '26b-a4b';
+        const showXeon = ['e2b', 'e4b', '12b', '31b', '26b-a4b'].includes(size);
         return [
           { id: 'h200', label: 'H200', default: true },
           { id: 'b200', label: 'B200', default: false },
           { id: 'b300', label: 'B300', default: false },
           { id: 'mi300x', label: 'MI300X', default: false, disabled: !showMI300X },
+          { id: 'xeon', label: 'XEON', default: false, disabled: !showXeon },
           { id: 'arc_b', label: 'BMG', default: false },
         ];
       }
@@ -90,8 +92,18 @@ export const Gemma4Deployment = () => {
       '26b-a4b': { tp: 1, mem: 0.80 },
     },
     arc_b: {
+      e2b: { tp: 1, mem: 0.70 },
+      e4b: { tp: 1, mem: 0.80 },
+      '12b': { tp: 4, mem: 0.80 },
       '31b': { tp: 4, mem: 0.80 },
       '26b-a4b': { tp: 4, mem: 0.75 },
+    },
+    xeon: {
+      e2b: { tp: 1, mem: 0.9 },
+      e4b: { tp: 1, mem: 0.9 },
+      '12b': { tp: 6, mem: 0.9 },
+      '31b': { tp: 4, mem: 0.5 },
+      '26b-a4b': { tp: 2, mem: 0.5 },
     },
   };
 
@@ -117,11 +129,14 @@ export const Gemma4Deployment = () => {
     const modelPath = `${modelNames[modelSize]}${qatSuffix}`;
 
     const mtpEnabled = values.speculative === 'enabled';
-    if (mtpEnabled && modelSize === '26b-a4b' && hardware !== 'mi300x') {
+    if (mtpEnabled && modelSize === '26b-a4b' && hardware !== 'mi300x' && hardware !== 'xeon') {
       tp = 2;
     }
 
     let cmd = `sglang serve --model-path ${modelPath}`;
+    if (hardware === 'xeon') {
+      cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
+    }
     if (tp > 1) {
       cmd += ` \\\n  --tp ${tp}`;
     }
@@ -135,11 +150,15 @@ export const Gemma4Deployment = () => {
     });
 
     if (mtpEnabled) {
-      cmd += ` \\\n  --speculative-algorithm NEXTN`;
-      cmd += ` \\\n  --speculative-draft-model-path ${modelPath}-assistant`;
-      cmd += ` \\\n  --speculative-num-steps 5`;
-      cmd += ` \\\n  --speculative-num-draft-tokens 6`;
-      cmd += ` \\\n  --speculative-eagle-topk 1`;
+      if (hardware === 'xeon') {
+        cmd += ` \\\n  --speculative-algorithm NGRAM`;
+      } else {
+        cmd += ` \\\n  --speculative-algorithm NEXTN`;
+        cmd += ` \\\n  --speculative-draft-model-path ${modelPath}-assistant`;
+        cmd += ` \\\n  --speculative-num-steps 5`;
+        cmd += ` \\\n  --speculative-num-draft-tokens 6`;
+        cmd += ` \\\n  --speculative-eagle-topk 1`;
+      }
     }
 
     if (hardware === 'b300') {
@@ -147,7 +166,11 @@ export const Gemma4Deployment = () => {
     }
 
     if (hardware === 'arc_b') {
+      if (modelSize === 'e2b') {
+        cmd += ` \\\n  --model-impl sglang \\\n  --language-model-only \\\n  --page-size 64 \\\n  --disable-overlap-schedule \\\n  --cuda-graph-backend-decode full`;
+      }
       cmd += ` \\\n  --device xpu`;
+      cmd += ` \\\n  --attention-backend intel_xpu`;
     }
 
     cmd += ` \\\n  --mem-fraction-static ${mem}`;
@@ -215,7 +238,7 @@ export const Gemma4Deployment = () => {
 
   const handleRadioChange = (optionName, value) => {
     setValues((prev) => {
-      if (prev.hardware === 'arc_b' && optionName === 'modelSize' && !['31b', '26b-a4b'].includes(value)) {
+      if (prev.hardware === 'arc_b' && optionName === 'modelSize' && !['e2b', 'e4b', '12b', '31b', '26b-a4b'].includes(value)) {
         return prev;
       }
       if (prev.hardware === 'arc_b' && optionName === 'checkpoint' && value !== 'standard') {
@@ -227,11 +250,19 @@ export const Gemma4Deployment = () => {
 
       const next = { ...prev, [optionName]: value };
       if (optionName === 'hardware' && value === 'arc_b') {
-        if (!['31b', '26b-a4b'].includes(next.modelSize)) {
+        if (!['e2b', 'e4b', '12b', '31b', '26b-a4b'].includes(next.modelSize)) {
           next.modelSize = '31b';
         }
         next.checkpoint = 'standard';
         next.speculative = 'disabled';
+      }
+      if (
+        (optionName === 'hardware' && value === 'xeon') ||
+        (next.hardware === 'xeon' && optionName === 'modelSize')
+      ) {
+        if (!['e2b', 'e4b', '31b', '26b-a4b'].includes(next.modelSize)) {
+          next.checkpoint = 'standard';
+        }
       }
       return next;
     });
@@ -411,7 +442,7 @@ export const Gemma4Deployment = () => {
                   const isArcBModelLocked =
                     values.hardware === 'arc_b' &&
                     option.name === 'modelSize' &&
-                    !['31b', '26b-a4b'].includes(item.id);
+                    !['e2b', 'e4b', '12b', '31b', '26b-a4b'].includes(item.id);
                   const isArcBCheckpointLocked =
                     values.hardware === 'arc_b' &&
                     option.name === 'checkpoint' &&
@@ -420,8 +451,14 @@ export const Gemma4Deployment = () => {
                     values.hardware === 'arc_b' &&
                     option.name === 'speculative' &&
                     item.id !== 'disabled';
+                  const isXeonQatLocked =
+                    values.hardware === 'xeon' &&
+                    option.name === 'checkpoint' &&
+                    item.id === 'qat' &&
+                    !['e2b', 'e4b', '31b', '26b-a4b'].includes(values.modelSize);
                   const isDisabled = Boolean(
-                    item.disabled || isArcBModelLocked || isArcBCheckpointLocked || isArcBSpeculativeLocked
+                    item.disabled || isArcBModelLocked || isArcBCheckpointLocked ||
+                    isArcBSpeculativeLocked || isXeonQatLocked
                   );
                   return (
                     <label

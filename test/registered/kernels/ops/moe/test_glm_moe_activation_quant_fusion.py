@@ -1,91 +1,137 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Match clamp -> BF16 SwiGLU -> group FP8 quant without the intermediate."""
+"""Check clamped BF16 SwiGLU and FP8 dispatch at the Triton GEMM boundary."""
 
 import sys
+from importlib import import_module
+from unittest.mock import Mock
 
 import pytest
 import torch
 
-from sglang.kernels.ops.activation.silu_and_mul_clamp import (
-    silu_and_mul_clamp,
-    silu_and_mul_contig_post_quant,
-)
+from sglang.kernels.ops.activation.silu_and_mul_clamp import silu_and_mul_clamp
 from sglang.kernels.ops.quantization.per_token_group_quant import per_token_group_quant
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA only")
+pytestmark = pytest.mark.skipif(
+    torch.version.cuda is None or not torch.cuda.is_available(), reason="CUDA required"
+)
 
 
-def _fused(x, *, round_to_bf16=True, rows_per_cta=4):
-    rows, width = x.shape
-    out = torch.empty((rows, width // 2), device=x.device, dtype=torch.float8_e4m3fn)
-    scale = torch.empty((rows, width // 256), device=x.device, dtype=torch.float32)
-    silu_and_mul_contig_post_quant(
+@pytest.mark.parametrize(
+    "tokens,tma,down_group,fused",
+    [
+        (20000, False, 128, True),  # 160,000 routed rows, 1,024 gate/up columns
+        (1024, False, 128, True),
+        (1024, True, 128, True),
+        (1023, False, 128, False),
+        (1008, True, 128, False),
+        (1024, False, 64, False),
+    ],
+)
+def test_triton_down_input(monkeypatch, tokens, tma, down_group, fused):
+    runner = import_module("sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe")
+    activation = import_module("sglang.kernels.ops.activation.silu_and_mul_clamp")
+    quantize = Mock(wraps=activation.silu_and_mul_contig_post_quant)
+    monkeypatch.setattr(activation, "silu_and_mul_contig_post_quant", quantize)
+    runtime = Mock()
+    runtime.moe.enable_fused_moe_sum_all_reduce = False
+    monkeypatch.setattr(runner, "get_exec", lambda: runtime)
+    monkeypatch.setattr(runner, "is_batch_invariant_mode_enabled", lambda: False)
+    experts, topk, hidden = 8, 8, 128
+    rows = tokens * topk
+    x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    ids = torch.arange(topk, device="cuda", dtype=torch.int32).repeat(tokens, 1)
+    w1 = x.new_empty((experts, 1024, hidden), dtype=torch.float8_e4m3fn)
+    w2 = x.new_empty((experts, hidden, 512), dtype=torch.float8_e4m3fn)
+
+    # Stub only the GEMMs. Exercise the real activation, quantization and dispatch.
+    gate_up = None
+
+    def gemm(a, w, bias, out, scale, *args, **kwargs):
+        nonlocal gate_up
+        if w is w1:
+            out.normal_(std=12)
+            out[0, 0] = -float("inf")
+            out[0, 512] = 1.0
+            out[rows:].fill_(float("nan"))
+            gate_up = out
+            return
+        assert w is w2
+        reference = x.new_empty((gate_up.shape[0], 512))
+        silu_and_mul_clamp(gate_up, reference, 10)
+        if fused:
+            assert a.dtype == torch.float8_e4m3fn
+            expected, scales = per_token_group_quant(reference, group_size=128)
+            assert torch.equal(a.view(torch.uint8), expected.view(torch.uint8))
+            assert torch.equal(scale, scales)
+        elif tma:
+            # The ordinary TMA path quantizes only valid sorted rows.
+            expected, scales = per_token_group_quant(reference[:rows], group_size=128)
+            assert torch.equal(a[:rows].view(torch.uint8), expected.view(torch.uint8))
+            assert torch.equal(scale[:rows], scales)
+        else:
+            assert scale is None
+            torch.testing.assert_close(a, reference, rtol=0, atol=0, equal_nan=True)
+        out.zero_()
+
+    monkeypatch.setattr(runner, "invoke_fused_moe_kernel", gemm)
+    block = 16
+    sorted_ids = (
+        torch.arange(rows, device="cuda", dtype=torch.int32)
+        .view(tokens, topk)
+        .t()
+        .contiguous()
+    )
+    # The TMA cases use whole blocks so valid expert rows form a prefix.
+    blocks = (tokens + block - 1) // block
+    if tma:
+        sorted_ids = torch.nn.functional.pad(
+            sorted_ids.flatten(), (0, (experts + 1) * (block - 1)), value=rows
+        )
+    runner._fused_moe_kernel_sequence(
         x,
-        out,
-        scale,
-        128,
-        swiglu_limit=10,
-        round_to_bf16=round_to_bf16,
-        rows_per_cta=rows_per_cta,
+        w1,
+        w2,
+        torch.ones_like(ids, dtype=torch.float32),
+        ids,
+        sorted_ids.flatten(),
+        torch.arange(experts, device="cuda", dtype=torch.int32).repeat_interleave(
+            blocks
+        ),
+        torch.tensor([rows], device="cuda", dtype=torch.int32),
+        {"BLOCK_SIZE_M": block},
+        None,
+        tma,
+        False,
+        b1=None,
+        b2=None,
+        use_fp8_w8a8=True,
+        use_int8_w8a8=False,
+        use_int8_w8a16=False,
+        use_int4_w4a16=False,
+        per_channel_quant=False,
+        w1_scale=None,
+        w2_scale=None,
+        w1_zp=None,
+        w2_zp=None,
+        a1_scale=None,
+        a2_scale=None,
+        block_shape=[128, 128],
+        w2_block_shape=[128, down_group],
+        activation="silu",
+        is_gated=True,
+        no_combine=True,
+        inplace=False,
+        apply_router_weight_on_input=False,
+        routed_scaling_factor=None,
+        gemm1_alpha=None,
+        gemm1_limit=None,
+        filter_expert=False,
+        swiglu_limit=10.0,
     )
-    return out, scale
-
-
-def _reference(x):
-    activated = torch.empty(
-        (x.shape[0], x.shape[1] // 2), device=x.device, dtype=x.dtype
-    )
-    silu_and_mul_clamp(x, activated, 10)
-    return per_token_group_quant(activated, group_size=128)
-
-
-@pytest.mark.parametrize("rows", [1, 17, 1024, 4237])
-@pytest.mark.parametrize("rows_per_cta", [1, 4])
-def test_bitwise_matches_separate_kernels(rows, rows_per_cta):
-    torch.manual_seed(42)
-    x = (torch.randn(rows, 1024, device="cuda", dtype=torch.bfloat16) * 12).contiguous()
-    expected_q, expected_s = _reference(x)
-    actual_q, actual_s = _fused(x, rows_per_cta=rows_per_cta)
-    assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
-    assert torch.equal(actual_s, expected_s)
-
-
-def test_zero_and_uninitialized_padding_sanitization():
-    x = torch.zeros(17, 1024, device="cuda", dtype=torch.bfloat16)
-    x[1].fill_(float("nan"))
-    expected_q, expected_s = _reference(x)
-    actual_q, actual_s = _fused(x)
-    assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
-    assert torch.equal(actual_s, expected_s)
-
-
-def test_graph_replay_uses_updated_input():
-    torch.manual_seed(7)
-    x = torch.randn(1025, 1024, device="cuda", dtype=torch.bfloat16)
-    _fused(x)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        actual_q, actual_s = _fused(x)
-    x.normal_()
-    graph.replay()
-    expected_q, expected_s = _reference(x)
-    assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
-    assert torch.equal(actual_s, expected_s)
-
-
-def test_existing_precision_default_is_unchanged():
-    torch.manual_seed(8)
-    x = torch.randn(17, 1024, device="cuda", dtype=torch.bfloat16)
-    actual_q, actual_s = _fused(x, round_to_bf16=False, rows_per_cta=1)
-    expected_q = torch.empty_like(actual_q)
-    expected_s = torch.empty_like(actual_s)
-    silu_and_mul_contig_post_quant(x, expected_q, expected_s, 128, swiglu_limit=10)
-    assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
-    assert torch.equal(actual_s, expected_s)
+    assert quantize.call_count == int(fused)
 
 
 if __name__ == "__main__":

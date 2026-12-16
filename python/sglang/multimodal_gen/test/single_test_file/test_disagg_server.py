@@ -23,26 +23,33 @@ Run directly:
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
 import os
-import signal
 import subprocess
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
 import torch
 
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
     find_free_port,
     wait_for_server_health,
 )
-from sglang.test.test_utils import CustomTestCase
+from sglang.srt.utils.network import get_free_port_below_ephemeral, is_port_available
+from sglang.test.test_utils import CustomTestCase, terminate_and_kill_process_tree
 
 HOST = "127.0.0.1"
 _LOG_DIR = Path(os.environ.get("SGLANG_TEST_LOG_DIR", "/tmp"))
+if artifact_dir := os.environ.get("SGLANG_DIFFUSION_ARTIFACT_DIR"):
+    _LOG_DIR = Path(artifact_dir) / "disagg"
+    _LOG_DIR.mkdir(parents=True, exist_ok=True)
 
 # Env knob: bump if a cold HF download is needed on a fresh CI runner.
 _STARTUP_TIMEOUT_S = float(os.environ.get("SGLANG_DISAGG_STARTUP_TIMEOUT", "600"))
@@ -53,14 +60,7 @@ _STARTUP_TIMEOUT_S = float(os.environ.get("SGLANG_DISAGG_STARTUP_TIMEOUT", "600"
 # ---------------------------------------------------------------------------
 
 
-def _kill_tree(pid: int) -> None:
-    try:
-        os.killpg(os.getpgid(pid), signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
-def _wait_for_log(path: Path, message: str, timeout: float) -> bool:
+def _wait_for_log(path: Path, message: str, timeout: float, process=None) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         if path.exists():
@@ -69,6 +69,8 @@ def _wait_for_log(path: Path, message: str, timeout: float) -> bool:
                     return True
             except OSError:
                 pass
+        if process is not None and process.poll() is not None:
+            return False
         time.sleep(2)
     return False
 
@@ -105,33 +107,71 @@ class DisaggCluster:
         gpu_layout: dict[str, list[int]],
         extra_role_args: dict[str, list[str]] | None = None,
         startup_timeout: float = _STARTUP_TIMEOUT_S,
+        warmup_kwargs: dict | None = None,
+        stage_groups: dict[str, list[str | int]] | None = None,
+        stage_outputs: tuple[str, ...] | None = None,
+        stage_contracts: list[dict] | None = None,
     ) -> None:
         self.model = model
         self.name = name
         self.gpu_layout = gpu_layout
         self.extra_role_args = extra_role_args or {}
         self.startup_timeout = startup_timeout
+        self.warmup_kwargs = warmup_kwargs or {}
+        self.stage_groups = stage_groups
+        self.stage_outputs = stage_outputs
+        self.stage_contracts = stage_contracts
         self._procs: list[subprocess.Popen] = []
         self._fhs: list = []
         self._logs: dict[str, Path] = {}
         self._alloc_ports()
 
     def _alloc_ports(self) -> None:
-        self.base_port = find_free_port(HOST)
-        self.api_port = find_free_port(HOST)
-        self._role_ports = {
-            "encoder": find_free_port(HOST),
-            "denoiser": find_free_port(HOST),
-            "decoder": find_free_port(HOST),
-        }
+        # The head binds its result sockets at fixed offsets from its frontend.
+        first_work_offset = max(ServerArgs.DISAGG_RESULT_PORT_OFFSETS.values()) + 1
+        api_offset = first_work_offset + len(self.gpu_layout)
+        # give every process its own rendezvous port after the service endpoints
+        last_offset = api_offset + 1 + len(self.gpu_layout)
+        for _ in range(64):
+            base = get_free_port_below_ephemeral()
+            if all(is_port_available(base + i) for i in range(last_offset + 1)):
+                self.base_port = base
+                self.api_port = base + api_offset
+                self._role_ports = {
+                    role: base + i
+                    for i, role in enumerate(self.gpu_layout, start=first_work_offset)
+                }
+                self._master_ports = {
+                    role: self.api_port + i
+                    for i, role in enumerate(("server", *self.gpu_layout), start=1)
+                }
+                break
+        else:
+            raise RuntimeError(f"No free port block for {self.name}")
+
+        if self.stage_groups:
+            self.deployment_path = _LOG_DIR / f"disagg_{self.name}.json"
+            deployment = {
+                "roles": {
+                    role: {
+                        "stages": self.stage_groups[role],
+                        "endpoints": [f"tcp://{HOST}:{port}"],
+                    }
+                    for role, port in self._role_ports.items()
+                }
+            }
+            if self.stage_outputs is not None:
+                deployment["outputs"] = self.stage_outputs
+            if self.stage_contracts is not None:
+                deployment["stages"] = self.stage_contracts
+            self.deployment_path.write_text(json.dumps(deployment))
 
     # -- context manager -----------------------------------------------------
 
     def __enter__(self) -> DisaggCluster:
         for attempt in range(3):
             try:
-                self._launch_roles()
-                self._launch_server_head()
+                self._launch_servers()
                 self._warmup()
                 return self
             except Exception as e:
@@ -141,9 +181,9 @@ class DisaggCluster:
                     flush=True,
                 )
                 self.stop()
-                self._alloc_ports()
                 if attempt == 2:
                     raise
+                self._alloc_ports()
         return self  # unreachable
 
     def __exit__(self, *exc) -> None:
@@ -151,74 +191,115 @@ class DisaggCluster:
 
     # -- internals -----------------------------------------------------------
 
-    def _start_proc(self, cmd: list[str], log_path: Path) -> subprocess.Popen:
+    def _start_proc(
+        self,
+        cmd: list[str],
+        log_path: Path,
+        *,
+        env_overrides: dict[str, str] | None = None,
+    ) -> subprocess.Popen:
         fh = open(log_path, "w")
         proc = subprocess.Popen(
             cmd,
             stdout=fh,
             stderr=subprocess.STDOUT,
             preexec_fn=os.setsid,
-            env=os.environ.copy(),
+            env={**os.environ, **(env_overrides or {})},
         )
         self._procs.append(proc)
         self._fhs.append(fh)
         return proc
 
-    def _launch_roles(self) -> None:
-        for role in ("encoder", "denoiser", "decoder"):
+    def _launch_servers(self) -> None:
+        if self.stage_groups:
+            self._launch_roles()
+            self._launch_server_head()
+            return
+        # preset workers send their transfer registration once, at startup
+        head = self._launch_server_head()
+        self._launch_roles(head)
+
+    def _launch_roles(self, head: subprocess.Popen | None = None) -> None:
+        for role in self.gpu_layout:
             port = self._role_ports[role]
             gpus = self.gpu_layout[role]
             log = _LOG_DIR / f"disagg_{self.name}_{role}.log"
             self._logs[role] = log
 
+            mode_args = [
+                "--disagg-role",
+                role,
+                "--strict-ports",
+                "--disagg-server-addr",
+                f"tcp://{HOST}:{self.base_port}",
+            ]
+            if self.stage_groups:
+                mode_args = [
+                    "--stage-deployment",
+                    str(self.deployment_path),
+                    "--stage-role",
+                    role,
+                    "--stage-endpoint",
+                    f"tcp://{HOST}:{port}",
+                ]
             cmd = [
                 "sglang",
                 "serve",
                 "--model-path",
                 self.model,
-                "--disagg-role",
-                role,
-                "--disagg-server-addr",
-                f"tcp://{HOST}:{self.base_port}",
+                *mode_args,
                 "--scheduler-port",
-                str(port),
+                str(find_free_port(HOST) if self.stage_groups else port),
                 "--num-gpus",
                 str(len(gpus)),
                 "--base-gpu-id",
                 str(gpus[0]),
+                "--master-port",
+                str(self._master_ports[role]),
                 "--log-level",
                 "info",
                 *self.extra_role_args.get(role, []),
             ]
-            self._start_proc(cmd, log)
+            proc = self._start_proc(cmd, log)
 
-            ready_msg = f"Role {role.upper()} ready"
-            if not _wait_for_log(log, ready_msg, self.startup_timeout):
+            ready_msg = (
+                f"Stage role {role} ready"
+                if self.stage_groups
+                else f"Role {role.upper()} ready"
+            )
+            if not _wait_for_log(log, ready_msg, self.startup_timeout, proc):
                 raise RuntimeError(
                     f"{role} failed to start for {self.name}. Log tail:\n"
                     f"{_tail_log(log)}"
                 )
+            if head is None:
+                continue
+            head_log = self._logs["server"]
+            registration = f"work_endpoint=tcp://{HOST}:{port} session="
+            if not _wait_for_log(head_log, registration, self.startup_timeout, head):
+                raise RuntimeError(
+                    f"Head did not receive {role} registration. Head log:\n"
+                    f"{_tail_log(head_log)}\nWorker log:\n{_tail_log(log)}"
+                )
 
-    def _launch_server_head(self) -> None:
+    def _launch_server_head(self) -> subprocess.Popen:
         log = _LOG_DIR / f"disagg_{self.name}_server.log"
         self._logs["server"] = log
-        # Role processes register their transfer work_endpoint with the
-        # derived value ``tcp://0.0.0.0:<port>`` (see server_args/disagg.py). The
-        # server head must advertise the same literal so ``_handle_register``'s
-        # endpoint_to_idx exact-string match succeeds.
+        # Match the literal hostname advertised by the workers.
+        mode_args = (
+            ["--stage-deployment", str(self.deployment_path)]
+            if self.stage_groups
+            else ["--disagg-role", "server"]
+        )
         cmd = [
             "sglang",
             "serve",
             "--model-path",
             self.model,
-            "--disagg-role",
-            "server",
-            "--encoder-urls",
-            f"tcp://0.0.0.0:{self._role_ports['encoder']}",
-            "--denoiser-urls",
-            f"tcp://0.0.0.0:{self._role_ports['denoiser']}",
-            "--decoder-urls",
-            f"tcp://0.0.0.0:{self._role_ports['decoder']}",
+            *mode_args,
+            "--strict-ports",
+            "--master-port",
+            str(self._master_ports["server"]),
             "--scheduler-port",
             str(self.base_port),
             "--port",
@@ -231,23 +312,28 @@ class DisaggCluster:
             "info",
             *self.extra_role_args.get("server", []),
         ]
-        self._start_proc(cmd, log)
+        if not self.stage_groups:
+            for role, port in self._role_ports.items():
+                cmd.extend([f"--{role.replace('_', '-')}-urls", f"tcp://{HOST}:{port}"])
+        head = self._start_proc(cmd, log)
         try:
             wait_for_server_health(
                 f"http://{HOST}:{self.api_port}",
                 path="/v1/models",
                 timeout=self.startup_timeout,
+                process=head,
             )
         except Exception as e:
             raise RuntimeError(
                 f"server head failed to become healthy for {self.name}: {e}\n"
                 f"Server log tail:\n{_tail_log(log)}"
             ) from e
+        return head
 
     def _warmup(self) -> None:
         """Send a warmup request to establish RDMA connections."""
         try:
-            _generate_image(self.api_port, self.model)
+            _generate_image(self.api_port, self.model, **self.warmup_kwargs)
         except Exception as e:
             raise RuntimeError(
                 f"Warmup request failed for {self.name}: {e}\n"
@@ -255,8 +341,8 @@ class DisaggCluster:
             ) from e
 
     def stop(self) -> None:
-        for proc in self._procs:
-            _kill_tree(proc.pid)
+        for proc in reversed(self._procs):
+            terminate_and_kill_process_tree(proc)
         for fh in self._fhs:
             try:
                 fh.close()
@@ -273,7 +359,7 @@ class DisaggCluster:
 # ---------------------------------------------------------------------------
 
 
-def _generate_image(api_port: int, model: str) -> bytes:
+def _generate_image(api_port: int, model: str, **overrides) -> bytes:
     # Use raw requests (openai SDK pulls in a lot and complicates CI deps).
     resp = requests.post(
         f"http://{HOST}:{api_port}/v1/images/generations",
@@ -283,6 +369,7 @@ def _generate_image(api_port: int, model: str) -> bytes:
             "n": 1,
             "size": "1024x1024",
             "response_format": "b64_json",
+            **overrides,
         },
         timeout=600,
     )
@@ -315,6 +402,9 @@ class _DisaggTestBase(CustomTestCase):
     cluster_name: str = ""
     gpu_layout: dict[str, list[int]] = {}
     extra_role_args: dict[str, list[str]] = {}
+    warmup_kwargs: dict = {}
+    stage_groups: dict[str, list[str | int]] | None = None
+    stage_outputs: tuple[str, ...] | None = None
 
     cluster: DisaggCluster | None = None
 
@@ -327,6 +417,9 @@ class _DisaggTestBase(CustomTestCase):
             name=cls.cluster_name,
             gpu_layout=cls.gpu_layout,
             extra_role_args=cls.extra_role_args,
+            warmup_kwargs=cls.warmup_kwargs,
+            stage_groups=cls.stage_groups,
+            stage_outputs=cls.stage_outputs,
         )
         cls.cluster.__enter__()
 
@@ -387,6 +480,368 @@ class TestDisaggZImage2RankDenoiser(_DisaggTestBase):
         assert self.cluster is not None
         img = _generate_image(self.cluster.api_port, self.model)
         self.assertGreater(len(img), 1_000, f"image too small: {len(img)} bytes")
+
+
+class TestDisaggFlux3Image(_DisaggTestBase):
+    """Real four-role T2I/i2i versus the same monolithic model and workload."""
+
+    model = "black-forest-labs/flux-3-image-klein"
+    cluster_name = "flux3_split"
+    gpu_layout = {
+        "prompt_encoder": [0],
+        "image_encoder": [0],
+        "denoiser": [1],
+        "decoder": [0],
+    }
+    warmup_kwargs = dict(
+        size="256x256", num_inference_steps=2, seed=42, quality="exact"
+    )
+    extra_role_args = {
+        role: ["--warmup-mode", "off"] for role in (*gpu_layout, "server")
+    }
+
+    def test_t2i_and_edit_match_monolithic(self):
+        from io import BytesIO
+
+        import numpy as np
+        from PIL import Image
+
+        cluster = self.cluster
+        assert cluster is not None
+        kwargs = self.warmup_kwargs
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            generated, repeated = list(
+                executor.map(
+                    lambda _: _generate_image(cluster.api_port, self.model, **kwargs),
+                    range(2),
+                )
+            )
+        np.testing.assert_array_equal(
+            np.asarray(Image.open(BytesIO(generated))),
+            np.asarray(Image.open(BytesIO(repeated))),
+        )
+        reference = BytesIO()
+        Image.open(BytesIO(generated)).crop((0, 0, 247, 239)).save(
+            reference, format="PNG"
+        )
+        reference = reference.getvalue()
+
+        def edit(port):
+            response = requests.post(
+                f"http://{HOST}:{port}/v1/images/edits",
+                files={"image": ("reference.png", reference, "image/png")},
+                data=dict(
+                    model=self.model,
+                    prompt="Turn the scene into a watercolor painting",
+                    seed=42,
+                    num_inference_steps=2,
+                    quality="exact",
+                    response_format="b64_json",
+                ),
+                timeout=600,
+            )
+            response.raise_for_status()
+            return base64.b64decode(response.json()["data"][0]["b64_json"])
+
+        edited = edit(cluster.api_port)
+        self.assertEqual(Image.open(BytesIO(edited)).size, (247, 239))
+        cluster.stop()
+        port = find_free_port(HOST)
+        log = _LOG_DIR / "disagg_flux3_monolithic.log"
+        cluster._logs["monolithic"] = log
+        cluster._start_proc(
+            [
+                "sglang",
+                "serve",
+                "--model-path",
+                self.model,
+                "--port",
+                str(port),
+                "--num-gpus",
+                "1",
+                "--base-gpu-id",
+                "1",
+                "--warmup-mode",
+                "off",
+            ],
+            log,
+        )
+        wait_for_server_health(
+            f"http://{HOST}:{port}", path="/v1/models", timeout=cluster.startup_timeout
+        )
+        for actual, expected in (
+            (generated, _generate_image(port, self.model, **kwargs)),
+            (edited, edit(port)),
+        ):
+            np.testing.assert_array_equal(
+                np.asarray(Image.open(BytesIO(actual))),
+                np.asarray(Image.open(BytesIO(expected))),
+            )
+
+
+class TestStageDeploymentFlux3(TestDisaggFlux3Image):
+    """Arbitrary role names, parallel encoding, tensor return, and full generation."""
+
+    cluster_name = "flux3_stages"
+    stage_groups = {
+        "text": ["flux3_text_encode"],
+        "reference": ["flux3_condition_encode"],
+        "sample": ["flux3_denoise"],
+        "render": ["flux3_decode", "flux3_postprocess"],
+    }
+    gpu_layout = {"text": [0], "reference": [0], "sample": [1], "render": [0]}
+    stage_outputs = ("result.output", "extra.flux3_text", "extra.flux3_condition")
+    extra_role_args = {
+        role: ["--warmup-mode", "off"] for role in (*gpu_layout, "server")
+    }
+
+    def test_encoder_tensor_return(self):
+        from io import BytesIO
+
+        from PIL import Image
+        from torch.utils._pytree import tree_leaves
+
+        from sglang.multimodal_gen.runtime.disaggregation.deployment.client import (
+            EncodingClient,
+        )
+
+        reference = BytesIO()
+        Image.new("RGB", (64, 64), "teal").save(reference, format="PNG")
+        uri = "data:image/png;base64," + base64.b64encode(reference.getvalue()).decode()
+        fields = ["extra.flux3_text", "extra.flux3_condition"]
+        request = {
+            "prompt": "A mountain landscape",
+            "image_path": [uri],
+            "quality": "exact",
+        }
+
+        async def check():
+            async with EncodingClient(
+                f"tcp://{HOST}:{self.cluster.base_port}", device="cuda:0"
+            ) as client:
+                first, second = await asyncio.gather(
+                    client.encode(request, fields),
+                    client.encode(
+                        {**request, "prompt": "A watercolor landscape"}, fields
+                    ),
+                )
+                tensors = [
+                    value
+                    for value in tree_leaves(first)
+                    if isinstance(value, torch.Tensor)
+                ]
+                self.assertTrue(tensors)
+                self.assertTrue(
+                    all(value.device == torch.device("cuda:0") for value in tensors)
+                )
+                with self.assertRaises(RuntimeError):
+                    await client.encode(
+                        {
+                            **request,
+                            "image_path": ["/nonexistent/encoding-reference.png"],
+                        },
+                        fields,
+                    )
+                third = await client.encode(request, fields)
+                torch.testing.assert_close(first, third, rtol=0, atol=0)
+                fourth = await client.encode(
+                    {**request, "prompt": "A watercolor landscape"}, fields
+                )
+                torch.testing.assert_close(second, fourth, rtol=0, atol=0)
+
+        asyncio.run(check())
+
+
+class TestStageEncoderPools(CustomTestCase):
+    """Public checkpoints, 2:1 replicas, targeted tensor returns, and bounded prefetch.
+
+    Shares one GPU for this functional test; use separate GPUs for throughput tests.
+    """
+
+    def test_targeted_encoders_and_prefetch(self):
+        from io import BytesIO
+        from tempfile import TemporaryDirectory
+
+        from PIL import Image
+        from torch.utils._pytree import tree_leaves
+
+        from sglang.multimodal_gen.runtime.disaggregation.deployment.client import (
+            EncodingClient,
+        )
+        from sglang.multimodal_gen.runtime.disaggregation.deployment.coordinator import (
+            DeploymentServer,
+        )
+        from sglang.multimodal_gen.runtime.disaggregation.deployment.plan import (
+            Deployment,
+            ExecutionPlan,
+        )
+
+        _require_gpus(1)
+        model = "Tongyi-MAI/Z-Image-Turbo"
+        cluster = DisaggCluster(model, "encoder_pools", {})
+        text_endpoints = [f"tcp://{HOST}:{find_free_port(HOST)}" for _ in range(2)]
+        deployment = {
+            "stages": [
+                {"name": "InputValidationStage", "after": []},
+                {
+                    "name": "TextEncodingStage",
+                    "outputs": ["prompt_embeds"],
+                    "components": ["text_encoder", "tokenizer"],
+                    "after": [],
+                },
+                {
+                    "name": "ImageVAEEncodingStage",
+                    "outputs": ["image_latent"],
+                    "components": ["vae"],
+                    "after": ["InputValidationStage"],
+                },
+            ],
+            "roles": {
+                "text": {
+                    "stages": ["TextEncodingStage"],
+                    "node": "text",
+                    "endpoints": text_endpoints,
+                },
+                "image": {
+                    "stages": ["InputValidationStage", "ImageVAEEncodingStage"],
+                    "node": "image",
+                    "endpoints": [f"tcp://{HOST}:{find_free_port(HOST)}"],
+                    "server_args": {
+                        "model_path": "black-forest-labs/FLUX.2-klein-4B",
+                        "num_gpus": 1,
+                        "disable_conditioning_cache": True,
+                    },
+                },
+            },
+            "outputs": ["prompt_embeds", "image_latent"],
+        }
+        samples = []
+        for index, width in enumerate((256, 320)):
+            reference = BytesIO()
+            Image.new("RGB", (width, 256), "teal").save(reference, format="PNG")
+            samples.append(
+                {
+                    "prompt": "A red teapot"
+                    + " on a wooden table in the morning" * index,
+                    "width": width,
+                    "height": 256,
+                    "seed": 42 + index,
+                    "image_path": [
+                        "data:image/png;base64,"
+                        + base64.b64encode(reference.getvalue()).decode()
+                    ],
+                }
+            )
+        endpoint = f"tcp://{HOST}:{cluster.base_port}"
+
+        async def check():
+            async with EncodingClient(endpoint, max_in_flight=2) as client:
+                references = []
+                for request in samples:
+                    text, image = await asyncio.gather(
+                        client.encode(request, role="text"),
+                        client.encode(request, role="image"),
+                    )
+                    expected = {**text, **image}
+                    self.assertTrue(
+                        all(
+                            t.is_cuda and torch.isfinite(t).all()
+                            for t in tree_leaves(expected)
+                        )
+                    )
+                    torch.testing.assert_close(
+                        await client.encode(request), expected, rtol=0, atol=0
+                    )
+                    references.append(text)
+                self.assertNotEqual(
+                    tree_leaves(references[0])[0].shape,
+                    tree_leaves(references[1])[0].shape,
+                )
+                async with client.prefetch(
+                    samples * 3, role="text", depth=3
+                ) as batches:
+                    count = 0
+                    async for result in batches:
+                        torch.testing.assert_close(
+                            result, references[count % 2], rtol=0, atol=0
+                        )
+                        count += 1
+                    self.assertEqual(count, 6)
+                async with client.prefetch(
+                    samples * 10, role="image", depth=3
+                ) as batches:
+                    await anext(batches)
+                self.assertFalse(client.pending)
+                with self.assertRaises(RuntimeError):
+                    await client.encode(samples[0], role="missing")
+                torch.testing.assert_close(
+                    await client.encode(samples[0], role="text"),
+                    references[0],
+                    rtol=0,
+                    atol=0,
+                )
+
+        with TemporaryDirectory(prefix="encoder-pools-") as directory:
+            path = Path(directory) / "deployment.json"
+            path.write_text(json.dumps(deployment))
+            server = DeploymentServer(
+                ExecutionPlan.compile(Deployment.load(path)), timeout=120, capacity=4
+            )
+            try:
+                # Exercise both node-level model overrides and independently launched replicas.
+                for index, (role, address) in enumerate(
+                    [("image", None), *[("text", e) for e in text_endpoints]]
+                ):
+                    mode = (
+                        ["--stage-node", "image"]
+                        if role == "image"
+                        else ["--stage-role", role, "--stage-endpoint", address]
+                    )
+                    log = _LOG_DIR / f"disagg_encoder_pools_{index}.log"
+                    proc = cluster._start_proc(
+                        [
+                            "sglang",
+                            "serve",
+                            "--model-path",
+                            model,
+                            "--stage-deployment",
+                            str(path),
+                            *mode,
+                            "--num-gpus",
+                            "1",
+                            "--warmup-mode",
+                            "off",
+                            "--disable-conditioning-cache",
+                            "--master-port",
+                            str(find_free_port(HOST)),
+                            "--scheduler-port",
+                            str(find_free_port(HOST)),
+                        ],
+                        log,
+                        # Compare two uncached VAE encodes bit-for-bit on ROCm.
+                        env_overrides=(
+                            {"MIOPEN_DEBUG_CONVOLUTION_DETERMINISTIC": "1"}
+                            if torch.version.hip and role == "image"
+                            else None
+                        ),
+                    )
+                    self.assertTrue(
+                        _wait_for_log(
+                            log,
+                            f"Stage role {role} ready",
+                            cluster.startup_timeout,
+                            proc,
+                        ),
+                        _tail_log(log),
+                    )
+                server.start(endpoint)
+                asyncio.run(check())
+                self.assertFalse(server.leases)
+                self.assertFalse(server.jobs)
+            finally:
+                if server.thread is not None:
+                    server.stop()
+                cluster.stop()
 
 
 # ---------------------------------------------------------------------------

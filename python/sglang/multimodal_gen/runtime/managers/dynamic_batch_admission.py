@@ -75,7 +75,6 @@ class BatchingRule:
     offload: bool | None = None
     max_batch_size: int = 1
     max_cost: float | None = None
-    source: str = "user"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], *, source: str) -> BatchingRule:
@@ -97,7 +96,6 @@ class BatchingRule:
             offload=_optional_bool(data.get("offload")),
             max_batch_size=int(data["max_batch_size"]),
             max_cost=_optional_float(data.get("max_cost")),
-            source=source,
         )
         rule.validate()
         return rule
@@ -157,7 +155,6 @@ class BatchAdmissionController:
     """Applies configured caps before adding requests to a batch."""
 
     def __init__(self, server_args: ServerArgs, gpu_id: int):
-        self._mode = getattr(server_args, "batching_mode", "dynamic")
         self._user_max_batch_size = max(1, int(server_args.batching_max_size))
         self._model_path = server_args.model_path
         self._offload = server_args.has_layerwise_offload_components()
@@ -175,7 +172,7 @@ class BatchAdmissionController:
 
     @property
     def enabled(self) -> bool:
-        return self._mode == "dynamic" and self._user_max_batch_size > 1
+        return self._user_max_batch_size > 1
 
     def reject_reason_for_candidate(
         self, current_reqs: list[Req], candidate_req: Req

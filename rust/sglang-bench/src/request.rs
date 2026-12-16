@@ -7,7 +7,7 @@
 //! every stream and becomes the bottleneck well before the server does.
 //!
 //! The three wire protocols are read exactly as their Python counterparts in
-//! `serving.py` do, including where each one takes its timestamps and how it
+//! `server_traffic.py` do, including where each one takes its timestamps and how it
 //! attributes inter-token latency.
 
 use std::time::Instant;
@@ -869,6 +869,7 @@ mod tests {
             }),
             output_ids: Some(api::TokenIds { ids: vec![7, 8] }),
             index: None,
+            prompt_token_ids: None,
         };
         let data = serde_json::to_value(&frame).unwrap();
         assert_eq!(data["text"], "ab");

@@ -15,6 +15,11 @@ class MingImageSamplingParams(SamplingParams):
     generator_device: str = "cpu"
 
     @classmethod
+    def default_image_generator_device(cls):
+        # The official noise stream is CPU RNG; the image API otherwise uses CUDA.
+        return "cpu"
+
+    @classmethod
     def default_image_output_format(cls):
         return "png"
 
@@ -32,7 +37,7 @@ class MingImageLayerSamplingParams(MingImageSamplingParams):
         if type(self.num_layers) is not int or self.num_layers < 1:
             raise ValueError("num_layers must be a positive integer")
         match = re.search(
-            r"(?:into\s+(\d+)\s+layers|number of layers:\s*(\d+))",
+            r"(?:into\s+(\d+)\s+layers?\b|number of layers:\s*(\d+))",
             self.prompt,
             re.IGNORECASE,
         )

@@ -15,8 +15,58 @@ from sglang.srt.models.llama4 import Llama4MoE
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=30, suite="stage-a-test-cpu-intel")
-register_cpu_ci(est_time=10, suite="base-b-test-cpu-arm64")
+register_cpu_ci(est_time=30, suite="extra-test-cpu-intel")
+register_cpu_ci(est_time=10, suite="extra-test-cpu-arm64")
+
+
+class TestGemma4FusedRouting(CustomTestCase):
+    def test_post_topk_preserves_input_order(self):
+        generator = torch.Generator().manual_seed(7)
+        topk, num_experts = 19, 32
+        for dtype, index_dtype in (
+            (torch.bfloat16, torch.int64),
+            (torch.float16, torch.int32),
+            (torch.float32, torch.int64),
+        ):
+            with self.subTest(dtype=dtype, index_dtype=index_dtype):
+                logits = torch.randn(4, topk + 3, generator=generator, dtype=dtype)[
+                    :, :topk
+                ]
+                logits[:, -1] = -torch.inf
+                ids = torch.stack(
+                    [torch.randperm(num_experts, generator=generator) for _ in range(4)]
+                ).to(index_dtype)[:, :topk]
+                scales = torch.linspace(0.5, 2, num_experts, dtype=dtype)
+                expected = logits.float().softmax(-1) * scales.float()[ids.long()]
+
+                weights, out_ids = torch.ops.sgl_kernel.gemma_routing_post_topk_cpu(
+                    logits, ids, scales
+                )
+                torch.testing.assert_close(out_ids, ids.int())
+                torch.testing.assert_close(weights, expected)
+
+    def test_post_topk_rejects_out_of_range_ids(self):
+        with self.assertRaisesRegex(RuntimeError, "Expert ID out of range"):
+            torch.ops.sgl_kernel.gemma_routing_post_topk_cpu(
+                torch.zeros(1, 1), torch.tensor([[2**32]]), torch.ones(1)
+            )
+
+    def test_topk_softmax_then_scale(self):
+        for dtype in (torch.bfloat16, torch.float16, torch.float32):
+            with self.subTest(dtype=dtype):
+                logits = torch.tensor(
+                    [[3, 5, 5, 5, 99], [-4, -2, -3, -1, 99]], dtype=dtype
+                )[:, :4]
+                scales = torch.tensor([16, 2, 4, 8], dtype=dtype)
+                expected_ids = torch.tensor([[1, 2], [3, 1]], dtype=torch.int32)
+                selected = logits.float().gather(-1, expected_ids.long())
+                expected_weights = selected.softmax(-1) * scales.float()[expected_ids]
+
+                weights, ids = torch.ops.sgl_kernel.gemma4_fused_routing_cpu(
+                    logits, scales, 2
+                )
+                torch.testing.assert_close(ids, expected_ids)
+                torch.testing.assert_close(weights, expected_weights)
 
 
 # This is used by the Deepseek-V2 model
@@ -208,6 +258,7 @@ class TestTopK(CustomTestCase):
             self._run_single_test(123, 64, 6, renormalize, torch.bfloat16)
             self._run_single_test(123, 256, 4, renormalize, torch.bfloat16)
             self._run_single_test(123, 160, 6, renormalize, torch.bfloat16)
+            self._run_single_test(123, 2560, 8, renormalize, torch.bfloat16)
 
     def test_topk_softmax_mixed_input_dtypes(self):
         torch.manual_seed(0)
@@ -240,7 +291,7 @@ class TestTopK(CustomTestCase):
         """Bias must affect expert selection without becoming a routing weight."""
         for num_tokens, num_experts, topk, with_bias, renormalize in itertools.product(
             [1, 17, 128],
-            [16, 128, 384, 512],
+            [16, 128, 384, 512, 2560],
             [1, 2, 4, 8],
             [False, True],
             [False, True],
@@ -408,6 +459,55 @@ class TestCustomTopK(CustomTestCase):
             )
         )
         torch.testing.assert_close(topk_weights, expected_weights, atol=1e-5, rtol=1e-5)
+
+    def test_fused_moe_router_cpu(self):
+        for (
+            num_tokens,
+            hidden_dim,
+            num_experts,
+            topk,
+            softcap,
+            with_bias,
+        ) in itertools.product(
+            [17, 128],
+            [64, 257],
+            [8, 16, 32],
+            [1, 2, 4],
+            [0.0, 30.0],
+            [False, True],
+        ):
+            torch.manual_seed(0)
+            hidden_states = (
+                torch.randn((num_tokens, hidden_dim), dtype=torch.bfloat16) / 16
+            )
+            router_weight = (
+                torch.randn((num_experts, hidden_dim), dtype=torch.float32) / 16
+            )
+            router_weight[:, 0] += torch.linspace(-0.03, 0.03, num_experts)
+            correction_bias = (
+                torch.linspace(-0.05, 0.05, num_experts) if with_bias else None
+            )
+
+            logits = hidden_states.float() @ router_weight.t()
+            if softcap != 0:
+                logits = torch.tanh(logits / softcap) * softcap
+            if correction_bias is not None:
+                logits = logits + correction_bias
+            ref_weights, ref_ids = torch.topk(
+                torch.softmax(logits, dim=-1), topk, dim=-1
+            )
+
+            out_weights, out_ids = torch.ops.sgl_kernel.fused_moe_router_cpu(
+                moe_softcapping=softcap,
+                hidden_states=hidden_states,
+                gating_output=router_weight,
+                topk=topk,
+                renormalize=False,
+                correction_bias=correction_bias,
+            )
+
+            torch.testing.assert_close(out_ids, ref_ids.to(torch.int32), rtol=0, atol=0)
+            torch.testing.assert_close(out_weights, ref_weights, rtol=5e-4, atol=5e-4)
 
 
 if __name__ == "__main__":

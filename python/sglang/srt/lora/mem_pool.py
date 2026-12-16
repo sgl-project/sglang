@@ -19,11 +19,12 @@ from sglang.srt.distributed import (
     divide,
 )
 from sglang.srt.environ import envs
+from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.lora.eviction_policy import get_eviction_policy
 from sglang.srt.lora.layers import BaseLayerWithLoRA, unwrap_lora_layer
 from sglang.srt.lora.lora import LoRAAdapter
-from sglang.srt.lora.lora_config import LoRAConfig
+from sglang.srt.lora.lora_config import LoRAConfig, get_normalized_target_modules
 from sglang.srt.lora.lora_registry import LoRARef
 from sglang.srt.lora.utils import (
     ATTN_TP_LORA_MODULE_NAMES,
@@ -34,13 +35,11 @@ from sglang.srt.lora.utils import (
     copy_weight_into_buffer,
     get_hidden_dim,
     get_lm_head_lora_b_shard_size,
-    get_normalized_target_modules,
     get_stacked_multiply,
     get_target_module_name,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_pin_memory_available
-from sglang.srt.utils.hf_transformers_utils import AutoConfig
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -136,20 +135,27 @@ class LoRAMemoryPool:
     def __init__(
         self,
         base_hf_config: AutoConfig,
-        max_loras_per_batch: int,
+        max_device_loras: int,
         dtype: torch.dtype,
         max_lora_rank: int,
         target_modules: Set[str],
         base_model: torch.nn.Module,
         eviction_policy: str,
         lora_added_tokens_size: int,
+        lora_layer_ids: Iterable[int],
+        has_embed_tokens_lora: bool,
+        has_lm_head_lora: bool,
         experts_shared_outer_loras: bool = False,
         strict_loading: bool = False,
         enable_lora_overlap_loading: bool = False,
+        max_rank_spaced_layout: bool = False,
     ):
         self.base_hf_config: AutoConfig = base_hf_config
         self.num_layer: int = base_hf_config.num_hidden_layers
-        self.max_loras_per_batch: int = max_loras_per_batch
+        self.lora_layer_ids: frozenset[int] = frozenset(lora_layer_ids)
+        self.has_embed_tokens_lora: bool = has_embed_tokens_lora
+        self.has_lm_head_lora: bool = has_lm_head_lora
+        self.max_device_loras: int = max_device_loras
         self.dtype: torch.dtype = dtype
         parallel = get_parallel()
         self.tp_size: int = parallel.tp_size
@@ -160,6 +166,8 @@ class LoRAMemoryPool:
         self.experts_shared_outer_loras: bool = experts_shared_outer_loras
         self.strict_loading: bool = strict_loading
         self.enable_lora_overlap_loading: bool = enable_lora_overlap_loading
+        # See BaseLoRABackend.uses_max_rank_spaced_lora_layout.
+        self.max_rank_spaced_layout: bool = max_rank_spaced_layout
         self.pin_memory_available: bool = is_pin_memory_available()
 
         # Under EP with a Triton/DeepGEMM runner, `StandardDispatcher` remaps
@@ -193,15 +201,16 @@ class LoRAMemoryPool:
         # attn_tp-local rank, so the buffer shapes must match that shard.
         self.attn_tp_size: int = parallel.attn_tp_size
 
-        # Initialize eviction policy
         self.eviction_policy = get_eviction_policy(eviction_policy)
 
         # Both A_buffer and B_buffer maps lora weight names to its buffer space.
         # Standard LoRA (3D): [num_loras, rank, hidden_dim]
         # MoE LoRA (4D): [num_loras, num_experts, rank, hidden_dim]
         # The dimensionality is determined by the module type (MoE vs standard)
-        self.A_buffer: Dict[str, List[torch.Tensor]] = {}
-        self.B_buffer: Dict[str, List[torch.Tensor]] = {}
+        # None for layers with no LoRA modules on this rank,
+        # e.g. other PP stages' layers.
+        self.A_buffer: Dict[str, List[Optional[torch.Tensor]]] = {}
+        self.B_buffer: Dict[str, List[Optional[torch.Tensor]]] = {}
 
         self.embedding_A_buffer: Dict[str, torch.Tensor] = {}
         self.embedding_B_buffer: Dict[str, torch.Tensor] = {}
@@ -220,7 +229,7 @@ class LoRAMemoryPool:
         # Here we don't initialize to None since None is a valid uid
         self.buffer_id_to_uid: List[Union[str, None, EmptySlot]] = [
             EMPTY_SLOT
-        ] * self.max_loras_per_batch
+        ] * self.max_device_loras
 
         # Cache lm_head shard_indices from the base model so that buffer
         # allocation uses the same sharding as the base ParallelLMHead layer.
@@ -340,6 +349,21 @@ class LoRAMemoryPool:
         )
 
     @staticmethod
+    def _get_dense_module_layer_ids(
+        base_model: torch.nn.Module, module_name: str
+    ) -> Set[int]:
+        """Decoder layers containing this linear outside the fused experts."""
+        from sglang.srt.layers.linear import LinearBase
+
+        return {
+            layer_id
+            for name, module in base_model.named_modules()
+            if name.endswith(f".{module_name}")
+            and (layer_id := get_layer_id(name)) is not None
+            and isinstance(unwrap_lora_layer(module), LinearBase)
+        }
+
+    @staticmethod
     def _has_moe_module(base_model: torch.nn.Module) -> bool:
         # Config-only detection isn't reliable: some dense configs (e.g.
         # `Qwen3_5TextConfig`) inherit `num_experts > 1` from an MoE parent.
@@ -350,9 +374,7 @@ class LoRAMemoryPool:
         return any(isinstance(m, FusedMoE) for m in base_model.modules())
 
     def _get_num_local_experts(self, base_model: torch.nn.Module) -> int:
-        """Experts owned by this rank. Equals the global count when EP is
-        off, the runner keeps global IDs, or the split isn't even (all
-        three cases fold into `moe_use_local_expert_ids == False`)."""
+        """Resident factor count; new MoE LoRA providers use EP-local factors."""
         total = self._get_num_experts(base_model)
         if not self.moe_use_local_expert_ids:
             return total
@@ -407,22 +429,6 @@ class LoRAMemoryPool:
             f"Expected dict or 3D torch.Tensor, got {type(weights).__name__}."
         )
 
-    def _get_standard_shape(
-        self,
-        module_name: str,
-        base_model: torch.nn.Module,
-        max_lora_dim: int,
-        layer_idx: int,
-    ) -> Tuple[int]:
-        """Get 3D shape for standard (non-MoE) modules."""
-        input_dim, _ = get_hidden_dim(
-            module_name, self.base_hf_config, base_model, layer_idx
-        )
-        c = get_stacked_multiply(module_name, base_model)
-        if self.tp_size > 1 and module_name in ROW_PARALLELISM_LINEAR_LORA_NAMES:
-            input_dim = divide(input_dim, self.tp_size)
-        return (self.max_loras_per_batch, max_lora_dim * c, input_dim)
-
     def get_lora_A_shape(
         self,
         module_name: str,
@@ -465,13 +471,13 @@ class LoRAMemoryPool:
             ):
                 expert_dim = 1
             return (
-                self.max_loras_per_batch,
+                self.max_device_loras,
                 expert_dim,
                 max_lora_dim * c,
                 input_dim,
             )
         else:
-            return (self.max_loras_per_batch, max_lora_dim * c, input_dim)
+            return (self.max_device_loras, max_lora_dim * c, input_dim)
 
     def get_embedding_lora_A_shape(
         self,
@@ -486,7 +492,7 @@ class LoRAMemoryPool:
         # Embedding LoRA A is kept unsharded (full vocab) across TP ranks.
         # Each rank does a full lookup; no vocab-dimension splitting needed.
         return (
-            self.max_loras_per_batch,
+            self.max_device_loras,
             max_lora_dim,
             input_dim,
         )
@@ -559,7 +565,6 @@ class LoRAMemoryPool:
                     module_name, output_dim, effective_tp_size
                 )
 
-        # Check if MoE module and return appropriate shape
         if self.is_moe_module(module_name):
             if self.is_shared_moe_module(module_name):
                 expert_dim = self._get_num_shared_experts(base_model)
@@ -570,9 +575,9 @@ class LoRAMemoryPool:
                 "down_proj_shared_moe",
             ):
                 expert_dim = 1
-            return (self.max_loras_per_batch, expert_dim, output_dim, max_lora_dim)
+            return (self.max_device_loras, expert_dim, output_dim, max_lora_dim)
         else:
-            return (self.max_loras_per_batch, output_dim, max_lora_dim)
+            return (self.max_device_loras, output_dim, max_lora_dim)
 
     def get_embedding_lora_B_shape(
         self,
@@ -592,7 +597,7 @@ class LoRAMemoryPool:
                 shard_indices=self.lm_head_shard_indices,
             )
         return (
-            self.max_loras_per_batch,
+            self.max_device_loras,
             output_dim,
             max_lora_dim,
         )
@@ -604,9 +609,34 @@ class LoRAMemoryPool:
         # Cached once so the per-expert load path doesn't re-walk the HF
         # config for every adapter.
         self._num_experts_local: int = self._get_num_local_experts(base_model)
+        dense_layer_ids = {
+            name: self._get_dense_module_layer_ids(base_model, name)
+            for name in self.target_modules & {"gate_up_proj", "down_proj"}
+        }
+
+        def alloc_per_layer(
+            module_key: str,
+            get_lora_shape_fn: Callable[[str, torch.nn.Module, int, int], Tuple[int]],
+            layer_ids: Optional[Set[int]] = None,
+        ) -> List[Optional[torch.Tensor]]:
+            return [
+                (
+                    torch.zeros(
+                        get_lora_shape_fn(
+                            module_key, base_model, self.max_lora_rank, idx
+                        ),
+                        dtype=self.dtype,
+                        device=device,
+                    )
+                    if idx in self.lora_layer_ids
+                    and (layer_ids is None or idx in layer_ids)
+                    else None
+                )
+                for idx in range(self.num_layer)
+            ]
 
         def init_buffer(
-            buffer: Dict[str, List[torch.Tensor]],
+            buffer: Dict[str, List[Optional[torch.Tensor]]],
             target_modules: Set[str],
             get_lora_shape_fn: Callable[[str, torch.nn.Module, int, int], Tuple[int]],
         ):
@@ -625,86 +655,48 @@ class LoRAMemoryPool:
                 # Special handling for ambiguous target modules that can be in different contexts
                 ambiguous_modules = {"gate_up_proj", "down_proj"}
                 if module_name in ambiguous_modules and has_moe:
-                    # Allocate shared expert version (3D) only when model has shared experts
-                    if has_shared_experts:
-                        buffer[module_name] = [
-                            torch.zeros(
-                                get_lora_shape_fn(
-                                    module_name, base_model, self.max_lora_rank, idx
-                                ),
-                                dtype=self.dtype,
-                                device=device,
-                            )
-                            for idx in range(self.num_layer)
-                        ]
+                    # Hybrid models also need 3D buffers for their dense MLPs.
+                    layer_ids = (
+                        None if has_shared_experts else dense_layer_ids[module_name]
+                    )
+                    if layer_ids is None or layer_ids:
+                        buffer[module_name] = alloc_per_layer(
+                            module_name, get_lora_shape_fn, layer_ids
+                        )
 
                     # MoE expert version (4D)
                     moe_key = f"{module_name}_moe"
-                    buffer[moe_key] = [
-                        torch.zeros(
-                            get_lora_shape_fn(
-                                moe_key, base_model, self.max_lora_rank, idx
-                            ),
-                            dtype=self.dtype,
-                            device=device,
-                        )
-                        for idx in range(self.num_layer)
-                    ]
+                    buffer[moe_key] = alloc_per_layer(moe_key, get_lora_shape_fn)
 
                     # Shared-expert MoE version (4D, separate sink namespace).
                     if self._has_shared_fused_moe(base_model):
                         shared_moe_key = f"{module_name}_shared_moe"
-                        buffer[shared_moe_key] = [
-                            torch.zeros(
-                                get_lora_shape_fn(
-                                    shared_moe_key,
-                                    base_model,
-                                    self.max_lora_rank,
-                                    idx,
-                                ),
-                                dtype=self.dtype,
-                                device=device,
-                            )
-                            for idx in range(self.num_layer)
-                        ]
+                        buffer[shared_moe_key] = alloc_per_layer(
+                            shared_moe_key, get_lora_shape_fn
+                        )
                 else:
                     # Standard allocation for unambiguous modules
-                    buffer[module_name] = [
-                        torch.zeros(
-                            get_lora_shape_fn(
-                                module_name,
-                                base_model,
-                                self.max_lora_rank,
-                                idx,
-                            ),
-                            dtype=self.dtype,
-                            device=device,
-                        )
-                        for idx in range(self.num_layer)
-                    ]
+                    buffer[module_name] = alloc_per_layer(
+                        module_name, get_lora_shape_fn
+                    )
 
         def init_embedding_buffer(
             buffer: Dict[str, torch.Tensor],
-            target_modules: Set[str],
-            get_lora_shape_fn: Callable[[int], Tuple[int]],
+            module_name: str,
+            get_lora_shape_fn: Callable[[str, torch.nn.Module, int, int], Tuple[int]],
         ):
-            target_modules = target_modules & set(EMBEDDING_NAMES)
-            for module_name in target_modules:
-                buffer[module_name] = torch.zeros(
-                    get_lora_shape_fn(
-                        module_name,
-                        base_model,
-                        self.max_lora_rank,
-                        0,
-                    ),
-                    dtype=self.dtype,
-                    device=device,
-                )
+            if module_name not in self.target_modules:
+                return
+            buffer[module_name] = torch.zeros(
+                get_lora_shape_fn(module_name, base_model, self.max_lora_rank, 0),
+                dtype=self.dtype,
+                device=device,
+            )
 
-        if self.lora_added_tokens_size > 0:
+        if self.lora_added_tokens_size > 0 and self.has_embed_tokens_lora:
             self.new_embeddings_buffer["input_embeddings"] = torch.zeros(
                 (
-                    self.max_loras_per_batch,
+                    self.max_device_loras,
                     self.lora_added_tokens_size,
                     self.embedding_dim,
                 ),
@@ -712,29 +704,29 @@ class LoRAMemoryPool:
                 device=device,
             )
 
-        if "embed_tokens" in self.target_modules:
+        if self.has_embed_tokens_lora:
             init_embedding_buffer(
                 self.embedding_A_buffer,
-                self.target_modules,
+                "embed_tokens",
                 self.get_embedding_lora_A_shape,
             )
 
             init_embedding_buffer(
                 self.embedding_B_buffer,
-                self.target_modules,
+                "embed_tokens",
                 self.get_embedding_lora_B_shape,
             )
 
-        if "lm_head" in self.target_modules:
+        if self.has_lm_head_lora:
             init_embedding_buffer(
                 self.lm_head_A_buffer,
-                self.target_modules,
+                "lm_head",
                 self.get_embedding_lora_A_shape,
             )
 
             init_embedding_buffer(
                 self.lm_head_B_buffer,
-                self.target_modules,
+                "lm_head",
                 self.get_embedding_lora_B_shape,
             )
 
@@ -793,17 +785,16 @@ class LoRAMemoryPool:
 
         def get_available_buffer_slot():
             # 1. Prioritize empty slots
-            for buffer_id in range(self.max_loras_per_batch):
+            for buffer_id in range(self.max_device_loras):
                 if self.buffer_id_to_uid[buffer_id] == EMPTY_SLOT:
                     return buffer_id
 
             # 2. Memory pool is full, need to evict using policy
             candidates = set()
 
-            for buffer_id in range(self.max_loras_per_batch):
+            for buffer_id in range(self.max_device_loras):
                 uid = self.buffer_id_to_uid[buffer_id]
 
-                # Skip if this adapter is needed by current batch
                 if uid in cur_uids:
                     continue
 
@@ -817,7 +808,7 @@ class LoRAMemoryPool:
 
             if not candidates:
                 raise ValueError(
-                    "No available buffer slots found. Please ensure the number of active (pinned) loras is less than max_loras_per_batch."
+                    "No available buffer slots found. Please ensure the number of active (pinned) loras is less than --max-device-loras."
                 )
 
             # Prefer evicting LoRA adapters over the base model (None).
@@ -825,16 +816,12 @@ class LoRAMemoryPool:
             # and no other adapters can be evicted.
             non_none_candidates = candidates - {None}
             if non_none_candidates:
-                # Prioritize evicting actual LoRA adapters
                 candidates_to_use = non_none_candidates
             else:
-                # Only None is available for eviction (batch is all LoRA requests)
                 candidates_to_use = candidates
 
-            # Select victim using eviction policy
             victim_uid = self.eviction_policy.select_victim(candidates_to_use)
 
-            # Evict the selected victim
             victim_buffer_id = self.uid_to_buffer_id[victim_uid]
             self.uid_to_buffer_id.pop(victim_uid)
             self.eviction_policy.remove(victim_uid)
@@ -867,7 +854,11 @@ class LoRAMemoryPool:
         """Make an evicted slot safe for graph-captured base-model replay."""
         for buffers in (*self.A_buffer.values(), *self.B_buffer.values()):
             for tensor in buffers:
-                tensor[buffer_id].zero_()
+                if tensor is not None:
+                    tensor[buffer_id].zero_()
+        self._clear_embedding_slot(buffer_id)
+
+    def _clear_embedding_slot(self, buffer_id: int) -> None:
         for buffers in (
             self.embedding_A_buffer,
             self.embedding_B_buffer,
@@ -955,6 +946,14 @@ class LoRAMemoryPool:
             else:
                 logger.warning(msg)
 
+        if self.max_rank_spaced_layout:
+            # The kernels contract over the full max_lora_rank, so rank tails left
+            # by an evicted higher-rank adapter must not survive into this slot.
+            self._clear_buffer_slot_for_base(buffer_id)
+        else:
+            # Skipped embedding and lm_head weights leave no copy to clear their slot.
+            self._clear_embedding_slot(buffer_id)
+
         for layer_id in range(self.num_layer):
             layer = lora_adapter.layers[layer_id]
             layer_weights = layer.weights
@@ -982,6 +981,8 @@ class LoRAMemoryPool:
             }
 
             for name, weights in layer_weights.items():
+                if name in skipped_weight_names:
+                    continue
                 target_module = get_target_module_name(name, self.target_modules)
 
                 # Check if this is an MoE weight (has expert index in name)
@@ -1015,6 +1016,13 @@ class LoRAMemoryPool:
                     else:
                         temp_B_buffer[target_module] = weights
                         temp_B_cache_keys[target_module] = name
+                elif is_shared_expert and expert_match:
+                    # Without a shared-MoE destination, "shared_experts.<id>."
+                    # would match "experts.<id>." and overwrite routed weights.
+                    raise ValueError(
+                        f"Cannot load LoRA weight {name!r}: layer {layer_id} has no "
+                        "matching target for indexed shared-expert weights."
+                    )
                 elif expert_match:
                     # Per-expert MoE weight — 2D tensors, one per expert
                     target_module = target_module + "_moe"
@@ -1257,7 +1265,6 @@ class LoRAMemoryPool:
                                     ],
                                 )
                 else:
-                    buffer_view = target_buffer[buffer_id, : lora_rank * c, :]
                     if weights is not None:
                         assert isinstance(weights_cache_key, str)
                         weights = self._get_maybe_cached_weight_for_transfer(
@@ -1265,7 +1272,22 @@ class LoRAMemoryPool:
                             weights_cache_key,
                             weights,
                         )
-                    load_lora_weight_tensor(buffer_view, weights)
+                    if self.max_rank_spaced_layout:
+                        for ci in range(c):
+                            load_lora_weight_tensor(
+                                target_buffer[
+                                    buffer_id, ci * max_r : ci * max_r + lora_rank, :
+                                ],
+                                (
+                                    None
+                                    if weights is None
+                                    else weights[ci * lora_rank : (ci + 1) * lora_rank]
+                                ),
+                            )
+                    else:
+                        load_lora_weight_tensor(
+                            target_buffer[buffer_id, : lora_rank * c, :], weights
+                        )
 
             for name, weights in temp_B_buffer.items():
                 if name not in active_target_modules:
@@ -1385,7 +1407,10 @@ class LoRAMemoryPool:
             pinned_added_tokens_embeddings = lora_adapter.pinned_added_tokens_embeddings
             # Only when LoRA is applied to the embedding layer will it have the extra-token issue that needs to be resolved.
             # Load embeddings weights for extra tokens to buffer
-            if lora_adapter.added_tokens_embeddings:
+            if (
+                lora_adapter.added_tokens_embeddings
+                and lora_embed_tokens_module is not None
+            ):
                 for name, weights in lora_adapter.added_tokens_embeddings.items():
                     if "input_embeddings" in name:
                         buffer_view = self.new_embeddings_buffer["input_embeddings"][
@@ -1400,9 +1425,12 @@ class LoRAMemoryPool:
 
             # load vocab_emb and lm_head
             for name, weights in lora_adapter.embedding_layers.items():
+                if name in skipped_weight_names:
+                    continue
                 target_module = get_target_module_name(name, self.target_modules)
                 if (
                     target_module == "embed_tokens"
+                    and lora_embed_tokens_module is not None
                     and "embed_tokens" in name
                     and ("lora_embedding_A" in name or "lora_A" in name)
                 ):
@@ -1419,6 +1447,7 @@ class LoRAMemoryPool:
                     load_lora_weight_tensor(buffer_view, weights)
                 elif (
                     target_module == "embed_tokens"
+                    and lora_embed_tokens_module is not None
                     and "embed_tokens" in name
                     and ("lora_embedding_B" in name or "lora_B" in name)
                 ):
@@ -1443,7 +1472,6 @@ class LoRAMemoryPool:
                     and ("lora_embedding_A" in name or "lora_A" in name)
                 ):
                     buffer_view = self.lm_head_A_buffer[target_module][
-                        # buffer_id, :, :lora_rank
                         buffer_id,
                         :lora_rank,
                         :,
@@ -1503,22 +1531,6 @@ class LoRAMemoryPool:
                         f"Failed to load lm_head LoRA weight: {name}, this is only expected to happen on non-last PP stages."
                     )
                     continue
-        else:
-            # Zero out embedding/lm_head buffers for adapters without embedding LoRA
-            # to avoid using garbage values from uninitialized memory
-            for k in self.embedding_A_buffer.keys():
-                self.embedding_A_buffer[k][buffer_id].zero_()
-            for k in self.embedding_B_buffer.keys():
-                self.embedding_B_buffer[k][buffer_id].zero_()
-            for k in self.lm_head_A_buffer.keys():
-                self.lm_head_A_buffer[k][buffer_id].zero_()
-            for k in self.lm_head_B_buffer.keys():
-                self.lm_head_B_buffer[k][buffer_id].zero_()
-            if (
-                self.lora_added_tokens_size > 0
-                and "input_embeddings" in self.new_embeddings_buffer
-            ):
-                self.new_embeddings_buffer["input_embeddings"][buffer_id].zero_()
 
     def get_embedding_tensor(
         self, target_module: str, lora_type: LoRAType
@@ -1539,7 +1551,7 @@ class LoRAMemoryPool:
                 self.lora_added_tokens_size is not None
                 and self.lora_added_tokens_size > 0
             ):
-                return self.new_embeddings_buffer["input_embeddings"]
+                return self.new_embeddings_buffer.get("input_embeddings")
             return None
         elif target_module == "embed_tokens":
             if lora_type == LoRAType.LORA_A:
@@ -1560,9 +1572,6 @@ class LoRAMemoryPool:
     ) -> torch.Tensor:
         """
         Get LoRA tensor buffer (automatically handles both 3D and 4D tensors).
-
-        if lora_type == LoRAType.LORA_A:
-            return self.A_buffer[target_module][layer_id]
 
         Args:
             target_module: Target module name (e.g., 'gate_up_proj' or 'gate_up_proj_moe' for MoE)

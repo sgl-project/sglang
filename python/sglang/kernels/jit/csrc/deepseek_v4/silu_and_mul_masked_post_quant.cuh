@@ -1,6 +1,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/activation.cuh>
 #include <sgl_kernel/math.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/tile.cuh>
@@ -49,8 +50,8 @@ SGL_DEVICE fp32x2_t silu_and_mul(DType2 gate, DType2 up, float limit) {
   }
   const auto [g0, g1] = cast<fp32x2_t>(gate);
   const auto [u0, u1] = cast<fp32x2_t>(up);
-  const auto silu0 = g0 / (1.0f + __expf(-g0));
-  const auto silu1 = g1 / (1.0f + __expf(-g1));
+  const auto silu0 = activation::silu(g0);
+  const auto silu1 = activation::silu(g1);
   const float val0 = silu0 * u0;
   const float val1 = silu1 * u1;
   if constexpr (kPrecise) {  // I don't know if we should enable this?
@@ -289,7 +290,7 @@ struct SiluAndMulMaskedPostQuantKernel {
     auto D = SymbolicSize{"hidden_dim x 2"};
     auto N = SymbolicSize{"hidden_dim"};
     auto G = SymbolicSize{"num_groups"};
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
 
     TensorMatcher({E, T, D})  // input
         .with_dtype<bf16_t>()
@@ -382,7 +383,7 @@ struct SiluAndMulClampKernel {
     auto M = SymbolicSize{"num_tokens"};
     auto D = SymbolicSize{"gate_up_dim"};  // 2 * out_dim
     auto H = SymbolicSize{"out_dim"};
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
 
     TensorMatcher({M, D})  // input  (gate || up)
         .with_dtype<DType>()
@@ -423,6 +424,8 @@ struct SiluMulQuantContigParams {
   int64_t hidden_dim;
   uint32_t num_tokens;
   uint32_t scale_row_stride_int32;  // only used when kTransposed=true
+  uint32_t scale_stride_m;
+  uint32_t scale_stride_g;
 };
 
 template <
@@ -467,7 +470,7 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
       const auto base = reinterpret_cast<uint8_t*>(params.output_scale);
       return base + (work_id / 4u) * (params.scale_row_stride_int32 * 4u) + token_id * 4u + (work_id % 4u);
     } else {
-      return params.output_scale + token_id * num_groups + work_id;
+      return params.output_scale + token_id * params.scale_stride_m + work_id * params.scale_stride_g;
     }
   }();
 
@@ -512,14 +515,10 @@ __global__ __launch_bounds__(1024, 2) void  // maximize occupancy
   OutputVec out_vec;
 #pragma unroll
   for (uint32_t i = 0; i < 4; ++i) {
-    float scaled_val0 = results[2 * i + 0] * inv_scale;
-    float scaled_val1 = results[2 * i + 1] * inv_scale;
-    if constexpr (kRoundToBF16) {
-      // Padded expert slots can be uninitialized during graph capture.
-      scaled_val0 = fminf(scaled_val0, math::FP8_E4M3_MAX);
-      scaled_val1 = fminf(scaled_val1, math::FP8_E4M3_MAX);
-    }
-    out_vec[i] = pack_fp8(scaled_val0, scaled_val1);
+    const float scaled_val0 = results[2 * i + 0] * inv_scale;
+    const float scaled_val1 = results[2 * i + 1] * inv_scale;
+    // The BF16 reference quantizer preserves NaNs, including SiLU(-inf).
+    out_vec[i] = pack_fp8<kRoundToBF16>(scaled_val0, scaled_val1);
   }
 
   PDLTriggerSecondary<kUsePDL>();
@@ -575,7 +574,7 @@ struct SiluAndMulContigPostQuantKernel {
     auto D = SymbolicSize{"hidden_dim x 2"};
     auto N = SymbolicSize{"hidden_dim"};
     auto G = SymbolicSize{"num_groups"};
-    device.set_options<kDLCUDA>();
+    device.set_options<kDLGPU>();
 
     TensorMatcher({M, D})  // input (gate/up, natural or gran=8 interleaved on last dim)
         .with_dtype<bf16_t>()
@@ -590,14 +589,25 @@ struct SiluAndMulContigPostQuantKernel {
     RuntimeCheck(D.unwrap() == 2 * hidden_dim, "invalid dimension");
     RuntimeCheck(hidden_dim % kGroupSize == 0);
     const auto num_groups = static_cast<uint32_t>(hidden_dim / kGroupSize);
+    RuntimeCheck(hidden_dim > 0, "hidden_dim must be positive");
 
     uint32_t scale_row_stride_int32 = 0;
+    uint32_t scale_stride_m = num_groups;
+    uint32_t scale_stride_g = 1;
     if (!transposed) {
       G.set_value(num_groups);
-      TensorMatcher({M, G})  // (M, G) fp32 natural row-major
+      auto SM = SymbolicSize{"scale stride M"};
+      auto SG = SymbolicSize{"scale stride G"};
+      TensorMatcher({M, G})  // FP32 row-major or TMA-aligned column-major
+          .with_strides({SM, SG})
           .with_dtype<fp32_t>()
           .with_device(device)
           .verify(output_scale);
+      RuntimeCheck(
+          output_scale.is_contiguous() || (SM.unwrap() == 1 && SG.unwrap() >= M.unwrap()),
+          "invalid FP32 scale strides");
+      scale_stride_m = static_cast<uint32_t>(SM.unwrap());
+      scale_stride_g = static_cast<uint32_t>(SG.unwrap());
     } else {
       RuntimeCheck(kScaleUE8M0, "transposed layout only supports scale_ue8m0=true");
       RuntimeCheck(num_groups % 4 == 0, "transposed layout requires num_groups % 4 == 0");
@@ -622,12 +632,15 @@ struct SiluAndMulContigPostQuantKernel {
         .hidden_dim = hidden_dim,
         .num_tokens = num_tokens,
         .scale_row_stride_int32 = scale_row_stride_int32,
+        .scale_stride_m = scale_stride_m,
+        .scale_stride_g = scale_stride_g,
     };
 
     const auto threads_per_row = hidden_dim / 8;
     RuntimeCheck(threads_per_row % device::kWarpThreads == 0);
     const auto num_threads = threads_per_row * kRowsPerCTA;
     RuntimeCheck(num_threads <= 1024);
+    if (num_tokens == 0) return;
     const auto kernel = transposed ? kernel_transposed : kernel_normal;
     LaunchKernel(host::div_ceil(num_tokens, kRowsPerCTA), num_threads, device.unwrap())  //
         .enable_pdl(kUsePDL)(kernel, params);

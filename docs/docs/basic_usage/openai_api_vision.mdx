@@ -9,6 +9,8 @@ This tutorial covers the vision APIs for vision language models.
 
 SGLang supports various vision language models such as Llama 3.2, LLaVA-OneVision, Qwen2.5-VL, Gemma3 and [more](../supported-models/multimodal_language_models).
 
+Media URLs in a request may not resolve to private, loopback, or link-local addresses; such a request is rejected with HTTP 400. To fetch media from an internal network, launch the server with `--allow-private-media-hosts`, or list the hosts in `--allowed-media-domains`. `--allowed-media-domains` also rejects every host it does not list, and turns off local files unless `--allowed-local-media-paths` is set. Otherwise, local file paths and `file://` URLs are accepted by default and can be turned off with `--no-allow-local-media-files`.
+
 As an alternative to the OpenAI API, you can also use the [SGLang offline engine](https://github.com/sgl-project/sglang/blob/main/examples/runtime/engine/offline_batch_inference_vlm.py).
 
 ## Launch A Server
