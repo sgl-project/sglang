@@ -4130,9 +4130,12 @@ class TestPrefillOnlyDisableKvCache(unittest.TestCase):
 class TestIndexerTopkCaptureCompat(CustomTestCase):
     """Layouts whose indexer top-k capture would return wrong rows are refused."""
 
+    _indexer = SimpleNamespace(num_indexer_layers=2, index_topk=4)
+
     @staticmethod
     def _cfg(**overrides):
         cfg = dict(
+            device="cuda",
             pp_size=1,
             attn_cp_size=1,
             enable_two_batch_overlap=False,
@@ -4147,7 +4150,7 @@ class TestIndexerTopkCaptureCompat(CustomTestCase):
         return SimpleNamespace(**cfg)
 
     def test_single_rank_capture_layout_is_accepted(self):
-        check_indexer_topk_capture_compat(self._cfg())
+        check_indexer_topk_capture_compat(self._cfg(), self._indexer)
 
     def test_layouts_with_incomplete_capture_are_rejected(self):
         layouts = (
@@ -4167,7 +4170,9 @@ class TestIndexerTopkCaptureCompat(CustomTestCase):
         for overrides, layout in layouts:
             with self.subTest(layout=layout):
                 with self.assertRaisesRegex(ValueError, layout):
-                    check_indexer_topk_capture_compat(self._cfg(**overrides))
+                    check_indexer_topk_capture_compat(
+                        self._cfg(**overrides), self._indexer
+                    )
 
 
 class TestPipelineParallelCompat(CustomTestCase):

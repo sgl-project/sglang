@@ -390,8 +390,12 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
     )
 
 
-def check_indexer_topk_capture_compat(cfg: Any) -> None:
+def check_indexer_topk_capture_compat(cfg: Any, hf_text_config: Any) -> None:
     """Refuse the layouts where indexer top-k capture would return wrong rows."""
+    from sglang.srt.configs.model_config import get_indexer_capture_shape
+
+    if get_indexer_capture_shape(hf_text_config, cfg.device) is None:
+        return
     unsupported = [
         f"{layout} ({reason})"
         for layout, on, reason in (
@@ -505,8 +509,13 @@ def check_server_args(server_args: Any):
 
     if cfg.pp_size > 1:
         check_pipeline_parallel_compat(cfg)
-    if cfg.enable_return_indexer_topk:
-        check_indexer_topk_capture_compat(cfg)
+    if cfg.enable_return_indexer_topk and cfg.model_path.lower() not in (
+        "none",
+        "dummy",
+    ):
+        check_indexer_topk_capture_compat(
+            cfg, model_config_of(server_args).hf_text_config
+        )
 
     if cfg.checkpoint_prepare_on_startup:
         assert cfg.enable_memory_saver, (

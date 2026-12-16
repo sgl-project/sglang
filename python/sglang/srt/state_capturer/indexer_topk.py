@@ -8,7 +8,7 @@ import torch
 from sglang.srt.configs.model_config import (
     ModelConfig,
     get_dsa_index_kpool,
-    get_num_indexer_layers,
+    get_indexer_capture_shape,
 )
 from sglang.srt.runtime_context import (
     get_exec,
@@ -103,26 +103,14 @@ def create_indexer_capturer(
 
     if not get_exec().features.enable_return_indexer_topk:
         return None
-    # Producer wiring is CUDA/NPU-only; other backends
-    # would create a capturer but never feed it.
-    if device not in ("cuda", "npu"):
-        logger.warning(
-            "indexer-topk capture is not wired for %s backend. Disabling capturer.",
-            device,
-        )
-        return None
-
     hf_text_config = model_config.hf_text_config
-    num_indexer_layers = get_num_indexer_layers(hf_text_config)
-    index_topk = getattr(hf_text_config, "index_topk", 0)
-    if num_indexer_layers <= 0:
-        logger.warning("No indexer layers found, IndexerTopkCapturer disabled")
-        return None
-    if index_topk <= 0:
+    shape = get_indexer_capture_shape(hf_text_config, device)
+    if shape is None:
         logger.warning(
-            "Invalid index_topk=%s, IndexerTopkCapturer disabled", index_topk
+            "No active indexer for this model on %s. Disabling capturer.", device
         )
         return None
+    num_indexer_layers, index_topk = shape
     if get_dsa_index_kpool(hf_text_config) > 1:
         raise ValueError(
             "--enable-return-indexer-topk is not supported with DSA IndexerKPool "
