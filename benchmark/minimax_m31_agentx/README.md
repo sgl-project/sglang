@@ -14,7 +14,7 @@ export SGLANG_TIMEOUT_KEEP_ALIVE=1800
 common=(
     --model-path "$MODEL" --served-model-name MiniMaxAI/MiniMax-M3.1-Flash
     --host 127.0.0.1 --port 30000 --trust-remote-code
-    --tensor-parallel-size 4 --mem-fraction-static 0.8
+    --tensor-parallel-size 4
     --reasoning-parser minimax-m3 --tool-call-parser minimax-m3
     --speculative-algorithm DSPARK --speculative-use-block-verification
     --chunked-prefill-size 32768 --cuda-graph-backend-prefill breakable
@@ -24,32 +24,39 @@ common=(
 
 ### One active session
 
-The low-batch path requires the optional `sgl_amd_mono` plugin with MiniMax M3.1 support. The packed head and index scorer require the `amd_kernels` APIs for `bf16_n50016_k6144` and `indexer_nvfp4_d128_p128_top16`. Check that the installed versions provide those modules before enabling them. For a reference run, leave the four optional SGLang settings below unset.
+Use a separate environment with FlyDSL and the MiniMax plugin from [sgl-amd-mono #140](https://github.com/sgl-project/sgl-amd-mono/pull/140). The setup below pins the experimental plugin revision. The packed projection also needs `amd_kernels.gemm.bf16_n50016_k6144`. Verify that the ROCm development library directory containing `libamdhip64.so` is on the linker's search path when the plugin builds its extensions.
 
 ```bash
+python -m pip install --no-deps \
+    'sgl-amd-mono @ git+https://github.com/sgl-project/sgl-amd-mono.git@2a9f8a8bffd154dc6e9e3c37f65cc73849449585'
+python -c 'import sgl_amd_mono.minimax_m31, amd_kernels.gemm.bf16_n50016_k6144'
 export SGLANG_MINIMAX_M3_AMD_LM_HEAD=1
-export SGLANG_MINIMAX_M3_AMD_FP8_INDEX=1
 export SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX=1
 export SGLANG_RENDERED_PROMPT_CACHE_TOKENS=1048576
+export TORCH_BLAS_PREFER_HIPBLASLT=0
 export RAYON_NUM_THREADS=8
 python -m sglang.launch_server "${common[@]}" \
-    --speculative-dspark-block-size 7 --enable-amd-monokernel \
+    --mem-fraction-static 0.8 --speculative-dspark-block-size 7 --enable-amd-monokernel \
     --cuda-graph-max-bs-decode 2 --max-running-requests 2 \
     --language-model-only --tokenizer-worker-num 1 --cuda-graph-max-bs-prefill 2048
 ```
 
+Check the startup log for the M3.1 attention front, verify indexer, sparse attention, DSpark draft and sampled Markov block. The SGLang backend keeps linear verify lengths on the device when every active backend supports that. Leave the plugin's experimental GPU length switch unset. For a comparison against standard SGLang, start a fresh process without the optional settings or `--enable-amd-monokernel`.
+
+* The BLAS setting changes PyTorch's preference for matrix multiplies. Check for failed hipBLASLt calls and retries on ragged prompt batches.
 * The packed BF16 head costs about 586 MiB extra per rank. Both the target and draft use it when their shapes and implementations match.
-* FP8 query and index-key rounding can change which pages enter attention. The main attention still reads packed NVFP4 KV. Compare answers on long inputs before adopting this mode.
+* For a separate experiment with the standard SGLang indexer, `SGLANG_MINIMAX_M3_AMD_FP8_INDEX=1` uses `amd_kernels.indexer.indexer_nvfp4_d128_p128_top16`. The plugin handles its own index selection on covered layers. FP8 query and index-key rounding can change which pages enter attention. The main attention still reads packed NVFP4 KV. Compare answers on long inputs before adopting this mode.
 * The split softmax changes reduction order. The small-batch fast paths leave unsupported shapes on standard kernels.
 * The rendering cache retains plaintext prompt segments and token IDs across requests within a tokenizer. Its token budget applies per tokenizer and does not bound Python object overhead. Leave the setting at zero for workloads that require prompt isolation or immediate erasure.
 
 ### 96 active sessions
 
-Use a fresh process for this configuration. A 240 GB HiCache budget **per TP rank** requires a host with sufficient free RAM and GPU-addressable host memory. Check the server log for the actual device and host token capacities. The test host has 2 TiB of system memory.
+Use a fresh process for this configuration. A 240 GB HiCache budget **per TP rank** requires a host with sufficient free RAM and GPU-addressable host memory. Check the server log for the actual device and host token capacities. The test host has 2 TiB of system memory. The 0.89 static fraction below leaves little headroom on a busy server. Start at 0.8 if memory is tight. Limiting prefill graph capture to 2,048 tokens releases memory for additional device KV pages.
 
 ```bash
 export HSA_USERPTR_FOR_PAGED_MEM=0
 python -m sglang.launch_server "${common[@]}" \
+    --mem-fraction-static 0.89 --cuda-graph-max-bs-prefill 2048 \
     --speculative-dspark-block-size 3 --speculative-draft-kv-cache-dtype fp8_e4m3 \
     --cuda-graph-max-bs-decode 192 --max-running-requests 192 \
     --tokenizer-worker-num 8 --enable-hierarchical-cache \
