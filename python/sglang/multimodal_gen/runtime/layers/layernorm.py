@@ -111,9 +111,7 @@ if _is_xpu:
         fused_scale_residual_norm_scale_shift_sycl,
     )
 
-# Triton autotuning queries the current device on import. NPU workers must
-# register their custom operators and bind the local rank before that happens.
-if not _is_cpu and not _is_npu:
+if not _is_cpu:
     from sglang.kernels.ops.diffusion import norm_infer, rms_norm_fn
 
 _QK_NORM_ROPE_DICT: dict[tuple[int, bool], RotaryEmbedding] = {}

@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from vllm-ascend: https://github.com/vllm-project/vllm-ascend/blob/main/vllm_ascend/platform.py
 
-import os
-import sys
 from functools import lru_cache
-from importlib.util import find_spec
-from pathlib import Path
 from typing import Any
 
 import torch
@@ -19,35 +15,6 @@ from sglang.multimodal_gen.runtime.platforms.interface import (
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
-
-
-def _mindiesd_opp_paths() -> list[str]:
-    if torch.npu.is_initialized() or "mindiesd" in sys.modules:
-        return []
-
-    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-
-    try:
-        args = get_global_server_args()
-    except ValueError:
-        return []
-
-    backends = set(args.component_attention_backends.values())
-    backends.add((args.attention_backend or "").lower())
-    for roles in args.component_attention_backend_roles.values():
-        backends.update(roles.values())
-    precision = (args.attention_backend_config or {}).get("precision")
-    quantized_fa = "fa" in backends and precision not in (None, "bf16")
-    if not quantized_fa and "ascend_sparse_attn" not in backends:
-        return []
-
-    # Each CANN vendor root contains op_impl. Locate it without importing
-    # mindiesd, which can initialize the default NPU before rank binding.
-    spec = find_spec("mindiesd")
-    if spec is None or not spec.submodule_search_locations:
-        return []  # Leave missing SDK diagnostics to the selected backend.
-    root = Path(spec.submodule_search_locations[0]).resolve()
-    return sorted(str(p.parent) for p in root.rglob("op_impl") if p.is_dir())
 
 
 class NPUPlatformBase(Platform):
@@ -67,23 +34,6 @@ class NPUPlatformBase(Platform):
     @classmethod
     def get_local_torch_device(cls) -> torch.device:
         return torch.device(f"npu:{envs.LOCAL_RANK}")
-
-    @classmethod
-    def set_device(cls, device: torch.device) -> None:
-        # CANN 9.2 can cache the vendor list on the first set_device.
-        # MindIE-SD will add its own paths permanently when imported.
-        paths = _mindiesd_opp_paths()
-        if not paths:
-            return super().set_device(device)
-
-        import sgl_kernel_npu  # noqa: F401 - registers its bundled operators
-
-        from sglang.srt.utils.common import temp_set_env
-
-        existing = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
-        opp_path = os.pathsep.join(dict.fromkeys(paths + [p for p in existing if p]))
-        with temp_set_env(ASCEND_CUSTOM_OPP_PATH=opp_path):
-            super().set_device(device)
 
     @classmethod
     def get_device_name(cls, device_id: int = 0) -> str:

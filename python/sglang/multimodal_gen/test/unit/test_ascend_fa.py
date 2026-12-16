@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests for Ascend FA dispatch and the MindIE-SD adapter."""
 
-import os
 import sys
 from contextlib import ExitStack
 from types import ModuleType, SimpleNamespace
@@ -387,56 +386,57 @@ def test_capabilities_and_lse(adapter):
 
 
 @pytest.mark.parametrize(
-    "backend,precision,needs_sdk",
+    "overrides,precision,needs_sdk",
     [
-        ("fa", "fp8", True),
-        ("FA", "mxfp8", True),
-        ("fa", "mxfp4", True),
-        ("ascend_sparse_attn", "bf16", True),
-        ("fa", None, False),
-        ("fa", "bf16", False),
-        ("torch_sdpa", "fp8", False),
+        ({"attention_backend": "fa"}, "fp8", True),
+        ({"component_attention_backends": {"transformer": "fa"}}, "mxfp4", True),
+        (
+            {"component_attention_backend_roles": {"transformer": {"self": "fa"}}},
+            "mxfp8",
+            True,
+        ),
+        ({"attention_backend": "ascend_sparse_attn"}, None, True),
+        ({"attention_backend": "fa"}, "bf16", False),
+        ({"attention_backend": "fa"}, None, False),
+        ({"attention_backend": "torch_sdpa"}, "fp8", False),
     ],
 )
-def test_mindiesd_paths_at_device_init(
-    monkeypatch, tmp_path, backend, precision, needs_sdk
-):
-    from sglang.multimodal_gen.runtime import server_args
+def test_mindiesd_before_worker_import(monkeypatch, overrides, precision, needs_sdk):
+    """CANN can freeze the operator list as soon as gpu_worker is imported."""
+    from sglang.multimodal_gen.runtime import managers, platforms
+    from sglang.multimodal_gen.runtime.managers import worker_bootstrap
+    from sglang.multimodal_gen.runtime.platforms import plugins
+    from sglang.multimodal_gen.runtime.utils import process
 
     args = SimpleNamespace(
-        attention_backend=backend,
-        attention_backend_config={"precision": precision} if precision else {},
+        attention_backend=None,
+        attention_backend_config={"precision": precision},
         component_attention_backends={},
         component_attention_backend_roles={},
     )
-    monkeypatch.setattr(server_args, "get_global_server_args", lambda: args)
-    sdk = tmp_path / "mindiesd"
-    vendors = [sdk / "extensions" / "custom", sdk / "ops" / "vendors" / "aie_ascendc"]
-    for vendor in vendors:
-        (vendor / "op_impl").mkdir(parents=True)
-    (sdk / "__init__.py").write_text("raise AssertionError('import before set_device')")
-    monkeypatch.syspath_prepend(str(tmp_path))
-    monkeypatch.delitem(sys.modules, "mindiesd", raising=False)
-    monkeypatch.setitem(sys.modules, "sgl_kernel_npu", ModuleType("sgl_kernel_npu"))
-    previous = os.pathsep.join([str(vendors[1]), "/sgl_kernel_npu", "/other"])
-    monkeypatch.setenv("ASCEND_CUSTOM_OPP_PATH", previous)
-
-    # CANN 9.2 can cache this path on the first set_device call.
-    snapshots = []
-
-    def set_device(device):
-        snapshots.append(os.environ["ASCEND_CUSTOM_OPP_PATH"])
-
-    module = SimpleNamespace(
-        set_device=set_device, is_initialized=lambda: bool(snapshots)
+    vars(args).update(overrides)
+    spec = worker_bootstrap.SchedulerProcessSpec(
+        local_rank=1,
+        rank=1,
+        server_args=Mock(materialize=lambda: args),
+        pipe_writer=None,
     )
-    monkeypatch.setattr(torch, "npu", module, raising=False)
-    monkeypatch.setattr(torch, "get_device_module", lambda device: module)
-    NPUPlatformBase.set_device(torch.device("cpu"))
-    NPUPlatformBase.set_device(torch.device("cpu"))
-    expected = os.pathsep.join([str(vendors[0]), previous]) if needs_sdk else previous
-    assert snapshots == [expected, previous]
-    assert os.environ["ASCEND_CUSTOM_OPP_PATH"] == previous
+    monkeypatch.setitem(vars(platforms), "current_platform", Mock(is_npu=lambda: True))
+    monkeypatch.setattr(platforms, "initialize_current_platform", lambda: None)
+    monkeypatch.setattr(plugins, "load_plugins", lambda: None)
+    monkeypatch.setattr(plugins, "apply_plugin_hooks", lambda: None)
+    monkeypatch.setattr(process, "kill_itself_when_parent_died", lambda: None)
+    monkeypatch.setattr(process, "hold_nvml", lambda: None)
+    monkeypatch.setattr(process, "use_thread_lock_for_tqdm", lambda: None)
+
+    # Stop at the first of these two imports without loading either dependency.
+    worker = f"{managers.__name__}.gpu_worker"
+    monkeypatch.delattr(managers, "gpu_worker", raising=False)
+    monkeypatch.setitem(sys.modules, worker, None)
+    monkeypatch.setitem(sys.modules, "mindiesd", None)
+    with pytest.raises(ModuleNotFoundError) as exc:
+        worker_bootstrap.bootstrap_scheduler_process(spec)
+    assert exc.value.name == ("mindiesd" if needs_sdk else worker)
 
 
 @pytest.mark.parametrize("missing", [True, False])
