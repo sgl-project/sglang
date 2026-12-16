@@ -1118,6 +1118,9 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
                 local_count, dim=0
             ).reshape(group.world_size, *local_count.shape)
         else:
+            if output_mode == "object":
+                # dump_record resets the backing buffer before returning to EPLB.
+                logical_count_of_buffered_step = logical_count_of_buffered_step.clone()
             torch.distributed.all_reduce(
                 logical_count_of_buffered_step,
                 op=torch.distributed.ReduceOp.SUM,

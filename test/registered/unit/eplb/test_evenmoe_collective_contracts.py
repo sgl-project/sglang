@@ -276,48 +276,44 @@ def test_initial_placement_treats_every_rank_as_healthy_before_elastic_state():
 # ---------------------------------------------------------------------------
 
 
-def test_recorded_counts_survive_a_slot_changing_occupant():
-    """Physical slot 1 holds logical 0, then (after a per-layer refresh) logical 1.
-    Its 7 earlier routes belong to logical 0 even after the refresh."""
+@pytest.mark.parametrize("buffer_size", [2, -1])
+def test_recorded_counts_survive_a_slot_changing_occupant(buffer_size):
     from sglang.srt.eplb import expert_distribution as ed
 
     p2l = torch.tensor([[0, 0, 1, 1]])
-    accumulator = object.__new__(ed._StatAccumulator)
-    accumulator._expert_location_metadata = SimpleNamespace(
-        num_layers=1, num_logical_experts=2, physical_to_logical_map=p2l
+    metadata = SimpleNamespace(
+        num_layers=1,
+        num_physical_experts=4,
+        num_logical_experts=2,
+        physical_to_logical_map=p2l,
     )
-    accumulator._logical_count_of_buffered_step = ed._Buffer.init_new(
-        (1, 2), -1, torch.int32, torch.device("cpu")
-    )
-    accumulator._first_dump = False
-    accumulator._rank = 0
-    accumulator._communication_group = None
-    accumulator._get_global_average_utilization_rate = lambda: None
-
-    def record(physical_count):
-        with patch.object(ed._UtilizationRateAccumulatorMixin, "append"):
-            accumulator.append(
-                0,
-                "primary",
-                {
-                    "global_physical_count": torch.tensor(
-                        [physical_count], dtype=torch.int32
-                    )
-                },
-                {},
-            )
-
-    record([0, 7, 0, 0])
-    # The refresh commits in place, as ExpertLocationMetadata.update does.
-    p2l.copy_(torch.tensor([[0, 1, 1, 1]]))
-    record([0, 5, 0, 0])
-
     with (
-        patch.object(ed, "_keeps_per_source_rank_statistics", return_value=False),
+        get_context().override_server_args(
+            device="cpu",
+            expert_distribution_recorder_mode="stat",
+            expert_distribution_recorder_buffer_size=buffer_size,
+            expert_balancedness_report_mode="off",
+        ),
+        patch.object(ed, "get_device", return_value="cpu"),
+        patch.object(torch.get_device_module(), "empty_cache", create=True),
         patch("torch.distributed.all_reduce"),
     ):
-        output = accumulator.dump("object")
-    assert output["logical_count"].sum(dim=0).tolist() == [[7, 5]]
+        recorder = ed._ExpertDistributionRecorderReal(metadata, rank=0)
+        recorder.start_record()
+
+        def record(step, count):
+            with recorder.with_forward_pass(step, None), recorder.with_current_layer(0):
+                recorder.on_select_experts(torch.ones((count, 1), dtype=torch.int32))
+
+        record(0, 7)
+        p2l[0, 1] = 1  # Slot 1 changes from logical expert 0 to expert 1.
+        record(1, 5)
+        first = recorder.dump_record("object")["logical_count"]
+        record(2, 3)
+        second = recorder.dump_record("object")["logical_count"]
+
+    assert first.sum(dim=0).tolist() == [[7, 5]]
+    assert second.sum(dim=0).tolist() == [[0, 3]]
 
 
 if __name__ == "__main__":
