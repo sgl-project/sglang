@@ -156,6 +156,7 @@ class TestGraphRoutingContext(CustomTestCase):
         runner.device = device
         runner.attn_backend = _attention_backend()
         runner.hisparse_coordinator = None
+        runner.hisparse_hicache_buffer = None
         runner.device_timer = None
         runner.is_draft_worker = False
         runner.spec_algorithm = SpeculativeAlgorithm.NONE
