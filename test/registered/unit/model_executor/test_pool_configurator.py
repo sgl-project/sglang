@@ -582,6 +582,8 @@ class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
         draft_full_layers=0,
         draft_model_config=None,
     ):
+        import torch
+
         mr = _make_model_runner(
             self,
             is_hybrid_swa=True,
@@ -648,6 +650,8 @@ class TestKVCacheDtypeSkipLayersSizing(CustomTestCase):
     def test_draft_rows_priced_at_the_draft_kv_dtype(self):
         """--speculative-draft-kv-cache-dtype sizes the draft's full and
         sliding-window rows, with the flag set or not."""
+        import torch
+
         for skip_layers, swa_element_size in ((None, 1), (["sliding_window"], 2)):
             with self.subTest(skip_layers=skip_layers):
                 with patch(
