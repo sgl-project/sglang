@@ -77,7 +77,19 @@ FP8_DTYPE = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
 IndexerQuery: TypeAlias = Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]
 
 
-_arange_cache = {}
+# Grown by doubling and never freed: a CUDA/HIP graph captured against an older
+# buffer still reads it on replay. All buffers together stay under 4x the longest n.
+_arange_buffers: Dict[Tuple[torch.device, torch.dtype], List[torch.Tensor]] = {}
+
+
+def _cached_arange(
+    n: int, device: torch.device, dtype: torch.dtype = torch.int64
+) -> torch.Tensor:
+    buffers = _arange_buffers.setdefault((device, dtype), [])
+    if not buffers or buffers[-1].numel() < n:
+        size = 1 << max(n - 1, 0).bit_length()
+        buffers.append(torch.arange(size, device=device, dtype=dtype))
+    return buffers[-1][:n]
 
 
 def fp8_paged_mqa_logits_torch(
@@ -130,11 +142,7 @@ def fp8_paged_mqa_logits_torch(
     scores = scores * kv_scales
 
     padded_seq_len = max_num_pages * block_size
-    cache = _arange_cache
-    arange_key = f"arange_{padded_seq_len}_{scores.device}"
-    if arange_key not in cache:
-        cache[arange_key] = torch.arange(padded_seq_len, device=scores.device)
-    positions = cache[arange_key].unsqueeze(0)
+    positions = _cached_arange(padded_seq_len, scores.device).unsqueeze(0)
     valid_mask = positions < seq_lens.unsqueeze(1)
     scores = scores.masked_fill(~valid_mask, 0.0)
 
@@ -292,18 +300,9 @@ def _topk_transform_vectorized(
     page_bits = (page_size - 1).bit_length() if page_size > 1 else 0
     page_mask = page_size - 1
 
-    cache = _arange_cache
-    key_seq = f"arange_{max_seq_len}_{device}"
-    key_topk = f"arange_{TOPK}_{device}"
-    key_bs = f"arange_{batch_size}_{device}"
-    if key_seq not in cache:
-        cache[key_seq] = torch.arange(max_seq_len, device=device)
-    if key_topk not in cache:
-        cache[key_topk] = torch.arange(TOPK, device=device, dtype=torch.int32)
-    if key_bs not in cache:
-        cache[key_bs] = torch.arange(batch_size, device=device)
+    topk_positions = _cached_arange(TOPK, device, torch.int32)
 
-    positions = cache[key_seq].unsqueeze(0).expand(batch_size, -1)
+    positions = _cached_arange(max_seq_len, device).unsqueeze(0).expand(batch_size, -1)
     valid_mask = positions < seq_lens.unsqueeze(1)
 
     masked_scores = scores.clone()
@@ -322,18 +321,18 @@ def _topk_transform_vectorized(
     if actual_k < TOPK:
         raw_indices = F.pad(raw_indices, (0, TOPK - actual_k), value=0)
 
-    batch_indices = cache[key_bs].unsqueeze(1).expand(-1, TOPK)
+    batch_indices = _cached_arange(batch_size, device).unsqueeze(1).expand(-1, TOPK)
     gathered_scores = scores[
         batch_indices.flatten(), raw_indices.clamp(min=0).flatten()
     ].view(batch_size, TOPK)
 
     valid_topk = gathered_scores != float("-inf")
     if actual_k < TOPK:
-        pad_mask = cache[key_topk].unsqueeze(0) >= actual_k
+        pad_mask = topk_positions.unsqueeze(0) >= actual_k
         valid_topk = valid_topk & ~pad_mask
 
     needs_sequential = seq_lens <= TOPK
-    sequential_indices = cache[key_topk].unsqueeze(0).expand(batch_size, -1)
+    sequential_indices = topk_positions.unsqueeze(0).expand(batch_size, -1)
     sequential_valid = sequential_indices < seq_lens.unsqueeze(1)
 
     seq_indices_or_neg1 = sequential_indices.clone()
@@ -433,7 +432,7 @@ def topk_transform_flashinfer_fused(
 
     flashinfer.top_k_page_table_transform(
         scores,
-        page_tables.contiguous(),
+        page_tables,
         seq_lens.contiguous(),
         out_page_indices.shape[1],
         deterministic=envs.SGLANG_DSA_TOPK_FLASHINFER_DETERMINISTIC.get(),
@@ -463,58 +462,6 @@ def topk_transform_paged_bf16(
         end=seq_lens.reshape(-1).to(torch.int32),
         output_idx=out_page_indices,
     )
-
-
-def topk_transform_paged_from_metadata(
-    logits: torch.Tensor,
-    metadata,
-    page_indices: torch.Tensor,
-    raw_indices: Optional[torch.Tensor] = None,
-    *,
-    rows: Optional[slice] = None,
-    topk_metadata: Optional[torch.Tensor] = None,
-) -> None:
-    """Pool slots into ``page_indices`` (``-1`` past the valid count) and, when given,
-    positions into ``raw_indices``; ``metadata`` is a ``PagedIndexerMetadata``."""
-    if rows is None:
-        seq_lens = metadata.compressed_seq_lens
-        page_table = metadata.page_table
-        out_page_indices = page_indices
-        out_raw_indices = raw_indices
-    else:
-        seq_lens = metadata.compressed_seq_lens[rows]
-        page_table = metadata.page_table[rows]
-        out_page_indices = page_indices[rows]
-        out_raw_indices = raw_indices[rows] if raw_indices is not None else None
-    if logits.dtype == torch.bfloat16:
-        assert out_raw_indices is None
-        topk_transform_paged_bf16(
-            logits,
-            seq_lens,
-            page_table,
-            out_page_indices,
-            metadata.compressed_page_size,
-        )
-        return
-    if metadata.use_topk_v2:
-        topk_transform_paged_v2(
-            logits,
-            seq_lens,
-            page_table,
-            out_page_indices,
-            metadata.compressed_page_size,
-            metadata.topk_metadata if topk_metadata is None else topk_metadata,
-            out_raw_indices,
-        )
-    else:
-        topk_transform_paged(
-            logits,
-            seq_lens,
-            page_table,
-            out_page_indices,
-            metadata.compressed_page_size,
-            out_raw_indices,
-        )
 
 
 class C4IndexerBackendMixin:

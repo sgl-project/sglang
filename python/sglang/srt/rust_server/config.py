@@ -181,6 +181,7 @@ def _build_server_args(
         enable_cache_report=get_serving().enable_cache_report,
         tokenizer_worker_num=get_serving().tokenizer_worker_num,
         detokenizer_worker_num=get_serving().detokenizer_worker_num,
+        tokenizer_backend=get_serving().tokenizer_backend,
         skip_tokenizer_init=get_serving().skip_tokenizer_init,
         skip_server_warmup=get_serving().skip_server_warmup,
         vlm_warmup_image_base64=vlm_warmup_image_base64,
@@ -239,6 +240,7 @@ def _build_server_args(
             else None
         ),
         allow_auto_truncate=get_serving().allow_auto_truncate,
+        external_encoder_handoff=envs.SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF.get(),
         enable_return_hidden_states=sa.enable_return_hidden_states,
         return_hidden_states_mode=sa.return_hidden_states_mode,
         # Not a `server_args` field: `TokenizerManager` derives it, and the
