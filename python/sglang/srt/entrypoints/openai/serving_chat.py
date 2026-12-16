@@ -1851,6 +1851,9 @@ class OpenAIServingChat(OpenAIServingBase):
             video_max_dynamic_patch=vid_max_dynamic_patch,
             max_dynamic_patch=request.max_dynamic_patch,
             use_audio_in_video=request.use_audio_in_video,
+            processor_kwargs=getattr(request, "processor_kwargs", None),
+            mm_process_config=getattr(request, "mm_process_config", None),
+            io_kwargs=getattr(request, "io_kwargs", None),
             return_prompt_token_ids=(
                 request.return_prompt_token_ids
                 or request.return_token_ids

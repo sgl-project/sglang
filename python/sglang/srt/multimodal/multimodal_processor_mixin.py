@@ -439,6 +439,7 @@ class MultimodalProcessorMixin:
         discard_alpha_channel: bool,
         video_decode_device: Optional[str] = None,
         gpu_image_decode: Optional[GPUImageDecodeMode] = None,
+        frame_count_limit: Optional[int] = None,
     ) -> List[Tuple[Modality, int, concurrent.futures.Future]]:
         """
         Simple version: For one modal data submit IO load task.
@@ -470,7 +471,7 @@ class MultimodalProcessorMixin:
                     self.__class__._load_single_item,
                     data,
                     modality,
-                    None,  # frame_count_limit: no consider for fast path
+                    frame_count_limit,
                     audio_sample_rate,
                     discard_alpha_channel,
                     **load_kwargs,
@@ -533,6 +534,7 @@ class MultimodalProcessorMixin:
         discard_alpha_channel: bool,
         video_decode_device: Optional[str] = None,
         gpu_image_decode: Optional[GPUImageDecodeMode] = None,
+        video_frame_count_limit: Optional[int] = None,
     ) -> Tuple[List[Any], List[Any], List[Any]]:
         futures: List[Tuple[Modality, int, concurrent.futures.Future]] = []
 
@@ -551,6 +553,9 @@ class MultimodalProcessorMixin:
                     discard_alpha_channel,
                     video_decode_device=video_decode_device,
                     gpu_image_decode=gpu_image_decode,
+                    frame_count_limit=(
+                        video_frame_count_limit if modality == Modality.VIDEO else None
+                    ),
                 )
             )
 

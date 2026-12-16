@@ -1752,7 +1752,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 obj.video_data = [obj.video_data]
             if obj.audio_data is not None and not isinstance(obj.audio_data, list):
                 obj.audio_data = [obj.audio_data]
-            with media_budget():
+            request_context = getattr(self.mm_processor, "request_context", None)
+            with (
+                media_budget(),
+                request_context(obj) if request_context is not None else nullcontext(),
+            ):
                 if contains_mm_input:
                     self._validate_mm_limits(obj)
                     # mm_content_hashes is a GenerateReqInput field; EmbeddingReqInput
