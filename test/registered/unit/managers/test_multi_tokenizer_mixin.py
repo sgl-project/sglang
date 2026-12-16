@@ -194,6 +194,34 @@ async def _cancel_loop_tasks():
 
 
 class TestMultiTokenizerMixin(CustomTestCase):
+    def test_router_processing_excludes_receive_wait(self):
+        async def route(histogram):
+            now = 0
+
+            async def receive(socket):
+                nonlocal now
+                now += 10
+                if now > 30:
+                    raise asyncio.CancelledError
+                return now
+
+            with (
+                patch.object(multi_tokenizer_mixin, "async_sock_recv", receive),
+                patch.object(multi_tokenizer_mixin, "perf_counter", lambda: now),
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                async for message in multi_tokenizer_mixin._router_messages(
+                    None, histogram
+                ):
+                    now += 1
+                    if message == 10:
+                        continue
+                    now += 1
+
+        observations = []
+        asyncio.run(route(SimpleNamespace(observe=observations.append)))
+        self.assertEqual(observations, [1, 2])
+
     def test_tokenizer_router_loop_failure_kills_the_server(self):
         """A failure in either router loop takes the whole server down; it must
         not leave a live server that no longer forwards requests or outputs."""
@@ -221,7 +249,9 @@ class TestMultiTokenizerMixin(CustomTestCase):
                     patch.multiple(
                         multi_tokenizer_mixin,
                         get_observability=MagicMock(
-                            return_value=SimpleNamespace(enable_trace=False)
+                            return_value=SimpleNamespace(
+                                enable_trace=False, enable_metrics=False
+                            )
                         ),
                         get_zmq_socket=lambda context, socket_type, endpoint, bind: (
                             endpoint

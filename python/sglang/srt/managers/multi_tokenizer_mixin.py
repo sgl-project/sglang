@@ -31,6 +31,7 @@ import traceback
 import zlib
 from functools import lru_cache
 from multiprocessing import shared_memory
+from time import perf_counter
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import msgspec
@@ -402,6 +403,29 @@ class MultiHttpWorkerDetokenizerMixin:
             self.soft_watchdog.feed()
 
 
+@lru_cache(maxsize=1)
+def _router_processing_seconds():
+    from prometheus_client import Histogram
+
+    return Histogram(
+        "sglang:tokenizer_router_processing_seconds",
+        "Time spent routing one IPC message after receipt, including sends.",
+        labelnames=["direction"],
+        buckets=[1e-6 * 2**i for i in range(21)],
+    )
+
+
+async def _router_messages(socket, histogram):
+    while True:
+        message = await async_sock_recv(socket)
+        if histogram is None:
+            yield message
+        else:
+            started = perf_counter()
+            yield message
+            histogram.observe(perf_counter() - started)
+
+
 class MultiTokenizerRouter:
     """A router between tokenizer managers and the scheduler/detokenizer manager.
 
@@ -409,6 +433,9 @@ class MultiTokenizerRouter:
     Backward: detokenizer manager → router → tokenizer managers.
     Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state.
     """
+
+    _forward_seconds = None
+    _backward_seconds = None
 
     def __init__(
         self,
@@ -422,6 +449,10 @@ class MultiTokenizerRouter:
                 get_observability().otlp_service_name,
                 trace_modules=get_observability().trace_modules,
             )
+        if get_observability().enable_metrics:
+            processing = _router_processing_seconds()
+            self._forward_seconds = processing.labels(direction="forward")
+            self._backward_seconds = processing.labels(direction="backward")
         self.server_args = server_args
         self.startup_time: Optional[Dict[str, Any]] = None
         context = zmq.asyncio.Context(3)
@@ -512,9 +543,9 @@ class MultiTokenizerRouter:
 
     async def router_worker_obj(self):
         """Forward path: workers → scheduler, with pause/continue broadcast."""
-        while True:
-            recv_obj = await async_sock_recv(self.receive_from_worker)
-
+        async for recv_obj in _router_messages(
+            self.receive_from_worker, self._forward_seconds
+        ):
             if isinstance(recv_obj, TokenizerWorkerRegistrationReq):
                 if recv_obj.worker_ipc_name not in self.all_worker_ipcs:
                     self.all_worker_ipcs.add(recv_obj.worker_ipc_name)
@@ -578,8 +609,9 @@ class MultiTokenizerRouter:
 
     async def handle_loop(self):
         """Backward path: detokenizer → route results to correct worker."""
-        while True:
-            recv_obj = await async_sock_recv(self.recv_from_detokenizer)
+        async for recv_obj in _router_messages(
+            self.recv_from_detokenizer, self._backward_seconds
+        ):
             await self._distribute_result_to_workers(recv_obj)
 
     async def _distribute_result_to_workers(self, recv_obj):
