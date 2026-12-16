@@ -34,6 +34,9 @@ _HEAD_GEMM_FOLD = os.environ.get("SGLANG_Q38_HEAD_GEMM_FOLD", "0") == "1"  # L42
 _l42_zero_gate = None
 # LLK2: fc_embedding / fc_hidden through the SM107 small-M routes (SGLANG_Q38_TP1_LOWM_ROUTES keys N=K=2560)
 _MTP_FC_ROUTE = os.environ.get("SGLANG_Q38_MTP_FC_ROUTE", "0") == "1"
+# LLK3 I1a (q38_ab key, read per call): norms + fc_embedding + fc_hidden + add as one CuTe DSL launch (T <= 4 rows)
+_I1A = os.environ.get("SGLANG_Q38_MTP_I1A", "0") == "1"
+_I1A_LOGGED: set = set()
 
 
 def _mtp_fc(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
@@ -135,6 +138,22 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
+        if _I1A and not _HEAD_GEMM_FOLD and not _L44_ELFOLD and self.hc_count == 4:
+            from sglang.kernels.ops.speculative import q38_mtp_input_fused as i1a
+
+            ws = (self.fc_embedding.weight, self.fc_hidden.weight)
+            if i1a.eligible(input_embeds, hidden_states) and all(
+                w.dtype == torch.bfloat16 and w.is_contiguous() and w.shape == (2560, 2560) for w in ws
+            ):
+                rows = input_embeds.shape[0]
+                if rows not in _I1A_LOGGED:
+                    _I1A_LOGGED.add(rows)
+                    logger.info("LLK3_I1A engaged rows=%d", rows)
+                return i1a.fused_input(
+                    input_embeds, hidden_states,
+                    self.pre_fc_norm_embedding.weight.data, self.pre_fc_norm_hidden.weight.data, *ws,
+                    self.pre_fc_norm_embedding.variance_epsilon, self.pre_fc_norm_hidden.variance_epsilon,
+                )
         input_embeds = _mtp_fc(self.fc_embedding, self.pre_fc_norm_embedding(input_embeds))
         orig_shape = hidden_states.shape
         hidden_states = self.pre_fc_norm_hidden(hidden_states)

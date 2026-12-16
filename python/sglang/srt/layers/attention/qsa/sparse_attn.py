@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.pdl_small import EARLY as _PDL_EARLY
+from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 _H20_CONFIGS = [
@@ -622,7 +624,13 @@ def _fa2_valid_counts(
     topk: tl.constexpr,
     stride_i: tl.constexpr,
     BLOCK_TOPK: tl.constexpr,
+    PDL_SMALL: tl.constexpr = False,
+    EARLY: tl.constexpr = False,
 ):
+    if PDL_SMALL:
+        tl.extra.cuda.gdc_wait()
+        if EARLY:
+            tl.extra.cuda.gdc_launch_dependents()
     row = tl.program_id(0)
     cols = tl.arange(0, BLOCK_TOPK)
     length = tl.load(seq_lens + row)
@@ -658,6 +666,9 @@ def qwen_sparse_fa2_cu_seqlens_triton(
         indices.stride(0),
         BLOCK_TOPK=triton.next_power_of_2(topk),
         num_warps=8,
+        launch_pdl=_PDL_SMALL,
+        PDL_SMALL=_PDL_SMALL,
+        EARLY=_PDL_SMALL and _PDL_EARLY,
     )
     # Prefix sum is only over the batch dimension and remains a small 1-D
     # tensor, including during CUDA graph capture.
@@ -690,7 +701,13 @@ def _compact_kv(
     BLOCK_TOPK: tl.constexpr,
     BLOCK_D: tl.constexpr,
     ZERO_FILL: tl.constexpr,
+    PDL_SMALL: tl.constexpr = False,
+    EARLY: tl.constexpr = False,
 ):
+    if PDL_SMALL:
+        tl.extra.cuda.gdc_wait()
+        if EARLY:
+            tl.extra.cuda.gdc_launch_dependents()
     batch, head, block = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     cols = block * BLOCK_TOPK + tl.arange(0, BLOCK_TOPK)
     dims = tl.arange(0, BLOCK_D)
@@ -750,6 +767,9 @@ def qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk):
         indices.stride(0),
         BLOCK_TOPK=triton.next_power_of_2(topk),
         num_warps=8,
+        launch_pdl=_PDL_SMALL,
+        PDL_SMALL=_PDL_SMALL,
+        EARLY=_PDL_SMALL and _PDL_EARLY,
     )
 
 
@@ -807,6 +827,9 @@ def qwen_sparse_kv_extraction_compact_triton(
         BLOCK_D=triton.next_power_of_2(dim),
         ZERO_FILL=zero_fill,
         num_warps=8,
+        launch_pdl=_PDL_SMALL,
+        PDL_SMALL=_PDL_SMALL,
+        EARLY=_PDL_SMALL and _PDL_EARLY,
     )
 
 
