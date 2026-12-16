@@ -380,7 +380,7 @@ def shape_key(forward_batch: ForwardBatch) -> Optional[ShapeKey]:
         name = "decode"
     elif mode.is_target_verify():
         name = "target_verify"
-    elif mode.is_draft_extend_v2() and _serves_draft_extend:
+    elif _serves_draft_extend and mode.is_draft_extend_v2():
         name = "draft_extend"
     else:
         return None
