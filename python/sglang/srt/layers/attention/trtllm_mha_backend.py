@@ -43,6 +43,7 @@ from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
     run_planned_groups,
 )
 from sglang.srt.layers.attention.trtllm_mla_backend import (
+    grow_multi_ctas_kv_counter_buffer_if_needed,
     make_persistent_multi_ctas_kv_counter_buffer,
 )
 from sglang.srt.layers.attention.verify_mask import VerifyMask, maybe_create_verify_mask
@@ -301,7 +302,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # Runtime parameters
         self.data_type = model_runner.kv_cache_dtype
         self.q_data_type = model_runner.dtype
-        self.page_size = model_runner.page_size
+        self.page_size = self._kernel_page_size(model_runner)
         self.req_to_token = model_runner.req_to_token_pool.req_to_token
         self.device = model_runner.device
 
@@ -445,9 +446,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     f"power-of-2 page size. Use --page-size 64 instead."
                 )
 
-        # Owned here, and sized for the widest batch this backend can see, so
-        # FlashInfer does not allocate and zero a fresh counter buffer per
-        # attention layer inside the captured decode graph.
+        # Owned here, and sized for the widest decode batch, so FlashInfer does
+        # not allocate and zero a fresh counter buffer per attention layer,
+        # in a captured decode graph or in a prefill pass.
         self._multi_ctas_kv_counter_buffer = (
             make_persistent_multi_ctas_kv_counter_buffer(
                 torch.device(self.device),
@@ -654,6 +655,25 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             model_output.copy_(output)
             return model_output
         return output.to(self.q_data_type)
+
+    @staticmethod
+    def _kernel_page_size(model_runner: ModelRunner) -> int:
+        """Kernel page size: a page over 128 tokens is read as 64-token pages."""
+        page_size = model_runner.page_size
+        if page_size <= 128:
+            return page_size
+        assert page_size % 64 == 0, f"{page_size=} is not a multiple of 64"
+        if model_runner.runner_ids.is_translating:
+            raise ValueError(
+                f"trtllm_mha cannot read {page_size}-token pages from a unified "
+                "KV pool. Drop --enable-unified-memory."
+            )
+        if getattr(model_runner.token_to_kv_pool, "use_hnd", False):
+            raise ValueError(
+                f"trtllm_mha reads {page_size}-token pages as 64-token pages, "
+                "which needs the NHD KV layout. Unset SGLANG_USE_HND_KVCACHE."
+            )
+        return 64
 
     def _encoder_only_page_table(self, metadata: TRTLLMMHAMetadata) -> torch.Tensor:
         if self._encoder_only_reads_swa:
@@ -2203,6 +2223,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     if zigzag_swa_pt is not None:
                         if self._is_window_layer(layer):
                             block_tables = zigzag_swa_pt
+                # Never rebind: decode graphs replay the persistent buffer's address.
+                multi_ctas_kv_counter = grow_multi_ctas_kv_counter_buffer_if_needed(
+                    buffer=self._multi_ctas_kv_counter_buffer,
+                    device=q_chunk.device,
+                    num_q_heads=layer.tp_q_head_num,
+                    batch_size=cu_seqlens_q.shape[0] - 1,
+                )
                 return flashinfer.prefill.trtllm_batch_context_with_kv_cache(
                     query=q_chunk,
                     kv_cache=kv_cache,
@@ -2219,6 +2246,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     window_left=layer.sliding_window_size,
                     sinks=attention_sink,
                     skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_PREFILL_THRESHOLD_SCALE_FACTOR.get(),
+                    multi_ctas_kv_counter_buffer=multi_ctas_kv_counter,
                     out=out,
                     out_dtype=(None if uses_native_fp4 else self.q_data_type),
                     kv_cache_sf=kv_cache_block_scales,
