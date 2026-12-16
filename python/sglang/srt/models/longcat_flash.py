@@ -489,6 +489,12 @@ class LongcatFlashDecoderLayer(nn.Module):
             prefix=add_prefix("mlp", prefix),
         )
 
+        self.moe_decode_stream = None
+        if getattr(config, "parallel_moe_decode", False):
+            if not _is_npu:
+                raise ValueError("Parallel LongCat MoE decode requires an NPU")
+            self.moe_decode_stream = get_stream("longcat_moe_decode")
+
         self.fuse_mla_mxfp8 = getattr(config, "longcat_npu_fuse_mla_mxfp8", False)
         if self.fuse_mla_mxfp8:
             if not _is_npu:
@@ -590,16 +596,28 @@ class LongcatFlashDecoderLayer(nn.Module):
         # moe
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.moe_boundary.prepare(hidden_states, forward_batch)
-        moe_hidden_states = self.mlp(hidden_states.clone())
-        if _is_npu:
-            moe_hidden_states, zero_expert_result = moe_hidden_states
-        moe_hidden_states = self.moe_boundary.branch_output(
-            moe_hidden_states, forward_batch
+        moe_input = hidden_states.clone()
+        stream = self.moe_decode_stream
+        # All ranks must agree on collective order, including idle DP ranks.
+        parallel = (
+            stream is not None
+            and not get_is_extend_in_batch()
+            and not is_in_prefill_graph_scope()
+            and (
+                forward_batch.forward_mode.is_decode_or_idle()
+                or forward_batch.forward_mode.is_target_verify()
+            )
         )
-        if _is_npu and zero_expert_result is not None:
-            # Add identity after the expert sum, on the same output token rows.
-            rows, _, to = self.moe_boundary.plan.branch_rows(forward_batch)
-            moe_hidden_states += move_rows(zero_expert_result, rows, to, forward_batch)
+        if parallel:
+            main = torch.npu.current_stream()
+            stream.wait_stream(main)
+            moe_input.record_stream(stream)
+            with torch.npu.stream(stream):
+                moe_output = self.mlp(moe_input)
+        else:
+            moe_hidden_states = self._finish_moe_branch(
+                self.mlp(moe_input), forward_batch
+            )
 
         hidden_states, prev_topk_indices = self.forward_mlp(
             hidden_states,
@@ -608,6 +626,13 @@ class LongcatFlashDecoderLayer(nn.Module):
             zero_allocator,
             prev_topk_indices,
         )
+
+        if parallel:
+            main.wait_stream(stream)
+            for contribution in moe_output:
+                if contribution is not None:
+                    contribution.record_stream(main)
+            moe_hidden_states = self._finish_moe_branch(moe_output, forward_batch)
 
         hidden_states = self.moe_boundary.merge_branch(
             moe_hidden_states,
@@ -631,6 +656,18 @@ class LongcatFlashDecoderLayer(nn.Module):
             # This attention reuses sparse indices, so only MLAProlog reads the norm.
             quant_format = "npu_mxfp8"
         return boundary.prepare(hidden_states, forward_batch, quant_format=quant_format)
+
+    def _finish_moe_branch(self, moe_hidden_states, forward_batch):
+        if _is_npu:
+            moe_hidden_states, zero_expert_result = moe_hidden_states
+        moe_hidden_states = self.moe_boundary.branch_output(
+            moe_hidden_states, forward_batch
+        )
+        if _is_npu and zero_expert_result is not None:
+            # Add identity after the expert sum, on the same output token rows.
+            rows, _, to = self.moe_boundary.plan.branch_rows(forward_batch)
+            moe_hidden_states += move_rows(zero_expert_result, rows, to, forward_batch)
+        return moe_hidden_states
 
     def forward_mlp(
         self,
