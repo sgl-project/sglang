@@ -22,8 +22,11 @@ core attends to them:
    ``req_to_token`` to KV slots (-1 padded).
 3. ``trtllm_batch_decode_with_kv_cache(sparse_top_k=...)``: token-sparse MQA,
    one query row per request over one-token KV pages, in BF16 or FP8. An NVFP4
-   cache is first gathered into FP8 one-token pages at the top-k positions
-   (``flashinfer.sdsa.token_sparse.gather_nvfp4_kv_cache_by_position``).
+   cache is first converted into FP8 one-token pages: per row at its top-k
+   positions for decode and verify
+   (``flashinfer.sdsa.token_sparse.gather_nvfp4_kv_cache_by_position``), and once
+   per group of a request's extend rows for the union of their top-k positions
+   (``flashinfer.sdsa.token_sparse.compact_nvfp4_kv_cache``).
 
 With at most ``index_topk`` causal keys every key is kept, so this is exact for
 short contexts too. Decode always takes the sparse path (one graph-safe
@@ -52,11 +55,13 @@ if TYPE_CHECKING:
 
 # Bound on the FP32 score matrix of one sparse-prefill chunk; arbitrary.
 _SCORE_CHUNK_BYTES = 1 << 30
-# Rows per NVFP4 gather + attention launch pair. Measured on GB300:
-# 32 rows halved prefill throughput, 1024 is within 5% of a BF16 KV cache.
-# The FP8 workspace holds index_topk tokens a row.
-_NVFP4_GATHER_ROWS = 1024
-# The gather's launch shape; not tuned for this model.
+# Query rows per attention launch over converted NVFP4 K/V, and the most rows of
+# an extend group. Measured on GB300: 32 rows halved prefill throughput.
+_NVFP4_ATTENTION_ROWS = 1024
+# The FP8 workspace, in rows of top-k tokens;
+# decode and verify convert this many rows per launch.
+_NVFP4_CONVERTED_ROWS = 256
+# The conversion's launch shape; not tuned for this model.
 _NVFP4_GATHER_TOKENS_PER_PROGRAM = 16
 _NVFP4_GATHER_WARPS = 4
 # The gathered FP8 values are NVFP4 values over E2M1's max, 6 (see the gather).
@@ -129,9 +134,10 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             )
         self.index_pool = pool
         self.index_is_nvfp4 = pool.sdsa_index_dtype == "nvfp4"
-        self.nvfp4_gather = (
-            _Nvfp4GatherWorkspace.allocate(
-                rows=_NVFP4_GATHER_ROWS,
+        self.nvfp4_workspace = (
+            _Nvfp4Workspace.allocate(
+                converted_rows=_NVFP4_CONVERTED_ROWS,
+                attention_rows=_NVFP4_ATTENTION_ROWS,
                 top_k=self.index_topk,
                 head_dim=model_config.head_dim,
                 device=model_runner.device,
@@ -146,6 +152,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         )
         self.extend_rows: Optional[SdsaRows] = None
         self.extend_is_sparse = False
+        self.extend_union: Optional[_UnionPlan] = None
 
     # ------------------------------------------------------------------
     # Metadata
@@ -155,12 +162,20 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         mode = forward_batch.forward_mode
         self.extend_rows = None
         self.extend_is_sparse = False
+        self.extend_union = None
         if not mode.is_extend() or mode.is_target_verify():
             return
-        max_len = max(forward_batch.seq_lens_cpu.tolist(), default=0)
-        self.extend_is_sparse = max_len > self.index_topk
-        if self.extend_is_sparse:
-            self.extend_rows = self._extend_rows(forward_batch)
+        seq_lens = forward_batch.seq_lens_cpu.tolist()
+        self.extend_is_sparse = max(seq_lens, default=0) > self.index_topk
+        if not self.extend_is_sparse:
+            return
+        self.extend_rows = self._extend_rows(forward_batch)
+        # GPU-only batches carry no host lengths; they convert per row.
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        if self.kv_is_nvfp4 and extend_lens is not None:
+            self.extend_union = self._union_plan(
+                spans=_extend_spans(seq_lens=seq_lens, extend_lens=extend_lens)
+            )
 
     @staticmethod
     def _extend_rows(forward_batch: ForwardBatch) -> SdsaRows:
@@ -254,7 +269,12 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         if save_kv_cache:
             self._store(layer, forward_batch, k, v, sdsa_index_k)
         return self._sparse_attention(
-            q, layer, forward_batch, sdsa_index_q, self.extend_rows
+            q,
+            layer,
+            forward_batch,
+            sdsa_index_q,
+            self.extend_rows,
+            union=self.extend_union,
         )
 
     def _store(self, layer, forward_batch, k, v, index_k) -> None:
@@ -334,6 +354,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         forward_batch: ForwardBatch,
         index_q: torch.Tensor,
         rows: SdsaRows,
+        union: Optional[_UnionPlan] = None,
     ) -> torch.Tensor:
         from flashinfer.sdsa import indexer_scores
 
@@ -358,12 +379,10 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             self.req_to_token[:, ::SDSA_INDEX_PAGE][forward_batch.req_pool_indices]
             // SDSA_INDEX_PAGE
         )
-        attend = self._nvfp4_attention if self.kv_is_nvfp4 else self._attention
-
         out = torch.empty(
             num_rows, num_heads * head_dim, dtype=out_dtype, device=q.device
         )
-        chunk = max(1, min(num_rows, _SCORE_CHUNK_BYTES // (4 * self.score_width)))
+        chunk = self._score_chunk_rows(num_rows)
         for start in range(0, num_rows, chunk):
             end = min(num_rows, start + chunk)
             chunk_rows = SdsaRows(
@@ -385,9 +404,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 ),
                 key_scales=index_key_scales,
             )
-            o = attend(
-                q[start:end],
-                layer,
+            selection = dict(
                 scores=scores,
                 rows=chunk_rows,
                 batch_rows=forward_batch.req_pool_indices[chunk_rows.requests].to(
@@ -396,8 +413,34 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 page_table=page_table,
                 out_dtype=out_dtype,
             )
+            if self.kv_is_nvfp4:
+                o = self._nvfp4_attention(
+                    q[start:end],
+                    layer,
+                    launches=None if union is None else union.chunks[start // chunk],
+                    **selection,
+                )
+            else:
+                o = self._attention(q[start:end], layer, **selection)
             out[start:end] = o.reshape(end - start, -1)
         return out
+
+    def _score_chunk_rows(self, num_rows: int) -> int:
+        return max(1, min(num_rows, _SCORE_CHUNK_BYTES // (4 * self.score_width)))
+
+    def _union_plan(self, *, spans: list[tuple[int, int, int]]) -> _UnionPlan:
+        """Groups of extend rows whose top-k unions are converted once, packed
+        into launches that fit the attention rows and the FP8 workspace."""
+        workspace = self.nvfp4_workspace
+        num_rows = sum(rows for _, rows, _ in spans)
+        return _UnionPlan.build(
+            spans=spans,
+            chunk_rows=self._score_chunk_rows(num_rows),
+            max_rows=workspace.attention_rows,
+            top_k=self.index_topk,
+            capacity=workspace.capacity,
+            device=workspace.kv.device,
+        )
 
     def _attention(
         self, q, layer, *, scores, rows, batch_rows, page_table, out_dtype
@@ -439,13 +482,23 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         )
 
     def _nvfp4_attention(
-        self, q, layer, *, scores, rows, batch_rows, page_table, out_dtype
+        self,
+        q,
+        layer,
+        *,
+        launches: Optional[tuple[_UnionLaunch, ...]],
+        scores,
+        rows,
+        batch_rows,
+        page_table,
+        out_dtype,
     ) -> torch.Tensor:
         """Token-sparse attention over the NVFP4 cache: each launch of rows has
-        its top-k K/V gathered into FP8 one-token pages, then attends to them."""
+        its top-k K/V converted into FP8 one-token pages, then attends to them.
+        ``launches`` groups extend rows by request to convert each key once;
+        None converts every row's top-k."""
         from flashinfer import top_k_page_table_transform
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
-        from flashinfer.sdsa.token_sparse import gather_nvfp4_kv_cache_by_position
 
         num_rows, topk = q.shape[0], self.index_topk
         positions = torch.empty(num_rows, topk, dtype=torch.int32, device=q.device)
@@ -466,35 +519,34 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             t.view(-1, 1, SDSA_INDEX_PAGE, t.shape[-1])
             for t in (k_fp4, v_fp4, k_sf, v_sf)
         )
+        cache = dict(
+            paged_kv_cache=(k_fp4.view(torch.uint8), v_fp4.view(torch.uint8)),
+            kv_cache_sf=(k_sf, v_sf),
+            positions=positions,
+            block_table=page_table,
+        )
         k_scale, v_scale = self._get_nvfp4_bmm_scales(layer)
         bmm1_scale = layer.scaling * k_scale * _NVFP4_GATHER_DESCALE
         bmm2_scale = v_scale * _NVFP4_GATHER_DESCALE
 
-        workspace = self.nvfp4_gather
+        workspace = self.nvfp4_workspace
         out = torch.empty(q.shape, dtype=out_dtype, device=q.device)
-        for start in range(0, num_rows, workspace.rows):
-            end = min(num_rows, start + workspace.rows)
-            block_tables = workspace.block_tables[: end - start]
-            seq_lens = workspace.seq_lens[: end - start]
-            gather_nvfp4_kv_cache_by_position(
-                (k_fp4.view(torch.uint8), v_fp4.view(torch.uint8)),
-                (k_sf, v_sf),
-                positions[start:end],
-                rows.requests[start:end],
-                page_table,
-                out=workspace.kv,
-                block_tables=block_tables,
-                seq_lens=seq_lens,
-                tokens_per_program=_NVFP4_GATHER_TOKENS_PER_PROGRAM,
-                num_warps=_NVFP4_GATHER_WARPS,
-            )
-            keys, values = workspace.kv[: (end - start) * topk].chunk(2, dim=-1)
+        if launches is None:
+            step = workspace.converted_rows
+            spans = [(s, min(num_rows, s + step)) for s in range(0, num_rows, step)]
+        else:
+            spans = [(launch.start, launch.end) for launch in launches]
+        for i, (start, end) in enumerate(spans):
+            if launches is None:
+                workspace.gather(requests=rows.requests, start=start, end=end, **cache)
+            else:
+                workspace.compact(launch=launches[i], **cache)
             out[start:end] = trtllm_batch_decode_with_kv_cache(
                 query=q[start:end],
-                kv_cache=(keys, values),
+                kv_cache=workspace.kv.chunk(2, dim=-1),
                 workspace_buffer=self.workspace_buffer,
-                block_tables=block_tables,
-                seq_lens=seq_lens,
+                block_tables=workspace.block_tables[: end - start],
+                seq_lens=workspace.seq_lens[: end - start],
                 max_seq_len=topk,
                 bmm1_scale=bmm1_scale,
                 bmm2_scale=bmm2_scale,
@@ -507,27 +559,301 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         return out
 
 
-class _Nvfp4GatherWorkspace(msgspec.Struct, frozen=True):
-    """FP8 K/V of the gathered top-k tokens and their attention index lists,
-    for one launch of up to `rows` query rows; reused by every layer."""
+def _extend_spans(
+    *, seq_lens: list[int], extend_lens: list[int]
+) -> list[tuple[int, int, int]]:
+    """Each request's extend rows: (first row, rows, first row's causal keys)."""
+    spans, row = [], 0
+    for seq_len, extend_len in zip(seq_lens, extend_lens):
+        spans.append((row, extend_len, seq_len - extend_len + 1))
+        row += extend_len
+    return spans
 
-    rows: int
-    kv: torch.Tensor  # E4M3 [rows * top_k, 1, 1, 2 * head_dim], K then V
-    block_tables: torch.Tensor  # int32 [rows, 2, top_k]
-    seq_lens: torch.Tensor  # int32 [rows]
+
+# Triton compiles a variant of the compaction kernels per argument pattern
+# (16-byte pointer alignment, integers divisible by 16, constexprs). Launches
+# keep one pattern: tensors start at multiples of 4 elements, group counts are
+# multiples of 4 (padded with empty groups), and max_keys and max_capacity are
+# powers of two of at least 512 (max_keys then fills whole 16-word bitmap rows).
+_UNION_ALIGN = 4
+_UNION_MIN_BUCKET = 512
+
+
+class _UnionLaunch(msgspec.Struct, frozen=True):
+    """One conversion + attention launch over whole groups of a score chunk's
+    rows; a group is consecutive rows of one request."""
+
+    start: int  # rows [start, end) of the chunk
+    end: int
+    row_groups: torch.Tensor  # int32 [end - start]
+    group_requests: torch.Tensor  # int32 [groups], rows of the batch
+    group_offsets: torch.Tensor  # int64 [groups], first row of the FP8 workspace
+    group_dense: torch.Tensor  # int32 [groups]
+    max_keys: int
+    max_capacity: int
+    bitmap: torch.Tensor  # int32, all zero between launches; shared by all
+    scratch: torch.Tensor  # int32; shared by all
+
+
+class _UnionPlan(msgspec.Struct, frozen=True):
+    chunks: tuple[tuple[_UnionLaunch, ...], ...]  # per score chunk
 
     @classmethod
-    def allocate(cls, *, rows: int, top_k: int, head_dim: int, device):
+    def build(
+        cls,
+        *,
+        spans: list[tuple[int, int, int]],
+        chunk_rows: int,
+        max_rows: int,
+        top_k: int,
+        capacity: int,
+        device,
+    ) -> _UnionPlan:
+        from flashinfer.sdsa.token_sparse import (
+            compact_nvfp4_bitmap_numel,
+            compact_nvfp4_scratch_numel,
+        )
+
+        host = _plan_union_groups(
+            spans=spans,
+            chunk_rows=chunk_rows,
+            max_rows=max_rows,
+            top_k=top_k,
+            capacity=capacity,
+        )
+        # One host-to-device copy per field for the whole plan.
+        row_groups, requests, offsets, dense = [], [], [], []
+        # Per launch: rows, row and group offsets, max_keys, max_capacity, groups.
+        layouts = []
+        for chunk in host:
+            for groups in chunk:
+                row, group, offset = len(row_groups), len(requests), 0
+                for g, (_, rows, request, keys) in enumerate(groups):
+                    row_groups += [g] * rows
+                    requests.append(request)
+                    offsets.append(offset)
+                    dense.append(int(rows * top_k > keys))
+                    offset += min(rows * top_k, keys)
+                # Empty padding groups: no rows select them, so they convert nothing.
+                num_groups = _round_up(len(groups), _UNION_ALIGN)
+                pad = num_groups - len(groups)
+                requests += [0] * pad
+                offsets += [offset] * pad
+                dense += [0] * pad
+                row_groups += [0] * (
+                    _round_up(len(row_groups), _UNION_ALIGN) - len(row_groups)
+                )
+                layouts.append(
+                    (
+                        groups[0][0],
+                        groups[-1][0] + groups[-1][1],
+                        row,
+                        group,
+                        _bucket(max(g[3] for g in groups)),
+                        min(
+                            capacity,
+                            _bucket(max(min(g[1] * top_k, g[3]) for g in groups)),
+                        ),
+                        num_groups,
+                    )
+                )
+
+        def to_device(values: list[int], dtype: torch.dtype) -> torch.Tensor:
+            return torch.tensor(values, dtype=dtype).to(device, non_blocking=True)
+
+        row_groups = to_device(row_groups, torch.int32)
+        requests = to_device(requests, torch.int32)
+        offsets = to_device(offsets, torch.int64)
+        dense = to_device(dense, torch.int32)
+        bitmap = torch.zeros(
+            max(
+                (compact_nvfp4_bitmap_numel(n, keys) for *_, keys, _, n in layouts),
+                default=1,
+            ),
+            dtype=torch.int32,
+            device=device,
+        )
+        scratch = torch.empty(
+            max(
+                (
+                    compact_nvfp4_scratch_numel(n, keys, capacity + 1)
+                    for *_, keys, _, n in layouts
+                ),
+                default=1,
+            ),
+            dtype=torch.int32,
+            device=device,
+        )
+
+        launches = iter(layouts)
+        chunks = []
+        for chunk in host:
+            built = []
+            for _ in chunk:
+                start, end, row, group, max_keys, max_capacity, n = next(launches)
+                built.append(
+                    _UnionLaunch(
+                        start=start,
+                        end=end,
+                        row_groups=row_groups[row : row + end - start],
+                        group_requests=requests[group : group + n],
+                        group_offsets=offsets[group : group + n],
+                        group_dense=dense[group : group + n],
+                        max_keys=max_keys,
+                        max_capacity=max_capacity,
+                        bitmap=bitmap,
+                        scratch=scratch,
+                    )
+                )
+            chunks.append(tuple(built))
+        return cls(chunks=tuple(chunks))
+
+
+def _round_up(n: int, multiple: int) -> int:
+    return -(-n // multiple) * multiple
+
+
+def _bucket(n: int) -> int:
+    return max(_UNION_MIN_BUCKET, 1 << (n - 1).bit_length())
+
+
+def _plan_union_groups(
+    *,
+    spans: list[tuple[int, int, int]],
+    chunk_rows: int,
+    max_rows: int,
+    top_k: int,
+    capacity: int,
+) -> list[list[list[tuple[int, int, int, int]]]]:
+    """Per score chunk, launches of groups (first row in the chunk, rows,
+    request, last row's causal keys). A group holds at most ``max_rows`` rows,
+    and few enough that ``min(rows * top_k, keys)`` converted tokens fit
+    ``capacity``; a launch packs whole groups up to ``max_rows`` rows and
+    ``capacity`` tokens."""
+    num_rows = sum(rows for _, rows, _ in spans)
+    chunks = []
+    for chunk_start in range(0, num_rows, chunk_rows):
+        chunk_end = min(num_rows, chunk_start + chunk_rows)
+        launches, groups, rows_used, tokens_used = [], [], 0, 0
+        for request, (first, rows, first_keys) in enumerate(spans):
+            row, end = max(first, chunk_start), min(first + rows, chunk_end)
+            # Too many keys for a full group to fit: cap its rows instead.
+            last_keys = first_keys + (end - 1 - first)
+            group_rows = (
+                max_rows if last_keys <= capacity else min(max_rows, capacity // top_k)
+            )
+            while row < end:
+                n = min(group_rows, end - row)
+                keys = first_keys + (row + n - 1 - first)
+                tokens = min(n * top_k, keys)
+                if groups and (
+                    rows_used + n > max_rows or tokens_used + tokens > capacity
+                ):
+                    launches.append(groups)
+                    groups, rows_used, tokens_used = [], 0, 0
+                groups.append((row - chunk_start, n, request, keys))
+                rows_used += n
+                tokens_used += tokens
+                row += n
+        if groups:
+            launches.append(groups)
+        chunks.append(launches)
+    return chunks
+
+
+class _Nvfp4Workspace(msgspec.Struct, frozen=True):
+    """FP8 K/V converted from the NVFP4 cache and their attention index lists,
+    for one attention launch; reused by every layer."""
+
+    converted_rows: int  # decode / verify rows converted per launch
+    attention_rows: int
+    kv: torch.Tensor  # E4M3 [capacity + 1, 1, 1, 2 * head_dim], K then V
+    block_tables: torch.Tensor  # int32 [attention_rows, 2, top_k]
+    seq_lens: torch.Tensor  # int32 [attention_rows]
+
+    @property
+    def capacity(self) -> int:
+        """Converted tokens per launch; the row after them is the zero row."""
+        return self.kv.shape[0] - 1
+
+    @classmethod
+    def allocate(
+        cls,
+        *,
+        converted_rows: int,
+        attention_rows: int,
+        top_k: int,
+        head_dim: int,
+        device,
+    ):
         return cls(
-            rows=rows,
+            converted_rows=min(converted_rows, attention_rows),
+            attention_rows=attention_rows,
             kv=torch.empty(
-                rows * top_k,
+                converted_rows * top_k + 1,
                 1,
                 1,
                 2 * head_dim,
                 dtype=torch.float8_e4m3fn,
                 device=device,
             ),
-            block_tables=torch.empty(rows, 2, top_k, dtype=torch.int32, device=device),
-            seq_lens=torch.empty(rows, dtype=torch.int32, device=device),
+            block_tables=torch.empty(
+                attention_rows, 2, top_k, dtype=torch.int32, device=device
+            ),
+            seq_lens=torch.empty(attention_rows, dtype=torch.int32, device=device),
+        )
+
+    def gather(
+        self,
+        *,
+        paged_kv_cache,
+        kv_cache_sf,
+        positions,
+        requests,
+        block_table,
+        start,
+        end,
+    ) -> None:
+        """Convert rows [start, end)'s top-k, each into its own region."""
+        from flashinfer.sdsa.token_sparse import gather_nvfp4_kv_cache_by_position
+
+        gather_nvfp4_kv_cache_by_position(
+            paged_kv_cache,
+            kv_cache_sf,
+            positions[start:end],
+            requests[start:end],
+            block_table,
+            out=self.kv,
+            block_tables=self.block_tables[: end - start],
+            seq_lens=self.seq_lens[: end - start],
+            tokens_per_program=_NVFP4_GATHER_TOKENS_PER_PROGRAM,
+            num_warps=_NVFP4_GATHER_WARPS,
+        )
+
+    def compact(
+        self, *, paged_kv_cache, kv_cache_sf, positions, block_table, launch
+    ) -> None:
+        """Convert each of the launch's groups' union of top-k keys once."""
+        from flashinfer.sdsa.token_sparse import compact_nvfp4_kv_cache
+
+        rows = launch.end - launch.start
+        compact_nvfp4_kv_cache(
+            paged_kv_cache,
+            kv_cache_sf,
+            positions[launch.start : launch.end],
+            launch.row_groups,
+            launch.group_requests,
+            block_table,
+            launch.group_offsets,
+            out=self.kv,
+            block_tables=self.block_tables[:rows],
+            seq_lens=self.seq_lens[:rows],
+            scratch=launch.scratch,
+            bitmap=launch.bitmap,
+            max_keys=launch.max_keys,
+            max_capacity=launch.max_capacity,
+            zero_row=self.capacity,
+            group_dense=launch.group_dense,
+            tokens_per_program=_NVFP4_GATHER_TOKENS_PER_PROGRAM,
+            num_warps=_NVFP4_GATHER_WARPS,
         )

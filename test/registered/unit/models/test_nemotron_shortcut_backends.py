@@ -227,11 +227,12 @@ class TestSdsaAttnBackendInit(CustomTestCase):
 
     def test_kv_cache_dtypes(self):
         self._init(_runner(kv_dtype=torch.float8_e4m3fn))
-        # NVFP4 is gathered into FP8 pages, whole programs of top-512 or 2048.
+        # NVFP4 is converted into FP8 pages, whole programs of top-512 or 2048;
+        # the row after the converted tokens is the zero row.
         backend = self._init(_runner(kv_dtype=torch.float4_e2m1fn_x2))
         self.assertEqual(
-            backend.nvfp4_gather.kv.shape,
-            (sdsa_backend._NVFP4_GATHER_ROWS * 2048, 1, 1, 512),
+            backend.nvfp4_workspace.kv.shape,
+            (sdsa_backend._NVFP4_CONVERTED_ROWS * 2048 + 1, 1, 1, 512),
         )
         with self.assertRaises(NotImplementedError):
             self._init(_runner(kv_dtype=torch.float4_e2m1fn_x2, index_topk=1024))
@@ -239,6 +240,36 @@ class TestSdsaAttnBackendInit(CustomTestCase):
         for kv_dtype in (torch.float8_e5m2, torch.uint8):
             with self.assertRaises(NotImplementedError):
                 self._init(_runner(kv_dtype=kv_dtype))
+
+    def test_nvfp4_union_groups_cover_rows_and_fit_the_workspace(self):
+        # A fresh prefill, a request with more keys than the workspace holds,
+        # and a single row; chunks of 5 rows clip the first two.
+        top_k, capacity, max_rows, chunk_rows = 4, 16, 3, 5
+        spans = [(0, 7, 1), (7, 4, 30), (11, 1, 5)]
+        chunks = sdsa_backend._plan_union_groups(
+            spans=spans,
+            chunk_rows=chunk_rows,
+            max_rows=max_rows,
+            top_k=top_k,
+            capacity=capacity,
+        )
+        self.assertEqual(len(chunks), 3)
+        covered = []
+        for c, launches in enumerate(chunks):
+            for groups in launches:
+                self.assertLessEqual(sum(g[1] for g in groups), max_rows)
+                self.assertLessEqual(
+                    sum(min(n * top_k, keys) for _, n, _, keys in groups), capacity
+                )
+                for start, n, request, keys in groups:
+                    first, rows, first_keys = spans[request]
+                    last = c * chunk_rows + start + n - 1
+                    # One request's rows; keys are its last row's causal keys.
+                    self.assertTrue(first <= last - n + 1 and last < first + rows)
+                    self.assertEqual(keys, first_keys + last - first)
+                    covered += range(last - n + 1, last + 1)
+        # Every row once, in order, so a launch's groups are contiguous rows.
+        self.assertEqual(covered, list(range(12)))
 
     def test_more_than_one_kv_head_per_rank_is_rejected(self):
         # Top-k slots index one-token pages of a single KV head.

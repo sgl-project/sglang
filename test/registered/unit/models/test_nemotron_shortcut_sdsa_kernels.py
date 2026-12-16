@@ -153,9 +153,14 @@ class TestSdsaSparseAttention(CustomTestCase):
         backend.kv_cache_quant_method = types.SimpleNamespace(
             get_bmm_scales=lambda layer_id: (k_scale, v_scale)
         )
-        # Few rows per gather + attention launch, so launch boundaries are crossed.
-        backend.nvfp4_gather = sdsa_backend._Nvfp4GatherWorkspace.allocate(
-            rows=launch_rows, top_k=TOPK, head_dim=HEAD_DIM, device="cuda"
+        # Few rows per conversion + attention launch, so launch boundaries are
+        # crossed.
+        backend.nvfp4_workspace = sdsa_backend._Nvfp4Workspace.allocate(
+            converted_rows=launch_rows,
+            attention_rows=launch_rows,
+            top_k=TOPK,
+            head_dim=HEAD_DIM,
+            device="cuda",
         )
 
     def _use_nvfp4_index(self):
@@ -175,7 +180,7 @@ class TestSdsaSparseAttention(CustomTestCase):
         )
         self.index_k_dequant = _dequant_e2m1(keys, scales)
 
-    def _check(self, requests, context_lens, tol=2e-2):
+    def _check(self, requests, context_lens, tol=2e-2, spans=None):
         rows = len(requests)
         q = torch.randn(rows, HEADS * HEAD_DIM, device="cuda", dtype=torch.bfloat16)
         index_q = torch.randn(rows, INDEX_DIM, device="cuda", dtype=torch.bfloat16)
@@ -186,7 +191,10 @@ class TestSdsaSparseAttention(CustomTestCase):
         batch = types.SimpleNamespace(
             req_pool_indices=torch.tensor(self.pool_rows, device="cuda")
         )
-        out = self.backend._sparse_attention(q, self.layer, batch, index_q, sdsa_rows)
+        union = None if spans is None else self.backend._union_plan(spans=spans)
+        out = self.backend._sparse_attention(
+            q, self.layer, batch, index_q, sdsa_rows, union=union
+        )
         self.assertEqual(out.dtype, torch.bfloat16)
         for i, (r, n) in enumerate(zip(requests, context_lens)):
             ref = self._reference(q[i].view(HEADS, HEAD_DIM), index_q[i], r, n)
@@ -218,6 +226,23 @@ class TestSdsaSparseAttention(CustomTestCase):
         context_lens = [1, 2048, 2048, 2049, 1, 2500, 3000]
         with patch("sglang.srt.layers.attention.sdsa_backend._SCORE_CHUNK_BYTES", 1):
             self._check(requests, context_lens, tol=8e-2)
+
+    def test_nvfp4_kv_cache_extend_groups(self):
+        # Causal extend rows of every request. Groups of up to 2 rows and room
+        # for 2 top-k rows split groups and launches; a request's last group of
+        # one row past index_topk keys takes the union (not dense) conversion.
+        self._use_nvfp4_cache(launch_rows=2)
+        spans = [(0, 1, 1), (1, 2, 99), (3, 3, 2046), (6, 2, 2048), (8, 3, 2998)]
+        requests = [r for r, (_, n, _) in enumerate(spans) for _ in range(n)]
+        context_lens = [k + j for _, n, k in spans for j in range(n)]
+        self._check(requests, context_lens, tol=8e-2, spans=spans)
+        # Score chunks of 3 rows clip groups at chunk boundaries.
+        width = self.backend.score_width
+        with patch(
+            "sglang.srt.layers.attention.sdsa_backend._SCORE_CHUNK_BYTES",
+            3 * 4 * width,
+        ):
+            self._check(requests, context_lens, tol=8e-2, spans=spans)
 
     def test_nvfp4_index_keys(self):
         self._use_nvfp4_index()
