@@ -22,6 +22,8 @@ _AR_ARCHITECTURES = {
     "Qwen3ForRewardModel",
     "MossVLForCausalLM",
     "MossVLForConditionalGeneration",
+    "Nemotron4ForConditionalGeneration",
+    "NemotronShortcutForCausalLMMTP",
     "Qwen4ExpForConditionalGeneration",
     "Qwen4ExpForCausalLMMTP",
 }
