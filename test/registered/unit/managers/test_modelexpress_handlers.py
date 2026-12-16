@@ -131,7 +131,7 @@ class Generator:
 
 def model_updater(generator):
     runner = SimpleNamespace(
-        model=object(),
+        model=SimpleNamespace(),
         loader=SimpleNamespace(
             _prepare_weights=lambda *_args: ("/models/launch", None, None)
         ),
@@ -487,6 +487,21 @@ def test_apply_error_is_reported_and_releases_staging(release_fails):
         "The weights may be partially updated."
     )
     assert generator.staged[0].released == 1
+    # ModelRunner.forward raises on this marker until a later load repairs it.
+    assert updater.get_model()._weights_invalid_error == message
+
+
+@pytest.mark.parametrize("serving", [False, True])
+def test_only_a_reload_clears_an_earlier_invalid_weights_marker(serving):
+    generator = Generator()
+    generator.serving_version = "2" if serving else None
+    updater = model_updater(generator)
+    updater.get_model()._weights_invalid_error = "disk rollback failed"
+
+    assert updater.update_weights_from_modelexpress("2") == (True, "")
+    # An already-installed version writes nothing, so it repairs nothing.
+    expected = "disk rollback failed" if serving else None
+    assert updater.get_model()._weights_invalid_error == expected
 
 
 def test_update_can_retry_after_staging_failure():
@@ -590,11 +605,14 @@ def test_tp_reports_remote_failure_after_local_update_and_cleanup(monkeypatch):
         ]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    updater.get_model()._weights_invalid_error = "disk rollback failed"
     success, message = updater.update_weights_from_modelexpress("2")
 
     assert success is False
     assert "rank 1 apply failed" in message
     assert reports == [(True, ""), (True, "")]
+    # A reload that another rank did not finish repairs nothing.
+    assert updater.get_model()._weights_invalid_error == "disk rollback failed"
 
 
 @pytest.mark.parametrize("failing_rank", [0, 1])

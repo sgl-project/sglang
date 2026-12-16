@@ -191,8 +191,10 @@ class WeightUpdater:
                     )
             return False, message
 
+        # An already-installed version is not written again, so it repairs nothing.
+        reloads = not staged.applied
         try:
-            if not staged.applied:
+            if reloads:
                 DefaultModelLoader.restore_weights_before_loading(
                     self.get_model(), torch.device(self.device)
                 )
@@ -211,6 +213,9 @@ class WeightUpdater:
                     "The weights may be partially updated."
                 ),
             )
+            # Fail closed, as a failed disk or IPC load does: forward raises
+            # until a later load replaces every weight.
+            self.get_model()._weights_invalid_error = message
         finally:
             try:
                 staged.release()
@@ -221,7 +226,11 @@ class WeightUpdater:
                     "Failed to release ModelExpress weight version %s after install",
                     weight_version,
                 )
-        return _combine_tp_results(success, message)
+        success, message = _combine_tp_results(success, message)
+        if success and reloads:
+            # Every rank reloaded all weights, which repairs an earlier failed load.
+            self.get_model()._weights_invalid_error = None
+        return success, message
 
     def close_modelexpress(self) -> None:
         """Close the ModelExpress client if a refit created one."""
