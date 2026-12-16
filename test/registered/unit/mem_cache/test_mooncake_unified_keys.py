@@ -14,6 +14,7 @@ import torch
 from sglang.srt.mem_cache.hicache_key_scheme import plan_unified_kv
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheStorageConfig,
+    PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
@@ -168,11 +169,11 @@ class _Rank:
             head_group=None if mla else head_partition,
             layer_partition=layer_partition,
         )
-        self.plan = plan_unified_kv(**plan_args)
+        self.plan = plan_unified_kv(**plan_args, attention_type="full" if swa else None)
         self.first_head = tp_rank * local_heads
         self.pool = _UnifiedHostPool(self.layout)
         if swa:
-            self.swa_plan = plan_unified_kv(**plan_args, object_tag="swa")
+            self.swa_plan = plan_unified_kv(**plan_args, attention_type="swa")
             self.swa_pool = _UnifiedHostPool(self.layout)
         config = HiCacheStorageConfig(
             tp_rank=tp_rank,
@@ -387,27 +388,32 @@ class TestMooncakeUnifiedKeys(CustomTestCase):
                 writer.store.batch_set_v2([transfer])[PoolName.SWA], [True, True]
             )
 
-        swa_keys = [key for key in _chunk_keys(cluster) if "_swa_" in key]
-        self.assertEqual(len(swa_keys), len(keys) * 2 * 2 * 2)
         self.assertEqual(
-            sorted(swa_keys),
+            _chunk_keys(cluster),
             sorted(
                 f"org-model_{key}_{suffix}"
                 for key in keys
-                for suffix in reader.swa_plan.suffixes
+                for plan in (reader.plan, reader.swa_plan)
+                for suffix in plan.suffixes
             ),
         )
         indices = _page_indices([2, 1])
         transfer = PoolTransfer(name=PoolName.SWA, keys=keys, host_indices=indices)
+        self.assertEqual(reader.store.batch_get_v1(keys, indices), [True, True])
         self.assertEqual(
             reader.store.batch_get_v2([transfer])[PoolName.SWA], [True, True]
         )
-        for host_page, page in zip([2, 1], swa_pages):
-            self.assertTrue(
-                torch.equal(
-                    reader.swa_pool.kv_buffer[host_page], reader.expected_page(page)
+        for pool, pages in ((reader.pool, kv_pages), (reader.swa_pool, swa_pages)):
+            for host_page, page in zip([2, 1], pages):
+                self.assertTrue(
+                    torch.equal(pool.kv_buffer[host_page], reader.expected_page(page))
                 )
-            )
+        del cluster.objects[f"org-model_p1_{reader.swa_plan.suffixes[-1]}"]
+        window = PoolTransfer(
+            name=PoolName.SWA, keys=keys[-1:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        self.assertEqual(reader.store.batch_exists(keys), 2)
+        self.assertEqual(reader.store.batch_exists_v2(keys, [window]).kv_hit_pages, 1)
 
     def test_a_short_swa_chunk_object_fails_its_page(self):
         cluster = _FakeCluster()

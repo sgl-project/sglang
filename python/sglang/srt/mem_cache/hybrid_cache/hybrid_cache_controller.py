@@ -529,6 +529,10 @@ class HybridCacheController(BaseHiCacheController):
         """Only opt in backends whose FULL object is the complete shared page."""
         return storage_backend in (None, "mori", "file")
 
+    # The per-pool v2 burst runs after super() returns; on_host_pools_registered()
+    # fires at its end, so the base class leaves the firing to us.
+    _registers_host_pools_after_super_attach = True
+
     def attach_storage_backend(
         self,
         storage_backend: str,
@@ -552,8 +556,13 @@ class HybridCacheController(BaseHiCacheController):
             and torch.distributed.get_world_size(group=self.pp_group) > 1
         )
         if enable_pp_ticket and self.pp_prefetch_command_group is None:
-            self.pp_prefetch_command_group = self._new_storage_group(
-                torch.distributed.get_process_group_ranks(self.pp_group)
+            from sglang.srt.distributed.parallel_state import (
+                create_custom_parallel_group,
+            )
+
+            self.pp_prefetch_command_group = create_custom_parallel_group(
+                group_ranks=torch.distributed.get_process_group_ranks(self.pp_group),
+                backend="gloo",
             )
 
         try:
@@ -562,7 +571,6 @@ class HybridCacheController(BaseHiCacheController):
                 prefetch_threshold=prefetch_threshold,
                 model_name=model_name,
                 storage_backend_extra_config=storage_backend_extra_config,
-                host_pools=host_pools,
             )
         except Exception:
             if self.pp_prefetch_command_group is not None:
@@ -581,6 +589,13 @@ class HybridCacheController(BaseHiCacheController):
                 storage_backend,
             )
 
+        # Unified SWA buffers have to be registered before the workers start.
+        if self._has_unified_sidecars(self.storage_config):
+            return
+        for entry in host_pools or []:
+            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
+        self.storage_backend.on_host_pools_registered()
+
     def detach_storage_backend(self):
         super().detach_storage_backend()
         if self.pp_prefetch_command_group is not None:
@@ -598,11 +613,16 @@ class HybridCacheController(BaseHiCacheController):
             # Sidecars added after attach (e.g. the DFLASH draft) miss the
             # attach-time DCP check.
             check_dcp_l3_extra_pool(entry, self.storage_host_pool)
+        if storage_attached and self.storage_config.unified_suffixes is not None:
+            # Adding a sidecar would change the anchor's namespace mid-attach.
+            raise NotImplementedError(
+                "Unified KV sidecars must be present when storage is attached."
+            )
         self.mem_pool_host.add_entry(entry)
         if not entry.is_primary_index_anchor:
             self.extra_host_mem_release_queues.setdefault(entry.name, Queue())
         if storage_attached:
-            self._register_storage_pool(entry)
+            self.storage_backend.register_mem_host_pool_v2(entry.host_pool, entry.name)
 
     @staticmethod
     def parse_storage_backend_extra_config(

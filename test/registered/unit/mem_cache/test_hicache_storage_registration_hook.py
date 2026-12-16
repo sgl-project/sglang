@@ -16,7 +16,7 @@
 ``on_host_pools_registered`` fires exactly once per attach, immediately after
 the last call of the initial burst: the anchor pool on the base controller
 (its whole burst), after the per-pool v2 loop on the hybrid controller (which
-registers every pool before starting storage threads). Pools registered later (dynamic
+continues the burst after super() returns). Pools registered later (dynamic
 sidecars) arrive through v2 alone and do not re-fire the hook.
 
     python3 -m pytest test/registered/unit/mem_cache/test_hicache_storage_registration_hook.py -v
@@ -178,10 +178,7 @@ def _attach(
         ),
         mock.patch(
             "sglang.srt.managers.cache_controller.get_parallel",
-            return_value=SimpleNamespace(
-                attn_dcp_size=1,
-                world_group=SimpleNamespace(cpu_group=mock.sentinel.world),
-            ),
+            return_value=SimpleNamespace(attn_dcp_size=1),
         ),
         mock.patch.object(
             StorageBackendFactory, "create_backend", return_value=backend
@@ -207,9 +204,18 @@ class TestRegistrationBurstOrder(CustomTestCase):
             HybridCacheController, group.anchor_entry.host_pool, group
         )
 
-        _attach(controller, RecordingBackend(order), order, host_pools=group.entries)
+        with (
+            mock.patch.object(
+                controller, "_create_sync_groups", return_value=[mock.sentinel.replica]
+            ),
+            mock.patch("torch.distributed.all_reduce") as vote,
+        ):
+            _attach(
+                controller, RecordingBackend(order), order, host_pools=group.entries
+            )
 
-        self.assertEqual(order, ["v1", "v2:kv", "v2:mamba", "complete", "threads"])
+        self.assertEqual(order, ["v1", "threads", "v2:kv", "v2:mamba", "complete"])
+        vote.assert_not_called()
 
     def test_base_hook_fires_right_after_the_anchor_pool(self):
         # Without a host pool group the burst is the anchor pool alone, so
@@ -239,8 +245,11 @@ class TestRegistrationBurstOrder(CustomTestCase):
         self.assertFalse(controller.enable_storage)
         self.assertIsNone(controller.storage_backend)
 
-    def test_hybrid_hook_failure_rolls_back_before_threads_start(self):
-        """A failed registration must leave the controller ready to attach again."""
+    def test_hybrid_hook_failure_propagates(self):
+        # On the hybrid path the burst continues after super() has completed;
+        # a backend failure there propagates out of attach_storage_backend,
+        # failing the attach (the post-super section has no rollback of its
+        # own, exactly as for the v2 calls themselves).
         order: List[str] = []
         group = _group()
         controller = _controller(
@@ -251,39 +260,7 @@ class TestRegistrationBurstOrder(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "registration failed in the backend"):
             _attach(controller, backend, order, host_pools=group.entries)
 
-        self.assertEqual(order, ["v1", "v2:kv", "v2:mamba", "complete"])
-        self.assertTrue(backend.closed)
-        self.assertFalse(controller.enable_storage)
-        self.assertIsNone(controller.storage_backend)
-        _attach(controller, RecordingBackend(order), order, host_pools=group.entries)
-        self.assertTrue(controller.enable_storage)
-
-    def test_peer_registration_failure_rolls_back_before_threads_start(self):
-        """If one rank cannot register a buffer, no peer can start storage IO."""
-        order = []
-        group = _group()
-        controller = _controller(
-            HybridCacheController, group.anchor_entry.host_pool, group
-        )
-        backend = RecordingBackend(order)
-        with (
-            mock.patch.object(
-                controller, "_create_sync_groups", return_value=[mock.sentinel.replica]
-            ),
-            mock.patch.object(controller, "_destroy_sync_groups"),
-            mock.patch(
-                "torch.distributed.all_reduce",
-                side_effect=lambda failed, op, group: failed.fill_(1),
-            ) as vote,
-            self.assertRaisesRegex(RuntimeError, "another rank"),
-        ):
-            _attach(controller, backend, order, host_pools=group.entries)
-        self.assertIs(vote.call_args.kwargs["group"], mock.sentinel.replica)
-        self.assertNotIn("threads", order)
-        self.assertTrue(backend.closed)
-        self.assertFalse(controller.enable_storage)
-        _attach(controller, RecordingBackend(order), order, host_pools=group.entries)
-        self.assertTrue(controller.enable_storage)
+        self.assertEqual(order, ["v1", "threads", "v2:kv", "v2:mamba", "complete"])
 
     def test_file_registers_native_pools_without_swa_sidecars(self):
         """Native pool plans already name the indexer independently of the anchor."""
@@ -305,7 +282,20 @@ class TestRegistrationBurstOrder(CustomTestCase):
             storage_backend="file",
             unified_pool_plans={entry.name: object() for entry in group.entries},
         )
-        self.assertEqual(order, ["v1", "v2:kv", "v2:indexer", "complete", "threads"])
+        self.assertEqual(order, ["v1", "threads", "v2:kv", "v2:indexer", "complete"])
+
+    def test_unified_kv_rejects_late_sidecars_before_mutating_the_group(self):
+        group = HostPoolGroup([_entry(PoolName.KV, _fake_pool("kv"), is_anchor=True)])
+        controller = _controller(
+            HybridCacheController, group.anchor_entry.host_pool, group
+        )
+        controller.enable_storage = True
+        controller.storage_backend = RecordingBackend([])
+        controller.storage_config = SimpleNamespace(unified_suffixes=["single"])
+        with self.assertRaisesRegex(NotImplementedError, "when storage is attached"):
+            controller.register_host_pool_entry(_entry(PoolName.SWA, _fake_pool("swa")))
+        self.assertNotIn(PoolName.SWA, group.entry_map)
+        self.assertEqual(controller.storage_backend.order, [])
 
     def test_dynamic_sidecar_does_not_re_fire_the_hook(self):
         order: List[str] = []
@@ -316,15 +306,11 @@ class TestRegistrationBurstOrder(CustomTestCase):
         backend = RecordingBackend(order)
 
         _attach(controller, backend, order, host_pools=group.entries)
-        with mock.patch(
-            "sglang.srt.managers.cache_controller.get_memory",
-            return_value=SimpleNamespace(hicache_storage_key_scheme="rank-suffix"),
-        ):
-            controller.register_host_pool_entry(_entry(PoolName.SWA, _fake_pool("swa")))
+        controller.register_host_pool_entry(_entry(PoolName.SWA, _fake_pool("swa")))
 
         self.assertEqual(
             order,
-            ["v1", "v2:kv", "v2:mamba", "complete", "threads", "v2:swa"],
+            ["v1", "threads", "v2:kv", "v2:mamba", "complete", "v2:swa"],
         )
 
 

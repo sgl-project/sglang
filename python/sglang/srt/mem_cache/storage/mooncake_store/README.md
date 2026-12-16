@@ -119,8 +119,9 @@ that every local shard tiles the shared chunk grid. The scheme pins
 `--hicache-mem-layout page_unified` and `--hicache-io-backend kernel`, and a
 page is a hit only when all of its chunks are present. It supports a single
 MHA or MLA KV pool, and the sliding-window (SWA) sidecar of hybrid MHA models
-such as GPT-OSS without pipeline parallelism. Hybrid chunks carry a `full` or `swa` tag
-because their layer coordinates are local to that pool.
+such as GPT-OSS without pipeline parallelism. The hybrid namespace includes
+the attention type (`full` or `swa`) because each pool numbers its layers from
+zero. Single-pool keys keep their original encoding.
 Other composite caches, speculative decoding, and DCP are not supported.
 
 When each rank stores one chunk per pool and page, combining K and V halves

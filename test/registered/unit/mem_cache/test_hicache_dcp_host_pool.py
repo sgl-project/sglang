@@ -160,9 +160,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
         cc._stop_storage_threads = mock.Mock()
         cc._start_storage_threads = mock.Mock()
         cc._create_sync_groups = mock.Mock(return_value=[])
-        cc._generate_storage_config = mock.Mock(
-            return_value=SimpleNamespace(unified_suffixes=None)
-        )
+        cc._generate_storage_config = mock.Mock()
         with (
             mock.patch(
                 "sglang.srt.managers.cache_controller.get_memory",
@@ -251,9 +249,7 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                                 cc._stop_storage_threads = mock.Mock()
                                 cc._start_storage_threads = mock.Mock()
                                 cc._create_sync_groups = mock.Mock(return_value=[])
-                                cc._generate_storage_config = mock.Mock(
-                                    return_value=SimpleNamespace(unified_suffixes=None)
-                                )
+                                cc._generate_storage_config = mock.Mock()
                                 with mock.patch(
                                     "sglang.srt.mem_cache.storage.StorageBackendFactory.create_backend"
                                 ) as factory:

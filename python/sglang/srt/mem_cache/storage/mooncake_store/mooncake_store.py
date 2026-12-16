@@ -1540,8 +1540,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             key_strs = self._tag_keys(key_strs)
             start = len(all_key_strs)
             all_key_strs.extend(key_strs)
-            chunks = self.unified_sidecar_chunks.get(str(transfer.name))
-            chunk_spans = chunks[1] if chunks is not None else None
+            chunk_spans = (
+                self.unified_sidecar_chunks[transfer.name][1]
+                if self.unified_suffixes is not None
+                else None
+            )
             buffer_requests.append(
                 (host_pool, host_indices, key_strs, key_multiplier, start, chunk_spans)
             )
