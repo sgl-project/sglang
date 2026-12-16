@@ -11,7 +11,9 @@ use super::pydantic_dump::{
 };
 use super::template_context::PreservedRequest;
 use crate::render::RenderError;
-use crate::render::media::MediaRef;
+use crate::render::media::{
+    MediaRef, check_media_continuation, check_media_inputs, check_rendered_placeholders,
+};
 use crate::render::reasoning::{requested_effort, requested_thinking};
 
 /// `apply_chat_template` arguments SGLang passes itself: as kwargs they fail the
@@ -70,11 +72,7 @@ pub(crate) fn render(
         .collect::<Result<Vec<_>, _>>()?;
     let rendered_images = media.as_deref().map_or(0, Vec::len);
     let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
-    if rendered_images > 0 && !prefix.is_empty() {
-        return Err(RenderError::Declined(
-            "images with continue_final_message".into(),
-        ));
-    }
+    check_media_continuation(rendered_images, &prefix)?;
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -97,26 +95,16 @@ pub(crate) fn render(
             "U+001C..U+001F in assistant content".into(),
         ));
     }
-    if media.is_some()
-        && (messages.iter().any(spells_image_placeholder)
-            || tools.iter().flatten().any(spells_image_placeholder)
-            || args.iter().any(|(key, value)| {
-                key.contains(IMAGE_PLACEHOLDER) || spells_image_placeholder(value)
-            }))
-    {
-        return Err(RenderError::Declined(
-            "text that spells the image placeholder".into(),
-        ));
+    if media.is_some() {
+        check_media_inputs(IMAGE_PLACEHOLDER, &messages, tools.as_deref(), &args)?;
     }
     let PromptFormatter::OAI(formatter) = formatter;
     args.insert(message_context.into(), Value::Array(messages));
     let prompt = formatter
         .render(&PreservedRequest { tools, args })
         .map_err(|error| format!("{error:#}"))?;
-    if media.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
-        return Err(RenderError::Declined(
-            "rendered prompt placeholder count differs from request images".into(),
-        ));
+    if media.is_some() {
+        check_rendered_placeholders(&prompt, IMAGE_PLACEHOLDER, rendered_images)?;
     }
     Ok((prompt, prefix))
 }
@@ -324,16 +312,6 @@ pub(super) fn has_negative_zero(value: &Value) -> bool {
             .is_some_and(|f| f == 0.0 && f.is_sign_negative()),
         Value::Array(items) => items.iter().any(has_negative_zero),
         Value::Object(fields) => fields.values().any(has_negative_zero),
-        _ => false,
-    }
-}
-
-/// Whether any string inside `value` contains `<|image|>`.
-fn spells_image_placeholder(value: &Value) -> bool {
-    match value {
-        Value::String(text) => text.contains(IMAGE_PLACEHOLDER),
-        Value::Array(items) => items.iter().any(spells_image_placeholder),
-        Value::Object(fields) => fields.values().any(spells_image_placeholder),
         _ => false,
     }
 }
