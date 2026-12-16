@@ -62,12 +62,22 @@ class SchedulerInternalStateController:
             self._add_step_times,
             self._add_rust_server,
             self._add_env_vars,
+            self._add_mxfp4_kv_backend,
         ):
             contribute(state)
         # A bound signal handler is not msgpack-serializable, and no reader
         # consumes it.
         state.pop("custom_sigquit_handler", None)
         return GetInternalStateReqOutput(internal_state=msgspec_to_builtins(state))
+
+    def _add_mxfp4_kv_backend(self, state: Dict[str, Any]) -> None:
+        # mxfp4_sparse_mla: dispatch table version and the
+        # implementation chosen for every kernel family.
+        if get_exec().kernel.dsv4_attn_backend != "mxfp4_sparse_mla":
+            return
+        from sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache import dispatch
+
+        state["mxfp4_kv_backend"] = dispatch.describe()
 
     def _add_topology(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
