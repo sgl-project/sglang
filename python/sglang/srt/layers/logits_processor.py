@@ -95,6 +95,7 @@ _UNQUANTIZED_LM_HEAD_METHODS = {
 _autotune_run_lm_head: Optional[bool] = None
 _Q38_LM_HEAD_ARTIFACTS = os.environ.get("SGLANG_Q38C_LM_HEAD_ARTIFACTS", "")
 _BF16_GEMM_PINS = bool(envs.SGLANG_BF16_GEMM_PIN_FILE.get())
+_LMHEAD_DIE_LOCAL = os.environ.get("SGLANG_Q38_LMHEAD_DIE_LOCAL", "0") == "1"
 
 
 def _lm_head_matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
@@ -1424,6 +1425,12 @@ class LogitsProcessor(nn.Module):
                         artifacts=_Q38_LM_HEAD_ARTIFACTS,
                         is_draft=getattr(self, "_q38_is_draft_lm_head", False),
                     )
+                    if logits is not None:
+                        return logits
+                if _LMHEAD_DIE_LOCAL:
+                    from sglang.srt.layers import q38_lmhead_die_local
+
+                    logits = q38_lmhead_die_local.matmul(hidden_states, lm_head.weight)
                     if logits is not None:
                         return logits
                 if _BF16_GEMM_PINS:
