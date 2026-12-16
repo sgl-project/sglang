@@ -63,9 +63,7 @@ HEAD_DIM_LIST = get_ci_test_range([64, 128, 256, 512, 1024], [64, 256, 1024])
 DEVICE = "cuda"
 DTYPE = torch.bfloat16
 
-# NOTE(dark): sgl_kernel use flashinfer template, which is bitwise identical to flashinfer impl.
-# However, sgl-jit-kernel, flashinfer, torch_impl, may have small numerical differences.
-# so we allow a small rel/abs tolerance in correctness test.
+# The JIT kernel may differ numerically from the AOT one, hence the tolerance.
 
 
 @pytest.mark.skipif(is_hip(), reason="The AOT reference requires CUDA")
@@ -90,11 +88,9 @@ def test_qknorm(batch_size: int, n_k: int, n_q: int, head_dim: int) -> None:
     "dtype,pad", [(torch.bfloat16, 0), (torch.float16, 0), (torch.bfloat16, 4)]
 )
 def test_two_rows_per_warp_match_one_row_per_warp(dtype: torch.dtype, pad: int) -> None:
-    """head_dim 128 runs two rows per warp; its bytes must equal the one-row-per-warp
-    kernel's. q and k slice one qkv row as Qwen3 passes them; 5 q heads put a q/k
-    boundary inside a row pair, the odd row count leaves the last warp one row, and
-    4099 tokens need more than one pass of the persistent grid on H100 and B200.
-    pad=4 leaves odd tokens only 8 B aligned, so the launcher must keep one row per warp."""
+    """Two rows per warp must match one row per warp byte for byte. 5 q heads put a
+    q/k boundary inside a row pair; 4099 tokens exceed one pass of the persistent grid;
+    pad=4 leaves odd tokens 8 B aligned, so the launcher must keep one row per warp."""
     from sglang.kernels.ops.layernorm.norm import _jit_qknorm_module
 
     T, Hq, Hk, D = 4099, 5, 2, 128
@@ -145,7 +141,7 @@ def test_qknorm_packed_qkv(head_dim: int, dtype: torch.dtype) -> None:
 def test_apply_qk_norm_empty_batch() -> None:
     """An idle DP-attention rank passes zero tokens, which cannot be viewed per head."""
     from sglang.srt.layers.layernorm import RMSNorm
-    from sglang.srt.models.utils import apply_qk_norm
+    from sglang.srt.layers.qk_norm import apply_qk_norm
     from sglang.srt.runtime_context import publish
     from sglang.srt.server_args import ServerArgs
 

@@ -83,18 +83,24 @@ async fn main() -> Result<()> {
 
     // Build the policies that choose which workers receive each request.
     let (routing_policies, chat_routing, reorg_cleanup) = match routing {
-        ChatRoutingKind::Legacy => (
-            Arc::new(
-                build_policy_registry(
-                    &config,
-                    engine_state.tree(),
-                    engine_state.block_size_oracle(),
-                )
-                .context("build policy registry")?,
-            ),
-            ChatRouting::Legacy,
-            None,
-        ),
+        ChatRoutingKind::Legacy => {
+            tracing::warn!(
+                "--chat-routing legacy keeps the pre-bucket routing path, which a later \
+                 release removes; omit the flag to use the default routing"
+            );
+            (
+                Arc::new(
+                    build_policy_registry(
+                        &config,
+                        engine_state.tree(),
+                        engine_state.block_size_oracle(),
+                    )
+                    .context("build policy registry")?,
+                ),
+                ChatRouting::Legacy,
+                None,
+            )
+        }
         ChatRoutingKind::Reorg => {
             let (resolver, cleanup) = build_reorg_resolver(
                 &config.model,
