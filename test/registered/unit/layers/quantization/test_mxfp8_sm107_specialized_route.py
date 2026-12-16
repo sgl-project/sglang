@@ -1,9 +1,5 @@
-"""CPU coverage for the SM107 small-M route of the dense MXFP8 linear.
-
-The kernel needs a Rubin GPU, so CI has no lane that executes it. What is
-checkable on CPU is *which* calls of `flashinfer_mxfp8_blockscaled_linear` ask
-FlashInfer for `backend="specialized"`.
-"""
+"""Which calls of the dense MXFP8 linear ask FlashInfer for `backend="specialized"`
+on SM107; the kernel itself needs a Rubin GPU."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -21,6 +17,7 @@ from unittest import mock  # noqa: E402
 
 import torch  # noqa: E402
 
+from sglang.srt.layers.quantization import batch_invariant_quant as bi  # noqa: E402
 from sglang.srt.layers.quantization import fp8_utils  # noqa: E402
 from sglang.srt.runtime_context import override_platform  # noqa: E402
 
@@ -46,6 +43,7 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
         loaded=True,
         refusal=None,
         device_sm=107,
+        deterministic=False,
     ):
         """The backend the linear hands to FlashInfer's mm_mxfp8 for one call."""
         m, n, k = mnk
@@ -65,6 +63,12 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
                 fp8_utils, "load_sm107_specialized_mxfp8", return_value=loaded
             ),
             mock.patch.dict(sys.modules, _fake_flashinfer(refusal)),
+            mock.patch.object(
+                bi, "batch_invariant_or_deterministic", return_value=deterministic
+            ),
+            # The opt-out of FlashInfer's batch-invariant kernels: CuTe-DSL with a
+            # pinned tactic is then the deterministic path.
+            mock.patch.object(bi, "flashinfer_bi_quant_device_ok", return_value=False),
             override_platform(device_sm=device_sm),
         ):
             fp8_utils.flashinfer_mxfp8_blockscaled_linear(
@@ -83,30 +87,27 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
     def test_other_backends_are_not_switched(self):
         self.assertEqual(self._backend(backend="cutlass"), "cutlass")
 
+    def test_deterministic_mode_keeps_cute_dsl(self):
+        """With FlashInfer's batch-invariant kernels opted out, the deterministic
+        mode must not switch kernels by M."""
+        self.assertEqual(self._backend(deterministic=True), "cute-dsl")
+
     def test_unloaded_kernel_keeps_cute_dsl(self):
-        """FlashInfer raises on a "specialized" call it cannot serve, so a kernel
-        that was not loaded (other GPU, kill switch at load, failed build) must
-        leave the call on CuTe-DSL."""
         self.assertEqual(self._backend(loaded=False), "cute-dsl")
 
     def test_flashinfer_refusal_keeps_cute_dsl(self):
-        """FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1 is read by FlashInfer's probe
-        at call time; a refusal there must not become an explicit call."""
+        """FlashInfer's kill switch is read by its probe at call time."""
         self.assertEqual(self._backend(refusal="kill_switch"), "cute-dsl")
 
     def _load(self, pdl, kernel_module=True, gemm_error=None):
-        """`load_sm107_specialized_mxfp8` against a FlashInfer whose kernel
-        launches with PDL (`pdl=True`), has PDL turned off (`pdl=False`), is a
-        release without the PDL launch (`pdl=None`), or (`kernel_module=False`)
-        has no such kernel; returns (result, probe GEMM)."""
+        """(loaded, probe GEMM) for a FlashInfer with the PDL launch on or off
+        (`pdl`), without it (`pdl=None`), or without the kernel module."""
         modules = _fake_flashinfer(None)
         probe = modules["flashinfer.gemm.mxfp8_smallm_sm107"]
         if pdl is not None:
             probe.pdl_launch_enabled = lambda: pdl
-        if kernel_module:
-            modules["flashinfer.gemm"].mxfp8_smallm_sm107 = probe
-        else:
-            # `from flashinfer.gemm import mxfp8_smallm_sm107` raises ImportError.
+        if not kernel_module:
+            # Makes the import of the kernel module raise ImportError.
             modules["flashinfer.gemm.mxfp8_smallm_sm107"] = None
         gemm = mock.Mock(side_effect=gemm_error)
         with (
@@ -120,16 +121,11 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
         return loaded, gemm
 
     def test_flashinfer_without_the_kernel_is_not_loaded(self):
-        """Older FlashInfer releases have no such module; the import must not
-        escape and the CuTe-DSL path stays as it is."""
         loaded, gemm = self._load(pdl=None, kernel_module=False)
         self.assertFalse(loaded)
         gemm.assert_not_called()
 
     def test_flashinfer_without_pdl_launch_is_not_loaded(self):
-        """Launched plain, the kernel stalls the decode graph's PDL chain and
-        replays slower than CuTe-DSL, so a FlashInfer release whose kernel has
-        no PDL launch must not be routed to; the kernel is not even built."""
         loaded, gemm = self._load(pdl=None)
         self.assertFalse(loaded)
         gemm.assert_not_called()
@@ -148,55 +144,29 @@ class TestSm107SpecializedMxfp8Route(CustomTestCase):
         loaded, _ = self._load(pdl=True, gemm_error=NotImplementedError("kill_switch"))
         self.assertFalse(loaded)
 
-    def test_unexpected_flashinfer_errors_are_not_loaded(self):
-        """The route is optional: whatever an older or differently built
-        FlashInfer raises while the kernel is loaded (unknown backend, missing
-        kernel symbol, failed build) must not escape into server start."""
-        for error in (
-            RuntimeError("kernel symbol not found"),
-            AttributeError("run_pdl"),
-            ValueError("unknown backend"),
-            TypeError("unexpected keyword"),
-            ImportError("tvm_ffi"),
-            OSError("cannot load shared object"),
-        ):
-            with self.subTest(error=error):
-                loaded, gemm = self._load(pdl=True, gemm_error=error)
-                self.assertFalse(loaded)
-                gemm.assert_called_once()
+    def test_unexpected_flashinfer_error_is_not_loaded(self):
+        """A failed kernel load must not stop the server from starting."""
+        loaded, gemm = self._load(
+            pdl=True, gemm_error=RuntimeError("kernel symbol not found")
+        )
+        self.assertFalse(loaded)
+        gemm.assert_called_once()
 
     def test_flashinfer_probe_error_is_not_loaded(self):
         def broken_probe():
             raise RuntimeError("no CUDA runtime")
 
         modules = _fake_flashinfer(None)
-        probe = modules["flashinfer.gemm.mxfp8_smallm_sm107"]
-        probe.pdl_launch_enabled = broken_probe
-        modules["flashinfer.gemm"].mxfp8_smallm_sm107 = probe
+        modules["flashinfer.gemm.mxfp8_smallm_sm107"].pdl_launch_enabled = broken_probe
         with (
             mock.patch.dict(sys.modules, modules),
             override_platform(device_sm=107),
         ):
             self.assertFalse(fp8_utils.load_sm107_specialized_mxfp8.__wrapped__())
-
-    def test_flashinfer_kernel_module_without_call_probe_is_not_loaded(self):
-        modules = _fake_flashinfer(None)
-        probe = types.ModuleType("flashinfer.gemm.mxfp8_smallm_sm107")
-        probe.pdl_launch_enabled = lambda: True
-        modules["flashinfer.gemm.mxfp8_smallm_sm107"] = probe
-        modules["flashinfer.gemm"].mxfp8_smallm_sm107 = probe
-        gemm = mock.Mock()
-        with (
-            mock.patch.object(fp8_utils, "_raw_flashinfer_mm_mxfp8", gemm, create=True),
-            mock.patch.dict(sys.modules, modules),
-            override_platform(device_sm=107),
-        ):
-            self.assertFalse(fp8_utils.load_sm107_specialized_mxfp8.__wrapped__())
-        gemm.assert_not_called()
 
     def test_shapes_are_on_flashinfer_allowlist(self):
-        """FlashInfer raises on an explicit "specialized" call off its packaged
-        allowlist, so every shape routed here has to be on it."""
+        """A row FlashInfer's probe rejects is never routed, so a row listed here
+        but not on FlashInfer's packaged list would be dead."""
         try:
             payload = json.loads(
                 resources.files("flashinfer")

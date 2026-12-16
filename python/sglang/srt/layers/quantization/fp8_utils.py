@@ -2598,12 +2598,8 @@ def _cudnn_mxfp8_reuses_graphs() -> bool:
     return getattr(gemm_base, "_is_cudnn_override_shape_available", lambda: False)()
 
 
-# (M, N, K) of the dense MXFP8 GEMMs that run FlashInfer's SM107 small-M "specialized"
-# kernel instead of the CuTe-DSL one. M is the decode batch size. Each shape is listed
-# because the decode CUDA graph that contains it replays faster or equal with the
-# route than without (DeepSeek-V4.1 for the 5120 shapes, MiniMax-M3 for the 6144
-# shapes). Shapes the kernel serves that replay slower inside the graph stay out:
-# the K=5120 shapes at M=32, (4, 6144, 1024) and (12, 1536, 6144).
+# SGLang's own list, not a copy of FlashInfer's: the (M, N, K) whose decode CUDA graph
+# replayed no slower with FlashInfer's SM107 small-M kernel than with CuTe-DSL.
 _SM107_SPECIALIZED_MXFP8_MNK = frozenset(
     [(m, 5120, 576) for m in (1, 2, 4, 8)]
     + [(m, 5120, 2048) for m in (1, 2, 4, 8)]
@@ -2618,35 +2614,19 @@ _SM107_SPECIALIZED_MXFP8_MNK = frozenset(
 
 @lru_cache(maxsize=1)
 def load_sm107_specialized_mxfp8() -> bool:
-    """Build and load FlashInfer's SM107 small-M MXFP8 kernel; False when it is
-    unavailable (a FlashInfer release without the kernel or without its PDL
-    launch, the PDL launch turned off, FLASHINFER_SPECIALIZED_KERNEL_DISABLE=1,
-    a failed JIT build). The route is optional, so no failure here may stop
-    the server from starting: every one of them leaves the CuTe-DSL path as
-    it is."""
+    """Build and load FlashInfer's SM107 small-M MXFP8 kernel. The route is optional:
+    any failure returns False and leaves the CuTe-DSL path as it is."""
     if get_platform().device_sm != 107:
         return False
     try:
-        from flashinfer.gemm import mxfp8_smallm_sm107
+        from flashinfer.gemm.mxfp8_smallm_sm107 import pdl_launch_enabled
 
-        # In the decode graph these GEMMs sit between programmatic-dependent-
-        # launch kernels. Launched plain, the kernel stalls that chain and
-        # replays slower than CuTe-DSL, so a FlashInfer that does not launch it
-        # with PDL (an older release, or
-        # FLASHINFER_MXFP8_SMALLM_SM107_PDL_DISABLE=1) is not used. The route
-        # also needs the per-call probe.
-        pdl_launch_enabled = getattr(mxfp8_smallm_sm107, "pdl_launch_enabled", None)
-        usable = (
-            pdl_launch_enabled is not None
-            and hasattr(mxfp8_smallm_sm107, "specialized_mm_mxfp8_eligible")
-            and pdl_launch_enabled()
-        )
+        # Use the kernel only with a PDL launch; a plain launch stalls the PDL
+        # chain in the decode graph.
+        usable = pdl_launch_enabled()
     except ImportError:
-        # FlashInfer releases without the kernel: the CuTe-DSL path is unchanged.
         return False
     except Exception as e:
-        # A FlashInfer whose kernel module does not import cleanly or has a
-        # different interface.
         logger.warning("FlashInfer SM107 small-M MXFP8 kernel is not used: %r", e)
         return False
     if not usable:
@@ -2676,10 +2656,12 @@ def load_sm107_specialized_mxfp8() -> bool:
         logger.info("FlashInfer SM107 small-M MXFP8 kernel is not used: %s", e)
         return False
     except Exception as e:
-        # Anything else from a FlashInfer that is older or built differently
-        # (unknown backend, missing kernel symbol, failed JIT build).
         logger.warning("FlashInfer SM107 small-M MXFP8 kernel is not used: %r", e)
         return False
+    logger.info(
+        "FlashInfer SM107 small-M MXFP8 kernel is loaded for %d (M, N, K) shapes",
+        len(_SM107_SPECIALIZED_MXFP8_MNK),
+    )
     return True
 
 
@@ -2794,7 +2776,9 @@ def flashinfer_mxfp8_blockscaled_linear(
 
     if (
         backend == "cute-dsl"
-        and not batch_invariant
+        # The specialized kernel sums in a different order than CuTe-DSL, so a row's
+        # bits would depend on M under the deterministic mode.
+        and not mode_on
         and _sm107_specialized_mxfp8(
             q_input=q_input,
             weight_t=weight.t(),
