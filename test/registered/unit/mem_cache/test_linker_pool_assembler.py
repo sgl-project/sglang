@@ -783,6 +783,9 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
                     ),
                 ),
                 patch.object(MLATokenToKVPool, "rows_are_dcp_collapsed", new=True),
+                patch.object(
+                    linker_pool_assembler, "dsa_shards_index_k", return_value=True
+                ),
             ):
                 return resolve_hybrid_device_pool_group(
                     kvcache=kvcache,
