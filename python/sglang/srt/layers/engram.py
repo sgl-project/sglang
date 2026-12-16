@@ -1635,36 +1635,19 @@ class EngramEmbedding(nn.Module):
             return out
         parallel = get_parallel()
         if (
-            is_npu()
-            and forward_batch is not None
+            forward_batch is not None
             and parallel.attn_cp_size > 1
             and parallel.attn_dp_size > 1
+            and (model_ops := _get_model_ops()) is not None
         ):
+            # All TP shards must look up the same IDs, including idle DP peers.
+            # Only eager prefill can exchange the physical row counts on the host.
             if forward_batch.is_extend_in_batch:
-                # CP and DP padding need not describe the same physical rows.
-                # Exchange actual rank-local shapes on eager prefill, including
-                # idle peers, rather than indexing a DP scratch buffer with CP
-                # counts. Decode retains its graph-safe fixed-buffer path.
-                group = parallel.tp_group
-                sizes = [None] * self.tp_size
-                torch.distributed.all_gather_object(
-                    sizes, indices.shape[0], group=group.cpu_group
+                ids, local = model_ops.gather_engram_cp_indices(
+                    indices, parallel.tp_group
                 )
-                if sum(sizes) == 0:
-                    return self.new_rows(indices)
-                # Use fixed-size HCCL collectives; GroupCoordinator.all_gatherv
-                # requires the CUDA PyNccl communicator.
-                rows = max(sizes)
-                padded = indices.new_zeros((rows, *indices.shape[1:]))
-                padded[: indices.shape[0]].copy_(indices)
-                ids = indices.new_empty((self.tp_size * rows, *indices.shape[1:]))
-                group.all_gather_into_tensor(ids, padded)
-                values = self._lookup(ids)
-                start = rows * parallel.tp_rank
-                return values[start : start + sizes[parallel.tp_rank]].contiguous()
-            # CP shards hold different tokens, and each DP group holds different
-            # requests. Gather all their indices before reducing TP-sharded
-            # table rows. Idle/non-CP peers must enter the same collectives.
+                return self._lookup(ids)[local].contiguous()
+            # The fixed-size DP buffer handles both replicated and sharded rows.
             cp_shard_counts = None
             if cp_all_tokens:
                 metadata = forward_batch.attn_cp_metadata
@@ -1677,7 +1660,6 @@ class EngramEmbedding(nn.Module):
         if cp_all_tokens and self.tp_size > 1:
             # Prefill CP: gather the hash ids over the CP group first so every
             # TP rank looks up the same indices, then keep this rank's slice.
-            parallel = get_parallel()
             local_rows = indices.shape[0]
             all_indices = indices.new_empty(
                 (parallel.attn_cp_size * local_rows, *indices.shape[1:])
@@ -1685,7 +1667,7 @@ class EngramEmbedding(nn.Module):
             attn_cp_all_gather_into_tensor(all_indices, indices.contiguous())
             start = parallel.attn_cp_rank * local_rows
             return self._lookup(all_indices)[start : start + local_rows]
-        if self.tp_size > 1 and get_parallel().attn_dp_size > 1:
+        if self.tp_size > 1 and parallel.attn_dp_size > 1:
             return self._dp_sharded_lookup(indices, forward_batch)
         return self._lookup(indices)
 
@@ -1911,16 +1893,7 @@ class EngramEmbedding(nn.Module):
             device=values.device,
         )
         padding = forward_batch.dp_padding_mode
-        if is_npu() and get_parallel().attn_cp_size > 1:
-            # CP prefill shards and replicated decode rows use different local
-            # slices, but must share the full-TP reduction on every DP rank.
-            dp_scatter(
-                local,
-                self._reduce_owned_rows(values),
-                forward_batch,
-                cp_shard_counts=cp_shard_counts,
-            )
-        elif (
+        if (
             padding is not None
             and padding.is_max_len()
             and self.tp_size == get_parallel().attn_dp_size
@@ -1933,7 +1906,12 @@ class EngramEmbedding(nn.Module):
             else:
                 dp_reduce_scatter_tensor(local, values)
         else:
-            dp_scatter(local, self._reduce_owned_rows(values), forward_batch)
+            dp_scatter(
+                local,
+                self._reduce_owned_rows(values),
+                forward_batch,
+                cp_shard_counts=cp_shard_counts,
+            )
         return local.view(*indices.shape, self.dim)
 
 
