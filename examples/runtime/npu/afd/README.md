@@ -53,6 +53,14 @@ ASCEND_RT_VISIBLE_DEVICES=8,9,10,11,12,13,14,15 bash examples/runtime/npu/afd/la
 ASCEND_RT_VISIBLE_DEVICES=7 bash examples/runtime/npu/afd/launch.sh mixed
 ```
 
+For V4 Flash on A3 with CANN 9.2, set `SGLANG_NPU_AFD_MHC_PRE_V2=1` on
+the attention worker to select the experimental `cann_ops_transformers_cann920_v2`
+implementation of `mhc_pre_dpskv4`. This requires a matching sgl-kernel-npu
+build and may compile the operator at startup. The default leaves the choice
+to the installed SDK. The FFN process needs no change. Run
+`python test/manual/npu/afd/test_mhc.py` on one NPU to check the selector
+and compare all three output tensors with the default implementation.
+
 For DSpark, set `AFD_DSPARK=1` in both shells before launching. This
 adds three draft stages under `mtp.0` to `mtp.2` with wire layer IDs
 43 to 45. Once both roles are ready, run the greedy smoke test.
