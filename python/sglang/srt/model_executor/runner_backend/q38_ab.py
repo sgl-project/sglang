@@ -119,6 +119,14 @@ KEYS = {
     "SGLANG_Q38_GDN_FRONT_SPLITK_TP1": [],
     "SGLANG_Q38_GDN_FRONT_SPLITK_MIN_ROWS": [],
     "SGLANG_Q38_GDN_FRONT_SPLITK_STAGES": [],
+    # LLGF1 FP8 front (llgf1/ovl): q38_mkgdn_front reads these per call; e4m3 weights from FP8DD1's gdn_in copies,
+    # so boot SGLANG_Q38_FP8DD=1 (SGLANG_Q38_FP8DD_ATTACH may be just gdn_in); without a copy it stays BF16
+    "SGLANG_Q38_GDN_FRONT_FP8": [],
+    "SGLANG_Q38_GDN_FRONT_FP8_ROWS": [],
+    "SGLANG_Q38_GDN_FRONT_FP8_STAGES": [],
+    # LLGF1 HC real smem (llgf1/ovl dense_bf16_gemm_sm100_splitk_epilogue.py): _get_compiled_splitk_kernel reads it per
+    # call; HC down/up launch with the smem they allocate instead of the whole SM (same code and bits)
+    "SGLANG_Q38_HC_REAL_SMEM": [],
     # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
     "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],
     "SGLANG_Q38_MTP_FC_ROUTE": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_FC_ROUTE", _b())],

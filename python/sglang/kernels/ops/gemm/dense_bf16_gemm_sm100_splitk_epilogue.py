@@ -14,6 +14,7 @@ use kernel coordinates: kernel-M carries public N and kernel-N carries public M.
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -352,6 +353,9 @@ _GATE_TILE_ALIGN_BYTES = 16
 class SplitKDenseGemmKernel:
     """Standalone BF16/FP16 GEMM with a cluster-local split-K reduction."""
 
+    # LLGF1 SGLANG_Q38_HC_REAL_SMEM: _get_compiled_splitk_kernel may lower it; the default is the whole SM (stock).
+    launch_smem = utils.get_smem_capacity_in_bytes("sm_100")
+
     def __init__(
         self,
         *,
@@ -441,7 +445,7 @@ class SplitKDenseGemmKernel:
             ),
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
-            smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
+            smem=cute.Int64(self.launch_smem),
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -1132,7 +1136,11 @@ def _get_compiled_splitk_kernel(
     epilogue_scale: float = 1.0,
     epilogue_group: int = 1,
 ):
+    # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
+    # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
+    real_smem = os.environ.get("SGLANG_Q38_HC_REAL_SMEM", "0") == "1"
     key = (
+        real_smem,
         dtype,
         tactic,
         use_pdl,
@@ -1159,6 +1167,11 @@ def _get_compiled_splitk_kernel(
         epilogue_scale=epilogue_scale,
         epilogue_group=epilogue_group,
     )
+    if real_smem:
+        need = _smem_bytes(tactic, tactic.ab_stages)
+        if epilogue_mode == "gate":
+            need = _align_up(need, _GATE_TILE_ALIGN_BYTES) + tactic.mma_m * tactic.mma_n * _FP32_BYTES
+        kernel.launch_smem = int(need) + 1024
     compile_tensors = _make_compile_repr_tensors(
         dtype, has_bias, *leading_dims, epilogue_mode=epilogue_mode
     )
