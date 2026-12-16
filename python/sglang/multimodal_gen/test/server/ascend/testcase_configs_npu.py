@@ -1,4 +1,6 @@
 import os
+import shlex
+from dataclasses import replace
 
 from sglang.multimodal_gen.test.server.testcase_configs import (
     T2V_PROMPT,
@@ -16,7 +18,6 @@ def use_modelscope(name: str):
     return os.path.join(MODELSCOPE_MODEL_WEIGHTS_DIR, name)
 
 
-COSMOS3_NANO_WEIGHTS_PATH = use_modelscope("nv-community/Cosmos3-Nano")
 ERNIE_IMAGE_WEIGHTS_PATH = use_modelscope("PaddlePaddle/ERNIE-Image")
 FLUX_2_DEV_WEIGHTS_PATH = use_modelscope("black-forest-labs/FLUX.2-dev")
 FLUX_2_KLEIN_4B_WEIGHTS_PATH = use_modelscope("black-forest-labs/FLUX.2-klein-4B")
@@ -99,6 +100,10 @@ ONE_NPU_CASES: list[DiffusionTestCase] = [
     ),
 ]
 
+# NPU CI reaches the image host through a proxy. Use multipart upload because
+# server-side URL downloads require a direct connection.
+TI2VA_IMAGE_UPLOAD_PARAMS = replace(TI2V_sampling_params, direct_url_test=False)
+
 TWO_NPU_CASES: list[DiffusionTestCase] = [
     # === Text to Image (T2I) ===
     DiffusionTestCase(
@@ -153,7 +158,13 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
                 "--sp-degree",
                 "1",
                 "--attention-backend",
-                "laser_attn",
+                "ascend_sparse_attn",
+                "--attention-backend-config",
+                shlex.quote(
+                    '{"sparse_type":"rf_v3","precision":"bf16","sparsity":0.6,'
+                    '"skip_first_steps":10,"skip_last_steps":5,'
+                    '"dense_kwargs":{"precision":"bf16"}}'
+                ),
                 "--component-residency",
                 "text_encoder=layerwise-offload",
             ],
@@ -210,7 +221,7 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
             ulysses_degree=2,
             extras=EXTRAS_DISABLE_WARMUP,
         ),
-        TI2V_sampling_params,
+        TI2VA_IMAGE_UPLOAD_PARAMS,
         run_consistency_check=False,
     ),
     DiffusionTestCase(
@@ -225,6 +236,7 @@ TWO_NPU_CASES: list[DiffusionTestCase] = [
             },
             extras=EXTRAS_DISABLE_WARMUP,
         ),
+        TI2VA_IMAGE_UPLOAD_PARAMS,
         run_consistency_check=False,
     ),
 ]

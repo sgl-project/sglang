@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from typing import TYPE_CHECKING, Dict, List, Optional, Union
+from typing import Dict, List, Optional, Union
 
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
@@ -16,10 +16,8 @@ from sglang.srt.runtime_context import (
     get_memory,
 )
 from sglang.srt.utils.common import run_with_deadline
+from sglang.srt.utils.device import get_device_module, is_npu
 from sglang.srt.utils.network import NetworkAddress, get_free_port, get_local_ip_auto
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -218,7 +216,8 @@ class MooncakeTransferEngine(KVTransferEngine):
         device_name: Optional[str],
     ) -> None:
         """Initialize the mooncake instance."""
-        if envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE.get():
+        use_ascend_transfer = envs.ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE.get()
+        if use_ascend_transfer:
             npu_phy_id = envs.ASCEND_NPU_PHY_ID.get()
             suffix = self.gpu_id if npu_phy_id == -1 else npu_phy_id
             hostname += f":{get_free_port()}:npu_{suffix}"
@@ -228,13 +227,19 @@ class MooncakeTransferEngine(KVTransferEngine):
             # Default is "rdma"; set MOONCAKE_PROTOCOL=efa on AWS EFA hardware.
             protocol = envs.MOONCAKE_PROTOCOL.get()
 
-        ret_value = run_with_deadline(
-            lambda: self.engine.initialize(
+        def initialize_engine():
+            # Ascend Direct reads the device context of the deadline thread.
+            if use_ascend_transfer and is_npu():
+                get_device_module().set_device(self.gpu_id)
+            return self.engine.initialize(
                 hostname,
                 "P2PHANDSHAKE",
                 protocol,
                 device_name if device_name is not None else "",
-            ),
+            )
+
+        ret_value = run_with_deadline(
+            initialize_engine,
             timeout_s=envs.SGLANG_DISAGGREGATION_ENGINE_INIT_TIMEOUT.get(),
             what=f"Mooncake TransferEngine.initialize({hostname!r}, {protocol!r}, {device_name!r})",
         )
@@ -359,6 +364,27 @@ def get_mooncake_transfer_engine() -> Optional[KVTransferEngine]:
     return _mooncake_transfer_engine
 
 
+def _hicache_mooncake_store_uses_rdma() -> bool:
+    """MooncakeStore reuses the shared engine only with protocol "rdma"; for any
+    other protocol it builds its own, so creating the shared one is wasted."""
+    try:
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_store import (
+            load_mooncake_store_config,
+        )
+
+        extra_config = HybridCacheController.parse_storage_backend_extra_config(
+            get_memory().hicache_storage_backend_extra_config
+        )[0]
+        return load_mooncake_store_config(extra_config).protocol == "rdma"
+    except Exception as e:
+        # Keep the shared engine; the store reports a bad config when it starts.
+        logger.debug("Could not resolve the HiCache Mooncake protocol: %s", e)
+        return True
+
+
 def maybe_init_shared_mooncake_transfer_engine(*, gpu_id: int) -> None:
     """
     Need MooncakeTransferEngine when:
@@ -375,6 +401,7 @@ def maybe_init_shared_mooncake_transfer_engine(*, gpu_id: int) -> None:
             get_memory().enable_hierarchical_cache
             and get_memory().hicache_storage_backend == "mooncake"
             and envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
+            and _hicache_mooncake_store_uses_rdma()
         )
         or (
             get_disagg().encoder_only

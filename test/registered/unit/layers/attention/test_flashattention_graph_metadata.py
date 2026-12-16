@@ -5,6 +5,10 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.test.test_utils import maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
 import sglang.srt.model_executor.model_runner as model_runner_module
 import sglang.srt.speculative.spec_utils as spec_utils
 from sglang.srt.configs.model_config import AttentionArch
@@ -15,11 +19,18 @@ from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import (
+    register_amd_ci,
+    register_cpu_ci,
+    register_cuda_ci,
+)
 from sglang.test.test_utils import CustomTestCase
 
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 def _plain_id_spaces():
@@ -47,7 +58,7 @@ class _DraftWidthModelRunner:
         )
         self.device = "cpu"
         self.req_to_token_pool = SimpleNamespace(
-            req_to_token=torch.zeros((3, 128), dtype=torch.int32)
+            row_width=128, req_to_token=torch.zeros((3, 128), dtype=torch.int32)
         )
         self.token_to_kv_pool = SimpleNamespace(
             layer_router=SimpleNamespace(routes_to=lambda _kind: False)
@@ -205,7 +216,7 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
         backend.full_cg_prefill_metadata = None
         backend.use_sliding_window_kv_pool = True
         backend.max_num_pages = 4
-        backend.max_context_len = 4
+        backend.max_kv_len = 4
         backend.page_size = 1
         backend.req_to_token = torch.zeros((1, 4), dtype=torch.int32)
         backend.token_to_kv_pool = SimpleNamespace(
@@ -241,10 +252,11 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
 
     def test_empty_cpu_sequence_lengths_use_static_bound(self):
         backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
-        backend.max_context_len = 16
+        backend.use_mla = False
         backend.req_to_token_pool = SimpleNamespace(
-            req_to_token=torch.zeros((1, 16), dtype=torch.int32)
+            row_width=16, req_to_token=torch.zeros((1, 16), dtype=torch.int32)
         )
+        backend.max_kv_len = 16
         # A real source over the stub pool: the probe disables it, giving the
         # backend the strict passthrough view it now reads its tables from.
         backend.runner_ids = RunnerIds(
@@ -274,6 +286,95 @@ class TestFlashAttentionGraphMetadata(CustomTestCase):
         backend.init_forward_metadata(forward_batch)
 
         self.assertEqual(backend.forward_metadata.max_seq_len_k, 16)
+
+
+class TestFlashAttentionMlaDcpMetadata(CustomTestCase):
+    @staticmethod
+    def _backend():
+        backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
+        backend.device = "cpu"
+        backend.use_mla = True
+        backend.fa_impl_ver = 3
+        backend.max_kv_len = 16
+        backend.max_num_pages = 16
+        backend.page_size = 1
+        backend._get_scheduler_metadata = None
+        backend.local_attn_builder = None
+        backend.use_sliding_window_kv_pool = False
+        backend.topk = 1
+        backend.speculative_num_draft_tokens = None
+        backend.is_encoder_decoder = False
+        backend.init_cuda_graph_state(max_bs=4, max_num_tokens=4)
+        return backend
+
+    @staticmethod
+    def _decode_batch(seq_lens):
+        return SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=len(seq_lens),
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
+            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
+            req_pool_indices=torch.arange(len(seq_lens), dtype=torch.int64),
+            spec_info=None,
+            encoder_lens=None,
+        )
+
+    def test_graph_decode_metadata_views_the_max_bs_buffers(self):
+        """Each captured batch size must not allocate its own DCP page table."""
+        backend = self._backend()
+        buffers = backend.decode_cuda_graph_metadata
+        fills = []
+        backend._fill_mla_dcp_decode_page_table = lambda page_table, _indices, lens: (
+            fills.append((page_table, lens))
+        )
+        with get_parallel().override(
+            dcp_enabled=True, attn_dcp_size=2, attn_dcp_rank=1
+        ):
+            for seq_lens, local_lens in (
+                ([0, 1, 3, 4], [0, 0, 1, 2]),
+                ([5, 2], [2, 1]),
+                ([6, 0, 1, 2], [3, 0, 0, 1]),
+            ):
+                bs = len(seq_lens)
+                captured = buffers.get(bs)
+                backend.init_forward_metadata_out_graph(
+                    self._decode_batch(seq_lens), in_capture=captured is None
+                )
+                metadata = backend.forward_metadata
+                if captured is not None:
+                    self.assertIs(metadata, captured)
+                self.assertEqual(
+                    metadata.page_table.data_ptr(), buffers["page_table"].data_ptr()
+                )
+                self.assertEqual(tuple(metadata.page_table.shape), (bs, 8))
+                self.assertEqual(metadata.max_seq_len_k, 8)
+                self.assertEqual(metadata.cache_seqlens_int32.tolist(), local_lens)
+                self.assertEqual(
+                    metadata.cu_seqlens_k.tolist(),
+                    [0] + torch.tensor(local_lens).cumsum(0).tolist(),
+                )
+                self.assertEqual(metadata.cu_seqlens_q.tolist(), list(range(bs + 1)))
+                self.assertEqual(
+                    fills[-1][0].data_ptr(), metadata.page_table.data_ptr()
+                )
+                self.assertEqual(fills[-1][0].stride(0), metadata.page_table.stride(0))
+                self.assertEqual(
+                    fills[-1][0].shape[1], max(1, (max(seq_lens) + 1) // 2)
+                )
+
+    def test_empty_local_rows_are_neutral_for_the_lse_merge(self):
+        o = torch.ones(3, 2, 4)
+        o[0] = o[2] = torch.nan
+        softmax_lse = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+
+        masked_o, lse = flashattention_module._mask_empty_dcp_decode_rows(
+            o, softmax_lse, torch.tensor([0, 5, 0], dtype=torch.int32)
+        )
+
+        self.assertTrue(torch.equal(masked_o[[0, 2]], torch.zeros(2, 2, 4)))
+        self.assertTrue(torch.equal(masked_o[1], o[1]))
+        self.assertTrue(torch.isneginf(lse[[0, 2]]).all())
+        self.assertTrue(torch.equal(lse[1], softmax_lse[:, 1]))
 
 
 class TestSpecReadSeqLenDelta(CustomTestCase):
@@ -348,6 +449,7 @@ class TestUnifiedVerifyGraphMetadata(CustomTestCase):
         bs, pages, delta = 3, 6, 3
         b = FlashAttentionBackend.__new__(FlashAttentionBackend)
         b.fa_impl_ver = 4
+        b.use_mla = False
         b.topk = 1
         b.page_size = ps
         b.max_num_pages = pages
@@ -453,6 +555,147 @@ class TestUnifiedVerifyGraphMetadata(CustomTestCase):
                         virtual = int(tokens[row, page * ps]) // ps
                         expected[lane, page] = max(0, int(physical[virtual]))
                 torch.testing.assert_close(table.cpu(), expected)
+
+
+def _ring_fa_backend(page_size=4):
+    from sglang.srt.speculative.dflash_draft_ring import (
+        DFlashDraftKVRing,
+        draft_kv_ring_paged_rows_per_req,
+    )
+
+    b = FlashAttentionBackend.__new__(FlashAttentionBackend)
+    b.page_size = page_size
+    b.max_num_pages = 128 // page_size
+    b.device = "cpu"
+    b.topk = 1
+    b.speculative_num_draft_tokens = 4
+    b.use_mla = False
+    b.is_prefill_aware_swa = False
+    b.has_swa = True
+    b.use_sliding_window_kv_pool = False
+    b.req_to_token_pool = SimpleNamespace(
+        row_width=128, req_to_token=torch.zeros((4, 128), dtype=torch.int32)
+    )
+    b.max_kv_len = 128
+    b.req_to_token = b.req_to_token_pool.req_to_token
+    b.runner_ids = RunnerIds(
+        req_to_token=b.req_to_token,
+        token_to_kv_pool_allocator=SimpleNamespace(hands_out_virtual_ids=False),
+        token_to_kv_pool=SimpleNamespace(id_spaces=_plain_id_spaces),
+        page_size=page_size,
+        device="cpu",
+    )
+    b._compute_scheduler_metadata = lambda *_: None
+    b._maybe_init_local_attn_metadata = lambda *_: None
+    ring = DFlashDraftKVRing(
+        rows_per_req=draft_kv_ring_paged_rows_per_req(
+            window_left=15, block_size=4, page_size=page_size
+        ),
+        dcp_size=1,
+        req_to_token_rows=4,
+        device="cpu",
+        window_left=15,
+        dcp_rank=0,
+        pool=SimpleNamespace(maybe_get_custom_mem_pool=lambda: None),
+        page_size=page_size,
+    )
+    ring.min_pos.copy_(torch.tensor([0, 10, 0, 3], dtype=torch.int32))
+    b.set_draft_kv_ring(ring)
+    return b, ring
+
+
+class TestDraftKVRingReads(CustomTestCase):
+    def _assert_ring_table(self, table, ring, reqs):
+        cols = torch.arange(table.shape[1]) % ring.pages_per_req
+        for row, req in enumerate(reqs):
+            expected = (1 + req * ring.pages_per_req + cols).to(torch.int32)
+            self.assertTrue(torch.equal(table[row], expected))
+
+    def test_eager_verify_reads_the_ring(self):
+        b, ring = _ring_fa_backend()
+        reqs, seq_lens = [1, 3], [30, 50]
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            ragged_verify_layout=None,
+            seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
+            batch_size=2,
+            seq_lens_cpu=torch.tensor(seq_lens, dtype=torch.int64),
+            spec_info=SimpleNamespace(),
+            req_pool_indices=torch.tensor(reqs, dtype=torch.int64),
+            encoder_lens=None,
+        )
+        b.init_forward_metadata(fb)
+        m = b.forward_metadata
+        self.assertEqual(m.cache_seqlens_int32.tolist(), [30 - 10 + 4, 50 - 3 + 4])
+        self.assertEqual(m.cu_seqlens_k.tolist(), [0, 24, 75])
+        self.assertEqual(m.page_table.dtype, torch.int32)
+        self.assertGreaterEqual(m.page_table.shape[1] * b.page_size, 51)
+        self._assert_ring_table(m.page_table, ring, reqs)
+
+    def test_graph_verify_reads_the_ring(self):
+        b, ring = _ring_fa_backend()
+        calls = []
+
+        def recorded(cache_seqlens, cu_seqlens_k, page_table, *args, **kwargs):
+            seq_lens, delta = args[3], args[4]
+            calls.append(kwargs["skip_page_table"])
+            n = seq_lens.numel()
+            cache_seqlens[:n].copy_(seq_lens + delta)
+            cu_seqlens_k[1 : n + 1].copy_(torch.cumsum(cache_seqlens[:n], 0))
+
+        metadata = flashattention_module.FlashAttentionMetadata()
+        metadata.cache_seqlens_int32 = torch.zeros(2, dtype=torch.int32)
+        metadata.cu_seqlens_k = torch.zeros(3, dtype=torch.int32)
+        metadata.page_table = torch.full((2, b.max_num_pages), -1, dtype=torch.int32)
+        metadata.swa_page_table = None
+        b.target_verify_metadata = {2: metadata}
+        reqs = torch.tensor([3, 1], dtype=torch.int64)
+        with patch.object(
+            flashattention_module, "normal_decode_set_metadata", recorded
+        ):
+            b._apply_cuda_graph_metadata(
+                plan=None,
+                bs=2,
+                req_pool_indices=reqs,
+                seq_lens=torch.tensor([90, 11], dtype=torch.int64),
+                encoder_lens=None,
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                spec_info=SimpleNamespace(),
+                seq_lens_cpu=None,
+            )
+        self.assertEqual(calls, [True])
+        self.assertEqual(metadata.cache_seqlens_int32.tolist(), [87 + 4, 1 + 4])
+        self._assert_ring_table(metadata.page_table, ring, [3, 1])
+
+    def test_other_modes_stay_inside_the_ring(self):
+        b, ring = _ring_fa_backend()
+        fb = SimpleNamespace(
+            forward_mode=ForwardMode.DECODE,
+            ragged_verify_layout=None,
+            seq_lens=torch.tensor([100, 7], dtype=torch.int64),
+            batch_size=2,
+            seq_lens_cpu=torch.tensor([100, 7], dtype=torch.int64),
+            spec_info=None,
+            req_pool_indices=torch.tensor([2, 0], dtype=torch.int64),
+            encoder_lens=None,
+        )
+        b.init_forward_metadata(fb)
+        table = b.forward_metadata.page_table
+        self.assertEqual(b.forward_metadata.cache_seqlens_int32.tolist(), [100, 7])
+        self.assertTrue(int(table.min()) >= 1)
+        self.assertTrue(int(table.max()) < 1 + 4 * ring.pages_per_req)
+
+    def test_only_a_plain_paged_pool_takes_a_ring(self):
+        for attr, value in (
+            ("use_sliding_window_kv_pool", True),
+            ("topk", 2),
+            ("use_mla", True),
+        ):
+            with self.subTest(attr):
+                b, ring = _ring_fa_backend()
+                setattr(b, attr, value)
+                with self.assertRaises(ValueError):
+                    b.set_draft_kv_ring(ring)
 
 
 if __name__ == "__main__":

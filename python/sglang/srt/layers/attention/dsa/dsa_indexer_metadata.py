@@ -54,6 +54,10 @@ class BaseIndexerMetadata(ABC):
         Return: (tokens, ), (tokens, ) int32, k_start and k_end in kv cache(token,xxx) for each token.
         """
 
+    def get_indexer_kvcache_start_cpu(self) -> Optional[torch.Tensor]:
+        """k_start of get_indexer_kvcache_range on the host, or None to have it read back."""
+        return None
+
     def get_indexer_seq_len_cpu(self) -> torch.Tensor:
         """
         Return: seq lens for each batch.
@@ -106,11 +110,14 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
     # prefill-CP shards also take the exact v2 packed PAGED extend top-k
     # (see DSATopKBackend); unsharded batches take it either way
     packed_extend_topk: bool = False
+    indexer_page_table: Optional[torch.Tensor] = None
 
     def get_seqlens_int32(self) -> torch.Tensor:
         return self.attn_metadata.cache_seqlens_int32
 
     def get_page_table_64(self) -> torch.Tensor:
+        if self.indexer_page_table is not None:
+            return self.indexer_page_table
         return self.attn_metadata.real_page_table
 
     def get_logical_page_table(self) -> torch.Tensor:
@@ -125,6 +132,9 @@ class DSAIndexerMetadata(BaseIndexerMetadata):
 
     def get_indexer_kvcache_range(self) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.attn_metadata.indexer_k_start_end
+
+    def get_indexer_kvcache_start_cpu(self) -> Optional[torch.Tensor]:
+        return self.attn_metadata.indexer_k_start_cpu
 
     def get_indexer_seq_len(self) -> torch.Tensor:
         return self.attn_metadata.indexer_seq_lens

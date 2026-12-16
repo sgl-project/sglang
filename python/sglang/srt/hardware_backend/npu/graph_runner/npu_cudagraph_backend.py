@@ -72,9 +72,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
         )
-        self._enable_torch_compile = getattr(
-            cuda_graph_runner, "enable_torch_compile", False
-        )
         # Reuse one device-bound worker for graph input updates.
         self._update_executor = ThreadPoolExecutor(
             max_workers=1,
@@ -159,11 +156,17 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 mla_backend.forward_metadata.seq_lens_cpu_list[: runner.raw_bs]
             )
             return seq_lens + [0] * (runner.bs - len(seq_lens))
-        if forward_batch.forward_mode.is_target_verify():
+        if forward_batch.forward_mode.is_target_verify() or (
+            forward_batch.forward_mode.is_idle()
+            and runner.model_runner.spec_algorithm.is_dflash()
+        ):
             # Only DFlash refreshes forward_metadata.seq_lens_cpu_list at
             # replay; other algorithms keep the capture-time list, so
             # recompute from the live batch as before — reading the
             # backend list there would replay stale capture-time lengths.
+            # The IDLE arm covers a dflash idle rank replaying the verify
+            # graph with an empty live batch; graph.update must carry the
+            # planned (non-zero) lengths.
             if runner.model_runner.spec_algorithm.is_dflash():
                 _attn = runner.attn_backend
                 _meta = getattr(_attn, "forward_metadata", None)
@@ -332,6 +335,9 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                 bs=runner.bs,
                 raw_bs=runner.raw_bs,
                 num_tokens=runner.bs * runner.captured_req_width,
+                global_num_tokens_cpu=runner._global_num_tokens_for_graph(
+                    runner.bs * runner.captured_req_width
+                ),
                 seq_len_fill_value=runner.seq_len_fill_value,
                 capture_forward_mode=runner.capture_forward_mode,
                 is_encoder_decoder=runner.is_encoder_decoder,
@@ -345,9 +351,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     def prepare_capture_forward(self, model, enable_compile, **kwargs):
         """Yield the capture forward callable; restore temporary state on exit."""
         if enable_compile:
+            # fullgraph=False: holding it would mean reworking the msgspec
+            # state objects on the shared model execution path, which Dynamo
+            # cannot construct, for +0.07%..+1.25%.
             yield torch.compile(
                 torch.no_grad()(model.forward),
-                fullgraph=True,
+                fullgraph=False,
                 dynamic=False,
                 backend=get_compiler_backend("npugraph_ex"),
             )
@@ -434,11 +443,6 @@ class NPUCudaGraphBackend(BaseGraphBackend):
 
         graph = torch.npu.NPUGraph()
 
-        if self._enable_torch_compile:
-            skip_guard_context = torch.compiler.set_stance(skip_guard_eval_unsafe=True)
-        else:
-            skip_guard_context = empty_context()
-
         graph_ctx: Callable[..., AbstractContextManager]
         if (
             self._memory_saver_adapter is not None
@@ -451,14 +455,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         else:
             graph_ctx = torch.npu.graph
 
-        with (
-            skip_guard_context,
-            graph_ctx(
-                graph,
-                pool=self._pool,
-                stream=self._capture_stream,
-                auto_dispatch_capture=True,
-            ),
+        with graph_ctx(
+            graph,
+            pool=self._pool,
+            stream=self._capture_stream,
+            auto_dispatch_capture=True,
         ):
             out = forward_fn()
 
