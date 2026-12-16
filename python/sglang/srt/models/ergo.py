@@ -55,6 +55,9 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
 from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.utils import is_gfx95_supported
+
+_is_gfx95 = is_gfx95_supported()
 
 
 class ErgoModel(nn.Module):
@@ -355,6 +358,20 @@ class ErgoMoEFeedForward(nn.Module):
                 routed_slice,
                 num_tokens=hidden_states.shape[0],
                 combine_shared=combine_shared,
+            )
+        if (
+            _is_gfx95
+            and shared.shape[0] > 0
+            and shared.dtype == routed.dtype == hidden_states.dtype == torch.bfloat16
+            and shared.is_contiguous()
+            and routed.is_contiguous()
+        ):
+            return fused_rmsnorm(
+                shared,
+                self.shared_expert_output_norm.scale,
+                self.rms_norm_eps,
+                inplace=True,
+                post_add=routed,
             )
         shared_normed = _rms_norm_rows_(
             shared, self.shared_expert_output_norm.scale, self.rms_norm_eps
