@@ -78,7 +78,6 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     is_cpu,
-    is_cuda,
     is_hip,
     is_mlu,
     is_npu,
@@ -876,6 +875,28 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # wrapper plans and view-context plans must keep this False — a
     # forward-path re-plan would clobber their metadata.
     forward_metadata_replan_equivalent: bool = False
+    ssmax_log1p_positions: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+
+    def get_ssmax_log1p_positions(self, positions: torch.Tensor) -> torch.Tensor:
+        cached = self.ssmax_log1p_positions
+        if cached is not None:
+            cached_pos, cached_log1p = cached
+            if cached_pos is positions:
+                return cached_log1p
+            if (
+                not torch.compiler.is_compiling()
+                and cached_pos.device == positions.device
+                and cached_pos.dtype == positions.dtype
+                and cached_pos.ndim == 1
+                and positions.ndim == 1
+                and cached_pos.data_ptr() == positions.data_ptr()
+                and cached_pos.stride(0) == positions.stride(0)
+                and positions.shape[0] <= cached_pos.shape[0]
+            ):
+                # A leading slice of the cached positions (graph-padded rows trimmed off);
+                # positions are never written in place during the forward.
+                return cached_log1p[: positions.shape[0]]
+        return torch.log1p(positions.to(torch.float32))
 
     def mark_forward_metadata_ready(self, replan_equivalent: bool = False):
         """Record that attention metadata was pre-planned for this batch.
@@ -1759,6 +1780,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def _compute_mrope_positions_extend(
         self, model_runner: ModelRunner, batch: ScheduleBatch
     ):
+        text_rows = self._text_only_mrope_positions(batch)
+        if text_rows is not None:
+            self.mrope_positions = text_rows
+            return
         self.mrope_positions = ForwardBatch.extend_mrope_positions_cpu(
             batch, self.seq_lens_cpu
         ).to(dtype=torch.int64, device=model_runner.device, non_blocking=True)
@@ -1816,6 +1841,32 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             mrope_positions_list[batch_idx] = mrope_positions
 
         return torch.cat(mrope_positions_list, dim=1)
+
+    def _text_only_mrope_positions(
+        self, batch: ScheduleBatch
+    ) -> Optional[torch.Tensor]:
+        """The text-only rows extend_mrope_positions_cpu's loop builds: the same
+        values compute_position wrote into self.positions, repeated on the device.
+        None sends any other batch to the loop."""
+        extend_lens = batch.extend_lens
+        prefix_lens = batch.prefix_lens
+        positions = self.positions
+        text_only = get_exec().deterministic.rl_on_policy_target is not None or all(
+            mm_input is None for mm_input in batch.multimodal_inputs
+        )
+        if (
+            batch.dllm_config is not None
+            or not text_only
+            or not isinstance(extend_lens, list)
+            or not isinstance(prefix_lens, list)
+            or self.extend_seq_lens_cpu != extend_lens
+            or self.extend_prefix_lens_cpu != prefix_lens
+            or positions is None
+            or positions.dim() != 1
+            or positions.numel() != sum(extend_lens)
+        ):
+            return None
+        return positions.to(torch.int64).unsqueeze(0).repeat(3, 1)
 
     def _pad_tensor_to_size(self, tensor: torch.Tensor, size: int, *, value: int = 0):
         if value == 0:
