@@ -112,7 +112,7 @@ do
         --disable-overlap-schedule \
         --attn-dp-size 2 \
         --enable-dp-lm-head \
-        --enable-shared-experts-attn-tp \
+        --shared-experts-tp-size 8 \
         --enable-dense-mlp-attn-tp \
         --mem-fraction-static 0.78 \
         --chunked-prefill-size 16384 \
@@ -244,7 +244,7 @@ do
         --tp-size 64 \
         --attn-dp-size 4 \
         --enable-dp-lm-head \
-        --enable-shared-experts-attn-tp \
+        --shared-experts-tp-size 16 \
         --enable-dense-mlp-attn-tp \
         --mamba-ssm-dtype bfloat16 \
         --mem-fraction-static 0.75 \
