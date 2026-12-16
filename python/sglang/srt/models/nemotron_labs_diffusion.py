@@ -6,13 +6,13 @@ import torch
 
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.llama import (
     LlamaAttention,
     LlamaDecoderLayer,
     LlamaForCausalLM,
     LlamaModel,
 )
-from sglang.srt.models.utils import WeightsMapper
 
 
 class NemotronLabsDiffusionAttention(LlamaAttention):
