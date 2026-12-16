@@ -605,6 +605,17 @@ impl<K: ChildKeyType> Node<K> {
         self.state_(ValueSlotIdx::device(component_type)).epoch
     }
 
+    /// The newest `DEVICE_VALUE_EPOCH` over every component that holds a device value (0 when
+    /// none does). A node's Mamba value can be set later than its Full value.
+    pub fn device_value_epoch_max(&self) -> u64 {
+        self.values[..NUM_COMPONENT_TYPES]
+            .iter()
+            .filter(|state| state.value.is_some())
+            .map(|state| state.epoch)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Take the slot's value, leaving it value-less; panics if no value is set
     /// (internal slot-keyed lookup).
     pub fn take_value_(&mut self, slot: ValueSlotIdx) -> Tensor {

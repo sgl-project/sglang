@@ -88,6 +88,30 @@ fn evicted_only_for_attached_nodes_without_full_device_value() {
 }
 
 #[test]
+fn device_value_epoch_max_covers_every_held_device_value() {
+    let mut node: Node<Vec<i64>> = Node::new_child(
+        /* id = */ 1,
+        /* key = */ vec![7],
+        /* priority = */ 0,
+    );
+    assert_eq!(node.device_value_epoch_max(), 0);
+    node.set_device_value(FULL, Tensor::from_slice(&[1i64]));
+    let full = node.device_value_epoch(FULL);
+    assert_eq!(node.device_value_epoch_max(), full);
+    // A Mamba value set later than the Full value raises the max; Full's epoch stays.
+    node.set_device_value(MAMBA, Tensor::from_slice(&[3i64]));
+    let mamba = node.device_value_epoch(MAMBA);
+    assert!(mamba > full);
+    assert_eq!(node.device_value_epoch_max(), mamba);
+    assert_eq!(node.device_value_epoch(FULL), full);
+    // Host values carry no epoch; a taken device value no longer counts.
+    node.set_host_value(MAMBA, Tensor::from_slice(&[4i64]));
+    assert_eq!(node.device_value_epoch_max(), mamba);
+    let _ = node.take_device_value(MAMBA);
+    assert_eq!(node.device_value_epoch_max(), full);
+}
+
+#[test]
 fn get_last_hash_value_returns_the_final_page_hash() {
     let mut node: Node<Vec<i64>> = Node::new_child(
         /* id = */ 1,

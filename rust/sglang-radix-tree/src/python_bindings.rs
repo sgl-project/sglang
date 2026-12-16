@@ -1752,6 +1752,12 @@ macro_rules! tree_core_methods {
                     .map_err(node_access_error)
             }
 
+            /// The newest epoch over every device value the node holds (0 when none).
+            fn device_value_epoch_max(&self, py: Python<'_>, node_id: NodeId) -> PyResult<u64> {
+                py.detach(|| self.core().device_value_epoch_max(node_id))
+                    .map_err(node_access_error)
+            }
+
             /// The epoch of the latest device value any node took.
             fn device_value_epoch_now(&self) -> u64 {
                 crate::node::DEVICE_VALUE_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
@@ -3267,6 +3273,11 @@ macro_rules! tree_core_binding {
             /// The epoch of the node's Full device value (0 when none was recorded).
             fn device_value_epoch(&self, py: Python<'_>, node_id: NodeId) -> PyResult<u64> {
                 catch_native_panic(|| self.inner.device_value_epoch(py, node_id))
+            }
+
+            /// The newest epoch over every device value the node holds (0 when none).
+            fn device_value_epoch_max(&self, py: Python<'_>, node_id: NodeId) -> PyResult<u64> {
+                catch_native_panic(|| self.inner.device_value_epoch_max(py, node_id))
             }
 
             /// The epoch of the latest device value any node took.

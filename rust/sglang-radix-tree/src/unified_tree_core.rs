@@ -4390,6 +4390,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         Ok(self.arena.node(node_id).device_value_epoch(FULL))
     }
 
+    /// The newest epoch over every device value the node holds (`Node::device_value_epoch_max`).
+    pub fn device_value_epoch_max(&self, node_id: NodeId) -> Result<u64, NodeAccessError> {
+        let node_id = self.arena.resolve(node_id)?;
+        Ok(self.arena.node(node_id).device_value_epoch_max())
+    }
+
     /// Gather device value backup spec.
     pub fn build_backup_spec_(
         &self,
