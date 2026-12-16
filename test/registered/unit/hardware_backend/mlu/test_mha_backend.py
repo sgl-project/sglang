@@ -28,10 +28,10 @@ class TestMLUMHABackend(CustomTestCase):
         stack.enter_context(envs.SGLANG_USE_HND_KVCACHE.override(True))
         torch.manual_seed(42)
 
-    def _create_fixture(self, mode, query_lens, mixed_prefill_reqs=None):
+    def _create_fixture(self, mode, query_lens, mixed_prefill_reqs=None, page_size=16):
         pool = MLUMHATokenToKVPool(
             size=256,
-            page_size=16,
+            page_size=page_size,
             dtype=torch.bfloat16,
             head_num=2,
             head_dim=128,
@@ -40,6 +40,7 @@ class TestMLUMHABackend(CustomTestCase):
             enable_memory_saver=False,
         )
         req_to_token = torch.zeros(2, 128, device="mlu", dtype=torch.int32)
+        # Keep the same non-contiguous 16-token spans for both page sizes.
         for i, pages in enumerate(((1, 5), (3, 7, 10))):
             req_to_token[i, : 16 * len(pages)] = torch.cat(
                 [torch.arange(p * 16, (p + 1) * 16, device="mlu") for p in pages]
@@ -47,7 +48,7 @@ class TestMLUMHABackend(CustomTestCase):
         backend = MLUMHABackend(
             NS(
                 device="mlu",
-                page_size=16,
+                page_size=page_size,
                 model_config=NS(context_len=128),
                 req_to_token_pool=NS(req_to_token=req_to_token),
                 token_to_kv_pool=pool,
@@ -120,9 +121,11 @@ class TestMLUMHABackend(CustomTestCase):
             current_v=current_v,
         )
 
-    def _check_attention(self, mode, query_lens, mixed_prefill_reqs, window=-1):
+    def _check_attention(
+        self, mode, query_lens, mixed_prefill_reqs, window=-1, page_size=16
+    ):
         # Create the backend, batch, and input tensors.
-        fixture = self._create_fixture(mode, query_lens, mixed_prefill_reqs)
+        fixture = self._create_fixture(mode, query_lens, mixed_prefill_reqs, page_size)
         fixture.layer.sliding_window_size = window
 
         # Compute causal GQA outputs and LSE on CPU for each request.
@@ -187,6 +190,15 @@ class TestMLUMHABackend(CustomTestCase):
         ):
             with self.subTest(mode=mode, query_lens=query_lens, count=count):
                 self._check_attention(mode, query_lens, count)
+
+    def test_cached_prefill_with_single_token_pages(self):
+        """Verify cached prefill with single-token pages in extend and mixed batches."""
+        for mode, query_lens, count in (
+            (ForwardMode.EXTEND, [2, 3], None),
+            (ForwardMode.MIXED, [2, 1], 1),
+        ):
+            with self.subTest(mode=mode):
+                self._check_attention(mode, query_lens, count, page_size=1)
 
     def test_mixed_sliding_window(self):
         """Prefill and decode must include the same left window boundary."""
