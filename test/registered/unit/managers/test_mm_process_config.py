@@ -205,6 +205,44 @@ class TestNpuIpcFeatureTransport(CustomTestCase):
 
 
 class TestStreamOrderedMmFeaturePool(CustomTestCase):
+    def _make_pool(self, *, transport_name="test"):
+        """Build a CPU-backed pool through __init__ with the device API stubbed."""
+        from contextlib import nullcontext
+
+        from sglang.srt.multimodal.transport import memory_pool
+        from sglang.srt.multimodal.transport.memory_pool import (
+            StreamOrderedMmFeaturePool,
+        )
+
+        memory_size = 256 + 512
+        byte_tensor = torch.zeros(memory_size, dtype=torch.uint8)
+        device_module = SimpleNamespace(
+            device=lambda *_: nullcontext(),
+            current_stream=lambda *_: MagicMock(),
+            synchronize=lambda *_: None,
+        )
+        with (
+            patch.object(memory_pool, "_DEVICE_TYPE", "cpu"),
+            patch.object(memory_pool, "get_device_module", return_value=device_module),
+            # The recycler thread has its own shutdown test.
+            patch.object(
+                StreamOrderedMmFeaturePool, "_recycle_loop", lambda self: None
+            ),
+        ):
+            pool = StreamOrderedMmFeaturePool(
+                memory_size=memory_size,
+                byte_tensor=byte_tensor,
+                base_address=byte_tensor.data_ptr(),
+                # A CPU tensor has no device ordinal; None matches its index.
+                device_id=None,
+                consumer_count=1,
+                recycle_interval=1,
+                transport_name=transport_name,
+                max_inflight_slices=1,
+            )
+        self.addCleanup(pool.shutdown)
+        return pool
+
     def test_consumer_slot_uses_global_tp_rank(self):
         from sglang.srt.multimodal.transport.memory_pool import resolve_consumer_rank
 
@@ -350,14 +388,10 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
 
     def test_fence_for_dispatch_drains_recorded_copy_streams(self):
         from sglang.srt.multimodal.transport import memory_pool
-        from sglang.srt.multimodal.transport.memory_pool import (
-            StreamOrderedMmFeaturePool,
-        )
 
-        pool = object.__new__(StreamOrderedMmFeaturePool)
+        pool = self._make_pool(transport_name="NPU IPC")
         streams = {11: MagicMock(), 13: MagicMock()}
         pool._copy_streams = dict(streams)
-        pool._lock = threading.Lock()
         with patch.object(memory_pool, "_is_npu", True):
             pool.fence_for_dispatch()
 
@@ -367,13 +401,8 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
 
     def test_fence_for_dispatch_is_a_no_op_on_cuda(self):
         from sglang.srt.multimodal.transport import memory_pool
-        from sglang.srt.multimodal.transport.memory_pool import (
-            StreamOrderedMmFeaturePool,
-        )
 
-        pool = object.__new__(StreamOrderedMmFeaturePool)
-        pool._copy_streams = {}
-        pool._lock = threading.Lock()
+        pool = self._make_pool()
         with patch.object(memory_pool, "_is_npu", False):
             pool.fence_for_dispatch()  # must not raise or touch streams
 
@@ -381,24 +410,8 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
         from contextlib import nullcontext
 
         from sglang.srt.multimodal.transport import memory_pool
-        from sglang.srt.multimodal.transport.memory_pool import (
-            StreamOrderedMmFeaturePool,
-        )
 
-        pool = object.__new__(StreamOrderedMmFeaturePool)
-        pool.byte_tensor = torch.zeros(256 + 512, dtype=torch.uint8)
-        pool.base_address = pool.byte_tensor.data_ptr()
-        pool.device_id = 0
-        pool.consumer_count = 1
-        pool.control_words_per_slot = 2
-        pool.transport_name = "NPU IPC"
-        pool.data_start = 256
-        pool._available_ranges = [(256, 768)]
-        pool._available_slots = [0]
-        pool._slot_generations = [0]
-        pool._occupied = {}
-        pool._copy_streams = {}
-        pool._lock = threading.Lock()
+        pool = self._make_pool(transport_name="NPU IPC")
 
         events = []
         stream = MagicMock()
