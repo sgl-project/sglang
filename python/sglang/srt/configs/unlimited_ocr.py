@@ -15,13 +15,12 @@ from transformers import (
     ProcessorMixin,
 )
 
+from sglang.srt.configs import deepseek_ocr
 from sglang.srt.configs.deepseek_ocr import (
     ImageTransform,
     MlpProjectorConfig,
     VisionEncoderConfig,
     VLChatProcessorOutput,
-    crop_image,
-    find_closest_aspect_ratio,
     get_image_size,
     pad_image,
     resize_image,
@@ -51,43 +50,10 @@ _V2_MAX_CROPS = 16
 def dynamic_preprocess(
     image, min_num=2, max_num=32, image_size=640, use_thumbnail=False
 ):
-    """Split a PIL image or CHW tensor into checkpoint-compatible tiles."""
-    orig_width, orig_height = get_image_size(image)
-    aspect_ratio = orig_width / orig_height
-
-    target_ratios = set(
-        (i, j)
-        for n in range(min_num, max_num + 1)
-        for i in range(1, n + 1)
-        for j in range(1, n + 1)
-        if i * j <= max_num and i * j >= min_num
+    """Use DeepSeek's tile order with Unlimited-OCR's larger crop limit."""
+    return deepseek_ocr.dynamic_preprocess(
+        image, min_num, max_num, image_size, use_thumbnail
     )
-    target_ratios = sorted(target_ratios, key=lambda x: x[0] * x[1])
-
-    target_aspect_ratio = find_closest_aspect_ratio(
-        aspect_ratio, target_ratios, orig_width, orig_height, image_size
-    )
-
-    target_width = image_size * target_aspect_ratio[0]
-    target_height = image_size * target_aspect_ratio[1]
-    blocks = target_aspect_ratio[0] * target_aspect_ratio[1]
-
-    resized_img = resize_image(image, (target_width, target_height))
-    processed_images = []
-    for i in range(blocks):
-        box = (
-            (i % (target_width // image_size)) * image_size,
-            (i // (target_width // image_size)) * image_size,
-            ((i % (target_width // image_size)) + 1) * image_size,
-            ((i // (target_width // image_size)) + 1) * image_size,
-        )
-        split_img = crop_image(resized_img, box)
-        processed_images.append(split_img)
-    assert len(processed_images) == blocks
-    if use_thumbnail and len(processed_images) != 1:
-        thumbnail_img = resize_image(image, (image_size, image_size))
-        processed_images.append(thumbnail_img)
-    return processed_images, target_aspect_ratio
 
 
 # Per tokenizer-worker memo of preprocessed pages (see _preprocess_page). Every
