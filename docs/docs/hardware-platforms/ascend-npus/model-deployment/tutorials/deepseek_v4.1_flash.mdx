@@ -1017,15 +1017,12 @@ To store the tables in HBM again, remove the `--engram-config` line and restart 
 
 ### Prefill context parallelism
 
-Prefill context parallelism (CP) splits a long input sequence across multiple NPU ranks during
-the prefill phase. Each rank processes part of the prompt, which can reduce the per-rank prefill
-workload for long inputs. For DeepSeek-V4.1, SGLang automatically derives the attention CP size
-as `TP_SIZE / ATTN_DP_SIZE` when prefill CP is enabled.
+Prefill context parallelism (CP) distributes prompt tokens across NPU ranks to share the
+prefill workload. The `interleave` strategy assigns newly extended tokens by their flattened
+index in the batch. With CP=2, rank 0 receives even indices and rank 1 receives odd indices.
 
-The `interleave` strategy assigns newly extended tokens to CP ranks by their flattened index
-in the batch. For CP size 2, rank 0 receives indices 0, 2, 4, and so on, while rank 1 receives
-indices 1, 3, 5, and so on. Each rank uses the required KV data to attend to the appropriate
-context.
+For DeepSeek-V4.1, SGLang automatically sets the attention CP size to
+`TP_SIZE / ATTN_DP_SIZE` when prefill CP is enabled.
 
 #### Usage
 
@@ -1037,15 +1034,10 @@ Add these two options to the DeepSeek-V4.1 launch command to enable prefill CP w
   --cp-strategy interleave \
 ```
 
-To distribute work across more than one CP rank, set `--attn-dp-size` to a divisor of
-`--tp-size` that is smaller than the TP size. For example, with `--tp-size 16` and
-`--attn-dp-size 8`, SGLang sets the attention CP size to 2.
-
-The unified launch scripts above set `DP_SIZE` equal to `TP_SIZE` by default. With those
-values, the attention CP size is 1. To try the CP=2 example on a single A3 node, set
-`DP_SIZE=8` in the A3 script before launching and add the two options above. For other
-layouts, choose an attention DP size that divides the TP size. Check the startup log for
-`attn_cp_size` to confirm the resolved value.
+Set `--attn-dp-size` to a divisor of `--tp-size` smaller than the TP size to get CP > 1.
+For example, on a single A3 node, set `DP_SIZE=8` in the unified A3 script with `TP_SIZE=16`
+to obtain CP=2. The script defaults to `DP_SIZE=TP_SIZE`, which gives CP=1. Check
+`attn_cp_size` in the startup log to confirm the resolved value.
 
 ## Functional verification
 
