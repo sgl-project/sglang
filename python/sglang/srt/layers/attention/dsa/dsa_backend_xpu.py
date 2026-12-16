@@ -177,8 +177,9 @@ def forward_dcp_partial(
     o, lse = _sparse_fwd(
         q_all, kv_cache, local_page_table, layer.scaling, layer.v_head_dim, owned_counts
     )
-    # The kernel gives a row with no owned slot zero output but a +inf LSE,
-    # which would hand that rank the whole merge instead of none of it.
+    # A row with no owned slot must merge as zero output and -inf LSE; the
+    # kernel's +inf LSE there would hand this rank the whole merge.
+    o.masked_fill_((owned_counts == 0).view(-1, 1, 1), 0.0)
     lse = (lse * _LOG2_E).masked_fill_((owned_counts == 0).unsqueeze(-1), -math.inf)
     return o, lse
 
@@ -233,7 +234,6 @@ def forward_dense_prefill(
 def forward_extend(
     backend: DeepseekSparseAttnBackend,
     layer: RadixAttention,
-    forward_batch: ForwardBatch,
     metadata: DSAMetadata,
     kv_cache: torch.Tensor,
     q_nope: torch.Tensor,

@@ -79,7 +79,7 @@ def _check_xpu_dcp_mla(
     """
     # Only DeepseekV2AttentionMLA gathers Q and the prefix latent across the DCP
     # group; other MLA attention classes would attend one rank's shard alone.
-    arch = model_config.hf_config.architectures[0]
+    arch = (model_config.hf_config.architectures or [None])[0]
     if arch not in XPU_DCP_MLA_ARCHS:
         raise ValueError(
             f"--dcp-size > 1 is not supported for {arch} on Intel XPU: its MLA "
@@ -114,7 +114,7 @@ def _check_xpu_dcp_dsa(view: Any, model_config: Any) -> None:
     # Only DeepseekV2AttentionMLA gathers Q across the DCP group and merges the
     # partials; DSA models with their own attention or decoder layers do not,
     # and Kimi-K3.1 shards the index-K cache these partials need replicated.
-    arch = model_config.hf_config.architectures[0]
+    arch = (model_config.hf_config.architectures or [None])[0]
     if arch not in XPU_DCP_DSA_ARCHS:
         raise ValueError(
             f"--dcp-size > 1 is not supported for {arch} on Intel XPU: its sparse "

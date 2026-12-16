@@ -3402,7 +3402,6 @@ class DeepseekSparseAttnBackend(
             return dsa_backend_xpu.forward_extend(
                 self,
                 layer=layer,
-                forward_batch=forward_batch,
                 metadata=metadata,
                 kv_cache=kv_cache,
                 q_nope=q_nope,

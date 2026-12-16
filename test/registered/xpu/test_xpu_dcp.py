@@ -539,6 +539,15 @@ class TestXPUDCPStartupChecks(CustomTestCase):
             with self.subTest(rejected=arch):
                 with self.assertRaisesRegex(ValueError, arch):
                     check(arch)
+        for architectures in (None, []):
+            with self.subTest(architectures=architectures):
+                with self.assertRaisesRegex(ValueError, "not supported"):
+                    _check_xpu_dcp_dsa(
+                        view,
+                        SimpleNamespace(
+                            hf_config=SimpleNamespace(architectures=architectures)
+                        ),
+                    )
 
     def test_unshared_kv_heads_rejected(self):
         self._assert_rejected(
@@ -617,6 +626,18 @@ class TestXPUDCPStartupChecks(CustomTestCase):
             check(XPU_MLA_DECODE_MAX_HEADS + 1, 1, 1)
         with self.assertRaisesRegex(ValueError, "all-gathered query heads"):
             check(XPU_MLA_DECODE_MAX_HEADS, 1, 2)
+
+    def test_mla_missing_architectures_rejected(self):
+        from sglang.srt.arg_groups.attention_hook import _check_xpu_dcp_mla
+
+        view = SimpleNamespace(disable_chunked_prefix_cache=False)
+        for architectures in (None, []):
+            with self.subTest(architectures=architectures):
+                model_config = SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=architectures)
+                )
+                with self.assertRaisesRegex(ValueError, "not supported"):
+                    _check_xpu_dcp_mla(view, model_config, 1, 2)
 
 
 class TestXPUDCPBackendGates(CustomTestCase):

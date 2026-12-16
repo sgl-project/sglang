@@ -544,7 +544,6 @@ class TestXpuDsaLayerRoutes(_XpuDsaTestBase):
         out = dsa_backend_xpu.forward_extend(
             self.backend,
             layer=self.layer,
-            forward_batch=None,
             metadata=metadata,
             kv_cache=self.kv_pool,
             q_nope=q_nope,
@@ -598,7 +597,6 @@ class TestXpuDsaLayerRoutes(_XpuDsaTestBase):
         out = dsa_backend_xpu.forward_extend(
             self.backend,
             layer=self.layer,
-            forward_batch=None,
             metadata=metadata,
             kv_cache=self.kv_pool,
             q_nope=q_all[:, :, :KV_LORA_RANK].contiguous(),
@@ -802,8 +800,10 @@ class TestXpuDsaDcpPartial(CustomTestCase):
             self.assertFalse(torch.isnan(lse).any())
             self.assertFalse(torch.isposinf(lse).any(), "an empty row must weigh 0")
             self.assertTrue(torch.isneginf(lse[3]).all())
+            self.assertTrue((out[3] == 0).all())
             if rank > 0:
                 self.assertTrue(torch.isneginf(lse[6]).all())
+                self.assertTrue((out[6] == 0).all())
 
         # The model owns this merge and reads DSA partials as base 2.
         from sglang.srt.layers.dcp.layout import is_mla_dcp_lse_base_on_e

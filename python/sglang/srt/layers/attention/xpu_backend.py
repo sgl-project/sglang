@@ -1511,8 +1511,8 @@ class XPUAttentionBackend(AttentionBackend):
         # A rank owning no position of a request gets NaN out and -inf lse back.
         # The merge weights it 0, but 0 * NaN stays NaN.
         empty = dcp.empty_lse_rows
-        out = out.masked_fill(empty.view(-1, 1, 1), 0.0)
-        lse = lse.masked_fill(empty.unsqueeze(-1), -float("inf"))
+        out.masked_fill_(empty.view(-1, 1, 1), 0.0)
+        lse.masked_fill_(empty.unsqueeze(-1), -float("inf"))
         return out.flatten(1), lse
 
     @staticmethod
