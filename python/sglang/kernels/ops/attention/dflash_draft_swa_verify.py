@@ -262,6 +262,69 @@ def _draft_swa_stage2(
     )
 
 
+@triton.jit
+def _draft_swa_stage2_row(
+    Att_Out,
+    Att_Lse,
+    O,
+    qo_indptr,
+    stride_ob,
+    stride_oh,
+    stride_os,
+    stride_ol,
+    stride_lb,
+    stride_lh,
+    stride_ls,
+    stride_ot,
+    stride_oh_out,
+    NS: tl.constexpr,
+    NS_PAD: tl.constexpr,
+    DV: tl.constexpr,
+    SPLIT_BLOCK: tl.constexpr,
+):
+    b = tl.program_id(0)
+    h = tl.program_id(1)
+    row = tl.program_id(2)
+    q_start = tl.load(qo_indptr + b)
+    l_ext = tl.load(qo_indptr + b + 1) - q_start
+    if row >= l_ext:
+        return
+    offs_s = tl.arange(0, NS_PAD)
+    offs_dv = tl.arange(0, DV)
+    lse_base = Att_Lse + b * stride_lb + h * stride_lh + row
+    lse = tl.load(
+        lse_base + offs_s * stride_ls,
+        mask=offs_s < NS,
+        other=float("-inf"),
+    )
+    m = tl.max(lse, 0)
+    m_safe = tl.where(m == float("-inf"), 0.0, m)
+    den = tl.sum(tl.exp(lse - m_safe), 0)
+    o = tl.zeros([DV], dtype=tl.float32)
+    offs_sb = tl.arange(0, SPLIT_BLOCK)
+    ao_base = Att_Out + b * stride_ob + h * stride_oh + row * stride_ol
+    for s0 in range(0, NS, SPLIT_BLOCK):
+        s_idx = s0 + offs_sb
+        s_mask = s_idx < NS
+        lse_blk = tl.load(
+            lse_base + s_idx * stride_ls,
+            mask=s_mask,
+            other=float("-inf"),
+        )
+        w_blk = tl.where(lse_blk > float("-inf"), tl.exp(lse_blk - m_safe), 0.0)
+        ao_blk = tl.load(
+            ao_base + s_idx[:, None] * stride_os + offs_dv[None, :],
+            mask=s_mask[:, None],
+            other=0.0,
+        )
+        o += tl.sum(ao_blk * w_blk[:, None], axis=0)
+    o = o / tl.where(den > 0, den, 1.0)
+    tl.store(
+        O + (q_start + row) * stride_ot + h * stride_oh_out + offs_dv,
+        o.to(O.dtype.element_ty),
+    )
+
+
 # Rows of the GQA-packed tile (G q heads x L_PAD block tokens): tl.arange needs
 # a power of two and tl.dot at least 16; 128 bounds the per-program tile.
 _MIN_ROWS, _MAX_ROWS = 16, 128
@@ -342,17 +405,20 @@ def draft_swa_verify_fwd(
     hq, hkv, d, dv = q.shape[1], k.shape[1], q.shape[2], v.shape[2]
     g = hq // hkv
     l_pad = triton.next_power_of_2(int(max_len_extend))
-    if n_splits is None:
-        n_splits = 16 if bs <= 8 else 8
-    att_lse = torch.empty(
-        (bs, hq, n_splits + 1, l_pad), dtype=torch.float32, device=q.device
-    )
-    att_out = att_lse.new_empty((*att_lse.shape, dv))
     sw = (
         int(sliding_window_size)
         if sliding_window_size and sliding_window_size > 0
         else 0
     )
+    if n_splits is None:
+        if sw == 0 or sw > 2048:
+            n_splits = min(128, max(16, 128 // max(1, bs * hkv))) if bs <= 8 else 8
+        else:
+            n_splits = 16 if bs <= 8 else 8
+    att_lse = torch.empty(
+        (bs, hq, n_splits + 1, l_pad), dtype=torch.float32, device=q.device
+    )
+    att_out = att_lse.new_empty((*att_lse.shape, dv))
     _draft_swa_stage1[(bs, hkv, n_splits + 1)](
         q,
         k,
@@ -394,25 +460,48 @@ def draft_swa_verify_fwd(
         num_stages=1,
         **_AMD_KW,
     )
-    _draft_swa_stage2[(bs, hq)](
-        att_out,
-        att_lse,
-        o,
-        qo_indptr,
-        att_out.stride(0),
-        att_out.stride(1),
-        att_out.stride(2),
-        att_out.stride(3),
-        att_lse.stride(0),
-        att_lse.stride(1),
-        att_lse.stride(2),
-        o.stride(0),
-        o.stride(1),
-        L_PAD=l_pad,
-        NS=n_splits + 1,
-        NS_PAD=triton.next_power_of_2(n_splits + 1),
-        DV=dv,
-        num_warps=2,
-        num_stages=1,
-    )
+    if n_splits > 16:
+        _draft_swa_stage2_row[(bs, hq, int(max_len_extend))](
+            att_out,
+            att_lse,
+            o,
+            qo_indptr,
+            att_out.stride(0),
+            att_out.stride(1),
+            att_out.stride(2),
+            att_out.stride(3),
+            att_lse.stride(0),
+            att_lse.stride(1),
+            att_lse.stride(2),
+            o.stride(0),
+            o.stride(1),
+            NS=n_splits + 1,
+            NS_PAD=triton.next_power_of_2(n_splits + 1),
+            DV=dv,
+            SPLIT_BLOCK=32,
+            num_warps=4,
+            num_stages=1,
+        )
+    else:
+        _draft_swa_stage2[(bs, hq)](
+            att_out,
+            att_lse,
+            o,
+            qo_indptr,
+            att_out.stride(0),
+            att_out.stride(1),
+            att_out.stride(2),
+            att_out.stride(3),
+            att_lse.stride(0),
+            att_lse.stride(1),
+            att_lse.stride(2),
+            o.stride(0),
+            o.stride(1),
+            L_PAD=l_pad,
+            NS=n_splits + 1,
+            NS_PAD=triton.next_power_of_2(n_splits + 1),
+            DV=dv,
+            num_warps=2,
+            num_stages=1,
+        )
     return o
