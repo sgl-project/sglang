@@ -2412,7 +2412,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             input=cache_k,
             cache=self.get_swa_raw_buffer(layer_id),
             indices=swa_loc,
-            page_size=self.swa_page_size,
+            page_size=self.get_swa_key_page_size(),
             type="flashmla",
             layout=self.kv_layout,
         )
@@ -2449,7 +2449,7 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
             positions=positions,
             out_loc=swa_loc,
             kvcache=self.get_swa_raw_buffer(layer_id),
-            page_size=self.swa_page_size,
+            page_size=self.get_swa_key_page_size(),
             layout=self.kv_layout,
             q=q,
         )
