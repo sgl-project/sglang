@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import bisect
-import functools
 from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import msgspec
@@ -126,11 +125,6 @@ class DraftParams(NamedTuple):
     step_temperatures: torch.Tensor
 
 
-@functools.cache
-def _zero(device: torch.device) -> torch.Tensor:
-    return torch.zeros((), dtype=torch.float32, device=device)
-
-
 def resolve_draft_params(
     *,
     sampling_info,
@@ -146,7 +140,7 @@ def resolve_draft_params(
         out=temperatures,
     )
     torch.le(sampling_info.top_ks.view(-1)[:bs], 1, out=greedy_mask)
-    torch.where(greedy_mask, _zero(device), temperatures, out=step_temperatures)
+    step_temperatures.copy_(temperatures).masked_fill_(greedy_mask, 0.0)
     return DraftParams(temperatures, greedy_mask, step_temperatures)
 
 
@@ -211,9 +205,9 @@ def resolve_draft_params_by_slot(
         temperatures=temperatures,
         greedy_mask=greedy_mask,
     )
-    torch.where(
-        greedy_mask, _zero(temperatures.device), temperatures, out=step_temperatures
-    )
+    # A scalar, not a cached device tensor: one first built inside a CUDA graph
+    # capture is filled only when that graph replays, and every other graph reads it.
+    step_temperatures.copy_(temperatures).masked_fill_(greedy_mask, 0.0)
 
 
 class ForceGreedy:

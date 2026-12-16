@@ -210,6 +210,47 @@ class TestDraftMarkovBlockGraph(CustomTestCase):
         self.assertTrue(torch.equal(sampler.confidence_out[:BS], confidence))
         self.assertTrue(torch.equal(sampler.confidence_raw_out[:BS], confidence_raw))
 
+    def test_greedy_rows_resolve_to_zero_temperature_in_any_graph(self):
+        # Without an eager call first (CUDA graph persistence), greedy rows must still
+        # draft at temperature 0 in every captured graph, not only the first one.
+        from sglang.srt.speculative.dspark_components import dspark_draft
+
+        if "_zero" in vars(dspark_draft):  # the lazily built constant, if any
+            dspark_draft._zero.cache_clear()
+        with mock.patch.object(sp_pool, "num_watermark_fields", return_value=0):
+            table = SamplingParamsTable(2 * BS + 1, DEVICE)
+        slots = torch.arange(1, BS + 1, device=DEVICE)
+        table.values.view(torch.float32)[table.TEMPERATURE, slots] = 0.7
+        table.values[table.TOP_K, slots] = 1
+        params = dspark_draft.DraftParams(
+            temperatures=torch.ones(BS, device=DEVICE),
+            greedy_mask=torch.ones(BS, dtype=torch.bool, device=DEVICE),
+            step_temperatures=torch.full((BS,), -1.0, device=DEVICE),
+        )
+        force = torch.zeros(1, dtype=torch.bool, device=DEVICE)
+        pool = torch.cuda.graph_pool_handle()
+        dirty = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(dirty, pool=pool):
+            # just under 1 MB: a small-pool block, where 0-d tensors come from
+            junk = torch.full(((1 << 18) - 256,), 7.0, device=DEVICE)
+        dirty.replay()
+        del junk  # its block, holding 7s, goes back to the shared pool
+
+        def resolve(bs):
+            dspark_draft.resolve_draft_params_by_slot(
+                table, slots[:bs], force_greedy=force, out=params
+            )
+
+        graphs = []
+        for bs in (BS, BS // 2):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, pool=pool):
+                resolve(bs)
+            graphs.append(graph)
+        graphs[1].replay()
+        torch.cuda.synchronize()
+        self.assertTrue(torch.all(params.step_temperatures[: BS // 2] == 0))
+
 
 if __name__ == "__main__":
     unittest.main()
