@@ -102,7 +102,7 @@ def _make_backend(dispatcher=None, layer_cache=None):
     backend.state_layer_cache = MagicMock(
         return_value=layer_cache or _make_layer_cache()
     )
-    backend._track_mamba_state_decode = MagicMock()
+    backend.track_mamba_state_decode = MagicMock()
     backend._track_mamba_state_extend = MagicMock()
     return backend
 
@@ -164,10 +164,10 @@ class TestForwardDecode(CustomTestCase):
         kwargs = dispatcher.packed_decode.call_args.kwargs
         self.assertEqual(kwargs["num_v_heads"], 2)
         self.assertEqual(kwargs["head_v_dim"], 4)
-        backend._track_mamba_state_decode.assert_called_once()
+        backend.track_mamba_state_decode.assert_called_once()
         # The layer id is forwarded for the fused per-layer track launch.
         self.assertEqual(
-            backend._track_mamba_state_decode.call_args.args[-1],
+            backend.track_mamba_state_decode.call_args.args[-1],
             layer.layer_id,
         )
 
