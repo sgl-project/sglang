@@ -1,8 +1,6 @@
-"""SDSA fused decode select: per-forward tables (CPU) and the select vs an exact torch Top-K (SM100)."""
+"""SDSA fused decode select vs an exact torch Top-K (SM100). Its CPU tests live in test_nemotron_shortcut_backends.py."""
 
-import types
 import unittest
-from unittest import mock
 
 import torch
 
@@ -41,82 +39,6 @@ def _pool(num_pool_rows, width, lens, device):
         toks = (own[:, None] * PAGE + torch.arange(PAGE)).reshape(-1)[:n]
         r2t[row, :n] = toks.to(torch.int32)
     return r2t.to(device), num_pages * PAGE
-
-
-@unittest.skipIf(sds is None, "needs triton")
-class TestDecodeSelectPrep(CustomTestCase):
-    """The per-forward tables, on CPU."""
-
-    def test_prep(self):
-        lens = [3000, 5000, 70]
-        r2t, _ = _pool(4, 5120, lens, "cpu")
-        sel = sds.SdsaDecodeSelect(r2t, 5120, TOPK, "cpu", 1 << 30)
-        self.assertTrue(sel.ok)
-        rpi = torch.tensor([2, 0, 1])
-        # two rows per request; the second sees one more key. One value is out of range.
-        ctx = torch.tensor([3000, 3001, 5000, 9999, 70, 71], dtype=torch.int32)
-        page_table, group_lens, group_req, offsets, clamped = sel.prep(rpi, ctx, 2)
-        self.assertEqual(page_table.shape, (3, 5120 // PAGE))
-        self.assertEqual(page_table[0, 0].item(), r2t[2, 0].item() // PAGE)
-        self.assertEqual(page_table[1, 3].item(), r2t[0, 3 * PAGE].item() // PAGE)
-        self.assertEqual(group_lens.tolist(), [3001, 5120, 71])
-        self.assertEqual(group_req.tolist(), [0, 1, 2])
-        self.assertEqual(offsets.tolist(), [2 * 5120] * 2 + [0] * 2 + [5120] * 2)
-        self.assertEqual(clamped.tolist(), [3000, 3001, 5000, 5120, 70, 71])
-
-    def test_get_prep_is_cached_per_forward(self):
-        r2t, _ = _pool(2, 4096, [3000, 4000], "cpu")
-        sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
-        fb = types.SimpleNamespace(
-            req_pool_indices=torch.tensor([1, 0]),
-            seq_lens=torch.tensor([4000, 3000]),
-            positions=None,
-        )
-        rows = types.SimpleNamespace(
-            context_lens=torch.tensor([4000, 3000], dtype=torch.int32)
-        )
-        a = sel.get_prep(fb, rows, 1, None)
-        self.assertIs(sel.get_prep(fb, rows, 1, a), a)
-        fb.req_pool_indices.add_(0)  # in-place update bumps the tensor version
-        self.assertIsNot(sel.get_prep(fb, rows, 1, a), a)
-        with mock.patch.object(
-            torch.cuda, "is_current_stream_capturing", return_value=True
-        ):  # a cache built eagerly is never reused by the graph capture
-            self.assertIsNot(sel.get_prep(fb, rows, 1, a), a)
-
-    def test_requests_per_chunk(self):
-        r2t = torch.zeros(2, 1024, dtype=torch.int32)
-        # 1 GiB of FP32 scores at a 1M-wide score row = 256 rows.
-        sel = sds.SdsaDecodeSelect(r2t, 1 << 20, TOPK, "cpu", 1 << 30)
-        self.assertEqual(sel.requests_per_chunk(1), 256)
-        self.assertEqual(sel.requests_per_chunk(4), 64)
-        self.assertEqual(sel.requests_per_chunk(8), 32)
-        tiny = sds.SdsaDecodeSelect(r2t, 1 << 20, TOPK, "cpu", 1)
-        self.assertEqual(tiny.requests_per_chunk(8), 1)  # never below one request
-
-    def _applicable(self, rows_per_req, capturing, batch=2):
-        r2t = torch.zeros(batch, 4096, dtype=torch.int32)
-        sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
-        n = batch * rows_per_req
-        q = torch.zeros(n, INDEX_DIM, dtype=torch.bfloat16)
-        keys = torch.zeros(4, PAGE, INDEX_DIM, dtype=torch.bfloat16)
-        with (
-            mock.patch.object(
-                torch.cuda, "is_current_stream_capturing", return_value=capturing
-            ),
-            mock.patch.object(sel, "_warm_up"),
-        ):
-            return sel.applicable(q, keys, n, batch)
-
-    def test_applicable_is_the_same_in_capture_and_eager(self):
-        for r, want in ((0, False), (1, True), (8, True), (9, False)):
-            for capturing in (True, False):
-                self.assertEqual(self._applicable(r, capturing), want, (r, capturing))
-
-    def test_overflow_guard(self):
-        r2t = torch.zeros(2, 2**30, dtype=torch.int32, device="meta")
-        sel = sds.SdsaDecodeSelect(r2t, 2**30, TOPK, "cpu", 1 << 30)
-        self.assertFalse(sel.ok)
 
 
 @unittest.skipUnless(
