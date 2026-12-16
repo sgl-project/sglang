@@ -996,21 +996,8 @@ DeepSeek-V4.1-Flash Engram tables can require approximately 184 GiB of host memo
 Actual usage depends on the checkpoint and pool configuration. Allow additional memory
 for model loading. MXFP4 Engram tables do not support host offload.
 
-`memfabric-hybrid` version `1.5.0.dev20261113` has been validated. To check an installed
-build for the required Python APIs before launching, run
-
-```bash
-python3 - <<'PY'
-from memfabric_hybrid import offload
-
-for name in ("join", "synchronize"):
-    if not callable(getattr(offload.Offload, name, None)):
-        raise SystemExit(f"Missing Offload.{name}; install a compatible memfabric-hybrid build")
-print("Offload.join and Offload.synchronize are available")
-PY
-```
-
-The API check does not verify kernel compatibility. Use matching device kernels as described above.
+`memfabric-hybrid` version `1.5.0.dev20261113` was validated for Engram host offload.
+Ensure the installed build provides matching `acc_offload` kernels.
 
 #### Enable host offload
 
