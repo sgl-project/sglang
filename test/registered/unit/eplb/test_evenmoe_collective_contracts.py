@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-pytestmark = pytest.mark.skipif(
+requires_evenmoe = pytest.mark.skipif(
     importlib.util.find_spec("evenmoe") is None, reason="evenmoe is not installed"
 )
 
@@ -41,7 +41,9 @@ def test_replica_tables_list_every_replica_in_ascending_order():
     assert candidates.tolist() == [[[0, 2, 5], [1, 4, -1], [3, -1, -1]]]
 
 
-def test_default_placement_gives_every_rank_the_same_lplb_view():
+@requires_evenmoe
+@pytest.mark.parametrize("algorithm", ["lplb", "lplb+waterfill"])
+def test_default_placement_gives_every_rank_the_same_lplb_view(algorithm):
     """The bug: SGLang narrows an expert to its replica on the local rank, so
     ranks disagreed on how many experts had several replicas. LPLB enters its
     count all-reduce only when some expert does, so the ranks diverged."""
@@ -54,26 +56,22 @@ def test_default_placement_gives_every_rank_the_same_lplb_view():
             ep_size=ep_size,
             nnodes=1,
             moe_a2a_backend="deepep",
-            moe_load_balancer_algorithm="lplb",
+            moe_load_balancer_algorithm=algorithm,
             ep_num_redundant_experts=num_redundant,
         ):
             narrowed = _compute_logical_to_all_physical_map(
                 p2l, num_logical, ep_size, rank
             )
-            with patch(
-                "sglang.srt.eplb.expert_location._mlb_requires_dispatch_map",
-                return_value=False,
-            ):
-                return ExpertLocationMetadata._init_raw(
-                    ep_size=ep_size,
-                    physical_to_logical_map=p2l,
-                    logical_to_all_physical_map=narrowed,
-                    moe_ep_rank=rank,
-                )
+            return ExpertLocationMetadata._init_raw(
+                ep_size=ep_size,
+                physical_to_logical_map=p2l,
+                logical_to_all_physical_map=narrowed,
+                moe_ep_rank=rank,
+            )
 
     from evenmoe.adapters.sglang import to_placement_snapshot
 
-    ranks = [0, ep_size - 1, 1]
+    ranks = range(ep_size)
     metadata = {rank: metadata_of(rank) for rank in ranks}
 
     # Precondition, i.e. the old behaviour: the narrowed map disagrees.
@@ -115,6 +113,7 @@ def test_locality_preference_stays_in_the_default_dispatch_map():
     assert row[0].item() == 9 and int((row != -1).sum()) == 1
 
 
+@requires_evenmoe
 def test_a_plans_own_tables_are_kept():
     p2l = _trivial_p2l(4, 2)
     own = {0: {"logical_to_physical_candidates": "plan", "other": 1}}
@@ -134,10 +133,13 @@ def test_a_plans_own_tables_are_kept():
     assert "logical_to_physical_count" in metadata.mlb_routing_metadata[0]
 
 
-def test_native_routing_publishes_no_extra_tables():
+@pytest.mark.parametrize("algorithm", [None, "static", "waterfill", "ultraep"])
+def test_no_extra_replica_tables(algorithm):
+    if algorithm is not None:
+        pytest.importorskip("evenmoe")
     p2l = _trivial_p2l(4, 2)
     with get_context().override_server_args(
-        ep_size=2, nnodes=1, moe_load_balancer_algorithm=None
+        ep_size=2, nnodes=1, moe_load_balancer_algorithm=algorithm
     ):
         metadata = ExpertLocationMetadata._init_raw(
             ep_size=2,
@@ -145,10 +147,44 @@ def test_native_routing_publishes_no_extra_tables():
             logical_to_all_physical_map=_compute_logical_to_all_physical_map(
                 p2l, 4, 2, None
             ),
+            moe_ep_rank=0,
         )
     assert metadata.mlb_routing_metadata == {}
 
 
+@requires_evenmoe
+@pytest.mark.parametrize("algorithm", ["dynamic", "dynamic_random"])
+def test_dynamic_routing_uses_live_slots_after_failure_and_shrink(algorithm):
+    from evenmoe.adapters.sglang import to_placement_snapshot
+
+    with get_context().override_server_args(
+        ep_size=3, nnodes=1, moe_load_balancer_algorithm=algorithm
+    ):
+        # Rank 1 is inactive. Its two zero-fill slots are not replicas of expert 0.
+        live = ExpertLocationMetadata._init_raw(
+            ep_size=3,
+            physical_to_logical_map=torch.tensor([[1, 2, 0, 0, 0, 3]]),
+            logical_to_all_physical_map=torch.tensor([[[4], [0], [1], [5]]]),
+        )
+        snapshot = to_placement_snapshot(live, 0)
+        assert snapshot.logical_to_physical_count.tolist() == [1, 1, 1, 1]
+        assert snapshot.logical_to_physical_candidates[:, 0].tolist() == [4, 0, 1, 5]
+
+        shrunk = ExpertLocationMetadata._init_raw(
+            ep_size=2,
+            physical_to_logical_map=torch.tensor([[1, 2, 0, 3]]),
+            logical_to_all_physical_map=torch.tensor([[[2], [0], [1], [3]]]),
+            physical_capacity=6,
+        )
+        live.adopt_scaled_in_place(shrunk)
+        # The original snapshot sees the in-place update too.
+        assert snapshot.logical_to_physical_candidates[:, 0].tolist() == [2, 0, 1, 3]
+        assert to_placement_snapshot(live, 0).logical_to_physical_candidates.equal(
+            snapshot.logical_to_physical_candidates
+        )
+
+
+@requires_evenmoe
 def test_one_layer_refresh_publishes_tables_under_the_model_layer_id():
     live_p2l = _trivial_p2l(4, 2).repeat(3, 1)
     plan_p2l = torch.tensor([[0, 1, 2, 3, 3, 3]])
@@ -192,6 +228,7 @@ def test_one_layer_refresh_publishes_tables_under_the_model_layer_id():
 # ---------------------------------------------------------------------------
 
 
+@requires_evenmoe
 def test_initial_placement_treats_every_rank_as_healthy_before_elastic_state():
     plan_kwargs = {}
 
