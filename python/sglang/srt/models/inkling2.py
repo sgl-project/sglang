@@ -608,6 +608,14 @@ class Inkling2ForConditionalGeneration(nn.Module):
             quant_config, Inkling2QuantConfig
         ):
             raise ValueError("Inkling2 requires its checkpoint precision metadata")
+        if get_platform().is_hip:
+            # Every worker (Ray actor on any node, DP replica, encoder) checks its GPU.
+            arch = torch.cuda.get_device_properties(torch.cuda.current_device())
+            if not any(gfx in arch.gcnArchName for gfx in ("gfx95", "gfx942")):
+                raise ValueError(
+                    "Inkling2 on ROCm requires gfx950 (MI350X / MI355X) or gfx942 "
+                    f"(MI300X / MI325X); this worker's GPU is {arch.gcnArchName}"
+                )
         if get_parallel().pp_group.world_size != 1:
             raise ValueError(
                 "Inkling2 attention residuals do not support pipeline parallelism"
