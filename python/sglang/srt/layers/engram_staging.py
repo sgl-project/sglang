@@ -17,11 +17,7 @@ import numpy as np
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.engram import (
-    Engram,
-    EngramEmbedding,
-    EngramHasher,
-)
+from sglang.srt.layers.engram import Engram, EngramHasher
 from sglang.srt.model_executor.encoder_swa_replay import replay_len
 from sglang.srt.runtime_context import get_parallel
 
@@ -32,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 # Per engram layer: device table rows (fp8, or packed MXFP4), device e8m0 scales,
 # and the event of their copy.
-StagedRows = list[tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]]
+StagedRows = dict[int, tuple[torch.Tensor, torch.Tensor, torch.cuda.Event]]
 
 _GATHER_THREADS = 16
 
@@ -41,15 +37,18 @@ class EngramRowStager:
     def __init__(
         self,
         hasher: EngramHasher,
-        embeds: list[EngramEmbedding],
+        engrams: list[Engram],
         device: torch.device,
     ):
         self.hasher = hasher
         # fp8 and e8m0 have no CPU index_select; the gather moves bytes.
-        self.tables = [
-            (e.weight.data.view(torch.uint8), e.scale.data.view(torch.uint8))
-            for e in embeds
-        ]
+        self.tables = {
+            m.layer_hash_index: (
+                m.embed.weight.data.view(torch.uint8),
+                m.embed.scale.data.view(torch.uint8),
+            )
+            for m in engrams
+        }
         self.device = device
         self.pool = ThreadPoolExecutor(_GATHER_THREADS)
         # The schedule stream waits on the running forward (the WAR barrier), so
@@ -77,7 +76,7 @@ class EngramRowStager:
             return None
         for e in embeds:
             e.enable_scheduler_staging()
-        return cls(hasher, embeds, device)
+        return cls(hasher, engrams, device)
 
     def stage(self, batch: ScheduleBatch) -> Optional[StagedRows]:
         """Stage every engram layer's rows for an extend batch, None to leave the
@@ -103,8 +102,8 @@ class EngramRowStager:
         return self._stage_ids(ids)
 
     def _stage_ids(self, ids: torch.Tensor) -> StagedRows:
-        staged = []
-        for layer, (weight, scale) in enumerate(self.tables):
+        staged = {}
+        for layer, (weight, scale) in self.tables.items():
             layer_ids = ids[:, layer].reshape(-1)
             rows = self._gather(weight, layer_ids)
             scales = self._gather(scale, layer_ids)
@@ -113,7 +112,7 @@ class EngramRowStager:
                 scales = scales.to(self.device, non_blocking=True)
                 copied = torch.cuda.Event()
                 copied.record()
-            staged.append((rows, scales, copied))
+            staged[layer] = (rows, scales, copied)
         return staged
 
     def _windows(

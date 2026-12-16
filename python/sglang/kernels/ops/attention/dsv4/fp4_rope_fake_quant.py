@@ -79,7 +79,7 @@ def _rope_tail_fake_quant_fp4_kernel(
     f_ptr,
     pos_ptr,
     out_ptr,
-    x_stride_r,
+    x_stride_t,
     out_stride_r,
     f_stride_t,
     rows_per_token,
@@ -93,14 +93,17 @@ def _rope_tail_fake_quant_fp4_kernel(
     HAS_POS: tl.constexpr,
 ):
     r = tl.program_id(0)
-    t = r // rows_per_token
+    t_tok = r // rows_per_token
+    h_idx = r % rows_per_token
+    t = t_tok
     if HAS_POS:
         # freqs is the whole table: row t reads its position's entry (the freqs[positions] gather folded in)
-        t = tl.load(pos_ptr + t).to(tl.int64)
+        t = tl.load(pos_ptr + t_tok).to(tl.int64)
         # the caller owns positions < num_pos; an out-of-range row reads entry 0 instead of past the table
         t = tl.where((t >= 0) & (t < num_pos), t, 0)
+    x_row_offset = t_tok.to(tl.int64) * x_stride_t + h_idx.to(tl.int64) * D
     out = rope_tail_fake_quant_fp4_row(
-        x_ptr + r * x_stride_r,
+        x_ptr + x_row_offset,
         f_ptr + t * f_stride_t,
         D=D,
         RD=RD,
@@ -126,21 +129,27 @@ def rope_tail_fake_quant_fp4(
 ) -> torch.Tensor:
     """RoPE and FP4 round-trip: per-16 E4M3 for compressed KV, per-32 UE8M0 otherwise.
 
-    x: [T, ..., D] contiguous in the last dim; freqs: complex [T, rope_dim // 2], or with
-    positions ([T] int) the whole table that row t reads at positions[t].
+    x: [T, ..., D] contiguous in the last dim (and across per-token heads, allowing
+    non-contiguous token stride such as a column slice of a merged projection);
+    freqs: complex [T, rope_dim // 2], or with positions ([T] int) the whole table
+    that row t reads at positions[t]. Always returns a contiguous tensor.
     """
-    x = x.contiguous()
     if compressed_kv:
         block_size = 16
     assert x.shape[-1] % block_size == 0
     assert rope_dim % 2 == 0 and rope_dim <= x.shape[-1]
     d = x.shape[-1]
-    x2 = x.reshape(-1, d)
-    rows = x2.shape[0]
-    out = torch.empty_like(x)
+    can_read_strided = x.stride(-1) == 1 and (
+        x.ndim <= 2 or (x.ndim == 3 and x.stride(1) == d)
+    )
+    if not can_read_strided:
+        x = x.contiguous()
+    out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    rows = x.numel() // d
     if rows == 0:
         return out
     rows_per_token = rows // x.shape[0]
+    x_stride_t = x.stride(0) if x.ndim >= 2 else d
     f_real = torch.view_as_real(freqs.contiguous()).contiguous()
     if positions is not None:
         assert positions.dim() == 1 and positions.shape[0] == x.shape[0], (
@@ -149,11 +158,11 @@ def rope_tail_fake_quant_fp4(
         )
         positions = positions.contiguous()
     _rope_tail_fake_quant_fp4_kernel[(rows,)](
-        x2,
+        x,
         f_real,
         positions if positions is not None else f_real,
-        out.reshape(-1, d),
-        x2.stride(0),
+        out.view(-1, d),
+        x_stride_t,
         d,
         f_real.stride(0),
         rows_per_token,

@@ -101,6 +101,9 @@ def index_q_rope_pack_weights(
     Head weights match ``head_weights(x).float()``: multiply in fp32,
     round to nearest-even bf16, then widen to fp32.
 
+    :param input: ``[num_tokens, heads, index_head_dim]`` bf16 with strides
+                  ``(S, index_head_dim, 1)``, any ``S >= heads * index_head_dim``:
+                  a column slice of a wider GEMM output is read in place.
     :param head_weights: ``[num_tokens, heads]`` bf16, the raw ``weights_proj``
                          output (before the scale).
     :param weight_scale: ``softmax_scale * heads**-0.5``; rounded to fp32 in the
@@ -112,6 +115,24 @@ def index_q_rope_pack_weights(
     """
     num_tokens, heads, head_dim = input.shape
     rows = num_tokens * heads
+    # Warp kernel loads 4B-aligned bf16x2; SM100 block kernel (>= 8192 rows) loads 32B vectors.
+    # Leave overlapping token strides (< heads * head_dim) untouched so RuntimeCheck rejects them.
+    use_sm100_block = (
+        rows >= 8192
+        and input.is_cuda
+        and torch.cuda.get_device_capability(input.device)[0] == 10
+    )
+    align_bytes = 32 if use_sm100_block else 4
+    elem_align = align_bytes // 2
+    if num_tokens <= 1 or input.stride(0) >= heads * head_dim:
+        if input.data_ptr() % align_bytes != 0:
+            input = input.clone(memory_format=torch.contiguous_format)
+        elif (
+            input.stride(1) != head_dim
+            or input.stride(2) != 1
+            or (num_tokens > 1 and input.stride(0) % elem_align != 0)
+        ):
+            input = input.contiguous()
     payload = input.new_empty((rows, head_dim // 2), dtype=torch.int8)
     scale = input.new_empty((rows,), dtype=torch.int32)
     weights = input.new_empty((num_tokens, heads), dtype=torch.float32)

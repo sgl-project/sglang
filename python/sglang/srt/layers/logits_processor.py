@@ -16,6 +16,7 @@
 import dataclasses
 import functools
 import logging
+import math
 import os
 from contextlib import contextmanager
 from enum import IntEnum
@@ -42,7 +43,10 @@ from sglang.kernels.ops.sampling.softcap_row_argmax import (
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.beam_search.logits_capture import BeamLogitsCapture
 from sglang.srt.distributed.device_communicators import triton_symm_mem_ag
-from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
+from sglang.srt.distributed.device_communicators.vocab_gather import (
+    VocabGather,
+    make_vocab_gather,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStates, pack_aux_hidden_states
@@ -69,6 +73,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.managers.auxiliary_output import DeviceAuxiliaryOutput
 from sglang.srt.managers.req_types import TokenIdRows
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_context import (
+    get_forward_context,
+    has_forward_context,
+)
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.runtime_context import (
     LoRABatchLayout,
@@ -452,6 +460,9 @@ class LogitsMetadata:
     # fp32 copy where the processor can.
     logits_in_lm_head_dtype: bool = False
 
+    # Request-window restoration consumes hidden states, never vocabulary logits.
+    encoder_swa_replay: bool = False
+
     # Carried from ForwardBatch so logits pruning can reconstruct the SP gather.
     attn_tp_sequence_sharded: bool = False
 
@@ -517,6 +528,7 @@ class LogitsMetadata:
             token_ids_logprobs=forward_batch.token_ids_logprobs,
             extend_input_logprob_token_ids_gpu=forward_batch.extend_input_logprob_token_ids_gpu,
             is_prefill_only=forward_batch.is_prefill_only,
+            encoder_swa_replay=forward_batch.encoder_swa_replay,
             attn_tp_sequence_sharded=forward_batch.attn_tp_sequence_sharded,
             beam_trie_levels=(
                 None if forward_batch.beam is None else forward_batch.beam.trie_levels
@@ -585,6 +597,7 @@ class LogitsProcessor(nn.Module):
         skip_all_gather: bool = False,
         logit_scale: Optional[float] = None,
         return_full_logits: bool = False,
+        use_fp8_lm_head: bool = False,
     ):
         super().__init__()
         self.config = config
@@ -595,6 +608,9 @@ class LogitsProcessor(nn.Module):
         self.use_fp32_lm_head = get_exec().features.enable_fp32_lm_head or getattr(
             config, "enable_lm_head_fp32", False
         )
+        # Logits come from lm_head.fp8_head, which the model builds after loading;
+        # an FP32 head that was asked for stays FP32.
+        self.use_fp8_lm_head = use_fp8_lm_head and not self.use_fp32_lm_head
         self.use_fp32_lm_head_output = getattr(
             config, "enable_lm_head_output_fp32", False
         )
@@ -632,6 +648,9 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        # deferred_argmax's (value, index) packet gather; set only when
+        # defer_plain_verify_gather defers logits that nothing softcaps.
+        self._plain_verify_argmax_gather: Optional[VocabGather] = None
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -843,6 +862,11 @@ class LogitsProcessor(nn.Module):
             hidden_states, aux_hidden_states, logits_metadata
         )
         del hidden_states
+
+        if logits_metadata.encoder_swa_replay:
+            return LogitsProcessorOutput(
+                next_token_logits=None, hidden_states=hidden_states_to_store
+            )
 
         if not logits_metadata.extend_return_logprob:
             vocab_shard = self._verify_vocab_shard(lm_head, logits_metadata)
@@ -1328,11 +1352,13 @@ class LogitsProcessor(nn.Module):
             return self._gather_softcap_fused(
                 logits, logits_metadata, use_logits_buffer
             )
-        if (
-            self.defer_verify_gather
-            and logits_metadata.forward_mode.is_target_verify()
-            and self._can_defer_plain_gather(
-                logits, local_hidden_states, lm_head, logits_metadata
+        if logits_metadata.forward_mode.is_target_verify() and (
+            self._plain_verify_argmax_gather is not None
+            or (
+                self.defer_verify_gather
+                and self._can_defer_plain_gather(
+                    logits, local_hidden_states, lm_head, logits_metadata
+                )
             )
         ):
             return logits
@@ -1436,21 +1462,71 @@ class LogitsProcessor(nn.Module):
             )
         )
 
+    def defer_plain_verify_gather(
+        self, lm_head: VocabParallelEmbedding, *, prefer_nvlink: bool
+    ) -> bool:
+        """Before graph capture: target-verify logits stay this rank's lm_head
+        slice, as with softcapping. False, deferring nothing, unless they are a
+        plain TP split of the vocab that nothing softcaps."""
+        if (
+            not self.do_tensor_parallel_all_gather
+            or self.do_tensor_parallel_all_gather_dp_attn
+            or self.use_attn_tp_group
+            or self.use_tp_lm_head_all_to_all
+            or self.final_logit_softcapping
+            or lm_head.tp_size != get_parallel().tp_size
+        ):
+            return False
+        from sglang.kernels.ops.speculative.dspark.markov_sample import (
+            argmax_packet_width,
+        )
+
+        self._plain_verify_argmax_gather = make_vocab_gather(
+            get_parallel().tp_group,
+            local_width=argmax_packet_width(lm_head.num_embeddings_per_partition),
+            dtype=torch.float32,
+            prefer_nvlink=prefer_nvlink,
+            symm_rows=0,
+        )
+        self.defer_verify_gather = True
+        return True
+
     def is_deferred_shard(self, logits: torch.Tensor) -> bool:
         return self.defer_verify_gather and logits.shape[-1] < self.vocab_size
 
-    def finish_deferred_gather(self, logits: torch.Tensor) -> torch.Tensor:
+    def finish_deferred_gather(
+        self, logits: torch.Tensor, *, out: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Full (softcapped) logits from a target-verify vocab shard, as the
+        forward without the deferral returns them."""
         if self.final_logit_softcapping:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
+        if self._plain_verify_argmax_gather is not None:
+            return self._write_logits(self._logits_gatherer(logits), out)
         # The undeferred gather; its symmetric buffer is sized by the first eager
         # full-width call (the prefill logits).
         return self._logits_gatherer(logits)[:, : self.vocab_size].float()
 
     def deferred_argmax(self, logits: torch.Tensor) -> torch.Tensor:
-        """Full-logits ``argmax`` from a target-verify vocab shard; ties resolve to
-        the lowest vocab index, as ``torch.argmax`` over the gathered row does."""
+        """``argmax`` of the full (softcapped) logits from a target-verify vocab
+        shard, gathering only (value, index) maxima. Ties resolve to the lowest
+        vocab index, as ``torch.argmax`` over the gathered row does; without
+        softcapping the lowest NaN wins, also as there."""
         group = get_parallel().tp_group
-        num_tokens = logits.shape[0]
+        num_tokens, shard_width = logits.shape
+        if self._plain_verify_argmax_gather is not None:
+            from sglang.kernels.ops.speculative.dspark.markov_sample import (
+                sharded_row_argmax,
+            )
+
+            col_offset = group.rank_in_group * shard_width
+            valid_width = max(0, min(shard_width, self.vocab_size - col_offset))
+            return sharded_row_argmax(
+                logits,
+                valid_width=valid_width,
+                vocab_start=col_offset,
+                gather=self._plain_verify_argmax_gather.gather_stacked,
+            )
         local = self.deferred_local_argmax(logits)
         if self.use_row_gather and num_tokens % 2 == 0 and local.is_contiguous():
             gathered = (
@@ -1552,6 +1628,30 @@ class LogitsProcessor(nn.Module):
         *,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self.use_fp8_lm_head:
+            assert embedding_bias is None
+            if (
+                not self.do_tensor_parallel_all_gather_dp_attn
+                and envs.SGLANG_OPT_DSV41_LM_HEAD_SKIP_EMPTY_TILES.get()
+                and has_forward_context()
+            ):
+                bound = get_forward_context().local_decode_token_bound
+                if bound is not None and hidden_states.dim() >= 2:
+                    num_rows = (
+                        hidden_states.shape[0]
+                        if hidden_states.dim() == 2
+                        else math.prod(hidden_states.shape[:-1])
+                    )
+                    if (
+                        num_rows == bound[0]
+                        and bound[1].device == hidden_states.device
+                        and bound[1].dtype == torch.int32
+                        and bound[1].numel() == 1
+                    ):
+                        return lm_head.fp8_head(
+                            hidden_states, live_num_tokens_ptr=bound[1]
+                        )
+            return lm_head.fp8_head(hidden_states)
         quant_method = getattr(lm_head, "quant_method", None)
         if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):
             # This is a LoRA-wrapped module, use its forward method
@@ -1762,6 +1862,15 @@ class LogitsProcessor(nn.Module):
         softcap: Optional[float] = None,
     ) -> torch.Tensor:
         logits_buffer = logits_metadata.next_token_logits_buffer if use_buffer else None
+        return self._write_logits(logits, logits_buffer, softcap=softcap)
+
+    def _write_logits(
+        self,
+        logits: torch.Tensor,
+        logits_buffer: Optional[torch.Tensor],
+        *,
+        softcap: Optional[float] = None,
+    ) -> torch.Tensor:
         if logits is logits_buffer and softcap is None:
             return logits
         if logits.shape[-1] > self.vocab_size:

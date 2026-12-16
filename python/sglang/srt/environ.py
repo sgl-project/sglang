@@ -2352,6 +2352,13 @@ class Envs:
     SGLANG_OPT_DSV41_MHC_STATS_REG_REUSE = EnvBool(False)
     SGLANG_OPT_DSV41_SHARE_HUMMING_HIST = EnvBool(False)
     SGLANG_OPT_DSV41_FUSE_PAD_SENTINELS = EnvBool(False)
+    SGLANG_OPT_DSV41_H20_SWAPAB_TUNED_V3 = EnvBool(False)
+    SGLANG_OPT_DSV41_H20_SWAPAB_TUNED_V4 = EnvBool(False)
+    SGLANG_OPT_DSV41_H20_SWAPAB_V4_CONDITIONAL = EnvBool(False)
+    SGLANG_OPT_DSV41_H20_SWAPAB_SPLIT_V5 = EnvBool(False)
+    SGLANG_OPT_DSV41_H20_SWAPAB_EXTENDED = EnvBool(False)
+    SGLANG_OPT_DSV41_H20_SWAPAB_DECODE_TUNED = EnvBool(False)
+    SGLANG_OPT_DSV41_SWAPAB_SKIP_EMPTY_TILES = EnvBool(False)
 
     # Single-pass Mega-mHC prefill. SM100 uses DeepGEMM; gfx950 uses aiter
     # flydsl_mega_mhc (ROCm/aiter#6179). Off by default.
@@ -2361,6 +2368,9 @@ class Envs:
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
     # Debug: compare every staged engram layer with the table lookup (one sync a layer).
     SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
+    # Opt-in: bit-exact prefill K=288 (9-group) shared-expert SiLU+Mul+block32
+    # UE8M0 MN-major quant on M <= 32768 via the zero-waste g1 kernel (grid_y=9).
+    SGLANG_OPT_DSV41_PREFILL_SILU_MUL_K288 = EnvBool(False)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
@@ -2957,10 +2967,16 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
 
+    # H20 / H20-3e SM90 decode SwapAB cold-L2 tuned overrides + canonical H20 decode table
+    SGLANG_OPT_DSV41_H20_SWAPAB_W11 = EnvBool(False)
     # SM90 FlashMLA ghost-row skipping and decode hot-path micro-hygiene
     SGLANG_OPT_DSV41_DECODE_MICRO_HYGIENE = EnvBool(False)
     # Humming SM90 SASS-scheduled MoE kernel overlay (bitwise exact on H20 / H20-3e)
     SGLANG_OPT_DSV41_H20_HUMMING_SURGEON_V25 = EnvBool(False)
+    # Skip completely padded LM-head swap-AB tiles (t0 >= live_num_tokens) inside
+    # captured decode CUDA graphs using the runner-staged GPU scalar. Requires
+    # SGLANG_OPT_DSV41_SWAPAB_SKIP_EMPTY_TILES=1 to stage the scalar.
+    SGLANG_OPT_DSV41_LM_HEAD_SKIP_EMPTY_TILES = EnvBool(False)
 
 envs = Envs()
 EnvField._allow_set_name = False

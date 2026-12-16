@@ -508,7 +508,43 @@ class DeepseekV2MLP(nn.Module):
                     activation="silu",
                 )
 
-        # Fallback to unfused activation + down_proj
+        # Fallback: fused silu(+clamp)+block32 quant on SM90 UE8M0 linears, else unfused
+        elif (
+            _is_cuda
+            and gate_up.is_cuda
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.ndim == 2
+            and gate_up.shape[0] > 16
+            and gate_up.shape[1] % 64 == 0
+            and gate_up.is_contiguous()
+            and getattr(self.down_proj, "quant_method", None) is not None
+            and getattr(self.down_proj.quant_method, "weight_block_size", None)
+            == [32, 32]
+            and getattr(
+                getattr(self.down_proj.quant_method, "quant_config", None),
+                "scale_fmt",
+                None,
+            )
+            == "ue8m0"
+            and not getattr(
+                self.down_proj.quant_method, "block_fp8_as_mxfp8", False
+            )
+            and not get_exec().deterministic.enable_deterministic_inference
+            and (
+                self.swiglu_limit is not None
+                or getattr(self.act_fn, "_forward_method", None)
+                == getattr(self.act_fn, "forward_cuda", object())
+            )
+            and dsv41_sm90_on("fp8_gemm")
+            and os.environ.get("SGLANG_OPT_DSV41_FUSED_ACT_QUANT", "1") != "0"
+        ):
+            from sglang.kernels.ops.quantization.fp8_block32_act_quant import (
+                silu_mul_block32_act_quant_ue8m0_mn_major,
+            )
+
+            x = silu_mul_block32_act_quant_ue8m0_mn_major(
+                gate_up, swiglu_limit=self.swiglu_limit
+            )
         elif self.swiglu_limit is not None:
             if _is_hip:
                 x = _hip_act.silu_and_mul_clamp(self, gate_up)
@@ -1374,8 +1410,16 @@ class DeepseekV2MoE(nn.Module):
             if use_flashinfer_trtllm_bypass
             else self._maybe_quant_moe_input_once(hidden_states)
         )
-        dual_quant_applies = False
-        dual_quant = None
+        dual_quant_applies = (
+            not use_flashinfer_trtllm_bypass
+            and pre_quant_input is None
+            and self._dual_quant_applies(hidden_states)
+        )
+        dual_quant = (
+            self._dual_quant_humming_and_block32_shared(hidden_states)
+            if dual_quant_applies
+            else None
+        )
         self.alt_stream.wait_stream(current_stream)
         should_quant_routed_input_mxfp8 = (
             not use_flashinfer_trtllm_bypass
@@ -1615,7 +1659,13 @@ class DeepseekV2MoE(nn.Module):
                 if skip_shared_experts
                 else self._maybe_quant_moe_input_once(hidden_states)
             )
-            dual_quant = None
+            dual_quant = (
+                None
+                if skip_shared_experts
+                or self._fuse_shared_experts_inside_sbo
+                or pre_quant_input is not None
+                else self._maybe_dual_quant_humming_and_block32_shared(hidden_states)
+            )
             routed_pre_quant_input = (
                 dual_quant[0] if dual_quant is not None else pre_quant_input
             )
@@ -2183,6 +2233,100 @@ class DeepseekV2MoE(nn.Module):
 
         q, s = sglang_per_token_group_quant_fp8_row_padded(hidden_states, 128)
         return q, s
+
+    def _moe_dual_quant_static_enabled(self) -> bool:
+        if self._moe_dual_quant_eligible is None:
+            import functools
+
+            from sglang.srt.layers.moe.moe_runner.humming import (
+                humming_supports_row_pre_quant,
+            )
+            from sglang.srt.layers.moe.token_dispatcher.standard import (
+                StandardDispatcher,
+            )
+            from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+            gate_up_qm = (
+                getattr(self.shared_experts.gate_up_proj, "quant_method", None)
+                if self.shared_experts is not None
+                else None
+            )
+            gate_up_linear = getattr(gate_up_qm, "w8a8_block_fp8_linear", None)
+            has_block32_routes = getattr(gate_up_qm, "block32_routes", None) is not None or (
+                isinstance(gate_up_linear, functools.partial)
+                and gate_up_linear.keywords.get("block32_routes") is not None
+            )
+            self._moe_dual_quant_eligible = bool(
+                _is_cuda
+                and dsv41_sm90_on("moe")
+                and not self._enable_a2a_moe
+                and not self._fuse_shared_experts_inside_sbo
+                and self.num_fused_shared_experts == 0
+                and self.shared_experts is not None
+                and not self._shared_expert_tp1
+                and not getattr(
+                    self.shared_experts, "_enable_nvfp4_gemm_swiglu_fusion", False
+                )
+                and isinstance(gate_up_qm, Fp8LinearMethod)
+                and has_block32_routes
+                and not getattr(gate_up_qm, "use_mxfp8", False)
+                and not getattr(gate_up_qm, "block_fp8_as_mxfp8", False)
+                and _uses_humming_moe(self.experts)
+                and isinstance(self.experts.dispatcher, StandardDispatcher)
+                and not self.experts.moe_runner_config.apply_router_weight_on_input
+                and not getattr(self.experts, "supports_routed_deferred_finalize", False)
+                and humming_supports_row_pre_quant(self.experts)
+            )
+        return self._moe_dual_quant_eligible
+
+    def _maybe_dual_quant_humming_and_block32_shared(
+        self, hidden_states: torch.Tensor
+    ) -> Optional[
+        Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]
+    ]:
+        """Quantize ``hidden_states [M, 5120]`` once into both Humming per-row FP8
+        and DeepGEMM/SwapAB block-32 UE8M0 MN-major FP8 when both MoE branches run."""
+        if not self._dual_quant_applies(hidden_states):
+            return None
+        return self._dual_quant_humming_and_block32_shared(hidden_states)
+
+    def _dual_quant_applies(self, hidden_states: torch.Tensor) -> bool:
+        max_rows = (
+            4096
+            if os.environ.get(
+                "SGLANG_OPT_DSV41_QUANT_CLEANUP",
+                "1" if dsv41_sm90_on("moe") else "0",
+            )
+            == "1"
+            and os.environ.get("SGLANG_OPT_DSV41_QUANT_AND_INDEXER_CLEANUP", "1") != "0"
+            else 1024
+        )
+        return (
+            _is_cuda
+            and dsv41_sm90_on("moe")
+            and os.environ.get("SGLANG_OPT_DSV41_MOE_DUAL_QUANT", "1") != "0"
+            and not torch._dynamo.is_compiling()
+            and not is_in_tc_piecewise_cuda_graph()
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 16 < hidden_states.shape[0] <= max_rows
+            and hidden_states.shape[1] == 5120
+            and hidden_states.is_contiguous()
+            and self._moe_dual_quant_static_enabled()
+        )
+
+    def _dual_quant_humming_and_block32_shared(
+        self, hidden_states: torch.Tensor
+    ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]]:
+        from sglang.kernels.ops.quantization.fp8_block32_act_quant import (
+            dual_fp8_row_and_block32_act_quant_ue8m0_mn_major,
+        )
+
+        q_row, s_row, q_blk32, s_blk32 = (
+            dual_fp8_row_and_block32_act_quant_ue8m0_mn_major(hidden_states)
+        )
+        return (q_row, s_row), (q_blk32, s_blk32)
 
     @cached_property
     def _routed_mxfp8_prequant_static_enabled(self) -> bool:

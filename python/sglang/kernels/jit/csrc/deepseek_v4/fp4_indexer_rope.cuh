@@ -38,7 +38,8 @@ struct IndexKParams {
 /// Each (token, head) row uses its token's own position, without RMSNorm
 /// or a ratio mask.
 struct IndexQParams {
-  const bf16_t* __restrict__ input;     // [num_tokens, heads, kHeadDim] bf16
+  const bf16_t* __restrict__ input;     // [num_tokens, heads, kHeadDim] bf16, heads contiguous
+  int64_t input_token_stride;           // bf16 elements between tokens, >= heads * kHeadDim
   const float* __restrict__ freqs_cis;  // [max_pos, kRopeDim] fp32, real/imag interleaved
   const void* __restrict__ positions;   // [num_tokens] PosT
   int8_t* __restrict__ payload;         // [num_tokens * heads, kHeadDim / 2] int8
@@ -245,8 +246,9 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
 
 /// \brief One warp per (token, head); grid = ceil(num_rows / kFp4RopeWarpsPerCTA).
 ///
-/// Input is contiguous [num_tokens, heads, kHeadDim]; row r uses token r / heads
-/// and head r % heads.
+/// Input is [num_tokens, heads, kHeadDim] with its tokens `input_token_stride`
+/// elements apart (a column slice of a wider GEMM output is read in place); row r
+/// uses token r / heads and head r % heads.
 template <bool kUsePDL, int64_t kHeadDim, int64_t kRopeDim, typename PosT, bool kWeights>
 __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void index_q_kernel(const IndexQParams params) {
   using namespace device;
@@ -266,13 +268,17 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void ind
   // Warp-uniform, so the reductions below still see a full warp.
   if (row >= params.num_rows) return;
 
+  const auto token = row / params.heads;
+  const auto head = row - token * params.heads;
   // The position lookup is independent of the PDL producer.
-  const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[row / params.heads]);
+  const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[token]);
   PDLWaitPrimary<kUsePDL>();
 
+  const auto* in = params.input + static_cast<int64_t>(token) * params.input_token_stride +
+                   static_cast<int64_t>(head) * kHeadDim;
   bf16_vec_t head_in, tail_in;
-  head_in.load(params.input + row * kHeadDim, lane);
-  tail_in.load(params.input + row * kHeadDim, lane + kWarpThreads);
+  head_in.load(in, lane);
+  tail_in.load(in, lane + kWarpThreads);
   fp32_vec_t freq;
   freq.load(params.freqs_cis + position * kRopeDim, lane);
 
@@ -351,13 +357,16 @@ __global__ __launch_bounds__(kIndexQBlockThreads) void index_q_block_kernel(cons
   const auto blk = (rope ? kRopeBlock : 0) + t % kRopeBlock;
   if (row >= params.num_rows) return;
 
+  const auto token = row / params.heads;
+  const auto head = row - token * params.heads;
   // The position lookup is independent of the PDL producer.
-  const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[row / params.heads]);
+  const auto position = static_cast<int64_t>(static_cast<const PosT*>(params.positions)[token]);
   PDLWaitPrimary<kUsePDL>();
 
   constexpr uint32_t kVecWords = kMaxVecBytes / sizeof(uint32_t);
   using vec_t = AlignedVector<uint32_t, kVecWords>;
-  const auto* in = params.input + static_cast<int64_t>(row) * kHeadDim + blk * kBlock;
+  const auto* in = params.input + static_cast<int64_t>(token) * params.input_token_stride +
+                   static_cast<int64_t>(head) * kHeadDim + blk * kBlock;
   vec_t raw[kBlock / 2 / kVecWords];
 #pragma unroll
   for (uint32_t i = 0; i < kBlock / 2 / kVecWords; ++i)
@@ -512,7 +521,9 @@ struct IndexQKernel {
   static constexpr uint32_t kBlockKernelMinRows = 8192;
 #endif
 
-  /// \param input `[num_tokens, heads, kHeadDim]` bf16, `wq_b(q_lora)`.
+  /// \param input `[num_tokens, heads, kHeadDim]` bf16, `wq_b(q_lora)`. Strides
+  ///        `(S, kHeadDim, 1)` with any `S >= heads * kHeadDim`: a column slice of a
+  ///        wider GEMM output is read in place.
   /// \param freqs_cis `[max_pos, kRopeDim]` fp32, real/imag interleaved.
   /// \param positions `[num_tokens]` int32 or int64, the query's own position.
   /// \param payload `[num_tokens * heads, kHeadDim / 2]` int8.
@@ -551,10 +562,15 @@ struct IndexQKernel {
     auto N = SymbolicSize{"num_tokens"};
     auto H = SymbolicSize{"heads"};
     auto R = SymbolicSize{"num_rows"};
+    auto S0 = SymbolicSize{"input_token_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLGPU>();
 
-    TensorMatcher({N, H, kHeadDim}).with_dtype<bf16_t>().with_device(device_).verify(input);
+    TensorMatcher({N, H, kHeadDim})
+        .with_strides({S0, kHeadDim, 1})
+        .with_dtype<bf16_t>()
+        .with_device(device_)
+        .verify(input);
     // Real/imag interleaved, so the trailing dim is kRopeDim, not kRopeDim / 2.
     TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().with_device(device_).verify(freqs_cis);
     auto pos_dtype = SymbolicDType{};
@@ -580,8 +596,18 @@ struct IndexQKernel {
     const auto num_rows = static_cast<uint32_t>(R.unwrap());
     if (num_rows == 0) return;
 
+    // A single token never steps by the stride, whatever the view reports for it.
+    const auto token_stride = S0.unwrap();
+    RuntimeCheck(
+        N.unwrap() == 1 || token_stride >= H.unwrap() * kHeadDim,
+        "input tokens overlap: token stride ",
+        token_stride,
+        " is below heads x head_dim = ",
+        H.unwrap() * kHeadDim);
+
     const auto params = IndexQParams{
         .input = static_cast<const bf16_t*>(input.data_ptr()),
+        .input_token_stride = token_stride,
         .freqs_cis = static_cast<const float*>(freqs_cis.data_ptr()),
         .positions = positions.data_ptr(),
         .payload = static_cast<int8_t*>(payload.data_ptr()),
@@ -597,7 +623,12 @@ struct IndexQKernel {
     if (num_rows >= kBlockKernelMinRows && runtime::get_cc_major(device_.unwrap().device_id) == 10) {
       // The block kernel moves input and freqs_cis rows in 32-byte vectors and payload
       // rows in 16-byte vectors; a misaligned view fails here instead of faulting.
-      TensorMatcher({N, H, kHeadDim}).with_dtype<bf16_t>().ensure_alignment(32).verify(input);
+      // ensure_alignment covers the token stride too (16 bf16 elements per 32 bytes).
+      TensorMatcher({N, H, kHeadDim})
+          .with_strides({S0, kHeadDim, 1})
+          .with_dtype<bf16_t>()
+          .ensure_alignment(32)
+          .verify(input);
       TensorMatcher({-1, kRopeDim}).with_dtype<fp32_t>().ensure_alignment(32).verify(freqs_cis);
       TensorMatcher({R, kHeadDim / 2}).with_dtype<int8_t>().ensure_alignment(16).verify(payload);
       const auto bk = weights ? (i32 ? block_kernel<int32_t, true> : block_kernel<int64_t, true>)
@@ -608,6 +639,11 @@ struct IndexQKernel {
       return;
     }
 #endif
+    TensorMatcher({N, H, kHeadDim})
+        .with_strides({S0, kHeadDim, 1})
+        .with_dtype<bf16_t>()
+        .ensure_alignment(4)
+        .verify(input);
     const auto k = weights ? (i32 ? kernel<int32_t, true> : kernel<int64_t, true>)
                            : (i32 ? kernel<int32_t, false> : kernel<int64_t, false>);
     LaunchKernel(div_ceil(num_rows, kFp4RopeWarpsPerCTA), kBlockSize, device_.unwrap())  //

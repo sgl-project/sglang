@@ -34,6 +34,12 @@ from sglang.srt.layers.amx_utils import (
     _amx_process_weight_after_loading,
 )
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
+from sglang.srt.layers.dsv41_sm90 import (
+    dsv41_sm90_is_decode_or_dp_mix,
+    dsv41_sm90_lossy,
+    dsv41_sm90_on,
+    dsv41_sm90_role,
+)
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.deep_gemm import DeepGemmMoeQuantInfo
 from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -147,6 +153,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.linear import LinearBase
     from sglang.srt.layers.moe.moe_runner.aiter import AiterMoeQuantInfo
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
+    from sglang.srt.layers.quantization.fp8_block32_sm90 import Block32Routes
     from sglang.srt.layers.quantization.w4afp8 import W4AFp8Config
     from sglang.srt.model_loader.auto_loader import WeightsMapper
 
@@ -419,7 +426,7 @@ class Fp8Config(QuantizationConfig):
                 )
 
                 return NPUMXFP8LinearMethod(self)
-            return Fp8LinearMethod(self)
+            return Fp8LinearMethod(self, prefix=prefix)
         elif isinstance(layer, FusedMoE):
             if is_layer_skipped(
                 prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
@@ -542,6 +549,35 @@ def _loading_presharded() -> bool:
     )
 
 
+def _dsv41_block32_routes(
+    *, weight_block_size: Optional[List[int]], act_scale_ue8m0: bool, prefix: str = ""
+) -> Optional[Block32Routes]:
+    if not (
+        weight_block_size == [32, 32] and act_scale_ue8m0 and dsv41_sm90_on("fp8_gemm")
+    ):
+        return None
+    from sglang.srt.layers.quantization.fp8_block32_sm90 import load_block32_routes
+
+    routes = load_block32_routes(
+        device_name=torch.cuda.get_device_name(),
+        role=dsv41_sm90_role(),
+        split_rows=dsv41_sm90_lossy("dp_swapab_split"),
+    )
+    owner, _, projection = prefix.rpartition(".")
+    if (
+        envs.SGLANG_OPT_DSV41_SWAPAB_SKIP_EMPTY_TILES.get()
+        and dsv41_sm90_is_decode_or_dp_mix()
+        and owner.rsplit(".", 1)[-1] == "self_attn"
+        and projection in {"wqkv_a", "wq_a", "wkv", "wq_b", "wo_b"}
+    ):
+        # Only these projections take this attention-DP rank's token rows.
+        # The MoE / shared expert can consume gathered or permuted rows.
+        from msgspec.structs import replace
+
+        return replace(routes, local_decode_projection=True)
+    return routes
+
+
 class Fp8LinearMethod(LinearMethodBase):
     """Linear method for FP8.
 
@@ -562,7 +598,9 @@ class Fp8LinearMethod(LinearMethodBase):
         quant_config: The quantization config.
     """
 
-    def __init__(self, quant_config: Union[Fp8Config, W4AFp8Config]):
+    def __init__(
+        self, quant_config: Union[Fp8Config, W4AFp8Config], *, prefix: str = ""
+    ):
         self.quant_config = quant_config
         self.cutlass_fp8_supported = cutlass_fp8_supported()
 
@@ -615,10 +653,18 @@ class Fp8LinearMethod(LinearMethodBase):
             effective_block_size = (
                 [128, 128] if self.convert_mxfp8_to_block else self.weight_block_size
             )
+            act_scale_ue8m0 = (
+                isinstance(self.quant_config, Fp8Config)
+                and self.quant_config.scale_fmt == "ue8m0"
+            )
             self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear(
                 weight_block_size=effective_block_size,
-                act_scale_ue8m0=isinstance(self.quant_config, Fp8Config)
-                and self.quant_config.scale_fmt == "ue8m0",
+                act_scale_ue8m0=act_scale_ue8m0,
+                block32_routes=_dsv41_block32_routes(
+                    weight_block_size=effective_block_size,
+                    act_scale_ue8m0=act_scale_ue8m0,
+                    prefix=prefix,
+                ),
             )
         # Method-wide gate; a layer that cannot take the MXFP8 view stays on the
         # block kernel (see _prepare_block_fp8_as_mxfp8).
