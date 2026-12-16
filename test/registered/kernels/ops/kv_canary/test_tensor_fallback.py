@@ -46,6 +46,7 @@ _SEEDS = range(40)
 _NUM_SLOTS = 512
 # Arbitrary sentinel so untouched plan / ring entries are distinguishable from written ones.
 _GARBAGE = -7
+_OUT_OF_RANGE_SLOT = _NUM_SLOTS * 1024
 
 
 class _VerifyCase(NamedTuple):
@@ -435,7 +436,9 @@ def _run_write(
     plan = WritePlan.allocate(write_req_capacity=num_reqs + 2, device=device)
     plan.write_offsets.zero_()
     plan.write_offsets[1 : num_reqs + 1] = _int64(case.req_lens, device).cumsum(0)
-    plan.write_seed_slot_indices.fill_(-1)
+    # Real plans come from torch.empty, so rows past num_reqs hold garbage; an
+    # out-of-range slot there faults any gather that does not stop at num_valid.
+    plan.write_seed_slot_indices.fill_(_OUT_OF_RANGE_SLOT)
     plan.write_seed_slot_indices[:num_reqs] = _int64(case.seeds, device)
     plan.write_num_valid_reqs.fill_(num_reqs)
     context = _make_context(
