@@ -147,6 +147,7 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
     reject_removed_kwargs,
+    translate_renamed_kwargs,
 )
 from sglang.srt.utils import (
     MultiprocessingSerializer,
@@ -311,6 +312,7 @@ class Engine(EngineScoreMixin, EngineBase):
             if "log_level" not in kwargs:
                 # Do not print logs by default
                 kwargs["log_level"] = "error"
+            translate_renamed_kwargs(kwargs)
             reject_removed_kwargs(self.server_args_class, kwargs)
             server_args = self.server_args_class(**kwargs)
             # There was no command line, so the call is what the operator
@@ -1972,7 +1974,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         # details in https://github.com/NVIDIA/nccl-tests/issues/333#issuecomment-3103636985
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )
@@ -1981,13 +1983,9 @@ def _set_envs_and_config(server_args: ServerArgs):
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
         os.environ["TRTLLM_ENABLE_PDL"] = "1"
 
-    if os.environ.get("CUTE_DSL_LOG_LEVEL") is None:
-        # Default to warning level, to avoid too many logs
-        os.environ["CUTE_DSL_LOG_LEVEL"] = "30"
-
-    if os.environ.get("CUTE_DSL_LOG_TO_CONSOLE") is None:
-        # Need to set log to console, otherwise the log level won't take effect
-        os.environ["CUTE_DSL_LOG_TO_CONSOLE"] = "1"
+    # CuTe DSL needs console logging for the warning level to take effect.
+    os.environ.setdefault("CUTE_DSL_LOG_LEVEL", "30")
+    os.environ.setdefault("CUTE_DSL_LOG_TO_CONSOLE", "1")
 
     # Can also be passed as argument
     os.environ["SGLANG_RUN_ID"] = (

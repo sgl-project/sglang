@@ -3,8 +3,13 @@
 Runtime plans/providers select implementations; this package records lazy metadata.
 """
 
-from sglang.kernels.registry import register_kernel
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend, KernelSpec
+from sglang.kernels.registry import _register_op, register_kernel
+from sglang.kernels.spec import (
+    CUDA_ONLY,
+    CapabilityRequirement,
+    KernelBackend,
+    KernelSpec,
+)
 
 # Triton kernels registered for inventory. Import them from their modules.
 _TRITON_KERNELS = [
@@ -24,13 +29,7 @@ _TRITON_KERNELS = [
     ("moe.virtual_experts", "merged_experts_fused_moe_lora_add"),
 ]
 for _mod, _fn in _TRITON_KERNELS:
-    register_kernel(
-        KernelSpec(
-            op=f"lora.{_fn}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.lora.{_mod}:{_fn}",
-        )
-    )
+    _register_op(f"lora.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
 
@@ -99,7 +98,7 @@ for _mod, _fn, _op in _ENGINE_TRITON_KERNELS:
             op=f"lora.{_op}",
             backend=KernelBackend.TRITON,
             target=f"sglang.kernels.ops.lora.{_mod}:{_fn}",
-            capabilities=frozenset({CapabilityRequirement.CUDA}),
+            capabilities=CUDA_ONLY,
         )
     )
 del _mod, _fn, _op
@@ -113,15 +112,13 @@ _ENGINE_CUTE_DSL_KERNELS = (
     "prepare_contiguous_fp8",
 )
 for _fn in _ENGINE_CUTE_DSL_KERNELS:
-    register_kernel(
-        KernelSpec(
-            op=f"lora.{_fn}",
-            backend=KernelBackend.CUTE_DSL,
-            target=f"sglang.kernels.ops.lora.moe.cutedsl.api:{_fn}",
-            capabilities=frozenset(
-                {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
-            ),
-        )
+    _register_op(
+        f"lora.{_fn}",
+        KernelBackend.CUTE_DSL,
+        module="moe.cutedsl.api",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
+        ),
     )
 del _fn
 
