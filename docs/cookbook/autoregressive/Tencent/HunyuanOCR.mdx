@@ -49,8 +49,7 @@ For how to launch the image, see [Install → Method 3: Using Docker](/docs/get-
 
 </Accordion>
 
-The recipe serves the 1.5 checkpoint on one GPU with the default flags. SGLang turns on image input for this architecture by itself, so no multimodal flag is needed. The recipe was tested on an RTX 4090 (24 GB) with CUDA 13.
-{/* TODO: GPU memory and speed from GPU session 2. */}
+The recipe serves the 1.5 checkpoint on one GPU with the default flags. SGLang turns on image input for this architecture by itself, so no multimodal flag is needed. The recipe was tested on an RTX 4090 (24 GB) with CUDA 13. After start-up the server holds about 18 GB of GPU memory, of which about 13 GB is a KV cache pool of 140k tokens.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/tencent/hunyuanocr.jsx";
@@ -71,8 +70,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 Version 1.5 keeps the 1.0 architecture, accepts images up to 4K and is the default branch of the Hugging Face repository. The 1.0 weights sit in its `v1.0/` folder; this page covers 1.5. The model is released under the Tencent Hunyuan Community License.
 
-**Recommended generation:** greedy decoding (`temperature=0`). The checkpoint's `generation_config.json` sets no temperature, so pass it in each request. Tencent's client also sends `repetition_penalty=1.08`.
-{/* TODO: describe the repetition_penalty difference (SGLang counts output tokens only) after GPU session 2. */}
+**Recommended generation:** greedy decoding (`temperature=0`). The checkpoint's `generation_config.json` sets no temperature, so pass it in each request. Tencent's client also sends `repetition_penalty=1.08`. SGLang counts only generated tokens for this penalty, while transformers and vLLM also count prompt tokens, so outputs with the penalty can differ slightly from theirs.
 
 **Prompts:** HunyuanOCR expects fixed task prompts. Use the strings in [`inference/utils/tasks.py`](https://github.com/Tencent-Hunyuan/HunyuanOCR/blob/main/inference/utils/tasks.py) unchanged; hand-edited prompts lower quality.
 
@@ -83,7 +81,8 @@ Version 1.5 keeps the 1.0 architecture, accepts images up to 4K and is the defau
 - **Request format:** send an empty system message, then one user message with the image followed by the task prompt. This matches Tencent's client.
 - **Large images:** a 4K page becomes several thousand image tokens. Prompts longer than the chunked-prefill size are prefilled in chunks.
 - **Output length:** a dense page can need several thousand output tokens. Set `max_tokens` high enough for full pages; Tencent's client uses 32768.
-{/* TODO: memory tip (--mem-fraction-static / --max-total-tokens) and accuracy numbers from GPU session 2. */}
+- **KV cache size:** keep the KV cache pool larger than the longest prompt plus `max_tokens`. A 4K page is about 16.5k prompt tokens, so with `--max-total-tokens 24000` that page with `max_tokens=8000` is rejected.
+- **Concurrency:** on a 24 GB card the KV cache pool fills with about 16 dense pages, so more concurrent requests add little throughput. See the speed table below.
 
 ## 3. Advanced Usage
 
@@ -231,3 +230,31 @@ Pending update...
 ```
 
 </Accordion>
+
+## 4. Benchmark
+
+All numbers below come from one RTX 4090 (24 GB) running the recipe above.
+
+### 4.1 Accuracy
+
+[OmniDocBench](https://github.com/opendatalab/OmniDocBench) v1.6, all 1651 pages, sent by Tencent's `batch_infer.py` client: the `doc_parse` prompt, `repetition_penalty=1.08`, `max_tokens=32768` and 64 requests at a time.
+
+| Metric | Score |
+|---|---|
+| Text edit distance, lower is better | 0.037 |
+| Formula edit distance, lower is better | 0.111 |
+| Table TEDS, higher is better | 95.09 |
+| Table TEDS-S, higher is better | 96.45 |
+| Reading order edit distance, lower is better | 0.129 |
+
+Formulas are scored by edit distance, not CDM, so there is no overall score.
+
+### 4.2 Speed
+
+OmniDocBench pages with the setup of Tencent's speed benchmark: greedy decoding, no repetition penalty and `max_tokens=8000`. Each row uses different pages.
+
+| Concurrent requests | Pages per second | Output tokens per second |
+|---|---|---|
+| 1 | 0.23 | 230 |
+| 16 | 0.34 | 361 |
+| 64 | 0.34 | 322 |
