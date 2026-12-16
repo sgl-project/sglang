@@ -41,7 +41,7 @@ class TestReturnIndexerTopk(CustomTestCase):
 
     Per response, validates:
       1. Captured tensor decodes to (seqlen-1, num_indexer_layers, index_topk).
-      2. Indices are positional sentinels in [-1, +inf); -1 marks padding.
+      2. Indices are sequence positions no later than their own token; -1 marks padding.
       3. With freq=2, layers L in {2,4,6,...} byte-equal layer L-1's slot —
          regression-protects the skip_topk capture path in forward_mla.py.
     """
@@ -99,6 +99,13 @@ class TestReturnIndexerTopk(CustomTestCase):
         self.assertEqual(topk_size, INDEX_TOPK)
         # Indices are token positions; valid values are >= -1 (-1 = padding sentinel).
         self.assertTrue((topk >= -1).all(), f"min index {topk.min()} < -1")
+        # Row r is the token at sequence position r, which selects among positions [0, r].
+        beyond = topk > np.arange(seqlen_minus_1).reshape(-1, 1, 1)
+        self.assertFalse(
+            beyond.any(),
+            f"{beyond.mean():.2%} of indices exceed their token's position "
+            f"(max index {topk.max()}, sequence length {seqlen_minus_1 + 1})",
+        )
 
     def _check_skip_topk_equality(self, topk: np.ndarray):
         """Layers L in {2, 4, 6, ...} must byte-equal layer L-1 with freq=2.
