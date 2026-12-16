@@ -375,8 +375,10 @@ class QSAIndexer(MultiPlatformOp):
                 # qsa_store_cache_rows requires keys to match the cache dtype.
                 and token_k.dtype == pool.index_state_dtype
             ):
+                from sglang.srt.hardware_backend.npu.attention.qsa import store_ring
+
                 # [NPU QSA block path] Save pending keys and positions once.
-                metadata.npu_qsa.store_ring(
+                store_ring(
                     pool,
                     self.layer_id,
                     state_slots[: token_k.size(0)],
@@ -904,10 +906,15 @@ class QSAIndexer(MultiPlatformOp):
             state_stored=state_stored,
         )
         if _is_npu and indexer_metadata.npu_qsa is not None:
+            from sglang.srt.hardware_backend.npu.attention.qsa import select_blocks
+
             # [NPU QSA block path] Return block IDs. LightningIndexerV2 ranks them
             # when needed; short prefill rows keep all visible complete blocks.
-            return indexer_metadata.npu_qsa.select(
-                q, indexer_metadata.token_to_kv_pool, self.layer_id
+            return select_blocks(
+                q,
+                indexer_metadata.token_to_kv_pool,
+                self.layer_id,
+                indexer_metadata.npu_qsa,
             )
         if forward_mode.is_decode() or is_target_verify or is_draft_extend:
             compressed_cache, page_table, compressed_lengths, max_model_len = (

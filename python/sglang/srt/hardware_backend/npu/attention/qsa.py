@@ -135,27 +135,26 @@ class GBSAMetadata:
         self.schedule_counts.copy_(schedule_counts)
         self.schedule.copy_(self.build())
 
-    def attend(self, q, k, v, blocks, scale):
-        """Run GBSA with this layer's selected block IDs and the shared schedule."""
-        sorted_blocks, valid_counts = attention.qsa_sort_count_groups(
-            blocks.contiguous()
-        )
-        num_kv_heads = k.size(2)
-        sorted_blocks = sorted_blocks.expand(num_kv_heads, -1, -1).contiguous()
-        valid_counts = valid_counts.expand(num_kv_heads, -1).contiguous()
-        out, _ = attention.generic_block_sparse_attention(
-            q.contiguous(),
-            k,
-            v,
-            sorted_blocks,
-            valid_counts,
-            [_GBSA_QUERY_BLOCK_SIZE, self.profile.compress_ratio],
-            metadata=self.schedule,
-            block_table=self.pages,
-            softmax_scale=scale,
-            **self.options,
-        )
-        return out
+
+def _gbsa(q, k, v, blocks, scale, metadata: GBSAMetadata):
+    """Run GBSA with this layer's selected block IDs and the shared schedule."""
+    sorted_blocks, valid_counts = attention.qsa_sort_count_groups(blocks.contiguous())
+    num_kv_heads = k.size(2)
+    sorted_blocks = sorted_blocks.expand(num_kv_heads, -1, -1).contiguous()
+    valid_counts = valid_counts.expand(num_kv_heads, -1).contiguous()
+    out, _ = attention.generic_block_sparse_attention(
+        q.contiguous(),
+        k,
+        v,
+        sorted_blocks,
+        valid_counts,
+        [_GBSA_QUERY_BLOCK_SIZE, metadata.profile.compress_ratio],
+        metadata=metadata.schedule,
+        block_table=metadata.pages,
+        softmax_scale=scale,
+        **metadata.options,
+    )
+    return out
 
 
 @lru_cache(maxsize=1)
@@ -261,7 +260,7 @@ class LightningIndexerMetadata:
             mask_mode=_INDEXER_RIGHT_ALIGNED_CAUSAL_MASK,
             cmp_ratio=profile.compress_ratio,
         )
-        self.meta = None
+        self.schedule = None
         self.refresh(pages, lengths, visible)
 
     def refresh(self, pages, lengths, visible):
@@ -278,7 +277,7 @@ class LightningIndexerMetadata:
         self.residual.copy_(lengths % compress_ratio)
         self.valid.copy_(self.ranks < (visible // compress_ratio)[:, None])
         if is_npu_arch35():
-            meta = lightning_indexer_v2_metadata(
+            schedule = lightning_indexer_v2_metadata(
                 self.profile.n_heads,
                 self.profile.kv_heads,
                 self.profile.head_dim,
@@ -286,28 +285,29 @@ class LightningIndexerMetadata:
                 batch_size=pages.size(0),
                 **self.options,
             )
-            if self.meta is None:
-                self.meta = meta
+            if self.schedule is None:
+                self.schedule = schedule
             else:
-                self.meta.copy_(meta)
+                self.schedule.copy_(schedule)
 
-    def select(self, index_q, compressed_k):
-        """Score the rows that need top-k and return block IDs in query order."""
-        if self.query_rows is not None:
-            index_q = index_q.index_select(0, self.query_rows)
-        blocks, _ = lightning_indexer_v2(
-            index_q.contiguous(),
-            compressed_k,
-            self.weights,
-            self.profile.block_topk,
-            block_table=self.pages,
-            metadata=self.meta,
-            **self.options,
-        )
-        blocks = torch.where(self.valid, blocks.squeeze(1), _INVALID_BLOCK_ID)
-        if self.query_rows is not None:
-            blocks = self.short_blocks.index_copy(0, self.query_rows, blocks)
-        return blocks
+
+def _lightning_indexer(index_q, compressed_k, metadata: LightningIndexerMetadata):
+    """Score the rows that need top-k and return block IDs in query order."""
+    if metadata.query_rows is not None:
+        index_q = index_q.index_select(0, metadata.query_rows)
+    blocks, _ = lightning_indexer_v2(
+        index_q.contiguous(),
+        compressed_k,
+        metadata.weights,
+        metadata.profile.block_topk,
+        block_table=metadata.pages,
+        metadata=metadata.schedule,
+        **metadata.options,
+    )
+    blocks = torch.where(metadata.valid, blocks.squeeze(1), _INVALID_BLOCK_ID)
+    if metadata.query_rows is not None:
+        blocks = metadata.short_blocks.index_copy(0, metadata.query_rows, blocks)
+    return blocks
 
 
 def prepare_qsa_metadata(backend, indexer_metadata, batch, mode, spec_info):
@@ -537,33 +537,34 @@ class NPUQSAIndexerMetadata:
                 visible,
             )
 
-    @staticmethod
-    def store_ring(pool, layer_id, state_slots, token_k, rope_positions):
-        """Keep token keys and positions until their four-token block is complete."""
-        from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
 
-        from sglang.srt.layers.attention.qsa.metadata import build_rope_position_matrix
+def store_ring(pool, layer_id, state_slots, token_k, rope_positions):
+    """Keep token keys and positions until their four-token block is complete."""
+    from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
 
-        key_cache = pool.get_qsa_key_state_buffer(layer_id).unsqueeze(1)
-        rope_cache = pool.qsa_rope_position_buffer[:, None, None, :]
-        qsa_store_cache_rows(key_cache, state_slots, token_k)
-        qsa_store_cache_rows(
-            rope_cache,
-            state_slots,
-            build_rope_position_matrix(rope_positions, token_k.size(0)),
-        )
+    from sglang.srt.layers.attention.qsa.metadata import build_rope_position_matrix
 
-    def select(self, index_q, pool, layer_id):
-        """Keep all blocks when they fit, or let the indexer choose up to 512."""
-        if self.indexer is None:
-            return self.short_blocks
-        compressed_k = pool.get_qsa_compressed_k_buffer(layer_id).view(
-            -1,
-            pool.qsa_compressed_page_size,
-            pool.qsa_index_kv_heads,
-            pool.qsa_index_head_dim,
-        )
-        return self.indexer.select(index_q, compressed_k)
+    key_cache = pool.get_qsa_key_state_buffer(layer_id).unsqueeze(1)
+    rope_cache = pool.qsa_rope_position_buffer[:, None, None, :]
+    qsa_store_cache_rows(key_cache, state_slots, token_k)
+    qsa_store_cache_rows(
+        rope_cache,
+        state_slots,
+        build_rope_position_matrix(rope_positions, token_k.size(0)),
+    )
+
+
+def select_blocks(index_q, pool, layer_id, metadata: NPUQSAIndexerMetadata):
+    """Keep all blocks when they fit, or let the indexer choose up to 512."""
+    if metadata.indexer is None:
+        return metadata.short_blocks
+    compressed_k = pool.get_qsa_compressed_k_buffer(layer_id).view(
+        -1,
+        pool.qsa_compressed_page_size,
+        pool.qsa_index_kv_heads,
+        pool.qsa_index_head_dim,
+    )
+    return _lightning_indexer(index_q, compressed_k, metadata.indexer)
 
 
 class NPUQSAAttentionMetadata:
@@ -594,7 +595,7 @@ class NPUQSAAttentionMetadata:
                     device=pages.device,
                     dtype=torch.int64,
                 )
-                gbsa = GBSAMetadata(
+                gbsa_metadata = GBSAMetadata(
                     pages.index_select(0, req_rows),
                     cu_q,
                     indexer_metadata.sequence_lengths.index_select(0, req_rows),
@@ -604,7 +605,7 @@ class NPUQSAAttentionMetadata:
                     profile=profile,
                     page_size=self.page_size,
                 )
-                self.prefill.append((query_rows, None, None, gbsa))
+                self.prefill.append((query_rows, None, None, gbsa_metadata))
             else:
                 for i in req_rows_cpu:
                     self.prefill.append(
@@ -616,31 +617,32 @@ class NPUQSAAttentionMetadata:
                         )
                     )
 
-    def attend(self, q, k, v, blocks, scale):
-        """Run each group's attention kernel and return results in query order."""
-        k = k.view(-1, self.page_size, *k.shape[-2:])
-        v = v.view(-1, self.page_size, *v.shape[-2:])
-        if self.per_query_gbsa_metadata is not None:
-            return self.per_query_gbsa_metadata.attend(q, k, v, blocks, scale)
-        out = torch.empty_like(q, memory_format=torch.contiguous_format)
-        for query_rows, pages, length, gbsa in self.prefill:
-            if gbsa is None:
-                _fia(
-                    q[query_rows],
-                    k,
-                    v,
-                    blocks[query_rows],
-                    self.visible[query_rows],
-                    pages,
-                    length,
-                    scale,
-                    out[query_rows],
-                )
-            else:
-                out[query_rows] = gbsa.attend(
-                    q[query_rows], k, v, blocks[query_rows], scale
-                )
-        return out
+
+def forward_qsa(q, k, v, blocks, scale, metadata: NPUQSAAttentionMetadata):
+    """Run each group's attention kernel and return results in query order."""
+    k = k.view(-1, metadata.page_size, *k.shape[-2:])
+    v = v.view(-1, metadata.page_size, *v.shape[-2:])
+    if metadata.per_query_gbsa_metadata is not None:
+        return _gbsa(q, k, v, blocks, scale, metadata.per_query_gbsa_metadata)
+    out = torch.empty_like(q, memory_format=torch.contiguous_format)
+    for query_rows, pages, length, gbsa_metadata in metadata.prefill:
+        if gbsa_metadata is None:
+            _fia(
+                q[query_rows],
+                k,
+                v,
+                blocks[query_rows],
+                metadata.visible[query_rows],
+                pages,
+                length,
+                scale,
+                out[query_rows],
+            )
+        else:
+            out[query_rows] = _gbsa(
+                q[query_rows], k, v, blocks[query_rows], scale, gbsa_metadata
+            )
+    return out
 
 
 class DraftBlockIndices(QSAMTPSharedSparseIndices):

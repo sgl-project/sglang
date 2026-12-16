@@ -1891,10 +1891,19 @@ class QwenSparseAttnBackend(AttentionBackend):
             if _is_npu and self._uses_block_indices(topk_indices):
                 npu_attention = metadata.npu_attention
                 if npu_attention is not None:
+                    from sglang.srt.hardware_backend.npu.attention.qsa import (
+                        forward_qsa,
+                    )
+
                     # [NPU QSA block path] Pass block IDs to the FIA/GBSA prefill plan.
                     cache = self.token_to_kv_pool.layer_router.read(layer.layer_id)
-                    output = npu_attention.attend(
-                        q, cache.key(), cache.value(), topk_indices, layer.scaling
+                    output = forward_qsa(
+                        q,
+                        cache.key(),
+                        cache.value(),
+                        topk_indices,
+                        layer.scaling,
+                        npu_attention,
                     )
                     return self._pad_extend_output(output, num_output_rows)
                 # Unlike decode, ordinary prefill has no defer_expansion option.
@@ -2486,9 +2495,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             and self._uses_block_indices(topk_indices)
             and npu_attention is not None
         ):
+            from sglang.srt.hardware_backend.npu.attention.qsa import forward_qsa
+
             # [NPU QSA block path] GBSA reads block IDs directly for decode and verify.
-            return npu_attention.attend(
-                q, k_buffer, v_buffer, topk_indices, layer.scaling
+            return forward_qsa(
+                q, k_buffer, v_buffer, topk_indices, layer.scaling, npu_attention
             ).flatten(1)
         topk_indices = self._expand_block_indices(topk_indices, metadata)
         if _is_npu or not q.is_cuda:
