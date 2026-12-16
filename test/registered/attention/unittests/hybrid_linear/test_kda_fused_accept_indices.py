@@ -92,6 +92,28 @@ class TestBuildFusedAcceptIndices(CustomTestCase):
         )
         self.assertEqual(nat.tolist(), [1, 2, 4, 1])
 
+    def test_nonzero_padding_row_stays_inactive_and_off_unit_zero(self):
+        """Under unified memory, the request sub-pool's padding unit is > 0
+        (past other sub-pools' unit 0): rows at or below ``padding_row`` must
+        yield negative indices and read ``accept_count[padding_row]`` rather
+        than unit 0."""
+        rows = torch.tensor([5, 2, 7, 2, 0, -1], dtype=torch.int32)
+        slots = torch.tensor([9, 0, 11, -1, 0, 0], dtype=torch.int32)
+        pool = torch.tensor([99, 99, 0, 0, 0, 1, 0, 2], dtype=torch.int32)
+        for pad in (2, torch.tensor([2], dtype=torch.int32), torch.tensor(2)):
+            indices, nat = build_fused_accept_indices(
+                scratch_rows=rows,
+                slots=slots,
+                scratch_pitch=4,
+                draft_token_num=4,
+                accept_count=pool,
+                padding_row=pad,
+            )
+            padded = torch.tensor([False, True, False, True, True, True])
+            self.assertTrue((indices[padded] < 0).all())
+            self.assertTrue((indices[~padded] >= 0).all())
+            self.assertEqual(nat.tolist(), [2, 1, 3, 1, 1, 1])
+
 
 class TestFusedAcceptPerForwardCache(CustomTestCase):
     """The verify indices are built once per forward and shared by every KDA
