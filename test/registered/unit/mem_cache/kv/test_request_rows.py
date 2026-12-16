@@ -9,8 +9,8 @@ import torch
 from sglang.srt.disaggregation.role_switch import (
     _release_prefix_cache_for_role_switch,
 )
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
@@ -24,7 +24,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def _storage(*, max_num_reqs=4, pre_alloc_size=0):
@@ -89,6 +89,10 @@ def _finished_turn(storage, session_id):
         finished_len=0,
         swa_branching_seqlen=None,
         lock=None,
+        extra_key=None,
+        cache_salt=None,
+        _user_cache_salt=None,
+        media_prefix_identity=None,
     )
     turn.detach_kv = lambda: setattr(turn, "kv", ReqKvInfo())
     assert storage.acquire([turn]) is not None

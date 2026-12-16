@@ -56,6 +56,7 @@ from sglang.multimodal_gen.runtime.models.dits.nomas_layers import (
     rms_norm_rotate,
     sp_all_gather,
     ulysses_all_to_all,
+    ulysses_input_qkv,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
@@ -181,7 +182,7 @@ class NomasDoubleStreamBlock(nn.Module):
                 q = rms_norm_rotate(q_norm, q, rope, v.dtype)
                 k = rms_norm_rotate(k_norm, k, rope, v.dtype)
                 # Local tokens, all heads -> all tokens, local heads.
-                q, k, v = (ulysses_all_to_all(x, self.info, 2, 1) for x in (q, k, v))
+                q, k, v = ulysses_input_qkv(q, k, v, self.info)
             else:
                 q, k = q_norm(q).to(v), k_norm(k).to(v)
                 # Text is replicated; keep this rank's head slice.
@@ -536,7 +537,8 @@ class NomasTransformer3DModel(BaseDiT, LayerwiseOffloadableModuleMixin):
         attention, rope = _context.attention, _context.rope
         # Sequence parallel: this rank owns video tokens [lo, hi); text is replicated.
         lo, hi = local_token_range(t * h * w, self.parallel)
-        img = self.img_in(hidden_states)[:, lo:hi]
+        # img_in returns a strided view; one copy here saves a copy in every norm
+        img = self.img_in(hidden_states)[:, lo:hi].contiguous()
         txt = self.txt_in(encoder_hidden_states, timestep, text_mask)
         vec = self.time_in(timestep)
         entries = []

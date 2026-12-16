@@ -15,10 +15,26 @@ from sglang.srt.managers.scheduler_components.batch_result_processor import (
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-class TestAscendSamplerDispatch(unittest.TestCase):
+class AscendPublicOperatorTest(unittest.TestCase):
+    def setUp(self):
+        sampler_ops = SimpleNamespace(
+            top_k_top_p=lambda *args: sampler_module.torch_npu.npu_top_k_top_p(*args)
+        )
+        self.enterContext(
+            patch.object(sampler_module, "npu_sampler_ops", sampler_ops, create=True)
+        )
+        self.enterContext(
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_op_supported",
+                return_value=True,
+            )
+        )
+
+
+class TestAscendSamplerDispatch(AscendPublicOperatorTest):
     @torch.random.fork_rng(devices=[])
     def test_min_p_filters_the_fused_top_k_top_p_output(self):
         """With min_p set, the fused npu_top_k_top_p path must drop the tokens
@@ -54,8 +70,9 @@ class TestAscendSamplerDispatch(unittest.TestCase):
 
 
 @patch.object(sampler_module, "torch_npu", SimpleNamespace(), create=True)
-class TestAscendSamplingMaskCapture(unittest.TestCase):
+class TestAscendSamplingMaskCapture(AscendPublicOperatorTest):
     def setUp(self):
+        super().setUp()
         self.sampler = Sampler.__new__(Sampler)
         torch.nn.Module.__init__(self.sampler)
         self.sampler.use_ascend_backend = True
