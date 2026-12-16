@@ -126,6 +126,7 @@ def test_scratch_that_does_not_fit_keeps_the_triton_prefill(monkeypatch):
 
     backend = _fake_backend(monkeypatch, None)
     monkeypatch.setattr(backend_module, "get_qsa_sm90_prefill", out_of_memory)
+    monkeypatch.setattr(backend_module, "is_hip", lambda: False)
     for name, fn in [("get_device_capability", lambda: (9, 0)), ("is_available", lambda: True), ("empty_cache", lambda: None)]:  # fmt: skip
         monkeypatch.setattr(backend_module.torch.cuda, name, fn)
     backend.req_to_token_pool = ReqToTokenPool(
