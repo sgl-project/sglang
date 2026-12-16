@@ -33,6 +33,7 @@ import base64
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -60,6 +61,8 @@ SGLANG_SCHEDULER_PORT_OFFSET = 55
 HEALTH_TIMEOUT = 2400  # seconds (40 min — keep large model download/warmup headroom)
 REQUEST_TIMEOUT = 1200  # seconds
 POLL_INTERVAL_S = 0.1  # async jobs: polling adds at most this much latency
+_ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
+_VIDEO_STATUS_OK = re.compile(r' - "GET /v1/videos/[^/?\s"]+ HTTP/[\d.]+" 200 OK$')
 METHODOLOGY = "client-e2e-v1"
 GPU_CLEAR_WAIT = 15  # seconds between framework runs
 SERVER_FATAL_ERROR_PATTERNS = (
@@ -862,13 +865,19 @@ def run_single(
             bufsize=1,
         )
 
-        # Tee server output to both log file and stdout (like test_server_utils)
         def _log_pipe(pipe, fh):
+            polls = 0
             try:
                 for line in iter(pipe.readline, ""):
-                    sys.stdout.write(f"  [server] {line}")
-                    sys.stdout.flush()
                     fh.write(line)
+                    # Keep every poll in the artifact, without flooding the CI console.
+                    if "GET /v1/videos/" in line and _VIDEO_STATUS_OK.search(
+                        _ANSI_COLOR.sub("", line)
+                    ):
+                        polls += 1
+                    else:
+                        sys.stdout.write(f"  [server] {line}")
+                        sys.stdout.flush()
                     if not server_error and any(
                         pattern in line for pattern in SERVER_FATAL_ERROR_PATTERNS
                     ):
@@ -879,6 +888,10 @@ def run_single(
                             pass
             except ValueError:
                 pass  # pipe closed
+            if polls:
+                print(
+                    f"  [server] {polls} successful video status polls; see {log_file}"
+                )
 
         log_thread = threading.Thread(target=_log_pipe, args=(proc.stdout, log_fh))
         log_thread.daemon = True

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from functools import cache
 from typing import TYPE_CHECKING, Optional
 
 from sglang.srt.arg_groups.choices import (
@@ -1143,9 +1144,16 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
     Consumed by ModelRunner's `is_draft_worker` override (one backend for all
     draft modes).
     """
-    from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
+    from sglang.srt.speculative.dflash_utils import (
+        is_dmtp_draft_config,
+        parse_dflash_draft_config,
+    )
 
     cfg = resolving_view(server_args)
+
+    @cache
+    def draft_hf_config():
+        return _load_draft_hf_config(cfg)
 
     supported_draft_backends = DRAFT_ATTENTION_BACKEND_CHOICES
 
@@ -1193,6 +1201,16 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
         )
 
     draft_backend = cfg.speculative_draft_attention_backend
+    if (
+        draft_backend is None
+        and not current_platform.is_out_of_tree()
+        and get_platform().is_sm100
+        and cfg.page_size in (16, 32, 64)
+        and not cfg.enable_page_major_kv_layout
+        and is_dmtp_draft_config(draft_hf_config())
+        and not parse_dflash_draft_config(draft_hf_config=draft_hf_config()).is_mla
+    ):
+        draft_backend = "trtllm_mha"
     if draft_backend is None:
         draft_backend, _ = attention_backends_of(resolved_view(server_args))
     if draft_backend is None:
@@ -1210,11 +1228,9 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
     elif draft_backend == "trtllm_mha":
         from sglang.srt.speculative.dflash_utils import get_dflash_layer_types
 
-        draft_hf_config = _load_draft_hf_config(cfg)
-        draft_text_config = (
-            getattr(draft_hf_config, "text_config", None) or draft_hf_config
-        )
-        layer_types = get_dflash_layer_types(draft_hf_config)
+        hf_config = draft_hf_config()
+        draft_text_config = getattr(hf_config, "text_config", None) or hf_config
+        layer_types = get_dflash_layer_types(hf_config)
         num_layers = getattr(draft_text_config, "num_hidden_layers", None)
         all_sliding = (
             layer_types
@@ -1224,9 +1240,11 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
         all_causal = getattr(draft_text_config, "is_causal", False) is True
         draft_backend = _keep_mla_draft_off_trtllm_mha(
             draft_backend,
-            is_mla=parse_dflash_draft_config(draft_hf_config=draft_hf_config).is_mla,
+            is_mla=parse_dflash_draft_config(draft_hf_config=hf_config).is_mla,
         )
-        if draft_backend == "trtllm_mha" and not (all_sliding or all_causal):
+        if draft_backend == "trtllm_mha" and not (
+            all_sliding or all_causal or is_dmtp_draft_config(hf_config)
+        ):
             fallback_backend = get_fallback_backend()
             # Preserve the CUDA FA4 path without overriding out-of-tree defaults.
             if not current_platform.is_out_of_tree() and get_platform().is_sm100:
@@ -1515,7 +1533,16 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             cfg.speculative_algorithm,
         )
 
-    model_arch = model_config_of(server_args).hf_config.architectures[0]
+    from sglang.srt.configs.model_config import is_mistral_large_4
+
+    hf_config = model_config_of(server_args).hf_config
+    if cfg.speculative_draft_model_path is None and is_mistral_large_4(hf_config):
+        raise ValueError(
+            "Mistral Large 4 checkpoints bundle only a DSpark draft head; "
+            f"--speculative-algorithm {cfg.speculative_algorithm} requires "
+            "--speculative-draft-model-path."
+        )
+    model_arch = hf_config.architectures[0]
     if model_arch in [
         "DeepseekV32ForCausalLM",
         "DeepseekV3ForCausalLM",
@@ -1849,9 +1876,7 @@ def _auto_choose_speculative_params(server_args: ServerArgs, model_arch: str) ->
     cfg = resolving_view(server_args)
     if cfg.speculative_algorithm == "STANDALONE":
         return (3, 1, 4)
-    if model_arch in ["LlamaForCausalLM"]:
-        return (5, 4, 8)
-    elif model_arch in ["Grok1ForCausalLM", "Grok1VForCausalLM"]:
+    if model_arch in ("LlamaForCausalLM", "Grok1ForCausalLM", "Grok1VForCausalLM"):
         return (5, 4, 8)
     elif model_arch == ERNIE5_5_MOE_ARCH:
         # One ECHO step; the cookbook's low-latency recipes pass 2.
