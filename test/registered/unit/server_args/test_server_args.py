@@ -2981,6 +2981,18 @@ class TestFlashinferMegaMoeConfig(CustomTestCase):
 
 
 class TestMoELoadBalancerAlgorithm(unittest.TestCase):
+    def test_dwdp_rejects_routing_before_backend_selection(self):
+        from sglang.srt.arg_groups.parallel_hook import handle_dwdp
+
+        args = ServerArgs(
+            model_path="dummy",
+            tp_size=2,
+            dwdp_size=2,
+            moe_load_balancer_algorithm="metro",
+        )
+        with self.assertRaisesRegex(ValueError, "dwdp-size"):
+            handle_dwdp(args)
+
     @staticmethod
     def _pipeline(**capabilities):
         defaults = dict(

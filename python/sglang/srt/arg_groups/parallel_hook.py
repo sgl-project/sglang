@@ -614,6 +614,11 @@ def handle_dwdp(server_args: Any):
         "null",
         "prefill",
     ), "DWDP requires --disaggregation-mode null or prefill"
+    if cfg.moe_load_balancer_algorithm is not None:
+        raise ValueError(
+            "--dwdp-size > 1 disables MoE A2A and is incompatible with "
+            "--moe-load-balancer-algorithm."
+        )
     assert not cfg.enable_eplb, (
         "EPLB dynamic migration conflicts with static DWDP partitioning"
     )
