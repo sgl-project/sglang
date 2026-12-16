@@ -86,7 +86,7 @@ _round = 0
 _switch_round = 0
 _ready = False
 _out0 = None  # mid_rows._OUT at boot (KS8 off)
-_blk = None  # [arm, bs, block index, intervals counted, t_first, t_last, ticks after the first]
+_blk = None  # [arm, bs, block index, intervals counted, t_first, t_last, ticks after the first, first round]
 _last_t = 0.0
 _pin_seen = (None, None)
 _LOGGED: set = set()
@@ -106,8 +106,8 @@ def _set(key, value):
     for mod, attr, parse in KEYS[key]:
         if mod in sys.modules:
             setattr(sys.modules[mod], attr, parse(value))
-    if key == "SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS" and _PX in sys.modules:
-        sys.modules[_PX].verify_conv_epilogue_rows_ok.cache_clear()
+    if key.startswith(("SGLANG_Q38_GDN_VERIFY_CONV_EPI_ROWS", "SGLANG_Q38_MID_ROWS")) and _PX in sys.modules:
+        sys.modules[_PX].verify_conv_epilogue_rows_ok.cache_clear()  # rows_ok also reads mid_plan (router, _OUT)
     if key == "SGLANG_Q38_QSAF_STAGE1_KC_MULT" and _S1 in sys.modules:
         sys.modules[_S1]._PLANS.clear()  # plans hold KC (kc_for reads KC_MULT); workspaces are keyed by KC
     if key == "SGLANG_Q38_MID_ROWS_OUT_KS8" and _MR in sys.modules:
@@ -186,7 +186,8 @@ def _close():
     global _blk
     b = _blk
     if b and b[3] > 0:
-        logger.info("Q38_AB_BLOCK arm=%d bs=%d rounds=%d ms=%.4f blk=%d", b[0], b[1], b[3], 1e3 * (b[5] - b[4]) / b[3], b[2])
+        logger.info("Q38_AB_BLOCK arm=%d bs=%d rounds=%d ms=%.4f blk=%d r0=%d", b[0], b[1], b[3],
+                    1e3 * (b[5] - b[4]) / b[3], b[2], b[7])  # r0: first round (ranks must agree)
     _blk = None
 
 
@@ -208,7 +209,7 @@ def tick(bs: int) -> None:
         apply(want)
         _switch_round = _round
     if _blk is None:
-        _blk = [_cur, bs, _round // BLOCK, 0, t, t, 0]
+        _blk = [_cur, bs, _round // BLOCK, 0, t, t, 0, _round]
         return
     _blk[6] += 1  # intervals after this block's first tick; the first SKIP (switch transient) are left out
     if _blk[6] == SKIP:
