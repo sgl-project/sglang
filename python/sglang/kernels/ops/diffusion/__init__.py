@@ -261,6 +261,7 @@ _EXPORTS: dict[str, str] = {
     "magi2_swiglu7_contiguous": "activation.magi2_swiglu7_triton",
     "magi2_swiglu7_contiguous_fp8": "activation.magi2_swiglu7_triton",
     # Diffusion attention kernels
+    "flash_attn_dense": "attention.flash_attn_dense_triton",
     "cam_scan_bidi_chunkwise": "attention.sana_wm_gdn_chunkwise_triton",
     "sana_wm_bidirectional_short_conv": "sglang.kernels.kda_kernels.sana_wm_temporal_k",
     "fused_bigdn_func": "attention.sana_wm_gdn_triton",
@@ -640,6 +641,7 @@ _register(
     spec.CUDA_SM10X,
     op="linear_swiglu",
 )
+_register("flash_attn_dense", KernelBackend.TRITON, spec.HIP_ONLY)
 _register("_attn_fwd", KernelBackend.TRITON, op="sparse_linear_attn_fwd")
 _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (

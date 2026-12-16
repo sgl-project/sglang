@@ -12,7 +12,7 @@ from sglang.kernels.ops.diffusion.attention.flash_attn_dense_triton import (
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=30, suite="stage-b-test-1-gpu-small-amd")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 _ATOL = 2e-2
 _RTOL = 1e-2
