@@ -212,6 +212,41 @@ class TestCudaAttentionBackendSelection(unittest.TestCase):
 
         fake_flash_attn.set_fa_ver.assert_called_once_with(4)
 
+    def test_vsa_h3_on_sm120_initializes_fa4_for_token_refiner(self):
+        FakeCudaPlatform.is_sm120_device = True
+        FakeCudaPlatform.device_capability = DeviceCapability(12, 0)
+        module = "sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3"
+        with (
+            patch.object(flash_attn, "set_fa_ver") as set_fa_ver,
+            patch.dict(
+                sys.modules,
+                {module: SimpleNamespace(VideoSparseAttentionH3Backend=object)},
+            ),
+        ):
+            self.assertEqual(
+                self.resolve(AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3, torch.bfloat16),
+                f"{module}.VideoSparseAttentionH3Backend",
+            )
+        set_fa_ver.assert_called_once_with(4)
+
+    def test_vsa_h3_on_sm120_requires_flash_attention(self):
+        FakeCudaPlatform.is_sm120_device = True
+        FakeCudaPlatform.device_capability = DeviceCapability(12, 0)
+        with (
+            patch.object(
+                FakeCudaPlatform,
+                "_prepare_flash_attention_for_blackwell",
+                return_value=False,
+            ),
+            self.assertRaisesRegex(RuntimeError, "FlashAttention"),
+        ):
+            self.resolve(AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3)
+
+    def test_vsa_h3_rejects_sm121(self):
+        FakeCudaPlatform.device_capability = DeviceCapability(12, 1)
+        with self.assertRaisesRegex(ValueError, "12.1"):
+            self.resolve(AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3)
+
     def test_hybrid_window_h3_on_sm120_uses_fa4(self):
         FakeCudaPlatform.is_sm120_device = True
         FakeCudaPlatform.device_capability = DeviceCapability(12, 0)

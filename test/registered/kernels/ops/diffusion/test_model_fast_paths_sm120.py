@@ -1,7 +1,7 @@
 """SM120-only model fast paths split out of ``test_model_fast_paths.py``.
 
-SANA-Video's depthwise GLU and Joy's image MLP epilogue are enabled on SM120
-only, so they run on the RTX 5090 lane; the other model wrappers run on H100.
+SANA-Video's depthwise GLU, Joy's image MLP epilogue and MiniMax-H3's
+ClusterVSA kernel run on the RTX 5090 lane.
 """
 
 import sys
@@ -199,6 +199,35 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
         joy_image._joy_image_mlp(mlp, x, fuse_gelu=True)
         assert fused.call_count == 2
         assert torch.equal(joy_image._joy_image_mlp(mlp, x, fuse_gelu=False), reference)
+
+
+# -------------------------------------------------------------------------
+# MiniMax-H3 -- ClusterVSA
+# -------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def test_vsa_h3_dispatches_sm120_with_physical_prefix_blocks():
+    from sglang.kernels.ops import diffusion
+    from sglang.multimodal_gen.test.unit import test_vsa_h3_attention as h3
+
+    device = torch.device("cuda")
+    meta = h3._build_metadata(0.5, device, tile_size=128)
+    used, total, (q, k, v) = h3._packed_qkv(device)
+    with patch.object(
+        diffusion, "vsa_block_sparse_sm120", wraps=diffusion.vsa_block_sparse_sm120
+    ) as kernel:
+        out = h3._run(h3._impl(), meta, used, total, q, k, v)
+        kernel.assert_called_once()
+        # Each 128-token prefix tile spans two 64-token kernel blocks.
+        assert kernel.call_args.args[-1] == 2 * meta.num_prefix_tiles
+
+    # Prefix rows still attend to every key when the video rows are sparse.
+    prefix = sum(h3.PREFIX_SEGMENTS)
+    expected = h3._dense_reference(q, k, v, used)
+    torch.testing.assert_close(
+        out[:prefix].float(), expected[:prefix], atol=2e-2, rtol=0
+    )
 
 
 if __name__ == "__main__":
