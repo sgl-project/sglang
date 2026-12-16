@@ -4,7 +4,9 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.layers import linear
 from sglang.srt.layers import logits_processor as lp_module
+from sglang.srt.layers import vocab_parallel_embedding
 from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logits_processor import (
     LogitsMetadata,
@@ -235,26 +237,26 @@ class TestLogitsLayout(CustomTestCase):
 
 
 def _draft_head(*, rank, tp_size=4, vocab=30, added=0):
-    """A bare tp-sharded lm_head: ``vocab`` padded to 8 columns per rank."""
-    head = object.__new__(VocabParallelEmbedding)
-    head.tp_size = tp_size
-    head.tp_group = None
-    head.num_embeddings_per_partition = 8 + added // tp_size
-    org_padded = 8 * tp_size
-    head.shard_indices = VocabParallelEmbedding._get_indices(
-        org_padded + added, org_padded, vocab + added, vocab, rank, tp_size
-    )
-    return head
+    """A tp-sharded lm_head: ``vocab`` padded to 8 columns per rank."""
+    parallel = SimpleNamespace(tp_size=tp_size, tp_rank=rank, tp_group=None)
+    with (
+        mock.patch.object(
+            vocab_parallel_embedding, "get_parallel", return_value=parallel
+        ),
+        mock.patch.object(linear, "get_parallel", return_value=parallel),
+    ):
+        return VocabParallelEmbedding(
+            vocab + added, 2, org_num_embeddings=vocab, padding_size=8 * tp_size
+        )
 
 
-def _draft_lp(*, vocab=30, valid_vocab_size=None, dp_attn=True, softcap=None):
-    lp = object.__new__(LogitsProcessor)
-    lp.vocab_size = vocab
+def _draft_lp(
+    *, cls=LogitsProcessor, vocab=30, valid_vocab_size=None, dp_attn=True, softcap=None
+):
+    with published_topology():
+        lp = cls(SimpleNamespace(vocab_size=vocab, final_logit_softcapping=softcap))
     lp.valid_vocab_size = valid_vocab_size
     lp.do_tensor_parallel_all_gather_dp_attn = dp_attn
-    lp.final_logit_softcapping = softcap
-    lp._lm_head_vp_group = None
-    lp._draft_vocab_layout = None
     return lp
 
 
@@ -292,8 +294,7 @@ class TestDraftVocabLayout(CustomTestCase):
             def _get_logits(self, *args, **kwargs):
                 return super()._get_logits(*args, **kwargs)
 
-        custom = object.__new__(_CustomLP)
-        custom.__dict__.update(_draft_lp().__dict__)
+        custom = _draft_lp(cls=_CustomLP)
         vp = _draft_lp()
         vp._lm_head_vp_group = vp_group = object()
         vp_head = _draft_head(rank=0)

@@ -23,7 +23,7 @@ from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
 from sglang.test.ci.ci_register import register_amd_ci, register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_amd_ci(est_time=20, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -212,6 +212,9 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
 
 
 class _NotALogitsProcessor:
+    def __init__(self, config):
+        pass
+
     def draft_vocab_layout(self, lm_head):
         return None
 
@@ -239,9 +242,10 @@ class TestVocabShardDraftEligibility(CustomTestCase):
             mlp_tp_gather=True,
         )
         cfg.update(overrides)
-        lp = object.__new__(lp_cls)
+        with published_topology():
+            lp = lp_cls(SimpleNamespace(vocab_size=32))
         lp._draft_vocab_layout = None
-        worker = object.__new__(EagleDraftWorker)
+        worker = mock.Mock(spec=EagleDraftWorker)
         worker.topk = cfg["topk"]
         worker.hot_token_id = cfg["hot_token_id"]
         worker.draft_runtime = cfg["runtime"]
@@ -270,7 +274,7 @@ class TestVocabShardDraftEligibility(CustomTestCase):
             stack.enter_context(
                 mock.patch.object(lp_cls, "draft_vocab_layout", return_value=layout)
             )
-            enabled = worker._enable_vocab_shard_draft()
+            enabled = EagleDraftWorker._enable_vocab_shard_draft(worker)
         return enabled, lp._draft_vocab_layout
 
     def test_greedy_pure_dp_draft_installs_the_vocab_layout(self):
