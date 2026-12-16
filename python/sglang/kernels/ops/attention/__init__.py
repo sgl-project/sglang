@@ -181,6 +181,12 @@ for _mod, _fn in (
     )
 del _mod, _fn
 
+register_op(
+    "attention.glm53_mxfp4_sparse_mla",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.dsa.mxfp4_glm53_hip:glm53_mxfp4_sparse_mla",
+)
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _caps in [
