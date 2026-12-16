@@ -5,6 +5,8 @@ import json
 import unittest
 from types import SimpleNamespace
 
+import torch
+
 from sglang.srt.disaggregation import utils
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.utils import (
@@ -27,6 +29,9 @@ NUM_LAYERS = 45
 def _dsa_pool(tag, layers):
     pool = object.__new__(DSATokenToKVPool)
     pool.use_dsa = True
+    pool.dtype = torch.float8_e4m3fn
+    pool.dsa_kv_cache_store_fp8 = False
+    pool.kv_lora_rank, pool.qk_rope_head_dim = 512, 64
     pool.layer_num = layers
     pool.index_kpool = 4
     pool.kpool_use_compress = True
@@ -86,6 +91,9 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
     def test_draft_entries_follow_the_targets_in_the_same_components(self):
         draft = _dsa_pool("d", 1)
         kv_args = self._run(draft)
+        self.assertEqual(kv_args.dsa_kv_format, "raw_fp8:512:64")
+        self.target_dsa.dsa_kv_cache_store_fp8 = True
+        self.assertEqual(self._run(draft).dsa_kv_format, "fp8_ds_mla:512:64")
         self.assertEqual(
             kv_args.state_types, [StateType.MAMBA, StateType.DSA, StateType.DSA_TAIL]
         )

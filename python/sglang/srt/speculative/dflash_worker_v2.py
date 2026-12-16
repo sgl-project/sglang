@@ -698,6 +698,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_sampler = None
         self.draft_model = bundle.draft_model
         self.selector = self.draft_model.candidate_selector
+        # Before the scheduler sizes the KV pools, so they account for the hot head copy.
+        self._bind_hot_vocab()
         # Ascend keeps selector proposal aligned with its greedy-only verify path.
         self._selector_sampling_enabled = not _is_npu
         self.lilicorr = self.draft_model.lilicorr
@@ -738,6 +740,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             < self.domino_candidate_pool_size
             < int(self.model_runner.model_config.vocab_size)
         )
+        if get_exec().features.enable_watermark and not (
+            (self.selector is not None and self._selector_sampling_enabled)
+            or self._corrector_sampling_enabled
+            or self._lilicorr_sampling_enabled
+            or is_dflash_sampling_verify_available()
+        ):
+            raise ValueError("DFLASH watermarking requires sampled target verification")
         if self._is_domino:
             if self.domino_candidate_pool_size < 0:
                 raise ValueError(
@@ -2124,6 +2133,34 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         return int(resolved_id)
+
+    @in_draft_model_scope
+    def refresh_weight_copies(self) -> None:
+        """Re-copy derived weights after an online weight update (the hot-vocab
+        lm_head rows of --speculative-token-map)."""
+        if hasattr(self.draft_model, "refresh_hot_vocab"):
+            self.draft_model.refresh_hot_vocab()
+
+    @in_draft_model_scope
+    def _bind_hot_vocab(self) -> None:
+        token_map = get_spec().speculative_token_map
+        if token_map is None or not hasattr(self.draft_model, "set_hot_vocab"):
+            return
+        from sglang.srt.speculative.spec_utils import load_token_map
+
+        self.draft_model.lm_head = unwrap_lora_layer(
+            self._target_worker.model_runner.model.lm_head
+        )
+        self.draft_model.set_hot_vocab(
+            torch.tensor(load_token_map(token_map)),
+            memory_saver_adapter=self.draft_model_runner.memory_saver_adapter,
+        )
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DFLASH draft candidates restricted to %d hot tokens from %s.",
+                self.draft_model.hot_token_ids.numel(),
+                token_map,
+            )
 
     def _propose_selector_block(
         self,
@@ -3570,7 +3607,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                 new_seq_lens=next_draft_input.new_seq_lens,
             )
 
-        if self._megakernel_dflash_runtime is not None:
+        if (
+            self._megakernel_dflash_runtime is not None
+            and not batch.sampling_info.facts.watermark
+        ):
             # The bound runtime runs the whole round, or returns None for the stock one.
             result = self._megakernel_dflash_runtime.decode_round(
                 batch, on_publish=on_publish
@@ -3978,7 +4018,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_tokens[:, 1:].copy_(draft_next)
 
         verify = self.target_worker.model_runner.sampling_pipeline.bind_verify(
-            batch, VerifyRows.block(draft_tokens)
+            batch, VerifyRows.block(draft_tokens, positions=positions_2d)
         )
         # Must stay ahead of the target verify launch below.
         host_tree = (
@@ -4002,7 +4042,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         batch.out_cache_loc = verify_out_cache_loc
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.prepare_spec_verify(batch)
-        sampling_info = batch.sampling_info
 
         seq_lens_pre_verify = (
             batch.seq_lens.clone() if self._need_mamba_verify_commit else None
@@ -4141,8 +4180,8 @@ class DFlashWorkerV2(BaseSpecWorker):
             )
 
         sampling_mask_capture = SpeculativeSamplingMaskCapture.from_logits(
-            sampling_info,
-            next_token_logits=logits_output.next_token_logits,
+            info,
+            next_token_logits=logits,
             draft_input=draft_input,
             draft_token_num=int(self.block_size),
             bs=bs,
