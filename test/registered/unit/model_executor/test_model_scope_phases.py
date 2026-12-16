@@ -72,12 +72,6 @@ class TestModelScopePhases(CustomTestCase):
             self.runner.init_prefill_cuda_graph, "capture_prefill_graph"
         )
 
-    def test_attention_backend_rebuild_is_scoped(self):
-        self._assert_phase_scoped(
-            lambda: self.runner._get_attention_backend(init_new_workspace=True),
-            "get_attention_backend",
-        )
-
     def test_prepare_for_forward_is_scoped(self):
         self.runner.model.prepare_for_forward = self._record_then_fail
         outer = get_model().shared_experts

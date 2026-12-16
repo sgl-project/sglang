@@ -15,12 +15,14 @@ import torch
 from sglang.srt.hardware_backend.npu.graph_runner import (
     breakable_npu_graph_backend as mod,
 )
+from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     breakable_cuda_graph as bcg,
 )
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -113,29 +115,31 @@ class TestBreakableNPUGraphBackend(CustomTestCase):
 
         self.assertIsInstance(backend, BreakableCudaGraphBackend)
 
-    def test_capture_publishes_allgather_row_sizes(self):
-        runner = _make_runner()
-        tp_group = SimpleNamespace(barrier=mock.Mock(), world_size=4)
-        seen = []
-
-        def fake_capture_one(
-            self, shape_key, forward_fn, capture_inputs=None, post_warmup_hook=None
-        ):
-            seen.append(get_forward().ascend_allgather_row_sizes)
-
+    # A captured segment cannot exchange row counts on the device; every rank
+    # runs the capture bucket, so the local count stands for the whole group.
+    # DP attention with attn-TP slicing (8 shards of 1024 split 4 ways) is the
+    # layout the batch helper cannot describe without a model-published flag.
+    def test_capture_allgather_rows_fall_back_to_local_rows(self):
+        dispatcher = AscendOpsDispatcher.__new__(AscendOpsDispatcher)
+        dispatcher.quant_config = {}
+        module = "sglang.srt.layers.moe.token_dispatcher.ascend_ops"
+        batch = SimpleNamespace(global_num_tokens_padded_cpu=[1024] * 8)
         with (
-            get_parallel().override(tp_group=tp_group),
-            mock.patch.object(mod, "get_flags", return_value=_flags()),
-            mock.patch.object(
-                BreakableCudaGraphBackend, "capture_one", fake_capture_one
+            prefill_graph_scope(full_graph=False),
+            get_forward().scoped(forward_batch=batch, ascend_allgather_row_sizes=None),
+            get_parallel().override(
+                tp_size=32, attn_cp_size=1, attn_dp_size=8, attn_tp_size=4
             ),
+            mock.patch(f"{module}.dist.get_world_size", return_value=32),
+            mock.patch(f"{module}.dist.get_rank", return_value=13),
+            mock.patch(f"{module}.dist.all_gather") as exchange,
         ):
-            backend = mod.BreakableNPUGraphBackend(runner)
-            backend.capture_one(SimpleNamespace(size=128), lambda: None)
-            restored = get_forward().ascend_allgather_row_sizes
+            row_sizes = dispatcher._resolve_allgather_row_sizes(
+                256, None, torch.device("cpu")
+            )
 
-        self.assertEqual(seen, [[128, 128, 128, 128]])
-        self.assertIsNone(restored)
+        exchange.assert_not_called()
+        self.assertEqual(row_sizes, [256] * 32)
 
 
 class TestDeviceGraphCls(CustomTestCase):
