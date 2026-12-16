@@ -1406,9 +1406,10 @@ def _pin_tier_manager(
 @pytest.mark.parametrize(
     "resident_layers, prefetch_size, resident_bytes, managed_peak",
     [
-        (0, 1, 0, 64),  # only the largest streamed layer is in flight
-        (1, 1, 16, 16 + 64),
-        (1, 2, 16, 16 + 64 + 48),
+        (0, 1, 0, 48 + 64),
+        (0, 2, 0, 160),
+        (1, 1, 16, 16 + 48 + 64),
+        (1, 2, 16, 160),
         (4, 1, 160, 160),  # nothing streams
     ],
 )
@@ -1433,6 +1434,28 @@ def test_planner_runtime_bytes_read_a_real_manager(
     assert manager.offloaded_weight_bytes() == 160
     assert manager.resident_weight_bytes() == resident_bytes
     assert manager.peak_managed_device_weight_bytes() == managed_peak
+
+    if resident_layers == 0 and prefetch_size == 2:
+        # With a strided layout only two successors overlap the current layer.
+        assert (
+            manager.peak_managed_device_weight_bytes(
+                residency_policy=RESIDENCY_POLICY_STRIDED
+            )
+            == 32 + 48 + 64
+        )
+
+    # These hooks run after prefetch but before the manager's release hook.
+    live_bytes = []
+
+    def record_live_weights(block, inputs):
+        sizes = manager.layer_weight_bytes()
+        live_bytes.append(sum(sizes[i] for i in manager._gpu_layers))
+
+    for block in module.blocks:
+        block.register_forward_pre_hook(record_live_weights)
+    for block in module.blocks:
+        block(torch.ones(1, 4))
+    assert max(live_bytes) == managed_peak
     # the non-layer parameter is always on the device
     assert component_runtime_weight_bytes({"transformer": module}) == {
         "transformer": 8 + managed_peak

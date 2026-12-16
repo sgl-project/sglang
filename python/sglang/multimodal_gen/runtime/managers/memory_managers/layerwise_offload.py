@@ -2891,8 +2891,16 @@ class LayerwiseOffloadManager:
         resident, streamed = self._layer_bytes_by_residency(
             resident_layers, residency_policy
         )
-        copy_window = min(max(1, self.prefetch_size), len(streamed))
-        return sum(resident) + sum(sorted(streamed, reverse=True)[:copy_window])
+        # The pre-hook starts the next transfers before the post-hook frees
+        # the current layer. Leading placement prefetches a whole second batch;
+        # strided placement tops up only the next N streamed layers.
+        policy = self.residency_policy if residency_policy is None else residency_policy
+        window = (
+            self.prefetch_size + 1
+            if policy == RESIDENCY_POLICY_STRIDED
+            else max(1, 2 * self.prefetch_size)
+        )
+        return sum(resident) + sum(sorted(streamed, reverse=True)[:window])
 
     @torch.compiler.disable
     def set_residency_layout(
