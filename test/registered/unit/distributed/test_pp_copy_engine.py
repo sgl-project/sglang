@@ -330,6 +330,44 @@ class TestCopyEngineScheduling(CustomTestCase):
         self.assertNotIn(pp_mod._COPY_ENGINE_KEY, got)
         self.assertIn("hidden_states", stashed)
 
+    def test_only_the_copy_engine_backend_sets_up_the_transport(self):
+        """'auto' selects NCCL for now, so only an explicit 'copy_engine' allocates
+        the staging slots."""
+        for backend, selected in (
+            ("auto", False),
+            ("nccl", False),
+            ("copy_engine", True),
+        ):
+            with self.subTest(backend=backend):
+                scheduler = SchedulerPPMixin()
+                scheduler.__dict__.update(
+                    device="cuda",
+                    device_module=None,
+                    pp_group=SimpleNamespace(
+                        device_group=None, rank_in_group=0, world_size=2
+                    ),
+                    schedule_stream=None,
+                    forward_stream=None,
+                    copy_stream=None,
+                    pp_comm_stream=None,
+                )
+                parallel = SimpleNamespace(
+                    pp_transport_backend=backend,
+                    attn_tp_size=1,
+                    pp_copy_engine_slot_mb=1,
+                )
+                create = mock.Mock(return_value=_Transport())
+                with (
+                    mock.patch.object(pp_mod, "get_parallel", return_value=parallel),
+                    mock.patch.object(pp_mod, "is_cuda", return_value=True),
+                    mock.patch.object(
+                        pp_mod, "create_pp_copy_engine_transport", create
+                    ),
+                ):
+                    scheduler._pp_init_copy_engine()
+                self.assertEqual(create.called, selected)
+                self.assertEqual(scheduler.pp_copy_engine is not None, selected)
+
 
 if __name__ == "__main__":
     unittest.main()

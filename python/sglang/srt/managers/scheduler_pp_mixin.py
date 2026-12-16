@@ -210,7 +210,7 @@ class SchedulerPPMixin:
     _pp_prefill_result_async_d2h: bool = False
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
-    # --enable-pp-copy-engine-transport (`_pp_init_copy_engine`): the transport, and
+    # --pp-transport-backend copy_engine (`_pp_init_copy_engine`): the transport, and
     # the staging-done event of the proxy message sent since the last commit.
     pp_copy_engine: Optional[PPCopyEngineTransport] = None
     _pp_copy_engine_proxy_staged: Optional[torch.Event] = None
@@ -1148,19 +1148,19 @@ class SchedulerPPMixin:
         return event
 
     def _pp_init_copy_engine(self: Scheduler) -> None:
-        """Set up the copy-engine PP transport when its flag is on; collective over
+        """Set up the copy-engine PP transport when it is selected; collective over
         the PP group, so every rank must take the same branch."""
         self.pp_copy_engine = None
         self._pp_copy_engine_proxy_staged = None
         parallel = get_parallel()
-        if not parallel.enable_pp_copy_engine_transport:
+        if parallel.pp_transport_backend != "copy_engine":
             return
         on_cuda = is_cuda() and str(self.device).startswith("cuda")
         if not on_cuda or parallel.attn_tp_size > 1:
             # A message is sliced and all-gathered over attention TP on the NCCL path.
             logger.warning(
-                "--enable-pp-copy-engine-transport is set but inactive: "
-                "needs CUDA and attention TP size 1"
+                "--pp-transport-backend copy_engine needs CUDA and attention TP "
+                "size 1; using nccl"
             )
             return
         self.pp_copy_engine = create_pp_copy_engine_transport(
