@@ -9,6 +9,7 @@ import pytest
 from anthropic.types import ServerToolUseBlock as SdkServerToolUseBlock
 from anthropic.types import WebFetchToolResultBlock as SdkWebFetchToolResultBlock
 from anthropic.types import WebSearchToolResultBlock as SdkWebSearchToolResultBlock
+from fastapi import HTTPException
 from test_chat_web_search import mock_search_backend
 from utils import make_serving
 
@@ -369,6 +370,88 @@ class TestAnthropicMessagesWebTools(unittest.IsolatedAsyncioTestCase):
         error = json.loads(response.body)["error"]
         self.assertEqual(error["type"], "invalid_request_error")
         self.assertIn("context length exceeded", error["message"])
+
+    async def test_each_tool_spends_only_the_uses_it_was_given(self):
+        """One budget per tool: a second search is refused while the request's
+        shared cap of two still has room for the fetch it declared."""
+        async with mock_search_backend() as (client, seen):
+            serving, _ = _serving(
+                client,
+                [
+                    _turn(
+                        calls=[
+                            ("srvtoolu_1", "web_search", '{"query": "a"}'),
+                            ("srvtoolu_2", "web_search", '{"query": "b"}'),
+                        ]
+                    ),
+                    _turn(content="Grounded answer."),
+                ],
+            )
+
+            response = await serving.handle_messages(
+                _request(
+                    tools=[
+                        {**SEARCH_TOOL, "max_uses": 1},
+                        {**FETCH_TOOL, "max_uses": 1},
+                    ]
+                ),
+                RAW_REQUEST,
+            )
+
+            results = [
+                block["content"]
+                for block in _blocks(json.loads(response.body))
+                if block["type"] == "web_search_tool_result"
+            ]
+            self.assertEqual([path for path, _ in seen], ["/v1/search"])
+            self.assertIsInstance(results[0], list)
+            self.assertEqual(results[1]["error_code"], "max_uses_exceeded")
+
+    async def test_a_broken_call_is_logged_without_its_arguments(self):
+        """A web_fetch URL carries a query, and a signed one its token."""
+        async with mock_search_backend() as (client, _):
+            serving, _ = _serving(
+                client,
+                [
+                    _turn(
+                        calls=[
+                            ("srvtoolu_1", "web_fetch", '"https://host/p?sig=s3cr3t"')
+                        ]
+                    ),
+                    _turn(content="Could not read that page."),
+                ],
+            )
+
+            with self.assertLogs(
+                "sglang.srt.entrypoints.anthropic.serving", level="WARNING"
+            ) as logs:
+                await serving.handle_messages(_request(), RAW_REQUEST)
+
+            logged = "\n".join(logs.output)
+            self.assertNotIn("s3cr3t", logged)
+            self.assertNotIn("host/p", logged)
+            self.assertIn("rid-anthropic-web", logged)
+
+    async def test_an_overloaded_engine_keeps_its_status(self):
+        """A full queue is 503, not an internal error, streaming or not."""
+        serving, _ = _serving(None, [])
+
+        async def overloaded(adapted, processed, raw_request, wire=None):
+            raise HTTPException(status_code=503, detail="The server is overloaded")
+
+        serving.openai_serving_chat.web_search_backend = _RateLimitedBackend()
+        serving.openai_serving_chat._chat_completion_response = overloaded
+
+        for stream in (False, True):
+            response = await serving.handle_messages(
+                _request(stream=stream), RAW_REQUEST
+            )
+            self.assertEqual(response.status_code, 503)
+            # The status and type are the engine's; a 5xx detail stays internal.
+            self.assertEqual(
+                json.loads(response.body)["error"],
+                {"type": "overloaded_error", "message": "Internal server error"},
+            )
 
     async def test_a_request_the_server_cannot_serve_is_rejected(self):
         serving, _ = _serving(None, [])

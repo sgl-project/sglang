@@ -70,6 +70,10 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
     # Responses ``max_tool_calls``; None takes the server-wide cap, and 0
     # allows no built-in call at all.
     max_tool_calls: int | None = None
+    # Anthropic caps each tool on its own; None leaves that tool bounded only
+    # by the per-request cap above.
+    max_search_uses: int | None = None
+    max_fetch_uses: int | None = None
     # Anthropic ``max_content_tokens``, already converted to characters: a
     # fetched page is truncated before the model reads it, never tokenized.
     max_fetch_chars: int | None = None
@@ -96,6 +100,15 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
             return self.fetch_allowed_domains
         return self.allowed_domains
 
+    def max_uses_for(self, kind: Literal["search", "fetch"]) -> int | None:
+        return self.max_search_uses if kind == "search" else self.max_fetch_uses
+
+    @property
+    def enabled_kinds(self) -> tuple[Literal["search", "fetch"], ...]:
+        """The tools the request declared, which are the ones a turn may call."""
+        names = (("search", self.search_tool_name), ("fetch", self.fetch_tool_name))
+        return tuple(kind for kind, name in names if name is not None)
+
     def kind_for_name(self, name: str | None) -> Literal["search", "fetch"] | None:
         if name is not None and name == self.search_tool_name:
             return "search"
@@ -111,20 +124,38 @@ class WebToolConfig(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class WebToolBudget(msgspec.Struct):
-    """Per-request counter capping server-executed web tool calls."""
+    """Per-request counters capping server-executed web tool calls."""
 
     total_used: int = 0
+    search_used: int = 0
+    fetch_used: int = 0
 
-    def limit_error(self, config: WebToolConfig) -> str | None:
-        if self.exhausted(config):
+    def used(self, kind: Literal["search", "fetch"]) -> int:
+        return self.search_used if kind == "search" else self.fetch_used
+
+    def limit_error(
+        self, config: WebToolConfig, kind: Literal["search", "fetch"]
+    ) -> str | None:
+        """Why this call cannot run: the request's cap, then the tool's own."""
+        if self.total_used >= config.max_calls:
             return f"Maximum web tool call limit ({config.max_calls}) exceeded."
+        limit = config.max_uses_for(kind)
+        if limit is not None and self.used(kind) >= limit:
+            return f"Maximum web_{kind} call limit ({limit}) exceeded."
         return None
 
-    def consume(self) -> None:
+    def consume(self, kind: Literal["search", "fetch"]) -> None:
         self.total_used += 1
+        if kind == "search":
+            self.search_used += 1
+        else:
+            self.fetch_used += 1
 
     def exhausted(self, config: WebToolConfig) -> bool:
-        return self.total_used >= config.max_calls
+        """Whether no tool the request declared can run another call."""
+        return all(
+            self.limit_error(config, kind) is not None for kind in config.enabled_kinds
+        )
 
 
 class WebToolExecution(msgspec.Struct, frozen=True, kw_only=True):
@@ -323,8 +354,8 @@ def extract_anthropic_web_tool_config(
         return None
 
     declared = [tool for tool in (search, fetch) if tool is not None]
-    # Anthropic caps each tool, the server one budget, so the request may spend
-    # what its tools allow together; a tool without a cap takes the server's.
+    # Each tool's own cap is enforced per tool; together they also cap the
+    # request, and a tool without one leaves that to the server's cap.
     max_uses = [tool.max_uses for tool in declared]
     blocked = [
         domain for tool in declared for domain in (tool.blocked_domains or []) if domain
@@ -346,6 +377,8 @@ def extract_anthropic_web_tool_config(
         blocked_domains=list(dict.fromkeys(blocked)) or None,
         location=search.user_location if search else None,
         max_tool_calls=None if None in max_uses else sum(max_uses),
+        max_search_uses=search.max_uses if search else None,
+        max_fetch_uses=fetch.max_uses if fetch else None,
         # Anthropic counts tokens, the fetch truncates characters: ~4 each.
         max_fetch_chars=(
             fetch.max_content_tokens * 4
@@ -759,14 +792,15 @@ async def execute_web_tool_calls(
     results: list[WebToolExecution | None] = [None] * len(calls)
     runnable: list[tuple[int, str, str, str]] = []
     for position, (call_id, tool_name, raw_arguments) in enumerate(calls):
-        if config.kind_for_name(tool_name) is None:
+        kind = config.kind_for_name(tool_name)
+        if kind is None:
             raise ValueError(f"Tool {tool_name!r} is not a built-in web tool")
-        limit_error = budget.limit_error(config) if budget is not None else None
+        limit_error = budget.limit_error(config, kind) if budget is not None else None
         if limit_error is not None:
             results[position] = _failed(call_id, limit_error, "max_uses_exceeded")
             continue
         if budget is not None:
-            budget.consume()
+            budget.consume(kind)
         runnable.append((position, call_id, tool_name, raw_arguments))
 
     executed = await asyncio.gather(

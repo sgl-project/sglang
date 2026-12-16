@@ -540,7 +540,9 @@ def _web_tool_config(request: AnthropicMessagesRequest) -> Optional[WebToolConfi
     )
 
 
-def _tool_input(name: Optional[str], raw_arguments: Optional[str]) -> dict[str, Any]:
+def _tool_input(
+    name: Optional[str], raw_arguments: Optional[str], *, rid: Optional[str]
+) -> dict[str, Any]:
     """A tool call's ``input``; arguments that are not a JSON object report empty
     so a broken call is never indistinguishable from one that took none."""
     try:
@@ -549,10 +551,13 @@ def _tool_input(name: Optional[str], raw_arguments: Optional[str]) -> dict[str, 
         parsed = None
     if isinstance(parsed, dict):
         return parsed
+    # The arguments stay out of the log: a web_fetch URL carries a query, and
+    # a signed one carries its token.
     logger.warning(
-        "Tool %r emitted invalid JSON arguments: %r - defaulting to empty input",
+        "Tool %r emitted arguments that are not a JSON object, rid=%s - "
+        "defaulting to empty input",
         name,
-        (raw_arguments or "")[:200],
+        rid,
     )
     return {}
 
@@ -612,6 +617,40 @@ def _web_result_block(
             },
         },
     )
+
+
+def _web_tool_failure(exc: Exception) -> tuple[int, AnthropicError]:
+    """The status and error one failed web tool request reports.
+
+    An HTTPException carries the engine's own status (a full queue is 503, not
+    an internal error), so it keeps it instead of collapsing to 500.
+    """
+    if isinstance(exc, HTTPException):
+        status_code, detail = exc.status_code, str(exc.detail)
+    elif isinstance(exc, ValueError):
+        status_code, detail = 400, str(exc)
+    else:
+        status_code, detail = 500, str(exc)
+    return status_code, AnthropicError(
+        type=ERROR_TYPE_MAP.get(status_code, "api_error"),
+        message=_scrub_error_message(detail, status_code),
+    )
+
+
+def _log_web_tool_failure(
+    what: str, status_code: int, rid: Optional[str], exc: Exception
+) -> None:
+    """Log a failed web tool turn without its arguments, which carry URLs."""
+    if status_code >= 500 and not isinstance(exc, HTTPException):
+        logger.exception("Anthropic web tool %s failed, rid=%s", what, rid)
+    else:
+        logger.warning(
+            "Anthropic web tool %s rejected, rid=%s: %s %s",
+            what,
+            rid,
+            status_code,
+            type(exc).__name__,
+        )
 
 
 def _web_tool_stop_reason(
@@ -1423,7 +1462,7 @@ class AnthropicServing:
             return self._convert_openai_error_response(response)
 
         # Convert to Anthropic response
-        anthropic_response = self._convert_response(response)
+        anthropic_response = self._convert_response(response, rid=adapted_request.rid)
         return JSONResponse(content=anthropic_response.model_dump(exclude_none=True))
 
     async def _web_tool_blocks(
@@ -1503,7 +1542,7 @@ class AnthropicServing:
                     calls, executions
                 ):
                     kind = config.kind_for_name(tool_name)
-                    arguments = _tool_input(tool_name, raw_arguments)
+                    arguments = _tool_input(tool_name, raw_arguments, rid=state.rid)
                     yield ServerToolUseBlock(
                         id=call_id,
                         name="web_search" if kind == "search" else "web_fetch",
@@ -1524,7 +1563,9 @@ class AnthropicServing:
                 yield ToolUseBlock(
                     id=call.id,
                     name=call.function.name,
-                    input=_tool_input(call.function.name, call.function.arguments),
+                    input=_tool_input(
+                        call.function.name, call.function.arguments, rid=state.rid
+                    ),
                 )
             state.stop_reason = _web_tool_stop_reason(
                 choice.finish_reason,
@@ -1546,20 +1587,13 @@ class AnthropicServing:
                 chat_request, raw_request, state=state
             ):
                 content.append(block)
-        except ValueError as e:
-            return self._error_response(
-                status_code=400,
-                error_type="invalid_request_error",
-                message=_scrub_error_message(str(e), 400),
-            )
         except Exception as e:
-            logger.exception(
-                "Anthropic web tool request failed, rid=%s: %s", state.rid, e
-            )
+            status_code, error = _web_tool_failure(e)
+            _log_web_tool_failure("request", status_code, state.rid, e)
             return self._error_response(
-                status_code=500,
-                error_type="api_error",
-                message="Internal server error",
+                status_code=status_code,
+                error_type=error.type,
+                message=error.message,
                 exception_name=type(e).__name__,
             )
 
@@ -1648,17 +1682,8 @@ class AnthropicServing:
                     yield emit(event)
                 block_index += 1
         except Exception as e:
-            status_code, error_type = (
-                (400, "invalid_request_error")
-                if isinstance(e, ValueError)
-                else (500, "api_error")
-            )
-            error = AnthropicError(
-                type=error_type, message=_scrub_error_message(str(e), status_code)
-            )
-            logger.exception(
-                "Anthropic web tool stream failed, rid=%s: %s", state.rid, e
-            )
+            status_code, error = _web_tool_failure(e)
+            _log_web_tool_failure("stream", status_code, state.rid, e)
             if not started:
                 raise _EarlyStreamError(status_code, error) from e
             yield emit(ErrorEvent(error=error))
@@ -2158,7 +2183,7 @@ class AnthropicServing:
                 had_content_delta = True
 
     def _convert_response(
-        self, response: ChatCompletionResponse
+        self, response: ChatCompletionResponse, *, rid: Optional[str]
     ) -> AnthropicMessagesResponse:
         """Convert an OpenAI ChatCompletionResponse to an Anthropic Messages response."""
         if not response.choices:
@@ -2190,7 +2215,9 @@ class AnthropicServing:
                         id=tool_call.id,
                         name=tool_call.function.name,
                         input=_tool_input(
-                            tool_call.function.name, tool_call.function.arguments
+                            tool_call.function.name,
+                            tool_call.function.arguments,
+                            rid=rid,
                         ),
                     )
                 )

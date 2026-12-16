@@ -399,7 +399,7 @@ class TestAnthropicServing(unittest.TestCase):
             }
         )
 
-        anthropic_response = self._serving()._convert_response(response)
+        anthropic_response = self._serving()._convert_response(response, rid="rid-test")
 
         self.assertEqual(anthropic_response.usage.input_tokens, 6)
         self.assertEqual(anthropic_response.usage.output_tokens, 2)
@@ -841,7 +841,7 @@ class TestAnthropicServing(unittest.TestCase):
                 },
             }
         )
-        anthropic_response = self._serving()._convert_response(response)
+        anthropic_response = self._serving()._convert_response(response, rid="rid-test")
         # thinking block first, then text block
         self.assertEqual(anthropic_response.content[0].type, "thinking")
         self.assertEqual(anthropic_response.content[0].thinking, "2 + 2 = 4")
@@ -1431,7 +1431,7 @@ class TestAnthropicServing(unittest.TestCase):
             }
         )
         serving = self._serving()
-        anthropic_response = serving._convert_response(response)
+        anthropic_response = serving._convert_response(response, rid="rid-test")
         self.assertEqual(len(anthropic_response.content), 1)
         self.assertEqual(anthropic_response.content[0].type, "text")
         self.assertEqual(anthropic_response.content[0].text, "")
@@ -1779,7 +1779,7 @@ class TestAnthropicServing(unittest.TestCase):
         with self.assertLogs(
             "sglang.srt.entrypoints.anthropic.serving", level=logging.WARNING
         ) as log:
-            anthropic_response = serving._convert_response(response)
+            anthropic_response = serving._convert_response(response, rid="rid-test")
         self.assertEqual(anthropic_response.stop_reason, "end_turn")
         self.assertTrue(
             any("content_filter" in rec for rec in log.output),
