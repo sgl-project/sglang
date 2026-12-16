@@ -731,6 +731,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             src is None
             or buf is None
             or not src.is_cuda
+            or src.is_inference()  # keeps no _version for execute()'s hit check
             or src.dim() != 2
             or src.shape[1] != buf.shape[1]
             or not 0 < src.shape[0] <= buf.shape[0]
