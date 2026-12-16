@@ -2793,8 +2793,9 @@ class Envs:
     # Run the sparse prefill main attention through AITER's Gluon paged attention
     # instead of the Triton kernel. Unsupported cases fall back to Triton.
     SGLANG_OPT_USE_MINIMAX_GLUON_PREFILL = EnvBool(True)
-    # gfx950 M3.1 main K/V and index-K cache layout: auto (the packed NVFP4 MSA-v1 pool
-    # under DSPARK, fp8 otherwise) or fp8 (e4m3) everywhere
+    # gfx950 M3.1 main K/V and index K. Auto packs only native NVFP4
+    # checkpoints with DSPARK. Set nvfp4 to pack the Quark MXFP4 export
+    # with DSPARK too, or fp8 to keep the e4m3 layout on both exports.
     SGLANG_MINIMAX_M3_AMD_KV_FORMAT = EnvStr("auto")
     # gfx950 M3.1 at TP4 sets ROCM_QUICK_REDUCE_QUANTIZATION=INT4 when it is unset, measured
     # faster at equal GSM8K; a level already set (the ROCm images export INT8) stays, and 0

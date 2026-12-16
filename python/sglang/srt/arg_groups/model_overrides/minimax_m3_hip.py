@@ -14,21 +14,32 @@ logger = logging.getLogger(__name__)
 
 
 def uses_nvfp4_kv(
-    quantization: Optional[str], *, speculative_algorithm: Optional[str]
+    quantization: Optional[str],
+    *,
+    speculative_algorithm: Optional[str],
+    hf_config: Any = None,
 ) -> bool:
     """Whether gfx950 keeps the M3.1 KV cache in the packed NVFP4 (MSA-v1) pool."""
     platform = get_platform()
-    if not (
-        quantization == "minimax_m3_nvfp4" and platform.is_hip and platform.is_gfx95
-    ):
+    if not (platform.is_hip and platform.is_gfx95):
         return False
+    native = quantization == "minimax_m3_nvfp4"
+    if not native and not (quantization == "quark" and is_m31_quark_export(hf_config)):
+        return False
+
+    # Quark describes the weights. Its M3.1 export can use the same packed
+    # attention pages as the native checkpoint, but keeps FP8 by default.
     kv_format = envs.SGLANG_MINIMAX_M3_AMD_KV_FORMAT.get().strip().lower()
-    if kv_format not in ("auto", "fp8"):
+    if kv_format not in ("auto", "fp8", "nvfp4"):
         raise ValueError(
-            f"SGLANG_MINIMAX_M3_AMD_KV_FORMAT must be auto or fp8, got {kv_format!r}"
+            "SGLANG_MINIMAX_M3_AMD_KV_FORMAT must be auto, fp8 or nvfp4, "
+            f"got {kv_format!r}"
         )
-    # only the DSPARK verify indexer reads an NVFP4 index K
-    return kv_format == "auto" and speculative_algorithm == "DSPARK"
+    if kv_format == "nvfp4" and speculative_algorithm != "DSPARK":
+        raise ValueError("MiniMax-M3.1 NVFP4 KV on ROCm requires DSPARK")
+    return kv_format == "nvfp4" or (
+        native and kv_format == "auto" and speculative_algorithm == "DSPARK"
+    )
 
 
 def validate_nvfp4(cfg: Any) -> None:
@@ -78,6 +89,16 @@ def rocm_overrides(
     gfx950 = get_platform().is_gfx95
     m31_quark = gfx950 and quantization == "quark" and is_m31_quark_export(hf_config)
     if m31_quark:
+        if uses_nvfp4_kv(
+            quantization,
+            speculative_algorithm=cfg.speculative_algorithm,
+            hf_config=hf_config,
+        ):
+            if cfg.page_size not in (None, 128):
+                raise ValueError("MiniMax-M3.1 NVFP4 KV requires --page-size 128")
+            if cfg.kv_cache_dtype not in ("auto", "fp8_e4m3"):
+                raise ValueError("MiniMax-M3.1 NVFP4 KV requires auto or fp8_e4m3")
+            overrides["page_size"] = 128
         _m31_quark_gfx950_overrides(cfg, overrides)
     keeps_custom_all_reduce = m31_quark or (gfx950 and quantization == "quark_mxfp4")
     if keeps_custom_all_reduce:
