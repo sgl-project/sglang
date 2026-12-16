@@ -162,6 +162,20 @@ class TestInfraClassification(unittest.TestCase):
         self.assertIn("Install Dependency", reason)
         self.assertIn("60 minutes", reason)
 
+    def test_install_error_without_timeout_goes_to_claude(self):
+        # A broken pin in pyproject_xpu.toml fails the same step, but is the PR's fault
+        log = "error: No solution found when resolving dependencies:\n##[error]Process completed with exit code 1."
+        target = _target(failed_steps=["Install Dependency"])
+        self.assertIsNone(bisect.classify_infra_failure(target, log))
+
+    def test_install_network_error_is_infra(self):
+        log = "error: Failed to fetch: `https://x/simple/torch/`\n  Caused by: Connection reset by peer"
+        cls, reason = bisect.classify_infra_failure(
+            _target(failed_steps=["Install Dependency"]), log
+        )
+        self.assertEqual(cls, "infra")
+        self.assertIn("Connection reset by peer", reason)
+
     def test_failed_test_step_goes_to_claude(self):
         target = _target(failed_steps=["Run tests"])
         self.assertIsNone(bisect.classify_infra_failure(target, ""))
@@ -242,6 +256,32 @@ class TestVerdictMemory(unittest.TestCase):
             same.startswith("extra-test-1-gpu-xpu|test_xpu_fp8_online_moe.py|")
         )
 
+    def test_fingerprint_keeps_failing_unittest_method(self):
+        err = "FAIL: test_{} (test_foo.TestFoo.test_{})\nTraceback:\nAssertionError"
+        a = bisect.error_fingerprint(err.format("a", "a"))
+        b = bisect.error_fingerprint(err.format("b", "b"))
+        self.assertTrue(a)
+        self.assertNotEqual(a, b)
+
+    def test_fingerprint_keeps_failing_frame(self):
+        err = 'Traceback:\n  File "/x/test_foo.py", line 9, in test_{}\nAssertionError'
+        self.assertNotEqual(
+            bisect.error_fingerprint(err.format("a")),
+            bisect.error_fingerprint(err.format("b")),
+        )
+
+    def test_bare_assertion_is_not_fingerprinted(self):
+        self.assertEqual(bisect.error_fingerprint("Traceback:\nAssertionError"), "")
+
+    def test_record_from_before_visible_pass_is_not_reused(self):
+        record = {"first_failure_sha": "old0fail"}
+        new_streak = _target(last_pass_sha="pass0000", first_failure_sha="new0fail")
+        self.assertFalse(bisect.same_streak(record, new_streak))
+        same = _target(last_pass_sha="pass0000", first_failure_sha="old0fail")
+        self.assertTrue(bisect.same_streak(record, same))
+        # Pass left the window: nothing to check against
+        self.assertTrue(bisect.same_streak(record, _target(first_failure_sha="x")))
+
     def test_memory_comes_from_same_workflow(self):
         outputs = [
             {"workflow_file": "pr-test.yml", "memory": {"nv": {}}},
@@ -289,6 +329,41 @@ class TestVerdictMemory(unittest.TestCase):
             ),
             ("abc123", "def456", "d1"),
         )
+
+    def _run(self, targets, memory_loader):
+        patches = [
+            unittest.mock.patch.object(bisect, "load_bisect_skill", lambda: ""),
+            unittest.mock.patch.object(
+                bisect, "analyze_scheduled_failures", lambda *a: (targets, {})
+            ),
+            unittest.mock.patch.object(bisect, "load_previous_memory", memory_loader),
+            unittest.mock.patch.object(
+                bisect,
+                "gather_bisection_context",
+                lambda t, *a: bisect.BisectionContext(target=t),
+            ),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return bisect.run_bisection_analysis("t", "k", max_failures=1, dry_run=True)
+
+    def test_failure_past_limit_keeps_its_record(self):
+        first = _target(test_file="test_a.py")
+        second = _target(test_file="test_b.py", first_failure_sha="f1")
+        key = "extra-test-1-gpu-xpu|test_b.py|abc"
+        output = self._run(
+            [first, second], lambda *a: {key: {"first_failure_sha": "f1"}}
+        )
+        self.assertEqual(len(output["results"]), 1)
+        self.assertIn(key, output["memory"])
+
+    def test_memory_lookup_failure_is_not_fatal(self):
+        def boom(*a):
+            raise RuntimeError("timed out listing artifacts")
+
+        output = self._run([_target(test_file="test_a.py")], boom)
+        self.assertEqual(len(output["results"]), 1)
 
     def test_xpu_looks_back_further(self):
         self.assertGreater(

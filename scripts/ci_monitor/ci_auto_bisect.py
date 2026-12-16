@@ -82,6 +82,13 @@ _RUNNER_LOST_RE = re.compile(
     r"|No space left on device"
 )
 _STEP_TIMEOUT_RE = re.compile(r"The action '([^']+)' has timed out after (\d+) minutes")
+# Network/registry errors; a plain install error can be a broken dependency in the PR
+_NETWORK_ERROR_RE = re.compile(
+    r"Could not resolve host|Temporary failure in name resolution|Connection reset by peer"
+    r"|Connection timed out|Read timed out|TLS handshake timeout|toomanyrequests"
+    r"|HTTP (?:status )?(?:429|50[234])|50[234] (?:Bad Gateway|Service Unavailable|Gateway Time-?out)",
+    re.IGNORECASE,
+)
 
 # Identifiers named in a Python error; `git log -S` finds the commit that changed them.
 _ERROR_IDENT_RES = [
@@ -419,7 +426,7 @@ def _find_last_running_test(logs: str) -> Optional[Dict]:
 def analyze_scheduled_failures(
     token: str,
     min_streak: int = 1,
-    max_failures: int = 10,
+    max_failures: Optional[int] = 10,
     workflow_file: str = DEFAULT_WORKFLOW_FILE,
     hardware: str = DEFAULT_HARDWARE,
 ) -> Tuple[List[FailureTarget], Dict[int, str]]:
@@ -737,12 +744,21 @@ def classify_infra_failure(
     steps = target.failed_steps
     if steps and not any("test" in step.lower() for step in steps):
         infra_steps = [step for step in steps if _INFRA_STEP_RE.search(step)]
-        if infra_steps:
-            reason = f"Failed in non-test step '{infra_steps[0]}'"
-            timeout = _STEP_TIMEOUT_RE.search(logs)
-            if timeout:
-                reason += f" (timed out after {timeout.group(2)} minutes)"
-            return "infra", reason + "; no test ran, so no commit is implicated."
+        timeouts = {
+            m.group(1): m.group(2)
+            for m in _STEP_TIMEOUT_RE.finditer(logs)
+            if m.group(1) in infra_steps
+        }
+        network = _NETWORK_ERROR_RE.search(logs)
+        if timeouts:
+            step, minutes = next(iter(timeouts.items()))
+            reason = f"Non-test step '{step}' timed out after {minutes} minutes"
+        elif infra_steps and network:
+            reason = f"Non-test step '{infra_steps[0]}' hit '{network.group(0)}'"
+        else:
+            # e.g. a broken dependency pin: let Claude read the error
+            return None
+        return "infra", reason + "; no test ran, so no commit is implicated."
     return None
 
 
@@ -1050,6 +1066,9 @@ def load_bisect_skill() -> str:
 # ---------------------------------------------------------------------------
 
 _EXCEPTION_LINE_RE = re.compile(r"\b\w*(?:Error|Exception|Exit|Interrupt)\b:?.*")
+# unittest "FAIL: test_x (mod.Class.test_x)" and the innermost traceback frame
+_UNITTEST_CASE_RE = re.compile(r"^(?:FAIL|ERROR): (\w+ \([\w.]+\))", re.MULTILINE)
+_FRAME_RE = re.compile(r'File "(?:[^"]*/)?([^"/]+)", line \d+, in (\w+)')
 _NOISE_RES = [
     (re.compile(r"0x[0-9a-fA-F]+"), "0x"),
     (re.compile(r"/tmp/\S+"), "/tmp/"),
@@ -1064,7 +1083,13 @@ def error_fingerprint(error_signature: str) -> str:
     lines = [m.group(0).strip() for m in _EXCEPTION_LINE_RE.finditer(text)]
     if not lines:
         lines = [l.strip() for l in text.splitlines() if l.strip()][-5:]
-    core = "\n".join(lines[-3:])
+    where = _UNITTEST_CASE_RE.findall(text)[-1:] or [
+        ":".join(f) for f in _FRAME_RE.findall(text)[-1:]
+    ]
+    # A bare "AssertionError" with no test or frame matches any failure in the file
+    if not where and all(re.fullmatch(r"\w+:?", l) for l in lines):
+        return ""
+    core = "\n".join(where + lines[-3:])
     for pattern, repl in _NOISE_RES:
         core = pattern.sub(repl, core)
     return hashlib.sha1(core.encode()).hexdigest()[:12] if core else ""
@@ -1082,6 +1107,17 @@ def is_reusable(record: dict) -> bool:
         and bool(record.get("suspected_commit"))
         and record.get("confidence") in ("high", "medium")
     )
+
+
+def same_streak(record: dict, target: "FailureTarget") -> bool:
+    """False if the job passed after the record's streak started.
+
+    With the last pass visible, the current streak's first failure is known exactly,
+    so a record from an earlier streak has a different first_failure_sha.
+    """
+    if not target.last_pass_sha:
+        return True
+    return record.get("first_failure_sha") == target.first_failure_sha
 
 
 def select_memory(outputs: List[dict], workflow_file: str) -> Dict[str, dict]:
@@ -1456,9 +1492,11 @@ def run_bisection_analysis(
     print(f"Loaded bisect skill ({len(skill_content)} chars)")
 
     # Fetch and analyze failures directly (no external report file needed)
-    targets, logs_cache = analyze_scheduled_failures(
-        github_token, min_streak, max_failures, workflow_file, hardware
+    # Uncapped, so memory for failures past the limit is still kept
+    all_targets, logs_cache = analyze_scheduled_failures(
+        github_token, min_streak, None, workflow_file, hardware
     )
+    targets = all_targets[:max_failures]
     print(f"\n{len(targets)} failure targets to analyze")
 
     if not targets:
@@ -1488,7 +1526,11 @@ def run_bisection_analysis(
     for i, t in enumerate(targets, 1):
         print(f"  [{i}] {t.test_label} in {t.job_name} (streak: {t.current_streak})")
 
-    previous_memory = load_previous_memory(github_token, workflow_file)
+    try:
+        previous_memory = load_previous_memory(github_token, workflow_file)
+    except (requests.RequestException, RuntimeError) as e:
+        print(f"Warning: could not load earlier verdicts, continuing without: {e}")
+        previous_memory = {}
     memory: Dict[str, dict] = {}
 
     # Process each target
@@ -1521,7 +1563,7 @@ def run_bisection_analysis(
         context = gather_bisection_context(target, github_token, logs_cache)
         key = failure_key(target, context.error_signature)
         remembered = previous_memory.get(key) if key else None
-        if remembered and is_reusable(remembered):
+        if remembered and is_reusable(remembered) and same_streak(remembered, target):
             result = BisectionResult(
                 target=target,
                 classification=remembered["classification"],
@@ -1594,9 +1636,15 @@ def run_bisection_analysis(
 
     # A job that failed before its tests ran (e.g. infra) says nothing about its
     # earlier test failures: keep their records for the next run.
+    # Likewise for failures past --max-failures, which were not analyzed this run.
     untested_jobs = {t.job_name for t in targets if t.test_file == "<job-level>"}
+    unanalyzed = {(t.job_name, t.test_label): t for t in all_targets[len(targets) :]}
     for key, record in previous_memory.items():
-        if key not in memory and key.split("|", 1)[0] in untested_jobs:
+        job, _, rest = key.partition("|")
+        skipped = unanalyzed.get((job, rest.rpartition("|")[0]))
+        if key not in memory and (
+            job in untested_jobs or (skipped and same_streak(record, skipped))
+        ):
             memory[key] = record
 
     # Aggregate
