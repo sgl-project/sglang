@@ -47,3 +47,9 @@ def test_source_slots_applies_swaps_in_order():
     swaps = [(0, 5), (3, 9), (12, 1), (5, 3)]
     expected = [5, 12, 2, 0, 4, 9, 6, 7, 8, 3, 10, 11, 1, 13, 14, 15]
     assert source_slots(swaps, 16) == expected
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__]))
