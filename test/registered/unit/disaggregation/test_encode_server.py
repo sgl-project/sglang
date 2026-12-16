@@ -271,6 +271,26 @@ class TestEncoderCacheIdentity(CustomTestCase):
         self.assertTrue(all(a != b for a, b in zip(changed, keys())))
 
 
+class TestEncoderPreprocessorAudioWindow(CustomTestCase):
+    @staticmethod
+    def _audio_config(model_type, processor_name):
+        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        preprocessor.model_type = model_type
+        preprocessor.use_image_processor_gpu = False
+        preprocessor.audio_processor = type(processor_name, (), {})()
+        preprocessor._build_vision_config(None)
+        return preprocessor.vision_config["audio"]
+
+    def test_qwen2_audio_is_truncated_to_its_30s_window(self):
+        config = self._audio_config("qwen2_audio", "Qwen2AudioProcessor")
+        self.assertIs(config["truncation"], True)
+        self.assertEqual(config["padding"], "max_length")
+
+    def test_chunking_encoders_keep_long_audio(self):
+        config = self._audio_config("qwen3_omni_moe", "Qwen3OmniMoeProcessor")
+        self.assertIs(config["truncation"], False)
+
+
 class TestEncoderAudioEmbeddingDim(CustomTestCase):
     @staticmethod
     def _audio_dim(audio_config, model):

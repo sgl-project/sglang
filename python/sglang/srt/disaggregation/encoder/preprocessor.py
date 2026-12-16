@@ -249,14 +249,19 @@ class EncoderPreprocessor:
                     else:
                         self.vision_config["audio"]["padding"] = True
                 if "truncation" not in self.vision_config["audio"]:
-                    if (
+                    if self.model_type == "qwen2_audio":
+                        # Qwen2-Audio's tower takes exactly 3000 mel frames (one
+                        # 30s window). Truncate longer clips, as the aggregated
+                        # Qwen2AudioMultimodalProcessor does; otherwise the
+                        # tower raises and /encode returns 500.
+                        self.vision_config["audio"]["truncation"] = True
+                    elif (
                         hasattr(self, "audio_processor")
                         and self.audio_processor is not None
                     ):
                         if self.audio_processor.__class__.__name__ in {
                             "Gemma3nProcessor",
                             "GlmAsrProcessor",
-                            "Qwen2AudioProcessor",
                             "Qwen3OmniMoeProcessor",
                         }:
                             self.vision_config["audio"]["truncation"] = False
