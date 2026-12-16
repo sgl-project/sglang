@@ -228,10 +228,12 @@ class ModernBertSelfAttention(nn.Module):
                 break
 
             cur_len = end - start
-            token_positions = torch.arange(cur_len, device=q.device)
-            local_mask = (
-                token_positions[:, None] - token_positions[None, :]
-            ).abs() <= self.local_attention_window
+            # Built in place: an int64 position difference costs 17 bytes per
+            # pair, which is GiBs of transient memory at a long prompt.
+            local_mask = torch.ones(cur_len, cur_len, dtype=torch.bool, device=q.device)
+            local_mask.tril_(self.local_attention_window).triu_(
+                -self.local_attention_window
+            )
 
             q_seq = q[start:end].transpose(0, 1).unsqueeze(0)
             k_seq = k[start:end].transpose(0, 1).unsqueeze(0)

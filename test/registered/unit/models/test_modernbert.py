@@ -1,5 +1,5 @@
-"""ModernBERT layers against transformers, the gated MLP's shards, and the KV pool
-and cache settings that the default flags resolve to."""
+"""ModernBERT layers against transformers, the gated MLP's shards, the KV pool and
+cache settings that the default flags resolve to, and the local attention mask."""
 
 import json
 import tempfile
@@ -966,6 +966,57 @@ class TestModernBertPrefillBudget(CustomTestCase):
                             admitted, max_req_input_len, is_multimodal=False
                         )
                     )
+
+
+class TestModernBertLocalAttentionMask(CustomTestCase):
+    """A local layer attends to the symmetric band |i - j| <= window."""
+
+    def setUp(self):
+        _publish(tp_size=1)
+        self.addCleanup(reset_context)
+        _use_native_rope(self)
+
+    def _mask(self, cur_len, window):
+        # The window is symmetric, so local_attention is its two-sided width.
+        config = _config(local_attention=2 * window, max_position_embeddings=cur_len)
+        attention = ModernBertEncoderLayer(config, layer_id=LOCAL_LAYER).attention
+        self.assertEqual(attention.local_attention_window, window)
+        q = torch.randn(cur_len, config.num_attention_heads * attention.head_dim)
+        kv = torch.randn(cur_len, config.num_attention_heads * attention.head_dim)
+        captured = []
+
+        def record(q_seq, k_seq, v_seq, attn_mask=None, **_):
+            captured.append(attn_mask)
+            return torch.zeros_like(q_seq)
+
+        with patch.object(F, "scaled_dot_product_attention", record):
+            attention._forward_local_attention(
+                q, kv, kv.clone(), SimpleNamespace(extend_seq_lens_cpu=[cur_len])
+            )
+        self.assertEqual(len(captured), 1)
+        return captured[0]
+
+    def test_the_mask_equals_the_position_difference(self):
+        """The band mask is what the position difference used to build."""
+        for cur_len, window in ((1, 4), (3, 8), (4, 4), (5, 4), (16, 3), (48, 16)):
+            with self.subTest(cur_len=cur_len, window=window):
+                positions = torch.arange(cur_len)
+                expected = (positions[:, None] - positions[None, :]).abs() <= window
+                mask = self._mask(cur_len, window)
+                self.assertEqual(mask.dtype, torch.bool)
+                self.assertEqual(tuple(mask.shape), (cur_len, cur_len))
+                self.assertTrue(torch.equal(mask, expected))
+
+    def test_the_window_edge_is_inclusive_and_one_past_it_is_not(self):
+        """|i - j| == window is attended and |i - j| == window + 1 is not."""
+        cur_len, window = 12, 3
+        mask = self._mask(cur_len, window)
+        for i in range(cur_len):
+            for distance, allowed in ((window, True), (window + 1, False)):
+                for j in (i - distance, i + distance):
+                    if 0 <= j < cur_len:
+                        with self.subTest(i=i, j=j, allowed=allowed):
+                            self.assertEqual(bool(mask[i, j]), allowed)
 
 
 if __name__ == "__main__":
