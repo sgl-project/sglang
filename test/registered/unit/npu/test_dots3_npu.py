@@ -4,7 +4,7 @@ Covers:
 1. Device guard (`_require_cuda` allows Ascend NPU) and backend dispatch (`ascend`).
 2. `forward_dense_kvlora_swa_torch_fallback` NPU path (page_size=128 & 64, s_q=1 & 4,
    including short/boundary/long/empty sequences) against exact FP32 reference.
-3. `DotsSWAMLAAttnBackend` NPU expanded SWA prefill via
+3. `AscendDotsSWAMLAAttnBackend` NPU expanded SWA prefill via
    `torch_npu.npu_fused_infer_attention_score` (no-prefix and prefix-cached `q_len < k_len`)
    against exact FP32 reference.
 4. `SWAKVPool` composed with `NPUMLATokenToKVPool` (split DSA full pool + combined SWA MLA pool):
@@ -108,7 +108,11 @@ class TestDots3NPU(unittest.TestCase):
         cls.device = torch.device("npu:0")
 
     def test_device_guard_and_backend_helpers(self):
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
         from sglang.srt.layers.attention.dots_hybrid_backend import (
+            AscendDotsSWAMLAAttnBackend,
             DotsSWAMLAAttnBackend,
             _wrap_dots_swa_backend,
         )
@@ -116,14 +120,16 @@ class TestDots3NPU(unittest.TestCase):
 
         _require_cuda()
 
-        class DummyAscendAttnBackend:
-            token_to_kv_pool = None
-            req_to_token_pool = None
-            runner_ids = None
-            forward_metadata = None
+        class DummyAscendAttnBackend(AscendAttnBackend):
+            def __init__(self):
+                self.token_to_kv_pool = None
+                self.req_to_token_pool = None
+                self.runner_ids = None
+                self.forward_metadata = None
 
         inner = DummyAscendAttnBackend()
         wrapped = _wrap_dots_swa_backend(inner)
+        self.assertIsInstance(wrapped, AscendDotsSWAMLAAttnBackend)
         self.assertIsInstance(wrapped, DotsSWAMLAAttnBackend)
         self.assertIs(wrapped.full_attn_backend, inner)
         dummy_fb = SimpleNamespace(
@@ -131,6 +137,12 @@ class TestDots3NPU(unittest.TestCase):
         )
         self.assertFalse(wrapped.uses_flash_attention(dummy_fb))
         self.assertTrue(wrapped.uses_ascend_attention(dummy_fb))
+
+        class UnrelatedAscendNamedBackend:
+            pass
+
+        unrelated = UnrelatedAscendNamedBackend()
+        self.assertIs(_wrap_dots_swa_backend(unrelated), unrelated)
 
     def test_swa_mla_absorbed_decode_npu(self):
         from sglang.srt.layers.attention.swa_mla_fallback.forward import (
@@ -212,7 +224,7 @@ class TestDots3NPU(unittest.TestCase):
 
     def test_swa_mla_expanded_prefill_npu(self):
         from sglang.srt.layers.attention.dots_hybrid_backend import (
-            DotsSWAMLAAttnBackend,
+            AscendDotsSWAMLAAttnBackend,
             DotsSWAMLAPrefillMetadata,
         )
 
@@ -228,7 +240,7 @@ class TestDots3NPU(unittest.TestCase):
             runner_ids = None
             forward_metadata = None
 
-        backend = DotsSWAMLAAttnBackend(DummyAscend())
+        backend = AscendDotsSWAMLAAttnBackend(DummyAscend())
         layer = SimpleNamespace(
             tp_q_head_num=num_heads,
             tp_k_head_num=num_heads,
@@ -363,6 +375,25 @@ class TestDots3NPU(unittest.TestCase):
                 )
             )
 
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            _validate_ascend_hybrid_mla_swa_kv_cache_dtype,
+        )
+
+        for ok_dtype, ok_name in (
+            (torch.bfloat16, "bf16"),
+            (torch.float16, "fp16"),
+        ):
+            with self.subTest(kv_cache_dtype=ok_name):
+                _validate_ascend_hybrid_mla_swa_kv_cache_dtype(ok_dtype, ok_name)
+
+        for bad_dtype, bad_name in (
+            (torch.int8, "int8"),
+            (torch.float8_e4m3fn, "fp8_e4m3"),
+        ):
+            with self.subTest(kv_cache_dtype=bad_name):
+                with self.assertRaises(ValueError):
+                    _validate_ascend_hybrid_mla_swa_kv_cache_dtype(bad_dtype, bad_name)
+
     def test_vision_bf16_moe_and_audio_varlen_fia(self):
         from sglang.srt.models.dots3_common.dots_omni_audio import WhisperAttention
         from sglang.srt.models.dots3_common.dots_omni_vision import (
@@ -424,8 +455,11 @@ class TestDots3NPU(unittest.TestCase):
     def test_nextn_post_load_weights_draft_wrap_and_moe_sigmoid_topk(self):
         import inspect
 
+        from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
+            AscendAttnBackend,
+        )
         from sglang.srt.layers.attention.dots_hybrid_backend import (
-            DotsSWAMLAAttnBackend,
+            AscendDotsSWAMLAAttnBackend,
             wrap_dots_draft_decode_backend,
         )
         from sglang.srt.models.dots3_common.modeling import (
@@ -435,6 +469,10 @@ class TestDots3NPU(unittest.TestCase):
         from sglang.srt.models.dots3_common.nextn import Dots3NoteForCausalLMNextN
 
         # 1. Dots3NoteForCausalLMNextN must override post_load_weights with is_nextn=True
+        class _ProbeNextN(Dots3NoteForCausalLMNextN):
+            def __init__(self):
+                pass
+
         calls = []
         with patch.object(
             Dots3LanguageModelForCausalLM,
@@ -443,12 +481,11 @@ class TestDots3NPU(unittest.TestCase):
                 (is_nextn, weight_names)
             ),
         ):
-            dummy_nextn = object.__new__(Dots3NoteForCausalLMNextN)
-            dummy_nextn.post_load_weights()
+            _ProbeNextN().post_load_weights()
         self.assertEqual(calls, [(True, None)])
 
         # 2. wrap_dots_draft_decode_backend must propagate speculative_num_steps & topk on NPU
-        class _FakeAscendBackend:
+        class _FakeAscendBackend(AscendAttnBackend):
             def __init__(self, step_id):
                 self.speculative_step_id = step_id
                 self.token_to_kv_pool = None
@@ -463,7 +500,7 @@ class TestDots3NPU(unittest.TestCase):
         wrapped = wrap_dots_draft_decode_backend(container)
         self.assertEqual(len(wrapped.attn_backends), 3)
         for child in wrapped.attn_backends:
-            self.assertIsInstance(child, DotsSWAMLAAttnBackend)
+            self.assertIsInstance(child, AscendDotsSWAMLAAttnBackend)
             self.assertEqual(getattr(child.backend, "speculative_num_steps", None), 3)
             self.assertEqual(getattr(child.backend, "topk", None), 1)
 

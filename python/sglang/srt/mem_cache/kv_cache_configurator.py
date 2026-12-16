@@ -2623,6 +2623,10 @@ class KVCacheConfigurator:
         swa_max_total_num_tokens: Optional[int],
         is_dsa_model: bool,
     ) -> KVCache:
+        requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
+        _validate_ascend_hybrid_mla_swa_kv_cache_dtype(self.kv_cache_dtype, requested)
+        self._reject_kv_cache_dtype_skip_layers(pool="the Ascend KV pool")
+
         from sglang.srt.hardware_backend.npu.kv_capability import (
             resolve_npu_kv_capability,
         )
@@ -2639,13 +2643,6 @@ class KVCacheConfigurator:
         kv_capability = (
             resolve_npu_kv_capability(self.kv_cache_dtype) if use_full_dsa else None
         )
-        if kv_capability is not None and not kv_capability.supported:
-            requested = self.kv_cache_dtype_str or self.server_args.kv_cache_dtype
-            raise ValueError(
-                f"--kv-cache-dtype {requested} is not supported: "
-                f"{kv_capability.unsupported_reason}"
-            )
-        main_kv_packed = kv_capability is not None and kv_capability.main_kv_packed
 
         common = {
             "page_size": get_schedule().page_size,
@@ -2663,14 +2660,7 @@ class KVCacheConfigurator:
                 else None
             ),
             "index_size": index_size,
-            "kv_cache_dim": (
-                calculate_mla_kv_cache_dim(
-                    model_config=self.model_config,
-                    kv_cache_dtype=self.kv_cache_dtype,
-                )
-                if main_kv_packed
-                else None
-            ),
+            "kv_cache_dim": None,
             "kv_capability": kv_capability,
             "indexer_quant_mode": resolve_indexer_quant_mode(
                 self.server_args.indexer_kv_cache_dtype, self.kv_cache_dtype
@@ -4874,6 +4864,17 @@ def calculate_mla_kv_cache_dim(
         return fp8_ds_mla_row_width(kv_lora_rank, qk_rope_head_dim)
 
     return kv_cache_dim
+
+
+def _validate_ascend_hybrid_mla_swa_kv_cache_dtype(
+    kv_cache_dtype: torch.dtype, requested_dtype: str
+) -> None:
+    if kv_cache_dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(
+            f"--kv-cache-dtype {requested_dtype} is not supported for Ascend hybrid "
+            "MLA-SWA KV pools: the SWA latent cache requires bfloat16 or float16. "
+            "Use --kv-cache-dtype auto or bf16."
+        )
 
 
 def _platform_kv_pool_required(*, base: type, message: str) -> type:
