@@ -93,6 +93,8 @@ _K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
 # the output gate rides its merge (byte-equal to the stock casts / fused_sigmoid_mul).
 _QSA4_K14_TEP = os.environ.get("SGLANG_QSA4_K14_TEP", "0") == "1"
 _QSA4_K14F = os.environ.get("SGLANG_QSA4_K14F", "0") == "1"
+# QSA4 DEX (default off, q38_ab key): the TEP MTP draft extend attends on the target verify's E4M3 pool path.
+_QSA4_DEX = os.environ.get("SGLANG_QSA4_DEX", "0") == "1"
 
 
 def _k14_tp_ok() -> bool:
@@ -1146,7 +1148,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise RuntimeError(
                 "QSA backend requires a ModelRunner to initialize CUDA graph state"
             )
-        if is_sm103_tep() and (qsa_pool_decode.FUSED_FP8_KV_WRITE or _QSA4_K14F):
+        if is_sm103_tep() and (qsa_pool_decode.FUSED_FP8_KV_WRITE or _QSA4_K14F or _QSA4_DEX):
             # The cast-write check must run before capture, or the stock casts stay in the graph.
             pool = self.token_to_kv_pool or getattr(self.runner, "token_to_kv_pool", None)
             mapping = getattr(pool, "full_attention_layer_id_mapping", None)
@@ -2473,6 +2475,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             if fused_output is not None:
                 return fused_output
+            if _QSA4_DEX and not kwargs.get("q38_kv_prestored", False):
+                dex_output = self._qsa4_dex(q, k, v, layer, forward_batch, topk_indices,
+                                            kwargs.get("q38_output_gate"))
+                if dex_output is not None:
+                    return dex_output
             if _QSA_DRAFT_EXTEND_UNION and not kwargs.get("q38_kv_prestored", False):
                 union_output = self._qsa_draft_extend_union(q, k, v, layer, forward_batch, topk_indices)
                 if union_output is not None:
@@ -2742,6 +2749,86 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         forward_batch._k14_attn_selected = True
         return output
+
+    def _qsa4_dex(self, q, k, v, layer, forward_batch, indices, output_gate):
+        """QSA4 DEX (SGLANG_QSA4_DEX): a TEP CUDA-graph spec-v2 draft extend (four rows per request in position order,
+        as target verify) attends on the verify's E4M3 pool path (_pool_e4m3_verify: write the new K/V, split-K over
+        the block selection + the uncompressed tail, merge with the output gate) instead of store +
+        _forward_paged_attention (valid counts, _compact_kv, trtllm decode) + fused_sigmoid_mul. The block selection
+        is draft_extend_union.block_indices_of(indices); same attended set (see draft_extend_union). None keeps the
+        stock path."""
+        from sglang.srt.layers.attention.qsa import draft_extend_union
+
+        ratio = self.compress_ratio
+        profile = self.qsa_profile
+        mode = forward_batch.forward_mode
+        if not (
+            mode.is_draft_extend_v2()
+            and is_sm103_tep()
+            and self._fused_kv_pool_eligible
+            and q.is_cuda
+            and q.dtype == torch.bfloat16
+            and k is not None
+            and v is not None
+            and int(getattr(forward_batch.spec_info, "topk", 1) or 1) == 1
+            and isinstance(indices, torch.Tensor)
+            and profile is not None
+            and profile.budget == profile.block_topk * ratio
+            and indices.dim() == 2
+            and indices.shape[1] == profile.budget + ratio - 1
+        ):
+            return None
+        rows = indices.shape[0]
+        metadata = self._resolve_metadata(forward_batch)
+        indexer = metadata.indexer_metadata
+        loc = forward_batch.out_cache_loc
+        if not (
+            metadata.is_cuda_graph
+            and 0 < rows <= _QSA_POOL_E4M3_MAX_ROWS
+            and q.shape[0] == rows
+            and rows == forward_batch.req_pool_indices.numel() * draft_extend_union.WIDTH
+            and indexer is not None
+            and indexer.decode_logical_positions is not None
+            and metadata.row_req_pool_indices is not None
+            and metadata.row_req_pool_indices.numel() == rows
+            and metadata.sequence_lengths.numel() == rows
+            and isinstance(loc, torch.Tensor)
+            and loc.ndim == 1
+            and loc.numel() == rows
+            and loc.is_contiguous()
+        ):
+            return None
+        kc = self.token_to_kv_pool.layer_router.read(layer.layer_id).key()
+        vc = self.token_to_kv_pool.layer_router.read(layer.layer_id).value()
+        if not (
+            kc.ndim == 3
+            and vc.shape == kc.shape
+            and kc.is_contiguous()
+            and vc.is_contiguous()
+            and kc.shape[-1] == 256
+            and kc.dtype == vc.dtype == torch.float8_e4m3fn
+        ):
+            return None
+        k = k.reshape(rows, kc.shape[1], 256)
+        v = v.reshape(rows, kc.shape[1], 256)
+        if not (
+            k.dtype == v.dtype == torch.bfloat16
+            and k.stride(1) == v.stride(1) == 256
+            and k.stride(2) == v.stride(2) == 1
+            and qsa_pool_decode.write_new_kv_e4m3_ok(kc, vc)
+        ):
+            k = k.to(kc.dtype)
+            v = v.to(vc.dtype)
+        if k.stride(1) != 256 or v.stride(1) != 256 or k.stride(2) != 1 or v.stride(2) != 1:
+            return None
+        blocks = draft_extend_union.block_indices_of(indices, ratio=ratio, block_topk=profile.block_topk)
+        _log_qsa_mtp_batched_once(
+            "QSA4 DEX draft extend on the E4M3 pool path (cast=%s gate=%s)"
+            % (k.dtype != kc.dtype, output_gate is not None), rows)
+        return self._pool_e4m3_verify(
+            q, k, v, layer, forward_batch, metadata, indexer, blocks, kc, vc, loc, rows,
+            draft_extend_union.WIDTH, output_gate, False,
+        )
 
     def _qsa_draft_extend_union(self, q, k, v, layer, forward_batch, indices):
         """SGLANG_ENABLE_QSA_DRAFT_EXTEND_UNION: a CUDA-graph spec-v2 draft extend (four rows per request in

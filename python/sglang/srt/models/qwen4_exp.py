@@ -216,6 +216,8 @@ _Q38_PLE_VERIFY_PREPARE_BATCHED = get_bool_env_var(
 _QSA_POOL_MERGE_GATE = get_bool_env_var("SGLANG_ENABLE_QSA_POOL_MERGE_GATE", "False")
 # QSA4 K14F (q38_ab key): MTP draft decode hands the output gate to the K14 merge (the backend says if it applied it).
 _QSA4_K14F = get_bool_env_var("SGLANG_QSA4_K14F", "False")
+# QSA4 DEX (q38_ab key): the TEP draft extend hands the output gate to the pool path's merge.
+_QSA4_DEX = get_bool_env_var("SGLANG_QSA4_DEX", "False")
 
 
 def _mask_state_indices(
@@ -3071,6 +3073,10 @@ class Qwen4ExpAttentionDecoderLayer(
         elif (_QSA4_K14F and gate is not None and self.is_qsa
               and q.is_cuda and q.dtype == torch.bfloat16
               and forward_batch.forward_mode.is_decode()):
+            attention_kwargs["q38_output_gate"] = gate
+        elif (_QSA4_DEX and gate is not None and self.is_qsa
+              and q.is_cuda and q.dtype == torch.bfloat16
+              and forward_batch.forward_mode.is_draft_extend_v2()):
             attention_kwargs["q38_output_gate"] = gate
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         gate_applied = False
