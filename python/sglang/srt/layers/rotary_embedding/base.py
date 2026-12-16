@@ -347,6 +347,8 @@ class RotaryEmbedding(BaseFusedOp):
 
         positions = positions.flatten()
         num_tokens = positions.shape[0]
+        if num_tokens == query.shape[0] == key.shape[0] == 0:
+            return query, key
 
         if hasattr(self, "sin_cos_cache"):
             cos_sin = self.sin_cos_cache
@@ -471,6 +473,8 @@ class RotaryEmbedding(BaseFusedOp):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if not self.use_fallback_kernel:
             batch_size = positions.size(0)
+            if batch_size == query.shape[0] == key.shape[0] == 0:
+                return query, key
             q_rope = query.view(batch_size, -1, self.head_size)
             k_rope = key.view(batch_size, -1, self.head_size)
             if self.head_size != self.rotary_dim:
