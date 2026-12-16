@@ -53,6 +53,11 @@ def _make_pool() -> DSATokenToKVPool:
     )
 
 
+def _make_mla_pool() -> DSATokenToKVPool:
+    with published_topology():
+        return _make_pool()
+
+
 class _IndexerStub:
     _store_index_k_cache = Indexer._store_index_k_cache
     _write_index_k_cache = Indexer._write_index_k_cache
@@ -628,8 +633,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
                 dcp_world_size=mla_world,
                 dcp_rank=mla_rank,
             )
-            pool = object.__new__(DSATokenToKVPool)
-            pool.dsa_kv_cache_store_fp8 = True
+            pool = _make_mla_pool()
             pool.kv_scale_ue8m0 = scale_ue8m0
             pool.dcp_replicated = index_world > mla_world
             pool.get_key_buffer = lambda layer_id: kv_got
@@ -878,8 +882,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
                 device=device,
             )
             p_ref, s_ref, kv_ref = p_got.clone(), s_got.clone(), kv_got.clone()
-            pool = object.__new__(DSATokenToKVPool)
-            pool.dsa_kv_cache_store_fp8 = True
+            pool = _make_mla_pool()
             pool.kv_scale_ue8m0 = True
             pool.dcp_replicated = False
             pool.index_page_size = index_page_size
@@ -987,8 +990,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
             kv = torch.zeros(
                 (slots // world + 1, 1, 656), dtype=torch.uint8, device=device
             )
-            pool = object.__new__(DSATokenToKVPool)
-            pool.dsa_kv_cache_store_fp8 = True
+            pool = _make_mla_pool()
             pool.kv_scale_ue8m0 = scale_ue8m0
             pool.dcp_replicated = False
             pool.get_key_buffer = lambda layer_id: kv
@@ -1102,10 +1104,7 @@ class TestDsaDecodeFusionsGfx950(CustomTestCase):
                 dcp_world_size=world,
                 dcp_rank=rank,
             )
-            pool = object.__new__(DSATokenToKVPool)
-            pool.use_dsa = True
-            pool.dtype = torch.float8_e4m3fn
-            pool.dsa_kv_cache_store_fp8 = True
+            pool = _make_mla_pool()
             pool.kv_scale_ue8m0 = True
             pool.dcp_replicated = False
             pool.write_loc_is_dcp_resolved = False

@@ -2,17 +2,40 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestFuseFp4IndexFrontGate(CustomTestCase):
+    @staticmethod
+    def _pool(pool_type):
+        from sglang.srt.mem_cache import memory_pool
+
+        with published_topology():
+            legacy = (
+                memory_pool._is_hip
+                and not memory_pool.aiter_can_use_preshuffle_paged_mqa()
+            )
+            return pool_type(
+                size=64,
+                page_size=1 if legacy else 64,
+                kv_lora_rank=512,
+                dtype=torch.float8_e4m3fn,
+                qk_rope_head_dim=64,
+                layer_num=1,
+                device="cpu",
+                index_head_dim=128,
+                enable_memory_saver=False,
+                kv_cache_dim=656,
+                kv_scale_ue8m0=True,
+            )
+
     def test_dcp_mla_store_uses_pool_ownership_and_layout(self):
         """MLA fusion preserves pool ownership, bounds checks and device fallback."""
         from sglang.kernels.ops.kvcache.mla_buffer import Fp8DsMlaRows
@@ -26,13 +49,11 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
         )
         from sglang.srt.runtime_context import get_parallel
 
-        inner = object.__new__(DSATokenToKVPool)
-        inner.kv_scale_ue8m0 = inner.dsa_kv_cache_store_fp8 = True
+        inner = self._pool(DSATokenToKVPool)
         inner.size, inner.page_size = 7, 1
-        pool = object.__new__(HybridLinearKVPool)
-        pool.full_kv_pool = inner
+        pool = Mock(spec=HybridLinearKVPool, full_kv_pool=inner)
         route = SimpleNamespace(owner=True, view=inner)
-        pool.__dict__["layer_router"] = SimpleNamespace(layer=lambda layer_id: route)
+        pool.layer_router = SimpleNamespace(layer=lambda layer_id: route)
         buffer = torch.zeros(8, 1, 656, dtype=torch.uint8)
         pool.get_key_buffer = lambda layer_id: buffer
         rows = Fp8DsMlaRows(
@@ -99,8 +120,7 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
         layer = DcpLayer()
         from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 
-        fp4_indexer = object.__new__(Indexer)
-        fp4_indexer.fp4_index_k = True
+        fp4_indexer = Mock(spec=Indexer, fp4_index_k=True)
         attn = SimpleNamespace(
             attn_mqa_for_dcp_decode=layer,
             indexer=fp4_indexer,
@@ -220,12 +240,10 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
         )
         fb = SimpleNamespace(forward_mode=ForwardMode.DECODE)
 
-        direct_split = LayerSplitDSATokenToKVPool.__new__(LayerSplitDSATokenToKVPool)
-        direct_split.index_page_size = 64
-
-        wrapped_split = HybridLinearKVPool.__new__(HybridLinearKVPool)
-        wrapped_split.full_kv_pool = direct_split
-        wrapped_split.page_size = 64
+        direct_split = Mock(spec=LayerSplitDSATokenToKVPool, index_page_size=64)
+        wrapped_split = Mock(
+            spec=HybridLinearKVPool, full_kv_pool=direct_split, index_page_size=64
+        )
 
         plain_pool = SimpleNamespace(index_page_size=64)
 
@@ -321,8 +339,7 @@ class TestFuseFp4IndexFrontGate(CustomTestCase):
         class _NoExternalWritePool(DSATokenToKVPool):
             supports_external_mla_kv_write = False
 
-        pool = object.__new__(_NoExternalWritePool)
-        pool.dsa_kv_cache_store_fp8 = True
+        pool = self._pool(_NoExternalWritePool)
         pool.kv_scale_ue8m0 = False
         pool.get_key_buffer = lambda lid: kv_buf
         rows = fp4_index_hip.Fp8DsMlaRows(
@@ -396,7 +413,7 @@ class TestIndexerFrontMlaRowsGate(CustomTestCase):
                 rocm._indexer_front_mla_rows(kpool_attn, forward_batch, *args)
             )
             plain_attn = SimpleNamespace(
-                indexer=object.__new__(Indexer), save_kv_cache=True
+                indexer=Mock(spec=Indexer, fp4_index_k=False), save_kv_cache=True
             )
             self.assertIsNone(
                 rocm._indexer_front_mla_rows(plain_attn, forward_batch, *args)

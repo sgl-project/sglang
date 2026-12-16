@@ -138,8 +138,7 @@ class TestIndexerFrontMlaRows(CustomTestCase):
 
         from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 
-        fp4_indexer = object.__new__(Indexer)
-        fp4_indexer.fp4_index_k = True
+        fp4_indexer = mock.Mock(spec=Indexer, fp4_index_k=True)
 
         def offered(mode=ForwardMode.TARGET_VERIFY, **overrides):
             attn = _attn(
