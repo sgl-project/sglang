@@ -16,6 +16,7 @@ from sglang.srt.parser.reasoning_parser import (
     InklingDetector,
     KimiDetector,
     Ling3Detector,
+    MiniMaxM3Detector,
     MistralDetector,
     Nemotron3Detector,
     Qwen3Detector,
@@ -1060,6 +1061,32 @@ class TestBufferLossBugFix(CustomTestCase):
         self.assertEqual(result.reasoning_text, "")
         self.assertTrue(detector._in_reasoning)
         self.assertTrue(detector.stripped_think_start)
+
+
+class TestMiniMaxM3Detector(CustomTestCase):
+    def test_leading_whitespace(self):
+        for chunks in (
+            ["", " ", "\n", "\t"],
+            [" ", "\t", " answer"],
+            [" ", "\n", " </mm:think>", "answer"],
+            ["<mm:think>", "thinking", "</mm:think>", "answer"],
+        ):
+            with self.subTest(chunks=chunks):
+                expected = MiniMaxM3Detector().detect_and_parse("".join(chunks))
+                detector = MiniMaxM3Detector()
+                parts = [detector.parse_streaming_increment(chunk) for chunk in chunks]
+                parts.append(detector.finish())
+                for field in ("normal_text", "reasoning_text"):
+                    self.assertEqual(
+                        "".join(getattr(p, field) or "" for p in parts),
+                        getattr(expected, field) or "",
+                    )
+                self.assertFalse(detector.finish().normal_text)
+
+    def test_truncated_reasoning(self):
+        detector = MiniMaxM3Detector(force_reasoning=True, stream_reasoning=False)
+        detector.parse_streaming_increment(" still thinking")
+        self.assertEqual(detector.finish().reasoning_text, " still thinking")
 
 
 class TestMistralDetector(CustomTestCase):

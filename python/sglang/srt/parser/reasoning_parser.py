@@ -1496,7 +1496,7 @@ class MiniMaxM3Detector(BaseReasoningFormatDetector):
             continue_final_message=continue_final_message,
             previous_content=previous_content,
         )
-        self._lead_buffer = ""
+        self._lead_buffer = []
         self._checked_leading_close = False
         self._force_nonempty_content = force_nonempty_content
 
@@ -1518,19 +1518,29 @@ class MiniMaxM3Detector(BaseReasoningFormatDetector):
     def parse_streaming_increment(self, new_text: str) -> StreamingParseResult:
         # ``</mm:think>`` is a single token, so a stray leading closer arrives whole.
         if not self._checked_leading_close and not self._in_reasoning:
-            self._lead_buffer += new_text
-            stripped = self._lead_buffer.lstrip()
+            stripped = new_text.lstrip()
             if not stripped:
+                if new_text:
+                    self._lead_buffer.append(new_text)
                 return StreamingParseResult()
             self._checked_leading_close = True
             if stripped.startswith(self.think_end_token):
                 new_text = stripped[len(self.think_end_token) :]
             else:
-                new_text = self._lead_buffer
-            self._lead_buffer = ""
+                new_text = "".join(self._lead_buffer) + new_text
+            self._lead_buffer.clear()
             if not new_text:
                 return StreamingParseResult()
         return super().parse_streaming_increment(new_text)
+
+    def finish(self) -> StreamingParseResult:
+        # Whitespace was held back only to check for a stray leading closer.
+        # If no closer arrived, preserve it just as detect_and_parse does.
+        if self._lead_buffer:
+            text = "".join(self._lead_buffer)
+            self._lead_buffer.clear()
+            return StreamingParseResult(normal_text=text)
+        return super().finish()
 
 
 def _single_token_id(tokenizer: PreTrainedTokenizerBase, marker: str) -> Optional[int]:
