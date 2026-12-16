@@ -115,6 +115,12 @@ class RequestDecoder(MediaDecoder):
         return super().unpack_special(tag,args)
 
     def restore(self,cls,data):
+        if cls is RequestMetrics:
+            metrics=RequestMetrics(data["request_id"])
+            if not data.keys()<=vars(metrics).keys():
+                raise ValueError("Unexpected request metrics")
+            vars(metrics).update(data)
+            return metrics
         if cls is Req or issubclass(cls, SamplingParams):
             # Models can attach per-request data in addition to declared fields.
             if any(k.startswith("__") or callable(vars(cls).get(k)) for k in data):

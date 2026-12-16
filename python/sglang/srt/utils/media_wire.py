@@ -215,7 +215,7 @@ class MediaDecoder:
 
     def restore(self, cls, data):
         if not data.keys() <= set(_field_names(cls)):
-            raise ValueError("Unexpected media record fields")
+            raise ValueError(f"Unexpected media record fields for {cls.__name__}")
         if issubclass(cls, msgspec.Struct):
             return cls(**data)
         # Snapshots already include post-init values. Never run an initializer
