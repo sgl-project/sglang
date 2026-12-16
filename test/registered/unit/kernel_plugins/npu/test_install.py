@@ -122,6 +122,18 @@ class TestInstallMegakernels(unittest.TestCase):
             )
         self.assertIn("does not match", logs.output[0])
 
+    def test_binding_role_mismatch_fails_before_build(self):
+        for role, returned in (("target", "nextn"), ("nextn", "target")):
+            with self.subTest(role=role):
+                binding = NS(role=returned, draft_mode="stepwise", build=Mock())
+                with self.assertRaisesRegex(RuntimeError, "binding role"):
+                    self._install(
+                        self._runner(draft=role == "nextn"),
+                        Mock(return_value=binding),
+                        role=role,
+                    )
+                binding.build.assert_not_called()
+
     def test_prepare_exception_fails_preflight(self):
         def prepare(resources, cfg):
             raise ValueError("pool layout")

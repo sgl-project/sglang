@@ -20,7 +20,7 @@ def install_megakernels(runner):
         spec = find_spec(architecture)
         if spec is None:
             decline = f"no megakernel spec for {architecture}"
-        elif (spec.role == "nextn") != runner.is_draft_worker:
+        elif spec.role != ("nextn" if runner.is_draft_worker else "target"):
             decline = (
                 f"spec role {spec.role} does not match "
                 f"draft_worker={runner.is_draft_worker}"
@@ -37,6 +37,11 @@ def install_megakernels(runner):
             if isinstance(outcome, Decline):
                 decline = outcome
             elif getattr(outcome, "role", None) is not None:
+                if outcome.role != spec.role:
+                    raise ValueError(
+                        f"binding role {outcome.role!r} does not match "
+                        f"spec role {spec.role!r}"
+                    )
                 npu_binding = outcome
                 signature = (
                     architecture,
