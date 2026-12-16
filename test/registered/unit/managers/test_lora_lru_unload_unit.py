@@ -20,7 +20,7 @@ step that ran it is done, frees weights that request is reading."""
 
 import asyncio
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -39,9 +39,9 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
-MAX_LOADED_LORAS = 2
+MAX_HOST_LORAS = 2
 # Upper bound for steps that finish at once when correct; a broken counter or
 # notification fails here instead of hanging the CPU job.
 STEP_TIMEOUT_S = 5
@@ -95,7 +95,7 @@ async def _load(manager, name, from_tensors, pinned=False):
 class TestLoRALRUUnload(CustomTestCase):
     def _run(self, scenario):
         with get_context().override_server_args(
-            enable_lora=True, dp_size=1, max_loaded_loras=MAX_LOADED_LORAS
+            enable_lora=True, dp_size=1, max_host_loras=MAX_HOST_LORAS
         ):
             for from_tensors in (False, True):
                 with self.subTest(from_tensors=from_tensors):
@@ -210,12 +210,19 @@ class TestSchedulerLoRAUnload(CustomTestCase):
             events.append(("wait_stream", stream))
         )
         scheduler.tp_worker = Mock()
-        scheduler.tp_worker.unload_lora_adapter.side_effect = lambda req: events.append(
-            ("unload", req)
-        )
+
+        def unload(req):
+            events.append(("unload", req))
+            return LoRAUpdateOutput(success=True)
+
+        scheduler.tp_worker.unload_lora_adapter.side_effect = unload
         request = UnloadLoRAAdapterReqInput(lora_name="a", lora_id="a-id")
 
-        scheduler.unload_lora_adapter(request)
+        with patch(
+            "sglang.srt.managers.scheduler.control_request_all_gather_object",
+            side_effect=lambda result: [result],
+        ):
+            scheduler.unload_lora_adapter(request)
 
         self.assertEqual(
             events,

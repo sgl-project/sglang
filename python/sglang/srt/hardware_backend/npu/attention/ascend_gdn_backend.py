@@ -37,9 +37,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             )
         )
         backends = bound_linear_attn_backends()
-        decode_backend = backends.decode
-        prefill_backend = backends.prefill
-        self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
+        self.kernel_dispatcher = GDNKernelDispatcher(
+            backends.decode, backends.prefill, backends.verify
+        )
 
     def _prepare_mamba_track_metadata(self, forward_batch: ForwardBatch):
         if self.forward_metadata.has_mamba_track_mask:
@@ -165,7 +165,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             query_start_loc=query_start_loc,
         )
 
-        self._track_mamba_state_decode(
+        self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices
         )
         return core_attn_out
