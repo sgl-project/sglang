@@ -557,6 +557,50 @@ class TestGemm(CustomTestCase):
             )
             torch.testing.assert_close(actual[:1], single, atol=0, rtol=0)
 
+    @parametrize(
+        M=[1, 32],
+        group_size=[32, 128],
+        is_symmetric=[False, True],
+    )
+    def test_int4_negative_scales_gemm(self, M, group_size, is_symmetric):
+        """AutoRound INT4 checkpoints can contain signed (negative) group scales."""
+        torch.manual_seed(127)
+        N, K = 256, 1024
+        gptq_weight = torch.randint(-128, 128, (K // 8, N), dtype=torch.int32)
+        gptq_zero = torch.randint(0, 10, (K // group_size, N // 8), dtype=torch.int32)
+        # Half of the group scales are negative.
+        signs = torch.where(torch.rand(K // group_size, N) > 0.5, 1.0, -1.0)
+        gptq_scales = ((torch.rand(K // group_size, N) / 10 + 0.01) * signs).to(
+            torch.bfloat16
+        )
+        if is_symmetric:
+            bitshifts = torch.arange(0, 32, 4, dtype=torch.int32)
+            q_u4 = (
+                (gptq_weight.unsqueeze(1) >> bitshifts.view(1, 8, 1)) & 0xF
+            ).reshape(K, N)
+            ref_w = (
+                (q_u4.float() - 8.0)
+                * gptq_scales.float().repeat_interleave(group_size, dim=0)
+            ).t()
+        else:
+            ref_w = unpack_and_dequant_gptq(gptq_weight, gptq_zero, gptq_scales.float())
+
+        x = torch.randn(M, K, dtype=torch.bfloat16)
+        ref = torch.nn.functional.linear(x.float(), ref_w).to(torch.bfloat16)
+        pw, pz, ps = torch.ops.sgl_kernel.convert_weight_packed_scale_zp(
+            gptq_weight, gptq_zero, gptq_scales, 1, is_symmetric=is_symmetric
+        )
+        actual = torch.ops.sgl_kernel.int4_scaled_mm_cpu(x, pw, pz, ps, None)
+        rel_l2 = (actual.float() - ref.float()).norm() / ref.float().norm()
+        self.assertLess(
+            rel_l2.item(), 0.02, f"INT4 negative scales rel_l2={rel_l2:.5f}"
+        )
+        if M > 1:
+            single = torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+                x[:1].contiguous(), pw, pz, ps, None
+            )
+            torch.testing.assert_close(actual[:1], single, atol=0, rtol=0)
+
 
 if __name__ == "__main__":
     unittest.main()

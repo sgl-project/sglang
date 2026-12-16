@@ -647,8 +647,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convert_int4_weight_packed_with_c
               meta_g[n0] = static_cast<int8_t>(z_row[g]);
             }
             const float alpha = s_row[g] * inv_s_block;
-            const int32_t m_i32 = static_cast<int32_t>(std::nearbyint(alpha * 128.0f));
-            const int16_t m_g = static_cast<int16_t>(std::clamp(m_i32, 0, 16383));
+            const float m_f = std::clamp(std::nearbyint(alpha * 128.0f), -16383.0f, 16383.0f);
+            const int16_t m_g = static_cast<int16_t>(m_f);
             std::memcpy(meta_g + mul_offset + n0 * sizeof(int16_t), &m_g, sizeof(int16_t));
           }
 
