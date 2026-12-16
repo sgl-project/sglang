@@ -251,6 +251,12 @@ class PipelineConfig:
         del server_args
         return ()
 
+    def resident_component_gb(self, server_args: Any) -> dict[str, float]:
+        """GiB per GPU of auxiliary components the automatic memory policy keeps
+        resident once keep_resident_min_available_gb plus that much is free."""
+        del server_args
+        return {}
+
     def unloaded_checkpoint_components(self, server_args: Any) -> tuple[str, ...]:
         """model_index.json components this deployment does not load, for the
         automatic memory policy."""
