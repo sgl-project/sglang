@@ -21,6 +21,7 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.fp8_utils import fp8_input_quant_format
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
+from sglang.srt.model_executor.forward_context import get_forward_context
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_prefill_graph_scope,
 )
@@ -106,7 +107,14 @@ def sparse_qk_index_norm_rope_cache(
     )
 
     layer_id = attn.attn.layer_id
+    idx_q_fp8 = False
     if nvfp4_pool:
+        if forward_batch.forward_mode.is_target_verify() and attn.num_idx_heads == 1:
+            backend = get_forward_context().attn_backend.sparse
+            idx_q_fp8 = (
+                getattr(backend, "_verify_indexer", None) is not None
+                and not backend.use_dense_sparse_decode
+            )
         k_cache, v_cache, idx_k_cache = nvfp4_layer_caches(kv_pool, layer_id)
     else:
         k_cache, v_cache = kv_pool.get_kv_buffer(layer_id)
@@ -133,6 +141,7 @@ def sparse_qk_index_norm_rope_cache(
         attn.rotary_emb.is_neox_style,
         k_scale=attn.attn.k_scale_float,
         v_scale=attn.attn.v_scale_float,
+        idx_q_fp8=idx_q_fp8,
     )
     attn._mark_sparse_kv_cached_by_fusion(forward_batch, layer_id)
     return q, k, idx_q, idx_k

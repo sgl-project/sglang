@@ -18,6 +18,65 @@ register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
     "requires gfx950 and amd-kernels",
 )
 class TestMiniMaxAmdVerify(CustomTestCase):
+    def test_direct_query_bytes(self):
+        from sglang.kernels.ops.attention.minimax_m3_qk_norm_rope import (
+            sparse_qk_index_gemma_rmsnorm_rope_cache,
+        )
+        from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+
+        gen = torch.Generator(device="cuda").manual_seed(392)
+
+        def rand(*shape):
+            return torch.randn(
+                *shape, device="cuda", generator=gen, dtype=torch.bfloat16
+            )
+
+        def page(index=False):
+            shape = (4, 128) if index else (4, 1, 128)
+            return Nvfp4Cache(
+                torch.zeros(*shape, 64, dtype=torch.uint8, device="cuda"),
+                torch.zeros(*shape, 8, dtype=torch.uint8, device="cuda"),
+            )
+
+        for count in (4, 8, 16, 384):
+            packed = rand(count, 2560)
+            loc = torch.arange(128, 128 + count, device="cuda")
+            factors = [rand(128).float() for _ in range(4)]
+            trig = rand(512, 64)
+
+            def run(direct):
+                caches = (page(), page(), page(index=True))
+                out = sparse_qk_index_gemma_rmsnorm_rope_cache(
+                    *packed.split([2048, 128, 128, 128, 128], dim=1),
+                    *caches,
+                    loc,
+                    *factors,
+                    loc,
+                    trig,
+                    1.0e-6,
+                    128,
+                    64,
+                    True,
+                    idx_q_fp8=direct,
+                )
+                return out, caches
+
+            ref, ref_caches = run(False)
+            got, got_caches = run(True)
+            with self.subTest(count=count):
+                self.assertEqual(got[2].dtype, torch.float8_e4m3fn)
+                self.assertTrue(
+                    torch.equal(
+                        got[2].view(torch.uint8),
+                        ref[2].to(torch.float8_e4m3fn).view(torch.uint8),
+                    )
+                )
+                for i in (0, 1, 3):
+                    self.assertTrue(torch.equal(got[i], ref[i]))
+                for a, b in zip(ref_caches, got_caches):
+                    self.assertTrue(torch.equal(a.payload, b.payload))
+                    self.assertTrue(torch.equal(a.scales, b.scales))
+
     def test_paged_verify(self):
         from amd_kernels.indexer.indexer_nvfp4_d128_p128_top16.reference import (
             decode_scores_reference,

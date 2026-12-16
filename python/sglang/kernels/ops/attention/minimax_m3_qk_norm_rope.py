@@ -1271,6 +1271,7 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
     is_neox_style: bool,
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
+    idx_q_fp8: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse sparse Q/K/index norm+RoPE with main KV and index-K cache stores.
 
@@ -1279,6 +1280,8 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
     also be ``Nvfp4Cache`` (all three), quantized from the rounded K/V/index K.
     """
     nvfp4 = isinstance(k_cache, Nvfp4Cache)
+    if idx_q_fp8:
+        assert nvfp4, "Direct E4M3 index query output requires the tiled NVFP4 path"
     if nvfp4:
         assert isinstance(v_cache, Nvfp4Cache) and isinstance(idx_k_cache, Nvfp4Cache)
         unit_kv_scales = k_scale in (None, 1.0) and v_scale in (None, 1.0)
@@ -1336,7 +1339,13 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
 
     q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     k_out = torch.empty(k.shape, dtype=k.dtype, device=k.device)
-    idx_q_out = torch.empty(idx_q.shape, dtype=idx_q.dtype, device=idx_q.device)
+    # _q_block rounds through norm_dtype before storing to the output
+    # pointer. Preserve that BF16 rounding even for the E4M3 scorer.
+    idx_q_out = torch.empty(
+        idx_q.shape,
+        dtype=torch.float8_e4m3fn if idx_q_fp8 else idx_q.dtype,
+        device=idx_q.device,
+    )
     idx_k_out = torch.empty(idx_k.shape, dtype=idx_k.dtype, device=idx_k.device)
     k_inv_scale = None if nvfp4 else _cache_inv_scale(k_scale, k, k_cache)
     v_inv_scale = None if nvfp4 else _cache_inv_scale(v_scale, v, v_cache)
