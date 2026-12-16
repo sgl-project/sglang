@@ -119,6 +119,8 @@ def triton_sparse_mla_decode_splitk(
     expected_topk: int | None = None,
     natural_lse: bool = False,
     kv_format: str = "auto",
+    attn_sink: torch.Tensor | None = None,
+    lengths_tail_invalid: bool = True,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Split-K Triton sparse MLA decode (DSv4 pattern).
 
@@ -127,16 +129,26 @@ def triton_sparse_mla_decode_splitk(
     kv:      [num_pages, 1, DIM] fp8/bf16
     indices: [bs, 1, topk] int32
     workspace: backend-owned grow-only split-K buffers for graph-safe reuse
-    lengths: optional [>= bs] int32 in [0, topk]; only the first lengths[i]
-             indices of row i are scanned, and the rest of the row must be -1.
-             Under DCP these are the owned counts and the -1 tail written by
-             transform_index_page_table_dcp (transform_index.py) or dcp_local_topk.
+    lengths: optional [>= bs] int32 bounds in [0, topk]. Under DCP these are
+             the owned counts written by transform_index_page_table_dcp or
+             dcp_local_topk.
     expected_topk: typical lengths value, which sizes the split count instead of topk
     natural_lse: return the LSE in natural log, -inf for a row with no key
     kv_format: "auto" (BF16/FP8) or "mxfp4" (BF16 Q + uint8 [pages,1,400] packed
         rows with BF16-aligned stride >= 400 and bounded [-30, 30] E8M0 scales).
+    attn_sink: optional [H] fp32 per-head sink logits (natural-log units, like
+               the scaled scores) added to the softmax denominator; the
+               returned LSE excludes them
+    lengths_tail_invalid: True requires -1 after each bound. False masks
+                          entries past lengths[i] in both decode paths.
     returns: [1, bs, H, d_v] bf16, plus a [bs, H] fp32 base-2 LSE if return_lse
     """
+    if attn_sink is not None:
+        assert attn_sink.shape == (q_nope.shape[1],), (
+            f"attn_sink must be [H={q_nope.shape[1]}], got {tuple(attn_sink.shape)}"
+        )
+        assert attn_sink.dtype == torch.float32
+        attn_sink = attn_sink.contiguous()
     kv, kv_scaled, is_fp8, kv_row_stride, mxfp4_hw_unpack = _prepare_mla_kv_format(
         q_nope, q_rope, kv, d_v, kv_format
     )
@@ -248,7 +260,7 @@ def triton_sparse_mla_decode_splitk(
                 STRIDE_QR_H=stride_qr_h,
                 USE_FP8_DOT=use_fp8_dot,
                 USE_TOPK_LENGTH=lengths is not None,
-                TOPK_TAIL_INVALID=lengths is not None,
+                TOPK_TAIL_INVALID=lengths is not None and lengths_tail_invalid,
                 KV_SCALED=kv_scaled,
                 KV_MXFP4=kv_mxfp4,
                 MXFP4_HW_UNPACK=mxfp4_hw_unpack,
@@ -263,6 +275,8 @@ def triton_sparse_mla_decode_splitk(
                 lse_out_ptr=lse,
                 STORE_LSE=return_lse,
                 NATURAL_LSE=natural_lse,
+                sink_ptr=attn_sink,
+                HAS_SINK=attn_sink is not None,
                 num_warps=fused_num_warps,
                 num_stages=2,
             )
@@ -322,6 +336,7 @@ def triton_sparse_mla_decode_splitk(
             ),
             topk_length_ptr=topk_length,
             USE_TOPK_LENGTH=lengths is not None,
+            TOPK_TAIL_INVALID=lengths_tail_invalid,
             KV_SCALED=kv_scaled,
             num_warps=split_num_warps,
             num_stages=2,
@@ -343,6 +358,8 @@ def triton_sparse_mla_decode_splitk(
         lse_out_ptr=lse,
         STORE_LSE=return_lse,
         NATURAL_LSE=natural_lse,
+        sink_ptr=attn_sink,
+        HAS_SINK=attn_sink is not None,
         num_warps=4,
     )
     return (out.unsqueeze(0), lse) if return_lse else out.unsqueeze(0)

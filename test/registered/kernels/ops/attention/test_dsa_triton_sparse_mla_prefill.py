@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Numerical correctness of the fused Triton sparse-MLA prefill kernel against an
 fp32 reference: base path, ragged ``-1`` padding, the union path's ownership mask
-and dedup contract, int64 addressing, determinism, and the shared-memory step-down.
+and dedup contract, int64 addressing, determinism, the shared-memory step-down and
+learnable attention sinks.
 """
 
 import unittest
@@ -16,13 +17,14 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla_prefill import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 
 D_QK, D_V, SM_SCALE = 576, 512, 0.0625
 
 
-def _reference(q, kv, indices, d_v=D_V):
-    """fp32 reference: each token attends over its own valid selected rows."""
+def _reference(q, kv, indices, d_v=D_V, attn_sink=None):
+    """fp32 reference: each token attends over its own valid selected rows, plus
+    an optional zero-value per-head sink logit in the softmax denominator."""
     T, h, _ = q.shape
     S = kv.shape[0]
     out = torch.empty(T, h, d_v, dtype=torch.float32, device=q.device)
@@ -34,9 +36,17 @@ def _reference(q, kv, indices, d_v=D_V):
             out[t] = 0.0
             continue
         k = kf[idx]
-        p = torch.softmax((qf[t] @ k.T) * SM_SCALE, dim=-1)
+        scores = (qf[t] @ k.T) * SM_SCALE
+        if attn_sink is not None:
+            scores = torch.cat([scores, attn_sink.float()[:, None]], dim=-1)
+        p = torch.softmax(scores, dim=-1)[:, : k.shape[0]]
         out[t] = p @ k[:, :d_v]
     return out.to(torch.bfloat16)
+
+
+def _sink(h, seed):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    return torch.randn(h, dtype=torch.float32, device="cuda", generator=g) * 4.0
 
 
 def _qkv(T, S, h, seed):
@@ -222,6 +232,67 @@ class TestDSATritonSparseMLAPrefill(CustomTestCase):
         a = sparse_mla_prefill(q, kv, idx, SM_SCALE, D_V)
         b = sparse_mla_prefill(q, kv, idx, SM_SCALE, D_V)
         self.assertTrue(torch.equal(a, b), "kernel output is not deterministic")
+
+    def test_learnable_sink(self):
+        # Hy4-flash at TP=4: 8 local heads on DSA layers (topk 2048, union 2) and
+        # 16 on SWA layers (window 512, union 4 = the opt-in 64-row tile). Row 0
+        # selects nothing and must stay zero rather than read the sink as a value.
+        for h, topk, group in ((8, 2048, 0), (8, 2048, 2), (16, 512, 0), (16, 512, 4)):
+            with self.subTest(h=h, topk=topk, union=group):
+                T, S = 1023, topk * 2
+                q, kv, g = _qkv(T, S, h, seed=200 + h + group)
+                idx = _overlapping_indices(T, topk, S, g)
+                idx[0] = -1
+                sink = _sink(h, seed=h)
+                sink[0] = -100.0
+                sink[1] = 100.0
+                fit_key = ("union", h, group, q.device.index)
+                if group > 0:
+                    _FIT_TILE.pop(fit_key, None)
+                out = sparse_mla_prefill(
+                    q,
+                    kv,
+                    idx,
+                    SM_SCALE,
+                    D_V,
+                    union=group,
+                    attn_sink=sink,
+                    max_union_rows=64,
+                )
+                if group > 0:
+                    self.assertIn(fit_key, _FIT_TILE, "must exercise union kernel")
+                self.assertTrue(torch.isfinite(out).all())
+                ref = _reference(q, kv, idx, attn_sink=sink)
+                _assert_matches(self, out, ref, f"sink h={h} union={group}")
+                self.assertEqual(out[0].abs().max().item(), 0.0)
+
+    def test_sink_union_respects_topk_length(self):
+        # Two grouped rows and one tail row, all with live-looking indices
+        # beyond their individual bounds.
+        T, h, topk = 3, 8, 2048
+        q, kv, g = _qkv(T, topk * 2, h, seed=79)
+        idx = _overlapping_indices(T, topk, kv.shape[0], g)
+        lengths = torch.tensor([0, 257, 513], dtype=torch.int32, device=q.device)
+        columns = torch.arange(topk, dtype=torch.int32, device=q.device)
+        visible = idx.masked_fill(columns >= lengths[:, None], -1)
+        sink = _sink(h, seed=79)
+        fit_key = ("union", h, 2, q.device.index)
+        _FIT_TILE.pop(fit_key, None)
+
+        out = sparse_mla_prefill(
+            q,
+            kv,
+            idx,
+            SM_SCALE,
+            topk_length=lengths,
+            union=2,
+            attn_sink=sink,
+            lengths_tail_invalid=False,
+        )
+
+        self.assertIn(fit_key, _FIT_TILE, "test must exercise the union kernel")
+        self.assertEqual(out[0].abs().max().item(), 0.0)
+        _assert_matches(self, out, _reference(q, kv, visible, attn_sink=sink), "union")
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
