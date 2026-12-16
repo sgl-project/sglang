@@ -847,6 +847,7 @@ class DeepseekSparseAttnBackend(
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
     dsa_fp4_index_k: bool = False
     _prims_ts_prefill_shard_q: bool = False
+    _trtllm_prefill_shard_q: bool = False
     # Decode/verify/draft graph replay rebuilds metadata from static buffers
     # (page-table width) and never reads seq_lens_cpu / seq_lens_sum; opt out of
     # the D2H sync. The eager fallback derives lengths from GPU seq_lens, and the
@@ -1082,9 +1083,7 @@ class DeepseekSparseAttnBackend(
             and self._shard_q_world > 1
             and not is_dsa_enable_prefill_cp()
         )
-        # trtllm-gen sparse prefill benefits strongly from ShardQ when local
-        # heads per rank are small (e.g. 16 at TP4 or 8 at TP8 -> 64 heads on
-        # 1/world rows), reading each row's top-k KV once instead of world times.
+        # Each rank reads top-k KV once for its rows across all heads.
         self._trtllm_prefill_shard_q = (
             _is_cuda
             and self.dsa_prefill_impl == "trtllm"
@@ -5480,7 +5479,6 @@ class DeepseekSparseAttnBackend(
             or not forward_batch.forward_mode.is_extend_without_speculative()
             or is_cp_active(forward_batch)
             or forward_batch.seq_lens_cpu is None
-            or sum(extend_lens) < shard_q_min_rows
             or envs.SGLANG_DSA_TOPK_BROADCAST.get()
             or torch.cuda.is_current_stream_capturing()
             # The MTP seed export reads each request's last row on every rank.
@@ -5498,6 +5496,8 @@ class DeepseekSparseAttnBackend(
         ):
             return {}
         total_rows = sum(extend_lens)
+        if total_rows < shard_q_min_rows:
+            return {}
         bounds = kv_balanced_row_bounds(
             forward_batch.seq_lens_cpu,
             extend_lens,
@@ -5522,6 +5522,28 @@ class DeepseekSparseAttnBackend(
             ),
         }
 
+    def _exchange_shard_q(self, q_all, metadata, exchange, rank):
+        rows = q_all.shape[0]
+        world = self._shard_q_world
+        if metadata.shard_q_bounds is not None:
+            bounds, bounds_gpu = metadata.shard_q_bounds, metadata.shard_q_bounds_gpu
+            assert bounds[-1] == rows, (bounds[-1], rows)
+        else:
+            per = -(-rows // world)
+            bounds = [min(r * per, rows) for r in range(world + 1)]
+            bounds_gpu = self._shard_q_even_bounds.get(rows)
+            if bounds_gpu is None:
+                bounds_gpu = torch.tensor(bounds, dtype=torch.int32, device=self.device)
+                self._shard_q_even_bounds[rows] = bounds_gpu
+        lo, hi = bounds[rank], bounds[rank + 1]
+        q_rows = exchange.exchange_q(
+            q_all,
+            bounds_gpu,
+            max_count=max(b - a for a, b in zip(bounds, bounds[1:])),
+            count=hi - lo,
+        )
+        return q_rows, lo, hi
+
     def _forward_trtllm_shard_q(
         self,
         *,
@@ -5535,8 +5557,6 @@ class DeepseekSparseAttnBackend(
         metadata: DSAMetadata,
         live: int,
     ) -> torch.Tensor:
-        """Token-sharded trtllm-gen sparse MLA prefill via symmetric peer-push:
-        each rank attends its KV-balanced row slice with all world*H heads."""
         world = self._shard_q_world
         group, rank = self._shard_q_group()
         rows, local_heads, head_dim = q_all.shape
@@ -5544,38 +5564,20 @@ class DeepseekSparseAttnBackend(
         exchange = get_shard_q_exchange(group)
         assert exchange is not None
 
-        if metadata.shard_q_bounds is not None:
-            bounds, bounds_gpu = metadata.shard_q_bounds, metadata.shard_q_bounds_gpu
-            assert bounds[-1] == live, (bounds[-1], live)
-        else:
-            per = -(-live // world)
-            bounds = [min(r * per, live) for r in range(world + 1)]
-            bounds_gpu = self._shard_q_even_bounds.get(live)
-            if bounds_gpu is None:
-                bounds_gpu = torch.tensor(bounds, dtype=torch.int32, device=self.device)
-                self._shard_q_even_bounds[live] = bounds_gpu
-
-        lo, hi = bounds[rank], bounds[rank + 1]
+        q_rows, lo, hi = self._exchange_shard_q(q_all[:live], metadata, exchange, rank)
         count = hi - lo
         all_heads = local_heads * world
-        q_rows = exchange.exchange_q(
-            q_all[:live],
-            bounds_gpu,
-            max_count=max(b - a for a, b in zip(bounds, bounds[1:])),
-            count=count,
-        )
         if count > 0:
             kernel_heads = trtllm_padded_heads(all_heads)
             if kernel_heads != all_heads:
                 padded_q = q_rows.new_zeros((count, kernel_heads, head_dim))
                 padded_q[:, :all_heads].copy_(q_rows)
-                q_in = padded_q.view(count, 1, kernel_heads, head_dim)
-            else:
-                q_in = q_rows.view(count, 1, kernel_heads, head_dim)
+                q_rows = padded_q
+            q_in = q_rows.view(count, 1, kernel_heads, head_dim)
             if self._shard_q_multi_ctas_kv_counter_buffer is None:
                 self._shard_q_multi_ctas_kv_counter_buffer = (
                     make_persistent_multi_ctas_kv_counter_buffer(
-                        torch.device(self.device), kernel_heads, max(count, 1)
+                        torch.device(self.device), kernel_heads, count
                     )
                 )
             counter = grow_multi_ctas_kv_counter_buffer_if_needed(
@@ -5680,23 +5682,7 @@ class DeepseekSparseAttnBackend(
             return self._forward_prims_ts_shard_q_nccl(
                 q_all, indices, lengths, kv_cache, layer, k_scale, group, rank
             )
-        if metadata.shard_q_bounds is not None:
-            bounds, bounds_gpu = metadata.shard_q_bounds, metadata.shard_q_bounds_gpu
-            assert bounds[-1] == rows, (bounds[-1], rows)
-        else:
-            per = -(-rows // world)
-            bounds = [min(r * per, rows) for r in range(world + 1)]
-            bounds_gpu = self._shard_q_even_bounds.get(rows)
-            if bounds_gpu is None:
-                bounds_gpu = torch.tensor(bounds, dtype=torch.int32, device=self.device)
-                self._shard_q_even_bounds[rows] = bounds_gpu
-        lo, hi = bounds[rank], bounds[rank + 1]
-        q_rows = exchange.exchange_q(
-            q_all,
-            bounds_gpu,
-            max_count=max(b - a for a, b in zip(bounds, bounds[1:])),
-            count=hi - lo,
-        )
+        q_rows, lo, hi = self._exchange_shard_q(q_all, metadata, exchange, rank)
         out, _ = self._prims_ts.forward(
             q=q_rows,
             kv_cache=kv_cache,
