@@ -502,10 +502,12 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         # (e.g. MLA target, per-head K/V draft), so size from the draft config.
         if _charges_dflash_draft_kv_per_token(kvc):
             from sglang.srt.speculative.dflash_utils import (
+                is_dmtp_draft_config,
                 scale_kv_cell_size_per_token_for_dflash,
             )
 
             draft_num_layers = kvc.spec_aux_config.dflash_draft_num_layers
+            target_layer_cell_size = self._cell_size // max(int(num_layers), 1)
             fused_full_entry = kvc.fused_entry_bytes("full")
             if fused_full_entry is not None:
                 self._cell_size = int(fused_full_entry)
@@ -521,6 +523,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     * kvc.dflash_draft_loc_space_scale,
                     draft_cell_size_per_token=_dflash_draft_cell_size(kvc) or None,
                 )
+            draft_model_config = kvc.spec_aux_config.draft_model_config
+            if (
+                kvc.spec_algorithm.is_dflash()
+                and draft_model_config is not None
+                and is_dmtp_draft_config(draft_model_config.hf_config)
+            ):
+                self._cell_size += target_layer_cell_size
 
     def _compute_cell_size(
         self,
@@ -574,6 +583,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     use_mla_backend=kvc.use_mla_backend,
                     num_layers=num_layers,
                     element_size=kv_size,
+                    kv_cache_dtype=kv_cache_dtype,
                     start_layer=kvc.layer_info.start_layer,
                     is_draft_worker=kvc.is_draft_worker,
                 )
@@ -832,6 +842,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         element_size = torch._utils._element_size(
             DSATokenToKVPool.index_k_with_scale_buffer_dtype
         )
+        dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
         if _is_npu:
             from sglang.srt.hardware_backend.npu.kv_capability import (
                 resolve_npu_kv_capability,
@@ -841,7 +852,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 resolve_indexer_quant_mode,
             )
 
-            dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
             # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
             if dtype != torch.float8_e4m3fn:
                 indexer_quant_mode = resolve_indexer_quant_mode(
@@ -872,7 +882,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         )
 
         if allocate_all_layers or not _should_elide_dsa_index_k(
-            is_draft_worker=kvc.is_draft_worker
+            is_draft_worker=kvc.is_draft_worker, kv_cache_dtype=dtype
         ):
             num_indexer_layers = num_layers
         else:
