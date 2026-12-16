@@ -631,6 +631,7 @@ def _fake_flashinfer_mxfp8_quantize(
     _is_sf_swizzled_layout: bool = True,
     alignment: int = 32,
     backend: str = "cute-dsl",
+    batch_invariant: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     m = input.numel() // input.shape[-1]
     k_aligned = ((input.shape[-1] + alignment - 1) // alignment) * alignment
@@ -723,23 +724,28 @@ if get_platform().is_blackwell and is_flashinfer_available():
         is_sf_swizzled_layout: bool = True,
         alignment: int = 32,
         backend: str = "cute-dsl",
+        batch_invariant: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """FlashInfer's MXFP8 quantizer. ``batch_invariant`` runs its batch-invariant
+        kernel in place of ``backend``; pass ``use_flashinfer_bi_quantizers(input.device)``."""
         return _raw_flashinfer_mxfp8_quantize(
             input,
             is_sf_swizzled_layout=is_sf_swizzled_layout,
             alignment=alignment,
-            backend=backend,
+            # FlashInfer's batch-invariant kernel takes the "auto" backend only.
+            backend="auto" if batch_invariant else backend,
             sf_swizzle_layout=(
                 SfLayout.layout_128x4
                 if is_sf_swizzled_layout
                 else SfLayout.layout_linear
             ),
+            batch_invariant=batch_invariant,
         )
 
     @register_custom_op(
         op_name="flashinfer_mm_mxfp8",
         mutates_args=[],
-        fake_impl=lambda q_input, weight_t, x_scale_u8, weight_scale_t, out_dtype, use_8x4_sf_layout=False, backend="auto": (
+        fake_impl=lambda q_input, weight_t, x_scale_u8, weight_scale_t, out_dtype, use_8x4_sf_layout=False, backend="auto", batch_invariant=False: (
             q_input.new_empty((q_input.shape[0], weight_t.shape[1]), dtype=out_dtype)
         ),
     )
@@ -751,7 +757,21 @@ if get_platform().is_blackwell and is_flashinfer_available():
         out_dtype: torch.dtype,
         use_8x4_sf_layout: bool = False,
         backend: str = "auto",
+        batch_invariant: bool = False,
     ) -> torch.Tensor:
+        if batch_invariant:
+            # FlashInfer's batch-invariant MXFP8 kernel replaces the backends and
+            # the autotuner; the dispatch cache only memoizes cute-dsl checks.
+            return _raw_flashinfer_mm_mxfp8(
+                q_input,
+                weight_t,
+                x_scale_u8,
+                weight_scale_t,
+                out_dtype=out_dtype,
+                use_8x4_sf_layout=use_8x4_sf_layout,
+                backend=backend,
+                batch_invariant=True,
+            )
         return _flashinfer_mm_mxfp8_impl(
             q_input,
             weight_t,
@@ -797,12 +817,7 @@ def _h20_swapab_opt_out() -> bool:
         batch_invariant_or_deterministic,
     )
 
-    try:
-        return batch_invariant_or_deterministic()
-    except ValueError:
-        # No runtime context: a standalone FP8 linear (diffusion, unit construction)
-        # has no server to have enabled deterministic inference either.
-        return False
+    return batch_invariant_or_deterministic()
 
 
 def _is_h20() -> bool:
@@ -2551,6 +2566,30 @@ _SM107_CUDNN_MXFP8_NK = ((5120, 8192), (25600, 6144))
 _SM107_CUDNN_MXFP8_MIN_M = 8192
 
 
+@lru_cache(maxsize=None)
+def _log_mxfp8_device_fallback(device: torch.device) -> None:
+    logger.info(
+        "Deterministic MXFP8 linear on %s: FlashInfer's batch-invariant kernels are "
+        "unavailable or opted out; running the pinned-tactic path",
+        device,
+    )
+
+
+def _mxfp8_linear_batch_invariant(
+    output_dtype: torch.dtype, backend: str, device_ok: bool
+) -> bool:
+    """Whether the dense MXFP8 GEMM runs FlashInfer's batch-invariant kernel: the
+    deterministic mode on this device (``device_ok``, evaluated once per call) and
+    one of FlashInfer's 128x4-scale backends; `trtllm` keeps its own path. The
+    batch-invariant GEMM returns bf16 / fp16 only, so an fp32 output keeps the
+    previous GEMM. Never reads a shape or M."""
+    return (
+        device_ok
+        and backend in ("cutlass", "cute-dsl")
+        and output_dtype in (torch.bfloat16, torch.float16)
+    )
+
+
 @lru_cache(maxsize=1)
 def _cudnn_mxfp8_reuses_graphs() -> bool:
     # Without override-shape support cuDNN builds a new graph for every distinct M.
@@ -2572,8 +2611,12 @@ def flashinfer_mxfp8_blockscaled_linear(
     """MXFP8 dense linear via FlashInfer mm_mxfp8. `weight_scale` must be the layout
     the backend expects, prepared at load time.
 
-    pin_tactic skips autotuning: tactics tuned per M bucket change the fp32
-    reduction order, breaking row-wise batch invariance.
+    Under the deterministic mode the activation quantizer and the GEMM run
+    FlashInfer's batch-invariant kernels (`use_flashinfer_bi_quantizers`): a row's
+    bits do not depend on M or on tuning. pin_tactic covers the calls outside it
+    (the `trtllm` backend, fp32 output, the opt-out): it skips autotuning, since
+    tactics tuned per M bucket change the fp32 reduction order, breaking row-wise
+    batch invariance.
     """
     input_2d = input.view(-1, input.shape[-1])
     output_shape = [*input.shape[:-1], weight.shape[0]]
@@ -2587,22 +2630,35 @@ def flashinfer_mxfp8_blockscaled_linear(
     if weight.dtype != torch.float8_e4m3fn:
         raise TypeError("MXFP8 weight must be FP8 E4M3.")
 
-    if input_scale is None:
-        q_input, x_scale_u8 = flashinfer_mxfp8_quantize(
-            input_2d, is_sf_swizzled_layout=True, alignment=32
-        )
-    else:
-        q_input = input_2d
-        x_scale_u8 = input_scale
-
     if output_dtype is None:
         if input_2d.dtype in (torch.float16, torch.bfloat16, torch.float32):
             output_dtype = input_2d.dtype
         else:
             output_dtype = torch.bfloat16
 
+    # Deferred import, as in _h20_swapab_opt_out.
+    from sglang.srt.layers.quantization import batch_invariant_quant as bi
+
+    mode_on = bi.batch_invariant_or_deterministic()
+    device_ok = mode_on and bi.flashinfer_bi_quant_device_ok(input_2d.device)
+    if mode_on and not device_ok:
+        _log_mxfp8_device_fallback(input_2d.device)
+    if input_scale is None:
+        q_input, x_scale_u8 = flashinfer_mxfp8_quantize(
+            input_2d,
+            is_sf_swizzled_layout=True,
+            alignment=32,
+            batch_invariant=device_ok,
+        )
+    else:
+        q_input = input_2d
+        x_scale_u8 = input_scale
+
+    batch_invariant = _mxfp8_linear_batch_invariant(output_dtype, backend, device_ok)
+
     if (
         backend == "cute-dsl"
+        and not batch_invariant
         and input_2d.shape[0] >= _SM107_CUDNN_MXFP8_MIN_M
         and (weight.shape[0], k) in _SM107_CUDNN_MXFP8_NK
         and get_platform().device_sm == 107
@@ -2615,7 +2671,11 @@ def flashinfer_mxfp8_blockscaled_linear(
     else:
         weight_scale_t = weight_scale.t() if weight_scale.ndim == 2 else weight_scale
 
-    if pin_tactic:
+    if batch_invariant:
+        # FlashInfer's batch-invariant GEMM replaces the backends and the tuner.
+        backend = "auto"
+
+    if pin_tactic and not batch_invariant:
         from flashinfer.autotuner import autotune
 
         with autotune(False, skip_ops={"mxfp8_gemm"}):
@@ -2637,6 +2697,7 @@ def flashinfer_mxfp8_blockscaled_linear(
             out_dtype=output_dtype,
             use_8x4_sf_layout=False,
             backend=backend,
+            batch_invariant=batch_invariant,
         )
 
     if bias is not None:
@@ -3053,6 +3114,58 @@ def _get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl(
     return aligned_x.squeeze(0) if remove_dim else aligned_x
 
 
+def unpack_deepgemm_ue8m0_scale(packed: torch.Tensor, k_groups: int) -> torch.Tensor:
+    flat = packed.reshape(-1).contiguous()
+    if packed.dtype == torch.int32:
+        raw = flat.view(torch.uint8).view(*packed.shape[:-1], packed.shape[-1] * 4)
+        return raw[..., :k_groups].clone()
+    if packed.dtype == torch.float32:
+        raw = flat.view(torch.int32).view(packed.shape)
+        return (raw >> 23).to(torch.uint8)[..., :k_groups].clone()
+    raise ValueError(f"Unsupported DeepGEMM UE8M0 scale dtype: {packed.dtype}")
+
+
+def stage_deepgemm_ue8m0_scale(layer, scale_name, orig_shape):
+    scale, attr = getattr(layer, scale_name), f"_packed_{scale_name}_buf"
+    if scale.data.dtype != torch.uint8 or tuple(scale.data.shape) != orig_shape:
+        if (packed := getattr(layer, attr, None)) is None:
+            packed = scale.data
+            setattr(layer, attr, packed)
+        scale.data = unpack_deepgemm_ue8m0_scale(packed, orig_shape[-1])
+
+
+def revert_deepgemm_ue8m0_scales(layer) -> None:
+    for p in ("w13", "w2"):
+        for suf in ("scale", "scale_inv"):
+            sn = f"{p}_weight_{suf}"
+            if (packed := getattr(layer, f"_packed_{sn}_buf", None)) is not None:
+                getattr(layer, sn).data = packed
+                setattr(layer, f"_packed_{sn}_buf", None)
+                w = getattr(layer, f"{p}_weight", None) if suf == "scale" else None
+                if w is not None and w.data.dtype == torch.uint8:
+                    w.data = w.data.view(torch.int8)
+
+
+def repack_deepgemm_ue8m0_scale(layer, scale_name: str, transform_fn) -> torch.Tensor:
+    scale, attr = getattr(layer, scale_name), f"_packed_{scale_name}_buf"
+    packed = getattr(layer, attr, None)
+    if scale.data.dtype != torch.uint8:
+        res = scale.data
+    elif packed is not None and torch.equal(
+        scale.data, unpack_deepgemm_ue8m0_scale(packed, scale.data.shape[-1])
+    ):
+        res = packed
+    else:
+        t = transform_fn(scale.data)
+        p, meta = packed, (t.shape, t.dtype, t.device)
+        same = p is not None and (p.shape, p.dtype, p.device) == meta
+        res = p.copy_(t) if same else t
+    scale.data = res
+    if packed is not None:
+        setattr(layer, attr, None)
+    return res
+
+
 def inverse_transform_scale_ue8m0(sf_packed, mn):
     sf_fp32 = _inverse_transform_scale_ue8m0_impl(sf_packed)
     # Can call consistency check every time since this is only called on startup
@@ -3244,8 +3357,9 @@ def apply_fp8_linear_bmm_flashinfer(
     bias: Optional[torch.Tensor] = None,
     *,
     pre_quant_output_dtype: Optional[torch.dtype] = None,
+    use_torch_scaled_mm: bool = False,
 ) -> torch.Tensor:
-    """Per-tensor static FP8 linear via FlashInfer BMM.
+    """Per-tensor static FP8 linear, using FlashInfer BMM by default.
 
     An E4M3 input is already quantized with ``input_scale`` by its producer.  Match
     :func:`apply_fp8_linear`'s generic prequantized-input contract: do not quantize
@@ -3265,22 +3379,22 @@ def apply_fp8_linear_bmm_flashinfer(
     else:
         qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
         output_dtype = input.dtype
-    if bias is not None and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS:
-        # bmm_fp8 takes no bias; torch._scaled_mm runs the same cuBLASLt GEMM
-        # and adds the bias in its epilogue instead of in a separate kernel.
+    fuse_bias = bias is not None and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS
+    if use_torch_scaled_mm or fuse_bias:
+        # Fuse bias for large batches to avoid a separate add.
         output = torch._scaled_mm(
             qinput,
             weight,
             out_dtype=output_dtype,
             scale_a=x_scale,
             scale_b=weight_scale,
-            bias=bias,
+            bias=bias if fuse_bias else None,
             use_fast_accum=True,  # bmm_fp8 sets cuBLASLt fast accumulation too
         )
     else:
         output = flashinfer_bmm_fp8(qinput, weight, x_scale, weight_scale, output_dtype)
-        if bias is not None:
-            output = output + bias
+    if bias is not None and not fuse_bias:
+        output = output + bias
     return output.view(*output_shape)
 
 

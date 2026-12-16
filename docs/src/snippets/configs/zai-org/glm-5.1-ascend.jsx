@@ -66,7 +66,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.bench_serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --dataset-name {{DATASET}} \\
@@ -93,8 +93,8 @@ export const config = {
     {
       match: { hw: "a3", quant: "w4a8", pdMode: "unified" },
       nnodes: 2,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       env: [
         "SGLANG_USE_MODELSCOPE=1",
         "SGLANG_SET_CPU_AFFINITY=1",
@@ -139,8 +139,8 @@ export const config = {
     {
       match: { hw: "a3", quant: "w4a8", pdMode: "prefill" },
       nnodes: 2,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       // The engine renders `warn` as plain text plus [label](#anchor) links only.
       warn: "This is the prefill role of a 1P1D deployment on four A3 nodes: run it on two nodes, run PD Disagg · Decode on the other two, then front both roles with the router. All four nodes need the same ASCEND_MF_STORE_URL — see [Ascend NPU deployment](#ascend-npu-deployment).",
       env: [
@@ -198,8 +198,8 @@ export const config = {
     {
       match: { hw: "a3", quant: "w4a8", pdMode: "decode" },
       nnodes: 2,
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: "verified",
       warn: "This is the decode role of a 1P1D deployment on four A3 nodes: run it on the two nodes not used by PD Disagg · Prefill, start it after the prefill role, then front both roles with the router. All four nodes need the same ASCEND_MF_STORE_URL — see [Ascend NPU deployment](#ascend-npu-deployment).",
       env: [
         "SGLANG_USE_MODELSCOPE=1",

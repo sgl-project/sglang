@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
@@ -64,12 +65,12 @@ def _weight_updater(model):
         tp_rank=0,
         device="cpu",
         gpu_id=0,
-        model_config=SimpleNamespace(dtype=torch.float32),
+        model_config=SimpleNamespace(dtype=torch.float32, model_path="original"),
         custom_weight_loaders={},
         get_model=lambda: model,
         update_model_fields=MagicMock(),
         recapture_cuda_graph=None,
-        get_model_runner=lambda: None,
+        get_model_runner=lambda: SimpleNamespace(load_config=LoadConfig()),
     )
 
 
@@ -170,21 +171,21 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
         module = weight_updater.__name__
         with (
             patch(
-                f"{module}.get_model",
+                "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
-            patch(f"{module}.LoadConfig"),
             patch(f"{module}.get_pp_stage_load_group"),
             patch(f"{module}.get_available_gpu_memory", return_value=0.0),
             patch(f"{module}.get_model_loader", return_value=model_loader),
             patch.object(DefaultModelLoader.Source, "init_new"),
             patch.object(DefaultModelLoader, "restore_weights_before_loading"),
         ):
-            success, _ = _weight_updater(loader).update_weights_from_disk(
+            success, message = _weight_updater(loader).update_weights_from_disk(
                 "unused", "auto"
             )
 
         self.assertFalse(success)
+        self.assertIn("Rolled back", message)
         self.assertIsNone(target.loaded)
 
     def test_ipc_update_drops_held_halves_before_and_after_it(self):
@@ -211,9 +212,8 @@ class TestQuarkBlockFp8WeightLoading(CustomTestCase):
                     "sglang.srt.checkpoint_engine.checkpoint_engine_worker": worker_module
                 },
             ),
-            patch.object(
-                weight_updater,
-                "get_model",
+            patch(
+                "sglang.srt.weight_cache.utils.get_model",
                 return_value=SimpleNamespace(weight_cache_mode="off"),
             ),
         ):

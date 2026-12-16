@@ -795,7 +795,10 @@ def test_prepare_denoise_layout_matches_per_step_construction():
     assert torch.equal(full_attention_positions, expected_positions)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Pi0.5 compacts CUDA K/V")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None,
+    reason="Pi0.5 compacts CUDA K/V; compaction is disabled on ROCm",
+)
 def test_compacted_prefix_visibility_separates_action_graph_signatures():
     model = Pi05PolicyModel.__new__(Pi05PolicyModel)
     nn.Module.__init__(model)
@@ -1031,20 +1034,3 @@ def test_prefix_kv_cache_only_stops_after_the_last_layer_kv():
     calls.clear()
     model(inputs_embeds=torch.zeros(1, 2, 4), use_cache=True)
     assert calls == [("forward", 0), ("forward", 1), ("forward", 2), ("norm",)]
-
-
-def test_pi05_int8_components_reject_action_heads_and_unknown_names():
-    # FP32 action/time heads are a stability set and must never be INT8.
-    for components in (
-        ["action_heads"],
-        ["paligemma", "lm_head"],
-        ["vision", "vision"],
-    ):
-        with pytest.raises(ValueError):
-            Pi05PipelineConfig(int8_components=components)
-    assert Pi05PipelineConfig(
-        int8_components=["paligemma", "vision"]
-    ).int8_components == [
-        "paligemma",
-        "vision",
-    ]

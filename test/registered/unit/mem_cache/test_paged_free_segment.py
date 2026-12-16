@@ -133,6 +133,7 @@ class TestFreeSegment(unittest.TestCase):
         tree_cache = SimpleNamespace(logical_page_size=PAGE_SIZE, free_kv_row=Mock())
         req = SimpleNamespace(
             kv=ReqKvInfo(req_pool_idx=0),
+            kv_rotation_base=None,
             finished_len=None,
             origin_input_ids=list(range(PAGE_SIZE)),
         )
@@ -164,7 +165,7 @@ class TestFreeSegment(unittest.TestCase):
                 req, start_p=PAGE_SIZE, end_p=2 * PAGE_SIZE, tree_cache=tree_cache
             )
         tree_cache.free_kv_row.assert_called_once_with(
-            req.kv, [(PAGE_SIZE, 2 * PAGE_SIZE)]
+            req.kv, [(PAGE_SIZE, 2 * PAGE_SIZE)], rotation_base=None
         )
 
 
