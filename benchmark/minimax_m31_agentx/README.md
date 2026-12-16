@@ -63,6 +63,18 @@ python -m sglang.launch_server "${common[@]}" \
     --hicache-size 240 --hicache-write-policy write_back
 ```
 
+## Screen one change at a time
+
+Change one variable in the server process before launch. Restart between arms, warm the same shapes and check the profile for the expected kernel. Both launch examples above leave these experiments off.
+
+| Variable | Where to try it | What to check |
+|---|---|---|
+| `SGLANG_SMALLM_FP8_GEMM=1` | TP4 rowwise FP8 projections using AITER. Start with the standard attention front. | Look for `smallm_fp8_gemm` at 8 verify rows. The [shape table](https://github.com/sgl-project/sglang/pull/54983) covers selected row counts only. The plugin can fuse the entire projection, bypassing this call. |
+| `SGLANG_MINIMAX_M3_AMD_FP8_PREFILL_INDEX=1` | Long prompt chunks on gfx950 with a packed NVFP4 index cache and one index head per rank. Requires the `prefill_top16` entry in `amd_kernels.indexer.indexer_nvfp4_d128_p128_top16`. | Check for `nvfp4_fp8mfma_index_score_prefill` in an extend trace. This rounds queries and keys to E4M3 for ranking and can change selected pages. Test long-context retrieval separately from short-answer accuracy. |
+| `SGLANG_MINIMAX_M3_INDEXER_CP=1` | Many long sessions with the native TP4 verify backend and static DSpark verification. Leave the plugin and FP8 verify scoring off. | Check the startup log for the query gather and IPC candidate exchange. Check the profile at the active request count. Measure short contexts separately because communication can cost more than the saved scoring work. |
+
+The prefill and verify FP8 options are independent. The prefill path requires a key length bound above 4,096 and at most 1,048,576, with at most 32,768 new rows in a chunk. For either option, verify the actual selected path at the graph capture sizes used in production.
+
 ## Stream text when no tools are declared
 
 MiniMax M3 normally parses tool calls even when a request declares no tools. For a text-only client, set `SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS=1` before starting the server. This sends tool markup as literal content on those requests. In particular, an unclosed call can no longer hold back the rest of the stream. A request with tools at the top level or in a supported message still uses its configured tool policy. Reasoning parsing is independent. Leave the option unset when the client expects calls without a schema.
