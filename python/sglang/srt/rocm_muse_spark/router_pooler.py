@@ -32,7 +32,7 @@ SHARED_ROUTER_POOLER = envs.SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER.get()
 JOINT_ROUTER_POOLER = envs.SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER.get()
 # The joint form's pooler tiles run on an FP8 copy of the pooler when the boundary kernel hands over the FP8
 # activation (same switch as the FP8 dense GEMMs).
-# The pooler's FP8 copy is gfx950-only (as the dense FP8 copies); gfx1250 runs the BF16 weight.
+# The FP8 joint admission selects gfx950 or opt-in gfx942; gfx1250 uses BF16.
 JOINT_POOLER_FP8 = (
     JOINT_ROUTER_POOLER
     and envs.SGLANG_ROCM_MUSE_DENSE_FP8.get()
@@ -73,6 +73,10 @@ def can_route_fp8_joint(moe, x: torch.Tensor, x_fp8) -> bool:
         and FP8_JOINT_MIN_M <= x.shape[0] <= FP8_JOINT_MAX_M
         and moe.router_pooler_fp8_weight is not None
         and _routing_front_matches(moe, x)
+        and x_fp8[0].shape == x.shape
+        and joint_router_pooler_fp8_applies(
+            x_fp8[0], moe.router_pooler_packed_weight, moe.router_pooler_fp8_weight
+        )
     )
 
 

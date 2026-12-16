@@ -38,9 +38,13 @@ from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
     tiled_gemm_applies,
 )
 from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
+    F8,
+)
+from sglang.kernels.ops.gemm.fp8w_small_m_gemm import (
     quantize_weight as quantize_fp8_weight,
 )
 from sglang.kernels.ops.gemm.router_gemm_fp32 import _router_partial_kernel
+from sglang.srt.environ import envs
 
 
 @triton.jit
@@ -447,6 +451,16 @@ FP8_JOINT = {
     256: (256, 128, 128, 4, 8, 3, 64, 128, 0, 2),
     512: (256, 128, 128, 4, 8, 3, 64, 128, 0, 2),
 }
+# gfx942 has 64 KiB LDS. Use two-stage pipelines and at most 128 rows per tile;
+# the router retains BF16 inputs, with the same K tile and split as the pooler.
+# This table uses the current ten-field launch contract, not the older kernel.
+FP8_JOINT_GFX942 = {
+    32: (32, 64, 256, 4, 8, 2, 64, 256, 0, 1),
+    64: (64, 32, 128, 4, 4, 2, 32, 128, 0, 1),
+    128: (128, 64, 128, 4, 8, 2, 64, 128, 0, 1),
+    256: (128, 64, 128, 4, 8, 2, 64, 128, 0, 1),
+    512: (128, 64, 128, 4, 8, 2, 64, 128, 0, 1),
+}
 FP8_JOINT_MIN_M = 17
 FP8_JOINT_MAX_M = 512
 
@@ -562,20 +576,27 @@ def quantize_joint_pooler(packed):
 
 @functools.lru_cache(maxsize=1)
 def _fp8_joint_runs_here() -> bool:
-    """The FP8 joint kernel targets gfx950: its launch table needs up to ~150 KB of LDS per workgroup (gfx950 has
-    160 KB per CU) and it uses OCP FP8 e4m3. Elsewhere callers fall back to the BF16 joint / shared forms."""
+    """Validated native FP8 architectures: gfx950 (OCP) and gfx942 (FNUZ).
+
+    gfx942 uses its own 64-KiB launch table; other GPUs retain the BF16 fallback.
+    """
     hip = current_arch().hip
-    return hip is not None and hip.gcn_arch == "gfx950"
+    return hip is not None and (
+        hip.gcn_arch == "gfx950"
+        or (hip.gcn_arch == "gfx942" and envs.SGLANG_ROCM_GFX942_JOINT_FP8.get())
+    )
 
 
 def joint_router_pooler_fp8_applies(xq, packed, pooler_fp8) -> bool:
     """Rows the FP8 joint form serves: the per-row FP8 activation ``xq`` of up to ``FP8_JOINT_MAX_M`` rows."""
+    weight = pooler_fp8[0] if isinstance(pooler_fp8, tuple) else pooler_fp8
     return (
-        pooler_fp8 is not None
+        weight is not None
         and _fp8_joint_runs_here()
         and xq.dim() == 2
         and xq.is_contiguous()
-        and xq.dtype == torch.float8_e4m3fn
+        and xq.dtype == F8
+        and weight.dtype == F8
         and xq.shape[1] == 8192
         and FP8_JOINT_MIN_M <= xq.shape[0] <= FP8_JOINT_MAX_M
         and packed.shape == (4608, 8192)
@@ -590,7 +611,8 @@ def joint_router_pooler_topk_fp8(
     m, k = x.shape
     assert k == 8192 and packed.shape == (4608, 8192) and xq.shape == x.shape
     wq, ws = pooler_fp8
-    tile_m, bn, bk, sk, warps, stages, bn_r, bk_r, wpe, r_ms = FP8_JOINT[_bm(m)]
+    table = FP8_JOINT_GFX942 if F8 is torch.float8_e4m3fnuz else FP8_JOINT
+    tile_m, bn, bk, sk, warps, stages, bn_r, bk_r, wpe, r_ms = table[_bm(m)]
     partial = torch.empty((sk, m, 4608), device=x.device, dtype=torch.float32)
     extra = {"waves_per_eu": wpe} if wpe else {}
     _joint_fp8_partial[(4096 // bn + r_ms * (512 // bn_r), sk, triton.cdiv(m, tile_m))](
