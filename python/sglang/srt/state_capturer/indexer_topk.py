@@ -5,7 +5,11 @@ import numpy as np
 import pybase64
 import torch
 
-from sglang.srt.configs.model_config import ModelConfig, get_num_indexer_layers
+from sglang.srt.configs.model_config import (
+    ModelConfig,
+    get_dsa_index_kpool,
+    get_num_indexer_layers,
+)
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
@@ -108,6 +112,8 @@ def create_indexer_capturer(
         return None
 
     hf_text_config = model_config.hf_text_config
+    if enable:
+        _check_indexer_capture_supported(hf_text_config)
     num_indexer_layers = get_num_indexer_layers(hf_text_config)
     index_topk = getattr(hf_text_config, "index_topk", 0)
     return _create_indexer_capturer_raw(
@@ -118,6 +124,20 @@ def create_indexer_capturer(
         max_running_requests=max_running_requests,
         device=device,
     )
+
+
+def _check_indexer_capture_supported(hf_text_config) -> None:
+    """Refuse the configurations whose capture would return wrong rows."""
+    if get_dsa_index_kpool(hf_text_config) > 1:
+        raise ValueError(
+            "--enable-return-indexer-topk is not supported with DSA IndexerKPool "
+            "(index_kpool > 1): that indexer does not feed the capturer."
+        )
+    if get_schedule().chunked_prefill_size <= 0:
+        raise ValueError(
+            "--enable-return-indexer-topk requires chunked prefill "
+            "(--chunked-prefill-size > 0): the chunk size bounds the capture buffer."
+        )
 
 
 def _create_indexer_capturer_raw(

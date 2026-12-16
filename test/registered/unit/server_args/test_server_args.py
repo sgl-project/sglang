@@ -4139,9 +4139,15 @@ class TestPipelineParallelCompat(CustomTestCase):
             min_free_slots_delay=None,
             scheduler_recv_interval=1,
             enable_return_routed_experts=False,
+            enable_return_indexer_topk=False,
         )
         cfg.update(overrides)
         return SimpleNamespace(**cfg)
+
+    def test_indexer_topk_capture_is_rejected(self):
+        # Each stage captures its own layers and nothing merges them.
+        with self.assertRaisesRegex(AssertionError, "--enable-return-indexer-topk"):
+            check_pipeline_parallel_compat(self._cfg(enable_return_indexer_topk=True))
 
     def test_overlap_schedule_must_be_off(self):
         with self.assertRaisesRegex(AssertionError, "overlap schedule"):
