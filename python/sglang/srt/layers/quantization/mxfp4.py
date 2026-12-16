@@ -328,6 +328,24 @@ def _write_in_place(param: torch.nn.Parameter, value: torch.Tensor) -> None:
     param.data = data
 
 
+def _restore_aiter_moe_weights(layer: torch.nn.Module) -> None:
+    """Reset the aiter MoE parameters to their create_weights shapes and values
+    before a weight reload, in their own storage."""
+    # The aiter shuffle flattens (and may pad) the scales; the checkpoint loader
+    # writes them per expert. Reset everything, since the loader writes only the
+    # unpadded part and the shuffle moved values into the padding.
+    if layer.aiter_mxfp4_scale_shapes is not None:
+        w13_shape, w2_shape = layer.aiter_mxfp4_scale_shapes
+        layer.w13_weight_scale.data = _storage_view(layer.w13_weight_scale, w13_shape)
+        layer.w2_weight_scale.data = _storage_view(layer.w2_weight_scale, w2_shape)
+    for name in ("w13_weight", "w2_weight", "w13_weight_bias", "w2_weight_bias"):
+        param = getattr(layer, name, None)
+        if param is not None:
+            param.data.zero_()
+    layer.w13_weight_scale.data.fill_(_UE8M0_ONE)
+    layer.w2_weight_scale.data.fill_(_UE8M0_ONE)
+
+
 class Mxfp4Config(QuantizationConfig):
     def __init__(
         self,
@@ -787,30 +805,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
         if self.use_aiter_moe:
-            # The aiter shuffle flattens (and may pad) the scales; the checkpoint
-            # loader writes them per expert. Reset everything to its create_weights
-            # value, since the loader writes only the unpadded part and the shuffle
-            # moved values into the padding; post-processing then runs on fresh
-            # tensors again.
-            if layer.aiter_mxfp4_scale_shapes is not None:
-                w13_shape, w2_shape = layer.aiter_mxfp4_scale_shapes
-                layer.w13_weight_scale.data = _storage_view(
-                    layer.w13_weight_scale, w13_shape
-                )
-                layer.w2_weight_scale.data = _storage_view(
-                    layer.w2_weight_scale, w2_shape
-                )
-            for name in (
-                "w13_weight",
-                "w2_weight",
-                "w13_weight_bias",
-                "w2_weight_bias",
-            ):
-                param = getattr(layer, name, None)
-                if param is not None:
-                    param.data.zero_()
-            layer.w13_weight_scale.data.fill_(_UE8M0_ONE)
-            layer.w2_weight_scale.data.fill_(_UE8M0_ONE)
+            _restore_aiter_moe_weights(layer)
             return
         if not self._stages_deepgemm_scales():
             return
@@ -2128,8 +2123,12 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         the gated path apply: both projections take the ``gate_up=False`` preshuffle.
         """
         num_local_experts = layer.w13_weight.shape[0]
-        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, False)
-        layer.w2_weight.data = shuffle_weight_a16w4(layer.w2_weight, 16, False)
+        _write_in_place(
+            layer.w13_weight, shuffle_weight_a16w4(layer.w13_weight, 16, False)
+        )
+        _write_in_place(
+            layer.w2_weight, shuffle_weight_a16w4(layer.w2_weight, 16, False)
+        )
         w13_scale = shuffle_scale_a16w4(
             layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
             num_local_experts,
@@ -2142,8 +2141,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         layer.w13_weight.is_shuffled = True
         layer.w2_weight.is_shuffled = True
-        layer.w13_weight_scale = torch.nn.Parameter(w13_scale, requires_grad=False)
-        layer.w2_weight_scale = torch.nn.Parameter(w2_scale, requires_grad=False)
+        # In place, as in the gated path, so a weight reload keeps working.
+        layer.aiter_mxfp4_scale_shapes = (
+            layer.w13_weight_scale.shape,
+            layer.w2_weight_scale.shape,
+        )
+        _write_in_place(layer.w13_weight_scale, w13_scale)
+        _write_in_place(layer.w2_weight_scale, w2_scale)
 
     def _apply_aiter(self, layer, dispatch_output) -> CombineInput:
         """MXFP4 MoE via the AITER runner.
