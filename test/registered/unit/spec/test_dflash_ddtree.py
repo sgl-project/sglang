@@ -152,6 +152,36 @@ class TestStaticDDTree(CustomTestCase):
                         self.assertLess(p_row, j)
                         self.assertEqual(sel_tuples[p_row], tup[:-1])
 
+    def test_masked_log_probs_only_exclude_paths_using_them(self):
+        tables = StaticDDTreeTables(budget=3, max_depth=3, top_b=2)
+        ids = torch.tensor([[[11, 21], [12, 22], [13, 23]]])
+        # The last rank at depth three is unused. Masking it must not
+        # invalidate the finite second branch at the root.
+        lp = torch.tensor([[[-0.6, -0.8], [-0.6, -0.8], [0.0, -torch.inf]]])
+        plan = tables.build_batch(torch.tensor([10]), ids, lp)
+        self.assertEqual(plan.draft_tokens.tolist(), [[10, 11, 21, 12]])
+
+        lp[0, 0, 1] = -torch.inf
+        plan = tables.build_batch(torch.tensor([10]), ids, lp)
+        self.assertEqual(plan.draft_tokens.tolist(), [[10, 11, 12, 13]])
+
+    def test_depth_cap_limits_acceptance_and_bonus(self):
+        tables = StaticDDTreeTables(budget=3, max_depth=3, top_b=1)
+        plan = tables.build_batch(
+            torch.tensor([10]), torch.tensor([[[11], [12], [13]]]), torch.zeros(1, 3, 1)
+        )
+        predictions = torch.tensor([[11, 12, 13, 14]])
+        for cap in (0, 1, 3):
+            with self.subTest(cap=cap):
+                res = verify_ddtree_greedy(plan, predictions, max_depth=cap)
+                self.assertEqual(
+                    res.accepted_tokens.tolist(), [list(range(10, 11 + cap))]
+                )
+                self.assertEqual(res.accept_lens.item(), cap + 1)
+                self.assertEqual(res.num_correct_drafts.item(), cap)
+                self.assertEqual(res.last_accepted_node.item(), cap)
+                self.assertEqual(res.bonus_tokens.item(), 11 + cap)
+
     def test_host_verify_tree_uncommitted_prefixes(self):
         tables = StaticDDTreeTables(budget=7, max_depth=7, top_b=3, device="cpu")
         anchors, topk_ids, topk_lp = _make_sorted_draft_inputs(4, 7, 3, seed=42)
@@ -346,6 +376,8 @@ class TestStaticDDTree(CustomTestCase):
             a_cpu, ids_cpu, lp_cpu = _make_sorted_draft_inputs(
                 bs, max_depth, top_b, seed=seed
             )
+            if seed == 22:
+                lp_cpu[:, -1, -1] = -torch.inf
             cpu_plan = cpu_tables.build_batch(a_cpu, ids_cpu, lp_cpu)
             pred_cpu = cpu_plan.draft_tokens.clone()
             # Force root->child matches on even requests.

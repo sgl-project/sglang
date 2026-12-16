@@ -266,7 +266,12 @@ class StaticDDTreeTables:
         """
         bs = int(anchor_tokens.shape[0])
         flat_lp = topk_log_probs.to(torch.float32).reshape(bs, -1)  # [B, D*K]
-        scores = flat_lp @ self.score_mat_t + self.tie_break.unsqueeze(0)  # [B, M]
+        # Avoid 0 * -inf on unused edges. Project the mask alongside the finite
+        # scores so only paths that actually use a masked edge get -inf.
+        masked = torch.isneginf(flat_lp)
+        values = torch.cat((flat_lp.masked_fill(masked, 0.0), masked.float()))
+        scores, blocked = (values @ self.score_mat_t).chunk(2)
+        scores = scores.masked_fill(blocked > 0, -torch.inf) + self.tie_break
 
         if remaining is not None:
             over = self.cand_depth_no_root.unsqueeze(0) > remaining.to(
@@ -387,6 +392,7 @@ def verify_ddtree_greedy(
 
     # A node is accepted iff every ancestor (including itself) has a matched edge.
     node_accepted = ((~plan.anc_mask) | edge_ok.unsqueeze(1)).all(dim=-1)
+    node_accepted = node_accepted & (plan.position_offsets <= depth_cap)
     accepted_depth = torch.where(node_accepted, plan.position_offsets, -1)
     last_accepted_node = accepted_depth.argmax(dim=-1)  # [B]
     num_correct_drafts = torch.gather(
