@@ -77,9 +77,9 @@ def test_pack_prefix_current_mixed_batch(prefix_lens, current_lens):
     ki = torch.tensor([0, *accumulate(prefix_lens)], device="cuda", dtype=torch.int32)
     total_prefix, total_current = sum(prefix_lens), sum(current_lens)
     total_len = total_prefix + total_current
-    ids = torch.tensor(
-        [3, 1, 0, 7, 6, 5, 4, 2], device="cuda", dtype=torch.int32
-    )[:total_prefix]
+    ids = torch.tensor([3, 1, 0, 7, 6, 5, 4, 2], device="cuda", dtype=torch.int32)[
+        :total_prefix
+    ]
     k = torch.randn((total_current, h, d), device="cuda", dtype=torch.bfloat16)
     v = torch.randn((total_current, h, d), device="cuda", dtype=torch.bfloat16)
     kb = torch.randn((total_prefix, h, d), device="cuda", dtype=torch.bfloat16)
@@ -120,4 +120,4 @@ def test_pack_prefix_current_zero_max_length():
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    raise SystemExit(pytest.main([__file__, "-v"]))
