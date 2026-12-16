@@ -17,14 +17,19 @@ import torch_mlu_ops
 from sglang.srt.layers.attention import mqa_logits_utils
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.test.ci.ci_register import register_mlu_ci
-from sglang.test.kernels.dsa_indexer_mlu import DSAIndexerMLUFixtureMixin
+from sglang.test.kernels.dsa_indexer_mlu import (
+    create_forward_batch,
+    create_indexer,
+    enter_mlu_indexer_scope,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=30, suite="extra-test-1-mlu")
 
 
-class TestDSAIndexerMLU(DSAIndexerMLUFixtureMixin, CustomTestCase):
+class TestDSAIndexerMLU(CustomTestCase):
     def test_selection_matches_reference(self):
+        enter_mlu_indexer_scope(self)
         for page_size in (1, 16, 32, 64, 128):
             for name, prefill, short, chunked in (
                 ("k_only_prefill", True, True, False),
@@ -43,8 +48,8 @@ class TestDSAIndexerMLU(DSAIndexerMLUFixtureMixin, CustomTestCase):
                         wraps=torch_mlu_ops.get_indexer_paged_mqa_logits_metadata,
                     ) as scheduling,
                 ):
-                    indexer = self._create_indexer()
-                    case = self._create_forward_batch(
+                    indexer = create_indexer()
+                    case = create_forward_batch(
                         prefill=prefill, short=short, page_size=page_size
                     )
                     self.assertEqual(scheduling.call_count, 0)

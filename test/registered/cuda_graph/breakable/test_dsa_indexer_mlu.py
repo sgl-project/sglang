@@ -24,16 +24,21 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     set_tc_piecewise_forward_context,
 )
 from sglang.test.ci.ci_register import register_mlu_ci
-from sglang.test.kernels.dsa_indexer_mlu import DSAIndexerMLUFixtureMixin
+from sglang.test.kernels.dsa_indexer_mlu import (
+    create_forward_batch,
+    create_indexer,
+    enter_mlu_indexer_scope,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=30, suite="extra-test-1-mlu")
 
 
-class TestDSAIndexerBCGMLU(DSAIndexerMLUFixtureMixin, CustomTestCase):
+class TestDSAIndexerBCGMLU(CustomTestCase):
     def test_prefill_eager_boundary_and_replay(self):
-        indexer = self._create_indexer()
-        case = self._create_forward_batch(prefill=True, short=False)
+        enter_mlu_indexer_scope(self)
+        indexer = create_indexer()
+        case = create_forward_batch(prefill=True)
         q, k, weights = (t.to("mlu") for t in (case.q, case.k, case.weights))
         positions = torch.arange(q.shape[0], device="mlu")
         output = torch.empty_like(case.expected, device="mlu")

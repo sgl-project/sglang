@@ -207,6 +207,9 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.runner import get_is_capture_mode
 
 if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.mlu.attention.dsa_backend import (
+        MLUDSAIndexerMetadata,
+    )
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
 
 
@@ -3317,7 +3320,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         x: torch.Tensor,
         q_lora: torch.Tensor,
         positions: torch.Tensor,
-        forward_batch,
+        forward_batch: ForwardBatch,
         layer_id: int,
         return_indices: bool = True,
     ) -> Optional[torch.Tensor]:
@@ -3352,20 +3355,42 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 )
             return None
 
-        is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
         metadata = get_attn_backend().get_indexer_metadata(
             layer_id=layer_id, forward_batch=forward_batch
         )
         if metadata is None:
             return None
-        mlu_metadata = metadata.attn_metadata
+        topk_result = self._forward_mlu_indexer(
+            x=x,
+            q_lora=q_lora,
+            positions=positions,
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            metadata=metadata,
+            return_indices=return_indices,
+        )
+        return _broadcast_indexer_topk_from_rank0(topk_result)
 
-        output_token_count = q_lora.shape[0]
-        if is_prefill:
-            active_token_count = mlu_metadata.query_len_sum
-        else:
-            active_token_count = output_token_count
+    def _forward_mlu_indexer(
+        self,
+        *,
+        x: torch.Tensor,
+        q_lora: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        layer_id: int,
+        metadata: MLUDSAIndexerMetadata,
+        return_indices: bool,
+        topk_result: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """Store index keys and select slots for eager execution and BCG replay.
 
+        BCG supplies a fixed output buffer. The caller handles padding and broadcast.
+        """
+        is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
+        active_token_count = (
+            metadata.attn_metadata.query_len_sum if is_prefill else q_lora.shape[0]
+        )
         positions = positions[:active_token_count].to(dtype=torch.int32).contiguous()
         x = x[:active_token_count]
         q_lora = q_lora[:active_token_count]
@@ -3375,8 +3400,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             .contiguous()
         )
         skip_logits = is_prefill and self._should_skip_logits_computation(forward_batch)
-        skip_query = not return_indices or skip_logits
-        if skip_query:
+        if not return_indices or skip_logits:
             key = self._get_k_bf16(x=x, positions=positions)
         else:
             query, key, _ = self._get_q_k_bf16(
@@ -3403,26 +3427,29 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 dtype=torch.float32,
                 device=q_lora.device,
             )
-            topk_result = metadata.topk_transform(
+            selected = metadata.topk_transform(
                 logits=dummy_logits, topk=self.index_topk
             )
-        else:
-            weights = self._project_and_scale_head_gates(x) * self.softmax_scale
-            weights = weights.contiguous()
-            if is_prefill:
-                topk_result = self._get_topk_ragged(
-                    forward_batch=forward_batch,
-                    layer_id=layer_id,
-                    q_fp8=query,
-                    weights=weights.unsqueeze(-1),
-                    metadata=metadata,
-                )
-            else:
-                topk_result = self._get_topk_paged(
-                    forward_batch=forward_batch,
-                    layer_id=layer_id,
-                    q_fp8=query,
-                    weights=weights.unsqueeze(-1),
-                    metadata=metadata,
-                )
-        return _broadcast_indexer_topk_from_rank0(topk_result)
+            if topk_result is None:
+                return selected
+            topk_result[:active_token_count].copy_(selected)
+            return topk_result
+
+        weights = self._project_and_scale_head_gates(x) * self.softmax_scale
+        weights = weights.contiguous().unsqueeze(-1)
+        if is_prefill:
+            return self._get_topk_ragged(
+                forward_batch=forward_batch,
+                layer_id=layer_id,
+                q_fp8=query,
+                weights=weights,
+                metadata=metadata,
+                topk_result=topk_result,
+            )
+        return self._get_topk_paged(
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            q_fp8=query,
+            weights=weights,
+            metadata=metadata,
+        )

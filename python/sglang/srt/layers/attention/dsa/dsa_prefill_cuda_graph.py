@@ -76,49 +76,18 @@ def pcg_dsa_indexer_prefill_split(
     metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
 
     if _is_mlu:
-        num_tokens = metadata.attn_metadata.query_len_sum
-        x = x[:num_tokens]
-        q_lora = q_lora[:num_tokens]
-        positions = positions[:num_tokens].to(dtype=torch.int32).contiguous()
-        skip_logits = indexer._should_skip_logits_computation(forward_batch)
-        if not return_indices or skip_logits:
-            key = indexer._get_k_bf16(x=x, positions=positions)
-        else:
-            query, key, _ = indexer._get_q_k_bf16(
-                q_lora=q_lora,
-                x=x,
-                positions=positions,
-                enable_dual_stream=False,
-                forward_batch=forward_batch,
-            )
-        indexer._store_index_k_cache(
+        indexer._forward_mlu_indexer(
+            x=x,
+            q_lora=q_lora,
+            positions=positions,
             forward_batch=forward_batch,
             layer_id=layer_id,
-            key=key,
-            out_cache_loc=forward_batch.out_cache_loc[:num_tokens]
-            .to(dtype=torch.int32)
-            .contiguous(),
+            metadata=metadata,
+            return_indices=return_indices,
+            topk_result=topk_result,
         )
-        if not return_indices:
-            return
-        if skip_logits:
-            dummy_logits = torch.zeros(
-                (num_tokens, indexer.index_topk), dtype=torch.float32, device=x.device
-            )
-            topk_result[:num_tokens].copy_(
-                metadata.topk_transform(logits=dummy_logits, topk=indexer.index_topk)
-            )
-        else:
-            weights = indexer._project_and_scale_head_gates(x) * indexer.softmax_scale
-            indexer._get_topk_ragged(
-                forward_batch=forward_batch,
-                layer_id=layer_id,
-                q_fp8=query,
-                weights=weights.contiguous().unsqueeze(-1),
-                metadata=metadata,
-                topk_result=topk_result,
-            )
-        topk_result[num_tokens:].fill_(-1)
+        if return_indices:
+            topk_result[metadata.attn_metadata.query_len_sum :].fill_(-1)
         return
 
     if _is_hip and not _is_gfx1250_supported:

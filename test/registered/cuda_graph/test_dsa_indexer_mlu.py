@@ -21,18 +21,21 @@ from sglang.srt.model_executor.forward_context import ForwardContext, forward_co
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_mlu_ci
-from sglang.test.kernels.dsa_indexer_mlu import DSAIndexerMLUFixtureMixin
+from sglang.test.kernels.dsa_indexer_mlu import (
+    create_forward_batch,
+    create_indexer,
+    enter_mlu_indexer_scope,
+)
 from sglang.test.test_utils import CustomTestCase
 
 register_mlu_ci(est_time=30, suite="extra-test-1-mlu")
 
 
-class TestDSAIndexerDecodeGraphMLU(DSAIndexerMLUFixtureMixin, CustomTestCase):
+class TestDSAIndexerDecodeGraphMLU(CustomTestCase):
     def test_decode_capture_and_replay(self):
-        indexer = self._create_indexer()
-        case = self._create_forward_batch(
-            prefill=False, short=False, lengths=[37440, 576, 37440]
-        )
+        enter_mlu_indexer_scope(self)
+        indexer = create_indexer()
+        case = create_forward_batch(prefill=False, lengths=[37440, 576, 37440])
         q, k, weights = (t.to("mlu") for t in (case.q, case.k, case.weights))
         positions = torch.arange(q.shape[0], device="mlu")
         capture_states = []
