@@ -709,7 +709,21 @@ def test_dcp_spec_metadata_keeps_global_prefix_and_local_total(
 
 
 @pytest.mark.parametrize("q_len", [1, 4])
-def test_dcp_spec_decode_forwards_cake_contract_and_base2_lse(monkeypatch, q_len):
+def test_dcp_spec_decode_forwards_cake_contract_and_base2_lse(
+    make_xqa_backend, monkeypatch, q_len
+):
+    monkeypatch.setattr(
+        trtllm_mha_backend,
+        "get_parallel",
+        lambda: SimpleNamespace(
+            attn_tp_size=1,
+            attn_dcp_size=4,
+            attn_dcp_rank=1,
+            dcp_group=SimpleNamespace(world_size=4),
+        ),
+    )
+    backend = make_xqa_backend(None, is_xqa=False)
+    backend.decode_seq_len_splits = 8
     kernel_calls = []
     merge_calls = []
 
@@ -734,20 +748,6 @@ def test_dcp_spec_decode_forwards_cake_contract_and_base2_lse(monkeypatch, q_len
         raising=False,
     )
     monkeypatch.setattr(trtllm_mha_backend, "cp_lse_ag_out_rs_mha", fake_merge)
-
-    backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
-    backend.dcp_size = 4
-    backend.dcp_rank = 1
-    backend.dcp_group = SimpleNamespace(world_size=4)
-    backend.dcp_max_context_len = 32768
-    backend.max_kv_len = 131072
-    backend._full_attn_kv_splits = 0
-    backend.workspace_buffer = torch.empty(1, dtype=torch.uint8)
-    backend.q_data_type = torch.bfloat16
-    backend._multi_ctas_kv_counter_buffer = torch.zeros(1, dtype=torch.int32)
-    backend.decode_seq_len_splits = 8
-    backend.dcp_cuda_graph_out_buffer = None
-    backend.dcp_cuda_graph_lse_buffer = None
 
     batch_size, num_heads, head_dim = 2, 16, 256
     query = torch.zeros(batch_size * q_len, num_heads, head_dim, dtype=torch.bfloat16)
@@ -786,21 +786,23 @@ def test_dcp_spec_q_gather_reuses_graph_stable_buffer():
             for rank in range(4):
                 output[rank * rows : (rank + 1) * rows].copy_(query + rank * 100)
 
-    backend = TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
-    backend.dcp_size = 4
-    backend.dcp_group = FakeGroup()
-    backend.num_q_heads = 2
-    backend.head_dim = 3
-    backend.dcp_cuda_graph_q_gather_buffer = torch.empty(6 * 4, 2, 3)
-    backend.dcp_cuda_graph_q_buffer = torch.empty(6, 8, 3)
+    backend = SimpleNamespace(
+        dcp_size=4,
+        dcp_group=FakeGroup(),
+        num_q_heads=2,
+        head_dim=3,
+        dcp_cuda_graph_q_gather_buffer=torch.empty(6 * 4, 2, 3),
+        dcp_cuda_graph_q_buffer=torch.empty(6, 8, 3),
+    )
+    gather = TRTLLMHAAttnBackend._all_gather_dcp_spec_q
 
     query = torch.arange(2 * 2 * 3, dtype=torch.float32).view(2, 2, 3)
-    stable_query = backend._all_gather_dcp_spec_q(query)
+    stable_query = gather(backend, query)
     expected = torch.cat([query + rank * 100 for rank in range(4)], dim=1)
     torch.testing.assert_close(stable_query, expected)
 
     stable_ptr = stable_query.data_ptr()
-    stable_query = backend._all_gather_dcp_spec_q(query + 1)
+    stable_query = gather(backend, query + 1)
     assert stable_query.data_ptr() == stable_ptr
     torch.testing.assert_close(
         stable_query,
