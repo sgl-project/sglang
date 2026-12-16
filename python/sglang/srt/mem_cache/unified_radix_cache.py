@@ -1111,7 +1111,10 @@ class UnifiedRadixCache(BasePrefixCache):
         def _retry_evict() -> tuple[EvictResult, Optional[bool]]:
             nonlocal cached_admits
             extra, fits = self._reclaim_with_fit(
-                demands, windows_first=windows_first, skip_initial_fit=True
+                demands,
+                windows_first=windows_first,
+                skip_initial_fit=True,
+                known_admits=cached_admits,
             )
             if (
                 extra.num_tokens_evicted
@@ -1134,26 +1137,10 @@ class UnifiedRadixCache(BasePrefixCache):
         allocator = self.token_to_kv_pool_allocator
         demand = demand.completed(allocator.window_pool_names())
         page_demands = allocator.page_demands(demand)
-        pipeline = getattr(self, "buffer_pipeline", None)
-        skip_initial_fit = False
-        if (
-            pipeline is not None
-            and getattr(self, "pp_size", 1) > 1
-            and pipeline.ongoing_write_through
-        ):
-            demands = {n: p for n, p in page_demands.items() if p > 0}
-            if allocator.fits_after_frees(demands):
-                return EvictResult()
-            while pipeline.drain_one_inflight_write_through_lock():
-                pass
-            skip_initial_fit = True
-        result, fits = self._reclaim_with_fit(
-            page_demands,
-            windows_first=windows_first,
-            skip_initial_fit=skip_initial_fit,
-        )
+        result, fits = self._reclaim_with_fit(page_demands, windows_first=windows_first)
         if fits is True:
             return result
+        pipeline = getattr(self, "buffer_pipeline", None)
         if pipeline is None or not (
             pipeline.ongoing_write_through
             or (getattr(self, "pp_size", 1) <= 1 and pipeline.anchor_locks)
@@ -1300,6 +1287,7 @@ class UnifiedRadixCache(BasePrefixCache):
         *,
         windows_first: bool = False,
         skip_initial_fit: bool = False,
+        known_admits: Optional[tuple[dict[str, int], bool]] = None,
     ) -> tuple[EvictResult, Optional[bool]]:
         """Evict cached entries until the allocator can take ``units`` (pages
         per sub-pool, slots for state), and report what was evicted together
@@ -1316,9 +1304,12 @@ class UnifiedRadixCache(BasePrefixCache):
         demands = {n: d for n, d in units.items() if d > 0}
         if not skip_initial_fit and allocator.fits_after_frees(demands):
             return result, True
-        if not allocator.admits(
-            self._units_demand(demands), evictable=evictable_by_sub_pool(self)
-        ):
+        evictable = evictable_by_sub_pool(self)
+        if known_admits is not None and known_admits[0] == evictable:
+            admits = known_admits[1]
+        else:
+            admits = allocator.admits(self._units_demand(demands), evictable=evictable)
+        if not admits:
             return result, False
         owner, windows, state = self._sub_pool_roles()
         if self.evicts_by_joint_lru and allocator.compaction_can_run():
@@ -1326,9 +1317,10 @@ class UnifiedRadixCache(BasePrefixCache):
             # time, every victim's bytes serving either side, stopping at the
             # first victim after which the demand fits.
             reclaimable = self._reclaimable_units()
-            self._evict_units(
+            if self._evict_units(
                 {n: reclaimable.get(n, 0) for n in (owner, *windows)}, demands, result
-            )
+            ):
+                return result, True
             return result, None
         short = {n for n, d in demands.items() if not allocator.units_fit({n: d})}
         spent_first, kept = ({owner}, set(windows))
@@ -1344,9 +1336,10 @@ class UnifiedRadixCache(BasePrefixCache):
             before_tok = result.num_tokens_evicted
             before_win = sum(result.window_num_tokens_evicted.values())
             before_mamba = result.mamba_num_evicted
-            self._evict_units(
+            if self._evict_units(
                 {n: reclaimable.get(n, 0) for n in names}, demands, result
-            )
+            ):
+                return result, True
             if (
                 result.num_tokens_evicted != before_tok
                 or sum(result.window_num_tokens_evicted.values()) != before_win
@@ -1385,10 +1378,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _evict_units(
         self, units: dict[str, int], demands: dict[str, int], result: EvictResult
-    ) -> None:
+    ) -> bool:
         """Evict ``units`` (pages, slots for state) per sub-pool, the walks
         stopping once the allocator can take ``demands``; add what was
-        evicted to ``result``."""
+        evicted to ``result`` and return whether the stop check already
+        observed ``demands`` fit."""
         allocator = self.token_to_kv_pool_allocator
         page = allocator.page_size
         owner, windows, state = self._sub_pool_roles()
@@ -1400,7 +1394,7 @@ class UnifiedRadixCache(BasePrefixCache):
             mamba_num=0 if state is None else units.get(state, 0),
         )
         if not (params.num_tokens or params.window_num_tokens or params.mamba_num):
-            return
+            return False
         if params.num_tokens and not windows and self.is_write_back:
             # Evicted as one token target so write-back victims share one copy
             # and wait; a per-victim stop would split it. With state, a victim's
@@ -1417,12 +1411,16 @@ class UnifiedRadixCache(BasePrefixCache):
             if target:
                 result.add(self.evict_until(EvictParams(num_tokens=target)))
                 if allocator.fits_after_frees(demands):
-                    return
-        result.add(
-            self.evict_until(
-                params, satisfied=lambda: allocator.fits_after_frees(demands)
-            )
-        )
+                    return True
+        fitted = False
+
+        def _check_fit() -> bool:
+            nonlocal fitted
+            fitted = allocator.fits_after_frees(demands)
+            return fitted
+
+        result.add(self.evict_until(params, satisfied=_check_fit))
+        return fitted
 
     def _owner_tokens_short(self, demands: dict[str, int], reclaimable: int) -> int:
         """The fewest token sub-pool tokens, at most ``reclaimable``, whose

@@ -311,9 +311,6 @@ class StaticKVStorage:
         page_size = allocator.page_size
         shard_size = page_interleave_shard_size(allocator)
         is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
-        is_c128_or_hisparse = hasattr(allocator, "c128_attn_allocator") or hasattr(
-            allocator, "hisparse_attn_allocator"
-        )
         num_new_pages: Optional[int] = None
         if (
             tree_cache is not None
@@ -321,9 +318,11 @@ class StaticKVStorage:
             and page_size > 1
             and shard_size == 1
             and window_tails is None
-            and not is_c128_or_hisparse
             and prefix_lens_cpu is not None
             and seq_lens_cpu is not None
+            and not is_dsv4
+            and (rows is not None or not hasattr(allocator, "c128_attn_allocator"))
+            and not hasattr(allocator, "hisparse_attn_allocator")
         ):
             # Exact paged extend demand prevents over-requesting tokens (e.g.
             # EAGLE verify or aligned chunked prefill) that would trigger
@@ -423,16 +422,15 @@ class StaticKVStorage:
         # DSV4-NPU allocator also needs req_pool_indices for C128 KV allocation and
         # returns a DSV4OutCacheLoc bundle; hasattr-gated so others stay unchanged.
         is_dsv4 = rows is not None and hasattr(allocator, "c128_attn_allocator")
-        is_c128_or_hisparse = hasattr(allocator, "c128_attn_allocator") or hasattr(
-            allocator, "hisparse_attn_allocator"
-        )
         num_new_pages: Optional[int] = None
         if (
             tree_cache is not None
             and getattr(tree_cache, "buffer_pipeline", None) is not None
             and page_size > 1
-            and not is_c128_or_hisparse
             and seq_lens_cpu is not None
+            and not is_dsv4
+            and (rows is not None or not hasattr(allocator, "c128_attn_allocator"))
+            and not hasattr(allocator, "hisparse_attn_allocator")
         ):
             # Paged decode allocates a page only when a sequence crosses a page
             # boundary. Exact page demand prevents over-requesting tokens that

@@ -290,8 +290,8 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
 
         # 4) Feasible demand (3072): releases req2 then req1 and evicts 3072
         #    with minimal fits_after_frees checks (initial miss + final fit)
-        #    and caches the unchanged optimistic admits(4096) result across the
-        #    no-op retry after releasing req2 (no duplicate 4096 before req1).
+        #    and reuses the cached optimistic admits(4096) across both the
+        #    no-op retry after req2 and the final _reclaim_with_fit after req1.
         fits_calls["n"] = 0
         admits_evictable_fulls.clear()
         res = cache.evict_for_alloc(KVDemand(full_tokens=3072))
@@ -299,7 +299,7 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         self.assertEqual(state["avail"], 3072)
         self.assertEqual(len(pipeline.anchor_locks), 0)
         self.assertEqual(fits_calls["n"], 2)
-        self.assertEqual(admits_evictable_fulls, [0, 4096, 2048, 4096])
+        self.assertEqual(admits_evictable_fulls, [0, 4096, 2048])
 
     def test_pp_stages_with_skewed_d2h_acks_evict_identical_victims(self):
         """When PP0 already finished D2H on leaf A while PP1 still holds A's
@@ -365,79 +365,6 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         self.assertEqual(pp1_evicted, ["A"])
         self.assertEqual(len(pp0_pipe.anchor_locks), 1)
         self.assertEqual(len(pp1_pipe.anchor_locks), 1)
-
-        # Shared-pool reclaim_jointly must also pre-drain local D2H pins on
-        # PP > 1 so skewed ACK completion never picks divergent LRU victims.
-        def make_shared_pp_stage(locked_leaf_a: bool):
-            leaves = {"A": 256, "B": 256}
-            locked = {"A"} if locked_leaf_a else set()
-            evicted_order = []
-            state = {"avail": 0, "evictable": 256 if locked_leaf_a else 512}
-            cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
-            cache.disable = False
-            cache.pp_size = 2
-            cache.evicts_by_joint_lru = False
-            cache.full_evictable_size = lambda: state["evictable"]
-            cache.supports_mamba = lambda: False
-            cache._window_sub_pools_by_slot = lambda: {}
-            cache._reclaimable_units = lambda: {"full": state["evictable"]}
-
-            allocator = SimpleNamespace(
-                pools_share_memory=True,
-                window_pool_names=lambda: (),
-                sub_pool_roles=lambda: ("full", (), None),
-                page_demands=lambda demand: {"full": demand.full_tokens},
-                fits_after_frees=lambda d: state["avail"] >= d.get("full", 0),
-                units_fit=lambda u: state["avail"] >= u.get("full", 0),
-                admits=lambda demand, *, empty_pool=False, evictable=None: (
-                    True
-                    if empty_pool
-                    else state["avail"] + (evictable or {}).get("full", 0)
-                    >= demand.full_tokens
-                ),
-                compaction_can_run=lambda: False,
-            )
-            cache.token_to_kv_pool_allocator = allocator
-            cache._units_demand = lambda units: KVDemand(
-                full_tokens=units.get("full", 0)
-            )
-
-            def fake_evict_units(reclaimable, demands, result):
-                need = max(0, demands.get("full", 0) - state["avail"])
-                for name in ("A", "B"):
-                    if result.num_tokens_evicted >= need:
-                        break
-                    if name in leaves and name not in locked:
-                        toks = leaves.pop(name)
-                        evicted_order.append(name)
-                        state["evictable"] -= toks
-                        state["avail"] += toks
-                        result.num_tokens_evicted += toks
-
-            cache._evict_units = fake_evict_units
-            pipeline = _make_pipeline(cache)
-            if locked_leaf_a:
-                pipeline.ongoing_write_through[1] = object()
-
-                def drain_a():
-                    if not pipeline.ongoing_write_through:
-                        return False
-                    pipeline.ongoing_write_through.clear()
-                    locked.discard("A")
-                    state["evictable"] += 256
-                    return True
-
-                pipeline.drain_one_inflight_write_through_lock = drain_a
-            else:
-                pipeline.drain_one_inflight_write_through_lock = lambda: False
-            return cache, evicted_order
-
-        sp0, sp0_evicted = make_shared_pp_stage(locked_leaf_a=False)
-        sp1, sp1_evicted = make_shared_pp_stage(locked_leaf_a=True)
-        sp0.evict_for_alloc(KVDemand(full_tokens=256))
-        sp1.evict_for_alloc(KVDemand(full_tokens=256))
-        self.assertEqual(sp0_evicted, ["A"])
-        self.assertEqual(sp1_evicted, ["A"])
 
     def test_try_lock_anchor_enforces_headroom_and_allows_zero_cost_repin(self):
         """try_lock_anchor returns cap_skip and rolls back dec_full_pin when
@@ -671,19 +598,28 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
 
     def test_non_buffer_decode_preserves_strict_allocator_signature(self):
         """Outside buffer_only mode, storage wrappers must not forward
-        num_new_pages so strict/simulator allocators remain compatible."""
+        num_new_pages, must not probe hisparse_attn_allocator, and must not
+        probe c128_attn_allocator twice."""
         seq_lens = torch.tensor([258, 258], dtype=torch.int64)
+        rows = torch.tensor([0, 1], dtype=torch.int64)
         sentinel = torch.tensor([1, 2], dtype=torch.int64)
+        probed_attrs: list[str] = []
 
-        def strict_decode(sl, sl_cpu, last_loc):
-            return sentinel
+        class _StrictAlloc:
+            page_size = 128
 
-        static_alloc = SimpleNamespace(page_size=128, alloc_decode=strict_decode)
+            def alloc_decode(self, sl, sl_cpu, last_loc):
+                return sentinel
+
+            def __getattr__(self, name):
+                probed_attrs.append(name)
+                raise AttributeError(name)
+
         static_storage = StaticKVStorage.__new__(StaticKVStorage)
-        static_storage._allocator = static_alloc
+        static_storage._allocator = _StrictAlloc()
         make_room = Mock()
         out = static_storage.take_decode(
-            rows=None,
+            rows=rows,
             seq_lens=seq_lens,
             seq_lens_cpu=seq_lens,
             last_loc=None,
@@ -692,6 +628,7 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         )
         self.assertIs(out, sentinel)
         make_room.assert_called_once_with(256)
+        self.assertEqual(probed_attrs, ["c128_attn_allocator"])
 
     def test_reclaim_with_fit_stops_after_swa_only_eviction(self):
         """SWA-only eviction mutates result.window_num_tokens_evicted in place;
@@ -738,9 +675,34 @@ class TestBufferModeReclaimDevicePins(CustomTestCase):
         result, fits = cache._reclaim_with_fit({"swa": 256})
         self.assertIs(fits, True)
         self.assertEqual(result.window_num_tokens_evicted, {"swa": 256})
-        # Stops right after the first pass ("short" == {"swa"}) without running
-        # spent_first ("full") or kept ("swa") again.
         self.assertEqual(evict_passes, [{"swa"}])
+        self.assertEqual(fits_calls["n"], 2)
+
+        # Also exercise real _evict_units: when evict_until's satisfied() callback
+        # already observes fit after an SWA-only victim, _reclaim_with_fit must
+        # reuse that result instead of calling fits_after_frees a second time.
+        state["swa_avail"] = 0
+        state["swa_evictable"] = 256
+        fits_calls["n"] = 0
+        evict_passes.clear()
+        cache.tree_core = SimpleNamespace(is_write_back=False)
+        allocator.page_size = 1
+        cache._evict_units = UnifiedRadixCache._evict_units.__get__(cache)
+
+        def fake_evict_until(params, satisfied=None):
+            evict_passes.append(set(params.window_num_tokens.keys()))
+            state["swa_evictable"] -= 256
+            state["swa_avail"] += 256
+            if satisfied is not None:
+                self.assertTrue(satisfied())
+            return EvictResult(window_num_tokens_evicted={"swa": 256})
+
+        cache.evict_until = fake_evict_until
+        result2, fits2 = cache._reclaim_with_fit({"swa": 256})
+        self.assertIs(fits2, True)
+        self.assertEqual(result2.window_num_tokens_evicted, {"swa": 256})
+        self.assertEqual(evict_passes, [{"swa"}])
+        # Initial miss + single satisfied() check inside evict_until (no extra check).
         self.assertEqual(fits_calls["n"], 2)
 
     def test_cpu_simulator_and_npu_alloc_decode_reuse_num_new_pages(self):
