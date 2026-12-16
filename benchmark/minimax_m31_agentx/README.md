@@ -96,6 +96,36 @@ Start the one-session server in this shell. At 8 and 16 verify rows the plugin c
 
 The GPU test checks the packed query against an explicit cast and replays a captured graph. This verifies the conversion only. Page selection can change when using the FP8 scores. Repeat retrieval and accuracy checks with real draft acceptance before evaluating speed.
 
+## Measure scheduling under bursty load
+
+The 96-session test can admit a burst of short prompts alongside a very long cache miss. Inspect time to first token for later arrivals and the longest gap between messages for requests already streaming. A single average across both groups can hide a long pause.
+
+For a high-concurrency comparison, add the following to the environment **before** launching the 96-session server. Keep the optional monokernel and FP8 page scoring disabled for this test. The last setting changes the handling of requests without a tool schema, as described below. Use it only with clients that want literal text in that case.
+
+```bash
+export TORCH_BLAS_PREFER_HIPBLASLT=0
+export SGLANG_ROCM_VERIFY_SPLIT_SOFTMAX=1
+export SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS=1
+export SGLANG_MINIMAX_M3_INDEXER_CP=1
+```
+
+Test the scheduling flags independently and together, restarting the server between arms.
+
+| Server options in addition to the base launch | Effect |
+|---|---|
+| None | First come, first served |
+| `--prefill-decode-interval 1` | Allow a decode round between prefill batches when requests are decoding |
+| `--schedule-policy shortest-prefill-first` | Reserve space for smaller pending prefills as a long prompt resumes |
+| Both | Test the effect on queueing and stream gaps together |
+
+The [burst client](schedule_burst.py) uses SGLang's native streaming endpoint on a dedicated local test server. It sends 48 prompts of 2,048 tokens, one of 589,824 tokens 330 ms later, then 12 more short prompts at 2 seconds. Each generates 128 tokens. The prompts use seeded token IDs and bypass tokenization. Use the speed settings below for performance tests. The probe does not check answer quality.
+
+```bash
+python benchmark/minimax_m31_agentx/schedule_burst.py --port 30000 --trials 3 --flush-cache
+```
+
+`--flush-cache` clears the server cache before each trial. Without this flag the client varies the seed between trials. Discard warmup trial zero. Compare the per-group p90 first-token time, p90 maximum inter-message gap and p90 elapsed time in seconds. The long group contains one observation per trial. Check for delayed long prompts and validate the chosen policy separately with AgentX.
+
 ## Stream text when no tools are declared
 
 MiniMax M3 normally parses tool calls even when a request declares no tools. For a text-only client, set `SGLANG_MINIMAX_M3_TEXT_WITHOUT_TOOLS=1` before starting the server. This sends tool markup as literal content on those requests. In particular, an unclosed call can no longer hold back the rest of the stream. A request with tools at the top level or in a supported message still uses its configured tool policy. Reasoning parsing is independent. Leave the option unset when the client expects calls without a schema.
