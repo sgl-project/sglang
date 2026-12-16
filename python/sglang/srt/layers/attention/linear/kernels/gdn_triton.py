@@ -26,6 +26,7 @@ if is_npu():
     from sgl_kernel_npu.operators.attention.gdn import (
         fused_gdn_decode as fused_sigmoid_gating_delta_rule_update,
     )
+    from sglang.srt.hardware_backend.npu.attention import gdn_kernel_bridge
 
     chunk_gated_delta_rule = chunk_gated_delta_rule_npu
 elif is_cpu():
@@ -234,20 +235,17 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 raise NotImplementedError(
                     "GDN multi-item scoring is not supported by the NPU chunk kernel"
                 )
-            # sgl-kernel-npu's chunk kernel follows the upstream FLA state
-            # layout [N, H, K, V], while the GDN pool and the decode kernel
-            # use [N, H, V, K].
-            recurrent_state = ssm_states.transpose(-1, -2)[cache_indices].contiguous()
+            # The vendor chunk kernel keeps the upstream FLA state layout
+            # [N, H, K, V] and wants [B, T, H] gating; the Ascend bridge
+            # converts both against the [N, H, V, K] pool.
+            recurrent_state = gdn_kernel_bridge.chunk_state_from_pool(
+                ssm_states, cache_indices
+            )
             recurrent_state_indices_args = {}
             # The external NPU kernel does not expose the optional write-back
             # control. Its existing behavior is equivalent to True.
             inplace_update_args = {}
-            # sgl-kernel-npu's chunk kernel requires [B, T, H] gating tensors;
-            # with packed prefill B == 1, while GDN computes them token-major.
-            if beta is not None and beta.ndim == 2:
-                beta = beta.unsqueeze(0)
-            if g is not None and g.ndim == 2:
-                g = g.unsqueeze(0)
+            g, beta = gdn_kernel_bridge.chunk_gating_to_kernel(g, beta)
 
         result = chunk_gated_delta_rule(
             q=q,
@@ -266,15 +264,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
             **output_args,
         )
         if is_npu():
-            # The chunk kernel returns its final state (and the per-chunk
-            # checkpoints) in [N, H, K, V]; both are written back to the
-            # [N, H, V, K] pool, so transpose on the way out.
-            core_attn_out, final_state, h = result
-            if final_state is not None:
-                final_state = final_state.transpose(-1, -2)
-            if h is not None:
-                h = h.transpose(-1, -2).contiguous()
-            return core_attn_out, final_state, h
+            return gdn_kernel_bridge.chunk_result_to_pool(result)
         return result
 
     def target_verify(
