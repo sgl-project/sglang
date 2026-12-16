@@ -131,28 +131,6 @@ class TestDSpineModel(unittest.TestCase):
                 anchor_token_ids=torch.zeros(1, dtype=torch.long),
             )
 
-    def test_refinement_reload_keeps_graph_buffer_addresses(self):
-        model = draft()
-        names = (
-            "pred_gate_f32",
-            "prev_f32",
-            "write_f32",
-            "norm_f32",
-            "normed_write_f32",
-            "write_gram_f32",
-            "sender_weight_f32",
-        )
-        pointers = {name: getattr(model, name).data_ptr() for name in names}
-        previous = model.write_gram_f32.clone()
-        previous_normed = model.normed_write_f32.clone()
-        model.selected_prefix_bridge.feature_write_weights.data.add_(0.1)
-        model.post_load_weights()
-        self.assertFalse(torch.equal(previous, model.write_gram_f32))
-        self.assertFalse(torch.equal(previous_normed, model.normed_write_f32))
-        self.assertEqual(
-            pointers, {name: getattr(model, name).data_ptr() for name in names}
-        )
-
     def test_shared_sampler_reports_the_realized_conditional_proposal(self):
         model = draft()
         torch.manual_seed(19)
@@ -221,14 +199,34 @@ class TestDSpineModel(unittest.TestCase):
             for name, tensor in model.state_dict().items()
             if not name.startswith("lm_head.")
         ]
-        previous = model.sender_weight_f32.clone()
+        names = (
+            "pred_gate_f32",
+            "prev_f32",
+            "write_f32",
+            "norm_f32",
+            "normed_write_f32",
+            "write_gram_f32",
+            "sender_weight_f32",
+        )
+        pointers = {name: getattr(model, name).data_ptr() for name in names}
+        previous_gram = model.write_gram_f32.clone()
+        previous_normed = model.normed_write_f32.clone()
+        previous_sender = model.sender_weight_f32.clone()
         for name, tensor in weights:
-            if name == "selected_prefix_bridge.prev.weight":
+            if name in (
+                "selected_prefix_bridge.prev.weight",
+                "selected_prefix_bridge.feature_write_weights",
+            ):
                 tensor.add_(0.1)
         head = model.lm_head.weight.clone()
         model.load_weights(weights)
         self.assertTrue(model._refinement_ready)
-        self.assertFalse(torch.equal(previous, model.sender_weight_f32))
+        self.assertFalse(torch.equal(previous_gram, model.write_gram_f32))
+        self.assertFalse(torch.equal(previous_normed, model.normed_write_f32))
+        self.assertEqual(
+            pointers, {name: getattr(model, name).data_ptr() for name in names}
+        )
+        self.assertFalse(torch.equal(previous_sender, model.sender_weight_f32))
         torch.testing.assert_close(model.lm_head.weight, head, atol=0, rtol=0)
         bridge = model.selected_prefix_bridge
         torch.testing.assert_close(
