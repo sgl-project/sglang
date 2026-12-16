@@ -1913,11 +1913,9 @@ class LogitsProcessor(nn.Module):
             elif _aiter_lm_head_ok(hidden_states, lm_head.weight):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
-                lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
-                    logits = torch.matmul(lhs, lm_head.weight.T, out=out)
-                else:
-                    logits = torch.matmul(lhs, lm_head.weight.T)
+                logits = self.lm_head_matmul(
+                    hidden_states=hidden_states, weight=lm_head.weight, out=out
+                )
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models
@@ -1940,7 +1938,7 @@ class LogitsProcessor(nn.Module):
         out_dtype: Optional[torch.dtype] = None,
         out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        """The plain (unquantized, no LoRA) LM head GEMM for a subclass's ``_compute_lm_head``: ``hidden_states``
+        """The plain (unquantized, no LoRA) LM head GEMM of ``_compute_lm_head`` and its overrides: ``hidden_states``
         [tokens, hidden] in the weight's dtype times ``weight.T`` [hidden, vocab]. ``out_dtype`` None keeps the
         weight's dtype and fills ``out`` only when it has that dtype; a given ``out_dtype`` is the GEMM's output
         dtype and ``out`` must match it."""

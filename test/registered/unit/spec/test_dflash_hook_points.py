@@ -418,6 +418,28 @@ def test_lm_head_matmul_matches_the_stock_head_gemm():
     assert result.data_ptr() != other.data_ptr()
 
 
+def test_the_stock_lm_head_runs_its_plain_gemm_through_lm_head_matmul():
+    hidden = torch.randn(3, 8)
+    weight = torch.randn(5, 8, dtype=torch.bfloat16)
+    calls = []
+
+    def lm_head_matmul(**kwargs):
+        calls.append(kwargs)
+        return LogitsProcessor.lm_head_matmul(None, **kwargs)
+
+    processor = SimpleNamespace(
+        use_fp32_lm_head=False,
+        use_fp32_lm_head_output=False,
+        rl_on_policy_target=None,
+        lm_head_matmul=lm_head_matmul,
+    )
+    logits = LogitsProcessor._compute_lm_head(
+        processor, hidden, SimpleNamespace(weight=weight)
+    )
+    assert len(calls) == 1 and calls[0]["weight"] is weight
+    torch.testing.assert_close(logits, torch.matmul(hidden.to(weight.dtype), weight.T))
+
+
 def test_lm_head_matmul_with_an_output_dtype_is_the_mm(monkeypatch):
     seen = {}
 
@@ -882,6 +904,18 @@ def test_rmsnorm_forwards_the_pdl_trigger_to_its_jit_kernels(
     norm.forward_cuda(x, residual, pdl_trigger_at_start=True)
     norm.forward_cuda(x, residual)
     assert [kwargs["pdl_trigger_at_start"] for kwargs in seen] == [True, False]
+
+
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_a_native_rmsnorm_takes_and_ignores_the_pdl_trigger(with_residual):
+    from sglang.srt.layers import layernorm
+
+    norm = layernorm.RMSNorm(8, force_native=True)
+    x = torch.randn(2, 8)
+    residual = torch.randn(2, 8) if with_residual else None
+    stock = norm(x, residual)
+    triggered = norm(x, residual, pdl_trigger_at_start=True)
+    torch.testing.assert_close(triggered, stock)
 
 
 def test_mlp_gate_up_act_is_the_first_half_of_the_mlp():
