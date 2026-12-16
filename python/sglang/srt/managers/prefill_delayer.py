@@ -231,10 +231,11 @@ class PrefillDelayer:
 
         # Fields packed per rank into the all-gather tensor: prefillable,
         # token_watermark_force_allow, running_batch, max_prefill_bs,
-        # waiting_queue_len, queue_timeout_expired. The gather spans the TP
-        # group, whose ranks are laid out DP-major over attn_cp_size * attn_tp_size.
+        # waiting_queue_len, queue_timeout_expired, chunked_force_allow.
+        # The gather spans the TP group, whose ranks are laid out DP-major
+        # over attn_cp_size * attn_tp_size.
         self._global_info_buffer = torch.empty(
-            (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 6),
+            (dp_size_dim, parallel.attn_cp_size * parallel.attn_tp_size, 7),
             dtype=torch.int64,
             device=self._gather_device,
         )
@@ -281,6 +282,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        is_chunked_continuation: bool = False,
     ) -> _NegotiateOutput:
         out = self._negotiate_should_allow_prefill_pure(
             prev_state=self._curr_state,
@@ -290,6 +292,7 @@ class PrefillDelayer:
             max_prefill_bs=max_prefill_bs,
             max_running_requests=max_running_requests,
             waiting_queue_len=waiting_queue_len,
+            is_chunked_continuation=is_chunked_continuation,
         )
         self._curr_state = out.next_state
         return out
@@ -304,6 +307,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        is_chunked_continuation: bool = False,
     ) -> _NegotiateOutput:
         # Compute local states
         local_token_watermark_force_allow = (
@@ -311,6 +315,7 @@ class PrefillDelayer:
             and ((x := self._token_usage_low_watermark) is not None)
             and (token_usage < x)
         )
+        local_chunked_force_allow = local_prefillable and is_chunked_continuation
 
         # Gather global states
         tp0_info = self._gather_info(
@@ -325,6 +330,7 @@ class PrefillDelayer:
                 and (time.perf_counter() - prev_state.start_time) * 1000.0
                 >= self._max_delay_ms
             ),
+            local_chunked_force_allow=local_chunked_force_allow,
         )
         global_prefillable = tp0_info[:, 0]
         global_token_watermark_force_allow = tp0_info[:, 1]
@@ -462,16 +468,7 @@ class PrefillDelayer:
                 )
 
             prev_delayed_count = prev_state.delayed_count if prev_state else 0
-            if prev_delayed_count < self._max_delay_passes - 1:
-                next_state = prev_state or _State()
-                next_state = next_state.bump_delayed_count()
-                return _NegotiateOutput(
-                    next_state=next_state,
-                    output_allow=False,
-                    output_reason="delay",
-                    **debug_info,
-                )
-            else:
+            if prev_delayed_count >= self._max_delay_passes - 1:
                 return _NegotiateOutput(
                     next_state=None,
                     output_allow=True,
@@ -479,6 +476,24 @@ class PrefillDelayer:
                     **debug_info,
                     **wait_info,
                 )
+            # A continuing chunk executes EXTEND unconditionally;
+            # release prefillable peers so they piggyback on this pass.
+            if tp0_info[:, 6].max().item() > 0:
+                return _NegotiateOutput(
+                    next_state=None,
+                    output_allow=True,
+                    output_reason="chunked_continuation",
+                    **debug_info,
+                    **wait_info,
+                )
+            next_state = prev_state or _State()
+            next_state = next_state.bump_delayed_count()
+            return _NegotiateOutput(
+                next_state=next_state,
+                output_allow=False,
+                output_reason="delay",
+                **debug_info,
+            )
         else:
             raise NotImplementedError
 
@@ -490,6 +505,7 @@ class PrefillDelayer:
         max_prefill_bs: int = 0,
         waiting_queue_len: int = 0,
         queue_timeout_expired: bool = False,
+        local_chunked_force_allow: bool = False,
     ):
         local_info = torch.tensor(
             [
@@ -499,6 +515,7 @@ class PrefillDelayer:
                 max_prefill_bs,
                 waiting_queue_len,
                 int(queue_timeout_expired),
+                int(local_chunked_force_allow),
             ],
             device=self._gather_device,
             dtype=torch.int64,
@@ -645,6 +662,7 @@ class PrefillDelayerSinglePassExecutor:
         max_prefill_bs: int = 0,
         max_running_requests: int = 0,
         waiting_queue_len: int = 0,
+        is_chunked_continuation: bool = False,
     ) -> bool:
         if local_prefillable:
             self._attempted_prefill_bs = max(
@@ -666,6 +684,7 @@ class PrefillDelayerSinglePassExecutor:
                 max_prefill_bs=max_prefill_bs,
                 max_running_requests=max_running_requests,
                 waiting_queue_len=waiting_queue_len,
+                is_chunked_continuation=is_chunked_continuation,
             )
         return self._result.output_allow
 
@@ -697,6 +716,7 @@ def _record_single_pass_result(
                 "wait_success",
                 "no_wait",
                 "delay",
+                "chunked_continuation",
                 *COALESCE_REASONS,
             }
 
