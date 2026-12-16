@@ -900,6 +900,31 @@ def _device_type(batch: ScheduleBatch) -> str:
     return torch.device(batch.device).type
 
 
+def _assign_req_to_token_pool_torch(
+    req_pool_indices: torch.Tensor,
+    req_to_token: torch.Tensor,
+    start_offset: torch.Tensor,
+    end_offset: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    batch_size: int,
+):
+    starts = start_offset.reshape(-1)[:batch_size].long()
+    rows = req_pool_indices.reshape(-1)[:batch_size].long()
+    lengths = end_offset.reshape(-1)[:batch_size].long() - starts
+    if (lengths < 0).any():
+        raise ValueError("Host KV index update has an end offset before its start.")
+    total = int(lengths.sum())
+    if total != out_cache_loc.numel():
+        raise ValueError("Host KV index update does not match the allocated slots.")
+
+    # Each request writes its slice of out_cache_loc to table[row, start:end].
+    slot_offsets = lengths.cumsum(0) - lengths
+    columns = (starts - slot_offsets).repeat_interleave(lengths, output_size=total)
+    columns += torch.arange(total, device=req_to_token.device)
+    rows = rows.repeat_interleave(lengths, output_size=total)
+    req_to_token[rows, columns] = out_cache_loc.reshape(-1).to(req_to_token.dtype)
+
+
 def assign_req_to_token_pool_func(
     req_pool_indices: torch.Tensor,
     req_to_token: torch.Tensor,
@@ -920,17 +945,13 @@ def assign_req_to_token_pool_func(
         return
     if req_to_token.device.type == "cpu":
         # External platforms may keep the request table and its indices on the host.
-        starts = start_offset.reshape(-1)[:batch_size].long()
-        rows = req_pool_indices.reshape(-1)[:batch_size].long()
-        lengths = (end_offset.reshape(-1)[:batch_size].long() - starts).clamp_min(0)
-        total = int(lengths.sum())
-        if total != out_cache_loc.numel():
-            raise ValueError("Host KV index update does not match the allocated slots.")
-        first = lengths.cumsum(0) - lengths
-        columns = (starts - first).repeat_interleave(lengths, output_size=total)
-        columns += torch.arange(total)
-        req_to_token[rows.repeat_interleave(lengths, output_size=total), columns] = (
-            out_cache_loc.reshape(-1).to(req_to_token.dtype)
+        _assign_req_to_token_pool_torch(
+            req_pool_indices,
+            req_to_token,
+            start_offset,
+            end_offset,
+            out_cache_loc,
+            batch_size,
         )
         return
     assign_req_to_token_pool[(batch_size,)](
