@@ -77,6 +77,7 @@ sha2 = "0.10"
 # pyo3 bindings so it links as a plain rlib; renamed so `use sglang_mm::…` reads
 # naturally while the crate keeps its own artifact name in the shared target/.
 sglang_mm = { package = "sglang-mm", path = "../sglang-mm", default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tonic = { workspace = true }
 tower = { workspace = true }
 tokio-stream = { workspace = true }
@@ -93,5 +94,8 @@ sha2 = { version = "0.10", features = ["asm"] }
 [dev-dependencies]
 # An HTTP/2 client that can reset its streams, for the h2c listener's tests.
 h2 = "0.4"
+# Generate short-lived certificates and keys for the HTTPS socket tests.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+tempfile = "3"
 # Paused virtual time for deadline tests.
 tokio = { workspace = true, features = ["test-util"] }

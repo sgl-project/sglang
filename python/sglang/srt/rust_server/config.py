@@ -165,6 +165,8 @@ def _build_server_args(
             if get_serving().enable_http2
             else None
         ),
+        ssl_certfile=get_serving().ssl_certfile,
+        ssl_keyfile=get_serving().ssl_keyfile,
         grpc_port=get_serving().grpc_port,
         grpc_response_timeout_secs=get_serving().grpc_response_timeout_secs,
         api_key=get_serving().api_key,
