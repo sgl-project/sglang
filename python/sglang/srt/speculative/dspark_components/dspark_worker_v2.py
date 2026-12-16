@@ -585,7 +585,8 @@ class DSparkWorkerV2(BaseSpecWorker):
             simulate_acc_len=self._simulate_acc_len,
         )
 
-        if self._is_pd_prefill and not self._draft_is_moe:
+        # a dual-shape engine becomes a decode engine later: its dense draft keeps the modules decoding needs
+        if self._is_pd_prefill and not self._draft_is_moe and not role_shape.enabled():
             with draft_model_scope():
                 self.draft_model.prune_to_ctx_kv_injection()
         self._publish_draft_weight_update_restriction()
