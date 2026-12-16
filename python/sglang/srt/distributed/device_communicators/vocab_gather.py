@@ -121,6 +121,7 @@ class NVLinkVocabGather(VocabGather):
         cols_rows: int = 0,
         cols_graph_alias: bool = False,
         cols_into_only: bool = False,
+        cols_first: bool = False,
     ) -> None:
         self._lease = lease
         self.world_size = int(group.world_size)
@@ -136,6 +137,9 @@ class NVLinkVocabGather(VocabGather):
         # SGLANG_OPT_ERGO_DRAFT_VOCAB_GATHER_COLS: ``cols_out`` is a caller's
         # buffer, filled only by gather_cols_into; plain calls never touch it.
         self.cols_into_only = cols_into_only
+        # SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_FIRST: a multi-row slice that fits
+        # ``cols_out`` takes the column gather even when it also fits a push slot.
+        self.cols_first = cols_first
         if cols_rows > 0:
             if (local_width * torch.finfo(dtype).bits // 8) % _COLS_CHUNK_BYTES:
                 logger.warning(
@@ -228,6 +232,10 @@ class NVLinkVocabGather(VocabGather):
 
     def __call__(self, local: torch.Tensor) -> torch.Tensor:
         rows = local.shape[0]
+        # The push path returns rank-stacked rows that need a transposing copy past
+        # one row; the column gather writes the final layout (same values).
+        if self.cols_first and rows > 1 and self.cols_fits(local):
+            return self._cols(local)
         if local.nbytes <= self.slot_bytes:
             return self._push(local)
         if self.cols_fits(local):
@@ -435,6 +443,7 @@ def make_vocab_gather(
     cols_rows: int = 0,
     cols_graph_alias: bool = False,
     cols_into_only: bool = False,
+    cols_first: bool = False,
 ) -> VocabGather:
     """The gather for ``group``: local for a group of one, NVLink when the
     group's symmetric workspace has multicast (and ``prefer_nvlink``),
@@ -444,7 +453,8 @@ def make_vocab_gather(
     ``push_slot_bytes`` None takes the push slot of the group's custom all-reduce.
     ``cols_rows`` > 0 adds the column-placed multicast gather for slices of up
     to that many rows past the push slot (checked before the pull path);
-    ``cols_into_only`` keeps that output for gather_cols_into alone."""
+    ``cols_into_only`` keeps that output for gather_cols_into alone;
+    ``cols_first`` sends multi-row slices that fit it there before the push slot."""
     if group is None or group.world_size == 1:
         return LocalVocabGather()
     nccl = NcclVocabGather(group)
@@ -472,4 +482,5 @@ def make_vocab_gather(
         cols_rows=cols_rows,
         cols_graph_alias=cols_graph_alias,
         cols_into_only=cols_into_only,
+        cols_first=cols_first,
     )

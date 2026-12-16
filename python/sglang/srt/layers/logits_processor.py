@@ -809,6 +809,7 @@ class LogitsProcessor(nn.Module):
             # SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS: verify logits past the push slot.
             cols_rows=max(0, envs.SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS.get()),
             cols_graph_alias=envs.SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS.get(),
+            cols_first=envs.SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_FIRST.get(),
         )
         if not isinstance(gather, NVLinkVocabGather):
             return False

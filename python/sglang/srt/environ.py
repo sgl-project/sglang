@@ -2486,6 +2486,11 @@ class Envs:
     # write to this output is the next target forward's gather (stream-ordered after this step's readers). VR L0
     # (8 GPUs): the copy is 25-35 us of the 150-190 us gather at 96-128 rows.
     SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_GRAPH_ALIAS = EnvBool(False)
+    # With _COLS: multi-row logits that fit the column-placed output take it even when they also fit one push slot
+    # (GB300 TP8 verify at 8-24 rows, 1-3 MB a rank under SGLANG_OPT_ERGO_AR_NORM_SLOT_KB=4096 or the default slot).
+    # The push path stacks the ranks' slices and then needs a transposing [world, rows, w] -> [rows, world * w]
+    # copy (5.6 / 9.8 us at 8 / 16 rows); the column gather writes the final layout. Same values (copies).
+    SGLANG_OPT_LOGITS_NVLINK_GATHER_COLS_FIRST = EnvBool(False)
     # Split the DFLASH draft's context fc across TP by output columns.
     SGLANG_OPT_DFLASH_TP_AUX_FC = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
