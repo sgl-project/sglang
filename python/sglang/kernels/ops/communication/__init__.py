@@ -11,11 +11,19 @@ from sglang.kernels.spec import (
     CUDA_SM10X,
     CUDA_SM90_PLUS,
     CUDA_SM100_PLUS,
+    HIP_ONLY,
     KernelBackend,
     KernelSpec,
 )
 
 __all__ = []
+
+_register_op(
+    "communication.dcp_a2a_lse_reduce_hip",
+    KernelBackend.JIT,
+    module="dcp_a2a_hip",
+    capabilities=HIP_ONLY,
+)
 
 # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
 for _mod, _fns in (
