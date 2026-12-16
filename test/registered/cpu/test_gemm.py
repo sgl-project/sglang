@@ -355,14 +355,18 @@ class TestGemm(CustomTestCase):
             torch.testing.assert_close(out[:1], out_single, atol=0, rtol=0)
 
     @parametrize(
-        M=[1, 32, 129], N=[4096], K=[4096], group_size=[128], has_bias=[False, True]
+        M=[1, 32, 129],
+        N=[4096],
+        K=[4096],
+        group_size=[32, 64, 128],
+        has_bias=[False, True],
     )
     def test_int4_awq_gemm(self, M, N, K, group_size, has_bias):
         awq_weight = torch.randint(-128, 128, (K, N // 8)).to(torch.int)
         awq_zero = torch.randint(0, 10, (K // group_size, N // 8)).to(torch.int)
         awq_scales = torch.rand(int(K // group_size), N).to(torch.bfloat16)
         bf16_weight, _ = unpack_and_dequant_awq(
-            awq_weight, awq_zero, awq_scales, 4, 128
+            awq_weight, awq_zero, awq_scales, 4, group_size
         )
         if has_bias:
             bias = torch.rand(bf16_weight.shape[0]).to(torch.float)
@@ -386,8 +390,13 @@ class TestGemm(CustomTestCase):
             bias,
         )
 
-        atol = rtol = precision[ref_res.dtype]
-        torch.testing.assert_close(ref_res, target_res, atol=atol, rtol=rtol)
+        rel_l2 = (target_res.float() - ref_res.float()).norm() / ref_res.float().norm()
+        self.assertLess(rel_l2.item(), 0.01, f"INT4 AWQ GEMM rel_l2={rel_l2:.5f}")
+        if M > 1:
+            single_res = torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+                x[:1].contiguous(), packed_weight, packed_zero, packed_scales, bias
+            )
+            torch.testing.assert_close(target_res[:1], single_res, atol=0, rtol=0)
 
     def test_int4_awq_ignores_is_symmetric(self):
         """AWQ always reads qzeros as stored, so is_symmetric must not change the packing."""
@@ -405,7 +414,11 @@ class TestGemm(CustomTestCase):
             torch.testing.assert_close(a, s, rtol=0, atol=0)
 
     @parametrize(
-        M=[1, 32, 129], N=[4096], K=[4096], group_size=[128], has_bias=[False, True]
+        M=[1, 32, 129],
+        N=[4096],
+        K=[4096],
+        group_size=[32, 64, 128],
+        has_bias=[False, True],
     )
     def test_int4_gptq_gemm(self, M, N, K, group_size, has_bias):
         torch.manual_seed(127)
@@ -438,8 +451,13 @@ class TestGemm(CustomTestCase):
             bias,
         )
 
-        atol = rtol = precision[ref_res.dtype]
-        torch.testing.assert_close(ref_res, target_res, atol=atol, rtol=rtol)
+        rel_l2 = (target_res.float() - ref_res.float()).norm() / ref_res.float().norm()
+        self.assertLess(rel_l2.item(), 0.01, f"INT4 GPTQ GEMM rel_l2={rel_l2:.5f}")
+        if M > 1:
+            single_res = torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+                x[:1].contiguous(), packed_weight, packed_zero, packed_scales, bias
+            )
+            torch.testing.assert_close(target_res[:1], single_res, atol=0, rtol=0)
 
     @parametrize(is_symmetric=[False, True])
     def test_int4_gptq_moe_packing_matches_per_expert(self, is_symmetric):
@@ -521,15 +539,24 @@ class TestGemm(CustomTestCase):
                 gptq_weight, gptq_zero, scales, 1, is_symmetric=True
             )
         )
-        torch.testing.assert_close(
-            packed_zero_points, torch.full_like(packed_zero_points, 8)
-        )
+        # First 32 bytes per (nc, g) store int8 qzeros; trailing 64 bytes store int16 group multipliers.
+        packed_qzeros = packed_zero_points[..., :32]
+        torch.testing.assert_close(packed_qzeros, torch.full_like(packed_qzeros, 8))
         torch.testing.assert_close(gptq_zero, original_zero, rtol=0, atol=0)
         actual = torch.ops.sgl_kernel.int4_scaled_mm_cpu(
             inputs, packed_weight, packed_zero_points, packed_scales, bias
         )
-        atol = rtol = precision[reference.dtype]
-        torch.testing.assert_close(actual, reference, atol=atol, rtol=rtol)
+        rel_l2 = (actual.float() - reference.float()).norm() / reference.float().norm()
+        self.assertLess(rel_l2.item(), 0.01, f"INT4 GPTQ symmetric rel_l2={rel_l2:.5f}")
+        if batch_size > 1:
+            single = torch.ops.sgl_kernel.int4_scaled_mm_cpu(
+                inputs[:1].contiguous(),
+                packed_weight,
+                packed_zero_points,
+                packed_scales,
+                bias,
+            )
+            torch.testing.assert_close(actual[:1], single, atol=0, rtol=0)
 
 
 if __name__ == "__main__":

@@ -129,6 +129,16 @@ inline int64_t mxfp4_w4a8_num_act_groups(int64_t K) {
   return div_up(K, kMxfp4W4A8ActGroupSize);
 }
 
+// K-block size for INT4 W4A8 weight scale folding and grouped asymmetric uint8 activation quantization.
+constexpr int64_t kInt4W4A8KBlock = 512;
+
+inline int64_t int4_w4a8_num_k_blocks(int64_t K) {
+  return div_up(K, kInt4W4A8KBlock);
+}
+
+// Per-(Nc, group) metadata bytes in packed_qzeros: 32B int8 qzeros + 64B int16 fixed-point multipliers.
+constexpr int64_t kInt4GroupMetaBytes = block_size_n() * 3;
+
 inline int64_t get_row_size(CPUQuantMethod quant, int64_t K) {
   switch (quant) {
     case CPUQuantMethod::INT8_W8A8:
@@ -151,10 +161,6 @@ inline int64_t get_act_elem_size(CPUQuantMethod quant) {
     default:
       return 2;
   }
-}
-
-inline int64_t get_4bit_block_k_size(int64_t group_size) {
-  return group_size > 128 ? 128 : group_size;
 }
 
 template <typename scalar_t>
@@ -393,6 +399,7 @@ void fused_experts_int4_w4a8_kernel_impl(
     uint8_t* __restrict__ A_tmp,
     uint8_t* __restrict__ Aq_tmp,
     float* __restrict__ As_tmp,
+    int32_t* __restrict__ Azp_tmp,
     int8_t* __restrict__ dqB_tmp,
     const scalar_t* __restrict__ input,
     const uint8_t* __restrict__ packed_w1,
@@ -543,22 +550,24 @@ void tinygemm_kernel_mxfp4_w4a8(
     bool brg,
     bool do_unpack = true);
 
-template <typename scalar_t>
-void tinygemm_kernel(
-    scalar_t* C,
-    float* C_temp,
-    const uint8_t* A,
-    const float* scales_a,
-    const uint8_t* B,
-    const float* scales_b,
-    const int8_t* qzeros_b,
-    const int32_t* compensation,
-    int8_t* dqB_tmp,
+// int4 w4a8 (K-block=512 scale folding + grouped asymmetric uint8 activation)
+template <typename out_t, bool has_bias>
+void tinygemm_kernel_int4_w4a8(
+    const uint8_t* __restrict__ A,
+    const uint8_t* __restrict__ B,
+    out_t* __restrict__ C,
+    int8_t* __restrict__ Btmp,
+    int32_t* __restrict__ C32,
+    const float* __restrict__ As,
+    const int32_t* __restrict__ Azp,
+    const float* __restrict__ Bs,
+    const int8_t* __restrict__ Bmeta,
+    const float* __restrict__ Bbias,
     int64_t M,
+    int64_t N,
     int64_t K,
+    int64_t group_size,
     int64_t lda,
-    int64_t ldc_f,
-    int64_t ldc_s,
-    bool store_out,
-    bool use_brgemm,
-    bool do_dequant = true);
+    int64_t ldc,
+    bool brg,
+    bool do_unpack = true);

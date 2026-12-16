@@ -738,9 +738,12 @@ MoeScratch alloc_moe_scratch(
   // M-dependent scratch second.
   const bool need_act_quant = quant == CPUQuantMethod::INT8_W8A8 || quant == CPUQuantMethod::MXFP4_W4A8_INT8 ||
                               quant == CPUQuantMethod::INT4_W4A8;
-  const bool need_act_zp = quant == CPUQuantMethod::MXFP4_W4A8_INT8;
-  const int64_t act_scale_elems =
-      need_act_zp ? std::max(M * mxfp4_w4a8_num_act_groups(K), M * topk * mxfp4_w4a8_num_act_groups(N)) : M * topk;
+  const bool need_act_zp = quant == CPUQuantMethod::MXFP4_W4A8_INT8 || quant == CPUQuantMethod::INT4_W4A8;
+  const int64_t act_groups_k =
+      quant == CPUQuantMethod::INT4_W4A8 ? int4_w4a8_num_k_blocks(K) : mxfp4_w4a8_num_act_groups(K);
+  const int64_t act_groups_n =
+      quant == CPUQuantMethod::INT4_W4A8 ? int4_w4a8_num_k_blocks(N) : mxfp4_w4a8_num_act_groups(N);
+  const int64_t act_scale_elems = need_act_zp ? std::max(M * act_groups_k, M * topk * act_groups_n) : M * topk;
 
   const size_t off_align = ws.reserve<int32_t>(align_elems);
   const size_t off_ic1 = ws.reserve<uint16_t>(M * topk * N);
@@ -871,13 +874,8 @@ at::Tensor fused_experts_cpu(
   CHECK_INPUT(w2);
   CHECK_EQ(topk_weights.sizes(), topk_ids_.sizes());
   CHECK_DIM(2, hidden_states);
-  if (moe_comp_method == CPUQuantMethod::INT4_W4A8 && is_vnni) {
-    CHECK_DIM(4, w1);
-    CHECK_DIM(4, w2);
-  } else {
-    CHECK_DIM(3, w1);
-    CHECK_DIM(3, w2);
-  }
+  CHECK_DIM(3, w1);
+  CHECK_DIM(3, w2);
   CHECK_DIM(2, topk_weights);
   CHECK_DIM(2, topk_ids_);
 
@@ -1098,11 +1096,10 @@ at::Tensor fused_experts_cpu(
           act_func,
           with_bias);
     } else if (moe_comp_method == CPUQuantMethod::INT4_W4A8) {
-      // weight + compensation shape = [Nc, Kc, block_n * block_k / 2 + block_n*sizeof(int32_t)]
-      // scales/qzeros shape = [E, Nc, G, block_n]
-      int64_t num_groups = w1_scale.value().size(2);
+      // packed_w: [E, Nc, (K/2)*BLOCK_N + KB*BLOCK_N*sizeof(int32_t)]
+      // w_scale: [E, Nc, KB, BLOCK_N], w_zero (group meta): [E, Nc, G, kInt4GroupMetaBytes]
+      int64_t num_groups = w1_zero.value().size(2);
       const int group_size = K / num_groups;
-      // TODO: check scales and zeros
       fused_experts_int4_w4a8_kernel_impl<scalar_t>(
           out_hidden_states.data_ptr<scalar_t>(),
           intermediate_cache1,
@@ -1110,6 +1107,7 @@ at::Tensor fused_experts_cpu(
           static_cast<uint8_t*>(buf.A_tmp),
           buf.Aq_tmp,
           buf.As_tmp,
+          buf.Azp_tmp,
           static_cast<int8_t*>(buf.B_tmp),
           hidden_states.data_ptr<scalar_t>(),
           packed_w1.data_ptr<uint8_t>(),
