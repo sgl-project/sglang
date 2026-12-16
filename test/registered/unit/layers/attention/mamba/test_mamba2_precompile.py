@@ -5,9 +5,9 @@ The sweep in ``mamba2_precompile`` only removes live-traffic compiles
 prefill kernels can see.
 These tests check that coverage on the layouts alone.
 They also check which conv caches need their own causal conv1d compiles,
-which runners and models the shared Mamba2 precompile covers, what the two
-runner hooks pass to the sweeps, and that Nano VL encoder-only workers skip
-the precompile hooks.
+which runners and models the shared Mamba2 precompile covers, that startup
+runs it from the kernel warmup and not after loading, what it passes to the
+sweeps, and that Nano VL encoder-only workers skip it.
 """
 
 import itertools
@@ -43,8 +43,11 @@ from sglang.srt.layers.attention.mamba.mamba2_precompile import (
 )
 from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.model_executor.model_runner_components import load_model_utils
-from sglang.srt.model_executor.runner import base_runner
+from sglang.srt.model_executor.model_runner_components import (
+    cuda_graph_setup,
+    load_model_utils,
+)
+from sglang.srt.model_executor.runner import base_runner, eager_runner
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.models import falcon_h1, granitemoehybrid
 from sglang.srt.models import mamba2 as mamba2_model
@@ -374,12 +377,10 @@ def _hybrid_backend(linear_attn_backend):
 
 
 class _Lifecycle:
-    """Calls the two runner hooks in serving order on CPU and records the sweeps.
-
-    The test itself fixes that order; it checks what each hook does, not when startup calls it.
+    """Calls the startup entry points in serving order on CPU and records the sweeps.
 
     The after-loading hook is ``ModelRunner.maybe_precompile_model_kernels_after_loading``.
-    The pool hook is ``BaseRunner._warmup``.
+    The kernel warmup is ``BaseRunner._warmup``, which runs once the state pool exists.
     The prefill sweep is recorded, and the pool conv runs for real on a fake kernel that marks the slots it writes.
     """
 
@@ -404,7 +405,7 @@ class _Lifecycle:
     def _state_layer_cache(self, layer_id):
         return SimpleNamespace(conv=[self.caches[layer_id]])
 
-    def run(self):
+    def run(self, warmups=1):
         mamba_backend = _mamba2_backend(state_layer_cache=self._state_layer_cache)
         attn_backend = _hybrid_backend(mamba_backend)
         model_runner = SimpleNamespace(
@@ -470,8 +471,11 @@ class _Lifecycle:
             patch.object(mamba2_precompile.torch.cuda, "empty_cache"),
         ):
             ModelRunner.maybe_precompile_model_kernels_after_loading(model_runner)
-            self.events.append("pool")
-            BaseRunner._warmup(runner)
+            for _ in range(warmups):
+                self.events.append("warmup")
+                # Elastic EP recapture resets this guard and reruns the warmup.
+                model_runner._kernel_warmed_up = False
+                BaseRunner._warmup(runner)
         return self
 
 
@@ -490,17 +494,26 @@ def _nemotron_h(*layer_ids):
     return _model(NemotronHForCausalLM, layers)
 
 
-class TestRunnerHooks(CustomTestCase):
-    # The shared precompile runs from the runner hooks, not from model-specific hooks.
+class TestStartupPrecompile(CustomTestCase):
+    # The shared precompile runs from the kernel warmup, not from model-specific hooks.
     def _num_conv_runs(self):
         # The pool sweep runs each layout under the cap with and without initial states.
         return 2 * len(prefill_layouts(CHUNK_SIZE, max_tokens=_MAX_TOKENS))
 
-    def test_one_sweep_per_hook(self):
+    def test_sweeps_run_in_the_warmup_not_after_loading(self):
+        # Nothing runs before the warmup marker, so the after-loading hook stays empty.
         caches = {0: _strided_cache()}
         run = _Lifecycle(_granite(0), caches).run()
         self.assertEqual(
-            run.events, ["prefill", "pool"] + ["conv"] * self._num_conv_runs()
+            run.events, ["warmup", "prefill"] + ["conv"] * self._num_conv_runs()
+        )
+
+    def test_rerun_warmup_does_not_sweep_again(self):
+        caches = {0: _strided_cache()}
+        run = _Lifecycle(_granite(0), caches).run(warmups=2)
+        self.assertEqual(
+            run.events,
+            ["warmup", "prefill"] + ["conv"] * self._num_conv_runs() + ["warmup"],
         )
 
     def test_granite_layer_idx_picks_its_serving_cache(self):
@@ -519,7 +532,7 @@ class TestRunnerHooks(CustomTestCase):
     def test_dense_cache_gets_no_conv_work(self):
         caches = {0: _dense_cache(), 1: _dense_cache()}
         run = _Lifecycle(_granite(0, 1), caches).run()
-        self.assertEqual(run.events, ["prefill", "pool"])
+        self.assertEqual(run.events, ["warmup", "prefill"])
 
     def test_strided_cache_writes_only_reserved_slot_0(self):
         caches = {0: _strided_cache()}
@@ -530,13 +543,13 @@ class TestRunnerHooks(CustomTestCase):
         self.assertEqual(int(entries[1:].count_nonzero()), 0)
         self.assertTrue(all(cache is caches[0] for cache in run.conv_caches))
 
-    def test_pd_decode_worker_skips_both_phases(self):
+    def test_pd_decode_worker_skips_both_sweeps(self):
         caches = {0: _strided_cache()}
         run = _Lifecycle(_granite(0), caches, disagg_mode="decode").run()
-        self.assertEqual(run.events, ["pool"])
+        self.assertEqual(run.events, ["warmup"])
         self.assertEqual(_touched_slots(caches[0]), [])
 
-    def test_nano_vl_encoder_only_worker_skips_both_phases(self):
+    def test_nano_vl_encoder_only_worker_skips_both_sweeps(self):
         caches = {0: _strided_cache()}
         # Nano VL serves a NemotronH language model and forwards its declaration.
         model = _nemotron_h(0)
@@ -549,20 +562,20 @@ class TestRunnerHooks(CustomTestCase):
         declaration = NemotronH_Nano_VL_V2.mamba2_prefill_triton_conv.fget
         model.mamba2_prefill_triton_conv = declaration(nano_vl)
         run = _Lifecycle(model, caches).run()
-        self.assertEqual(run.events, ["pool"])
+        self.assertEqual(run.events, ["warmup"])
         nano_vl.config.encoder_only = False
         model.mamba2_prefill_triton_conv = declaration(nano_vl)
         run = _Lifecycle(model, caches).run()
         self.assertEqual(
-            run.events, ["prefill", "pool"] + ["conv"] * self._num_conv_runs()
+            run.events, ["warmup", "prefill"] + ["conv"] * self._num_conv_runs()
         )
 
-    def test_non_mamba2_pool_skips_the_conv_sweep(self):
+    def test_non_mamba2_pool_skips_both_sweeps(self):
         caches = {0: _strided_cache()}
         run = _Lifecycle(_granite(0), caches, pool_is_mamba2=False).run()
-        self.assertEqual(run.events, ["prefill", "pool"])
+        self.assertEqual(run.events, ["warmup"])
 
-    def test_nemotron_h_gets_one_sweep_per_phase(self):
+    def test_nemotron_h_gets_one_shared_sweep(self):
         # NemotronH used to sweep from its own hooks; now only the shared path runs.
         for hook in (
             "precompile_kernels_after_loading",
@@ -573,7 +586,7 @@ class TestRunnerHooks(CustomTestCase):
         caches = {0: _strided_cache(), 2: _strided_cache()}
         run = _Lifecycle(_nemotron_h(0, 2), caches).run()
         self.assertEqual(
-            run.events, ["prefill", "pool"] + ["conv"] * self._num_conv_runs()
+            run.events, ["warmup", "prefill"] + ["conv"] * self._num_conv_runs()
         )
 
 
@@ -612,7 +625,7 @@ class TestConvWrapperDispatch(CustomTestCase):
 
 
 class TestHookArguments(CustomTestCase):
-    # Each hook passes the serving configuration to its sweep.
+    # The hook passes the serving configuration to both sweeps.
     # The sweeps themselves are stubbed; the layout and conv tests above cover them.
     def setUp(self):
         self.cache_params = object()
@@ -651,13 +664,21 @@ class TestHookArguments(CustomTestCase):
             ),
         )
 
-    def _after_loading(self, model_runner, sweep):
-        cuda = MagicMock()
+    def _eager(self, model_runner, prefill_sweep, conv_sweep=None, cuda=None):
+        cuda = cuda or MagicMock()
+        conv_sweep = conv_sweep or MagicMock(return_value=0)
         with ExitStack() as stack:
             for patcher in (
                 *self._config(),
                 patch.object(
-                    mamba2_precompile, "precompile_mamba2_prefill_kernels", sweep
+                    mamba2_precompile,
+                    "precompile_mamba2_prefill_kernels",
+                    prefill_sweep,
+                ),
+                patch.object(
+                    mamba2_precompile,
+                    "precompile_mamba2_prefill_conv_for_cache",
+                    conv_sweep,
                 ),
                 patch.object(
                     mamba2_precompile.torch.cuda, "synchronize", cuda.synchronize
@@ -667,112 +688,152 @@ class TestHookArguments(CustomTestCase):
                 ),
             ):
                 stack.enter_context(patcher)
-            cases = mamba2_precompile.precompile_mamba2_after_loading(model_runner)
-        return cases, cuda
+            runs = mamba2_precompile.precompile_mamba2_prefill_for_serving(model_runner)
+        return runs, cuda
 
-    def _for_pool(self, model_runner, sweep):
-        with ExitStack() as stack:
-            for patcher in (
-                *self._config(),
-                patch.object(
-                    mamba2_precompile, "precompile_mamba2_prefill_conv_for_cache", sweep
-                ),
-            ):
-                stack.enter_context(patcher)
-            return mamba2_precompile.precompile_mamba2_for_serving_pool(model_runner)
-
-    def test_after_loading_passes_the_serving_config(self):
+    def test_passes_the_serving_config(self):
         model = SimpleNamespace(mamba2_prefill_triton_conv=False)
-        sweep = MagicMock(return_value=3)
-        cases, cuda = self._after_loading(
-            self._runner(model, chunk_size=CHUNK_SIZE), sweep
+        prefill_sweep = MagicMock(return_value=3)
+        conv_sweep = MagicMock(return_value=5)
+        # One parent records the sweeps and the cleanup in call order.
+        calls = MagicMock()
+        calls.attach_mock(prefill_sweep, "prefill")
+        calls.attach_mock(conv_sweep, "conv")
+        runs, _ = self._eager(
+            self._runner(model, chunk_size=CHUNK_SIZE),
+            prefill_sweep,
+            conv_sweep,
+            cuda=calls,
         )
-        self.assertEqual(cases, 3)
-        sweep.assert_called_once_with(
+        self.assertEqual(runs, 8)
+        prefill_sweep.assert_called_once_with(
             model,
             chunk_size=CHUNK_SIZE,
             cache_params=self.cache_params,
             use_triton_causal_conv=False,
             max_tokens=4096,
         )
-        # The dummy batches are released before the pools are sized from free memory.
+        conv_sweep.assert_called_once_with(
+            [], chunk_size=CHUNK_SIZE, cache_params=self.cache_params, max_tokens=4096
+        )
+        # Both sweeps run before the dummy batches are released.
         self.assertEqual(
-            [name for name, _, _ in cuda.mock_calls], ["synchronize", "empty_cache"]
+            [name for name, _, _ in calls.mock_calls if "__" not in name],
+            ["prefill", "conv", "synchronize", "empty_cache"],
         )
 
     def test_page_major_layout_sweeps_the_triton_conv(self):
         self.page_major = True
         model = SimpleNamespace(mamba2_prefill_triton_conv=False)
         sweep = MagicMock(return_value=1)
-        self._after_loading(self._runner(model), sweep)
+        self._eager(self._runner(model), sweep)
         self.assertIs(sweep.call_args.kwargs["use_triton_causal_conv"], True)
 
     def test_chunk_size_defaults_to_64(self):
         model = SimpleNamespace(mamba2_prefill_triton_conv=True)
         sweep = MagicMock(return_value=1)
-        self._after_loading(self._runner(model), sweep)
+        self._eager(self._runner(model), sweep)
         self.assertEqual(sweep.call_args.kwargs["chunk_size"], 64)
 
     def test_model_declaring_triton_sweeps_the_triton_conv(self):
         model = SimpleNamespace(mamba2_prefill_triton_conv=True)
         sweep = MagicMock(return_value=1)
-        self._after_loading(self._runner(model), sweep)
+        self._eager(self._runner(model), sweep)
         self.assertIs(sweep.call_args.kwargs["use_triton_causal_conv"], True)
 
-    def test_no_cases_skip_the_cleanup(self):
+    def test_conv_runs_alone_get_the_cleanup(self):
         model = SimpleNamespace(mamba2_prefill_triton_conv=True)
-        cases, cuda = self._after_loading(
-            self._runner(model), MagicMock(return_value=0)
+        runs, cuda = self._eager(
+            self._runner(model), MagicMock(return_value=0), MagicMock(return_value=2)
         )
-        self.assertEqual(cases, 0)
+        self.assertEqual(runs, 2)
+        self.assertEqual(
+            [name for name, _, _ in cuda.mock_calls], ["synchronize", "empty_cache"]
+        )
+
+    def test_second_call_on_the_same_runner_does_nothing(self):
+        # Zero work still completes the precompile, so the rerun skips too.
+        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
+        for work in (0, 3):
+            with self.subTest(work=work):
+                model_runner = self._runner(model)
+                prefill_sweep = MagicMock(return_value=work)
+                conv_sweep = MagicMock(return_value=work)
+                first, _ = self._eager(model_runner, prefill_sweep, conv_sweep)
+                second, _ = self._eager(model_runner, prefill_sweep, conv_sweep)
+                self.assertEqual((first, second), (2 * work, 0))
+                prefill_sweep.assert_called_once()
+                conv_sweep.assert_called_once()
+
+    def test_any_failure_leaves_the_runner_unmarked(self):
+        # A failed sweep or cleanup must not mark the runner, so a retry sweeps again.
+        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
+        for failing in ("prefill", "conv", "synchronize", "empty_cache"):
+            with self.subTest(failing=failing):
+                model_runner = self._runner(model)
+                prefill_sweep = MagicMock(return_value=1)
+                conv_sweep = MagicMock(return_value=1)
+                cuda = MagicMock()
+                error = RuntimeError("device lost")
+                {
+                    "prefill": prefill_sweep,
+                    "conv": conv_sweep,
+                    "synchronize": cuda.synchronize,
+                    "empty_cache": cuda.empty_cache,
+                }[failing].side_effect = error
+                with self.assertRaisesRegex(RuntimeError, "device lost"):
+                    self._eager(model_runner, prefill_sweep, conv_sweep, cuda=cuda)
+                retry_sweep = MagicMock(return_value=1)
+                runs, _ = self._eager(model_runner, retry_sweep)
+                self.assertEqual(runs, 1)
+                retry_sweep.assert_called_once()
+
+    def test_no_runs_skip_the_cleanup(self):
+        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
+        runs, cuda = self._eager(self._runner(model), MagicMock(return_value=0))
+        self.assertEqual(runs, 0)
         self.assertEqual(cuda.mock_calls, [])
 
     def test_sweep_failure_stops_startup(self):
         model = SimpleNamespace(mamba2_prefill_triton_conv=True)
-        sweep = MagicMock(side_effect=RuntimeError("compile failed"))
+        failing = MagicMock(side_effect=RuntimeError("compile failed"))
         with self.assertRaisesRegex(RuntimeError, "compile failed"):
-            self._after_loading(self._runner(model), sweep)
+            self._eager(self._runner(model), failing)
         with self.assertRaisesRegex(RuntimeError, "compile failed"):
-            self._for_pool(self._runner(model), sweep)
+            self._eager(self._runner(model), MagicMock(return_value=1), failing)
 
-    def test_pool_sweep_passes_the_serving_config(self):
-        model = SimpleNamespace(mamba2_prefill_triton_conv=False)
-        sweep = MagicMock(return_value=5)
-        cases = self._for_pool(self._runner(model, chunk_size=CHUNK_SIZE), sweep)
-        self.assertEqual(cases, 5)
-        sweep.assert_called_once_with(
-            [], chunk_size=CHUNK_SIZE, cache_params=self.cache_params, max_tokens=4096
+    def test_non_cuda_runner_skips(self):
+        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
+        prefill_sweep = MagicMock(return_value=1)
+        conv_sweep = MagicMock(return_value=1)
+        runs, _ = self._eager(
+            self._runner(model, device="cpu"), prefill_sweep, conv_sweep
         )
+        self.assertEqual(runs, 0)
+        prefill_sweep.assert_not_called()
+        conv_sweep.assert_not_called()
 
-    def test_non_cuda_runner_skips_both_hooks(self):
-        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
-        sweep = MagicMock(return_value=1)
-        cases, _ = self._after_loading(self._runner(model, device="cpu"), sweep)
-        self.assertEqual(cases, 0)
-        self.assertEqual(self._for_pool(self._runner(model, device="cpu"), sweep), 0)
-        sweep.assert_not_called()
-
-    def test_hooks_log_start_and_finish(self):
-        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
-        logger_name = mamba2_precompile.logger.name
-        with self.assertLogs(logger_name, level="INFO") as logs:
-            self._after_loading(self._runner(model), MagicMock(return_value=2))
-            self._for_pool(self._runner(model), MagicMock(return_value=4))
-        messages = [record.getMessage() for record in logs.records]
-        self.assertEqual(len(messages), 4)
-        self.assertIn("Precompiling Mamba2 prefill kernels", messages[0])
-        self.assertIn("Precompiled Mamba2 prefill kernels (2 cases)", messages[1])
-        self.assertIn("Precompiling Mamba2 causal conv1d", messages[2])
-        self.assertIn("Precompiled Mamba2 causal conv1d", messages[3])
-        self.assertIn("(4 cases)", messages[3])
-
-    def test_no_conv_work_logs_no_completion(self):
+    def test_logs_start_and_both_counts(self):
         model = SimpleNamespace(mamba2_prefill_triton_conv=True)
         with self.assertLogs(mamba2_precompile.logger.name, level="INFO") as logs:
-            self._for_pool(self._runner(model), MagicMock(return_value=0))
+            self._eager(
+                self._runner(model),
+                MagicMock(return_value=2),
+                MagicMock(return_value=4),
+            )
         messages = [record.getMessage() for record in logs.records]
-        self.assertEqual(len(messages), 1)
-        self.assertIn("Precompiling Mamba2 causal conv1d", messages[0])
+        self.assertEqual(len(messages), 2)
+        self.assertIn("Precompiling Mamba2 prefill kernels", messages[0])
+        self.assertIn("(2 prefill runs, 4 conv runs", messages[1])
+
+    def test_dense_pool_logs_zero_conv_runs(self):
+        # A dense pool reuses the prefill sweep's conv binaries; the log says so.
+        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
+        with self.assertLogs(mamba2_precompile.logger.name, level="INFO") as logs:
+            self._eager(self._runner(model), MagicMock(return_value=2))
+        messages = [record.getMessage() for record in logs.records]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("(2 prefill runs, 0 conv runs", messages[1])
 
     def test_cleanup_failure_stops_startup(self):
         model = SimpleNamespace(mamba2_prefill_triton_conv=True)
@@ -781,32 +842,12 @@ class TestHookArguments(CustomTestCase):
             getattr(cuda, failing).side_effect = RuntimeError("device lost")
             with (
                 self.subTest(failing=failing),
-                ExitStack() as stack,
+                patch.object(mamba2_precompile.logger, "info") as info,
+                self.assertRaisesRegex(RuntimeError, "device lost"),
             ):
-                for patcher in (
-                    *self._config(),
-                    patch.object(
-                        mamba2_precompile,
-                        "precompile_mamba2_prefill_kernels",
-                        MagicMock(return_value=1),
-                    ),
-                    patch.object(
-                        mamba2_precompile.torch.cuda, "synchronize", cuda.synchronize
-                    ),
-                    patch.object(
-                        mamba2_precompile.torch.cuda, "empty_cache", cuda.empty_cache
-                    ),
-                ):
-                    stack.enter_context(patcher)
-                info = stack.enter_context(
-                    patch.object(mamba2_precompile.logger, "info")
-                )
-                with self.assertRaisesRegex(RuntimeError, "device lost"):
-                    mamba2_precompile.precompile_mamba2_after_loading(
-                        self._runner(model)
-                    )
-                # Only the start message; no completion is reported.
-                self.assertEqual(info.call_count, 1)
+                self._eager(self._runner(model), MagicMock(return_value=1), cuda=cuda)
+            # Only the start message; no completion is reported.
+            self.assertEqual(info.call_count, 1)
 
     def test_backend_serves_with_the_shared_chunk_size(self):
         chunk_size = Mamba2AttnBackend.mamba_chunk_size.fget
@@ -820,6 +861,79 @@ class TestHookArguments(CustomTestCase):
         self.assertEqual(chunk_size(backend), CHUNK_SIZE)
         backend._mamba_chunk_size = None
         self.assertEqual(chunk_size(backend), 64)
+
+
+class TestCaptureOrder(CustomTestCase):
+    # Graph setup builds the eager runner, whose constructor warms up, before any capture.
+    def _capture(self, prefill_runner):
+        events = []
+        model_runner = SimpleNamespace(
+            device="cpu",
+            server_args=None,
+            spec_algorithm=SimpleNamespace(
+                is_speculative=lambda: False, is_none=lambda: True
+            ),
+            max_running_requests=4,
+            max_total_num_tokens=16,
+            model_config=SimpleNamespace(is_encoder_decoder=False),
+            is_draft_worker=False,
+            maybe_init_uocr_greedy_graph=lambda: None,
+        )
+
+        def base_init(runner, model_runner):
+            runner.model_runner = model_runner
+
+        def capture_prefill_graph(*, model_runner, eager_runner):
+            events.append("prefill capture")
+            return SimpleNamespace(runner=prefill_runner or eager_runner)
+
+        def capture_decode_graph(*, model_runner, prefill_runner):
+            events.append("decode capture")
+            return SimpleNamespace(runner=None)
+
+        with (
+            patch.object(BaseRunner, "__init__", base_init),
+            patch.object(
+                eager_runner.EagerRunner,
+                "warmup",
+                lambda runner: events.append("warmup"),
+            ),
+            patch.object(
+                eager_runner.DllmConfig, "from_server_args", return_value=None
+            ),
+            patch.object(eager_runner, "get_eager_max_batch_size", lambda bs: bs),
+            patch.object(eager_runner, "max_prefill_buffer_tokens", return_value=16),
+            patch.object(eager_runner, "require_mlp_sync", return_value=False),
+            patch.object(eager_runner, "build_eager_registry"),
+            patch.object(
+                eager_runner,
+                "get_exec",
+                return_value=SimpleNamespace(
+                    mamba=SimpleNamespace(enable_mamba_extra_buffer=False)
+                ),
+            ),
+            patch.object(cuda_graph_setup, "GraphSharedOutput"),
+            patch.object(cuda_graph_setup, "refresh_deep_gemm_layout_memory_budget"),
+            patch.object(
+                cuda_graph_setup, "capture_prefill_graph", capture_prefill_graph
+            ),
+            patch.object(
+                cuda_graph_setup, "capture_decode_graph", capture_decode_graph
+            ),
+            patch.object(cuda_graph_setup, "finalize_cuda_graph_capture"),
+            patch.object(cuda_graph_setup, "current_platform", MagicMock()),
+        ):
+            cuda_graph_setup.capture_cuda_graphs(model_runner=model_runner)
+        return events
+
+    def test_warmup_precedes_capture_with_and_without_a_prefill_graph(self):
+        # The warmup runs the sweep (TestStartupPrecompile), so the sweep precedes capture.
+        for prefill_runner in (object(), None):
+            with self.subTest(graph=prefill_runner is not None):
+                self.assertEqual(
+                    self._capture(prefill_runner),
+                    ["warmup", "prefill capture", "decode capture"],
+                )
 
 
 class TestServingConvCaches(CustomTestCase):

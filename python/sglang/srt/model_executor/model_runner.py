@@ -1820,11 +1820,6 @@ class ModelRunner:
 
     def maybe_precompile_model_kernels_after_loading(self) -> None:
         maybe_precompile_model_kernels_after_loading(self.model, self.device)
-        from sglang.srt.layers.attention.mamba.mamba2_precompile import (
-            precompile_mamba2_after_loading,
-        )
-
-        precompile_mamba2_after_loading(self)
 
     def _uses_cpu_graph_attention_backend(self) -> bool:
         return (

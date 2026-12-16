@@ -284,10 +284,10 @@ class BaseRunner(ABC):
             prepare_model_resources(mr)
         if mamba2_config(mr.model_config) is not None:
             from sglang.srt.layers.attention.mamba.mamba2_precompile import (
-                precompile_mamba2_for_serving_pool,
+                precompile_mamba2_prefill_for_serving,
             )
 
-            precompile_mamba2_for_serving_pool(mr)
+            precompile_mamba2_prefill_for_serving(mr)
         prepare_megakernel(mr)
         self._finalize_symm_workspaces()
 

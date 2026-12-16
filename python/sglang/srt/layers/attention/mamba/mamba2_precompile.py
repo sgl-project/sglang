@@ -8,20 +8,21 @@ and anything else. In the packed prefill layout the token count reaches the
 kernels through the sequence lengths, the chunk counts and the strides of the
 conv1d output, so batches of new shapes keep hitting new specializations.
 
-Models that capture prefill CUDA graphs pay for those compiles at capture
-time. Models that cannot (NemotronH) pay for them on live traffic, where one
-compile stalls the rank for seconds and, under TP, every rank waiting on its
-collectives. ``precompile_mamba2_prefill_kernels`` replays the mixer's prefill
-steps (causal conv1d, then the SSD chunk scan) on dummy data over a sweep of
-batch layouts that covers those classes, so the compiles happen before the
-engine starts serving.
+Models that capture prefill CUDA graphs pay for those compiles at capture time.
+Models that run prefill eagerly pay for them on live traffic, where one compile
+stalls the rank for seconds and, under TP, every rank waiting on its collectives.
+``precompile_mamba2_prefill_kernels`` replays the mixer's prefill steps (causal
+conv1d, then the SSD chunk scan) on dummy data over a sweep of batch layouts that
+covers those classes, so the compiles happen before the engine starts serving.
 
-The Triton causal conv1d also takes the conv cache's strides as constexpr
-arguments. The sweep runs before the state pool exists, on a dense dummy cache,
-which matches the default pool. Pools that store the conv state strided (unified
-memory, the page-major KV layout) need their own binaries, so once the pool
-exists ``precompile_mamba2_prefill_conv_for_cache`` reruns the conv on those
-caches.
+The Triton causal conv1d also takes the conv cache's strides as constexpr arguments.
+The sweep runs on a dense dummy cache, which matches the default pool.
+Pools that store the conv state strided (unified memory, the page-major KV
+layout) need their own binaries, so ``precompile_mamba2_prefill_conv_for_cache``
+reruns the conv on those caches.
+
+``precompile_mamba2_prefill_for_serving`` runs both from the kernel warmup, once
+the state pool exists and before CUDA graph capture.
 """
 
 from __future__ import annotations
@@ -184,67 +185,61 @@ def _mamba2_precompile_plan(model_runner):
     return use_triton_causal_conv, max_prefill_buffer_tokens() or None
 
 
-def precompile_mamba2_after_loading(model_runner) -> int:
-    """Sweep the prefill kernels of every Mamba2 model once its weights load.
+def precompile_mamba2_prefill_for_serving(model_runner) -> int:
+    """Sweep the Mamba2 prefill kernels once the state pool exists.
 
-    Returns the number of prefill runs.
+    Startup calls this from the kernel warmup, before any CUDA graph capture.
+    It runs whether or not a prefill graph will be captured.
+    Breakable prefill graphs break at every Mamba2 layer, and capture runs with no
+    cached prefix, so capture never compiles the initial-state variants.
+    It sweeps the kernels on dense dummy caches, then reruns the conv on any
+    strided state pool conv cache.
+    Returns the number of prefill and conv runs.
     """
     from sglang.srt.runtime_context import get_memory
 
+    # Elastic EP recapture reruns the warmup; the binaries from the first sweep stay.
+    if getattr(model_runner, "_mamba2_prefill_precompiled", False):
+        return 0
     plan = _mamba2_precompile_plan(model_runner)
     if plan is None:
         return 0
     use_triton_causal_conv, max_tokens = plan
+    chunk_size = mamba2_chunk_size(model_runner.model_config)
+    cache_params = _mamba2_cache_params(model_runner)
     logger.info("Precompiling Mamba2 prefill kernels before serving")
     start = time.perf_counter()
-    cases = precompile_mamba2_prefill_kernels(
+    prefill_runs = precompile_mamba2_prefill_kernels(
         model_runner.model,
-        chunk_size=mamba2_chunk_size(model_runner.model_config),
-        cache_params=_mamba2_cache_params(model_runner),
+        chunk_size=chunk_size,
+        cache_params=cache_params,
         # The backend forces the Triton conv for the page-major layout.
         use_triton_causal_conv=use_triton_causal_conv
         or get_memory().enable_page_major_kv_layout,
         max_tokens=max_tokens,
     )
-    if cases:
-        # Release the dummy batches before the pools are sized from free memory.
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
-        logger.info(
-            "Precompiled Mamba2 prefill kernels (%d cases) in %.1f s",
-            cases,
-            time.perf_counter() - start,
-        )
-    return cases
-
-
-def precompile_mamba2_for_serving_pool(model_runner) -> int:
-    """Sweep the causal conv1d on the state pool's conv caches, once the pool exists.
-
-    Returns the number of conv runs.
-    """
-    plan = _mamba2_precompile_plan(model_runner)
-    if plan is None:
-        return 0
     # Either conv choice runs the Triton kernel on the mixer's strided prefill input.
-    # So the strided pool caches need the Triton binaries whatever the model states.
-    _, max_tokens = plan
-    logger.info("Precompiling Mamba2 causal conv1d for the state pool's conv cache")
-    start = time.perf_counter()
-    cases = precompile_mamba2_prefill_conv_for_cache(
+    # So a strided pool conv cache needs its own binaries whatever the model states.
+    conv_runs = precompile_mamba2_prefill_conv_for_cache(
         _mamba2_serving_conv_caches(model_runner),
-        chunk_size=mamba2_chunk_size(model_runner.model_config),
-        cache_params=_mamba2_cache_params(model_runner),
+        chunk_size=chunk_size,
+        cache_params=cache_params,
         max_tokens=max_tokens,
     )
-    if cases:
-        logger.info(
-            "Precompiled Mamba2 causal conv1d for the state pool's conv cache "
-            "(%d cases) in %.1f s",
-            cases,
-            time.perf_counter() - start,
-        )
-    return cases
+    if prefill_runs or conv_runs:
+        # Release the dummy batches before the CUDA graphs are captured.
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+    # Marked only once both sweeps and the cleanup succeed.
+    model_runner._mamba2_prefill_precompiled = True
+    logger.info(
+        "Precompiled Mamba2 prefill kernels in %.1f s "
+        "(%d prefill runs, %d conv runs on the state pool's conv cache)",
+        time.perf_counter() - start,
+        prefill_runs,
+        conv_runs,
+    )
+    return prefill_runs + conv_runs
 
 
 def _mamba2_cache_params(model_runner) -> Mamba2CacheParams:
