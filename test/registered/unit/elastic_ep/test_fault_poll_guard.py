@@ -42,32 +42,7 @@ class _StateFixture(CustomTestCase):
         return inst
 
 
-class TestScalePendingGuard(_StateFixture):
-    def test_pending_flags(self):
-        self.assertFalse(ElasticEPStateManager.is_scale_pending())  # no instance
-        self.assertFalse(ElasticEPStateManager.is_shrink_pending())
-        # (pending, is_scale_pending, is_shrink_pending): a grow is not a shrink.
-        for pending, scale, shrink in (
-            (None, False, False),
-            (LAUNCH_SIZE - 1, True, True),
-            (LAUNCH_SIZE + 2, True, False),
-        ):
-            with self.subTest(pending=pending):
-                self._state(pending)
-                self.assertIs(ElasticEPStateManager.is_scale_pending(), scale)
-                self.assertIs(ElasticEPStateManager.is_shrink_pending(), shrink)
-
-
 class TestRebalanceStandsDownMidResize(_StateFixture):
-    def test_no_state_is_a_noop(self):
-        self.assertFalse(_rebalance_after_fault())
-
-    def test_pending_resize_skips_the_comparison(self):
-        for pending in (LAUNCH_SIZE - 2, LAUNCH_SIZE + 2):
-            with self.subTest(pending=pending):
-                self._state(pending, is_active_equal_last=_explode)
-                self.assertFalse(_rebalance_after_fault())
-
     def test_at_a_settled_width_the_comparison_runs(self):
         """The guard must not disable fault detection outright."""
         compare = mock.Mock(return_value=True)

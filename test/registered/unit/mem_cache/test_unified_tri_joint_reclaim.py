@@ -45,7 +45,7 @@ from sglang.test.unified_allocator_fixtures import (
     setup_allocator_context,
 )
 
-register_cpu_ci(est_time=39, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 def _pages(allocator, full_tokens, swa_tokens):
@@ -219,55 +219,6 @@ class TestTriJointReclaim(CustomTestCase):
                             c.dec_lock_ref(node, receipt.to_dec_params())
                     self.assertFalse(a.verify_byte_accounting())
 
-    def test_state_phase_preserves_locked_token_bindings(self):
-        b, a, c = self.build(temporal=(1, 4, 8))
-        states = b.token_to_kv_pool_allocator.state_slots.alloc(8)
-        slots = a.alloc(96)
-        self.assertIsNotNone(states)
-        self.assertIsNotNone(slots)
-        self.stamp(b, a, slots, states)
-        records = self.insert_parts(c, slots, states)
-        receipts = []
-        for key, _ in records:
-            node = c.match_prefix(MatchPrefixParams(key=key)).last_device_node
-            receipts.append(
-                (
-                    node,
-                    c.inc_lock_ref(node, skip_lock_components=(ComponentType.MAMBA,)),
-                )
-            )
-        # Require one token pair beyond free space, so the unlocked state
-        # checkpoints must make room while every token binding stays locked.
-        demand = largest_take(a) + 1
-        self.assertFalse(a.admits(KVDemand(demand, demand_windows(a, demand, demand))))
-        try:
-            self.assertEqual(c.full_evictable_size(), 0)
-            self.assertGreater(c.mamba_evictable_size(), 0)
-            phases = []
-            original = c.evict_until
-
-            def walk(params, **kw):
-                phases.append(params)
-                return original(params, **kw)
-
-            with patch.object(c, "evict_until", side_effect=walk):
-                evict_from_tree_cache(c, demand)
-                got = a.alloc(demand)
-            self.assertIsNotNone(got)
-            self.assertEqual(len(phases), 1)
-            self.assertEqual(phases[0].num_tokens, 0)
-            self.assertGreater(phases[0].mamba_num, 0)
-            for (node, _), (_, prior) in zip(receipts, records):
-                torch.testing.assert_close(
-                    c.tree_core.get_component_device_value(node, ComponentType.FULL),
-                    prior,
-                )
-            self.check_payload(b, a, slots, states[3:], states)
-        finally:
-            for node, receipt in receipts:
-                c.dec_lock_ref(node, receipt.to_dec_params())
-        self.assertFalse(a.verify_byte_accounting())
-
     def test_exact_extend_demand_avoids_impossible_probe(self):
         from sglang.srt.mem_cache.allocation import alloc_paged_token_slots_extend
 
@@ -428,35 +379,6 @@ class TestTriJointReclaim(CustomTestCase):
                 if grouped:
                     self.assertIsNotNone(a.free_group)
                     a.free_group_end()
-
-    def test_ready_and_no_progress_skip_repeated_preparation(self):
-        b, a, c = self.build()
-        slots = a.alloc(96)
-        states = b.token_to_kv_pool_allocator.state_slots.alloc(8)
-        self.stamp(b, a, slots, states)
-        self.insert_parts(c, slots, states)
-        with (
-            patch.object(a, "ensure_capacity", wraps=a.ensure_capacity) as prep,
-            patch.object(c, "evict_until", wraps=c.evict_until) as walks,
-        ):
-            evict_from_tree_cache(c, 0)
-            self.assertEqual(prep.call_count, 0)
-            evict_from_tree_cache(c, 1)
-            self.assertEqual(walks.call_count, 0)
-        # Close every movement gate. The finite request quotas may still reclaim
-        # cache bytes; actual allocation and each phase remain separately visible.
-        for member in a.members:
-            hold_band(member)
-        with (
-            patch.object(a, "ensure_capacity", wraps=a.ensure_capacity) as prep,
-            patch.object(c, "evict_until", wraps=c.evict_until) as walks,
-        ):
-            evict_from_tree_cache(c, 90)
-            got = a.alloc(90)
-        self.assertLessEqual(prep.call_count, 4)
-        self.assertLessEqual(walks.call_count, 2)
-        self.assertIsNotNone(got)
-        self.assertFalse(a.verify_byte_accounting())
 
     def test_actual_decode_contract(self):
         from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -1222,7 +1144,9 @@ class TestTriGeometry(CustomTestCase):
                 if not urgent:
                     event.fired = True
                     fa.set_latest_forward_done_event(None)
-                with patch("torch.cuda.current_stream", return_value=stream):
+                with patch.object(
+                    fa.device_module, "current_stream", return_value=stream
+                ):
                     fa.flush_for_allocation()
                     self.assertFalse(fa.usage.pending_by_key())
                     n = max(

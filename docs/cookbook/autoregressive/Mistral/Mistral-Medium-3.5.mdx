@@ -2,6 +2,7 @@
 title: Mistral Medium 3.5
 metatags:
     description: "Deploy Mistral Medium 3.5 with SGLang - 128B dense flagship merged model with hybrid reasoning, 256K context, vision input, and FP8 quantization."
+modalities: [text]
 ---
 
 import { MistralMedium35Deployment } from '/src/snippets/autoregressive/mistral-medium-3-5-deployment.jsx';

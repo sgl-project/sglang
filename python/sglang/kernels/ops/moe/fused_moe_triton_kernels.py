@@ -16,6 +16,7 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     scaled_fp8_quant,
     sglang_per_token_group_quant_fp8,
 )
+from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32
 from sglang.kernels.ops.quantization.int8_kernel import (
     per_token_group_quant_int8,
     per_token_quant_int8,
@@ -456,7 +457,13 @@ def fused_moe_kernel(
     if inactive_expert:
         # The down GEMM never reads inactive sorted or half-width intermediates.
         # Add/reduce outputs already hold their initial value and must stay intact.
-        if not (c_sorted or FUSE_SWIGLU or FUSE_ADD_TO_OUTPUT or FUSE_SUM_ALL_REDUCE):
+        # TODO(musa-triton): MUSA's Triton pin (srt_musa: triton==3.2.0) rejects
+        # boolean chains with more than two operands; upstream Triton >= 3.4
+        # accepts them. Collapse this back into a single `or` chain once the
+        # MUSA pin moves to >= 3.4.
+        if not (
+            (c_sorted or FUSE_SWIGLU) or (FUSE_ADD_TO_OUTPUT or FUSE_SUM_ALL_REDUCE)
+        ):
             write_zeros_to_output(
                 c_ptr,
                 stride_cm,
@@ -587,6 +594,8 @@ def fused_moe_kernel(
                     a_scale_ptrs + offs_ks * stride_ask, mask=token_mask, other=0.0
                 )
                 b_scale = tl.load(b_scale_ptrs + offs_ks * stride_bsk)
+                if use_fp8_w8a8 and b_scale.dtype == tl.uint8:
+                    b_scale = ue8m0_to_fp32(b_scale)
                 if swap_ab:
                     a, b = tl.trans(b, (1, 0)), tl.trans(a, (1, 0))
                     a_scale, b_scale = b_scale, a_scale

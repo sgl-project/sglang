@@ -311,6 +311,9 @@ def test_dashboard_uses_historical_median_and_shows_server_breakdown():
     "current_metadata,history_metadata,comparable",
     [
         ({}, {}, True),
+        ({"benchmark_ref": "main"}, {"benchmark_ref": "main"}, True),
+        ({"benchmark_ref": "main"}, {"benchmark_ref": "release/v1.0.0"}, False),
+        ({"benchmark_ref": "main"}, {}, False),
         ({"methodology": "client-e2e-v1", "warmup_requests": 1}, {}, False),
         ({}, {"methodology": "client-e2e-v1", "warmup_requests": 1}, False),
         (

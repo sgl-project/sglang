@@ -1,4 +1,5 @@
 import unittest
+from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -40,19 +41,22 @@ from sglang.test.test_utils import CustomTestCase
 
 
 def _make_fp4_method(**kwargs):
-    """Build the real method with the Ascend MX-quant op stubbed out.
-
-    Constructing it also builds the W13/W2 kernels, whose
-    ``HiddenStatesDynamicQuant`` resolves ``torch.ops.npu.npu_dynamic_mx_quant``
-    at init time; that op only exists on an NPU host. These tests cover the
-    checkpoint-loading, runner-delegation and dispatcher wiring above it, never
-    the kernel itself.
-    """
-    with patch.object(torch.ops.npu, "npu_dynamic_mx_quant", create=True):
-        return NPUW4A8MXFP4FusedMoEMethod(**kwargs)
+    """Construction must remain lazy and require no installed NPU operators."""
+    return NPUW4A8MXFP4FusedMoEMethod(**kwargs)
 
 
-class TestFP4MethodGate(unittest.TestCase):
+@contextmanager
+def _mock_dynamic_mx_quant(**kwargs):
+    op = MagicMock(**kwargs)
+    with patch(
+        "sglang.srt.hardware_backend.npu.quantization.moe_methods.npu_quant_ops",
+        SimpleNamespace(dynamic_mx_quant=op),
+        create=True,
+    ):
+        yield op
+
+
+class TestFP4MethodGate(CustomTestCase):
     def test_pre_arch35_keeps_fp8_moe_method(self):
         config = Fp8Config(is_fp4_experts=True)
         layer = FusedMoE.__new__(FusedMoE)
@@ -79,9 +83,8 @@ class TestFP4MethodGate(unittest.TestCase):
                 "sglang.srt.layers.quantization.fp8.is_npu_arch35",
                 return_value=True,
             ),
-            # The arches only pick the class; building the real W13/W2 kernels
-            # would grab torch.ops.npu.npu_dynamic_mx_quant, which exists only
-            # on an NPU host.
+            # This test covers architecture selection; runner construction is
+            # exercised separately below.
             patch(
                 "sglang.srt.hardware_backend.npu.quantization.fp4_moe_methods.NPUW4A8MXFP4MoEMethod"
             ),
@@ -91,7 +94,7 @@ class TestFP4MethodGate(unittest.TestCase):
         self.assertIsInstance(method, NPUW4A8MXFP4FusedMoEMethod)
 
 
-class TestNPUSwigluMxfp8Quant(unittest.TestCase):
+class TestNPUSwigluMxfp8Quant(CustomTestCase):
     def test_translates_runner_conventions_onto_the_ascend_c_op(self):
         # The sgl-kernel-npu op numbers the group-list layouts the other way round
         # from sglang, so count layout arrives as 1 and must leave as 0. The clamp is
@@ -131,7 +134,7 @@ class TestNPUSwigluMxfp8Quant(unittest.TestCase):
             )
 
 
-class TestReshapeMxfp4ScaleForNpu(unittest.TestCase):
+class TestReshapeMxfp4ScaleForNpu(CustomTestCase):
     def test_packs_scale_to_gmm_layout(self):
         # [E, N, K/32] -> [E, K/64, N, 2] is the packed-pair layout the GMM reads;
         # getting the transpose axis wrong silently dequantizes with the wrong scale.
@@ -167,7 +170,7 @@ class TestPrepareW4A8MxfpWeight(CustomTestCase):
         )
 
 
-class TestMxfp4ScaleWeightLoader(unittest.TestCase):
+class TestMxfp4ScaleWeightLoader(CustomTestCase):
     def test_reinterprets_e8m0_scale_as_raw_uint8(self):
         loaded = []
 
@@ -198,7 +201,7 @@ class TestMxfp4ScaleWeightLoader(unittest.TestCase):
         self.assertTrue(torch.equal(loaded[0], checkpoint_scale.view(torch.uint8)))
 
 
-class TestPairPackMxfpActScale(unittest.TestCase):
+class TestPairPackMxfpActScale(CustomTestCase):
     def test_packs_as_view(self):
         # The GMM expects a pair-packed *view* of the per-token scale, not a copy;
         # materializing a copy here would break the kernel's aliasing contract.
@@ -402,7 +405,7 @@ class _OpaqueNormalBuffer(_CudaNormalBuffer):
         return torch.empty(0), torch.empty(0), torch.empty(0), [], object(), object()
 
 
-class TestDeepEPLowLatencyMxfp8Dispatch(unittest.TestCase):
+class TestDeepEPLowLatencyMxfp8Dispatch(CustomTestCase):
     def test_mxfp4_output_dtype_enables_only_mxfp4(self):
         dispatcher = object.__new__(deepep._DeepEPDispatcherImplBase)
 
@@ -641,7 +644,7 @@ class TestDeepEPLowLatencyMxfp8Dispatch(unittest.TestCase):
         self.assertTrue(buffer.use_fp8)
 
 
-class TestW4A8MxfpGmmInputScale(unittest.TestCase):
+class TestW4A8MxfpGmmInputScale(CustomTestCase):
     def setUp(self):
         self.input = torch.randn(2, 64)
         self.input_scale = torch.ones(2, 1, 2)
@@ -663,9 +666,7 @@ class TestW4A8MxfpGmmInputScale(unittest.TestCase):
     def test_supplied_scale_skips_dynamic_quant(self):
         expected = torch.randn(2, 32)
         with (
-            patch.object(
-                torch.ops.npu, "npu_dynamic_mx_quant", create=True
-            ) as dynamic_quant,
+            _mock_dynamic_mx_quant() as dynamic_quant,
             patch.object(
                 torch.ops.npu,
                 "npu_grouped_matmul",
@@ -687,11 +688,8 @@ class TestW4A8MxfpGmmInputScale(unittest.TestCase):
         quantized_scale = torch.ones(2, 1, 2)
         expected = torch.randn(2, 32)
         with (
-            patch.object(
-                torch.ops.npu,
-                "npu_dynamic_mx_quant",
-                return_value=(quantized, quantized_scale),
-                create=True,
+            _mock_dynamic_mx_quant(
+                return_value=(quantized, quantized_scale)
             ) as dynamic_quant,
             patch.object(
                 torch.ops.npu,
@@ -772,10 +770,7 @@ class TestRunnerDelegation(CustomTestCase):
     def test_create_runner_installs_internal_kernels_before_runner(self):
         # The real constructor reads both kernels to select the activation.
         # Installing kernels after construction would fail here.
-        with (
-            patch("sglang.srt.layers.quantization.fp8._is_npu", True),
-            patch.object(torch.ops.npu, "npu_dynamic_mx_quant", create=True),
-        ):
+        with patch("sglang.srt.layers.quantization.fp8._is_npu", True):
             methods = (*self._methods(), NPUMXFP8OnlineMoEMethod())
             for method in methods:
                 with self.subTest(method=type(method).__name__):

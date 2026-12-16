@@ -7,23 +7,23 @@ The only place that decides which algorithm runs: each entry point dispatches on
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import numpy as np
 import torch
 
 from sglang.srt.runtime_context import get_exec
 from sglang.srt.sampling.watermarking.gumbel import adapter as gumbel_adapter
-from sglang.srt.sampling.watermarking.interface import NO_WATERMARK_VIEW_FIELDS
 from sglang.srt.sampling.watermarking.synthid import adapter as synthid_adapter
 
 if TYPE_CHECKING:
     from sglang.srt.arg_groups.model_override_base import ResolvingConfig
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.sampling.watermarking.interface import (
         WatermarkAdapter,
         WatermarkEngine,
+        WatermarkPrefill,
         WatermarkRows,
     )
 
@@ -76,6 +76,17 @@ def build_watermark_rows(
     )
 
 
+def build_watermark_prefill(
+    rows: WatermarkRows, reqs: Sequence[Req], num_prefill_rows: int
+) -> Optional[WatermarkPrefill]:
+    """The step's prefill rows (``WatermarkPrefill``), or None when no row seeds
+    and every row commits."""
+    features = get_exec().features
+    return _ADAPTERS[features.watermark_algorithm].build_prefill(
+        rows, reqs, num_prefill_rows, features=features
+    )
+
+
 def watermark_request_enabled(sampling_params: SamplingParams) -> bool:
     features = get_exec().features
     return _ADAPTERS[features.watermark_algorithm].request_enabled(
@@ -85,11 +96,3 @@ def watermark_request_enabled(sampling_params: SamplingParams) -> bool:
 
 def check_watermark_algorithm_args(cfg: ResolvingConfig) -> None:
     _ADAPTERS[cfg.watermark_algorithm].check_server_args(cfg)
-
-
-def watermark_view_fields(rows: Optional[WatermarkRows]) -> dict[str, Any]:
-    if rows is None:
-        return NO_WATERMARK_VIEW_FIELDS
-    return _ADAPTERS[get_exec().features.watermark_algorithm].watermark_view_fields(
-        rows
-    )
