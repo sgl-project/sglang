@@ -144,12 +144,12 @@ class Qwen3CoderDetector(BaseFormatDetector):
             return param_value
         elif param_type.startswith("num") or param_type.startswith("float"):
             try:
-                maybe_convert = (
-                    False if "." in param_value or "e" in param_value.lower() else True
-                )
-                param_value: float = float(param_value)
-                if maybe_convert and param_value.is_integer():
-                    param_value = int(param_value)
+                keep_int = "." not in param_value and "e" not in param_value.lower()
+                number = float(param_value)
+                if keep_int and number.is_integer():
+                    # Converting the float back to int can lose precision above 2**53.
+                    return int(param_value)
+                return number
             except Exception:
                 logger.warning(
                     f"Parsed value '{param_value}' of parameter '{param_name}' is not a float in tool "
