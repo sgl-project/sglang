@@ -15,7 +15,9 @@ use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
 use crate::server::mm_prefetch::image_meta::{
     compute_request_image_tokens, RequestImageTokenEstimate,
 };
-use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy, PrefetchedMedia};
+use crate::server::mm_prefetch::{
+    may_carry_http_image, shared_media_url_policy, shared_mm_process_config, PrefetchedMedia,
+};
 use crate::state::kv_events::CacheNamespace;
 use crate::token_count::TokenCount;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
@@ -337,6 +339,7 @@ impl Preprocessor {
         &self,
         openai_settings: Option<&OpenAiSettings>,
         mistral_common: bool,
+        mm_process_config: Option<&Value>,
         path: &'static str,
         model: ModelId,
         mut fields: RoutingFields,
@@ -400,14 +403,30 @@ impl Preprocessor {
         let can_forward_input_ids =
             forwarding_scope.is_some_and(|scope| scope != ForwardingScope::Never);
         let needs_tokens = should_tokenize_request(can_forward_input_ids, needs_request_tokens);
-        // Parse the full body only when rendering or routing needs tokens.
-        let parsed_body = needs_tokens
+        let vision_profile = Arc::new(
+            self.tokenizers
+                .vision_profile(&model.0)
+                .with_mm_process_config(mm_process_config),
+        );
+        // Parse the full body when rendering/routing needs text tokens, or when
+        // the request carries images and the model supports exact visual token
+        // computation (so inline image dimensions and options are not discarded
+        // on load-only / no-forwarding routes).
+        let needs_body_parse = needs_tokens
+            || (path == CHAT_PATH
+                && fields.media.images > 0
+                && vision_profile.supports_exact_computation());
+        let parsed_body = needs_body_parse
             .then(|| serde_json::from_slice(&body))
             .transpose()
             .map_err(|_| invalid_request())?;
-        let tokens = parsed_body.as_ref().and_then(|parsed_body| {
-            request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
-        });
+        let tokens = if needs_tokens {
+            parsed_body.as_ref().and_then(|parsed_body| {
+                request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
+            })
+        } else {
+            None
+        };
         // Routing tokens can replace engine tokenization only for supported chat templates.
         let forwarding = forwarding_scope
             .map(|scope| input_ids_forwarding(scope, parsed_body.as_ref(), tokens.as_ref()));
@@ -421,7 +440,6 @@ impl Preprocessor {
             && !fields.routed_experts_start_unusable
             && !streaming
             && !fans_out;
-        let vision_profile = self.tokenizers.vision_profile(&model.0);
         let mut prepared = PreparedRequest {
             path,
             model,
@@ -903,10 +921,14 @@ impl PreparedRequest {
             self.parsed_body = Some(value);
             return Ok(());
         };
-        let profile = self
-            .vision_profile
-            .clone()
-            .unwrap_or_else(|| ctx.preprocessor.tokenizers.vision_profile(&self.model.0));
+        let profile = self.vision_profile.clone().unwrap_or_else(|| {
+            Arc::new(
+                ctx.preprocessor
+                    .tokenizers
+                    .vision_profile(&self.model.0)
+                    .with_mm_process_config(shared_mm_process_config(&workers)),
+            )
+        });
         let (bytes, value, image_est) = crate::off_worker::run(|| {
             let mut value = value;
             let image_est = compute_request_image_tokens(&value, Some(&media), &profile);

@@ -25,13 +25,25 @@ const SMART_RESIZE_MIN_PIXELS: u64 = 4 * 28 * 28;
 /// `_image_placeholder_text`.
 const IMAGE_BOUNDARY_TOKENS: usize = 2;
 
+/// Effective server-level `max_pixels` override (`--mm-process-config`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectiveMaxPixels {
+    /// Confirmed from Engine runtime `/server_info`: either `Some(n)` or
+    /// `None` (confirmed no server `max_pixels` override).
+    Known(Option<u64>),
+    /// Engine runtime `mm_process_config` is unknown (not yet introspected or
+    /// heterogeneous across workers). Requests without a per-image
+    /// `max_long_side_pixel` cannot promise `Exact`.
+    Unknown,
+}
+
 /// Validated MiniMax-M3 vision preprocessing configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MiniMaxM3VisionConfig {
     pub patch_size: u32,
     pub merge_size: u32,
-    /// Optional server-level `--mm-process-config '{"image": {"max_pixels": ...}}'`.
-    pub max_pixels: Option<u64>,
+    /// Effective server-level `--mm-process-config '{"image": {"max_pixels": ...}}'`.
+    pub max_pixels: EffectiveMaxPixels,
 }
 
 impl MiniMaxM3VisionConfig {
@@ -39,8 +51,23 @@ impl MiniMaxM3VisionConfig {
         self.patch_size.saturating_mul(self.merge_size)
     }
 
+    /// Update effective runtime `mm_process_config` once introspected from the
+    /// Engine's `/server_info`.
+    pub fn with_mm_process_config(&self, mm_process_config: Option<&Value>) -> Self {
+        Self {
+            max_pixels: parse_effective_max_pixels(mm_process_config),
+            ..*self
+        }
+    }
+
     /// Resolve from checkpoint `config.json`, `preprocessor_config.json`, and
     /// optional effective runtime `mm_process_config`.
+    ///
+    /// Mirrors `_get_minimax_m31_processor` in
+    /// `python/sglang/srt/hf_transformers/processor.py`:
+    /// - `patch_size`: `preprocessor_config.patch_size` -> `vision_config.patch_size` -> `14`
+    /// - `merge_size`: `preprocessor_config.img_token_compression_config.spatial_merge_size`
+    ///   -> `preprocessor_config.merge_size` -> `vision_config.spatial_merge_size` -> `2`
     pub fn from_configs(
         model_config: Option<&Value>,
         preprocessor_config: Option<&Value>,
@@ -51,35 +78,49 @@ impl MiniMaxM3VisionConfig {
             return None;
         }
         let vision_cfg = model_config.and_then(|c| c.get("vision_config"));
-        let patch_size = preprocessor_config
+        let compression = preprocessor_config.and_then(|p| p.get("img_token_compression_config"));
+        let patch_size = match preprocessor_config
             .and_then(|p| p.get("patch_size"))
             .or_else(|| vision_cfg.and_then(|v| v.get("patch_size")))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())?;
-        let merge_size = preprocessor_config
-            .and_then(|p| p.get("merge_size"))
+        {
+            Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok())?,
+            None => 14,
+        };
+        let merge_size = match compression
+            .and_then(|c| c.get("spatial_merge_size"))
+            .or_else(|| preprocessor_config.and_then(|p| p.get("merge_size")))
             .or_else(|| vision_cfg.and_then(|v| v.get("spatial_merge_size")))
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok())?;
+        {
+            Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok())?,
+            None => 2,
+        };
         if patch_size == 0 || merge_size == 0 {
             return None;
         }
-        let max_pixels = mm_process_config
-            .and_then(|cfg| cfg.get("image"))
-            .and_then(|img| img.get("max_pixels"))
-            .and_then(Value::as_u64)
-            .filter(|&v| v > 0);
         Some(Self {
             patch_size,
             merge_size,
-            max_pixels,
+            max_pixels: parse_effective_max_pixels(mm_process_config),
         })
     }
 }
 
+fn parse_effective_max_pixels(mm_process_config: Option<&Value>) -> EffectiveMaxPixels {
+    let Some(cfg) = mm_process_config else {
+        return EffectiveMaxPixels::Unknown;
+    };
+    let max_pixels = cfg
+        .get("image")
+        .and_then(|img| img.get("max_pixels"))
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
+    EffectiveMaxPixels::Known(max_pixels)
+}
+
 /// Exact MiniMax-M3 visual token count (grid tokens + 2 boundary tokens), or
 /// explicit [`TokenComputation::Heuristic`] fallback when dimensions are
-/// missing or request options fall outside the valid spec.
+/// missing, server `max_pixels` is unknown for a request without
+/// `max_long_side_pixel`, or request options fall outside the valid spec.
 pub fn compute(
     size: Option<ImageSize>,
     options: Option<&Map<String, Value>>,
@@ -98,13 +139,26 @@ pub fn compute(
         Err(()) => return generic::compute(size, FallbackReason::UnknownPreprocessingRules),
     };
 
-    let resized = match (limit, config.max_pixels) {
-        (None, Some(max_pixels)) => smart_resize(height, width, factor, max_pixels),
+    // Per M3 priority, an explicit `max_long_side_pixel` overrides server
+    // `max_pixels`, so it can still be computed exactly even when server
+    // `mm_process_config` has not been introspected yet.
+    let (resized, exact) = match (limit, config.max_pixels) {
+        (None, EffectiveMaxPixels::Known(Some(max_pixels))) => {
+            (smart_resize(height, width, factor, max_pixels), true)
+        }
+        (None, EffectiveMaxPixels::Unknown) => {
+            let dims = compute_aligned_size(height, width, factor, DEFAULT_IMAGE_LONG_SIDE)
+                .and_then(|(h, w)| {
+                    ((u64::from(h) * u64::from(w)) <= MAX_IMAGE_PIXELS).then_some((h, w))
+                });
+            (dims, false)
+        }
         _ => {
             let cap = limit.unwrap_or(DEFAULT_IMAGE_LONG_SIDE);
-            compute_aligned_size(height, width, factor, cap).and_then(|(h, w)| {
+            let dims = compute_aligned_size(height, width, factor, cap).and_then(|(h, w)| {
                 ((u64::from(h) * u64::from(w)) <= MAX_IMAGE_PIXELS).then_some((h, w))
-            })
+            });
+            (dims, true)
         }
     };
 
@@ -112,7 +166,15 @@ pub fn compute(
         return generic::compute(size, FallbackReason::UnknownPreprocessingRules);
     };
     let grid_tokens = ((new_h / factor) as usize).saturating_mul((new_w / factor) as usize);
-    TokenComputation::Exact(grid_tokens.saturating_add(IMAGE_BOUNDARY_TOKENS))
+    let total = grid_tokens.saturating_add(IMAGE_BOUNDARY_TOKENS);
+    if exact {
+        TokenComputation::Exact(total)
+    } else {
+        TokenComputation::Heuristic {
+            estimated: total,
+            reason: FallbackReason::MissingProcessorConfig,
+        }
+    }
 }
 
 /// Matches `_check_max_long_side_pixel` in `minimax_m3_vl.py`.
@@ -215,7 +277,7 @@ mod tests {
         MiniMaxM3VisionConfig {
             patch_size: 14,
             merge_size: 2,
-            max_pixels: None,
+            max_pixels: EffectiveMaxPixels::Known(None),
         }
     }
 
@@ -251,7 +313,7 @@ mod tests {
         let cfg = MiniMaxM3VisionConfig {
             patch_size: 14,
             merge_size: 2,
-            max_pixels: Some(28 * 28 * 200),
+            max_pixels: EffectiveMaxPixels::Known(Some(28 * 28 * 200)),
         };
         assert_eq!(
             compute(
@@ -263,6 +325,46 @@ mod tests {
                 &cfg,
             ),
             TokenComputation::Exact(200 + 2)
+        );
+    }
+
+    #[test]
+    fn unknown_server_max_pixels_is_heuristic_unless_request_sets_long_side() {
+        let cfg = MiniMaxM3VisionConfig {
+            patch_size: 14,
+            merge_size: 2,
+            max_pixels: EffectiveMaxPixels::Unknown,
+        };
+        // Without per-image `max_long_side_pixel`, unknown server `max_pixels`
+        // must NOT claim `Exact`.
+        assert_eq!(
+            compute(
+                Some(ImageSize {
+                    width: 2240,
+                    height: 1120,
+                }),
+                None,
+                &cfg,
+            ),
+            TokenComputation::Heuristic {
+                estimated: 2594,
+                reason: FallbackReason::MissingProcessorConfig,
+            }
+        );
+        // With explicit valid `max_long_side_pixel`, M3 ignores server
+        // `max_pixels`, so Exact is still valid.
+        let mut opts = Map::new();
+        opts.insert("max_long_side_pixel".into(), json!(560));
+        assert_eq!(
+            compute(
+                Some(ImageSize {
+                    width: 2240,
+                    height: 1120,
+                }),
+                Some(&opts),
+                &cfg,
+            ),
+            TokenComputation::Exact(202)
         );
     }
 
@@ -295,18 +397,33 @@ mod tests {
     }
 
     #[test]
-    fn resolves_from_checkpoint_configs() {
-        let model_cfg = json!({
-            "model_type": "minimax_m3_vl",
-            "vision_config": {"patch_size": 14, "spatial_merge_size": 2}
+    fn resolves_from_official_checkpoint_configs() {
+        // Official MiniMax-M3 / MiniMax-M3.1-Flash checkpoint schema uses
+        // `img_token_compression_config.spatial_merge_size` (no top-level `merge_size`).
+        let model_cfg = json!({"model_type": "minimax_m3_vl"});
+        let official_preproc = json!({
+            "patch_size": 14,
+            "img_token_compression_config": {
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2
+            }
         });
-        let preproc = json!({"patch_size": 14, "merge_size": 2});
-        let cfg = MiniMaxM3VisionConfig::from_configs(Some(&model_cfg), Some(&preproc), None)
-            .expect("M3 config");
+        let cfg = MiniMaxM3VisionConfig::from_configs(
+            Some(&model_cfg),
+            Some(&official_preproc),
+            Some(&json!({})),
+        )
+        .expect("official M3 config");
         assert_eq!(cfg.factor(), 28);
-        assert_eq!(cfg.max_pixels, None);
+        assert_eq!(cfg.max_pixels, EffectiveMaxPixels::Known(None));
+
+        let with_cap = cfg.with_mm_process_config(Some(&json!({"image": {"max_pixels": 156800}})));
+        assert_eq!(with_cap.max_pixels, EffectiveMaxPixels::Known(Some(156800)));
 
         let other = json!({"model_type": "qwen2_vl"});
-        assert!(MiniMaxM3VisionConfig::from_configs(Some(&other), Some(&preproc), None).is_none());
+        assert!(
+            MiniMaxM3VisionConfig::from_configs(Some(&other), Some(&official_preproc), None)
+                .is_none()
+        );
     }
 }

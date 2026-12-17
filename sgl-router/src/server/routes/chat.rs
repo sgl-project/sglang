@@ -291,6 +291,7 @@ fn prepare_now<'a>(
             ctx.preprocessor.openai(
                 model_openai_settings(&workers, &model).as_deref(),
                 Worker::all_support_mistral_common_thinking(&workers),
+                crate::server::mm_prefetch::shared_mm_process_config(&workers),
                 path,
                 model,
                 fields,

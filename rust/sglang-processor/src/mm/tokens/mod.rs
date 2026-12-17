@@ -11,7 +11,7 @@ pub mod generic;
 pub mod minimax_m3;
 
 pub use generic::UNKNOWN_IMAGE_TOKENS;
-pub use minimax_m3::MiniMaxM3VisionConfig;
+pub use minimax_m3::{EffectiveMaxPixels, MiniMaxM3VisionConfig};
 
 use serde_json::{Map, Value};
 
@@ -100,6 +100,24 @@ impl VisionProfile {
         Self::Generic
     }
 
+    /// Whether this profile implements exact model-specific visual token
+    /// computation (used by callers to decide whether to parse inline image
+    /// metadata even when text tokenization is disabled).
+    pub const fn supports_exact_computation(&self) -> bool {
+        matches!(self, Self::MiniMaxM3(_))
+    }
+
+    /// Apply effective runtime `mm_process_config` introspected from the
+    /// Engine's `/server_info`.
+    pub fn with_mm_process_config(&self, mm_process_config: Option<&Value>) -> Self {
+        match self {
+            Self::MiniMaxM3(config) => {
+                Self::MiniMaxM3(config.with_mm_process_config(mm_process_config))
+            }
+            Self::Generic => Self::Generic,
+        }
+    }
+
     /// Compute visual tokens for a single image from its post-EXIF
     /// [`ImageSize`] and per-image request `options` (extra fields on the
     /// `image_url` JSON object).
@@ -147,11 +165,20 @@ mod tests {
 
     #[test]
     fn from_configs_selects_minimax_m3_exact_path() {
-        let model_cfg = json!({
-            "model_type": "minimax_m3_vl",
-            "vision_config": {"patch_size": 14, "spatial_merge_size": 2}
+        let model_cfg = json!({"model_type": "minimax_m3_vl"});
+        let official_preproc = json!({
+            "patch_size": 14,
+            "img_token_compression_config": {
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2
+            }
         });
-        let profile = VisionProfile::from_configs(Some(&model_cfg), None, None);
+        let profile = VisionProfile::from_configs(
+            Some(&model_cfg),
+            Some(&official_preproc),
+            Some(&json!({})),
+        );
+        assert!(profile.supports_exact_computation());
         assert!(matches!(profile, VisionProfile::MiniMaxM3(_)));
         assert_eq!(
             profile.compute_image_tokens(

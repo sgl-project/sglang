@@ -56,6 +56,7 @@ pub struct EngineProfile {
     /// A prefill engine answers a request for at most one token with no decode.
     pub prefill_answers_alone: bool,
     pub media_url_policy: Option<MediaUrlPolicy>,
+    pub mm_process_config: Option<serde_json::Value>,
     pub server_info_missing: bool,
 }
 
@@ -76,6 +77,7 @@ impl From<WireProtocol> for EngineProfile {
             supports_inline_system: false,
             prefill_answers_alone: false,
             media_url_policy: None,
+            mm_process_config: None,
             server_info_missing: false,
         }
     }
@@ -280,6 +282,7 @@ pub struct Worker {
     supports_inline_system: bool,
     prefill_answers_alone: bool,
     media_url_policy: Option<MediaUrlPolicy>,
+    mm_process_config: Option<serde_json::Value>,
     server_info_missing: bool,
 }
 
@@ -304,6 +307,7 @@ impl Worker {
             supports_inline_system,
             prefill_answers_alone,
             media_url_policy,
+            mm_process_config,
             server_info_missing,
         } = profile.into();
         let breaker = match cb {
@@ -338,6 +342,7 @@ impl Worker {
             supports_inline_system,
             prefill_answers_alone,
             media_url_policy,
+            mm_process_config,
             server_info_missing,
         }
     }
@@ -360,6 +365,11 @@ impl Worker {
 
     pub fn media_url_policy(&self) -> Option<&MediaUrlPolicy> {
         self.media_url_policy.as_ref()
+    }
+
+    /// Effective runtime `--mm-process-config` reported by `/server_info`.
+    pub fn mm_process_config(&self) -> Option<&serde_json::Value> {
+        self.mm_process_config.as_ref()
     }
 
     pub(crate) fn server_info_missing(&self) -> bool {

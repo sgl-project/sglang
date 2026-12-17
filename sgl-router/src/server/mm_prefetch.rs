@@ -78,6 +78,17 @@ pub fn shared_media_url_policy(workers: &[Arc<Worker>]) -> Option<MediaUrlPolicy
         .then(|| policy.clone())
 }
 
+/// Shared effective `--mm-process-config` across all workers serving a model.
+/// Returns `Some(cfg)` only when every worker reported the exact same config;
+/// returns `None` when any worker has not reported it or workers disagree.
+pub fn shared_mm_process_config(workers: &[Arc<Worker>]) -> Option<&Value> {
+    let (first, rest) = workers.split_first()?;
+    let cfg = first.mm_process_config()?;
+    rest.iter()
+        .all(|worker| worker.mm_process_config() == Some(cfg))
+        .then_some(cfg)
+}
+
 #[derive(Debug)]
 struct PrefetchedImage {
     data_url: Arc<str>,

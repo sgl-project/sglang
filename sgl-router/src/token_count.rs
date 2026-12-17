@@ -70,7 +70,7 @@ impl TokenCount {
     }
 
     pub const fn is_exact(self) -> bool {
-        self.upper_bound.is_some()
+        matches!(self.upper_bound, Some(upper) if upper == self.lower_bound)
     }
 
     /// Combine two independent [`TokenCount`] contributions (e.g. text + media).
@@ -116,5 +116,22 @@ impl TokenCount {
             (BucketMatch::Preferred, BucketMatch::Preferred) => BucketMatch::Preferred,
             _ => BucketMatch::Possible,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_token_count_is_not_exact() {
+        let bounded = TokenCount::from(TokenComputation::Bounded {
+            lower: 202,
+            upper: 802,
+        });
+        assert!(!bounded.is_exact());
+        assert_eq!(bounded.lower_bound, 202);
+        assert_eq!(bounded.upper_bound, Some(802));
+        assert!(TokenCount::from(TokenComputation::Exact(202)).is_exact());
     }
 }
