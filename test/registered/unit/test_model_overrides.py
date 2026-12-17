@@ -2492,10 +2492,7 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
 
 
 class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
-    """Hybrid FP8+NVFP4 DeepSeek-V4 checkpoints must not reach the routed
-    TRT-LLM runner on SM110/SM120, whose cubins are SM100-family only."""
-
-    def _overrides(self, moe_runner_backend="auto", **platform):
+    def _overrides(self, arch, *, hybrid=True, moe_runner_backend="auto"):
         from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
             _deepseek_v4_overrides,
         )
@@ -2507,34 +2504,41 @@ class TestDeepseekV4HybridNvfp4MoeRunner(CustomTestCase):
             moe_runner_backend=moe_runner_backend,
             _model_config=SimpleNamespace(
                 is_fp4_experts=True,
-                nvfp4_moe_meta={"group_size": 16, "exclude_modules": ["mtp.*"]},
+                nvfp4_moe_meta={"group_size": 16} if hybrid else None,
             ),
         )
         hf_config = SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
         with (
             envs.SGLANG_DSV4_FP4_DEQUANT.override(False),
-            override_platform(**platform),
+            override_platform(
+                is_hip=False,
+                is_sm90=arch == "sm90",
+                is_sm100=arch == "sm100",
+                is_sm110=arch == "sm110",
+                is_sm120=arch == "sm120",
+            ),
         ):
             return _deepseek_v4_overrides(server_args, hf_config)
 
-    def test_sm100_keeps_routed_trtllm(self):
-        overrides = self._overrides(is_sm100=True, is_sm110=False, is_sm120=False)
-        self.assertEqual(overrides["moe_runner_backend"], "flashinfer_trtllm_routed")
+    def test_hybrid_runner_follows_the_architecture(self):
+        for arch, runner in (
+            ("sm90", "marlin"),
+            ("sm100", "flashinfer_trtllm_routed"),
+            ("sm110", "flashinfer_cutlass"),
+            ("sm120", "flashinfer_cutlass"),
+        ):
+            with self.subTest(arch=arch):
+                self.assertEqual(self._overrides(arch)["moe_runner_backend"], runner)
 
-    def test_sm110_and_sm120_use_flashinfer_cutlass(self):
-        for platform in ("is_sm110", "is_sm120"):
-            with self.subTest(platform=platform):
-                overrides = self._overrides(
-                    is_sm100=False,
-                    is_sm110=platform == "is_sm110",
-                    is_sm120=platform == "is_sm120",
-                )
-                self.assertEqual(overrides["moe_runner_backend"], "flashinfer_cutlass")
+    def test_sm90_mxfp4_keeps_its_own_runner(self):
+        overrides = self._overrides("sm90", hybrid=False)
+        self.assertEqual(overrides["moe_runner_backend"], "flashinfer_mxfp4")
+
+    def test_other_platforms_keep_auto(self):
+        self.assertNotIn("moe_runner_backend", self._overrides("other"))
 
     def test_explicit_backend_is_respected(self):
-        overrides = self._overrides(
-            "flashinfer_trtllm_routed", is_sm100=False, is_sm110=False, is_sm120=True
-        )
+        overrides = self._overrides("sm120", moe_runner_backend="marlin")
         self.assertNotIn("moe_runner_backend", overrides)
 
 

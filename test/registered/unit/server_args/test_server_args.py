@@ -1286,22 +1286,23 @@ class TestPrepareServerArgs(CustomTestCase):
             )
 
     def test_flashinfer_cutlass_accepts_fp8_only_with_hybrid_nvfp4_moe(self):
-        # Hybrid FP8+NVFP4 checkpoints (nvidia/DeepSeek-V4-*-NVFP4) declare
-        # quant_method=fp8 but build NVFP4 experts that CUTLASS runs.
-        def resolve(nvfp4_moe_meta):
+        def resolve(quantization, nvfp4_moe_meta):
             args = ServerArgs(
                 model_path="dummy",
-                quantization="fp8",
+                quantization=quantization,
                 moe_runner_backend="flashinfer_cutlass",
             )
             args._model_config = SimpleNamespace(nvfp4_moe_meta=nvfp4_moe_meta)
             handle_missing_default_values(args)
             handle_moe_kernel_config(args)
 
+        meta = {"group_size": 16}
         with override_platform(is_sm120=True):
-            resolve({"group_size": 16})
+            resolve("fp8", meta)
             with self.assertRaisesRegex(AssertionError, "Invalid quantization 'fp8'"):
-                resolve(None)
+                resolve("fp8", None)
+            with self.assertRaisesRegex(AssertionError, "Invalid quantization 'awq'"):
+                resolve("awq", meta)
 
     def test_draft_moe_runner_backend_explicitness(self):
         # The draft's NVFP4 MoE layers take their own answer from the draft's
