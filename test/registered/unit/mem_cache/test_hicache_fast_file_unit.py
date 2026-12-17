@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import torch
@@ -598,6 +599,38 @@ class TestParallelReads(FastFileTestBase):
 
 
 class TestCapEviction(FastFileTestBase):
+    def test_duplicate_write_republishes_page_evicted_after_stat(self):
+        b = self.make_backend(
+            max_size="100",
+            evict_high_watermark=0.75,
+            evict_low_watermark=0.25,
+            enable_metadata_cache=True,
+            metadata_ttl=-1.0,
+        )
+        self.assertTrue(b.set("a", _t(100, fill=1)))
+        key = b._get_suffixed_key("a")
+        path = b._page_path(key)
+        getsize = os.path.getsize
+
+        def stat_then_evict(filename):
+            size = getsize(filename)
+            if filename == path:
+                # Force eviction between the writer's stat and its duplicate check.
+                freed = worker.submit(b._evictor._preevict_batch).result(timeout=5)
+                self.assertEqual(freed, 100)
+            return size
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            with mock.patch("os.path.getsize", side_effect=stat_then_evict):
+                self.assertTrue(b.set("a", _t(100, fill=2)))
+
+        self.assertTrue(b.metadata_cache.contains(key))
+        self.assertTrue(os.path.exists(path))
+        snapshot = b._evictor.snapshot()
+        self.assertEqual(snapshot["total_bytes"], getsize(path))
+        self.assertEqual(snapshot["pending_writes"], 0)
+        self.assertTrue(torch.all(b.get("a", _t(100)) == 2))
+
     def test_external_delete_drops_stale_accounting_on_read(self):
         b = self.make_backend(max_size="200")
         self.assertTrue(b.set("a", _t(100)))

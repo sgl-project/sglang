@@ -5,8 +5,8 @@
 
 The evictor owns the LRU recency index, per-file size accounting, free-space
 probing, the startup scan, and victim removal for one namespace directory.
-Without ``max_size`` or ``min_free_space`` it is inert: ``reserve`` always
-admits and every other call is a no-op.
+Without ``max_size`` or ``min_free_space`` it always admits writes and skips
+LRU accounting.
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 from sglang.srt.utils.common import human_readable_int
@@ -106,11 +107,13 @@ class LRUFileEvictor:
         is_mla_model: bool,
         extra_config: dict,
         on_evict: Optional[Callable[[str], None]] = None,
+        on_touch: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.file_path = file_path
         self.config_suffix = config_suffix
         self._tp_rank = tp_rank
         self._on_evict = on_evict
+        self._on_touch = on_touch
         # MLA ranks share one namespace, so rank 0 owns the bookkeeping.
         self._is_storage_owner = (not is_mla_model) or tp_rank == 0
 
@@ -292,29 +295,45 @@ class LRUFileEvictor:
 
     def touch(
         self, suffixed_key: str, tensor_path: str, *, size: Optional[int] = None
-    ) -> None:
-        """Mark a page MRU, adopting an untracked on-disk file if needed.
+    ) -> bool:
+        """Refresh a page and its metadata, returning False if it was lost.
 
-        Pass ``size`` when the caller already knows the on-disk size; it also
-        corrects a stale accounted size.
+        Writers pass the size observed under the write stripe. Eviction does
+        not take that stripe, so an untracked page must be checked again.
         """
-        if not self._eviction_enabled:
-            return
-        if size is None:
-            with self._lock:
-                if suffixed_key in self._lru:
-                    self._lru.move_to_end(suffixed_key, last=True)
-                    return
+        with self._lock if self._eviction_enabled else nullcontext():
+            if self._eviction_enabled and not self._touch_locked(
+                suffixed_key, tensor_path, size
+            ):
+                return False
+            # Publish before a subsequent eviction can invalidate the entry.
+            if self._on_touch is not None:
+                self._on_touch(suffixed_key)
+        return True
+
+    def _touch_locked(
+        self, suffixed_key: str, tensor_path: str, size: Optional[int]
+    ) -> bool:
+        if suffixed_key not in self._lru:
             try:
-                size = os.path.getsize(tensor_path)
+                actual = os.path.getsize(tensor_path)
+            except FileNotFoundError:
+                return False
             except OSError:
-                return
-        with self._lock:
-            previous = self._lru.pop(suffixed_key, None)
-            if previous is not None:
-                self._total_bytes -= previous
+                if size is not None:
+                    # Writers must not overwrite a page they cannot stat.
+                    raise
+                return False
+            if size is not None and actual != size:
+                return False
+            size = actual
+        if size is None:
+            self._lru.move_to_end(suffixed_key)
+        else:
+            previous = self._lru.pop(suffixed_key, 0)
             self._lru[suffixed_key] = size
-            self._total_bytes += size
+            self._total_bytes += size - previous
+        return True
 
     def forget(self, suffixed_key: str) -> bool:
         """Drop the accounting of a page that is missing or was removed.
