@@ -453,10 +453,19 @@ recovered. Results without an identifiable request are logged and discarded;
 affected requests still rely on `--disagg-timeout`. Reported worker errors release
 their scheduling capacity and reserved receive slots so later requests can run.
 
-The HTTP frontend-to-head hop uses restricted pickle decoding. It accepts request
+The head and each input encoder independently use restricted decoding. They accept request
 data and the server-selected sampling contract, including annotated data types
-from out-of-tree models, but rejects arbitrary Python globals. Custom objects or
+from out-of-tree models, and reject arbitrary Python globals. Custom objects or
 callbacks in `Any` fields are not automatically authorized.
+
+Single-machine pools keep work and result sockets on loopback even when the HTTP
+server listens on all interfaces. For standalone workers, set
+`--disagg-p2p-hostname` to the worker's private address. The worker binds its work
+socket to that address and advertises it to the head. Wildcard addresses are invalid.
+
+To restrict TCP work and result connections, set `SGLANG_ZMQ_ALLOWED_PEERS`
+on both sides to the peer IPs, including loopback for colocated peers. On
+multi-interface hosts, use `SGLANG_ZMQ_SOURCE_IP` to select the outgoing address.
 
 Keep scheduler and worker ports on a trusted private network. Restricted decoding
 does not authenticate peers, prevent resource-exhaustion attacks, harden every
@@ -482,7 +491,7 @@ restart.
     <tr>
       <td><code>--disagg-p2p-hostname</code></td>
       <td><code>127.0.0.1</code></td>
-      <td>RDMA-reachable hostname/IP of this instance</td>
+      <td>Private hostname or IP for P2P transfers and the standalone worker listener</td>
     </tr>
     <tr>
       <td><code>--disagg-ib-device</code></td>
@@ -553,7 +562,7 @@ raise an error; they are not silently reduced to fit.
   <tbody>
     <tr>
       <td><code>--disagg-timeout</code></td>
-      <td><code>600</code></td>
+      <td><code>3600</code></td>
       <td>Timeout (seconds) for pending requests</td>
     </tr>
     <tr>

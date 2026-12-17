@@ -20,7 +20,7 @@ import torch
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-large")
 
 flashinfer_fused_moe = pytest.importorskip("flashinfer.fused_moe")
 
@@ -84,12 +84,6 @@ class _MockLayer:
         # gate/up row layout (``gate_up_interleaved``) and the activation. A
         # real ``FusedMoE`` always carries one, so the stand-in does too.
         self.moe_runner_config = MoeRunnerConfig()
-
-
-class _MockTopKOutput:
-    def __init__(self, weights, ids):
-        self.topk_weights = weights
-        self.topk_ids = ids
 
 
 def _make_random_mxfp4(num_experts, hidden, inter, seed=0):
