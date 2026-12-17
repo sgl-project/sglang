@@ -17,6 +17,7 @@ A hybrid model can resume a prefix only from a position where the tree holds a r
 ## Where it lives
 
 - `MambaComponent._defers_checkpoint` / `prepare_for_caching_req` (`mem_cache/unified_cache/components/mamba.py`): below level 3 a running request's checkpoint donates nothing and inserts nothing, except at its fork point or a PD prefill worker's complete prompt. `InsertParams.mamba_checkpoint_deferred` tells `cleanup_after_caching_req` to keep `mamba_last_track_seqlen`, so the finished insert still lands the prompt-end state.
+- `--enable-hybrid-cache-prompt-end-checkpoint` (off by default, `MambaComponent.publishes_prompt_end`): at level 2 every worker that tracked the prompt end publishes it, not only a PD prefill worker. A checkpoint that then finds no free state slot keeps the request's state and tracked length (`mamba_checkpoint_deferred`), so its finish can still publish the prompt end; with the option off it is dropped, as before. When to turn it on, and what it costs, is in `docs/docs/advanced_features/hybrid_cache_checkpoints.mdx`.
 - `exec.mamba.mamba_path_state_cap` (derived, `arg_groups/overrides.py::mamba_path_state_cap_of`) feeds the cap to both tree cores.
 - A tree with sliding-window slots keeps checkpointing every chunk at level 2: prefill frees window rows only behind a checkpoint the tree takes.
 
@@ -52,4 +53,5 @@ Prefix-cache claims need path evidence, not just a hit rate.
 
 - `--mamba-max-states-per-path -1` is an explicit "unlimited", not "unset"; it overrides level 2's soft cap of 1.
 - The PD prefill exception keys on `len(origin_input_ids)`: the insert that covers the whole prompt keeps its state.
+- With `--enable-hybrid-cache-prompt-end-checkpoint`, a PD decode worker's prebuilt request still publishes no prompt end: with an extra-buffer strategy it arrives with the prompt's live state but no tracked snapshot (`mamba_last_track_seqlen` is `None`). The prefill worker published that prompt end.
 - Pool splits tuned on AgentX (see the `compute-mamba-ratio` skill) depend on the workload and checkpoint configuration. Recheck both state and KV residency when changing levels; do not copy a tuned split without validation.
