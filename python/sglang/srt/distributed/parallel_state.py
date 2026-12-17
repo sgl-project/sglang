@@ -26,9 +26,11 @@ If you only need to use the distributed environment without model/pipeline
 import contextlib
 import functools
 import gc
+import ipaddress
 import logging
 import os
 import pickle
+import socket
 import sys
 import warnings
 import weakref
@@ -2719,7 +2721,16 @@ def get_default_distributed_backend(device: str) -> str:
 _GLOBAL_TCP_STORE_HOST_KEY = "sglang_global_tcp_store_host"
 
 
-def _is_own_address(host: str) -> bool:
+def _is_own_routable_address(host: str) -> bool:
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%")[0])
+        # Rank 0 can bind these, but on another node they mean that node.
+        if ip.is_loopback or ip.is_unspecified:
+            return False
     try:
         try_bind_socket(host, 0).close()
         return True
@@ -2734,10 +2745,10 @@ def _pick_global_tcp_store_host(
     if master_ip:
         return master_ip
     # Dynamic launches open the store port on the --dist-init-addr NIC; keep it
-    # when it is rank 0's own address (a k8s Service address is not).
+    # when peers can reach rank 0 there (a k8s Service address is not rank 0's).
     if allow_dynamic_membership and dist_init_addr:
         host = urlsplit(dist_init_addr).hostname
-        if host and _is_own_address(host):
+        if host and _is_own_routable_address(host):
             return host
     return get_local_ip_auto()
 
