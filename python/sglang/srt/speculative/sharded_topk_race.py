@@ -323,9 +323,44 @@ def _t1_select_kernel(x_ptr, stride, S, start, bk_ptr, nbr, ck_ptr, out_ptr,
         tl.store(out_ptr + row * KP + j, res)
 
 
-def tail1_top20(x, start, state, push=None):
+_fs_state = [None]  # FS select: None = not tried, True = compiled and loaded, False = unavailable
+_fs_logged: set = set()
+
+
+def fs_prepare(device):
+    """Compile the one-warp-a-row select (tsel3_fs) and launch it once eagerly (module load outside graph capture)."""
+    if _fs_state[0] is None:
+        try:
+            from sglang.srt.speculative import tsel3_fs
+
+            x = torch.zeros((1, 64), dtype=torch.bfloat16, device=device)
+            bk = torch.full((_T1_NBP,), FLOOR, dtype=torch.int64, device=device)
+            out = torch.empty((1, KP), dtype=torch.int64, device=device)
+            tsel3_fs.launch(x, 0, bk, 32, out)
+            torch.cuda.synchronize(device)
+            _fs_state[0] = True
+        except Exception as e:
+            import logging
+
+            logging.getLogger(__name__).warning("Top-20 select: one-warp-a-row kernel unavailable, Triton select kept: %s", e)
+            _fs_state[0] = False
+    return _fs_state[0]
+
+
+def _fs_ready(x, push):
+    from sglang.srt.speculative import tsel3_fs
+
+    if not tsel3_fs.takes(x, 1 if push is None else push.nranks):
+        return False
+    if _fs_state[0] is None and not torch.cuda.is_current_stream_capturing():
+        fs_prepare(x.device)
+    return _fs_state[0] is True
+
+
+def tail1_top20(x, start, state, push=None, fs=None):
     """shard_top20(x, start, state) bits (keys [rows, KP], top 20 sorted then floor) in two short passes; None when
-    the shard is wider than the state's bucket slots."""
+    the shard is wider than the state's bucket slots. fs (default: Rubin TEP) runs the select pass as one warp a row
+    (tsel3_fs, the same bits)."""
     rows, S = x.shape
     chunks = triton.cdiv(S, _T1_SPAN)
     nbr = chunks * (_T1_SPAN // _T1_BK)
@@ -336,6 +371,17 @@ def tail1_top20(x, start, state, push=None):
         x, x.stride(0), S, start, state["t1_bk"], NBP=_T1_NBP, SPAN=_T1_SPAN, BK=_T1_BK, FLOOR=FLOOR,
         num_warps=_T1_W1,
     )
+    if (_on_rubin_tep() if fs is None else fs) and _fs_ready(x, push):
+        from sglang.srt.speculative import tsel3_fs
+
+        tsel3_fs.launch(x, start, state["t1_bk"], nbr, out, push, None if push is None else push.peer_ptrs)
+        if (rows, push is not None) not in _fs_logged:
+            import logging
+
+            _fs_logged.add((rows, push is not None))
+            logging.getLogger(__name__).info("Top-20 select: one-warp-a-row kernel in use: rows=%d S=%d push=%d",
+                                             rows, S, push is not None)
+        return out
     extra = {} if push is None else dict(
         pv_ptr=push.peers, state_ptr=push.state, rank=push.rank, NRANKS=push.nranks, WORDS=push.words, PUSH=True,
         REV=push.nranks > 1 and push.rank % 2 == 0,
@@ -407,7 +453,10 @@ class KeyGather:
         torch.cuda.synchronize()
         dist.barrier(group=barrier_group if barrier_group is not None else group)
         self.peers = torch.tensor(list(self.hdl.buffer_ptrs), dtype=torch.int64, device=device)
+        self.peer_ptrs = tuple(int(p) for p in self.hdl.buffer_ptrs)  # tsel3_fs kernel arguments
         self.state = torch.ones(1, dtype=torch.int32, device=device)
+        if _on_rubin_tep():
+            fs_prepare(device)
 
     def __call__(self, keys):
         rows = keys.shape[0]
