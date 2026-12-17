@@ -7060,8 +7060,6 @@ class Scheduler(
                 # Their steps are counted through the batches above.
                 ListKind.DECODING,
                 ListKind.PREFILL_LAUNCHED,
-                # Only the part the last round ran is counted, via last_batch.
-                ListKind.DLLM,
                 # Held across a weight update, whose cache flush needs idle.
                 ListKind.PD_HELD,
                 # Counted by uocr blocks_flush below.
@@ -7071,10 +7069,11 @@ class Scheduler(
                 ListKind.DEFERRED,
             }
         if ignore_waiting:
-            busy_lists.discard(ListKind.WAITING)
-            # A PD-decode request waiting with its transferred KV still owns
-            # its request row; a flush would free it.
-            idle &= not any(r.kv.holds_kv for r in self.waiting_queue)
+            # Transferred PD-decode KV and retained dLLM blocks can outlive
+            # last_batch. A paused flush must preserve their request rows.
+            for kind in (ListKind.WAITING, ListKind.DLLM):
+                busy_lists.discard(kind)
+                idle &= not any(r.kv.holds_kv for r in lists.get(kind, ()))
         idle &= not any(lists.get(name) for name in busy_lists)
 
         if not for_health_check:
