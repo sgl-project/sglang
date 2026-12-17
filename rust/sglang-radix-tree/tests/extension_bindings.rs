@@ -1,3 +1,8 @@
+//! A crate that depends on `mem_cache` wraps `UnifiedTreeCore` in its own type
+//! and generates the Python class for it with `tree_core_binding!`. The
+//! generated class needs PyO3, so this test builds only with the
+//! `python-extension` feature.
+
 #![cfg(feature = "python-extension")]
 
 use std::ops::{Deref, DerefMut};
