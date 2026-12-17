@@ -1035,9 +1035,7 @@ class Step5ForConditionalGeneration(nn.Module):
                             forward_batch.mm_input_embeds.dtype
                         )
                 input_embeds = mm_embeds
-        return self.language_model(
-            input_ids, positions, forward_batch, input_embeds
-        )
+        return self.language_model(input_ids, positions, forward_batch, input_embeds)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         vision_params = (

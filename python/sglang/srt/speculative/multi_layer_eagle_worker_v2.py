@@ -720,6 +720,8 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.extend_start_loc,
                     forward_batch.extend_seq_lens,
                 )
+                forward_batch.replace_embeds = None
+                forward_batch.replace_positions = None
 
         self._seed_boundary_kv_stash(forward_batch, target_hidden_states)
 
