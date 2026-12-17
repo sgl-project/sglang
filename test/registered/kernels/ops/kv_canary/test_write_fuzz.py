@@ -71,6 +71,9 @@ def _draw_random_write_inputs(rng: random.Random) -> WriteFuzzInputs:
     src_count = rng.choice([1, 2, 4])
     page_size = rng.choice([1, 16])
     bytes_per = rng.choice([16, 64, 128])
+    # Some sources keep a slot's bytes in segments, as an HND page keeps one per head.
+    num_segments = rng.choice([1, 1, 2, 3])
+    segment_gap = rng.choice([0, 16])
     kernel_kind = rng.choice(list(CanaryLaunchTag))
     ring_capacity = rng.choice([16, 64, 256])
 
@@ -86,6 +89,9 @@ def _draw_random_write_inputs(rng: random.Random) -> WriteFuzzInputs:
         num_slots=num_slots,
         device=_DEVICE,
         rng=rng,
+        fill_strategy="random_bytes",
+        num_segments=num_segments,
+        segment_gap=segment_gap,
     )
     sources_ref = clone_real_kv_sources(sources_cuda)
 
