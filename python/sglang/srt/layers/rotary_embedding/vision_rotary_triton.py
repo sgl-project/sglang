@@ -15,6 +15,7 @@ def _vision_rot_pos_emb_kernel(
     freqs_ptr,
     cu_seqlens_ptr,
     grid_thw_ptr,
+    num_images,
     spatial_merge_size: tl.constexpr,
     half_dim: tl.constexpr,
     freqs_stride_seq: tl.constexpr,
@@ -26,7 +27,7 @@ def _vision_rot_pos_emb_kernel(
     img_start = tl.load(cu_seqlens_ptr)
     img_idx = 0
     found = False
-    for i in range(64):
+    for i in range(num_images):
         next_start = tl.load(cu_seqlens_ptr + i + 1)
         if pid < next_start and not found:
             img_start = tl.load(cu_seqlens_ptr + i)
@@ -96,6 +97,7 @@ def triton_vision_rot_pos_emb(
         freqs_cached,
         cu_seqlens,
         grid_thw_gpu,
+        num_images=num_images,
         spatial_merge_size=spatial_merge_size,
         half_dim=half_dim,
         freqs_stride_seq=freqs_cached.stride(0),
