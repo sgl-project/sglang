@@ -455,6 +455,61 @@ def test_gated_dispatch_runs_the_first_eligible_backend(monkeypatch):
     assert selected == [KernelBackend.TRITON, KernelBackend.JIT]
 
 
+@pytest.mark.parametrize("gated", [False, True])
+def test_backend_dropped_from_auto_backend_methods_is_never_selected(
+    monkeypatch, gated
+):
+    class _DropsTriton(BaseFusedOp):
+        op = "test.drops_triton"
+        priority = (KernelBackend.TRITON, KernelBackend.JIT, KernelBackend.TORCH)
+        capabilities = {
+            KernelBackend.TRITON: frozenset(),
+            KernelBackend.JIT: frozenset(),
+        }
+
+        def forward_native(self, x):
+            return "native"
+
+        def forward_triton(self, x):
+            return "triton"
+
+        def forward_jit(self, x):
+            return "jit"
+
+        def _auto_backend_methods(self):
+            return tuple(
+                c
+                for c in super()._auto_backend_methods()
+                if c[0] is not KernelBackend.TRITON
+            )
+
+    class _GatedDropsTriton(_DropsTriton):
+        def backend_eligible(self, backend, *args, **kwargs):
+            return super().backend_eligible(backend, *args, **kwargs)
+
+    _mock_platform(monkeypatch, key="", info=_CPU)
+    op = _GatedDropsTriton() if gated else _DropsTriton()
+    assert op._auto_backend_candidates() == (KernelBackend.JIT,)
+    assert op.auto_selected_backend() is KernelBackend.JIT
+    assert _selected_and_ran(op, torch.zeros(4)) is KernelBackend.JIT
+
+
+def test_torch_compile_in_priority_runs_forward_torch_compile(monkeypatch):
+    class _CompileFirst(BaseFusedOp):
+        op = "test.compile_first"
+        priority = (KernelBackend.TORCH_COMPILE, KernelBackend.TORCH)
+
+        def forward_native(self, x):
+            return "native"
+
+        def forward_torch_compile(self, x):
+            return "torch_compile"
+
+    _mock_platform(monkeypatch, key="", info=_CPU)
+    op = _CompileFirst()
+    assert _selected_and_ran(op, torch.zeros(4)) is KernelBackend.TORCH_COMPILE
+
+
 def test_selected_backend_names_a_backend_pinned_in_init(monkeypatch):
     class _Pinned(_UndeclaredBackendOp):
         def __init__(self, pin):

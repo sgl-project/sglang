@@ -543,8 +543,9 @@ class BaseFusedOp(nn.Module, ABC):
             self.capabilities.get(backend, frozenset()), _platform()
         )
 
-    def _auto_backend_candidates(self) -> Tuple[KernelBackend, ...]:
-        """Kernel backends participating in auto-selection, best first.
+    def _auto_backend_methods(self) -> Tuple[Tuple[KernelBackend, Callable], ...]:
+        """Kernel backends participating in auto-selection with their bound
+        methods, best first.
 
         A backend qualifies when its method is overridden *and* the op
         declares it in :attr:`capabilities` (``TORCH_COMPILE`` needs no
@@ -557,14 +558,18 @@ class BaseFusedOp(nn.Module, ABC):
             if backend is KernelBackend.TORCH:
                 continue
             if backend is KernelBackend.TORCH_COMPILE:
-                candidates.append(backend)
+                candidates.append((backend, self.forward_torch_compile))
                 continue
-            if (
-                backend in self.capabilities
-                and self._defined_method(BACKEND_METHODS[backend]) is not None
-            ):
-                candidates.append(backend)
+            if backend not in self.capabilities:
+                continue
+            method = self._defined_method(BACKEND_METHODS[backend])
+            if method is not None:
+                candidates.append((backend, method))
         return tuple(candidates)
+
+    def _auto_backend_candidates(self) -> Tuple[KernelBackend, ...]:
+        """Kernel backends participating in auto-selection, best first."""
+        return tuple(backend for backend, _ in self._auto_backend_methods())
 
     def auto_selected_backend(self) -> Optional[KernelBackend]:
         """The kernel backend auto-selection picks on this platform, or
@@ -634,10 +639,7 @@ class BaseFusedOp(nn.Module, ABC):
             return self.forward_native
 
         # 4) Optimized kernel backends by priority.
-        candidates = tuple(
-            (backend, getattr(self, BACKEND_METHODS[backend]))
-            for backend in self._auto_backend_candidates()
-        )
+        candidates = self._auto_backend_methods()
         if candidates:
             if self._defined_method("backend_eligible") is not None:
                 # Per-call shape/dtype gates: keep selection dynamic.

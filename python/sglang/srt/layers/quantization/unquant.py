@@ -838,6 +838,13 @@ def _bf16_gemm_dispatch_impl(
     for provider in _BF16_GEMM_PROVIDERS:
         output = provider(x, weight, bias, addend)
         if output is not None:
+            if (
+                _flashinfer_autotuner is not None
+                and _flashinfer_autotuner.is_tuning_mode
+            ):
+                # FlashInfer syncs each tuning call across TP ranks;
+                # a provider may decline on some ranks only (bias is on rank 0 only).
+                _bf16_low_m_autotune(x, weight, bias)
             return output
     output = _bf16_low_m_autotune(x, weight, bias)
     if output is not None:

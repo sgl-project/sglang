@@ -203,6 +203,35 @@ class TestBf16GemmProvider(CustomTestCase):
         self.assertEqual(asked, ["first", "second"])
         self.assertTrue(torch.equal(out, F.linear(x, weight)))
 
+    def test_tuning_profiles_the_same_calls_whether_a_provider_takes_them(self):
+        """Under FlashInfer tuning, TP ranks must issue the same profiling calls
+        even when a provider takes a call on some ranks and declines it on others."""
+        x, weight = _operands(32)
+        bias = torch.zeros(N, dtype=torch.bfloat16)
+        profiled = []
+
+        def mm(a, b, bias, *, pdl, out, backend):
+            profiled.append(a.shape[0])
+            return F.linear(a, b.T)
+
+        def bias_free_only(x, weight, bias, addend):
+            return None if bias is not None else F.linear(x, weight)
+
+        unquant.register_bf16_gemm_provider(bias_free_only)
+        tuner = patch.object(
+            unquant, "_flashinfer_autotuner", SimpleNamespace(is_tuning_mode=True)
+        )
+        operands_ok = patch.object(
+            unquant, "_low_m_autotune_operands_ok", lambda x, w: True
+        )
+        with patch.object(unquant, "_mm_bf16", mm), tuner, operands_ok:
+            per_rank = []
+            for rank_bias in (bias, None):
+                profiled.clear()
+                unquant._bf16_gemm_dispatch_impl(x, weight, rank_bias)
+                per_rank.append(list(profiled))
+        self.assertEqual(per_rank, [[16], [16]])
+
 
 if __name__ == "__main__":
     unittest.main()
