@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import re
 from typing import Iterable
 
@@ -10,44 +11,111 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.kernels.ops.activation.activation import relu2
+from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
 from sglang.kernels.ops.layernorm.ergo_norm_residual import ergo_norm_residual_norm
 from sglang.kernels.ops.layernorm.fused_rmsnorm import fused_rmsnorm
 from sglang.kernels.ops.moe import ep_moe_kernels as _ep
+from sglang.kernels.ops.moe.ergo import finalize_local_routes, pack_shared_routed
 from sglang.srt.configs.ergo import ErgoConfig
+from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    use_symmetric_memory,
+)
 from sglang.srt.layers import linear as _lin
 from sglang.srt.layers import vocab_parallel_embedding as _vpe
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.moe.ergo_mega_moe import (
+    allocate_ergo_mega_moe_buffer,
+    check_ergo_mega_moe_parallelism,
+    forward_ergo_mega_moe,
+    use_ergo_mega_moe,
+)
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
-from sglang.srt.layers.moe.token_dispatcher import base as _td
+from sglang.srt.layers.moe.host_backed_experts import (
+    is_ergo_host_backed_layer,
+    resolve_ergo_host_backed_plan,
+    validate_host_memory_for_experts,
+)
+from sglang.srt.layers.moe.mega_moe import MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
+from sglang.srt.layers.moe.token_dispatcher.base import (
+    CombineInput,
+    DispatchOutput,
+    RoutewiseLayout,
+)
 from sglang.srt.layers.moe.token_dispatcher.deepep_v2 import DeepEPv2CombineInput
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
-from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend, get_moe_runner_backend
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.fp8_utils import mxfp8_group_quantize
-from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod, Mxfp4OnlineMoEMethod
+from sglang.srt.layers.quantization.mxfp4 import (
+    Mxfp4Config,
+    Mxfp4MoEMethod,
+    Mxfp4OnlineMoEMethod,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    eager_on_graph,
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
+from sglang.srt.runtime_context import get_forward, get_parallel
+from sglang.srt.utils import is_gfx95_supported
+
+_is_gfx95 = is_gfx95_supported()
+
+logger = logging.getLogger(__name__)
 
 
 class ErgoModel(nn.Module):
     def __init__(self, c: ErgoConfig, qcfg=None, prefix: str = "") -> None:
         super().__init__()
         self.config, self.compute_dtype = c, torch.get_default_dtype()
+        plan = resolve_ergo_host_backed_plan(c, qcfg, compute_dtype=self.compute_dtype)
+        self.gpu_expert_layers = plan.gpu_expert_layers
+        if plan.host_expert_layers > 0:
+            first_host_layer = c.num_dense_blocks + plan.gpu_expert_layers
+            _validate_host_backed_experts(qcfg, layer_id=first_host_layer)
+            parallel = get_parallel()
+            validate_host_memory_for_experts(plan, rank=parallel.moe_ep_rank)
+            if parallel.tp_rank == 0:
+                logger.info(
+                    "Host-backed Ergo experts: %d/%d routed layers on GPU, "
+                    "%d in pinned host memory (min_free=%.2f GiB, "
+                    "per_layer=%.2f GiB, reserved=%.2f GiB).",
+                    plan.gpu_expert_layers,
+                    plan.num_routed_layers,
+                    plan.host_expert_layers,
+                    plan.min_free_gpu_bytes / (1 << 30),
+                    plan.per_layer_weight_bytes / (1 << 30),
+                    plan.reserved_gpu_bytes / (1 << 30),
+                )
         dp, pfx = is_dp_attention_enabled(), add_prefix("tok_embeddings", prefix)
         kw = {"params_dtype": torch.float32, "use_attn_tp_group": dp, "prefix": pfx}
         self.tok_embeddings = _vpe.VocabParallelEmbedding(
             c.vocab_size, c.hidden_size, **kw
         )
         self.layers = nn.ModuleList(
-            ErgoBlock(c, i, qcfg, add_prefix(f"layers.{i}", prefix))
+            ErgoBlock(
+                c,
+                i,
+                qcfg,
+                add_prefix(f"layers.{i}", prefix),
+                host_backed_experts=is_ergo_host_backed_layer(
+                    c, i, self.gpu_expert_layers
+                ),
+            )
             for i in range(c.num_hidden_layers)
         )
         self.norm = ErgoRMSNorm(c.hidden_size, c.rms_norm_eps)
         self.aux_capture_layer_ids: tuple[int, ...] = ()
+        if use_ergo_mega_moe() and c.num_experts:
+            self._derived_weight_cache_error = MEGA_MOE_ONLINE_UPDATE_ERROR_DEEPEP_V2
 
     @torch.no_grad()
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
@@ -136,7 +204,15 @@ class ErgoForCausalLM(nn.Module):
 
 
 class ErgoBlock(nn.Module):
-    def __init__(self, c: ErgoConfig, lid: int, qcfg, prefix: str) -> None:
+    def __init__(
+        self,
+        c: ErgoConfig,
+        lid: int,
+        qcfg,
+        prefix: str,
+        *,
+        host_backed_experts: bool = False,
+    ) -> None:
         super().__init__()
         h, eps = c.hidden_size, c.rms_norm_eps
         self.attention_norm, self.ffn_norm = ErgoRMSNorm(h, eps), ErgoRMSNorm(h, eps)
@@ -147,7 +223,9 @@ class ErgoBlock(nn.Module):
         if not c.num_experts or lid < c.num_dense_blocks:
             self.feed_forward = ErgoDenseFeedForward(c, not c.num_experts, pfx)
         else:
-            self.feed_forward = ErgoMoEFeedForward(c, lid, qcfg, pfx)
+            self.feed_forward = ErgoMoEFeedForward(
+                c, lid, qcfg, pfx, host_backed_weights=host_backed_experts
+            )
         self.post_ffn_norm = ErgoRMSNorm(h, eps)
         self.post_ffn_residual = ErgoResidual(h)
 
@@ -221,7 +299,15 @@ class ErgoDenseFeedForward(nn.Module):
 
 
 class ErgoMoEFeedForward(nn.Module):
-    def __init__(self, c: ErgoConfig, lid: int, qcfg, prefix: str) -> None:
+    def __init__(
+        self,
+        c: ErgoConfig,
+        lid: int,
+        qcfg,
+        prefix: str,
+        *,
+        host_backed_weights: bool = False,
+    ) -> None:
         super().__init__()
         p = get_parallel()
         # Per-expert norm precedes route reduction, so experts cannot shard across TP.
@@ -229,9 +315,30 @@ class ErgoMoEFeedForward(nn.Module):
             raise ValueError("Ergo MoE requires --ep-size equal to --tp-size")
         h, ne, self.rms_norm_eps = c.hidden_size, c.num_experts, c.rms_norm_eps
         self.attn_tp_size, self.attn_tp_rank = p.attn_tp_size, p.attn_tp_rank
+        self.allreduce_ep = p.moe_ep_size > 1 and get_moe_a2a_backend().is_none()
+        if self.allreduce_ep and self.attn_tp_size != p.moe_ep_size:
+            raise ValueError(
+                "Ergo all-reduce EP (--moe-a2a-backend none) needs every EP rank "
+                "to hold all tokens: use attention TP over the whole EP group "
+                "(no attention DP)."
+            )
+        self.use_mega_moe = use_ergo_mega_moe()
+        if host_backed_weights:
+            _validate_host_backed_experts(qcfg, layer_id=lid)
+        if self.use_mega_moe:
+            check_ergo_mega_moe_parallelism()
         n_loc = ne // p.moe_ep_size
         self.first_local_expert_id = p.moe_ep_rank * n_loc
         self.end_local_expert_id = self.first_local_expert_id + n_loc
+        # The AITER runner keeps global expert ids and masks the experts of other
+        # ranks, while the per-expert norm indexes this rank's scale table.
+        self.keeps_global_expert_ids = get_moe_runner_backend().is_aiter()
+        if get_moe_runner_backend().is_flashinfer_mxfp4():
+            raise ValueError(
+                "Ergo non-gated relu2 experts with per-expert RMSNorm are not "
+                "supported with --moe-runner-backend flashinfer_mxfp4; use "
+                f"--moe-runner-backend deep_gemm (layer_id={lid}, rank={p.moe_ep_rank})."
+            )
         self.gate_kernel = nn.Parameter(torch.empty(ne, h, dtype=torch.bfloat16))
         self.router_bias = nn.Parameter(torch.empty(ne, dtype=torch.float32))
         tk = {"top_k": c.num_experts_per_tok, "layer_id": lid, "renormalize": True}
@@ -251,9 +358,24 @@ class ErgoMoEFeedForward(nn.Module):
         ex |= {"intermediate_size": c.moe_intermediate_size, "layer_id": lid}
         ex |= {"quant_config": ex_qcfg, "prefix": pf("experts")}
         ex |= {"activation": "relu2", "is_gated": False, "inplace": False}
-        self.experts = FusedMoE(**ex, no_combine=True)
+        self.experts = FusedMoE(
+            **ex,
+            no_combine=True,
+            no_combine_rows=True,
+            host_backed_weights=host_backed_weights,
+        )
+        host_weights = getattr(self.experts, "_host_backed_weights", {})
+        self.host_expert_weights: dict[str, torch.Tensor] = (
+            {
+                "up_proj": host_weights["w13_weight"],
+                "down_proj": host_weights["w2_weight"],
+            }
+            if host_weights
+            else {}
+        )
         self.expert_output_norm = ErgoNormScale((ne, h))
-        sh_tp = p.enable_shared_experts_attn_tp and self.attn_tp_size > 1
+        sh_tp = (p.shared_experts_tp_size or 1) > 1
+        self.shard_shared_expert = sh_tp
         si = c.shared_intermediate_size
         s_kw = {"bias": False, "parallel_group": "attn_tp" if sh_tp else "replicated"}
         self.shared_up_proj = _lin.ColumnParallelLinear(
@@ -263,56 +385,261 @@ class ErgoMoEFeedForward(nn.Module):
         self.shared_down_proj = _lin.RowParallelLinear(si, h, **d_kw, **s_kw)
         self.shared_expert_output_norm = ErgoNormScale((h,))
 
-    def forward(self, x: torch.Tensor, fb) -> torch.Tensor:
-        sh, _ = self.shared_up_proj(x)
-        sh, _ = self.shared_down_proj(relu2(sh, fast_math=False))
-        if self.attn_tp_size == 1:
-            routed = self._run_routed_experts(x)
-        else:
-            q, rem = divmod(n := x.shape[0], self.attn_tp_size)
-            # Match tensor_split so DeepEP v2 shards differ by at most one row.
-            shard = x.tensor_split(self.attn_tp_size)[self.attn_tp_rank]
-            r_sl, grp = self._run_routed_experts(shard), get_parallel().attn_tp_group
-            if n == 0 or rem == 0:
-                routed = r_sl if n == 0 else grp.all_gather(r_sl, dim=0)
-            else:
-                sz, h = q + 1, r_sl.shape[-1]
-                pad = r_sl if r_sl.shape[0] == sz else r_sl.new_zeros((sz, h))
-                if pad is not r_sl:
-                    pad[: r_sl.shape[0]] = r_sl
-                g = grp.all_gather(pad, dim=0).view(self.attn_tp_size, sz, h)
-                head, tail = g[:rem].reshape(-1, h), g[rem:, :q].reshape(-1, h)
-                routed = head if q == 0 else torch.cat((head, tail), 0)
-        sh_sc = self.shared_expert_output_norm.scale
-        sh_n = _rms_norm_rows_(sh, sh_sc, self.rms_norm_eps)
-        return (routed.float() + sh_n.float()).to(x.dtype)
+    def _should_combine_shared(
+        self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
+    ) -> bool:
+        if not self.shard_shared_expert or self.use_mega_moe:
+            return False
+        # Preserve prefill reduction order.
+        if not (
+            forward_batch.forward_mode.is_decode_or_idle()
+            or forward_batch.forward_mode.is_target_verify()
+        ):
+            return False
+        # Oversized packed buffers spill from custom all-reduce to NCCL.
+        packed_bytes = 2 * hidden_states.numel() * hidden_states.element_size()
+        return packed_bytes <= _packed_allreduce_max_bytes(get_parallel().attn_tp_group)
 
-    def _run_routed_experts(self, x: torch.Tensor) -> torch.Tensor:
-        topk_out = self.topk_router(x, F.linear(x.float(), self.gate_kernel.float()))
-        disp = self.experts.dispatcher
-        d_out = disp.dispatch(hidden_states=x, topk_output=topk_out)
-        routes = self.experts.run_moe_core(dispatch_output=d_out)
-        return disp.combine(combine_input=self._finalize_routes(d_out, routes))
-
-    def _finalize_routes(self, d_out: _td.DispatchOutput, routes: _td.CombineInput):
-        lo, hi = self.first_local_expert_id, self.end_local_expert_id
-        sc, hs = self.expert_output_norm.scale[lo:hi], routes.hidden_states
-        eps = self.rms_norm_eps
-        is_std = isinstance(routes, StandardCombineInput)
-        if is_std or routes.routewise_layout == _td.RoutewiseLayout.TOKEN_TOPK:
-            ids = d_out.topk_output.topk_ids if is_std else d_out.topk_ids
-            w = d_out.topk_output.topk_weights if is_std else routes.topk_weights
-            out = _ep.expert_rmsnorm_weighted_sum(
-                hs, ids.to(torch.int32), w.float(), sc, eps
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        combine_shared = self._should_combine_shared(hidden_states, forward_batch)
+        shared, _ = self.shared_up_proj(hidden_states)
+        shared, _ = self.shared_down_proj(
+            relu2(shared, fast_math=False), skip_all_reduce=combine_shared
+        )
+        if self.use_mega_moe:
+            routed = forward_ergo_mega_moe(
+                self, hidden_states, forward_batch=forward_batch
             )
-            cls = StandardCombineInput if is_std else DeepEPv2CombineInput
-            return cls(out) if is_std else cls(out, routes.topk_weights)
+        elif self.allreduce_ep:
+            routed = self._routed_experts(hidden_states)
+            shared, routed = self._reduce_allreduce_ep(
+                shared, routed, combine_shared=combine_shared
+            )
+        elif self.attn_tp_size == 1:
+            routed = self._routed_experts(hidden_states)
+        else:
+            # Match tensor_split so DeepEP v2 shards differ by at most one row.
+            routed_slice = self._routed_experts(
+                hidden_states.tensor_split(self.attn_tp_size)[self.attn_tp_rank]
+            )
+            shared, routed = self._gather_routed_slices(
+                shared,
+                routed_slice,
+                num_tokens=hidden_states.shape[0],
+                combine_shared=combine_shared,
+            )
+        if (
+            _is_gfx95
+            and shared.shape[0] > 0
+            and shared.dtype == routed.dtype == hidden_states.dtype == torch.bfloat16
+            and shared.is_contiguous()
+            and routed.is_contiguous()
+        ):
+            return fused_rmsnorm(
+                shared,
+                self.shared_expert_output_norm.scale,
+                self.rms_norm_eps,
+                inplace=True,
+                post_add=routed,
+            )
+        shared_normed = _rms_norm_rows_(
+            shared, self.shared_expert_output_norm.scale, self.rms_norm_eps
+        )
+        return (routed.float() + shared_normed.float()).to(hidden_states.dtype)
+
+    def allocate_mega_moe_buffer(self):
+        if getattr(self.experts, "_has_host_backed_weights", False):
+            return None
+        return allocate_ergo_mega_moe_buffer(self)
+
+    def _allreduce_packed_shared_routed(
+        self,
+        group,
+        shared: torch.Tensor,
+        routed: torch.Tensor,
+        first_token: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        num_tokens = shared.shape[0]
+        with use_symmetric_memory(group):
+            combined = shared.new_empty((2 * num_tokens, shared.shape[-1]))
+        pack_shared_routed(combined, shared, routed, first_token)
+        combined = group.all_reduce(combined)
+        return combined[:num_tokens], combined[num_tokens:]
+
+    def _reduce_allreduce_ep(
+        self,
+        shared: torch.Tensor,
+        routed: torch.Tensor,
+        *,
+        combine_shared: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if routed.shape[0] == 0:
+            return shared, routed
+        group = get_parallel().attn_tp_group
+        if combine_shared:
+            return self._allreduce_packed_shared_routed(group, shared, routed, 0)
+        return shared, group.all_reduce(routed)
+
+    def _gather_routed_slices(
+        self,
+        shared: torch.Tensor,
+        routed_slice: torch.Tensor,
+        *,
+        num_tokens: int,
+        combine_shared: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if num_tokens == 0:
+            return shared, routed_slice
+        q, rem = divmod(num_tokens, self.attn_tp_size)
+        group = get_parallel().attn_tp_group
+        if combine_shared:
+            first_token = (
+                self.attn_tp_rank * (q + 1)
+                if self.attn_tp_rank < rem
+                else rem * (q + 1) + (self.attn_tp_rank - rem) * q
+            )
+            # Keep shared partials separate until after reduction: RMSNorm
+            # is nonlinear, while routed token slices have disjoint owners.
+            return self._allreduce_packed_shared_routed(
+                group, shared, routed_slice, first_token
+            )
+        if rem == 0:
+            return shared, group.all_gather(routed_slice, dim=0)
+        slice_size, h = q + 1, routed_slice.shape[-1]
+        if routed_slice.shape[0] == slice_size:
+            padded = routed_slice
+        else:
+            padded = routed_slice.new_zeros((slice_size, h))
+            padded[: routed_slice.shape[0]] = routed_slice
+        g = group.all_gather(padded, dim=0).view(self.attn_tp_size, slice_size, h)
+        head = g[:rem].reshape(-1, h)
+        routed = head if q == 0 else torch.cat((head, g[rem:, :q].reshape(-1, h)), 0)
+        return shared, routed
+
+    def _routed_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        # DeepEP v2 reads prefill receive counts on the host between graph segments.
+        if (
+            is_in_breakable_cuda_graph()
+            and is_in_prefill_graph_scope()
+            and get_moe_a2a_backend().is_deepep_v2()
+        ):
+            routed = torch.empty_like(hidden_states)
+            self._run_routed_experts_into(hidden_states, routed)
+            return routed
+        return self._run_routed_experts(hidden_states)
+
+    @eager_on_graph
+    def _run_routed_experts_into(
+        self, hidden_states: torch.Tensor, routed: torch.Tensor
+    ) -> None:
+        # Graph capture and warmup clear the extend flag the dispatcher reads.
+        with get_forward().scoped(is_extend_in_batch=True):
+            routed.copy_(self._run_routed_experts(hidden_states))
+
+    def compute_router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return linear_bf16_fp32(hidden_states, self.gate_kernel)
+
+    def _run_routed_experts(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        router_logits = self.compute_router_logits(hidden_states)
+        topk_output = self.topk_router(hidden_states, router_logits)
+        dispatcher = self.experts.dispatcher
+        dispatch_output = dispatcher.dispatch(
+            hidden_states=hidden_states, topk_output=topk_output
+        )
+        routes = self.experts.run_moe_core(dispatch_output=dispatch_output)
+        return dispatcher.combine(
+            combine_input=self._finalize_routes(dispatch_output, routes)
+        )
+
+    def _local_expert_ids(self, topk_ids: torch.Tensor) -> torch.Tensor:
+        """Expert ids as slots of this rank's experts.
+
+        Ids of other ranks' experts fall outside [0, n_local), which the finalize kernels
+        already treat as "not on this rank".
+        """
+        ids = topk_ids.to(torch.int32)
+        return ids - self.first_local_expert_id if self.keeps_global_expert_ids else ids
+
+    def _finalize_routes(
+        self, d_out: DispatchOutput, routes: CombineInput
+    ) -> CombineInput:
+        scales = self.expert_output_norm.scale[
+            self.first_local_expert_id : self.end_local_expert_id
+        ]
+        if isinstance(routes, StandardCombineInput):
+            local_topk = d_out.topk_output
+            rows = routes.hidden_states
+            if (
+                _is_gfx95
+                and self.allreduce_ep
+                and routes.route_index is None
+                and rows.shape[1:] == (8, 8192)
+                and rows.dtype == torch.bfloat16
+                and rows.is_contiguous()
+                and scales.is_contiguous()
+            ):
+                # AITER retains global IDs. Already-local IDs (remote = -1)
+                # must index this rank's scale slice without another offset.
+                first_expert = (
+                    self.first_local_expert_id if self.keeps_global_expert_ids else 0
+                )
+                return StandardCombineInput(
+                    hidden_states=finalize_local_routes(
+                        rows,
+                        local_topk.topk_ids,
+                        local_topk.topk_weights,
+                        scales,
+                        first_expert,
+                        self.rms_norm_eps,
+                    )
+                )
+            local_ids = self._local_expert_ids(local_topk.topk_ids)
+            if routes.route_index is not None:
+                return StandardCombineInput(
+                    hidden_states=_ep.expert_rmsnorm_weighted_sum_indexed(
+                        routes.hidden_states,
+                        routes.route_index,
+                        local_ids,
+                        local_topk.topk_weights.float(),
+                        scales,
+                        self.rms_norm_eps,
+                    )
+                )
+            return StandardCombineInput(
+                hidden_states=_ep.expert_rmsnorm_weighted_sum(
+                    routes.hidden_states,
+                    local_ids,
+                    local_topk.topk_weights.float(),
+                    scales,
+                    self.rms_norm_eps,
+                )
+            )
         assert isinstance(routes, DeepEPv2CombineInput)
-        tp = min(32, max(8, -(-d_out.expected_m // 32)))
-        rw, ends = routes.topk_weights.float(), d_out.psum_num_recv_tokens_per_expert
-        kw = {"alignment": d_out.expert_alignment, "token_programs": tp}
-        _ep.expert_rmsnorm_masked_inplace(hs, ends, sc, eps, **kw, route_weights=rw)
-        return DeepEPv2CombineInput(hs, None)
+        if routes.routewise_layout == RoutewiseLayout.TOKEN_TOPK:
+            return DeepEPv2CombineInput(
+                _ep.expert_rmsnorm_weighted_sum(
+                    routes.hidden_states,
+                    d_out.topk_ids.to(torch.int32),
+                    routes.topk_weights.float(),
+                    scales,
+                    self.rms_norm_eps,
+                ),
+                routes.topk_weights,
+            )
+        _ep.expert_rmsnorm_masked_inplace(
+            routes.hidden_states,
+            d_out.psum_num_recv_tokens_per_expert,
+            scales,
+            self.rms_norm_eps,
+            alignment=d_out.expert_alignment,
+            token_programs=min(32, max(8, -(-d_out.expected_m // 32))),
+            route_weights=routes.topk_weights.float(),
+        )
+        return DeepEPv2CombineInput(routes.hidden_states, None)
 
 
 class ErgoRMSNorm(nn.Module):
@@ -355,6 +682,59 @@ class ErgoResidual(nn.Module):
 
 
 _SHARED_EXPERT_WEIGHT_SUFFIXES = (".shared_up_proj.weight", ".shared_down_proj.weight")
+_DEFAULT_PACKED_ALLREDUCE_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _packed_allreduce_max_bytes(group) -> int:
+    # ca_comm varies across v1, v2, aiter, and CPU test doubles.
+    ca_comm = getattr(group, "ca_comm", None)
+    if ca_comm is not None and not getattr(ca_comm, "disabled", True):
+        max_size = getattr(ca_comm, "max_size", None)
+        if max_size is not None and max_size > 0:
+            return max_size
+    return _DEFAULT_PACKED_ALLREDUCE_MAX_BYTES
+
+
+def _validate_host_backed_experts(quant_config, *, layer_id: int) -> None:
+    context = (
+        f"Host-backed Ergo experts "
+        f"(rank={get_parallel().moe_ep_rank}, layer={layer_id})"
+    )
+    backend = get_moe_runner_backend()
+    if not backend.is_deep_gemm():
+        raise ValueError(
+            f"{context} require --moe-runner-backend deep_gemm so post-load "
+            f"hooks preserve host weight pointers; got {backend.value!r}."
+        )
+    a2a_backend = get_moe_a2a_backend()
+    if a2a_backend.is_megamoe() or a2a_backend.is_flashinfer_megamoe():
+        raise ValueError(
+            f"{context} do not support --moe-a2a-backend {a2a_backend.value!r}; "
+            "use more GPUs so all routed experts fit in GPU memory, or switch to "
+            "--moe-a2a-backend deepep_v2 or none."
+        )
+    if quant_config is None:
+        return
+    if isinstance(quant_config, Fp8Config) and quant_config.use_mxfp8:
+        if Fp8MoEMethod.will_convert_mxfp8_to_block(quant_config):
+            raise ValueError(
+                f"{context} do not support MXFP8-to-block-FP8 conversion "
+                "(SGLANG_FORCE_MXFP8_BLOCK_CONVERT), which replaces "
+                "host-backed weight parameters with GPU tensors after loading."
+            )
+        return
+    if isinstance(quant_config, Mxfp4Config):
+        if quant_config.is_checkpoint_mxfp4_serialized:
+            return
+        raise ValueError(
+            f"{context} do not support online MXFP4 quantization, which repacks "
+            "weights onto GPU after loading; use a static pre-quantized MXFP4 "
+            "checkpoint with DeepGEMM instead."
+        )
+    raise ValueError(
+        f"{context} only support BF16, MXFP8, and static MXFP4 checkpoints "
+        f"under DeepGEMM; got {type(quant_config).__name__}."
+    )
 
 
 def _blend(br, res, bn: ErgoRMSNorm, blend: ErgoResidual, nn_: ErgoRMSNorm):
@@ -432,6 +812,7 @@ def _load_checkpoint_weight(mod: nn.Module, leaf: str, weight: torch.Tensor) -> 
 def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
     ex = mod.experts
     qm, param = ex.quant_method, _expert_stack_params(mod)[leaf_name]
+    stack = getattr(mod, "host_expert_weights", {}).get(leaf_name, param.data)
     is_mxfp4_online = isinstance(qm, Mxfp4OnlineMoEMethod)
     bad_f = not (experts.is_floating_point() and param.dtype == torch.uint8)
     if is_mxfp4_online and bad_f:
@@ -453,12 +834,12 @@ def _load_experts(mod, leaf_name: str, experts: torch.Tensor, first_id: int):
     if is_mxfp4_online:
         qm.load_online_slab(ex, "w13_weight" if up else "w2_weight", loc_sl, loc)
     elif not mod.quantize_experts_on_load:
-        param.data[loc_sl].copy_(loc)
+        stack[loc_sl].copy_(loc)
     else:
         scale = ex.w13_weight_scale_inv if up else ex.w2_weight_scale_inv
         loc = loc.to(param.device, ex.params_dtype).contiguous()
         qw, su8 = mxfp8_group_quantize(loc.view(-1, loc.shape[-1]))
-        param.data[loc_sl].copy_(qw.view(loc.shape))
+        stack[loc_sl].copy_(qw.view(loc.shape))
         scale.data[loc_sl].copy_(su8.view(scale.data[loc_sl].shape))
     return range(lo, hi)
 
