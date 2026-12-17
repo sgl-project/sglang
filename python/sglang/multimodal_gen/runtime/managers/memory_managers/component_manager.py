@@ -254,12 +254,7 @@ class ComponentResidencyManager:
         self.server_args = server_args
 
     def invalidate_component_strategies(self, component_names: Iterable[str]) -> None:
-        """Drop cached strategies after an in-place residency change.
-
-        The cache only auto-invalidates when the ``server_args`` object
-        identity changes; runtime promotions mutate residency on the same
-        object and must invalidate explicitly.
-        """
+        """Drop cached strategies after residency changed on the same ServerArgs."""
         for component_name in component_names:
             self._strategy_cache.pop(component_name, None)
 
@@ -268,11 +263,7 @@ class ComponentResidencyManager:
         stages: Sequence[ComponentResidencyStage],
         server_args: ServerArgs,
     ) -> tuple[tuple[ComponentUse, ...], ...]:
-        """Resolve the stage timeline without starting a request.
-
-        Static placement runs before the first forward, so it cannot rely on
-        ``begin_request`` having populated the cached timeline already.
-        """
+        """Resolve the stage timeline without starting a request."""
         return tuple(
             tuple(stage.component_uses(server_args, self.stage_name(stage)))
             for stage in stages
@@ -283,22 +274,18 @@ class ComponentResidencyManager:
         stages: Sequence[ComponentResidencyStage] | None = None,
         server_args: ServerArgs | None = None,
     ) -> set[str]:
-        """Components whose stages request more than one runtime dtype.
+        """Components whose uses request more than one dtype.
 
-        Layerwise offload keeps its managed weight stores in one fixed dtype,
-        while resident placement honors each ``ComponentUse.target_dtype``.
-        Switching such a component between those strategies would therefore
-        change its numerical path, even when both placements fit.
+        Layerwise stores keep one fixed dtype while resident placement honors
+        each use's dtype, so switching such a component changes its numerics.
         """
         if stages is None:
             ordered_uses = self._ordered_uses
         else:
-            resolved_server_args = (
-                self.server_args if server_args is None else server_args
-            )
+            server_args = self.server_args if server_args is None else server_args
             ordered_uses = tuple(
                 use
-                for uses in self.declared_stage_uses(stages, resolved_server_args)
+                for uses in self.declared_stage_uses(stages, server_args)
                 for use in uses
             )
         dtypes_by_component: dict[str, set[torch.dtype | None]] = {}

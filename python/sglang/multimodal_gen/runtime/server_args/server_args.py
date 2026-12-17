@@ -1499,6 +1499,17 @@ class ServerArgs(DisaggServerArgsMixin):
             )
         return prefetch, resident, policy, lifetime
 
+    def is_layerwise_residency_policy_explicit(
+        self, component_name: str, *, dit_group: bool
+    ) -> bool:
+        """Whether auto placement must keep this component's residency policy."""
+        policy_map = self._parse_component_value_map(
+            self.layerwise_residency_policy, option="--layerwise-residency-policy"
+        )
+        return component_name in policy_map or (
+            dit_group and self.is_arg_explicitly_set("dit_layerwise_residency_policy")
+        )
+
     @staticmethod
     def _parse_component_attention_backend_map(
         value: dict[str, str] | str | None,
@@ -1964,6 +1975,10 @@ class ServerArgs(DisaggServerArgsMixin):
                 )
             self.use_fsdp_inference = False
 
+        if current_platform.is_musa():
+            # TODO: Remove once FSDP inference supports MUSA.
+            self.use_fsdp_inference = False
+
     def is_arg_explicitly_set(self, arg_name: str) -> bool:
         return arg_name in self._explicit_arg_names
 
@@ -2029,17 +2044,10 @@ class ServerArgs(DisaggServerArgsMixin):
         auto_mode = self.auto_residency_mode(component_name)
         if auto_mode is not None:
             return auto_mode
-
         return self.configured_residency_mode(component_name)
 
     def configured_residency_mode(self, component_name: str) -> str:
-        """Return placement from user controls and startup auto tuning.
-
-        Unlike :meth:`residency_mode`, this excludes runtime requirements such
-        as warmup-calibrated auto residency. A runtime planner can therefore
-        recover and reconsider the load-safe baseline without overriding an
-        explicit user choice.
-        """
+        """Placement from user options and startup defaults, ignoring runtime overrides."""
         if current_platform.is_cpu():
             return RESIDENT
 
@@ -2079,32 +2087,13 @@ class ServerArgs(DisaggServerArgsMixin):
         return RESIDENT
 
     def component_residency_requirement(self, component_name: str) -> str | None:
-        """Return the feature that currently hard-requires GPU residency."""
+        """The feature that requires this component resident, if any."""
         return self._required_resident_components.get(component_name)
 
     def auto_residency_mode(self, component_name: str) -> str | None:
-        """Return the warmup-calibrated serving override, if one is active."""
         return self.__dict__.get("_auto_residency_modes", {}).get(component_name)
 
-    def host_pin_budget(self) -> "HostPinBudget":
-        """Return this worker's shared HostPin ledger.
-
-        Initial and lazily configured layerwise components must spend from the
-        same allowance. Keeping this process-local object out of dataclass
-        fields also keeps ServerArgs serialization and logging unchanged.
-        """
-        from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
-            HostPinBudget,
-        )
-
-        budget = self.__dict__.get("_host_pin_budget")
-        if budget is None:
-            budget = HostPinBudget(node_local_ranks=self.node_local_gpu_worker_count)
-            self.__dict__["_host_pin_budget"] = budget
-        return budget
-
     def set_auto_residency_mode(self, component_name: str, mode: str) -> None:
-        """Set one runtime placement without rewriting its configured policy."""
         if mode not in (RESIDENT, COMPONENT_OFFLOAD, LAYERWISE_OFFLOAD):
             raise ValueError(f"invalid auto residency mode {mode!r}")
         owner = self._required_resident_components.get(component_name)
@@ -2117,6 +2106,22 @@ class ServerArgs(DisaggServerArgsMixin):
 
     def clear_auto_residency_mode(self, component_name: str) -> None:
         self.__dict__.get("_auto_residency_modes", {}).pop(component_name, None)
+
+    def host_pin_budget(self) -> "HostPinBudget":
+        """This worker's HostPin ledger, shared by every pinned-host spender.
+
+        Kept out of the dataclass fields so serialization and logging of
+        ServerArgs stay unchanged.
+        """
+        from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+            HostPinBudget,
+        )
+
+        budget = self.__dict__.get("_host_pin_budget")
+        if budget is None:
+            budget = HostPinBudget(node_local_ranks=self.node_local_gpu_worker_count)
+            self.__dict__["_host_pin_budget"] = budget
+        return budget
 
     def should_cpu_offload_component(self, component_name: str) -> bool:
         return self.residency_mode(component_name) in (
@@ -4678,18 +4683,6 @@ class ServerArgs(DisaggServerArgsMixin):
                 "to match SGLang SRT defaults.",
                 default_backend,
             )
-
-    def is_layerwise_residency_policy_explicit(
-        self, component_name: str, *, dit_group: bool
-    ) -> bool:
-        """Whether auto placement must preserve this component's policy."""
-        policy_map = self._parse_component_value_map(
-            self.layerwise_residency_policy,
-            option="--layerwise-residency-policy",
-        )
-        return component_name in policy_map or (
-            dit_group and self.is_arg_explicitly_set("dit_layerwise_residency_policy")
-        )
 
 
 @dataclasses.dataclass
