@@ -16,6 +16,10 @@ export const Qwen38MambaRatioCalculator = () => {
   const [requestLength, setRequestLength] = useState("5120");
   const [targetConcurrency, setTargetConcurrency] = useState("64");
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
   // Effective serving config; empty until the Playground's first broadcast
   // (the parse below then falls back to the stock defaults: fp32 state,
   // extra_buffer, no spec).
@@ -65,8 +69,14 @@ export const Qwen38MambaRatioCalculator = () => {
     return () => window.removeEventListener("sglang-deploy-sel", onSel);
   }, []);
 
-  const L = Number.parseFloat(requestLength);
-  const C = Number.parseFloat(targetConcurrency);
+  const parsePositiveInt = (raw) => {
+    const trimmed = String(raw ?? "").trim();
+    if (!/^\d+$/.test(trimmed)) return Number.NaN;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : Number.NaN;
+  };
+  const L = parsePositiveInt(requestLength);
+  const C = parsePositiveInt(targetConcurrency);
 
   // Derive the serving parameters from a flag list and evaluate the balance
   // formula, written as a per-request cost ratio:
@@ -215,12 +225,39 @@ export const Qwen38MambaRatioCalculator = () => {
     );
   }, [ratioStr, valid, baseRatioStr, baseValid]);
 
-  const copy = () => {
-    if (!valid || !navigator?.clipboard?.writeText) return;
-    navigator.clipboard.writeText(flagText).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1200);
-    }).catch(() => {});
+  const writeClipboard = async (text) => {
+    if (!text) return false;
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch {
+      return false;
+    }
+  };
+  useEffect(() => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(false);
+  }, [flagText]);
+  const copy = async () => {
+    if (!valid) return;
+    const ok = await writeClipboard(flagText);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    setCopied(ok ? "copied" : "failed");
+    copyTimerRef.current = window.setTimeout(() => setCopied(false), 1400);
   };
 
   const colors = {
@@ -406,9 +443,9 @@ export const Qwen38MambaRatioCalculator = () => {
             <div style={{ color: colors.muted, fontSize: "11px" }}>
               Balanced ratio (pinned into the commands above)
             </div>
-            <div style={{ fontSize: "26px", fontWeight: 700, lineHeight: 1.15, marginTop: "2px" }}>{ratioStr}</div>
+            <div style={{ fontSize: "26px", fontWeight: 700, fontVariantNumeric: "tabular-nums", lineHeight: 1.15, marginTop: "2px" }}>{ratioStr}</div>
             {baseValid && baseRatioStr !== ratioStr ? (
-              <div style={{ color: colors.muted, fontSize: "11px", marginTop: "2px" }}>
+              <div style={{ color: colors.muted, fontSize: "11px", fontVariantNumeric: "tabular-nums", marginTop: "2px" }}>
                 Deploy command (without Playground overrides): {baseRatioStr}
               </div>
             ) : null}
@@ -420,23 +457,32 @@ export const Qwen38MambaRatioCalculator = () => {
             <button
               type="button"
               className="sg-command-action-btn"
-              data-copied={copied ? "true" : undefined}
+              data-copied={copied === "copied" ? "true" : undefined}
+              data-copy-failed={copied === "failed" ? "true" : undefined}
               onClick={copy}
               style={copyBtnStyle}
             >
               <span style={copyStackStyle}>
-                <span style={{ ...copyLayerStyle, visibility: copied ? "hidden" : "visible" }} aria-hidden={copied || undefined}>
-                  <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                    <rect x="9" y="9" width="13" height="13" rx="2" />
-                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                <span style={{ ...copyLayerStyle, visibility: !copied ? "visible" : "hidden" }} aria-hidden={!!copied || undefined}>
+                  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <rect x="9" y="9" width="12" height="12" rx="2.5" />
+                    <path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" />
                   </svg>
                   <span>Copy</span>
                 </span>
-                <span style={{ ...copyLayerStyle, visibility: copied ? "visible" : "hidden" }} aria-hidden={!copied || undefined}>
-                  <svg width={12} height={12} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                    <polyline points="20 6 9 17 4 12" />
+                <span style={{ ...copyLayerStyle, visibility: copied === "copied" ? "visible" : "hidden" }} aria-hidden={copied !== "copied" || undefined}>
+                  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.1} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <path d="M20 6 9 17l-5-5" />
                   </svg>
                   <span>Copied</span>
+                </span>
+                <span style={{ ...copyLayerStyle, visibility: copied === "failed" ? "visible" : "hidden" }} aria-hidden={copied !== "failed" || undefined}>
+                  <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
+                    <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                    <path d="M12 9v4" />
+                    <path d="M12 17h.01" />
+                  </svg>
+                  <span>Failed</span>
                 </span>
               </span>
             </button>
