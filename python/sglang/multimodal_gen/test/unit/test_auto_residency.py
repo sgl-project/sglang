@@ -989,7 +989,7 @@ class TestPlanAutoResidency:
         assert plan.skip_reason == "rank 1: no measurements"
 
     def test_missing_estimate_skips(self):
-        plan = plan_auto_residency(reports=[_report(estimated_gib=None)])
+        plan = _plan(estimated_gib=None)
         assert plan.skip_reason is not None
 
     def test_worst_case_aggregation_across_ranks(self):
@@ -1004,25 +1004,17 @@ class TestPlanAutoResidency:
 
     def test_reserve_has_absolute_floor(self):
         # 10% of a 20 GiB budget is 2 GiB; the floor must lift it to 4 GiB.
-        plan = plan_auto_residency(reports=[_report(budget_gib=20, estimated_gib=10)])
+        plan = _plan(budget_gib=20, estimated_gib=10)
         assert plan.reserve_bytes == MIN_VRAM_RESERVE_BYTES
 
     def test_reserve_floor_is_capped_on_a_small_card(self):
         # Keep enough room for unmeasured activations without applying the
         # datacenter-card 4 GiB floor verbatim.
-        plan = plan_auto_residency(reports=[_report(budget_gib=10, estimated_gib=4)])
+        plan = _plan(budget_gib=10, estimated_gib=4)
         assert plan.reserve_bytes == 3 * GIB_BYTES
 
     def test_target_workload_measurement_uses_tighter_reserve(self):
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=100,
-                    estimated_gib=50,
-                    target_workload_measured=True,
-                )
-            ]
-        )
+        plan = _plan(budget_gib=100, estimated_gib=50, target_workload_measured=True)
         assert plan.reserve_bytes == 5 * GIB_BYTES
 
     def test_target_workload_measurement_is_replica_wide(self):
@@ -1057,9 +1049,7 @@ class TestPlanAutoResidency:
             _candidate("text_encoder", weight_gib=30),
             _candidate("dit", mode=LAYERWISE_OFFLOAD, weight_gib=25, h2d_gib=25 * 50),
         ]
-        plan = plan_auto_residency(
-            reports=[_report(budget_gib=100, estimated_gib=50, candidates=candidates)]
-        )
+        plan = _plan(budget_gib=100, estimated_gib=50, candidates=candidates)
         assert [c.component_name for c in plan.changes] == ["dit"]
 
     def test_output_rank_timing_applies_to_untimed_peer_ranks(self):
@@ -1105,9 +1095,7 @@ class TestPlanAutoResidency:
             _candidate("text_encoder", weight_gib=45, h2d_gib=100),
             _candidate("vae", weight_gib=5, h2d_gib=5),
         ]
-        plan = plan_auto_residency(
-            reports=[_report(budget_gib=100, estimated_gib=50, candidates=candidates)]
-        )
+        plan = _plan(budget_gib=100, estimated_gib=50, candidates=candidates)
         assert [c.component_name for c in plan.changes] == ["vae"]
 
     def test_consensus_requires_component_on_every_rank(self):
@@ -1126,7 +1114,7 @@ class TestPlanAutoResidency:
         assert plan.changes[0].target_resident_weight_bytes == 12 * GIB_BYTES
 
     def test_no_candidates_skips(self):
-        plan = plan_auto_residency(reports=[_report(candidates=[])])
+        plan = _plan(candidates=[])
         assert plan.skip_reason is not None
 
     def test_component_active_phase_is_not_double_counted(self):
@@ -1134,16 +1122,12 @@ class TestPlanAutoResidency:
         # roughly 60 GiB/rank DiT. Keeping it resident adds those bytes only
         # to the 4 GiB idle phase, matching the measured 73 GiB resident peak
         # instead of inventing a 126 GiB denoise peak.
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=139,
-                    estimated_gib=66,
-                    candidates=[_candidate("transformer", weight_gib=60)],
-                    phase_peaks_gib={"denoise": 66, "idle": 4},
-                    phase_components={"denoise": ("transformer",), "idle": ()},
-                )
-            ]
+        plan = _plan(
+            budget_gib=139,
+            estimated_gib=66,
+            candidates=[_candidate("transformer", weight_gib=60)],
+            phase_peaks_gib={"denoise": 66, "idle": 4},
+            phase_components={"denoise": ("transformer",), "idle": ()},
         )
 
         assert [candidate.component_name for candidate in plan.changes] == [
@@ -1169,30 +1153,21 @@ class TestPlanAutoResidency:
             present_device_delta_bytes=0,
             target_device_weight_bytes=42 * GIB_BYTES,
         )
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=95,
-                    estimated_gib=50,
-                    target_workload_measured=True,
-                    phase_peaks_gib={
-                        "text_and_prefetch": 50,
-                        "denoise": 50,
-                    },
-                    phase_components={
-                        "text_and_prefetch": ("text_encoder",),
-                        "denoise": ("transformer",),
-                    },
-                    phase_present_components={
-                        "text_and_prefetch": ("text_encoder", "transformer"),
-                        "denoise": ("transformer",),
-                    },
-                    phase_prefetched_components={
-                        "text_and_prefetch": ("transformer",),
-                    },
-                    candidates=[offload, resident],
-                )
-            ]
+        plan = _plan(
+            budget_gib=95,
+            estimated_gib=50,
+            target_workload_measured=True,
+            phase_peaks_gib={"text_and_prefetch": 50, "denoise": 50},
+            phase_components={
+                "text_and_prefetch": ("text_encoder",),
+                "denoise": ("transformer",),
+            },
+            phase_present_components={
+                "text_and_prefetch": ("text_encoder", "transformer"),
+                "denoise": ("transformer",),
+            },
+            phase_prefetched_components={"text_and_prefetch": ("transformer",)},
+            candidates=[offload, resident],
         )
 
         assert [candidate.option_key() for candidate in plan.changes] == [
@@ -1223,25 +1198,18 @@ class TestPlanAutoResidency:
             target_device_weight_bytes=20 * GIB_BYTES,
         )
 
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=80,
-                    estimated_gib=40,
-                    target_workload_measured=True,
-                    phase_peaks_gib={"text_encode": 30, "idle": 40},
-                    phase_components={
-                        "text_encode": ("text_encoder",),
-                        "idle": (),
-                    },
-                    phase_present_components={
-                        "text_encode": ("text_encoder",),
-                        "idle": ("transformer",),
-                    },
-                    component_weight_gib={"transformer": 40},
-                    candidates=[text_offload, text_resident],
-                )
-            ]
+        plan = _plan(
+            budget_gib=80,
+            estimated_gib=40,
+            target_workload_measured=True,
+            phase_peaks_gib={"text_encode": 30, "idle": 40},
+            phase_components={"text_encode": ("text_encoder",), "idle": ()},
+            phase_present_components={
+                "text_encode": ("text_encoder",),
+                "idle": ("transformer",),
+            },
+            component_weight_gib={"transformer": 40},
+            candidates=[text_offload, text_resident],
         )
 
         # The first warmup encoded text before the retained DiT existed. The
@@ -1250,16 +1218,12 @@ class TestPlanAutoResidency:
         assert plan.changes == []
 
     def test_other_phase_can_block_component_residency(self):
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=139,
-                    estimated_gib=90,
-                    candidates=[_candidate("transformer", weight_gib=60)],
-                    phase_peaks_gib={"denoise": 66, "decode": 90},
-                    phase_components={"denoise": ("transformer",), "decode": ()},
-                )
-            ]
+        plan = _plan(
+            budget_gib=139,
+            estimated_gib=90,
+            candidates=[_candidate("transformer", weight_gib=60)],
+            phase_peaks_gib={"denoise": 66, "decode": 90},
+            phase_components={"denoise": ("transformer",), "decode": ()},
         )
 
         assert not plan.changes
@@ -1288,16 +1252,12 @@ class TestPlanAutoResidency:
             target_device_weight_bytes=25 * GIB_BYTES,
         )
 
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=80,
-                    estimated_gib=55,
-                    target_workload_measured=True,
-                    phase_peaks_gib={"denoise": 55},
-                    candidates=[layerwise, resident],
-                )
-            ]
+        plan = _plan(
+            budget_gib=80,
+            estimated_gib=55,
+            target_workload_measured=True,
+            phase_peaks_gib={"denoise": 55},
+            candidates=[layerwise, resident],
         )
 
         # The managed-layer delta would fit in the 21 GiB post-reserve
@@ -1336,23 +1296,14 @@ class TestPlanAutoResidency:
             target_device_weight_bytes=40 * GIB_BYTES,
         )
 
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=90,
-                    estimated_gib=50,
-                    target_workload_measured=True,
-                    phase_peaks_gib={"lora_switch": 50},
-                    phase_present_components={
-                        "lora_switch": (),
-                        "idle": ("transformer",),
-                    },
-                    phase_full_weight_transition_components={
-                        "lora_switch": ("transformer",)
-                    },
-                    candidates=[component_offload, layerwise, resident],
-                )
-            ]
+        plan = _plan(
+            budget_gib=90,
+            estimated_gib=50,
+            target_workload_measured=True,
+            phase_peaks_gib={"lora_switch": 50},
+            phase_present_components={"lora_switch": (), "idle": ("transformer",)},
+            phase_full_weight_transition_components={"lora_switch": ("transformer",)},
+            candidates=[component_offload, layerwise, resident],
         )
 
         assert plan.changes == []
@@ -1389,22 +1340,14 @@ class TestPlanAutoResidency:
             target_device_weight_bytes=40 * GIB_BYTES,
         )
 
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=90,
-                    estimated_gib=50,
-                    target_workload_measured=True,
-                    phase_peaks_gib={"lora_switch": 50},
-                    phase_present_components={
-                        "lora_switch": ("transformer",),
-                    },
-                    phase_full_weight_transition_components={
-                        "lora_switch": ("transformer",)
-                    },
-                    candidates=[component_offload, layerwise, resident],
-                )
-            ]
+        plan = _plan(
+            budget_gib=90,
+            estimated_gib=50,
+            target_workload_measured=True,
+            phase_peaks_gib={"lora_switch": 50},
+            phase_present_components={"lora_switch": ("transformer",)},
+            phase_full_weight_transition_components={"lora_switch": ("transformer",)},
+            candidates=[component_offload, layerwise, resident],
         )
 
         assert [candidate.target_mode() for candidate in plan.changes] == [
@@ -1445,19 +1388,13 @@ class TestPlanAutoResidency:
             target_device_weight_bytes=40 * GIB_BYTES,
         )
 
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=90,
-                    estimated_gib=50,
-                    target_workload_measured=True,
-                    phase_peaks_gib={"lora_switch": 50},
-                    phase_full_weight_transition_components={
-                        "lora_switch": ("transformer",)
-                    },
-                    candidates=[current_layerwise, layerwise, resident],
-                )
-            ]
+        plan = _plan(
+            budget_gib=90,
+            estimated_gib=50,
+            target_workload_measured=True,
+            phase_peaks_gib={"lora_switch": 50},
+            phase_full_weight_transition_components={"lora_switch": ("transformer",)},
+            candidates=[current_layerwise, layerwise, resident],
         )
 
         assert [candidate.target_mode() for candidate in plan.changes] == [
@@ -1465,15 +1402,11 @@ class TestPlanAutoResidency:
         ]
 
     def test_reports_reserve_shortfall_for_a_newly_calibrated_placement(self):
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=30,
-                    estimated_gib=28,
-                    target_workload_measured=True,
-                    phase_peaks_gib={"decode": 28},
-                )
-            ]
+        plan = _plan(
+            budget_gib=30,
+            estimated_gib=28,
+            target_workload_measured=True,
+            phase_peaks_gib={"decode": 28},
         )
 
         assert plan.current_placement_reserve_shortfall_bytes == GIB_BYTES
@@ -1510,18 +1443,12 @@ class TestPlanAutoResidency:
             active_device_delta_bytes=26 * GIB_BYTES,
             inactive_device_delta_bytes=0,
         )
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=80,
-                    estimated_gib=30,
-                    candidates=[first_transformer, second_transformer],
-                    phase_peaks_gib={"early_denoise": 30},
-                    phase_components={
-                        "early_denoise": ("first_transformer",),
-                    },
-                )
-            ]
+        plan = _plan(
+            budget_gib=80,
+            estimated_gib=30,
+            candidates=[first_transformer, second_transformer],
+            phase_peaks_gib={"early_denoise": 30},
+            phase_components={"early_denoise": ("first_transformer",)},
         )
 
         assert [candidate.component_name for candidate in plan.changes] == [
@@ -1530,24 +1457,16 @@ class TestPlanAutoResidency:
         assert "gpu:rank0:unobserved:second_transformer" in plan.resource_budget_bytes
 
     def test_redundant_phase_constraints_collapse_to_the_highest_peak(self):
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=100,
-                    estimated_gib=70,
-                    candidates=[_candidate("transformer", weight_gib=10)],
-                    phase_peaks_gib={
-                        "denoise:first": 60,
-                        "denoise:later": 70,
-                        "decode": 50,
-                    },
-                    phase_components={
-                        "denoise:first": ("transformer",),
-                        "denoise:later": ("transformer",),
-                        "decode": ("vae",),
-                    },
-                )
-            ]
+        plan = _plan(
+            budget_gib=100,
+            estimated_gib=70,
+            candidates=[_candidate("transformer", weight_gib=10)],
+            phase_peaks_gib={"denoise:first": 60, "denoise:later": 70, "decode": 50},
+            phase_components={
+                "denoise:first": ("transformer",),
+                "denoise:later": ("transformer",),
+                "decode": ("vae",),
+            },
         )
 
         assert "gpu:rank0:denoise:first" not in plan.resource_budget_bytes
@@ -1555,16 +1474,12 @@ class TestPlanAutoResidency:
         assert "gpu:rank0:decode" in plan.resource_budget_bytes
 
     def test_validated_baseline_with_no_reserve_headroom_accepts_zero_delta(self):
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=80,
-                    estimated_gib=76,
-                    candidates=[_candidate("transformer", weight_gib=10)],
-                    phase_peaks_gib={"denoise": 76},
-                    phase_components={"denoise": ("transformer",)},
-                )
-            ]
+        plan = _plan(
+            budget_gib=80,
+            estimated_gib=76,
+            candidates=[_candidate("transformer", weight_gib=10)],
+            phase_peaks_gib={"denoise": 76},
+            phase_components={"denoise": ("transformer",)},
         )
 
         assert [candidate.component_name for candidate in plan.changes] == [
@@ -1620,16 +1535,12 @@ class TestPlanAutoResidency:
             target_layerwise_pinned_layers=((),),
             active_device_delta_bytes=10 * GIB_BYTES,
         )
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=100,
-                    estimated_gib=70,
-                    candidates=[full, partial],
-                    phase_peaks_gib={"denoise": 70},
-                    phase_components={"denoise": ("transformer",)},
-                )
-            ]
+        plan = _plan(
+            budget_gib=100,
+            estimated_gib=70,
+            candidates=[full, partial],
+            phase_peaks_gib={"denoise": 70},
+            phase_components={"denoise": ("transformer",)},
         )
 
         assert len(plan.changes) == 1
@@ -1655,19 +1566,15 @@ class TestPlanAutoResidency:
             inactive_device_delta_bytes=30 * GIB_BYTES,
         )
 
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=100,
-                    estimated_gib=80,
-                    candidates=[release_cold_layers, keep_hot_encoder],
-                    phase_peaks_gib={"denoise": 80, "encode": 80},
-                    phase_components={
-                        "denoise": ("transformer_2",),
-                        "encode": ("text_encoder",),
-                    },
-                )
-            ]
+        plan = _plan(
+            budget_gib=100,
+            estimated_gib=80,
+            candidates=[release_cold_layers, keep_hot_encoder],
+            phase_peaks_gib={"denoise": 80, "encode": 80},
+            phase_components={
+                "denoise": ("transformer_2",),
+                "encode": ("text_encoder",),
+            },
         )
 
         assert {candidate.component_name for candidate in plan.changes} == {
@@ -1694,19 +1601,15 @@ class TestPlanAutoResidency:
             target_layerwise_pinned_layers=((0,),),
             pinned_host_delta_bytes=10 * GIB_BYTES,
         )
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    pinned_host_gib=10,
-                    host_pin_capacity_gib=10,
-                    candidates=[cold_pageable, hot_pinned],
-                    estimated_request_duration_ns=1_000_000_000,
-                    candidate_latency_savings_ns={
-                        cold_pageable.option_key(): 10_000_000,
-                        hot_pinned.option_key(): 500_000_000,
-                    },
-                )
-            ]
+        plan = _plan(
+            pinned_host_gib=10,
+            host_pin_capacity_gib=10,
+            candidates=[cold_pageable, hot_pinned],
+            estimated_request_duration_ns=1000000000,
+            candidate_latency_savings_ns={
+                cold_pageable.option_key(): 10000000,
+                hot_pinned.option_key(): 500000000,
+            },
         )
 
         # The encoder's gain is below the risk floor, but its hostpin release
@@ -1729,14 +1632,10 @@ class TestPlanAutoResidency:
             pinned_host_delta_bytes=4 * GIB_BYTES,
             host_pin_scratch_bytes=6 * GIB_BYTES,
         )
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    host_pin_capacity_gib=10,
-                    host_transition_headroom_gib=5,
-                    candidates=[pin_more],
-                )
-            ]
+        plan = _plan(
+            host_pin_capacity_gib=10,
+            host_transition_headroom_gib=5,
+            candidates=[pin_more],
         )
 
         assert plan.changes == []
@@ -1752,14 +1651,7 @@ class TestPlanAutoResidency:
             host_materialize_scratch_bytes=6 * GIB_BYTES,
             device_transition_delta_bytes=-6 * GIB_BYTES,
         )
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    host_transition_headroom_gib=5,
-                    candidates=[demote],
-                )
-            ]
-        )
+        plan = _plan(host_transition_headroom_gib=5, candidates=[demote])
 
         assert plan.changes == []
         assert plan.resource_budget_bytes["hostram:node0:materialize"] == 5 * GIB_BYTES
@@ -1775,16 +1667,12 @@ class TestPlanAutoResidency:
             target_layerwise_pinned_layers=((),),
             device_transition_delta_bytes=10 * GIB_BYTES,
         )
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=100,
-                    estimated_gib=50,
-                    device_transition_allocated_gib=90,
-                    target_workload_measured=True,
-                    candidates=[resident],
-                )
-            ]
+        plan = _plan(
+            budget_gib=100,
+            estimated_gib=50,
+            device_transition_allocated_gib=90,
+            target_workload_measured=True,
+            candidates=[resident],
         )
 
         assert plan.changes == []
@@ -1814,16 +1702,12 @@ class TestPlanAutoResidency:
             target_layerwise_pinned_layers=((),),
             device_transition_delta_bytes=10 * GIB_BYTES,
         )
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=100,
-                    estimated_gib=50,
-                    device_transition_allocated_gib=95,
-                    target_workload_measured=True,
-                    candidates=[release, materialize],
-                )
-            ]
+        plan = _plan(
+            budget_gib=100,
+            estimated_gib=50,
+            device_transition_allocated_gib=95,
+            target_workload_measured=True,
+            candidates=[release, materialize],
         )
 
         assert {candidate.component_name for candidate in plan.changes} == {
@@ -1877,23 +1761,16 @@ class TestPlanAutoResidency:
             encoder_offload,
             encoder_resident,
         ]
-        plan = plan_auto_residency(
-            reports=[
-                _report(
-                    budget_gib=100,
-                    estimated_gib=90,
-                    target_workload_measured=True,
-                    phase_peaks_gib={
-                        "transformer_use": 70,
-                        "encoder_use": 90,
-                    },
-                    phase_components={
-                        "transformer_use": ("transformer",),
-                        "encoder_use": ("text_encoder",),
-                    },
-                    candidates=candidates,
-                )
-            ]
+        plan = _plan(
+            budget_gib=100,
+            estimated_gib=90,
+            target_workload_measured=True,
+            phase_peaks_gib={"transformer_use": 70, "encoder_use": 90},
+            phase_components={
+                "transformer_use": ("transformer",),
+                "encoder_use": ("text_encoder",),
+            },
+            candidates=candidates,
         )
 
         assert {candidate.option_key() for candidate in plan.changes} == {
@@ -3372,9 +3249,7 @@ class TestCandidateRanking:
             "text_encoder",
             "vae",
         ]
-        plan = plan_auto_residency(
-            reports=[_report(budget_gib=1000, estimated_gib=50, candidates=candidates)]
-        )
+        plan = _plan(budget_gib=1000, estimated_gib=50, candidates=candidates)
         assert [candidate.component_name for candidate in plan.changes] == [
             candidate.component_name for candidate in ranked
         ]
