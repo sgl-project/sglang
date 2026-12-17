@@ -9,11 +9,12 @@ import torch
 
 from sglang.srt.managers.cache_controller import CacheOperation
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.mem_cache import unified_radix_cache
+from sglang.srt.mem_cache import kv_cache_builder, unified_radix_cache
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.common import RetractionBackup
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.kv.plan import TREE_WINDOW
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context, get_disagg
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -39,6 +40,54 @@ class TestRetractionBackupGate(CustomTestCase):
     def setUpClass(cls):
         super().setUpClass()
         set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+
+    @mock.patch.object(kv_cache_builder, "is_hip", return_value=False)
+    @mock.patch.object(kv_cache_builder, "uses_ssm_state", return_value=False)
+    def test_canary_retraction_backend(self, _uses_ssm_state, _is_hip):
+        """On a decode worker eligible for host_pool, only cpu_tensor can
+        preserve canary labels. An explicit opt-out must stay disabled."""
+        pool = mock.Mock(spec=MHATokenToKVPool)
+        pool._mha_buffer_info.return_value.scales = None
+        worker = mock.Mock(is_hybrid_swa=False)
+        worker.model_runner.mtp_draft_device_pools = ()
+        worker.get_memory_pool.return_value = (
+            None,
+            SimpleNamespace(get_kvcache=lambda: pool),
+            None,
+        )
+
+        for mode, requested, expected in (
+            ("none", None, "host_pool"),
+            ("none", "host_pool", "host_pool"),
+            ("log", None, "cpu_tensor"),
+            ("raise", None, "cpu_tensor"),
+            ("log", "cpu_tensor", "cpu_tensor"),
+            ("log", "none", "none"),
+            ("log", "host_pool", None),
+            ("raise", "host_pool", None),
+        ):
+            with (
+                self.subTest(mode=mode, requested=requested),
+                get_context().override_server_args(
+                    disaggregation_mode="decode",
+                    disaggregation_decode_retraction_backup=requested,
+                    kv_canary=mode,
+                    hicache_ratio=2.0,
+                ),
+            ):
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, "host_pool.*canary"):
+                        kv_cache_builder.resolve_decode_retraction_backup(
+                            tp_worker=worker
+                        )
+                    continue
+                actual = kv_cache_builder.resolve_decode_retraction_backup(
+                    tp_worker=worker
+                )
+                self.assertEqual(actual, expected)
+                self.assertEqual(
+                    get_disagg().disaggregation_decode_retraction_backup, expected
+                )
 
     def test_backup_skips_the_host_wait_only_where_every_condition_holds(self):
         """The overlap scheduler, page reuse behind the forward stream and host
