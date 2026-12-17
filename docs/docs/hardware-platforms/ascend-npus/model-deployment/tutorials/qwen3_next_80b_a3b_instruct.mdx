@@ -9,7 +9,7 @@ metatags:
 Qwen3-Next-80B-A3B-Instruct is a hybrid Gated DeltaNet-Transformer Mixture-of-Experts (MoE) model developed by Alibaba,
 featuring 80B total parameters with 3B active parameters. It combines Gated DeltaNet SSM layers with attention layers in a
 sparse MoE architecture, enabling efficient long-sequence modeling with linear complexity in the SSM layers. The model
-supports multi-token prediction (NEXTN) for speculative decoding, delivering strong performance in instruction
+supports multi-token prediction (MTP) for speculative decoding, delivering strong performance in instruction
 following, reasoning, and text generation tasks.
 
 This document demonstrates the deployment of Qwen3-Next-80B-A3B-Instruct on Ascend NPUs using SGLang, including
@@ -93,7 +93,8 @@ The command requires
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
 {/* NOTE(agent): The image version and scripts in this file are frozen (validated best practice). Skip this file in batch image-version updates and when deprecating or renaming parameters/flags. */}
-```bash Command
+
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name

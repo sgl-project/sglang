@@ -2,8 +2,11 @@
 
 import ast
 import contextlib
+import importlib
+import importlib.util
 import inspect
 import os
+import pkgutil
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -265,8 +268,11 @@ def _imported_names(module) -> set:
         if isinstance(node, ast.Import):
             names |= {alias.name for alias in node.names}
         elif isinstance(node, ast.ImportFrom):
-            names.add(node.module)
-            names |= {f"{node.module}.{alias.name}" for alias in node.names}
+            source = importlib.util.resolve_name(
+                "." * node.level + (node.module or ""), module.__package__
+            )
+            names.add(source)
+            names |= {f"{source}.{alias.name}" for alias in node.names}
     return {name for name in names if name.startswith("sglang")}
 
 
@@ -1693,6 +1699,9 @@ class TestSnapshotLoader(CustomTestCase):
         # A validator built on load-diff's logic would only check what load-diff did.
         package = "sglang.srt.weight_cache"
         diff_imports = _imported_names(load_diff)
+        # The package root only re-exports the API. Check the implementation too.
+        for info in pkgutil.walk_packages(load_diff.__path__, load_diff.__name__ + "."):
+            diff_imports.update(_imported_names(importlib.import_module(info.name)))
         check_imports = _imported_names(validator)
         shared = (diff_imports & check_imports) - {package}
         self.assertTrue(all(name.startswith(f"{package}.schema") for name in shared))
