@@ -19,14 +19,17 @@ _MAX_THREAD_N = 256
 @cache_once
 def _jit_moe_wna16_marlin_module(
     dtype: torch.dtype,
+    b_q_type_id: int,
     is_ep: bool,
     has_bias: bool,
     expert_ids_are_sorted: bool = False,
     zero_inactive_output: bool = False,
     has_inactive_prefix_count: bool = False,
 ) -> Module:
+    # Keyed by weight type: a module instantiates only that type's kernels.
     args = make_cpp_args(
         dtype,
+        b_q_type_id,
         is_ep,
         has_bias,
         expert_ids_are_sorted,
@@ -109,6 +112,11 @@ def moe_wna16_marlin_gemm(
     if size_m == 0:
         return c
 
+    if mul_topk_weights:
+        # The kernel reads the top-k weights as a flat float32 array, while a
+        # router may return them in the activation dtype.
+        topk_weights = topk_weights.to(torch.float32).contiguous()
+
     # Determine activation ordering
     has_act_order = (
         g_idx_or_none is not None
@@ -181,6 +189,7 @@ def moe_wna16_marlin_gemm(
 
     module = _jit_moe_wna16_marlin_module(
         a.dtype,
+        b_q_type.id,
         is_ep,
         has_bias,
         expert_ids_are_sorted and not is_ep,

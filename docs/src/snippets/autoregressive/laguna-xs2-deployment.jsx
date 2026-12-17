@@ -13,7 +13,9 @@ export const LagunaXS2Deployment = () => {
       title: 'Hardware Platform',
       items: [
         { id: 'h200', label: 'H200', default: true },
-        { id: 'b200', label: 'B200/GB200', default: false }
+        { id: 'b200', label: 'B200/GB200', default: false },
+        { id: 'xeon', label: 'XEON', default: false },
+        { id: 'arc_b', label: 'BMG', default: false }
       ]
     },
     quantization: {
@@ -23,6 +25,11 @@ export const LagunaXS2Deployment = () => {
         { id: 'bf16',  label: 'BF16',  default: true },
         { id: 'fp8',   label: 'FP8',   default: false },
         { id: 'nvfp4', label: 'NVFP4', default: false }
+      ],
+      getDynamicItems: (values) => [
+        { id: 'bf16', label: 'BF16', default: true },
+        { id: 'fp8', label: 'FP8', default: false, disabled: values.hardware === 'xeon' },
+        { id: 'nvfp4', label: 'NVFP4', default: false, disabled: values.hardware === 'xeon' || values.hardware === 'arc_b' }
       ]
     },
     reasoning: {
@@ -44,9 +51,10 @@ export const LagunaXS2Deployment = () => {
     dpAttention: {
       name: 'dpAttention',
       title: 'DP Attention',
-      items: [
+      condition: (values) => values.hardware !== 'xeon',
+      getDynamicItems: (vals) => [
         { id: 'disabled', label: 'Disabled', subtitle: 'Low Latency',     default: true },
-        { id: 'enabled',  label: 'Enabled',  subtitle: 'High Throughput', default: false }
+        { id: 'enabled',  label: 'Enabled',  subtitle: 'High Throughput', default: false, disabled: vals.hardware === 'arc_b' }
       ]
     }
   };
@@ -103,6 +111,9 @@ export const LagunaXS2Deployment = () => {
           if (fallback) next[key] = fallback.id;
         }
       });
+      if (next.hardware === 'xeon') {
+        next.dpAttention = 'disabled';
+      }
       return next;
     });
   };
@@ -117,15 +128,23 @@ export const LagunaXS2Deployment = () => {
     const modelId = modelByQuant[quantization];
     if (!modelId) return `# Error: Unknown quantization: ${quantization}`;
 
-    const tp = 8;
+    const tp = hardware === 'arc_b' ? (quantization === 'fp8' ? 2 : 4) : hardware === 'xeon' ? 4 : 8;
     const lines = [
       'sglang serve \\',
       `  --model-path ${modelId} \\`,
-      `  --tp ${tp} \\`,
-      '  --trust-remote-code'
     ];
+    if (hardware === 'arc_b') {
+      lines.push('  --device xpu \\');
+      lines.push('  --attention-backend intel_xpu \\');
+    }
+    lines.push(`  --tp ${tp} \\`);
+    lines.push('  --trust-remote-code');
+    if (hardware === 'arc_b') {
+      lines[lines.length - 1] += ' \\';
+      lines.push('  --mem-fraction-static 0.8');
+    }
 
-    if (dpAttention === 'enabled') {
+    if (dpAttention === 'enabled' && hardware !== 'arc_b') {
       lines[lines.length - 1] += ' \\';
       lines.push(`  --attn-dp-size ${tp}`);
     }
@@ -140,6 +159,13 @@ export const LagunaXS2Deployment = () => {
       lines.push('  --tool-call-parser poolside_v1');
     }
 
+    if (hardware === 'xeon') {
+      if (quantization !== 'bf16') return '# Error: No validated Xeon recipe for this checkpoint format.';
+      lines[lines.length - 1] += ' \\';
+      lines.push('  --disable-overlap-schedule \\');
+      lines.push('  --device cpu');
+    }
+
     lines[lines.length - 1] += ' \\';
     lines.push('  --host 0.0.0.0 \\');
     lines.push('  --port 30000');
@@ -148,18 +174,19 @@ export const LagunaXS2Deployment = () => {
   };
 
   const containerStyle = { maxWidth: '900px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '4px' };
-  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`, borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`, borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '12px', background: isDark ? '#1f2937' : '#fff' };
-  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '140px', flexShrink: 0, color: isDark ? '#e5e7eb' : 'inherit' };
+  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`, borderLeft: '3px solid #D45D44', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '12px', background: isDark ? '#242424' : '#ffffff' };
+  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '140px', flexShrink: 0, color: isDark ? '#ededed' : 'inherit' };
   const itemsStyle = { display: 'flex', rowGap: '2px', columnGap: '6px', flexWrap: 'wrap', alignItems: 'center', flex: 1 };
-  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', flex: 1, background: isDark ? '#374151' : '#fff', color: isDark ? '#e5e7eb' : 'inherit' };
+  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', flex: 1, background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : 'inherit' };
   const checkedStyle = { background: '#D45D44', color: 'white', borderColor: '#D45D44' };
   const disabledStyle = { cursor: 'not-allowed', opacity: 0.5 };
   const subtitleStyle = { display: 'block', fontSize: '9px', marginTop: '1px', lineHeight: '1.1', opacity: 0.7 };
-  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#111827' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#e5e7eb' : '#374151', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}` };
+  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#141415' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#ededed' : '#171717', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}` };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(options).map(([key, option]) => {
+        if (option.condition && !option.condition(values)) return null;
         const items = resolveItems(option, values);
         return (
           <div key={key} style={cardStyle}>

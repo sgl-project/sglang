@@ -7,7 +7,8 @@ export const Qwen25VLDeployment = () => {
         { id: 'mi300x', label: 'MI300X', default: true },
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
-        { id: 'xeon', label: 'XEON', default: false }
+        { id: 'xeon', label: 'XEON', default: false },
+        { id: 'arc_b', label: 'BMG', default: false }
       ]
     },
     modelsize: {
@@ -49,6 +50,7 @@ export const Qwen25VLDeployment = () => {
       mi300x: { tp: 1, ep: 0 },
       mi325x: { tp: 1, ep: 0 },
       mi355x: { tp: 1, ep: 0 },
+      arc_b: { tp: 1, ep: 0 },
       xeon: { tp: 3, ep: 0 }
     },
     '3b': {
@@ -77,6 +79,9 @@ export const Qwen25VLDeployment = () => {
 
     let cmd = 'python -m sglang.launch_server \\\n';
     cmd += `  --model ${modelName}`;
+    if (hardware === 'arc_b') {
+      cmd += ` \\\n  --device xpu \\\n  --attention-backend intel_xpu`;
+    }
 
     if (hardware === 'xeon') {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
@@ -151,7 +156,12 @@ export const Qwen25VLDeployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues((prev) => ({ ...prev, [optionName]: value }));
+    setValues((prev) => {
+      if (prev.hardware === 'arc_b' && optionName === 'modelsize' && value !== '7b') return prev;
+      const next = { ...prev, [optionName]: value };
+      if (optionName === 'hardware' && value === 'arc_b') next.modelsize = '7b';
+      return next;
+    });
   };
 
   const handleCheckboxChange = (optionName, itemId, isChecked) => {
@@ -182,20 +192,20 @@ export const Qwen25VLDeployment = () => {
   };
   const cardStyle = {
     padding: '8px 12px',
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
-    borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
+    borderLeft: '3px solid #D45D44',
     borderRadius: '4px',
     display: 'flex',
     alignItems: 'center',
     gap: '12px',
-    background: isDark ? '#1f2937' : '#fff',
+    background: isDark ? '#242424' : '#ffffff',
   };
   const titleStyle = {
     fontSize: '13px',
     fontWeight: '600',
     minWidth: '140px',
     flexShrink: 0,
-    color: isDark ? '#e5e7eb' : 'inherit',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const itemsStyle = {
     display: 'flex',
@@ -207,7 +217,7 @@ export const Qwen25VLDeployment = () => {
   };
   const labelBaseStyle = {
     padding: '4px 10px',
-    border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`,
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
     borderRadius: '3px',
     cursor: 'pointer',
     display: 'inline-flex',
@@ -221,8 +231,8 @@ export const Qwen25VLDeployment = () => {
     minWidth: '45px',
     textAlign: 'center',
     flex: 1,
-    background: isDark ? '#374151' : '#fff',
-    color: isDark ? '#e5e7eb' : 'inherit',
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : 'inherit',
   };
   const checkedStyle = {
     background: '#D45D44',
@@ -244,28 +254,28 @@ export const Qwen25VLDeployment = () => {
     flex: 1,
     padding: '8px 10px',
     borderRadius: '4px',
-    border: `1px solid ${isDark ? '#4b5563' : '#d1d5db'}`,
-    background: isDark ? '#111827' : '#fff',
-    color: isDark ? '#e5e7eb' : '#111827',
+    border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`,
+    background: isDark ? '#181818' : '#ffffff',
+    color: isDark ? '#ededed' : '#171717',
     fontSize: '13px',
   };
   const commandDisplayStyle = {
     flex: 1,
     padding: '12px 16px',
-    background: isDark ? '#111827' : '#f5f5f5',
+    background: isDark ? '#141415' : '#f5f5f5',
     borderRadius: '6px',
     fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     fontSize: '12px',
     lineHeight: '1.5',
-    color: isDark ? '#e5e7eb' : '#374151',
+    color: isDark ? '#ededed' : '#171717',
     whiteSpace: 'pre-wrap',
     overflowX: 'auto',
     margin: 0,
-    border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`,
+    border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`,
   };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(options).map(([key, option]) => {
         if (option.condition && !option.condition(values)) {
           return null;
@@ -325,7 +335,7 @@ export const Qwen25VLDeployment = () => {
               ) : (
                 items.map((item) => {
                   const isChecked = values[option.name] === item.id;
-                  const isDisabled = Boolean(item.disabled);
+                  const isDisabled = Boolean(item.disabled || (values.hardware === 'arc_b' && option.name === 'modelsize' && item.id !== '7b'));
                   return (
                     <label
                       key={item.id}
