@@ -337,7 +337,7 @@ impl Preprocessor {
         mistral_common: bool,
         path: &'static str,
         model: ModelId,
-        fields: RoutingFields,
+        mut fields: RoutingFields,
         headers: &HeaderMap,
         mut body: Bytes,
         needs_request_tokens: bool,
@@ -349,6 +349,11 @@ impl Preprocessor {
             if let Ok(mut value) = serde_json::from_slice::<Value>(&body) {
                 if enforce_minimax_m31_thinking(&mut value)? {
                     body = Bytes::from(serde_json::to_vec(&value).map_err(|_| invalid_request())?);
+                    if fields.image_url_bytes > 0 {
+                        if let Ok(rewritten) = parse_routing_fields(&body) {
+                            fields.image_url_bytes = rewritten.image_url_bytes;
+                        }
+                    }
                 }
             }
         }
