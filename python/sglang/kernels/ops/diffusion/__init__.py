@@ -34,10 +34,6 @@ from sglang.kernels.registry import register_op
 from sglang.kernels.spec import CapabilityRequirement, KernelBackend
 
 _CPU = frozenset({CapabilityRequirement.CPU})
-# Hopper (Gluon) and Blackwell datacenter kernels, nothing else.
-_CUDA_SM9X_SM10X = frozenset(
-    {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}
-)
 
 # ---------------------------------------------------------------------------
 # Public export table: symbol -> owning submodule.  Sorted by domain, module,
@@ -94,8 +90,10 @@ _EXPORTS: dict[str, str] = {
     "channel_rmsnorm_finish_silu": "norm.channel_rmsnorm_finish_silu_jit",
     "can_use_channel_rmsnorm_silu_nhwc": "norm.channel_rmsnorm_silu_nhwc_jit",
     "channel_rmsnorm_silu_nhwc": "norm.channel_rmsnorm_silu_nhwc_jit",
+    "channel_rmsnorm_silu_nhwc_builders": "norm.channel_rmsnorm_silu_nhwc_jit",
     "is_channels_last_dense": "norm.channel_rmsnorm_silu_nhwc_jit",
     "bias_residual_add": "norm.bias_residual_add_jit",
+    "bias_residual_add_builder": "norm.bias_residual_add_jit",
     "can_use_bias_residual_add": "norm.bias_residual_add_jit",
     "can_use_pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
     "pixel_norm_silu": "norm.pixel_norm_silu_bitexact",
@@ -555,7 +553,7 @@ _register(
 _register(
     "vsa_block_sparse_sm100",
     KernelBackend.JIT,
-    frozenset({CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}),
+    spec.CUDA_SM100_TO_SM103,
 )
 _register("h3_vae_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 _register("h3_vae_scale_add_rmsnorm", KernelBackend.TRITON, spec.CUDA_OR_HIP)
@@ -679,7 +677,7 @@ for _symbol in (
     "magi2_route_tokens",
 ):
     _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
-_register("magi2_moe_bf16_ranked", KernelBackend.TRITON, _CUDA_SM9X_SM10X)
+_register("magi2_moe_bf16_ranked", KernelBackend.TRITON, spec.CUDA_SM9X_SM10X)
 _register("usp_merge_heads", KernelBackend.JIT, spec.CUDA_ONLY)
 _register(
     "minimax_h3_vae_temporal_blend_write", KernelBackend.JIT, spec.CUDA_SM100_PLUS
