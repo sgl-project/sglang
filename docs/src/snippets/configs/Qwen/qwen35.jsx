@@ -1026,15 +1026,15 @@ ${mambaCacheFlag}    --cuda-graph-bs-decode ${graphBatchSizes} \
 
   return {
     modelName: "Qwen3.5",
-    
-    
+
+
     supportedHardware,
     hardware,
     runModes: ["python"],
     defaultSelection: fromLegacy(initLegacy),
     matchDims,
     cells: [],
-    
+
     normalizeSelection: (next, dimId, nextVal, prev) => {
       const prevLegacy = toLegacy(prev || next);
       let vals = toLegacy(next);
@@ -1045,7 +1045,7 @@ ${mambaCacheFlag}    --cuda-graph-bs-decode ${graphBatchSizes} \
           vals = applyLegacyRadio(legacyDim, nextVal, prevLegacy);
         }
       }
-      
+
       // Reset hidden-row picks that fell out of condition (e.g. kimi-k26 / kimi-k27-code).
       for (const [k, opt] of Object.entries(rawOptions)) {
         if (k === "hardware" || opt.type === "checkbox" || opt.type === "text") continue;

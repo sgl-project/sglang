@@ -170,7 +170,7 @@ export const SpecBundleDeployment = () => {
         : part
     );
   };
-  const inputLabelStyle = { fontSize: '12.5px', fontWeight: '500', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', paddingTop: '9px', lineHeight: '1.35', cursor: 'pointer' };
+  const inputLabelStyle = { fontSize: '12.5px', fontWeight: '500', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', paddingTop: '10.5px', lineHeight: '1.35', cursor: 'pointer' };
   const inputContentStyle = { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' };
   const inputStyle = { padding: '8px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '6px', fontSize: '13px', lineHeight: '1.4', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717', width: '100%', boxSizing: 'border-box' };
   const textareaStyle = { ...inputStyle, minHeight: '64px', resize: 'vertical' };
@@ -248,7 +248,7 @@ export const SpecBundleDeployment = () => {
     <div style={containerStyle} className="not-prose sg-command-visualizer sg-specbundle">
       {displayOptions.mode && (
         <div style={{ ...standaloneCardStyle, alignItems: 'center' }} className="sg-specbundle-card">
-          <div style={{ ...titleStyle, paddingTop: 0 }} className="sg-specbundle-label">{displayOptions.mode.title}</div>
+          <div style={{ ...titleStyle, paddingTop: '1.5px' }} className="sg-specbundle-label">{displayOptions.mode.title}</div>
           <div style={{ ...contentStyle, ...itemsStyle }}>
             {displayOptions.mode.items.map(item => {
               const isChecked = values[displayOptions.mode.name] === item.id;
@@ -286,7 +286,7 @@ export const SpecBundleDeployment = () => {
       )}
 
       <div style={standaloneCardStyle} className="sg-specbundle-card">
-        <div style={{ ...titleStyle, display: 'flex', alignItems: 'center', minHeight: '36px', paddingTop: 0 }} className="sg-specbundle-label">Generated Command</div>
+        <div style={{ ...titleStyle, display: 'flex', alignItems: 'center', minHeight: '38px', paddingTop: '2px' }} className="sg-specbundle-label">Generated Command</div>
         <div style={commandWrapStyle}>
           <div style={commandHeaderStyle}>
             <span style={{ fontSize: '11px', fontWeight: 600, color: isDark ? '#a1a1a1' : '#6b6b6b' }}>Shell</span>
@@ -299,15 +299,15 @@ export const SpecBundleDeployment = () => {
             >
               <span style={{ display: 'inline-grid', alignItems: 'center', justifyItems: 'center' }}>
                 <span style={{ gridArea: '1 / 1', display: 'inline-flex', alignItems: 'center', gap: '5px', visibility: copied ? 'hidden' : 'visible' }} aria-hidden={copied ? 'true' : undefined}>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'block', flexShrink: 0 }} aria-hidden="true">
-                    <rect x="9" y="9" width="12" height="12" rx="2.5" />
-                    <path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" />
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'block', flexShrink: 0 }} aria-hidden="true">
+                    <rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" />
+                    <path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" />
                   </svg>
                   <span>Copy</span>
                 </span>
                 <span style={{ gridArea: '1 / 1', display: 'inline-flex', alignItems: 'center', gap: '5px', visibility: copied ? 'visible' : 'hidden' }} aria-hidden={!copied ? 'true' : undefined}>
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'block', flexShrink: 0 }} aria-hidden="true">
-                    <path d="M20 6 9 17l-5-5" />
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'block', flexShrink: 0 }} aria-hidden="true">
+                    <path d="M2.75 8.4 6.2 11.85 13.25 4.15" />
                   </svg>
                   <span>Copied</span>
                 </span>

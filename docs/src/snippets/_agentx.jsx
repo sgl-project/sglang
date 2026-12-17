@@ -633,12 +633,12 @@ export const AgentX = ({ data: input }) => {
   const mono = "'Menlo', 'Monaco', 'Courier New', monospace";
   const cleanAgentxText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
   const renderAgentxIcon = (kind) => {
-    const props = { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: kind === "check" ? 2.1 : 1.85, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
-    if (kind === "check") return <svg {...props}><path d="M20 6 9 17l-5-5" /></svg>;
-    if (kind === "warning") return <svg {...props}><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" /><path d="M12 9v4" /><path d="M12 17h.01" /></svg>;
-    if (kind === "copy") return <svg {...props}><rect x="9" y="9" width="12" height="12" rx="2.5" /><path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" /></svg>;
-    if (kind === "copyAll") return <svg {...props}><rect x="8" y="8" width="13" height="13" rx="2.5" /><path d="M4 14V4.5A2.5 2.5 0 0 1 6.5 2H16" /><line x1="12" y1="12.5" x2="17" y2="12.5" /><line x1="12" y1="16.5" x2="17" y2="16.5" /></svg>;
-    return <svg {...props}><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" /><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" /></svg>;
+    const props = { width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: kind === "check" ? 1.3 : 1.15, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
+    if (kind === "check") return <svg {...props}><path d="M2.75 8.4 6.2 11.85 13.25 4.15" /></svg>;
+    if (kind === "warning") return <svg {...props}><path d="M6.75 3.1a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.05v2.75" /><circle cx="8" cy="10.8" r="0.68" fill="currentColor" stroke="none" /></svg>;
+    if (kind === "copy") return <svg {...props}><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /></svg>;
+    if (kind === "copyAll") return <svg {...props}><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /><path d="M5.08 8.33h3.1" /><path d="M5.08 10.43h3.1" /></svg>;
+    return <svg {...props}><path d="M4.92 6.62 3.42 8.13A3.15 3.15 0 1 0 7.87 12.58L9.38 11.08" /><path d="M11.08 9.38 12.58 7.87A3.15 3.15 0 1 0 8.13 3.42L6.62 4.92" /><path d="M6.13 9.87 9.87 6.13" /></svg>;
   };
   const S = {
     wrap: { maxWidth: "900px", margin: "0 auto", display: "flex", flexDirection: "column", gap: "6px" },
@@ -670,9 +670,9 @@ export const AgentX = ({ data: input }) => {
     }),
     chipLabel: { display: "inline-flex", alignItems: "center", gap: "5px", lineHeight: 1.25 },
     staticDot: { width: "6px", height: "6px", borderRadius: "999px", background: accent, flexShrink: 0 },
-    sub: (on) => ({
+    sub: (on, disabled) => ({
       display: "block", fontSize: "11px", fontWeight: 400, lineHeight: 1.35,
-      color: on ? "#ffffff" : muted,
+      color: on ? "#ffffff" : disabled ? (isDark ? "#9e9e9e" : "#666666") : muted,
     }),
     badge: (kind) => {
       const palette = {
@@ -913,13 +913,13 @@ export const AgentX = ({ data: input }) => {
                 value={t}
                 disabled={!ok}
                 title={ok ? "" : cell.kv.unavailable[t]}
-                style={{ ...S.chip(on, false), ...(ok ? {} : { opacity: isDark ? 0.42 : 0.52, cursor: "not-allowed" }) }}
+                style={{ ...S.chip(on, false), ...(ok ? {} : { opacity: isDark ? 0.68 : 0.72, cursor: "not-allowed" }) }}
                 onClick={() => ok && pick(setKvChoice)(t)}
               >
                 <span style={S.chipLabel}>
                   <span>{KV_LABEL[t]}</span>
                 </span>
-                <span style={S.sub(on)}>{t === point.kv ? "as measured" : ok ? "derived" : "not available"}</span>
+                <span style={S.sub(on, !ok)}>{t === point.kv ? "as measured" : ok ? "derived" : "not available"}</span>
               </button>
             );
           })}

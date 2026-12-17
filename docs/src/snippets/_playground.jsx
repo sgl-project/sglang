@@ -2450,7 +2450,7 @@ export const Playground = ({ config }) => {
     baseStripSummary: {
       display: "inline-flex", alignItems: "center",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
-      fontSize: "11px", fontWeight: 500, lineHeight: "1.2",
+      fontSize: "11px", fontWeight: 500, lineHeight: "1",
       minHeight: "26px",
       padding: "3px 8px",
       borderRadius: "5px",
@@ -2694,7 +2694,7 @@ export const Playground = ({ config }) => {
       color: isDark ? "#ededed" : "#171717",
       borderRadius: "8px", padding: "20px",
       maxWidth: "720px", width: "92%",
-      maxHeight: "calc(100vh - 80px)", overflowY: "auto",
+      maxHeight: "min(85dvh, calc(100% - 24px))", overflowY: "auto",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
       margin: "auto",
@@ -2716,7 +2716,7 @@ export const Playground = ({ config }) => {
       display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
       gap: "10px 12px",
     },
-    formField: { display: "flex", flexDirection: "column", justifyContent: "space-between", gap: "5px" },
+    formField: { display: "flex", flexDirection: "column", justifyContent: "flex-start", gap: "5px" },
     formLabel: {
       display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
       fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
@@ -2727,7 +2727,7 @@ export const Playground = ({ config }) => {
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
     formInput: {
-      padding: "7px 10px", fontSize: "13px", lineHeight: "1.4",
+      padding: "8px 10px 7px", fontSize: "13px", lineHeight: "1.25",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
       borderRadius: "6px",
       background: isDark ? "#181818" : "#fff",
@@ -2757,15 +2757,15 @@ export const Playground = ({ config }) => {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      padding: "6px 14px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
+      padding: "7px 14px 6px", fontSize: "13px", lineHeight: "1", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      padding: "6px 14px",
+      padding: "7px 14px 6px",
       background: "#C54E36",
       color: "white",
       border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
-      fontSize: "13px", fontWeight: 500, lineHeight: "1.4",
+      fontSize: "13px", fontWeight: 500, lineHeight: "1",
     },
   });
 
@@ -2865,6 +2865,26 @@ export const Playground = ({ config }) => {
   useEffect(() => {
     setOpenSelectKey(null);
   }, [base]);
+  const syncSelectMenuLayout = (selectKey, optionCount) => {
+    const trigger = selectTriggerRefs.current[selectKey];
+    if (trigger && typeof window !== "undefined") {
+      const rect = trigger.getBoundingClientRect();
+      const estimatedWidth = Math.max(rect.width, 180);
+      setOpenSelectAlignEnd(rect.left + estimatedWidth > window.innerWidth - 16 && rect.right >= estimatedWidth);
+      const nav = typeof document !== "undefined" ? document.getElementById("navbar") : null;
+      const topSafe = Math.max(12, Math.ceil(nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0) + 8);
+      const spaceBelow = Math.max(0, window.innerHeight - rect.bottom - 12);
+      const spaceAbove = Math.max(0, rect.top - topSafe);
+      const estH = Math.min(240, Math.max(1, optionCount) * 32 + 10);
+      const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
+      setOpenSelectPlaceTop(placeTop);
+      setOpenSelectMenuMaxH(Math.max(88, Math.min(240, Math.floor(placeTop ? spaceAbove : spaceBelow))));
+    } else {
+      setOpenSelectAlignEnd(false);
+      setOpenSelectPlaceTop(false);
+      setOpenSelectMenuMaxH(240);
+    }
+  };
   useEffect(() => {
     if (!openSelectKey) return;
     const onPointerDown = (e) => {
@@ -2879,11 +2899,19 @@ export const Playground = ({ config }) => {
         if (trigger && typeof trigger.focus === "function") trigger.focus();
       }
     };
+    const onResize = () => {
+      const menuId = `sg-pg-select-menu-${String(openSelectKey).replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+      const menu = document.getElementById(menuId);
+      const count = menu ? menu.querySelectorAll("[role=\"option\"]").length : 4;
+      syncSelectMenuLayout(openSelectKey, count);
+    };
     document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
     };
   }, [openSelectKey]);
   useEffect(() => {
@@ -3380,14 +3408,18 @@ export const Playground = ({ config }) => {
   // 11. Render helpers
   // ==========================================================================
   const renderUiIcon = (name, size) => {
-    const dim = String(size || 13);
+    const dimNum = size || 14;
+    const dim = String(dimNum);
+    const sw = name === "check"
+      ? (dimNum <= 13 ? "1.45" : "1.3")
+      : (dimNum <= 12 ? "1.35" : dimNum <= 13 ? "1.25" : "1.15");
     const svgProps = {
       width: dim,
       height: dim,
-      viewBox: "0 0 24 24",
+      viewBox: "0 0 16 16",
       fill: "none",
       stroke: "currentColor",
-      strokeWidth: name === "check" ? "2.1" : "1.85",
+      strokeWidth: sw,
       strokeLinecap: "round",
       strokeLinejoin: "round",
       style: { display: "block", flexShrink: 0 },
@@ -3396,98 +3428,105 @@ export const Playground = ({ config }) => {
     if (name === "copy") {
       return (
         <svg {...svgProps}>
-          <rect x="9" y="9" width="12" height="12" rx="2.5" />
-          <path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" />
+          <rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" />
+          <path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" />
         </svg>
       );
     }
     if (name === "check") {
       return (
         <svg {...svgProps}>
-          <path d="M20 6 9 17l-5-5" />
+          <path d="M2.75 8.4 6.2 11.85 13.25 4.15" />
         </svg>
       );
     }
     if (name === "curl") {
       return (
         <svg {...svgProps}>
-          <polyline points="4 17 10 11 4 5" />
-          <line x1="12" y1="19" x2="20" y2="19" />
+          <rect x="2.75" y="2.75" width="10.5" height="10.5" rx="2" />
+          <path d="M5.4 6.5 7.15 8 5.4 9.5" />
+          <path d="M8.5 9.5h2.1" />
         </svg>
       );
     }
     if (name === "arrow-up") {
       return (
         <svg {...svgProps}>
-          <path d="m5 12 7-7 7 7" />
-          <path d="M12 19V5" />
+          <path d="M4.25 6.5 8 2.75l3.75 3.75" />
+          <path d="M8 13.25V2.75" />
         </svg>
       );
     }
     if (name === "arrow-right") {
       return (
         <svg {...svgProps}>
-          <path d="M5 12h14" />
-          <path d="m12 5 7 7-7 7" />
+          <path d="M2.75 8h10.5" />
+          <path d="M9.5 4.25 13.25 8 9.5 11.75" />
         </svg>
       );
     }
     if (name === "reset") {
       return (
         <svg {...svgProps}>
-          <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-          <path d="M3 3v5h5" />
+          <path d="M3.45 5.38A5.25 5.25 0 1 1 2.75 8" />
+          <path d="M3.45 2.75v2.63h2.63" />
         </svg>
       );
     }
     if (name === "upload") {
       return (
         <svg {...svgProps}>
-          <path d="M12 15V3.5" />
-          <path d="m7.5 8 4.5-4.5L16.5 8" />
-          <path d="M4 15v3a2.5 2.5 0 0 0 2.5 2.5h11A2.5 2.5 0 0 0 20 18v-3" />
+          <path d="M8 9.75v-7" />
+          <path d="M5.25 5.5 8 2.75l2.75 2.75" />
+          <path d="M2.75 9.75v1.5a2 2 0 0 0 2 2h6.5a2 2 0 0 0 2-2v-1.5" />
         </svg>
       );
     }
     if (name === "external") {
       return (
         <svg {...svgProps}>
-          <path d="M5 19 19 5" />
-          <path d="M7 5h12v12" />
+          <path d="M7.65 2.75H4.75a2 2 0 0 0-2 2v6.5a2 2 0 0 0 2 2h6.5a2 2 0 0 0 2-2V8.35" />
+          <path d="M9.95 2.75h3.3v3.3" />
+          <path d="M7.5 8.5 13.05 2.95" />
         </svg>
       );
     }
     if (name === "close") {
       return (
-        <svg {...svgProps} width="14" height="14" viewBox="0 0 14 14" strokeWidth="1.75" style={{ display: "block" }}>
-          <line x1="10.5" y1="3.5" x2="3.5" y2="10.5" />
-          <line x1="3.5" y1="3.5" x2="10.5" y2="10.5" />
+        <svg {...svgProps} width="14" height="14" strokeWidth="1.25">
+          <path d="M4.25 4.25 11.75 11.75" />
+          <path d="M11.75 4.25 4.25 11.75" />
         </svg>
       );
     }
     if (name === "warning") {
-      const wSize = String(size || 16);
+      const wNum = size || 16;
+      const wSize = String(wNum);
       return (
-        <svg {...svgProps} width={wSize} height={wSize} strokeWidth={size ? "1.85" : "2"}>
-          <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
-          <path d="M12 9v4" />
-          <path d="M12 17h.01" />
+        <svg {...svgProps} width={wSize} height={wSize} strokeWidth={wNum <= 13 ? "1.25" : "1.15"}>
+          <path d="M6.75 3.1a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
+          <path d="M8 6.05v2.75" />
+          <circle cx="8" cy="10.8" r="0.68" fill="currentColor" stroke="none" />
         </svg>
       );
     }
     if (name === "chevron") {
+      const cNum = size || 13;
+      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={String(size || 12)} height={String(size || 12)} strokeWidth="2">
-          <path d="m6 9 6 6 6-6" />
+        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+          <path d="M4.5 6.25 8 9.75l3.5-3.5" />
         </svg>
       );
     }
     return (
       <svg {...svgProps}>
-        <path d="M20 7h-9" />
-        <path d="M14 17H5" />
-        <circle cx="17" cy="17" r="3" />
-        <circle cx="7" cy="7" r="3" />
+        <path d="M2.75 4.65h1.5" />
+        <path d="M8.05 4.65h5.2" />
+        <circle cx="6.15" cy="4.65" r="1.9" />
+        <path d="M2.75 11.35h5.2" />
+        <path d="M11.75 11.35h1.5" />
+        <circle cx="9.85" cy="11.35" r="1.9" />
       </svg>
     );
   };
@@ -3506,7 +3545,7 @@ export const Playground = ({ config }) => {
           <span>Copied</span>
         </span>
         <span style={{ ...s.copyLabelItem, visibility: isFailed ? "visible" : "hidden" }} aria-hidden={!isFailed}>
-          {renderUiIcon("warning", 13)}
+          {renderUiIcon("warning", 14)}
           <span>Failed</span>
         </span>
       </span>
@@ -3607,22 +3646,7 @@ export const Playground = ({ config }) => {
     };
     const openMenu = () => {
       if (isDisabled) return;
-      const trigger = selectTriggerRefs.current[selectKey];
-      if (trigger && typeof window !== "undefined") {
-        const rect = trigger.getBoundingClientRect();
-        const estimatedWidth = Math.max(rect.width, 180);
-        setOpenSelectAlignEnd(rect.left + estimatedWidth > window.innerWidth - 16 && rect.right >= estimatedWidth);
-        const spaceBelow = window.innerHeight - rect.bottom - 12;
-        const spaceAbove = rect.top - 12;
-        const estH = Math.min(240, items.length * 32 + 10);
-        const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
-        setOpenSelectPlaceTop(placeTop);
-        setOpenSelectMenuMaxH(Math.max(88, Math.min(240, Math.floor(placeTop ? spaceAbove : spaceBelow))));
-      } else {
-        setOpenSelectAlignEnd(false);
-        setOpenSelectPlaceTop(false);
-        setOpenSelectMenuMaxH(240);
-      }
+      syncSelectMenuLayout(selectKey, items.length);
       setOpenSelectActiveIdx(items[idx] && !items[idx].disabled ? idx : findNextEnabled(-1, 1));
       setOpenSelectKey(selectKey);
     };
@@ -4030,7 +4054,7 @@ export const Playground = ({ config }) => {
                     }}
                   >
                     <span>Switch base</span>
-                    {renderUiIcon("arrow-right", 13)}
+                    {renderUiIcon("arrow-right", 14)}
                   </button>
                 </>
               ) : (
@@ -4064,7 +4088,7 @@ export const Playground = ({ config }) => {
             on a same-host deployment). Client traffic (cURL) targets this router.
           </div>
           <div style={s.commandWrap}>
-            <div style={{ ...s.commandHeader, paddingLeft: "16px" }}>
+            <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
               <div style={{ fontSize: 11, fontWeight: 600, color: isDark ? "#a1a1a1" : "#525252" }}>Port {pdRouter.port}</div>
               <button
                 type="button"
@@ -4099,7 +4123,7 @@ export const Playground = ({ config }) => {
           </div>
           <div className="sg-modal-body">
           <div style={s.commandWrap}>
-            <div style={{ ...s.commandHeader, paddingLeft: "16px" }}>
+            <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
               <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
                 {curlEndpointLabel}
               </span>
@@ -4356,7 +4380,7 @@ export const Playground = ({ config }) => {
                   }}
                 >
                   <span>Open submission on GitHub</span>
-                  {renderUiIcon("external", 13)}
+                  {renderUiIcon("external", 14)}
                 </a>
               </div>
             </div>

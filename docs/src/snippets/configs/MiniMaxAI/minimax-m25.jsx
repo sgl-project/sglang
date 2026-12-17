@@ -465,8 +465,8 @@ export const config = (() => {
 
   return {
     modelName: "MiniMax-M2.5",
-    
-    
+
+
     supportedHardware,
     hardware,
     runModes: ["python"],
@@ -481,7 +481,7 @@ export const config = (() => {
         const legacyDim = dimId === "hw" ? "hardware" : dimId;
         vals = getUpdatedValues(prevLegacy, legacyDim, nextVal);
       }
-      
+
       // Reset hidden-row picks that fell out of condition (e.g. kimi-k26 / kimi-k27-code).
       for (const [k, opt] of Object.entries(rawOptions)) {
         if (k === "hardware" || opt.type === "checkbox" || opt.type === "text") continue;

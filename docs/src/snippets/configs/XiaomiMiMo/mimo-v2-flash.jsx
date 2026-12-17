@@ -381,15 +381,15 @@ export const config = (() => {
 
   return {
     modelName: "MiMo-V2-Flash",
-    
-    
+
+
     supportedHardware,
     hardware,
     runModes: ["python"],
     defaultSelection: fromLegacy(initLegacy),
     matchDims,
     cells: [],
-    
+
     normalizeSelection: (next, dimId, nextVal, prev) => {
       const prevLegacy = toLegacy(prev || next);
       let vals = toLegacy(next);
@@ -400,7 +400,7 @@ export const config = (() => {
           vals = applyLegacyRadio(legacyDim, nextVal, prevLegacy);
         }
       }
-      
+
       // Reset hidden-row picks that fell out of condition (e.g. kimi-k26 / kimi-k27-code).
       for (const [k, opt] of Object.entries(rawOptions)) {
         if (k === "hardware" || opt.type === "checkbox" || opt.type === "text") continue;

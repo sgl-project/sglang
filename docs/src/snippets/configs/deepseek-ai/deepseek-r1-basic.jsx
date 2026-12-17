@@ -560,14 +560,14 @@ export const config = (() => {
   return {
     modelName: "DeepSeek-R1",
     pickerId: "basic",
-    
+
     supportedHardware,
     hardware,
     runModes: ["python"],
     defaultSelection: fromLegacy(initLegacy),
     matchDims,
     cells: [],
-    
+
     normalizeSelection: (next, dimId, nextVal, prev) => {
       const prevLegacy = toLegacy(prev || next);
       let vals = toLegacy(next);
@@ -575,7 +575,7 @@ export const config = (() => {
         const legacyDim = dimId === "hw" ? "hardware" : dimId;
         vals = getUpdatedValues(prevLegacy, legacyDim, nextVal);
       }
-      
+
       // Reset hidden-row picks that fell out of condition (e.g. kimi-k26 / kimi-k27-code).
       for (const [k, opt] of Object.entries(rawOptions)) {
         if (k === "hardware" || opt.type === "checkbox" || opt.type === "text") continue;

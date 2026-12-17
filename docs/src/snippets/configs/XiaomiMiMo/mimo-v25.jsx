@@ -684,15 +684,15 @@ sgl-router \
 
   return {
     modelName: "MiMo-V2.5",
-    
-    
+
+
     supportedHardware,
     hardware,
     runModes: ["python"],
     defaultSelection: fromLegacy(initLegacy),
     matchDims,
     cells: [],
-    
+
     normalizeSelection: (next, dimId, nextVal, prev) => {
       const prevLegacy = toLegacy(prev || next);
       let vals = toLegacy(next);

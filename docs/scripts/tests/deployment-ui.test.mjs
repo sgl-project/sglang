@@ -335,7 +335,7 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
     assert.match(src, /s\.modalActionGrid/);
     assert.match(src, /s\.formGrid/);
     assert.match(src, /renderCopyLabel\(copied\)/);
-    assert.match(src, /<svg \{\.\.\.svgProps\} width="14" height="14" viewBox="0 0 14 14" strokeWidth="1\.75" style=\{\{ display: "block" \}\}>/);
+    assert.match(src, /<svg \{\.\.\.svgProps\} width="14" height="14" strokeWidth="1\.25">/);
     assert.match(src, /s\.runModeChip\(activeRunMode === mode, index, runModes\.length\)/);
     assert.doesNotMatch(src, /runModeChipLast/);
     assert.doesNotMatch(src, /⧉|\$ cURL|⚙ Env/);
@@ -513,7 +513,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /body:has\(\.sg-modal-backdrop\) #content-area\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*60;/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-sel-choices\[data-stacked="true"\]\s*\{[^}]*display:\s*grid !important;[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-controls\s*\{[^}]*gap:\s*0 !important;[^}]*border:\s*1px solid #e5e5e5;/);
-  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-modal-box:not\(dialog\),\s*\.sg-command-visualizer dialog\.sg-modal-box\[open\]\s*\{[^}]*max-height:\s*82dvh !important;/);
+  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-modal-box:not\(dialog\),\s*\.sg-command-visualizer dialog\.sg-modal-box\[open\]\s*\{[^}]*max-height:\s*min\(82dvh,\s*calc\(100% - 24px\)\) !important;/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-cmd-diff-inner\s*\{[^}]*width:\s*max-content;[^}]*min-width:\s*100%;/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sgc-dir-row > \.sgc-dir-pills\s*\{\s*display:\s*none;\s*\}[\s\S]*\.sgc-dir-mobile-select-wrap\s*\{[^}]*display:\s*block;[^}]*width:\s*100%;[\s\S]*\.sgc-dir-mobile-select\s*\{[^}]*display:\s*flex;[^}]*padding:\s*0 12px;/);
   assert.match(cssSource, /@media \(max-width: 640px\) and \(pointer: coarse\)\s*\{\s*\.sgc-dir-mobile-select\s*\{\s*min-height:\s*44px;\s*\}\s*\}/);
@@ -567,13 +567,13 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /@media \(prefers-reduced-motion: reduce\)\s*\{[\s\S]*#feedback-thumbs-up\.border-gray-500::before,\s*#feedback-thumbs-up\.border-gray-500::after\s*\{[^}]*display:\s*none !important;/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-command-input:focus,\s*\.sg-command-visualizer \.sg-command-input:focus-visible\s*\{[^}]*border-color:\s*#C54E36 !important;/);
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-input:focus,\s*:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-input:focus-visible\s*\{[^}]*border-color:\s*#E06D53 !important;/);
-  assert.match(cssSource, /\.sg-command-visualizer \.sg-modal-body \.sg-command-input\s*\{[^}]*padding:\s*8px 12px !important;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-modal-body \.sg-command-input\s*\{[^}]*padding:\s*10px 12px 9px !important;/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-table\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/);
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) :where\(\.sg-command-visualizer, \.sgc-dir\) :not\(pre\) > code\s*\{[^}]*color:\s*#ededed;/);
   assert.match(deploymentSource, /className="sg-command-visualizer-choice sg-multi-chip"/);
   assert.match(deploymentSource, /isCommentOnlyCommand/);
-  assert.match(deploymentSource, /formInput:\s*\{\s*padding:\s*"7px 10px",/);
-  assert.match(playgroundSource, /formInput:\s*\{\s*padding:\s*"7px 10px",/);
+  assert.match(deploymentSource, /formInput:\s*\{\s*padding:\s*"8px 10px 7px",/);
+  assert.match(playgroundSource, /formInput:\s*\{\s*padding:\s*"8px 10px 7px",/);
   assert.doesNotMatch(cssSource, /\.sg-command-visualizer-choice\[aria-disabled="false"\]:active|\.sgd-command-builder button:not\(:disabled\):not\(\[data-blocked="true"\]\):active/);
   assert.doesNotMatch(deploymentSource, /<select\b/);
   assert.doesNotMatch(playgroundSource, /<select\b/);
@@ -675,32 +675,32 @@ test("Round 2 rating stability, Playground Inherited base layout, AgentX badges,
   assert.match(deploymentSource, /if \(name === "down"\)[\s\S]{0,120}viewBox="0 0 18 18"/);
   assert.doesNotMatch(deploymentSource, /if \(name === "down"\)[\s\S]{0,160}translateY\(0\.5px\)/);
 
-  // Reproduce icon uses Wonder-adapted play path (no lightning polygon)
+  // Reproduce icon uses unified V5 16x16 play path (no lightning polygon)
   const benchIconBlock = deploymentSource.slice(deploymentSource.indexOf('if (name === "bench")'), deploymentSource.indexOf('if (name === "close")'));
   assert.doesNotMatch(benchIconBlock, /<polygon/);
-  assert.match(benchIconBlock, /M6\.5 6\.2Q6\.5 4 8\.4 5\.1/);
+  assert.match(benchIconBlock, /M3\.9 4\.15c0-1\.15/);
 
-  // Playground Copy Failed layer uses 13px warning (not 16px), Submit uses upload, GitHub CTA uses external
-  assert.match(playgroundSource, /renderUiIcon\("warning",\s*13\)/);
+  // Playground Copy Failed layer uses 14px warning, Submit uses upload, GitHub CTA uses external
+  assert.match(playgroundSource, /renderUiIcon\("warning",\s*14\)/);
   assert.match(playgroundSource, /renderUiIcon\("upload"\)/);
-  assert.match(playgroundSource, /Open submission on GitHub<\/span>\s*\{renderUiIcon\("external",\s*13\)\}/);
-  assert.match(playgroundSource, /<span>Switch base<\/span>\s*\{renderUiIcon\("arrow-right",\s*13\)\}/);
+  assert.match(playgroundSource, /Open submission on GitHub<\/span>\s*\{renderUiIcon\("external",\s*14\)\}/);
+  assert.match(playgroundSource, /<span>Switch base<\/span>\s*\{renderUiIcon\("arrow-right",\s*14\)\}/);
 
   // Diffusion Builder unified icons
   assert.match(deploymentSource, /sgd-builder-copy-fail/);
-  assert.match(deploymentSource, /renderUiIcon\("env",\s*12\)\}\s*<span>Variables<\/span>/);
-  assert.match(deploymentSource, /renderUiIcon\(expanded \? "chevrons-down-up" : "chevrons-up-down",\s*12\)/);
+  assert.match(deploymentSource, /renderUiIcon\("env",\s*14\)\}\s*<span>Variables<\/span>/);
+  assert.match(deploymentSource, /renderUiIcon\(expanded \? "chevrons-down-up" : "chevrons-up-down",\s*14\)/);
 
-  // AgentX step badges use integer typography without transform hacks and maintain stroke parity
+  // AgentX step badges use integer typography without transform hacks and maintain V5 16x16 stroke parity
   const agentxSrc = readFileSync(new URL("src/snippets/_agentx.jsx", root), "utf8");
   assert.doesNotMatch(agentxSrc, /transform:\s*"translateY\(1px\)"\s*\}\}>\{i \+ 1\}/);
   assert.match(agentxSrc, /segNum:\s*\(on\)\s*=>\s*\(\{[\s\S]*?fontSize:\s*"11px",[\s\S]*?lineHeight:\s*"18px"/);
-  assert.match(agentxSrc, /strokeWidth:\s*kind === "check" \? 2\.1 : 1\.85/);
+  assert.match(agentxSrc, /viewBox:\s*"0 0 16 16"[\s\S]{0,80}strokeWidth:\s*kind === "check" \? 1\.3 : 1\.15/);
 
   // Community Notes uses monochrome SVGs instead of colored emojis or raw Unicode toggle glyphs
   const commSrc = readFileSync(new URL("src/snippets/_community.jsx", root), "utf8");
   assert.doesNotMatch(commSrc, /👍|👎|▾|▸/);
-  assert.match(commSrc, /renderIcon\("github",\s*13\)/);
+  assert.match(commSrc, /renderIcon\("github",\s*14\)/);
 
   // Playground Inherited base adaptive single-line / col-2 wrap with content-sized compact actions on desktop and mobile
   assert.match(cssSource, /@media \(min-width: 641px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-base\s*\{[^}]*grid-template-columns:\s*130px minmax\(0, 1fr\);/);
@@ -732,7 +732,7 @@ test("Round 2 rating stability, Playground Inherited base layout, AgentX badges,
   // Round 3 micro-polishes: red selected No feedback, tightened prose inline code, Diffusion badge/stepper centering, SpecBundle checkbox alignment, Benchmark version tag alignment
   assert.match(cssSource, /#feedback-thumbs-down\.border-gray-500,[\s\S]{0,180}background-color:\s*#fef2f2 !important;[\s\S]{0,120}color:\s*#b91c1c !important;/);
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) #feedback-thumbs-down\.border-gray-500,[\s\S]{0,180}background-color:\s*#2d1616 !important;[\s\S]{0,120}color:\s*#fca5a5 !important;/);
-  assert.match(cssSource, /\.prose :not\(pre\) > code:not\(\[class\*="language-"\]\)\s*\{[^}]*padding:\s*2px 4px 1px;[^}]*border-radius:\s*5px;/);
+  assert.match(cssSource, /\.prose :not\(pre\) > code:not\(\[class\*="language-"\]\):not\(\.not-prose \*\)\s*\{[^}]*padding:\s*1\.5px 4px;[^}]*border-radius:\s*5px;/);
   assert.doesNotMatch(cssSource, /\.sgd-builder-output-index > span\s*\{[^}]*transform:\s*translateY\(1px\);/);
   assert.match(cssSource, /\.sgd-builder-output-index\s*\{[^}]*font-size:\s*11px;[^}]*line-height:\s*18px;/);
   assert.match(cssSource, /\.sgd-builder-stepper input\s*\{[^}]*padding:\s*1px 0 0;[^}]*line-height:\s*25px;/);
@@ -1062,8 +1062,9 @@ test("Cross-component universal visual regression gate enforces container querie
 
   // 3. Universal @container sg-visualizer layout and modal isolation outside container-type ancestors
   assert.match(cssSource, /\.sg-visualizer-flow,\s*\.sg-specbundle,\s*\.sg-agentx,\s*\.sg-mamba-calc\s*\{[^}]*container:\s*sg-visualizer \/ inline-size;/);
-  assert.match(cssSource, /@container sg-visualizer \(max-width:\s*585px\)/);
+  assert.match(cssSource, /@container sg-visualizer \(max-width:\s*605px\)/);
   assert.match(cssSource, /@container sg-visualizer \(max-width:\s*460px\)/);
+  assert.match(cssSource, /@container sg-visualizer \(max-width:\s*260px\)/);
   assert.match(deploymentSource, /className="sg-visualizer-flow"/);
   assert.match(playgroundSource, /className="sg-visualizer-flow"/);
 
@@ -1117,4 +1118,48 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(popularSrc, /aria-label="Next model"[\s\S]{0,160}<svg\b/);
   assert.match(specbundleSrc, /handleCopyCommand/);
   assert.match(specbundleSrc, /className="sg-command-action-btn"/);
+
+  // 7. Round-2 cross-component gates: V5 16x16 icon grid, modal CSS zoom clamp, table/Base-UI scrollbars,
+  // zero double focus rings, SpecBundle hover scoping, #navbar upward-flip clearance, and narrow zoom safety
+  const indexMdx = readFileSync(new URL("index.mdx", root), "utf8");
+  assert.match(indexMdx, /minmax\(min\(100%,\s*300px\),\s*1fr\)/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-modal-box:not\(dialog\),[\s\S]{0,220}max-height:\s*min\(85dvh,\s*calc\(100% - 24px\)\) !important;/);
+  assert.match(cssSource, /\.code-block \.base-ui-disable-scrollbar,[\s\S]{0,160}scrollbar-width:\s*auto !important;/);
+  assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) :is\(th, td\)\s*\{[^}]*min-width:\s*0 !important;/);
+  assert.doesNotMatch(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) thead th:nth-child/);
+  assert.match(cssSource, /\.prose :not\(pre\) > code:not\(\[class\*="language-"\]\):not\(\.not-prose \*\)\s*\{[^}]*padding:\s*1\.5px 4px;/);
+  assert.match(cssSource, /\.sgc-model-card-link:focus-visible\s*\{\s*outline:\s*none;\s*\}/);
+  assert.match(cssSource, /\.sg-specbundle label:has\(> input\[type="radio"\]:focus-visible\)/);
+  assert.match(cssSource, /\.sg-specbundle label:has\(> input\[type="radio"\]\):not\(:has\(> input:checked\)\):not\(:has\(> input:disabled\)\):hover/);
+  assert.match(cssSource, /\.sgd-command-builder :where\(button:not\(\.sgd-builder-select-trigger\), input, select, a\):focus-visible/);
+  assert.match(cssSource, /\.sgd-builder-hardware\[data-selected="true"\] strong,/);
+  assert.match(cssSource, /\.sgd-builder-row-section:has\(\.sgd-builder-stepper-field:not\(\[data-has-unit="false"\]\)\) \.sgd-builder-section-heading/);
+  assert.match(cssSource, /\.sgd-builder-code\[data-overflow-y="true"\]::after\s*\{\s*right:\s*8px;\s*\}/);
+  assert.match(cssSource, /\.sgd-builder-code\[data-has-hbar="true"\] > pre\s*\{[^}]*max-height:/);
+  assert.match(cssSource, /\.sgd-builder-choice-grid\[data-has-subtitles="false"\] \.sgd-builder-choice\s*\{[^}]*white-space:\s*normal;[^}]*max-width:\s*100%;/);
+  assert.match(cssSource, /#feedback-thumbs-up\.border-gray-500 > small,\s*#feedback-thumbs-down\.border-gray-500 > small\s*\{\s*font-weight:\s*600 !important;\s*\}/);
+  assert.match(cssSource, /\.sg-command-visualizer:not\(\.sgd-command-builder\) :where\(\.sg-command-visualizer-tab, \.sg-recipe-rating-btn\):focus-visible\s*\{[^}]*outline-offset:\s*-2px;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-slider-wrap:has\(\.sg-pg-slider-input:focus-visible\) \.sg-pg-slider-thumb\s*\{[^}]*outline:\s*2px solid #C54E36;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-scroll-wrap::after,/);
+  assert.match(cssSource, /\.sgc-dir-options\[data-placement="top"\]/);
+  assert.match(deploymentSource, /getElementById\("navbar"\)/);
+  assert.match(playgroundSource, /getElementById\("navbar"\)/);
+  assert.match(directorySource, /getElementById\("navbar"\)/);
+  assert.match(deploymentSource, /window\.addEventListener\("resize", onResize\)/);
+  assert.match(playgroundSource, /window\.addEventListener\("resize", onResize\)/);
+  assert.match(directorySource, /window\.addEventListener\("resize", onResize\)/);
+  assert.match(communitySrc, /gridTemplateColumns:\s*"minmax\(0, 1fr\)"/);
+  assert.match(communitySrc, /className="sg-community-btn"/);
+  assert.match(communitySrc, /M8\.5 2\.75H4\.75a2 2 0 0 0-2 2v6\.5a2 2 0 0 0 2 2H8\.5/);
+  assert.match(playgroundSource, /M9\.95 2\.75h3\.3v3\.3/);
+  assert.match(deploymentSource, /<rect x="2\.75" y="5\.5" width="7\.75" height="7\.75" rx="1\.85" \/>/);
+  assert.match(playgroundSource, /<rect x="2\.75" y="5\.5" width="7\.75" height="7\.75" rx="1\.85" \/>/);
+  assert.match(agentxSrc, /M4\.92 6\.62 3\.42 8\.13A3\.15 3\.15/);
+  assert.match(cssSource, /text-box-trim:\s*trim-both/);
+  assert.match(cssSource, /text-box-edge:\s*cap alphabetic/);
+  for (const calcFile of mambaFiles) {
+    const calcSrc = readFileSync(new URL(calcFile, root), "utf8");
+    assert.match(calcSrc, /whiteSpace:\s*"normal"/, `${calcFile} chipStyle must wrap at narrow zoom/font scales`);
+    assert.match(calcSrc, /viewBox="0 0 16 16"/, `${calcFile} copy icons must use unified V5 16x16 grid`);
+  }
 });

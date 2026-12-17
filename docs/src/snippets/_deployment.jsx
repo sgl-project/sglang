@@ -445,7 +445,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       userSelect: "none",
     },
     runModeChip: (active, index = 0, count = 2) => ({
-      padding: "3px 10px",
+      padding: "4px 10px 3px",
       border: "none",
       borderRadius: count === 1
         ? "5px"
@@ -458,7 +458,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         ? { borderRight: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}` }
         : {}),
       cursor: "pointer",
-      lineHeight: "1.4",
+      lineHeight: "1",
       fontSize: "11px",
       fontWeight: 600,
       ...(active
@@ -482,7 +482,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       background: isDark ? "#242424" : "#fff",
       color: isDark ? "#ededed" : "#171717",
       borderRadius: "8px", padding: "20px",
-      maxWidth: "720px", width: "92%", maxHeight: "85vh", overflowY: "auto",
+      maxWidth: "720px", width: "92%", maxHeight: "min(85dvh, calc(100% - 24px))", overflowY: "auto",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       boxShadow: "0 10px 25px rgba(0,0,0,0.25)",
     },
@@ -503,7 +503,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
       gap: "10px 12px",
     },
-    formField: { display: "flex", flexDirection: "column", justifyContent: "space-between", gap: "5px" },
+    formField: { display: "flex", flexDirection: "column", justifyContent: "flex-start", gap: "5px" },
     formLabel: {
       display: "flex", justifyContent: "space-between", alignItems: "center", gap: "8px",
       fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
@@ -514,7 +514,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
     formInput: {
-      padding: "7px 10px", fontSize: "13px", lineHeight: "1.4",
+      padding: "8px 10px 7px", fontSize: "13px", lineHeight: "1.25",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
       borderRadius: "6px",
       background: isDark ? "#181818" : "#fff",
@@ -544,13 +544,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      padding: "6px 14px", fontSize: "13px", lineHeight: "1.4", justifyContent: "center",
+      padding: "7px 14px 6px", fontSize: "13px", lineHeight: "1", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      padding: "6px 14px", background: "#C54E36", color: "white",
+      padding: "7px 14px 6px", background: "#C54E36", color: "white",
       border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
-      fontSize: "13px", fontWeight: 500, lineHeight: "1.4",
+      fontSize: "13px", fontWeight: 500, lineHeight: "1",
     },
 
     benchCard: {
@@ -585,7 +585,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     benchChip: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      height: "24px", padding: "0 9px", boxSizing: "border-box",
+      height: "24px", padding: "1px 9px 0", boxSizing: "border-box",
       fontSize: "12px", lineHeight: 1, cursor: "pointer",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
       borderRadius: "6px",
@@ -1972,8 +1972,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const syncOverflowAttr = (el) => {
     if (!el || !el.parentElement) return;
     const hasOverflow = el.scrollWidth - el.clientWidth > 2;
+    const hasOverflowY = el.scrollHeight - el.clientHeight > 2;
+    const hasHbar = el.offsetHeight - el.clientHeight > 2;
     const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
     el.parentElement.dataset.overflowX = hasOverflow ? "true" : "false";
+    el.parentElement.dataset.overflowY = hasOverflowY ? "true" : "false";
+    el.parentElement.dataset.hasHbar = hasHbar ? "true" : "false";
     el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
   };
   const bindOverflowX = (key) => (el) => {
@@ -2020,6 +2024,20 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       if (benchCopyTimerRef.current) clearTimeout(benchCopyTimerRef.current);
     };
   }, []);
+  const syncTopologyMenuLayout = (key, optionCount) => {
+    const trig = topologyTriggerRefs.current[key];
+    if (!trig || typeof window === "undefined") return;
+    const r = trig.getBoundingClientRect();
+    setTopologyAlignEnd(r.left + 220 > window.innerWidth - 16);
+    const nav = typeof document !== "undefined" ? document.getElementById("navbar") : null;
+    const topSafe = Math.max(12, Math.ceil(nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0) + 8);
+    const spaceBelow = Math.max(0, window.innerHeight - r.bottom - 12);
+    const spaceAbove = Math.max(0, r.top - topSafe);
+    const estH = Math.min(220, Math.max(1, optionCount) * 32 + 10);
+    const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
+    setTopologyPlaceTop(placeTop);
+    setTopologyMenuMaxH(Math.max(88, Math.min(220, Math.floor(placeTop ? spaceAbove : spaceBelow))));
+  };
   useEffect(() => {
     if (!openTopologySelect) return;
     const onPointerDown = (e) => {
@@ -2034,11 +2052,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         if (trigger && typeof trigger.focus === "function") trigger.focus();
       }
     };
+    const onResize = () => {
+      const menu = document.getElementById(`${DEPLOYMENT_COMPONENT_ID}-topo-menu-${openTopologySelect}`);
+      const count = menu ? menu.querySelectorAll("[role=\"option\"]").length : 4;
+      syncTopologyMenuLayout(openTopologySelect, count);
+    };
     document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
     };
   }, [openTopologySelect]);
   // Tapping a disabled option surfaces its reason under the row — hover-only
@@ -2272,14 +2297,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     fetchRecipeRating(recipeId, true);
   }, [recipeId]);
   const renderUiIcon = (name, size) => {
-    const dim = String(size || 13);
+    const dimNum = size || 14;
+    const dim = String(dimNum);
+    const sw = name === "check"
+      ? (dimNum <= 13 ? "1.45" : "1.3")
+      : (dimNum <= 12 ? "1.35" : dimNum <= 13 ? "1.25" : "1.15");
     const svgProps = {
       width: dim,
       height: dim,
-      viewBox: "0 0 24 24",
+      viewBox: "0 0 16 16",
       fill: "none",
       stroke: "currentColor",
-      strokeWidth: name === "check" ? "2.1" : "1.85",
+      strokeWidth: sw,
       strokeLinecap: "round",
       strokeLinejoin: "round",
       style: { display: "block", flexShrink: 0 },
@@ -2304,135 +2333,148 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     if (name === "copy") {
       return (
         <svg {...svgProps}>
-          <rect x="9" y="9" width="12" height="12" rx="2.5" />
-          <path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" />
+          <rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" />
+          <path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" />
         </svg>
       );
     }
     if (name === "check") {
       return (
         <svg {...svgProps}>
-          <path d="M20 6 9 17l-5-5" />
+          <path d="M2.75 8.4 6.2 11.85 13.25 4.15" />
         </svg>
       );
     }
     if (name === "curl") {
       return (
         <svg {...svgProps}>
-          <polyline points="4 17 10 11 4 5" />
-          <line x1="12" y1="19" x2="20" y2="19" />
+          <rect x="2.75" y="2.75" width="10.5" height="10.5" rx="2" />
+          <path d="M5.4 6.5 7.15 8 5.4 9.5" />
+          <path d="M8.5 9.5h2.1" />
         </svg>
       );
     }
     if (name === "bench") {
       return (
         <svg {...svgProps}>
-          <path d="M6.5 6.2Q6.5 4 8.4 5.1l9.5 5.8q1.9 1.1 0 2.2l-9.5 5.8Q6.5 20 6.5 17.8Z" />
+          <path d="M3.9 4.15c0-1.15 1.24-1.85 2.22-1.26l6.16 3.85c.92.57.92 1.95 0 2.52l-6.16 3.85c-.98.59-2.22-.11-2.22-1.26V4.15Z" />
         </svg>
       );
     }
     if (name === "close") {
       return (
-        <svg {...svgProps} width="14" height="14" viewBox="0 0 14 14" strokeWidth="1.75" style={{ display: "block" }}>
-          <line x1="10.5" y1="3.5" x2="3.5" y2="10.5" />
-          <line x1="3.5" y1="3.5" x2="10.5" y2="10.5" />
+        <svg {...svgProps} width="14" height="14" strokeWidth="1.25">
+          <path d="M4.25 4.25 11.75 11.75" />
+          <path d="M11.75 4.25 4.25 11.75" />
         </svg>
       );
     }
     if (name === "warning") {
-      const wSize = String(size || 16);
+      const wNum = size || 16;
+      const wSize = String(wNum);
       return (
-        <svg {...svgProps} width={wSize} height={wSize} strokeWidth={size ? "1.85" : "2"}>
-          <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
-          <path d="M12 9v4" />
-          <path d="M12 17h.01" />
+        <svg {...svgProps} width={wSize} height={wSize} strokeWidth={wNum <= 13 ? "1.25" : "1.15"}>
+          <path d="M6.75 3.1a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
+          <path d="M8 6.05v2.75" />
+          <circle cx="8" cy="10.8" r="0.68" fill="currentColor" stroke="none" />
         </svg>
       );
     }
     if (name === "info") {
-      const iSize = String(size || 16);
+      const iNum = size || 16;
+      const iSize = String(iNum);
       return (
-        <svg {...svgProps} width={iSize} height={iSize} strokeWidth={size ? "1.85" : "2"}>
-          <circle cx="12" cy="12" r="10" />
-          <path d="M12 16v-4" />
-          <path d="M12 8h.01" />
+        <svg {...svgProps} width={iSize} height={iSize} strokeWidth={iNum <= 13 ? "1.25" : "1.15"}>
+          <circle cx="8" cy="8" r="5.25" />
+          <path d="M8 7.55v3" />
+          <circle cx="8" cy="5.5" r="0.68" fill="currentColor" stroke="none" />
         </svg>
       );
     }
     if (name === "book") {
-      const bSize = String(size || 12);
+      const bNum = size || 13;
+      const bSize = String(bNum);
       return (
-        <svg {...svgProps} width={bSize} height={bSize} strokeWidth="2">
-          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" />
+        <svg {...svgProps} width={bSize} height={bSize} strokeWidth={bNum <= 12 ? "1.35" : "1.2"}>
+          <path d="M3.25 12.25A1.5 1.5 0 0 1 4.75 10.75h8" />
+          <path d="M4.75 2.5h8v11h-8a1.5 1.5 0 0 1-1.5-1.5v-8a1.5 1.5 0 0 1 1.5-1.5Z" />
         </svg>
       );
     }
     if (name === "arrow-right") {
-      const aSize = String(size || 12);
+      const aNum = size || 14;
+      const aSize = String(aNum);
       return (
-        <svg {...svgProps} width={aSize} height={aSize} strokeWidth="2">
-          <path d="M5 12h14" />
-          <path d="m12 5 7 7-7 7" />
+        <svg {...svgProps} width={aSize} height={aSize} strokeWidth={aNum <= 12 ? "1.35" : aNum <= 13 ? "1.25" : "1.15"}>
+          <path d="M2.75 8h10.5" />
+          <path d="M9.5 4.25 13.25 8 9.5 11.75" />
         </svg>
       );
     }
     if (name === "reset") {
       return (
         <svg {...svgProps}>
-          <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-          <path d="M3 3v5h5" />
+          <path d="M3.45 5.38A5.25 5.25 0 1 1 2.75 8" />
+          <path d="M3.45 2.75v2.63h2.63" />
         </svg>
       );
     }
     if (name === "minus") {
-      const mSize = String(size || 12);
+      const mNum = size || 13;
+      const mSize = String(mNum);
       return (
-        <svg {...svgProps} width={mSize} height={mSize} strokeWidth="2">
-          <path d="M5 12h14" />
+        <svg {...svgProps} width={mSize} height={mSize} strokeWidth={mNum <= 12 ? "1.45" : "1.3"}>
+          <path d="M3.5 8h9" />
         </svg>
       );
     }
     if (name === "plus") {
-      const pSize = String(size || 12);
+      const pNum = size || 13;
+      const pSize = String(pNum);
       return (
-        <svg {...svgProps} width={pSize} height={pSize} strokeWidth="2">
-          <path d="M12 5v14" />
-          <path d="M5 12h14" />
+        <svg {...svgProps} width={pSize} height={pSize} strokeWidth={pNum <= 12 ? "1.45" : "1.3"}>
+          <path d="M8 3.5v9" />
+          <path d="M3.5 8h9" />
         </svg>
       );
     }
     if (name === "chevrons-up-down") {
-      const cSize = String(size || 12);
+      const cNum = size || 13;
+      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={cSize} height={cSize} strokeWidth="2">
-          <path d="m7 9 5-5 5 5" />
-          <path d="m7 15 5 5 5-5" />
+        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+          <path d="M5.2 5.75 8 2.95l2.8 2.8" />
+          <path d="M5.2 10.25 8 13.05l2.8-2.8" />
         </svg>
       );
     }
     if (name === "chevrons-down-up") {
-      const cSize = String(size || 12);
+      const cNum = size || 13;
+      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={cSize} height={cSize} strokeWidth="2">
-          <path d="m7 4 5 5 5-5" />
-          <path d="m7 20 5-5 5 5" />
+        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+          <path d="M5.2 3.15 8 6.15l2.8-3" />
+          <path d="M5.2 12.85 8 9.85l2.8 3" />
         </svg>
       );
     }
     if (name === "chevron") {
+      const cNum = size || 13;
+      const cSize = String(cNum);
       return (
-        <svg {...svgProps} width={String(size || 12)} height={String(size || 12)} strokeWidth="2">
-          <path d="m6 9 6 6 6-6" />
+        <svg {...svgProps} width={cSize} height={cSize} strokeWidth={cNum <= 12 ? "1.35" : "1.25"}>
+          <path d="M4.5 6.25 8 9.75l3.5-3.5" />
         </svg>
       );
     }
     return (
       <svg {...svgProps}>
-        <path d="M20 7h-9" />
-        <path d="M14 17H5" />
-        <circle cx="17" cy="17" r="3" />
-        <circle cx="7" cy="7" r="3" />
+        <path d="M2.75 4.65h1.5" />
+        <path d="M8.05 4.65h5.2" />
+        <circle cx="6.15" cy="4.65" r="1.9" />
+        <path d="M2.75 11.35h5.2" />
+        <path d="M11.75 11.35h1.5" />
+        <circle cx="9.85" cy="11.35" r="1.9" />
       </svg>
     );
   };
@@ -2460,7 +2502,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         </span>
         {isFailed && (
           <span style={{ ...s.copyLabelItem, color: isDark ? "#fca5a5" : "#b91c1c" }}>
-            {renderUiIcon("warning", 13)}
+            {renderUiIcon("warning", 14)}
             <span>Failed</span>
           </span>
         )}
@@ -3435,7 +3477,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             <div>
               {recommendedInUse
                 ? renderStatus(recommendedIsVerified ? "verified" : "unverified")
-                : <button type="button" className="sgd-builder-text-action" onClick={restoreRecommendedRecipe}>{renderUiIcon("check", 12)}<span>{recommendedIsVerified ? "Use verified recipe" : "Apply recipe"}</span></button>}
+                : <button type="button" className="sgd-builder-text-action" onClick={restoreRecommendedRecipe}>{renderUiIcon("check", 14)}<span>{recommendedIsVerified ? "Use verified recipe" : "Apply recipe"}</span></button>}
             </div>
           </section>
         )}
@@ -3479,17 +3521,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`;
                     const selectedIdx = Math.max(0, values.indexOf(currentVal));
                     const openMenu = (startIdx) => {
-                      const trig = topologyTriggerRefs.current[key];
-                      if (trig && typeof window !== "undefined") {
-                        const r = trig.getBoundingClientRect();
-                        setTopologyAlignEnd(r.left + 220 > window.innerWidth - 16);
-                        const spaceBelow = window.innerHeight - r.bottom - 12;
-                        const spaceAbove = r.top - 12;
-                        const estH = Math.min(220, values.length * 32 + 10);
-                        const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
-                        setTopologyPlaceTop(placeTop);
-                        setTopologyMenuMaxH(Math.max(88, Math.min(220, Math.floor(placeTop ? spaceAbove : spaceBelow))));
-                      }
+                      syncTopologyMenuLayout(key, values.length);
                       setTopologyActiveIdx(Math.max(0, startIdx));
                       setOpenTopologySelect(key);
                     };
@@ -3602,7 +3634,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   className="sgd-builder-text-action"
                   disabled={sel.topology_mode === "auto"}
                   onClick={() => setSel((prev) => normalizeBuilderSelection({ ...prev, topology_mode: "auto" }))}
-                >{renderUiIcon("reset", 12)}<span>Use automatic topology</span></button>
+                >{renderUiIcon("reset", 14)}<span>Use automatic topology</span></button>
               </div>
             )}
             {(errors.length > 0 || warnings.length > 0) && (
@@ -3815,9 +3847,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     data-copy-failed={isFailed ? "true" : undefined}
                     onClick={serve ? handleCopy : copyCurl}
                   >
-                    <svg className="sgd-builder-copy-glyph" width="14" height="14" viewBox="0 0 23 23" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2.5" /><path d="M15 5v-.25A2.75 2.75 0 0 0 12.25 2h-7.5A2.75 2.75 0 0 0 2 4.75v7.5A2.75 2.75 0 0 0 4.75 15H5" /></svg>
-                    <svg className="sgd-builder-copy-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5" /></svg>
-                    <svg className="sgd-builder-copy-fail" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" /><path d="M12 9v4" /><path d="M12 17h.01" /></svg>
+                    <svg className="sgd-builder-copy-glyph" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /></svg>
+                    <svg className="sgd-builder-copy-check" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2.75 8.4 6.2 11.85 13.25 4.15" /></svg>
+                    <svg className="sgd-builder-copy-fail" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6.75 3.1a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.05v2.75" /><circle cx="8" cy="10.8" r="0.68" fill="currentColor" stroke="none" /></svg>
                   </button>
                 );
               })()}
@@ -3877,13 +3909,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           <footer>
             {canExpand && (
               <button type="button" className="sgd-builder-text-action" onClick={() => setExpanded(!expanded)}>
-                {renderUiIcon(expanded ? "chevrons-down-up" : "chevrons-up-down", 12)}
+                {renderUiIcon(expanded ? "chevrons-down-up" : "chevrons-up-down", 14)}
                 <span>{expanded ? "Collapse" : "Expand"}</span>
               </button>
             )}
             <div>
               <button type="button" className="sgd-builder-text-action" onClick={(e) => openModal("env", e.currentTarget)}>
-                {renderUiIcon("env", 12)}
+                {renderUiIcon("env", 14)}
                 <span>Variables</span>
               </button>
             </div>

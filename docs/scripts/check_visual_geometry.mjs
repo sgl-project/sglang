@@ -312,18 +312,17 @@ const run = async () => {
           }
         }
 
-        // Verify Request <pre> shows full 9 lines cleanly (no line 9 bottom clip)
+        // Verify Request <pre> shows 9 full lines cleanly without clipping line 9 or slicing line 10
         const preMetrics = await outputs.nth(1).locator(".sgd-builder-code > pre").evaluate((el) => {
           const cs = getComputedStyle(el);
           const lh = parseFloat(cs.lineHeight);
           const pt = parseFloat(cs.paddingTop);
-          const pb = parseFloat(cs.paddingBottom);
-          const inner = el.clientHeight - pt - pb;
+          const inner = el.clientHeight - pt;
           return { clientHeight: el.clientHeight, lineHeight: lh, inner, visibleLines: inner / lh };
         });
         record(
-          `Diffusion Request ${mode}: pre height fits whole line count (no clipped line 9)`,
-          preMetrics.visibleLines >= 8.95,
+          `Diffusion Request ${mode}: pre height fits 9 whole lines cleanly (no clipped line 9 or sliced line 10)`,
+          preMetrics.visibleLines >= 8.95 && preMetrics.visibleLines <= 9.2,
           `visibleLines=${preMetrics.visibleLines.toFixed(2)} (clientH=${preMetrics.clientHeight} lh=${preMetrics.lineHeight.toFixed(2)})`,
         );
 
@@ -931,6 +930,216 @@ const run = async () => {
           JSON.stringify(legTbl),
         );
       }
+
+      // =======================================================================
+      // 9. ROUND-2 REGRESSION GATES (Zoom 1.5 modals, Markdown tables/scrollbars,
+      //    Hunyuan mobile choice wrap, MiniMax-H3-Image Seed alignment, Home 320px,
+      //    double-focus elimination, SpecBundle hover scope, #navbar flip clearance)
+      // =======================================================================
+
+      // Home page blog grid zero overflow at 320x568
+      await page.setViewportSize({ width: 320, height: 568 });
+      await gotoPage(page, "/", false, "a[href*='lmsys.org/blog']");
+      await checkNoPageOverflow(page, "Home page blog grid narrow mobile 320");
+      const blogFit = await page.evaluate(() => {
+        const a = document.querySelector("a[href*='lmsys.org/blog']");
+        const grid = a && a.parentElement;
+        return grid ? { clientW: grid.clientWidth, scrollW: grid.scrollWidth } : null;
+      });
+      record(
+        "Home page blog grid (320px): zero horizontal card overflow",
+        Boolean(blogFit && blogFit.scrollW <= blogFit.clientW + 1),
+        JSON.stringify(blogFit),
+      );
+
+      // GLM-5.3-Flash Markdown 6-col table: min-width: 0, uniform thead, visible scrollbar over Base-UI
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/GLM/GLM-5.3-Flash", false, ".prose table");
+      const glmTbl = await page.evaluate(() => {
+        const tables = [...document.querySelectorAll(".prose table")];
+        const t = tables.find((el) => el.querySelectorAll("thead th").length >= 5) || tables[0];
+        if (!t) return null;
+        const headerCells = [...t.querySelectorAll("thead th")];
+        const td = t.querySelector("tbody td");
+        const scrollWrap = t.closest(".base-ui-disable-scrollbar");
+        return {
+          thBgUniform: headerCells.length >= 2 && getComputedStyle(headerCells[0]).backgroundColor === getComputedStyle(headerCells[1]).backgroundColor,
+          tdMinW: td ? parseFloat(getComputedStyle(td).minWidth) : null,
+          scrollBarWidth: scrollWrap ? getComputedStyle(scrollWrap).scrollbarWidth : "auto",
+          fitsProse: t.getBoundingClientRect().width <= (t.closest(".prose")?.getBoundingClientRect().width || 9999) + 2,
+        };
+      });
+      record(
+        "Markdown 6-col table (GLM-5.3-Flash 1440): min-width:0, uniform thead, scrollbar over Base-UI",
+        Boolean(glmTbl && glmTbl.thBgUniform && glmTbl.tdMinW === 0 && glmTbl.scrollBarWidth !== "none"),
+        JSON.stringify(glmTbl),
+      );
+
+      // Deployment Reproduce modal stays inside viewport at CSS zoom 1.5
+      await gotoPage(page, "/cookbook/autoregressive/Mistral/Mistral-Large-4", false, "#deployment-configurator");
+      await page.evaluate(() => { document.documentElement.style.zoom = "1.5"; });
+      await page.waitForTimeout(150);
+      await page.getByRole("button", { name: /Reproduce/i }).first().click();
+      await page.waitForSelector(".sg-modal-box", { timeout: 5000 });
+      await page.waitForTimeout(150);
+      const zoomModal = await page.evaluate(() => {
+        const box = document.querySelector(".sg-modal-box");
+        const head = box && box.querySelector(".sg-modal-head");
+        const foot = box && box.querySelector(".sg-modal-foot");
+        const br = box.getBoundingClientRect();
+        const hr = head && head.getBoundingClientRect();
+        const fr = foot && foot.getBoundingClientRect();
+        return {
+          innerH: window.innerHeight,
+          top: br.top,
+          bottom: br.bottom,
+          headInVp: Boolean(hr && hr.top >= 0 && hr.bottom <= window.innerHeight),
+          footInVp: Boolean(fr && fr.top >= 0 && fr.bottom <= window.innerHeight + 1),
+        };
+      });
+      await page.keyboard.press("Escape");
+      await page.evaluate(() => { document.documentElement.style.zoom = ""; });
+      record(
+        "Deployment Reproduce modal (CSS zoom 1.5): header & footer remain inside viewport",
+        Boolean(zoomModal.headInVp && zoomModal.footInVp && zoomModal.top >= 0 && zoomModal.bottom <= zoomModal.innerH + 1),
+        JSON.stringify(zoomModal),
+      );
+
+      // Diffusion HunyuanVideo-1.5 mobile choice zero text bleed + MiniMax-H3-Image Seed alignment + Dark strong contrast
+      await page.setViewportSize({ width: 390, height: 844 });
+      await gotoPage(page, "/cookbook/diffusion/Tencent/HunyuanVideo-1.5", false, ".sgd-command-builder");
+      const srvTab = page.locator(".sgd-builder-scope-tabs button", { hasText: "Server" }).first();
+      if ((await srvTab.count()) > 0) await srvTab.click();
+      await page.waitForTimeout(150);
+      const choiceBleed = await page.evaluate(() => {
+        let maxOverflow = 0;
+        for (const btn of document.querySelectorAll(".sgd-builder-choice")) {
+          const ov = btn.scrollWidth - btn.clientWidth;
+          if (ov > maxOverflow) maxOverflow = ov;
+        }
+        return { maxOverflow };
+      });
+      record(
+        "Diffusion HunyuanVideo-1.5 Mobile 390: subtitle-less choices wrap with zero border bleed",
+        choiceBleed.maxOverflow <= 1,
+        JSON.stringify(choiceBleed),
+      );
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3-Image", true, ".sgd-command-builder");
+      const hwStrongColor = await page.evaluate(() => {
+        const el = document.querySelector('.sgd-builder-hardware[data-selected="true"] strong');
+        return el ? getComputedStyle(el).color : null;
+      });
+      record(
+        "Diffusion Dark: selected hardware <strong> uses crisp #ffffff (>= 4.5:1 contrast)",
+        hwStrongColor === "rgb(255, 255, 255)",
+        `color=${hwStrongColor}`,
+      );
+      const reqTab = page.locator(".sgd-builder-scope-tabs button", { hasText: "Request" }).first();
+      if ((await reqTab.count()) > 0) await reqTab.click();
+      await page.waitForTimeout(150);
+      const seedAlign = await page.evaluate(() => {
+        const field = document.querySelector('.sgd-builder-stepper-field--inline[data-has-unit="false"]');
+        const sec = field && field.closest(".sgd-builder-row-section");
+        const heading = sec && sec.querySelector(".sgd-builder-section-heading");
+        if (!field || !heading) return null;
+        return {
+          headingPadTop: parseFloat(getComputedStyle(heading).paddingTop),
+          deltaY: Math.abs((heading.getBoundingClientRect().top + heading.getBoundingClientRect().height / 2) - (field.getBoundingClientRect().top + field.getBoundingClientRect().height / 2)),
+        };
+      });
+      record(
+        "Diffusion MiniMax-H3-Image: unitless Seed heading aligns cleanly with inline stepper",
+        Boolean(seedAlign && seedAlign.headingPadTop <= 6.5 && seedAlign.deltaY <= 3.0),
+        JSON.stringify(seedAlign),
+      );
+
+      // Directory mobile select upward flip clears sticky #navbar at 390x600
+      await page.setViewportSize({ width: 390, height: 600 });
+      await gotoPage(page, "/cookbook/browse/by-modality", false, ".sgc-dir-mobile-select");
+      await page.evaluate(() => {
+        const el = document.querySelector(".sgc-dir-mobile-select");
+        if (el) window.scrollBy(0, el.getBoundingClientRect().top - 350);
+      });
+      await page.waitForTimeout(150);
+      await page.locator(".sgc-dir-mobile-select").first().click();
+      await page.waitForSelector(".sgc-dir-mobile-select-menu", { timeout: 5000 });
+      await page.waitForTimeout(150);
+      const navClear = await page.evaluate(() => {
+        const nav = document.getElementById("navbar");
+        const menu = document.querySelector(".sgc-dir-mobile-select-menu");
+        if (!menu) return null;
+        const navBot = nav ? nav.getBoundingClientRect().bottom : 0;
+        const mr = menu.getBoundingClientRect();
+        return { placement: menu.getAttribute("data-placement"), navBot, menuTop: mr.top, menuBot: mr.bottom, vh: window.innerHeight };
+      });
+      record(
+        "Directory mobile select (390x600): upward flip clears sticky #navbar without overlap",
+        Boolean(navClear && navClear.menuTop >= navClear.navBot - 1 && navClear.menuBot <= navClear.vh + 1),
+        JSON.stringify(navClear),
+      );
+
+      // Mamba ratio calculator zero overflow at 1440 + root font-size 24px
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await gotoPage(page, "/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro", false, ".sg-mamba-calc");
+      await page.evaluate(() => { document.documentElement.style.fontSize = "24px"; });
+      await page.waitForTimeout(200);
+      const mamba24 = await page.evaluate(() => {
+        const el = document.querySelector(".sg-mamba-calc");
+        return el ? { clientW: el.clientWidth, scrollW: el.scrollWidth } : null;
+      });
+      await page.evaluate(() => { document.documentElement.style.fontSize = ""; });
+      record(
+        "Mamba Ratio Calculator (1440 + root font-size 24px): wrapping chips have zero overflow",
+        Boolean(mamba24 && mamba24.scrollW <= mamba24.clientW + 1),
+        JSON.stringify(mamba24),
+      );
+
+      // AgentX Copy / Copy all / Copy link uniform 2x Retina icon height & cap-height alignment
+      await page.waitForSelector(".sg-agentx", { timeout: 10000 });
+      const axIconChecks = [];
+      for (const label of ["Copy", "Copy all", "Copy link"]) {
+        const btn = page.locator(".sg-agentx button").filter({
+          has: page.locator("span:not(:has(*))", { hasText: new RegExp(`^${label}$`) }),
+        }).first();
+        await btn.scrollIntoViewIfNeeded();
+        await page.waitForTimeout(60);
+        const png = decodePng(await btn.screenshot());
+        const rectInfo = await btn.evaluate((el) => {
+          const br = el.getBoundingClientRect();
+          const svg = Array.from(el.querySelectorAll("svg")).find((s) => getComputedStyle(s).visibility !== "hidden" && s.getBoundingClientRect().width > 0);
+          const span = Array.from(el.querySelectorAll("span")).find((s) => !s.children.length && s.textContent.trim() && getComputedStyle(s).visibility !== "hidden");
+          if (!svg || !span) return null;
+          const sr = svg.getBoundingClientRect();
+          const tr = span.getBoundingClientRect();
+          return {
+            sx0: sr.left - br.left,
+            sx1: sr.right - br.left,
+            tx0: tr.left - br.left,
+            capX1: Math.min(tr.right - br.left, tr.left - br.left + 8),
+          };
+        });
+        if (!rectInfo) continue;
+        const sInk = measureInkBounds(png, { xStart: Math.floor(rectInfo.sx0 * 2), xEnd: Math.ceil(rectInfo.sx1 * 2), insetY: 4 });
+        const cInk = measureInkBounds(png, { xStart: Math.floor(rectInfo.tx0 * 2), xEnd: Math.ceil(rectInfo.capX1 * 2), insetY: 4 });
+        if (sInk && cInk) {
+          axIconChecks.push({
+            label,
+            iconH: +((sInk.maxY - sInk.minY + 1) / 2).toFixed(1),
+            deltaCss: +(Math.abs(sInk.inkCenterY - cInk.inkCenterY) / 2).toFixed(2),
+          });
+        }
+      }
+      const axIconHeights = axIconChecks.map((x) => x.iconH);
+      const axHeightSpread = axIconHeights.length === 3 ? +(Math.max(...axIconHeights) - Math.min(...axIconHeights)).toFixed(1) : 99;
+      const axMaxDelta = axIconChecks.length === 3 ? Math.max(...axIconChecks.map((x) => x.deltaCss)) : 99;
+      record(
+        "AgentX Copy / Copy all / Copy link: uniform 2x Retina icon height and cap-height alignment",
+        axIconChecks.length === 3 && axHeightSpread <= 1.0 && axMaxDelta <= 0.75,
+        JSON.stringify({ spreadPx: axHeightSpread, maxDeltaCss: axMaxDelta, items: axIconChecks }),
+      );
+
       await ctx.close();
     }
   } finally {

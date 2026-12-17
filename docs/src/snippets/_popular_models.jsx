@@ -58,8 +58,8 @@ export const PopularModels = ({
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    width: "1.15rem",
-    height: "1.15rem",
+    width: "clamp(18px, 1.15rem, 22px)",
+    height: "clamp(18px, 1.15rem, 22px)",
     padding: 0,
     border: "1px solid rgba(255, 255, 255, 0.28)",
     borderRadius: "999px",
@@ -68,11 +68,12 @@ export const PopularModels = ({
     fontSize: "0.8rem",
     lineHeight: 1,
     cursor: "pointer",
+    flexShrink: 0,
   };
 
   const controls =
     count > 1 ? (
-      <span style={{ display: "inline-flex", alignItems: "center", gap: "0.45rem" }}>
+      <span style={{ display: "inline-flex", alignItems: "center", gap: "clamp(4px, 0.45rem, 8px)", maxWidth: "100%" }}>
         <button
           type="button"
           onClick={() => setIndex((i) => (i - 1 + count) % count)}
@@ -83,7 +84,7 @@ export const PopularModels = ({
             <path d="M7.5 2.5 4 6l3.5 3.5" />
           </svg>
         </button>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }}>
+        <span style={{ display: "inline-flex", alignItems: "center", gap: "clamp(3px, 0.3rem, 5px)" }}>
           {models.map((m, i) => (
             <button
               key={m.href || m.name}
@@ -92,8 +93,8 @@ export const PopularModels = ({
               aria-label={`Show ${m.name}`}
               aria-current={i === active ? "true" : undefined}
               style={{
-                width: i === active ? "1.1rem" : "0.4rem",
-                height: "0.4rem",
+                width: i === active ? "clamp(14px, 1.1rem, 18px)" : "clamp(5px, 0.4rem, 7px)",
+                height: "clamp(5px, 0.4rem, 7px)",
                 padding: 0,
                 border: 0,
                 borderRadius: "999px",
@@ -136,7 +137,7 @@ export const PopularModels = ({
       style={{
         display: "inline-flex",
         alignItems: "center",
-        padding: big ? "0.35rem 0.65rem" : "0.18rem 0.45rem",
+        padding: big ? "0.42rem 0.65rem 0.28rem" : "0.2rem 0.45rem 0.16rem",
         borderRadius: "999px",
         background: big ? "rgba(255, 255, 255, 0.1)" : "rgba(255, 255, 255, 0.12)",
         color: "rgba(255, 255, 255, 0.9)",
@@ -214,7 +215,7 @@ export const PopularModels = ({
                 alignItems: "center",
                 justifyContent: "center",
                 marginTop: "1.35rem",
-                padding: "0.72rem 1rem",
+                padding: "0.78rem 1rem 0.66rem",
                 borderRadius: "0.55rem",
                 background: "#ffffff",
                 color: "#7c2d12",
@@ -330,7 +331,7 @@ export const PopularModels = ({
                 display: "inline-flex",
                 alignItems: "center",
                 justifyContent: "center",
-                padding: "0.24rem 0.45rem",
+                padding: "0.28rem 0.45rem 0.2rem",
                 borderRadius: "999px",
                 background: "rgba(255, 255, 255, 0.92)",
                 color: "#7c2d12",
