@@ -25,6 +25,7 @@ from sglang.srt.model_loader.weight_utils import get_pp_stage_load_group
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_forward,
     get_parallel,
     get_platform,
     get_schedule,
@@ -791,9 +792,26 @@ class DSparkWorkerV2(BaseSpecWorker):
                             make_draft_sampler_capture_hook(self._draft_sampler)
                         )
                 self._proposer.attach_draft_sampler(self._draft_sampler)
-            self._draft_worker.init_cuda_graphs(
-                capture_decode_cuda_graph=capture_decode_cuda_graph
+            with self._draft_graph_pool_scope(capture_decode_cuda_graph):
+                self._draft_worker.init_cuda_graphs(
+                    capture_decode_cuda_graph=capture_decode_cuda_graph
+                )
+
+    def _draft_graph_pool_scope(self, capture_decode_cuda_graph: bool):
+        if (
+            self.device == "npu"
+            and capture_decode_cuda_graph
+            and envs.SGLANG_NPU_SHARE_DSPARK_GRAPH_POOL.get()
+            and self._verify_planner.mode_value == "static"
+        ):
+            # Only the matching draft may borrow this target's scratch.
+            return get_forward().scoped(
+                npu_dspark_graph_pair=(
+                    self.draft_model_runner,
+                    self.model_runner.decode_cuda_graph_runner,
+                )
             )
+        return nullcontext()
 
     def _maybe_build_draft_sampler(self):
         return maybe_build_draft_sampler(

@@ -733,6 +733,8 @@ class ForwardFlags:
         "attn_inputs": None,
         # Set while PrefillCudaGraphRunner.execute replays a prefill graph.
         "prefill_graph_replay": False,
+        # Only set while capturing the paired DSpark draft on Ascend.
+        "npu_dspark_graph_pair": None,
         # Sticky across forwards: every ForwardBatch construction writes it;
         # graph runners force False around capture.
         "is_extend_in_batch": False,
