@@ -787,6 +787,12 @@ def run_weight_cache_daemon(
     )
 
     daemon.load()
+    if resolving_view(server_args).enable_live_update:
+        from sglang.srt.live_update import recorder
+
+        # This process produces weights once, before publishing its ready file.
+        recorder.bind_process(recorder.ProcessRole.WEIGHT_DAEMON, tp_rank)
+        recorder.finish_warmup()
     timeout = resolving_view(server_args).weight_cache_timeout
     _await_cluster_ready_to_serve(timeout=timeout)
     if dist.get_world_size() > 1:
