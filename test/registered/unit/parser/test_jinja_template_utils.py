@@ -6,6 +6,8 @@ from sglang.srt.multimodal.media_io import VideoData
 from sglang.srt.parser.jinja_template_utils import (
     detect_jinja_template_content_format,
     jinja_template_may_reorder_tool_results,
+    jinja_template_reads_reasoning_content,
+    jinja_template_reads_thinking,
     process_content_for_template_format,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -473,6 +475,33 @@ class TestTemplateContentFormatDetection(CustomTestCase):
         # No "image"/"audio"/"video" keyword, no content loop → string
         result = detect_jinja_template_content_format(template)
         self.assertEqual(result, "string")
+
+    def test_reads_thinking_message_field(self):
+        # gpt-oss templates read prior-turn reasoning from message.thinking.
+        for template in (
+            "{{ message.thinking }}",
+            "{{ message['thinking'] }}",
+            "{{ message.get('thinking') }}",
+            "{% if 'thinking' in message %}x{% endif %}",
+        ):
+            with self.subTest(template=template):
+                self.assertTrue(jinja_template_reads_thinking(template))
+                self.assertFalse(jinja_template_reads_reasoning_content(template))
+
+    def test_thinking_toggle_kwarg_is_not_message_field(self):
+        # A top-level thinking/enable_thinking toggle must not be mistaken
+        # for reading reasoning history off the message.
+        for template in (
+            "{% if thinking %}on{% endif %}{{ message.content }}",
+            "{% if enable_thinking %}on{% endif %}{{ message.content }}",
+            "{{ message.reasoning_content }}",
+        ):
+            with self.subTest(template=template):
+                self.assertFalse(jinja_template_reads_thinking(template))
+        self.assertTrue(
+            jinja_template_reads_reasoning_content("{{ message.reasoning_content }}")
+        )
+        self.assertFalse(jinja_template_reads_thinking(None))
 
     def test_detect_msg_content_without_multimodal_keywords(self):
         """Test AST detection of 'for item in msg.content' without keyword shortcut.
