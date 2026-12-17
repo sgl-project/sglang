@@ -123,6 +123,23 @@ def test_xpress_draft_sampler_capture_hook():
     torch.testing.assert_close(sampler.out[:14], expected.flatten())
 
 
+@pytest.mark.parametrize(
+    "own_head, is_domino, expected_error",
+    [(True, False, "separate LM head"), (False, True, "Domino draft head")],
+)
+def test_xpress_rejects_conflicting_dflash_heads(
+    monkeypatch, own_head, is_domino, expected_error
+):
+    def init_dflash(model, config, **kwargs):
+        nn.Module.__init__(model)
+        model.own_lm_head = nn.Identity() if own_head else None
+        model.draft_config = SimpleNamespace(is_domino=is_domino)
+
+    monkeypatch.setattr(dflash.DFlashDraftModel, "__init__", init_dflash)
+    with pytest.raises(ValueError, match=expected_error):
+        Qwen3XPressModel(SimpleNamespace())
+
+
 def test_xpress_checkpoint_load_folds_mixer(monkeypatch):
     model = _bare_xpress_model()
     model.layers = nn.ModuleList()

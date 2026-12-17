@@ -196,6 +196,8 @@ class Qwen3XPressModel(DFlashDraftModel):
             raise ValueError(
                 "XPress checkpoints with a separate LM head are not supported."
             )
+        if self.draft_config.is_domino:
+            raise ValueError("XPress cannot be combined with a Domino draft head.")
         dflash_config = getattr(config, "dflash_config", None) or {}
         if not isinstance(dflash_config, dict):
             dflash_config = vars(dflash_config)
