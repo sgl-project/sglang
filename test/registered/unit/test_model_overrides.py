@@ -2765,11 +2765,16 @@ class TestErgoServingBundle(CustomTestCase):
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
 
     def test_nvfp4_uses_flashinfer_with_all_reduce_ep(self):
+        for name in ("layers.1.feed_forward.experts", "layers.1.experts"):
+            with self.subTest(expert_path=name):
+                self._assert_nvfp4_backend(name)
+
+    def _assert_nvfp4_backend(self, expert_path):
         hf_config = SimpleNamespace(
             quantization_config={
                 "quant_method": "modelopt_mixed",
                 "quantized_layers": {
-                    "layers.1.feed_forward.experts": {"quant_algo": "NVFP4"},
+                    expert_path: {"quant_algo": "NVFP4"},
                     "layers.1.attention.qkv_proj": {"quant_algo": "FP8"},
                 },
             },

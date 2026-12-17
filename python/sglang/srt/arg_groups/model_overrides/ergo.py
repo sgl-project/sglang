@@ -74,13 +74,15 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         overrides["enable_strict_thinking"] = has_cp
     ckpt_quant = get_quantization_config(hf_config)
     quant = cfg.quantization or ckpt_quant
-    nvfp4 = quant == ckpt_quant == "modelopt_mixed" and {
-        recipe.get("quant_algo", "").upper()
-        for name, recipe in hf_config.quantization_config.get(
-            "quantized_layers", {}
-        ).items()
-        if name.endswith(".feed_forward.experts")
-    } == {"NVFP4"}
+    nvfp4 = False
+    if quant == ckpt_quant == "modelopt_mixed":
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            ModelOptMixedPrecisionConfig,
+        )
+
+        nvfp4 = ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts(
+            hf_config.quantization_config, ckpt_quant
+        )
     platform = get_platform()
     on_rocm = platform.is_hip
     if on_rocm:
