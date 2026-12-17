@@ -31,7 +31,7 @@ from sglang.srt.layers.moe.utils import (
     get_deepep_output_dtype,
     is_tbo_enabled,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import (
     get_cuda_version,
     is_blackwell,
@@ -361,8 +361,22 @@ class DeepEPBuffer:
         if use_mnnvl_fabric and cls.buffer_accepts_use_fabric():
             buffer_kwargs["use_fabric"] = True
 
-        state.buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
-        cls._configure_buffer(state.buffer)
+        buffer = Buffer(group, num_nvl_bytes, num_rdma_bytes, **buffer_kwargs)
+        cls._configure_buffer(buffer)
+        if (
+            _is_npu
+            and not _use_zbal
+            and deepep_mode.enable_low_latency()
+            and num_experts > 512
+            and get_exec().moe.enable_paged_experts
+            and get_parallel().nnodes > 1
+        ):
+            from sglang.srt.hardware_backend.npu.moe.paged_experts import (
+                configure_paged_deepep,
+            )
+
+            configure_paged_deepep(buffer)
+        state.buffer = buffer
         return state.buffer
 
     @classmethod

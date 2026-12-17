@@ -1194,8 +1194,11 @@ class ModelRunner:
 
         self.init_kv_cache_configurator(draft_parallel_layout)
         expert_slots = None
-        if get_exec().moe.enable_paged_experts and (
-            get_exec().moe.paged_experts_num_resident in (None, "auto")
+        # Ascend stages by local EP index and has already allocated its shared slots.
+        if (
+            not _is_npu
+            and get_exec().moe.enable_paged_experts
+            and get_exec().moe.paged_experts_num_resident in (None, "auto")
         ):
             # --paged-experts-num-resident auto: the KV cache first, then the expert slots.
             from sglang.srt.layers.moe.paged_experts.sizing import ExpertSlotSizing
@@ -1698,7 +1701,7 @@ class ModelRunner:
                     is_draft_worker=self.is_draft_worker,
                 )
         finally:
-            if get_exec().moe.enable_paged_experts:
+            if not _is_npu and get_exec().moe.enable_paged_experts:
                 from sglang.srt.layers.moe.paged_experts import expert_cache
 
                 expert_cache.loading_done()

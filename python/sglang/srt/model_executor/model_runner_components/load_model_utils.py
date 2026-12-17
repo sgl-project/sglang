@@ -495,9 +495,14 @@ def dist_barrier_after_load(
     else:
         # Handle the case where some ranks do not finish loading.
         try:
+            # Individual EP ranks can finish several minutes apart when a
+            # whole K3 checkpoint is converted and registered in host RAM.
+            timeout_s = UNBALANCED_MODEL_LOADING_TIMEOUT_S
+            if _is_npu and get_exec().moe.enable_paged_experts:
+                timeout_s = max(timeout_s, 1800)
             dist.monitored_barrier(
                 group=get_parallel().tp_group.cpu_group,
-                timeout=datetime.timedelta(seconds=UNBALANCED_MODEL_LOADING_TIMEOUT_S),
+                timeout=datetime.timedelta(seconds=timeout_s),
                 wait_all_ranks=True,
             )
         except RuntimeError:
