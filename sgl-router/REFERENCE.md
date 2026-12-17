@@ -361,7 +361,9 @@ Routing sees the original URLs. The engine identifies an image by its bytes,
 not its URL, so its prefix cache matches the same image whichever side
 downloaded it. A response that is not a recognizable image is inlined as
 `application/octet-stream`, so an engine never downloads a URL the router
-checked. A chat body that may name an image but is not valid JSON gets a 400.
+checked. A chat body that may name an image but that the router cannot parse
+as JSON (for example a number literal outside the f64 range, which the engine
+accepts) is forwarded unchanged, and the engines download its images.
 
 Prefetch is on by default; `--disable-mm-prefetch` turns it off, and then the
 router forwards bodies unchanged. The settings:
