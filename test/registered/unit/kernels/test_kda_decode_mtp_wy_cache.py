@@ -21,6 +21,7 @@ _WY_CACHE_NAME = "kimi_k3_kda_mtp_verify_wy"
 def _wy_source_paths():
     """Import the WY kernel module afresh and return its cache's source_paths."""
     import sglang.kernels.jit.cute_aot_cache as cute_aot_cache
+    import sglang.kernels.ops.attention as attention_pkg
 
     calls = {}
     real_get_jit_cache = cute_aot_cache.get_jit_cache
@@ -32,6 +33,7 @@ def _wy_source_paths():
     with (
         mock.patch.dict(sys.modules),
         mock.patch.object(cute_aot_cache, "get_jit_cache", spy),
+        mock.patch.object(attention_pkg, "kda_decode_mtp_wy", create=True),
     ):
         sys.modules.pop(_WY_MODULE, None)
         importlib.import_module(_WY_MODULE)
