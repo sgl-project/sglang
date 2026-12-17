@@ -37,6 +37,7 @@ not the per-rank group membership logic.
 
 from __future__ import annotations
 
+import os
 import sys
 from datetime import timedelta
 from unittest.mock import Mock, patch
@@ -556,6 +557,73 @@ def test_variable_collectives_on_gloo(tmp_path):
         args=((tmp_path / "rendezvous").as_uri(),),
         nprocs=2,
     )
+
+
+def test_init_cpu_threads_env_isolates_pp_shm_when_master_port_unset(monkeypatch):
+    """PP stages must get distinct CPU shm namespaces even with file:// and no MASTER_PORT,
+    and restore MASTER_PORT's original absence afterward."""
+    from sglang.srt.distributed import bootstrap
+
+    monkeypatch.delenv("MASTER_ADDR", raising=False)
+    monkeypatch.delenv("MASTER_PORT", raising=False)
+    monkeypatch.delenv("LOCAL_SIZE", raising=False)
+
+    seen_ports = {}
+
+    def fake_initialize(tp_size, tp_rank):
+        seen_ports[current_pp_rank] = os.environ.get("MASTER_PORT")
+
+    fake_ops = SimpleNamespace(
+        sgl_kernel=SimpleNamespace(
+            init_cpu_threads_env=lambda cpuid: None,
+            initialize=fake_initialize,
+        )
+    )
+
+    for current_pp_rank in (0, 1):
+        fake_parallel = SimpleNamespace(
+            tp_size=2, tp_rank=0, pp_size=2, pp_rank=current_pp_rank
+        )
+        with (
+            patch.object(bootstrap, "_is_cpu_amx_available", True),
+            patch.object(bootstrap, "get_parallel", return_value=fake_parallel),
+            patch.object(bootstrap, "torch", SimpleNamespace(ops=fake_ops)),
+        ):
+            bootstrap._init_cpu_threads_env(
+                local_omp_cpuid=[0, 1],
+                dist_init_method="file:///tmp/sglang_rendezvous",
+            )
+        assert "MASTER_PORT" not in os.environ
+
+    assert seen_ports[0] == "_pp0"
+    assert seen_ports[1] == "_pp1"
+    assert seen_ports[0] != seen_ports[1]
+
+    # When MASTER_PORT is present (via tcp:// init), the PP suffix is appended
+    # and the original value is restored even if initialize raises.
+    def failing_initialize(tp_size, tp_rank):
+        seen_ports["tcp"] = os.environ.get("MASTER_PORT")
+        raise RuntimeError("boom")
+
+    failing_ops = SimpleNamespace(
+        sgl_kernel=SimpleNamespace(
+            init_cpu_threads_env=lambda cpuid: None,
+            initialize=failing_initialize,
+        )
+    )
+    fake_parallel = SimpleNamespace(tp_size=2, tp_rank=0, pp_size=2, pp_rank=1)
+    with (
+        patch.object(bootstrap, "_is_cpu_amx_available", True),
+        patch.object(bootstrap, "get_parallel", return_value=fake_parallel),
+        patch.object(bootstrap, "torch", SimpleNamespace(ops=failing_ops)),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        bootstrap._init_cpu_threads_env(
+            local_omp_cpuid=[0, 1],
+            dist_init_method="tcp://127.0.0.1:29505",
+        )
+    assert seen_ports["tcp"] == "29505_pp1"
+    assert os.environ.get("MASTER_PORT") == "29505"
 
 
 if __name__ == "__main__":
