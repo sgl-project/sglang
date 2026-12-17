@@ -181,6 +181,7 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
 
 class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
     supports_vocab_parallel_draft_logits = True
+    supports_pd_decode_metadata_only_mm_inputs = True
 
     def prune_to_ctx_kv_injection(self) -> None:
         self.markov_head = None
