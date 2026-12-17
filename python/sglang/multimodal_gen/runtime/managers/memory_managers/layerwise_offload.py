@@ -65,6 +65,10 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
+# Emptying the host cache also drops the pinned blocks component offload reuses
+# for per-request copies (re-pinning 14 GiB took ~5 s), so smaller releases skip it.
+HOST_PIN_RELEASE_MIN_BYTES = 1 << 30
+
 
 def compute_streamed_layers(
     *, num_layers: int, resident_layers: int, policy: str
@@ -213,19 +217,20 @@ def restore_host_resident_tables(
 def _install_host_gather_hooks(
     module: torch.nn.Module, device: torch.device | str
 ) -> None:
-    """Run this module's gather on the host, move only the result."""
+    """Run this module's gather beside its current weight, move only the result."""
 
-    def _inputs_to_host(_module, args, kwargs):
+    def _inputs_to_table(_module, args, kwargs):
         if not args or not torch.is_tensor(args[0]):
             return None
-        return (args[0].to("cpu"),) + args[1:], kwargs
+        # a residency promotion can move the table to the device later
+        return (args[0].to(_module.weight.device),) + args[1:], kwargs
 
     def _output_to_device(_module, _args, output):
         if not torch.is_tensor(output):
             return output
         return output.to(device, non_blocking=True)
 
-    module.register_forward_pre_hook(_inputs_to_host, with_kwargs=True)
+    module.register_forward_pre_hook(_inputs_to_table, with_kwargs=True)
     module.register_forward_hook(_output_to_device)
 
 
@@ -3704,11 +3709,81 @@ class LayerwiseOffloadableModuleMixin:
         if self.layerwise_offload_managers is None:
             return
         for manager in self.layerwise_offload_managers:
+            if manager.enabled:
+                # already armed; re-registering would double the forward hooks
+                continue
             if manager._configured:
                 manager.enabled = True
                 manager.sync_all_layers_to_cpu()
                 manager.release_all()
                 manager.register_forward_hooks()
+
+    def remove_layerwise_offload(self, *, to_cpu: bool = False) -> None:
+        """Return the module to ordinary component-managed placement.
+
+        HostPin allowances are returned first. With ``to_cpu`` the parameters
+        bind the existing host tensors instead of materializing every layer on
+        the device, which could OOM while undoing a lazily configured placement.
+        """
+        managers = list(self.layerwise_offload_managers or ())
+        if not managers:
+            return
+        for manager in managers:
+            manager.set_pinned_layers(())
+        if to_cpu:
+            parameters = dict(self.named_parameters())
+            with torch.inference_mode(False), torch.no_grad():
+                for manager in managers:
+                    if manager.enabled:
+                        manager.sync_all_layers_to_cpu()
+                        manager.release_all()
+                        manager.remove_forward_hooks()
+                        manager.enabled = False
+                    for name, host_tensor in manager.iter_cpu_weights():
+                        parameter = parameters.get(name)
+                        if parameter is None:
+                            raise RuntimeError(
+                                f"layerwise parameter {name!r} disappeared"
+                            )
+                        local_tensor = host_tensor.detach()
+                        parameter.data = (
+                            manager._wrap_for_target(parameter, local_tensor)
+                            if isinstance(parameter, DTensor)
+                            else local_tensor
+                        )
+                for name, host_tensor in self._parked_non_layer_weights.items():
+                    parameter = parameters.get(name)
+                    if parameter is not None:
+                        parameter.data = host_tensor
+            if current_platform.is_mps():
+                self.restore_mps_cpu_non_layer_weights()
+            self.to("cpu")
+        else:
+            self.restore_non_layer_weights()
+            self.disable_offload()
+        self.layerwise_offload_managers = []
+        self._parked_non_layer_weights.clear()
+        self._park_placeholders.clear()
+
+    def finalize_resident_layerwise_placement(self) -> None:
+        """Discard offload stores once a resident placement has passed validation."""
+        managers = list(self.layerwise_offload_managers or ())
+        if not managers:
+            return
+        if any(manager.enabled for manager in managers):
+            raise RuntimeError(
+                "cannot finalize a resident placement while offload is enabled"
+            )
+        released_pinned_bytes = sum(
+            manager.pinned_host_weight_bytes() for manager in managers
+        )
+        for manager in managers:
+            manager.release_host_stores()
+        self.layerwise_offload_managers = []
+        self._parked_non_layer_weights.clear()
+        self._park_placeholders.clear()
+        if released_pinned_bytes >= HOST_PIN_RELEASE_MIN_BYTES:
+            release_unused_pinned_memory()
 
 
 @contextmanager

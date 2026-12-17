@@ -2525,6 +2525,16 @@ def test_enable_offload_rearms_after_disable(monkeypatch):
     assert torch.equal(model.blocks[2].weight.data, original)
 
 
+def test_enable_offload_on_an_armed_model_keeps_one_set_of_hooks(monkeypatch):
+    model = _configure_mixin_model(monkeypatch)
+    (manager,) = model.layerwise_offload_managers
+    hooks = list(manager._forward_hooks)
+
+    model.enable_offload()
+
+    assert manager._forward_hooks == hooks
+
+
 # ---------------------------------------------------------------------------
 # --dit-layerwise-residency-policy: which layers stay resident.
 #
