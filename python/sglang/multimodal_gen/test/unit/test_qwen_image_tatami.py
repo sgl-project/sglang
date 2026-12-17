@@ -18,7 +18,6 @@ from sglang.multimodal_gen.configs.pipeline_configs import qwen_image
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
     QwenImageEditPlusPipelineConfig,
     QwenImageTatamiPipelineConfig,
-    marigold_albedo_to_srgb,
 )
 from sglang.multimodal_gen.configs.sample.qwenimage import (
     QwenImageTatamiSamplingParams,
@@ -34,6 +33,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.q
     CleanImageLatentPreparationStage,
     PrecomputedPromptEmbedsStage,
     load_precomputed_prompt_embeds,
+)
+from sglang.multimodal_gen.runtime.postprocess.map_output import (
+    format_map_pixels,
+    marigold_postprocess,
 )
 
 
@@ -78,14 +81,94 @@ def test_schedule_requires_explicit_positive_sigmas():
         scheduler.set_timesteps(sigmas=[0.5, 0.0])
 
 
+def _frames(*pixels: tuple[float, float, float]) -> torch.Tensor:
+    """[1, 3, 1, 1, len(pixels)] decoded frames, one RGB triple per pixel."""
+    return torch.tensor(pixels, dtype=torch.float32).T.reshape(1, 3, 1, 1, -1)
+
+
 def test_albedo_postprocess_is_the_srgb_transfer_function():
     # IEC 61966-2-1 OETF, on both sides of the linear segment's end.
     linear = torch.tensor([0.0, 0.002, 0.0031308, 0.18, 0.5, 1.0])
     expected = torch.tensor([0.0, 0.02584, 0.04045, 0.46136, 0.73536, 1.0])
 
     torch.testing.assert_close(
-        marigold_albedo_to_srgb(linear), expected, atol=1e-5, rtol=0
+        marigold_postprocess(linear, "albedo"), expected, atol=1e-5, rtol=0
     )
+
+
+def test_normals_postprocess_renormalizes_the_decoded_vector():
+    # (0.9, 0.5, 0.5) decodes to (0.8, 0, 0): +x, but not unit length
+    frames = _frames((0.9, 0.5, 0.5), (0.5, 0.5, 0.75), (0.25, 0.5, 0.5))
+    expected = _frames((1.0, 0.5, 0.5), (0.5, 0.5, 1.0), (0.0, 0.5, 0.5))
+
+    torch.testing.assert_close(marigold_postprocess(frames, "normals"), expected)
+
+
+def test_depth_postprocess_normalizes_each_image_with_near_as_bright():
+    near_far = _frames((0.2, 0.3, 0.4), (0.6, 0.7, 0.8), (0.4, 0.5, 0.6))
+    # a second image with its own range, and one with no range at all
+    frames = torch.cat([near_far, near_far * 0.5, torch.full_like(near_far, 0.3)])
+
+    out = marigold_postprocess(frames, "depth")
+
+    assert out.shape == frames.shape
+    expected = _frames((1.0, 1.0, 1.0), (0.0, 0.0, 0.0), (0.5, 0.5, 0.5))
+    torch.testing.assert_close(out[0:1], expected, atol=1e-6, rtol=0)
+    torch.testing.assert_close(out[1:2], expected, atol=1e-6, rtol=0)
+    assert torch.count_nonzero(out[2]) == 0
+
+
+def test_none_postprocess_keeps_the_decoded_frames():
+    frames = _frames((0.9, 0.5, 0.1))
+
+    assert marigold_postprocess(frames, "none") is frames
+
+
+def test_grayscale_uses_rec601_luma_weights():
+    frames = _frames((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+
+    gray = format_map_pixels(frames, channels="grayscale", bit_depth=8)
+
+    assert gray.shape == (1, 1, 1, 1, 3)
+    torch.testing.assert_close(gray.flatten(), torch.tensor([0.299, 0.587, 0.114]))
+
+
+def test_16_bit_pixels_are_truncated_integers():
+    # ComfyUI truncates: 0.5 * 65535 = 32767.5 saves as 32767
+    frames = torch.tensor([0.0, 0.5, 1.0, 1.5, -0.2]).reshape(1, 1, 1, 1, 5)
+
+    pixels = format_map_pixels(frames, channels="rgb", bit_depth=16)
+
+    assert pixels.dtype == torch.uint16
+    assert pixels.flatten().tolist() == [0, 32767, 65535, 65535, 0]
+
+
+def test_8_bit_pixels_stay_float_for_the_default_output_path():
+    frames = _frames((0.9, 0.5, 0.1))
+
+    assert format_map_pixels(frames, channels="rgb", bit_depth=8) is frames
+
+
+def test_height_map_config_emits_16_bit_grayscale():
+    config = QwenImageTatamiPipelineConfig(
+        marigold_prediction="depth", output_channels="grayscale", output_bit_depth=16
+    )
+    frames = _frames((0.2, 0.3, 0.4), (0.6, 0.7, 0.8))
+
+    pixels = config.post_decoding(frames, server_args=None)
+
+    assert pixels.dtype == torch.uint16
+    assert pixels.flatten().tolist() == [65535, 0]
+
+
+def test_decoded_frames_leave_bf16_before_the_unit_range_shift():
+    # bf16 keeps 8 mantissa bits: x / 2 + 0.5 near 1 would land on a 1/256 grid,
+    # about 9 bits of a 16-bit map
+    raw = torch.tensor([0.9, 0.9001], dtype=torch.bfloat16)
+
+    frames = _config().prepare_decoded_frames(raw)
+
+    assert frames.dtype == torch.float32
 
 
 def test_prompt_embeds_come_from_the_comfyui_conditioning_tensor(tmp_path):
@@ -222,6 +305,14 @@ def test_pipeline_name_selects_a_config_that_refines_the_edit_config():
     assert sampling_params_cls is QwenImageTatamiSamplingParams
 
 
-def test_unsupported_marigold_prediction_is_rejected():
-    with pytest.raises(ValueError, match="marigold_prediction"):
-        QwenImageTatamiPipelineConfig(marigold_prediction="depth")
+@pytest.mark.parametrize(
+    "field",
+    (
+        {"marigold_prediction": "roughness"},
+        {"output_channels": "rgba"},
+        {"output_bit_depth": 32},
+    ),
+)
+def test_unsupported_output_settings_are_rejected(field):
+    with pytest.raises(ValueError, match=next(iter(field))):
+        QwenImageTatamiPipelineConfig(**field)

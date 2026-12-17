@@ -1039,7 +1039,9 @@ def _sample_to_uint8_frames(sample: Any) -> list[Any]:
         # sample is raw tensor
         if sample.dim() == 3:
             sample = sample.unsqueeze(1)
-        sample = (sample * 255).clamp(0, 255).to(torch.uint8)
+        # a pipeline that quantizes its own output (16-bit maps) hands over integers
+        if sample.is_floating_point():
+            sample = (sample * 255).clamp(0, 255).to(torch.uint8)
         videos = sample.permute(1, 2, 3, 0).contiguous()
         if videos.device.type == "cuda":
             try:

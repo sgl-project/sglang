@@ -33,6 +33,13 @@ from sglang.multimodal_gen.configs.post_training.pipeline_configs import (
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+from sglang.multimodal_gen.runtime.postprocess.map_output import (
+    MARIGOLD_PREDICTIONS,
+    OUTPUT_BIT_DEPTHS,
+    OUTPUT_CHANNELS,
+    format_map_pixels,
+    marigold_postprocess,
+)
 from sglang.multimodal_gen.runtime.utils.condition_expansion import (
     PromptToSampleBatchExpander,
 )
@@ -836,18 +843,6 @@ class QwenImageEditPlus_2511_PipelineConfig(QwenImageEditPlusPipelineConfig):
     dit_config: DiTConfig = field(default_factory=QwenImageEditPlus_2511_DitConfig)
 
 
-def marigold_albedo_to_srgb(frames: torch.Tensor) -> torch.Tensor:
-    """Marigold V2 albedo post-process: the decoder emits linear RGB in [0, 1]."""
-    return torch.where(
-        frames <= 0.0031308,
-        frames * 12.92,
-        1.055 * frames.clamp(min=0.0031308) ** (1.0 / 2.4) - 0.055,
-    )
-
-
-_MARIGOLD_POSTPROCESS = {"albedo": marigold_albedo_to_srgb}
-
-
 @dataclass
 class QwenImageTatamiPipelineConfig(QwenImageEditPlusPipelineConfig):
     """Single-step image-to-map LoRAs for Qwen-Image-Edit (Comfy Tatami).
@@ -859,13 +854,19 @@ class QwenImageTatamiPipelineConfig(QwenImageEditPlusPipelineConfig):
     # ComfyUI conditioning file holding the prompt embedding of every request.
     prompt_embeds_path: str | None = None
     marigold_prediction: str = "albedo"
+    output_channels: str = "rgb"
+    output_bit_depth: int = 8
 
     def __post_init__(self):
-        if self.marigold_prediction not in _MARIGOLD_POSTPROCESS:
-            raise ValueError(
-                f"Unsupported marigold_prediction {self.marigold_prediction!r}; "
-                f"supported: {sorted(_MARIGOLD_POSTPROCESS)}"
-            )
+        for name, value, supported in (
+            ("marigold_prediction", self.marigold_prediction, MARIGOLD_PREDICTIONS),
+            ("output_channels", self.output_channels, OUTPUT_CHANNELS),
+            ("output_bit_depth", self.output_bit_depth, OUTPUT_BIT_DEPTHS),
+        ):
+            if value not in supported:
+                raise ValueError(
+                    f"Unsupported {name} {value!r}; supported: {supported}"
+                )
 
     def calculate_condition_image_size(self, image, width, height) -> None:
         # only the text encoder reads the resized condition image
@@ -902,8 +903,16 @@ class QwenImageTatamiPipelineConfig(QwenImageEditPlusPipelineConfig):
             batch, batch.prompt_embeds, rotary_emb, device, dtype, negative=False
         )
 
+    def prepare_decoded_frames(self, frames):
+        # The VAE decodes in bf16, whose 8-bit mantissa bands a 16-bit map
+        # once the output is shifted from [-1, 1] to [0, 1].
+        return frames.float()
+
     def post_decoding(self, frames, server_args):
-        return _MARIGOLD_POSTPROCESS[self.marigold_prediction](frames)
+        frames = marigold_postprocess(frames, self.marigold_prediction)
+        return format_map_pixels(
+            frames, channels=self.output_channels, bit_depth=self.output_bit_depth
+        )
 
 
 @dataclass

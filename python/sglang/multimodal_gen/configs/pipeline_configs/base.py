@@ -838,6 +838,10 @@ class PipelineConfig:
         latents = maybe_unpad_latents(latents, batch)
         return latents
 
+    # called on the VAE's raw output, before it is mapped to [0, 1]
+    def prepare_decoded_frames(self, frames):
+        return frames
+
     def post_decoding(self, frames, server_args):
         return frames
 
