@@ -15,6 +15,8 @@ from sglang.kernels.ops.trtllm_cute import qsa_topk_expand_cluster as _kernel
 # full-width one. Each launch skips the other class on the device, so there is no host sync.
 _SPLIT_WIDTH = 32768
 _TOPK1 = os.environ.get("SGLANG_TOPK1_FAST", "0") == "1"
+#: QSA8 build bits for the SBI kernel (q38_ab key): 2 = BX bulk cluster exchange, 4 = NW one-warp narrows.
+_TOPK1_OPT = int(os.environ.get("SGLANG_TOPK1_OPT", "0") or 0)
 _TOPK1_LOGGED: set = set()
 logger = logging.getLogger(__name__)
 
@@ -26,11 +28,11 @@ def _topk1(logits, lens, k):
         return None
     n = lens if lens.dtype == torch.int32 else lens.to(torch.int32)
     out = torch.empty(logits.shape[0], k, dtype=torch.int32, device=logits.device)
-    _fast.launch(logits, n, out)
-    key = tuple(logits.shape)
+    _fast.launch(logits, n, out, opt=_TOPK1_OPT)
+    key = (tuple(logits.shape), _TOPK1_OPT)
     if key not in _TOPK1_LOGGED:
         _TOPK1_LOGGED.add(key)
-        logger.info("TOPK1 fast top-k engaged rows=%d width=%d", logits.shape[0], logits.shape[1])
+        logger.info("TOPK1 fast top-k engaged rows=%d width=%d opt=%d", logits.shape[0], logits.shape[1], _TOPK1_OPT)
     return out
 
 

@@ -102,6 +102,8 @@ KEYS = {
     "SGLANG_QSA5_DCAP": [("sglang.srt.models.qwen4_exp", "_QSA5_DCAP", _b())],
     "SGLANG_QSA5_MAPPF": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA5_MAPPF", _b())],
     "SGLANG_TOPK1_FAST": [("sglang.srt.layers.attention.qsa.cluster_topk", "_TOPK1", _b())],
+    "SGLANG_TOPK1_OPT": [("sglang.srt.layers.attention.qsa.cluster_topk", "_TOPK1_OPT",
+                          lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_QSAF_STAGE1_REQ": [(_QI, "_QSAF_STAGE1_REQ", lambda v: tuple(
         int(x) for x in ((v if v is not None else "") or "0-1048576").split("-")))],
     "SGLANG_Q38_QSAF_STAGE1_KC_MULT": [(_S1, "KC_MULT", lambda v: float(("3" if v is None else v) or 3))],
