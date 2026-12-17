@@ -167,7 +167,7 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
             device=self.device,
             kv_token_id_vs_position_offset=0,
         )
-        with get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0):
+        with _dcp():
             backup = pool.get_cpu_copy(torch.tensor([1], device=self.device))
         self.assertEqual(len(backup["full"]), pool.full_kv_pool.layer_num)
         self.assertEqual(len(backup["swa"]), pool.swa_kv_pool.layer_num)
@@ -232,6 +232,15 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
                                 f"slot {slot}",
                             )
 
+    def test_unknown_mha_layout_is_rejected_even_without_hashing(self):
+        pool = _mha_pool(self.device, layout="unknown")
+        for mode in (RealKvHashMode.NONE, RealKvHashMode.ALL):
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(NotImplementedError, "unknown layout"),
+            ):
+                self._attach(pool, mode)
+
     def test_vectorized_v_requires_hashing_off(self):
         pool = _vectorized_5d_pool(self.device)
         with self.assertRaisesRegex(NotImplementedError, "vectorized_5d.*V rows"):
@@ -240,12 +249,30 @@ class TestStaticStorageOverRealPools(PoolPatcherHelper, CustomTestCase):
         self.assertEqual(band.real_kv_sources, ())
 
     @unittest.skipIf(is_hip(), "ROCm has its own DSA index-key layout")
-    def test_pooled_index_keys_require_hashing_off(self):
-        pool = _dsa_pool(self.device, index_kpool=2)
-        with self.assertRaisesRegex(NotImplementedError, "index_kpool=2"):
-            self._attach(pool, RealKvHashMode.PARTIAL)
-        (band,) = self._attach(pool, RealKvHashMode.NONE)
-        self.assertEqual(band.real_kv_sources, ())
+    def test_index_page_mismatch_requires_hashing_off(self):
+        # Both pools have 128 slots per KV page and 64 keys per index page.
+        # Only replicated DCP interleaves scales between two groups of keys.
+        for pool, reason in (
+            (_dsa_pool(self.device, index_kpool=2), "index_kpool=2"),
+            (_dsa_pool(self.device, dcp_size=2), "index_page_size=64, page_size=128"),
+        ):
+            with self.subTest(reason=reason):
+                with self.assertRaisesRegex(NotImplementedError, reason):
+                    self._attach(pool, RealKvHashMode.PARTIAL)
+                (band,) = self._attach(pool, RealKvHashMode.NONE)
+                self.assertEqual(band.real_kv_sources, ())
+
+    @unittest.skipIf(is_hip(), "Exercise the AITER guard on a token-major fixture")
+    def test_preshuffled_index_keys_require_hashing_off(self):
+        pool = _dsa_pool(self.device)
+        with mock.patch(
+            "sglang.srt.kv_canary.storage.static.aiter_can_use_preshuffle_paged_mqa",
+            return_value=True,
+        ):
+            with self.assertRaisesRegex(NotImplementedError, "preshuffled"):
+                self._attach(pool, RealKvHashMode.ALL)
+            (band,) = self._attach(pool, RealKvHashMode.NONE)
+            self.assertEqual(band.real_kv_sources, ())
 
     @unittest.skipIf(is_hip(), "ROCm has its own DSA index-key layout")
     def test_dsa_selects_latent_and_index_layers_independently(self):
@@ -365,25 +392,27 @@ _DSA_KWARGS = {"index_head_dim": 128, "kv_cache_dim": 96}
 _DSA_PAGE_SIZE = 64
 
 
-def _no_dcp():
+def _dcp(size: int = 1):
     # A DSA pool sizes its index keys by the decode context-parallel width.
-    return get_parallel().override(attn_dcp_size=1, attn_dcp_rank=0)
+    return get_parallel().override(attn_dcp_size=size, attn_dcp_rank=0)
 
 
 def _dsa_pool(
     device,
     *,
     index_kpool: int = 1,
+    dcp_size: int = 1,
     skip_kv_layers: Optional[list[bool]] = None,
     skip_topk_layers: Optional[list[bool]] = None,
 ) -> DSATokenToKVPool:
-    # Each physical index page holds 64 keys even when a key covers two slots.
-    page_size = _DSA_PAGE_SIZE * index_kpool
-    with _no_dcp():
+    # Keep the physical index page at 64 keys for both pooling and replication.
+    page_size = _DSA_PAGE_SIZE * index_kpool * dcp_size
+    with _dcp(dcp_size):
         return DSATokenToKVPool(
             size=2 * page_size,
             page_size=page_size,
             index_kpool=index_kpool,
+            dcp_replicated=dcp_size > 1,
             skip_kv_layers=skip_kv_layers,
             skip_topk_layers=skip_topk_layers,
             kv_lora_rank=64,
@@ -476,7 +505,7 @@ def _served_pools(device) -> tuple[tuple[str, object], ...]:
     if is_hip():
         # The gate refuses byte hashing over DSA on ROCm, whose index keys AITER lays out.
         return pools
-    with _no_dcp():
+    with _dcp():
         return (
             *pools,
             ("dsa", _dsa_pool(device)),
