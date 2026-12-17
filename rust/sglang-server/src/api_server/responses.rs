@@ -1133,7 +1133,7 @@ impl Responses<'_> {
         }
         let rendered: RenderedChat = prepare_chat_prompt(
             formatter,
-            body,
+            &body,
             &mut chat_request,
             &self.server_args.default_chat_template_kwargs,
         )
