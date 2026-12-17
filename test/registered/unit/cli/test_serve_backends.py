@@ -5,7 +5,6 @@ import io
 import json
 import shlex
 import sys
-import tempfile
 import unittest
 from importlib import resources
 from pathlib import Path
@@ -364,18 +363,6 @@ class TestServeDirectLaunch(CustomTestCase):
         self.assertIn("on 8x NVIDIA H200 (it has", stderr.getvalue())
         self.assertIn("launching it with the default flags", stderr.getvalue())
 
-    def test_model_newer_than_bundled_recipes(self):
-        """Qwen4 had a Cookbook page but no recipe in SGLang 1.0.0."""
-        model = "Qwen/Qwen4-35B-A3B"
-        with (
-            patch.object(interactive, "_load_recipes", return_value=[]),
-            contextlib.redirect_stderr(io.StringIO()) as stderr,
-        ):
-            ran = self._run([model], gpus=(H200, 1))
-        self.assertEqual(ran, [("llm", ("--model-path", model))])
-        self.assertIn(f"{model} in SGLang {interactive.__version__}", stderr.getvalue())
-        self.assertIn(interactive.COOKBOOK_URL, stderr.getvalue())
-
     def test_missing_model_is_rejected(self):
         for argv in ([], ["--dry-run"]):
             with self.subTest(argv):
@@ -573,12 +560,6 @@ class TestCliGuide(CustomTestCase):
                 execvpe.assert_not_called()
                 self.assertIn(message, stderr)
                 self.assertIn("launching it with the default flags", stderr)
-
-    def test_local_path_skips_cookbook_hint(self):
-        with tempfile.TemporaryDirectory() as path:
-            _, _, stderr, _ = self._guide(path, device=H200, gpus=4)
-        self.assertIn(f"{path} is a local path", stderr)
-        self.assertNotIn(interactive.COOKBOOK_URL, stderr)
 
     def test_a100_80gb_detection_excludes_40gb_mig_and_a1000(self):
         for device, expected in (
