@@ -121,7 +121,7 @@ def _reduce_fold(k, local, bufs, slot, row, col, out):
     own = bufs[k.rank]
     peers = [p for p in range(k.world) if p != k.rank]
     addrs = [own + TA._offset(k, slot, p, row, col) for p in peers]
-    got = TA._poll3(addrs[0], addrs[1], addrs[2])
+    got = (TA._poll3_lanes if k.pub else TA._poll3)(addrs[0], addrs[1], addrs[2])  # AR1 SR: 16-bit-lane writers
     words = {k.rank: list(local)}
     for i, p in enumerate(peers):
         words[p] = [got[4 * i + j] for j in range(4)]
@@ -151,8 +151,9 @@ def _store_ss(ss, row, slot_ss, sq):
 class _TpSumFold(TA._Kernel):
     """build_tp_sum's plain launch (same slots, transport and rank-order fp32 sum, one rounding) + the fold."""
 
-    def __init__(self, rank: int, npin: int):
-        super().__init__(rank, TA.TP_SUM_CHUNK, True, True, False, True, TA.TP_SUM_MAX_ROWS)
+    def __init__(self, rank: int, npin: int, pub: bool = False):
+        # pub (AR1 SR): the split-K GEMM epilogue already published this rank's partial; reduce-only
+        super().__init__(rank, TA.TP_SUM_CHUNK, True, True, False, True, TA.TP_SUM_MAX_ROWS, pub)
         self.npin = npin
         self.warps = self.threads // 32
         assert (self.hidden // self.chunk) * self.warps == NPP and self.hidden == H
@@ -178,7 +179,8 @@ class _TpSumFold(TA._Kernel):
         bufs = [b0, b1, b2, b3]
         rvs, pvs = fold_loads(self.npin, row, col, res, part)
         local = TA._plain_partial(self, x, x_row_bytes, row, col)
-        TA._publish(self, local, bufs, slot, row, col)
+        if cutlass.const_expr(not self.pub):
+            TA._publish(self, local, bufs, slot, row, col)
         y8 = _reduce_fold(self, local, bufs, slot, row, col, out)
         sq = fold_epilogue(self.npin, y8, row, col, w1, rvs, pvs, comb, yw)
         if tidx % Int32(32) == Int32(0):
@@ -189,29 +191,29 @@ class _TpSumFold(TA._Kernel):
 _TP_FOLD: dict = {}
 
 
-def _tp_fold_fn(rank: int, npin: int):
-    key = (int(rank), int(npin))
+def _tp_fold_fn(rank: int, npin: int, pub: bool = False):
+    key = (int(rank), int(npin)) + ((True,) if pub else ())
     fn = _TP_FOLD.get(key)
     if fn is None:
         from cutlass.cute import runtime as cr
 
         z64, z32 = Int64(0), Int32(0)
         st = cr.make_fake_compact_tensor(Int32, (4,), stride_order=(0,), assumed_align=16)
-        fn = cute.compile(_TpSumFold(rank, npin), z64, z64, z64, z64, z64, z64, z64, z32, z64, z64, z64, z64, z64, z64,
+        fn = cute.compile(_TpSumFold(rank, npin, pub), z64, z64, z64, z64, z64, z64, z64, z32, z64, z64, z64, z64, z64, z64,
                           st, z32, cr.make_fake_stream(), options="--enable-tvm-ffi")
         _TP_FOLD[key] = fn
     return fn
 
 
-def tp_sum_fold(op, x, slot, res, part, normw):
-    """op: build_tp_sum's TepTpSum. Returns (y, combined, yw, ss)."""
+def tp_sum_fold(op, x, slot, res, part, normw, pub=False):
+    """op: build_tp_sum's TepTpSum. Returns (y, combined, yw, ss). pub (AR1 SR): x is already in the peers' slot."""
     rows = x.shape[0]
     assert op.takes(x) and 0 <= slot < TA.SLOTS and op.early and op.use_pdl
     y = torch.empty((rows, H), dtype=torch.bfloat16, device=x.device)
     comb = torch.empty((rows, HC * H), dtype=torch.bfloat16, device=x.device)
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=x.device)
-    _tp_fold_fn(op.rank, part.shape[1] // HC)(
+    _tp_fold_fn(op.rank, part.shape[1] // HC, pub)(
         x.data_ptr(), x.stride(0) * 2, y.data_ptr(), op.peers[0], op.peers[1], op.peers[2], op.peers[3], int(slot),
         res.data_ptr(), part.data_ptr(), normw.data_ptr(), comb.data_ptr(), yw.data_ptr(), ss.data_ptr(), op.state,
         int(rows), TA._stream())

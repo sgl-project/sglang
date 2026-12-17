@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import os
 from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple
 
 import msgspec
@@ -1605,6 +1606,8 @@ class RowParallelLinear(LinearBase):
         self.input_is_parallel = input_is_parallel
         self.reduce_results = reduce_results
         self.use_dp_attention_reduce = use_dp_attention_reduce
+        # AR1 PUB1: attention o_proj / GDN out_proj are built reduce_results=False; the layer's TP sum takes their output
+        self._q38_pub_site = not reduce_results and prefix.rsplit(".", 1)[-1] in ("o_proj", "out_proj")
 
         # Divide the weight matrix along the last dimension.
         _, tp_size = get_group_rank_size(self.tp_group)
@@ -1781,6 +1784,14 @@ class RowParallelLinear(LinearBase):
             symm_ctx = use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             )
+        # AR1 PUB1: the GEMM publishes its output to the peers' TP-sum slot when the TP sum below takes it.
+        pub_armed = False
+        if tp_size == 4 and not skip_all_reduce and os.environ.get("SGLANG_Q38_TEP_PUB", "0") in ("1", "2"):
+            pub_group = self._q38_tep_pub_group(forward_batch)
+            if pub_group is not None:
+                from sglang.srt.distributed.device_communicators import tep_tp_sum
+
+                pub_armed = tep_tp_sum.arm_publish(pub_group)
         with symm_ctx:
             if output_tensor is None:
                 output_parallel = self.quant_method.apply(
@@ -1796,6 +1807,8 @@ class RowParallelLinear(LinearBase):
                 output_parallel = apply_into(
                     self, input_parallel, output_tensor, bias=bias_
                 )
+        if pub_armed:
+            tep_tp_sum.disarm()
 
         # skip_all_reduce: explicit call-site override. Also honor the
         # mlp_reduce_scatter ForwardFlag published by the decoder — callers
@@ -1828,6 +1841,32 @@ class RowParallelLinear(LinearBase):
         output_bias = self.bias if self.skip_bias_add else None
 
         return output, output_bias
+
+    def _q38_tep_pub_group(self, forward_batch):
+        """The coordinator whose all_reduce the branch below (or, for an o_proj / out_proj built reduce_results=False,
+        the layer's TP sum) calls, or None (AR1 PUB1). A publish the next TP sum does not take raises at capture."""
+        if self._q38_pub_site:
+            if forward_batch is not None and not forward_batch.forward_mode.is_decode_or_idle():
+                return None
+            from sglang.srt.distributed.parallel_state import get_tp_group
+
+            return get_tp_group()
+        if not (
+            ((self.reduce_results and get_group_rank_size(self.tp_group)[1] > 1) or self.use_decode_attn_tp)
+            and not should_skip_mlp_all_reduce()
+        ):
+            return None
+        if self.use_dp_attention_reduce:
+            return get_parallel().attn_tp_group
+        if (
+            forward_batch is not None
+            and not forward_batch.forward_mode.is_decode_or_idle()
+            and get_exec().comm.enable_quant_communications
+        ):
+            return None
+        from sglang.srt.distributed.parallel_state import get_tp_group
+
+        return get_parallel().tp_group if self.parallel_group == "tp" else get_tp_group()
 
     def extra_repr(self) -> str:
         s = f"input_features={self.input_size_per_partition}"
