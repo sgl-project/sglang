@@ -20,6 +20,7 @@ from sglang.srt.layers.moe.topk import (
     select_experts,
 )
 from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
+from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
@@ -217,15 +218,16 @@ def _finalize_topk_npu(
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
     _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
-    recorder = get_global_expert_distribution_recorder()
     recorder_ids = routed_ids
     if (
         num_token_non_padded is not None
-        and recorder.needs_minus_one_expert_ids_for_padding
+        # Check the configured mode because recording can start after capture.
+        # The graph must already mask padded expert IDs with -1 for the recorder.
+        and get_exec().moe.expert_distribution_recorder_mode is not None
     ):
         rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
         recorder_ids = routed_ids.masked_fill(
             (rows >= num_token_non_padded)[:, None], -1
         )
-    recorder.on_select_experts(topk_ids=recorder_ids)
+    get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)
