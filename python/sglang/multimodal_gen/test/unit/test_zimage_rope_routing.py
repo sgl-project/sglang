@@ -1,5 +1,6 @@
 """Z-Image RoPE routing: which platforms fold RoPE into the qk-norm call."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -7,6 +8,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.multimodal_gen.runtime.distributed import parallel_state
+from sglang.multimodal_gen.runtime.layers import layernorm as layernorm_module
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
 from sglang.multimodal_gen.runtime.models.dits import zimage as zimage_module
 from sglang.multimodal_gen.runtime.models.dits.zimage import (
@@ -15,8 +17,9 @@ from sglang.multimodal_gen.runtime.models.dits.zimage import (
 )
 
 HEADS = 2
-HEAD_DIM = 16
+HEAD_DIM = 128
 SEQ_LEN = 6
+DTYPE = torch.bfloat16
 
 # Every sequence-parallel accessor reads this one group object, so a single-rank
 # stub gives the attention block the degrees it asks for without a process group.
@@ -84,7 +87,7 @@ def _build_attention() -> ZImageAttention:
     attention.to_qkv = _FusedQKV(torch.randn(dim, 3 * dim, generator=generator))
     attention.attn = _CaptureAttention()
     attention.to_out = torch.nn.ModuleList([_PassThrough()])
-    return attention
+    return attention.to(DTYPE)
 
 
 def _rope_tables():
@@ -104,6 +107,17 @@ class TestZImageRopeRouting(unittest.TestCase):
             platform = patch.object(zimage_module, platform_flag, False)
             platform.start()
             self.addCleanup(platform.stop)
+        # The qk-norm helpers see no GPU, so the CPU tensors never reach a kernel.
+        for platform_flag in ("_is_cuda", "_is_rocm", "_is_xpu"):
+            platform = patch.object(layernorm_module, platform_flag, False)
+            platform.start()
+            self.addCleanup(platform.stop)
+        # The rotary class dispatches as on ROCm, independent of the host platform.
+        rotary_dispatch = patch.object(
+            RotaryEmbedding, "forward", RotaryEmbedding.forward_hip
+        )
+        rotary_dispatch.start()
+        self.addCleanup(rotary_dispatch.stop)
         lossless = patch.object(
             zimage_module, "request_allows_lossless", return_value=True
         )
@@ -113,7 +127,7 @@ class TestZImageRopeRouting(unittest.TestCase):
         self.cos_sin_cache, self.freqs_complex = _rope_tables()
         self.hidden_states = torch.randn(
             1, SEQ_LEN, HEADS * HEAD_DIM, generator=torch.Generator().manual_seed(3)
-        )
+        ).to(DTYPE)
 
     def _run(self):
         with torch.no_grad():
@@ -150,12 +164,39 @@ class TestZImageRopeRouting(unittest.TestCase):
                 )
 
     def test_both_routes_apply_the_same_rotation(self):
-        with patch.object(zimage_module, "_is_rocm", False):
+        """On ROCm, a lossless request that cannot fuse must rotate in FP32 like
+        an exact request, so the BF16 Q and K match bit for bit."""
+        self.attention.enable_zimage_qk_fusion = False
+        with (
+            patch.object(zimage_module, "_is_rocm", True),
+            patch.object(layernorm_module, "_is_rocm", True),
+        ):
+            self.allows_lossless.return_value = False
             query, key = (tensor.clone() for tensor in self._run())
-        with patch.object(zimage_module, "_is_rocm", True):
+            self.allows_lossless.return_value = True
             folded_query, folded_key = self._run()
-        torch.testing.assert_close(folded_query, query, rtol=1e-5, atol=1e-5)
-        torch.testing.assert_close(folded_key, key, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(folded_query, query, rtol=0, atol=0)
+        torch.testing.assert_close(folded_key, key, rtol=0, atol=0)
+
+    def test_lossless_rocm_request_launches_the_fused_kernel(self):
+        """A lossless request on ROCm must hand the 2D table to the fused
+        QKNorm+RoPE kernel, not to the slower unfused fallback."""
+        with (
+            patch.dict(os.environ, {"SGLANG_ENABLE_FUSED_QKNORM_ROPE": "1"}),
+            patch.object(zimage_module, "_is_rocm", True),
+            patch.object(layernorm_module, "_is_rocm", True),
+            patch.object(
+                layernorm_module,
+                "can_use_fused_inplace_qknorm_rope",
+                return_value=True,
+            ),
+            patch.object(layernorm_module, "fused_inplace_qknorm_rope") as fused_kernel,
+        ):
+            self._run()
+        fused_kernel.assert_called_once()
+        self.assertIs(
+            fused_kernel.call_args.kwargs["cos_sin_cache"], self.cos_sin_cache
+        )
 
 
 if __name__ == "__main__":

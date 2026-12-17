@@ -492,7 +492,9 @@ class ZImageAttention(nn.Module):
                 k_norm=self.norm_k,
                 head_dim=self.head_dim,
                 cos_sin_cache=rope_cos_sin_cache,
-                freqs_complex=rope_freqs_complex if _is_xpu else None,
+                # Without the fused kernel, the class rotates with the FP32
+                # complex table, as the split path does.
+                freqs_complex=rope_freqs_complex if (_is_xpu or _is_rocm) else None,
                 is_neox=False,
                 positions=rope_positions,
                 # CUDA lands here when native qk-norm is refused; keep it unfused.
