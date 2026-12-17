@@ -1,5 +1,6 @@
 import itertools
 import sys
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -229,6 +230,128 @@ def test_a_cached_encoder_output_survives_a_later_replay_of_its_graph(
     _embed([_request(_media(image, 42, frames=1))], runner)
     again = _embed([_request(_media(image, 41, frames=1))], runner)
     torch.testing.assert_close(again, first, rtol=0, atol=0)
+
+
+class _FrameGroupTower:
+    """An encoder that declares frame groups, so a long video is split."""
+
+    video_frame_group_temporal_patches = 1
+
+    def __init__(self, runner):
+        self.encode_items = _encoder(runner)
+
+    def video_embedding_bytes_per_token(self):
+        return _HIDDEN * 4
+
+    def encode(self, items):
+        return self.encode_items(items)
+
+
+def _video_with_grid(seed, frames):
+    item, frames = _media(Modality.VIDEO, seed, frames)
+    # Each frame's patch rows map to its tokens one to one.
+    item.model_specific_data["video_grid_thw"] = torch.tensor([[frames, 2, 3]])
+    return item, frames
+
+
+def _embed_chunk(requests, chunk_starts, chunk_lens, encode):
+    """Embeds one chunk per request; returns the rows of their placeholders."""
+    mm_inputs = [mm_input for mm_input, _ in requests]
+    chunk_tokens = [
+        tokens[start : start + length]
+        for (_, tokens), start, length in zip(requests, chunk_starts, chunk_lens)
+    ]
+    input_ids = torch.tensor(
+        [token for tokens in chunk_tokens for token in tokens], device="cuda"
+    )
+    placeholders = input_ids != 1
+    embeds, _ = embed_mm_inputs(
+        mm_inputs_list=mm_inputs,
+        extend_prefix_lens=list(chunk_starts),
+        extend_seq_lens=list(chunk_lens),
+        input_ids=input_ids,
+        input_embedding=nn.Embedding(4, _HIDDEN, device="cuda"),
+        data_embedding_func_mapping={Modality.VIDEO: encode},
+        owner_rids=[f"r{i}" for i in range(len(requests))],
+    )
+    return embeds[placeholders]
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_frame_groups_of_a_chunk_survive_replays_for_other_requests(
+    graph, single_rank_embedding_path
+):
+    """A long video's frame groups, packed four to a call with the graph on,
+    share graph shapes with a one-frame video of another request in the batch."""
+    mm_schedule.init_mm_embedding_cache(0)
+    mm_schedule.drop_held_video_tails()
+    runner = ViTCudaGraphRunner(_DoublingTower()) if graph else None
+    tower = _FrameGroupTower(runner)
+    long_video, one_frame = _video_with_grid(51, 6), _video_with_grid(52, 1)
+    requests = [_request(long_video), _request(one_frame)]
+    # Frame k takes tokens 7k (text) and 7k+1 to 7k+6; 30 cuts frame 4.
+    with (
+        mm_schedule.envs.SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS.override(8),
+        mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(graph),
+    ):
+        first = _embed_chunk(requests, [0, 0], [30, 7], tower.encode)
+        second = _embed_chunk(requests[:1], [30], [12], tower.encode)
+
+    long_rows, one_frame_rows = long_video[0].feature * 2, one_frame[0].feature * 2
+    torch.testing.assert_close(
+        first, torch.cat([long_rows[:25], one_frame_rows]), rtol=0, atol=0
+    )
+    torch.testing.assert_close(second, long_rows[25:], rtol=0, atol=0)
+    assert mm_schedule._held_video_tails == {}
+
+
+def _qwen3_vl_vision_stub():
+    from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel as Vision
+
+    side, hidden = 48, 16
+    cos, sin = torch.randn(2, 64, 4, device="cuda")
+    vision = SimpleNamespace(
+        device=torch.device("cuda"),
+        dtype=torch.bfloat16,
+        align_corners=False,
+        num_grid_per_side=side,
+        spatial_merge_size=2,
+        pos_embed=nn.Embedding(side * side, hidden).to("cuda", torch.bfloat16),
+        patch_embed=lambda x: x,
+        rotary_pos_emb=SimpleNamespace(get_cos_sin=lambda n: (cos[:n], sin[:n])),
+        graph_runners=SimpleNamespace(run=lambda **kwargs: kwargs),
+    )
+    for name in (
+        "_prepare_graph_inputs",
+        "fast_pos_embed_interpolate",
+        "_get_interpolation_indices",
+        "_calculate_indices_and_weights",
+        "_get_position_embedding",
+        "rot_pos_emb",
+        "forward_with_cuda_graph",
+    ):
+        setattr(vision, name, MethodType(getattr(Vision, name), vision))
+    return vision, hidden
+
+
+def test_qwen3_vl_graph_inputs_do_not_wait_for_queued_work():
+    """Preparing one frame-group pack's vision inputs must not wait for the
+    previous pack's replay still queued on the stream."""
+    vision, hidden = _qwen3_vl_vision_stub()
+    grid = torch.tensor([[4, 16, 20]])
+    inputs = [
+        torch.zeros(4 * 16 * 20, hidden, device="cuda", dtype=torch.bfloat16)
+        for _ in range(2)
+    ]
+    vision.forward_with_cuda_graph(inputs[0], grid)
+    torch.cuda.synchronize()
+
+    torch.cuda._sleep(2_000_000_000)
+    queued = torch.cuda.Event()
+    queued.record()
+    vision.forward_with_cuda_graph(inputs[1], grid)
+    assert not queued.query()
+    torch.cuda.synchronize()
 
 
 if __name__ == "__main__":
