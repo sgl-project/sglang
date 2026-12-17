@@ -79,11 +79,11 @@
 //   curl               cURL template (uses {{MODEL_NAME}} + placeholders), or
 //                      `(selection, cell) => template` when the request payload
 //                      depends on a custom match/overlay dimension
-//   benchmarkCommands  optional — powers the "⚡ Reproduce" modal (speed +
+//   benchmarkCommands  optional — powers the "Reproduce" modal (speed +
 //                      per-eval accuracy templates)
 //   defaultAccuracy    optional — per-variant accuracy merged under cell.accuracy
 //   accuracyLabels     [key, label, unit][] — the eval set shown in the
-//                      benchmark card + "⚡ Reproduce". NO engine default:
+//                      benchmark card + "Reproduce". NO engine default:
 //                      required whenever benchmarks carry accuracy data
 //   latencyPercentile  optional, TEMPORARY — "Mean" | "P50" (default "P50"); the
 //                      percentile the TTFT/TPOT values are, shown as "TTFT (<pct>)".
@@ -204,36 +204,37 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       padding: "8px 12px",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       borderRadius: "4px",
-      display: "flex", flexDirection: "column", gap: "6px",
+      display: "flex", flexDirection: "column", gap: "8px",
       background: isDark ? "#242424" : "#fff",
     },
     title: { fontSize: "12px", fontWeight: "600", minWidth: "108px", flexShrink: 0, color: isDark ? "#ededed" : "#171717" },
-    vendorRow: { display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: "6px 10px" },
+    vendorRow: { display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px 10px" },
     vendorRowSeparated: {
-      display: "flex", flexWrap: "wrap", alignItems: "baseline", gap: "6px 10px",
-      paddingTop: "6px",
+      display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: "6px 10px",
+      paddingTop: "8px",
       borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
     },
     selectorRow: { display: "flex", alignItems: "flex-start", gap: "6px 10px", flexWrap: "wrap" },
     selectorRowSeparated: {
       display: "flex", alignItems: "flex-start", gap: "6px 10px", flexWrap: "wrap",
-      paddingTop: "7px",
+      paddingTop: "8px",
       borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
     },
     selectorRowLabel: {
-      fontSize: "11.5px", fontWeight: 600,
-      minWidth: "108px", flexShrink: 0,
-      paddingTop: "6px",
+      display: "flex", alignItems: "center",
+      fontSize: "11.5px", fontWeight: 600, lineHeight: "16px",
+      width: "108px", minHeight: "28px", flexShrink: 0,
+      textWrap: "balance",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
     fixedChoicePill: {
-      display: "inline-flex", flexWrap: "wrap", alignItems: "baseline", gap: "4px 6px",
-      maxWidth: "100%", boxSizing: "border-box",
+      display: "inline-flex", flexWrap: "wrap", alignItems: "center", gap: "4px 6px",
+      maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
       padding: "5px 10px", borderRadius: "6px",
       border: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       background: isDark ? "#181818" : "#f5f5f5",
       color: isDark ? "#ededed" : "#171717",
-      fontSize: "12px", fontWeight: 500, lineHeight: "1.25",
+      fontSize: "12px", fontWeight: 500, lineHeight: "16px",
     },
     fixedChoiceDot: {
       width: "6px", height: "6px", borderRadius: "50%",
@@ -243,22 +244,60 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     // Fixed width so every row's chips start at the same x regardless of the
     // group name ("BLACKWELL" is the widest).
     vendorLabel: {
-      fontSize: "10px", fontWeight: "600",
+      display: "flex", alignItems: "center",
+      fontSize: "10px", fontWeight: "600", lineHeight: "16px",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
-      width: "108px", flexShrink: 0, textTransform: "uppercase", letterSpacing: "0.05em",
+      width: "108px", minHeight: "28px", flexShrink: 0,
+      textTransform: "uppercase", letterSpacing: "0.05em",
     },
     hwItemsRow: {
       display: "flex", flexWrap: "wrap", gap: "6px", flex: "1 1 220px", minWidth: 0,
     },
     hwChoiceBase: {
       padding: "5px 10px",
-      maxWidth: "100%", boxSizing: "border-box",
+      maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
       borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px", cursor: "pointer",
       display: "inline-flex", flexDirection: "row", flexWrap: "wrap",
-      alignItems: "baseline", justifyContent: "flex-start", gap: "2px 6px",
-      fontWeight: "500", fontSize: "12px", lineHeight: "1.25",
+      alignItems: "center", justifyContent: "flex-start", gap: "2px 6px",
+      fontWeight: "500", fontSize: "12px", lineHeight: "16px",
       userSelect: "none", textAlign: "left",
+    },
+    multiChipBase: {
+      padding: "5px 10px",
+      maxWidth: "100%", minHeight: "28px", boxSizing: "border-box",
+      borderWidth: "1px", borderStyle: "solid",
+      borderRadius: "6px", cursor: "pointer",
+      display: "inline-flex", flexDirection: "row", flexWrap: "wrap",
+      alignItems: "center", justifyContent: "flex-start", gap: "2px 5px",
+      fontWeight: "500", fontSize: "12px", lineHeight: "16px",
+      userSelect: "none", textAlign: "left",
+    },
+    inlineTextInput: {
+      width: "100%", maxWidth: "420px", height: "31px",
+      padding: "4px 10px", boxSizing: "border-box",
+      borderRadius: "6px", fontSize: "12.5px", lineHeight: "1.4",
+      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      background: isDark ? "#181818" : "#fff",
+      color: isDark ? "#ededed" : "#171717",
+      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+    },
+    rowCaption: {
+      flexBasis: "100%", margin: "2px 0 0",
+      fontSize: "12px", lineHeight: "1.5",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+    cardNote: {
+      display: "flex", alignItems: "flex-start", gap: "7px",
+      paddingTop: "7px",
+      borderTop: `1px solid ${isDark ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.06)"}`,
+      fontSize: "12px", lineHeight: "1.5",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+    },
+    commandFormatLabel: {
+      fontSize: "11px", fontWeight: 600, letterSpacing: "0.02em",
+      color: isDark ? "#a1a1a1" : "#6b6b6b",
+      padding: "2px 2px",
     },
     stackedChoiceBase: {
       padding: "6px 10px",
@@ -303,21 +342,24 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     },
     ratingGroup: {
       display: "inline-grid",
-      gridTemplateColumns: "minmax(48px, 1fr) 1px minmax(48px, 1fr)",
-      alignItems: "stretch",
-      borderRadius: "6px",
+      gridTemplateColumns: "minmax(50px, 1fr) 1px minmax(50px, 1fr)",
+      alignItems: "center",
+      borderRadius: "9999px",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
       background: isDark ? "#181818" : "#fff",
     },
     ratingDivider: {
-      width: "1px", alignSelf: "stretch",
+      width: "1px",
+      height: "14px",
+      alignSelf: "center",
       background: isDark ? "#3f3f3f" : "#d4d4d4",
     },
     ratingButton: (vote, active, busy) => ({
-      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px",
-      padding: "3px 7px",
+      display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px",
+      height: "26px",
+      padding: "0 10px",
       border: "none",
-      borderRadius: vote === "up" ? "5px 0 0 5px" : "0 5px 5px 0",
+      borderRadius: vote === "up" ? "9999px 0 0 9999px" : "0 9999px 9999px 0",
       ...(active
         ? {
             background: vote === "up"
@@ -328,9 +370,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               : (isDark ? "#fdba74" : "#9a3412"),
           }
         : {}),
-      fontSize: "11px", fontWeight: active ? 600 : 500,
+      fontSize: "12px", fontWeight: active ? 600 : 500,
       fontVariantNumeric: "tabular-nums",
-      lineHeight: "1.4",
+      lineHeight: "1",
       cursor: busy ? "not-allowed" : "pointer",
       opacity: busy ? 0.6 : 1,
     }),
@@ -724,6 +766,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   }));
   const overlayDimSpecs = config.overlayDims || [];
   const commandBuilder = config.commandBuilder || null;
+  const isDynamic = typeof config.resolveCommand === "function";
   // DIMENSIONS is ordered by priority — higher-index dims adapt to lower-index
   // picks, never the reverse. Drives the grey-out/snap logic below.
   const DIMENSIONS = ["hw", ...matchDimSpecs.map((d) => d.id)];
@@ -795,6 +838,106 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     return out;
   };
   // ==== end MIRROR ====
+  const resolveDimOptions = (spec, sel) => {
+    if (!spec) return [];
+    const raw = typeof spec.options === "function" ? spec.options(sel) : (spec.options || []);
+    return raw.filter((o) => optionVisible(o, sel));
+  };
+  const dynamicDimVisible = (spec, sel) => {
+    if (typeof spec.showWhen === "function" && !spec.showWhen(sel)) return false;
+    if (spec.kind === "text") return true;
+    return resolveDimOptions(spec, sel).length > 0;
+  };
+  const initialDynamicSelection = () => {
+    const sel = { ...(config.defaultSelection || {}) };
+    if (sel.hw === undefined && (config.supportedHardware || []).length) {
+      sel.hw = config.supportedHardware[0];
+    }
+    for (const spec of matchDimSpecs) {
+      if (sel[spec.id] !== undefined) continue;
+      if (spec.kind === "text") {
+        sel[spec.id] = spec.default ?? "";
+      } else if (spec.kind === "multi") {
+        const opts = resolveDimOptions(spec, sel);
+        sel[spec.id] = opts.filter((o) => o.default || o.required).map((o) => o.id);
+      } else {
+        const opts = resolveDimOptions(spec, sel);
+        const def = opts.find((o) => o.default && !optionDisabled(o, sel))
+          || opts.find((o) => !optionDisabled(o, sel))
+          || opts[0];
+        sel[spec.id] = spec.default ?? (def && def.id) ?? "";
+      }
+    }
+    return typeof config.normalizeSelection === "function"
+      ? config.normalizeSelection(sel, null, null, sel)
+      : sel;
+  };
+  const normalizeDynamicSelection = (prev, dimId = null, nextValue = null) => {
+    let next = dimId ? { ...prev, [dimId]: nextValue } : { ...prev };
+    if ((config.supportedHardware || []).length && !config.supportedHardware.includes(next.hw)) {
+      next.hw = config.defaultSelection?.hw || config.supportedHardware[0];
+    }
+    if (typeof config.normalizeSelection === "function") {
+      next = config.normalizeSelection(next, dimId, nextValue, prev);
+    }
+    const hwMeta = config.hardware || [];
+    if (hwMeta.length) {
+      const hwDisabled = (id) => {
+        const entry = hwMeta.find((h) => h.id === id);
+        return entry ? optionDisabled(entry, next) : false;
+      };
+      if (hwDisabled(next.hw)) {
+        const enabledHw = (config.supportedHardware || []).find((id) => !hwDisabled(id));
+        if (enabledHw) next = { ...next, hw: enabledHw };
+      }
+    }
+    for (const spec of matchDimSpecs) {
+      if (spec.kind === "text") {
+        if (typeof next[spec.id] !== "string") next[spec.id] = String(spec.default ?? "");
+        continue;
+      }
+      const opts = resolveDimOptions(spec, next);
+      if (!opts.length) continue;
+      if (spec.kind === "multi") {
+        const cur = Array.isArray(next[spec.id]) ? next[spec.id] : [];
+        const allowed = new Set(opts.map((o) => o.id));
+        const kept = cur.filter((id) => {
+          if (!allowed.has(id)) return false;
+          const opt = opts.find((o) => o.id === id);
+          return opt && (opt.required || !optionDisabled(opt, next));
+        });
+        for (const opt of opts) {
+          if (opt.required && !kept.includes(opt.id)) kept.unshift(opt.id);
+        }
+        next = { ...next, [spec.id]: kept };
+      } else {
+        const currentOpt = opts.find((o) => o.id === next[spec.id]);
+        if (!currentOpt || optionDisabled(currentOpt, next)) {
+          const fallback = opts.find((o) => o.default && !optionDisabled(o, next))
+            || opts.find((o) => !optionDisabled(o, next));
+          if (fallback) next = { ...next, [spec.id]: fallback.id };
+        }
+      }
+    }
+    return next;
+  };
+  const isCommentOnlyCommand = (text) => {
+    const trimmed = String(text || "").trim();
+    if (!trimmed) return false;
+    return trimmed.split("\n").every((line) => !line.trim() || line.trim().startsWith("#"));
+  };
+  const extractCommandFlags = (text) => {
+    const flags = [];
+    for (const raw of String(text || "").split("\n")) {
+      const line = raw.trim().replace(/\s*\\$/, "").trim();
+      if (!line || line.startsWith("#")) continue;
+      const matches = line.matchAll(/(--[a-z0-9-]+)(?:(?:=|\s+)([^\s\\]+))?/gi);
+      for (const m of matches) {
+        flags.push(m[2] && !m[2].startsWith("--") ? `${m[1]} ${m[2]}` : m[1]);
+      }
+    }
+    return flags;
+  };
   // Recipe-rating key for a selection: every dim that shapes the command, i.e.
   // the match dims plus the overlay dims whose pick applies (an overlay such
   // as speculative decoding changes the command, so its on and off states are
@@ -805,13 +948,25 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   // recipes from zero. docs/scripts/export_rating_ids.mjs lists every
   // reachable key.
   const ratingKey = (sel) => {
+    if (isDynamic) {
+      const parts = [];
+      if (config.pickerId) parts.push(`picker=${config.pickerId}`);
+      if ((config.supportedHardware || []).length) parts.push(`hw=${sel.hw}`);
+      for (const spec of matchDimSpecs) {
+        if (spec.kind === "text" || !dynamicDimVisible(spec, sel)) continue;
+        const rawVal = typeof spec.getValue === "function" ? spec.getValue(sel) : sel[spec.id];
+        const val = Array.isArray(rawVal) ? [...rawVal].sort().join(",") : String(rawVal ?? "");
+        parts.push(`${spec.id}=${val}`);
+      }
+      return parts.join("&");
+    }
     const applied = overlayDimSpecs.filter((spec) => {
       if (!rowVisible(spec, sel)) return false;
       const opt = (spec.options || []).find((o) => o.id === sel[spec.id]);
       return !!opt && !optionDisabled(opt, sel);
     });
-    return [...DIMENSIONS, ...applied.map((d) => d.id)]
-      .map((d) => `${d}=${sel[d]}`)
+    const prefix = config.pickerId ? [`picker=${config.pickerId}`] : [];
+    return [...prefix, ...DIMENSIONS.map((d) => `${d}=${sel[d]}`), ...applied.map((d) => `${d.id}=${sel[d.id]}`)]
       .join("&");
   };
   // `soft` marks an option that is plausible but outside the verified matrix:
@@ -820,6 +975,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const optionSoft = (opt, sel) =>
     typeof opt.soft === "function" ? opt.soft(sel) : !!opt.soft;
   const findCell = (cells, sel) => {
+    if (isDynamic) return { dynamic: true, flags: [], env: [] };
     const cell = cells.find((c) => DIMENSIONS.every((d) => c.match[d] === sel[d]));
     return cell && typeof config.resolveRecipe === "function"
       ? config.resolveRecipe(cell, sel) : cell;
@@ -947,6 +1103,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   // no variant dim at all — there `sel.variant` is undefined, so the two leading
   // keys can never hit.
   const resolveModelName = (sel) => {
+    if (!config.modelNames) return "";
     const keys = [
       `${sel.hw}|${sel.variant}|${sel.quant}`,
       `${sel.variant}|${sel.quant}`,
@@ -993,6 +1150,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
   // python mode → bare `sglang serve`; docker mode → wrapped in `docker run`.
   const renderCommand = (cell, sel, envValues, mode = "python") => {
+    if (isDynamic) return String(config.resolveCommand(sel) ?? "");
     if (!cell) return "# No command available for the current selection.";
     const modelName = resolveModelName(sel);
     if (cell.pd && cell.commands) return interpolate(cell.commands[mode] || cell.commands.python, envValues, modelName);
@@ -1203,7 +1361,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   // Accuracy labels: [field-key, display-label, unit]. Declared per model via
   // `config.accuracyLabels` — the engine ships NO default eval set. A config
   // without it renders no accuracy rows (and no Accuracy section in the
-  // "⚡ Reproduce" modal). Keys must match the `accuracy` fields in the
+  // "Reproduce" modal). Keys must match the `accuracy` fields in the
   // benchmarks file + `benchmarkCommands.accuracy`.
   const ACCURACY_LABELS = config.accuracyLabels || [];
 
@@ -1216,8 +1374,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       ["tpot_ms",                `TPOT (${pct})`,      "ms"],
       // throughput per gpu = total(input+output)/elapsed/GPU;
       // stored directly in the benchmarks file (= output tok/s/GPU × (isl+osl)/osl).
-      ["tokens_per_sec_per_gpu", "throughput per gpu", "tok/s"],
-      ["interactivity",          "interactivity",   "tokens/s/user",
+      ["tokens_per_sec_per_gpu", "Throughput per GPU", "tok/s"],
+      ["interactivity",          "Interactivity",   "tokens/s/user",
         (m) => (m.tpot_ms != null && m.tpot_ms !== 0)
           ? Math.round((1000 / m.tpot_ms) * 10) / 10
           : null],
@@ -1376,8 +1534,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       return { title: "Speed", sharedText, colHeaders, rows,
                colCount: measurements.length,
                legend: [
-                 `throughput per gpu = (input+output tokens)/elapsed/GPU`,
-                 `interactivity = 1000/TPOT(ms) (tokens/s/user)`,
+                 `Throughput per GPU = (input + output tokens) / elapsed / GPU`,
+                 `Interactivity = 1000 / TPOT (ms) (tokens/s/user)`,
                ] };
     };
 
@@ -1410,7 +1568,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           <div style={s.benchHeaderRight} className="sg-bench-right">
             {!isEmpty && entry && entry.sglang_version && (
               <div style={s.benchVersion} className="sg-bench-ver">
-                <span>measured on sglang</span>
+                <span>Measured on SGLang</span>
                 <code>{entry.sglang_version}</code>
               </div>
             )}
@@ -1431,7 +1589,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             {accuracyTable && renderBenchTable(accuracyTable)}
             {speedTable && renderBenchTable(speedTable)}
             {entry && entry.notes && (
-              <div style={s.benchNotes}>{entry.notes}</div>
+              <div style={s.benchNotes}>{renderWarn(entry.notes)}</div>
             )}
           </>
         )}
@@ -1439,7 +1597,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     );
   };
 
-  // Build "⚡ Reproduce" modal data (raw templates + fill metadata). The {{...}}
+  // Build "Reproduce" modal data (raw templates + fill metadata). The {{...}}
   // interpolation happens in the modal where `env` is in scope. Returns null
   // when nothing is renderable (caller hides the button).
   const buildBenchCommands = (entry, sel) => {
@@ -1490,7 +1648,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   };
 
   const buildHardwareGroups = () => {
-    const supported = new Set(config.supportedHardware);
+    const supported = new Set(config.supportedHardware || []);
     // Effective catalog = shared common GPUs + the model's own `config.hardware`
     // (model-specific / desktop / future GPUs the shared catalog doesn't carry).
     // A model-specific GPU is therefore pure config data — no engine-catalog edit.
@@ -1498,8 +1656,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     for (const [vendor, list] of Object.entries(HARDWARE_CATALOG)) catalog[vendor] = [...list];
     for (const hw of (config.hardware || [])) {
       const vendor = hw.vendor || "nvidia";
+      for (const [otherVendor, otherList] of Object.entries(catalog)) {
+        if (otherVendor === vendor) continue;
+        const idx = otherList.findIndex((x) => x.id === hw.id);
+        if (idx >= 0) otherList.splice(idx, 1);
+      }
       const list = catalog[vendor] || (catalog[vendor] = []);
-      const entry = { id: hw.id, label: hw.label, vram: hw.vram };
+      const entry = { id: hw.id, label: hw.label, vram: hw.vram, description: hw.description, disabled: hw.disabled, disableReason: hw.disableReason };
       const i = list.findIndex((x) => x.id === hw.id);
       if (i >= 0) list[i] = entry; else list.push(entry); // config overrides by id
     }
@@ -1514,7 +1677,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           .filter((id) => supported.has(id) && byId.has(id))
           .map((id) => {
             const hw = byId.get(id);
-            return { id: hw.id, label: hw.label, subtitle: hw.vram };
+            return { id: hw.id, label: hw.label, subtitle: hw.vram, description: hw.description, disabled: hw.disabled, disableReason: hw.disableReason };
           });
         if (items.length) groups.push({ label: g.label, items });
       }
@@ -1523,7 +1686,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const groups = [];
     for (const [vendor, list] of Object.entries(catalog)) {
       const items = list.filter((hw) => supported.has(hw.id))
-        .map((hw) => ({ id: hw.id, label: hw.label, subtitle: hw.vram }));
+        .map((hw) => ({ id: hw.id, label: hw.label, subtitle: hw.vram, description: hw.description, disabled: hw.disabled, disableReason: hw.disableReason }));
       if (items.length) groups.push({ label: vendor.toUpperCase(), items });
     }
     if (config.groupHardware === false) {
@@ -1536,6 +1699,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   // verified cell first). Overlay dims seed from their own `default`, or the
   // first option, since no cell carries them.
   const initialSelectionFromCells = () => {
+    if (isDynamic) return initialDynamicSelection();
     const first = (config.cells || [])[0];
     const sel = Object.fromEntries(
       DIMENSIONS.map((d) => [d, first ? first.match[d] : ""]),
@@ -1645,8 +1809,15 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const [sel, setSel] = useState(() => initialSelectionFromCells());
   const [selectionHydrated, setSelectionHydrated] = useState(false);
   const INTERNAL_HASH_STATE_KEY = "__sglangDeployInternalHash";
-  const DEPLOYMENT_COMPONENT_ID = "deployment-configurator";
+  const DEPLOYMENT_COMPONENT_ID = config.pickerId
+    ? `deployment-configurator-${config.pickerId}`
+    : "deployment-configurator";
+  const syncHash = config.syncHash !== false;
   useEffect(() => {
+    if (!syncHash) {
+      setSelectionHydrated(true);
+      return;
+    }
     const hydrate = () => {
       const raw = window.location.hash.replace(/^#/, "");
       if (!raw) return;
@@ -1655,7 +1826,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const parsed = { ...initial };
       let touched = false;
       params.forEach((value, key) => {
-        if (key in parsed) { parsed[key] = value; touched = true; }
+        if (!(key in parsed)) return;
+        const spec = matchDimSpecs.find((d) => d.id === key);
+        if (spec && spec.kind === "text") return;
+        parsed[key] = spec && spec.kind === "multi"
+          ? value.split(",").filter(Boolean)
+          : value;
+        touched = true;
       });
       if (!touched) return;
       // Cell configs snap to a real recipe; builders normalize their semantic
@@ -1663,7 +1840,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       setSel(
         commandBuilder
           ? normalizeBuilderSelection(parsed)
-          : validateSelection(config.cells, parsed),
+          : isDynamic
+            ? normalizeDynamicSelection(parsed)
+            : validateSelection(config.cells, parsed),
       );
       const historyState = window.history.state;
       const isInternalHash =
@@ -1687,7 +1866,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         }
         return commandBuilder
           ? reseatHiddenPicks(normalizeBuilderSelection(merged))
-          : reseatHiddenPicks(validateSelection(config.cells, merged));
+          : isDynamic
+            ? normalizeDynamicSelection(merged)
+            : reseatHiddenPicks(validateSelection(config.cells, merged));
       });
     };
     hydrate();
@@ -1702,8 +1883,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   // history.replaceState does NOT fire hashchange — dispatch a custom event so
   // the Playground hears chip-click selection changes.
   useEffect(() => {
-    if (!selectionHydrated) return;
-    const target = "#" + new URLSearchParams(sel).toString();
+    if (!selectionHydrated || !syncHash) return;
+    const hashParams = new URLSearchParams();
+    for (const [key, val] of Object.entries(sel)) {
+      const spec = matchDimSpecs.find((d) => d.id === key);
+      if (spec && spec.kind === "text") continue;
+      hashParams.set(key, Array.isArray(val) ? val.join(",") : String(val ?? ""));
+    }
+    const target = "#" + hashParams.toString();
     if (window.location.hash !== target) {
       const historyState =
         window.history.state && typeof window.history.state === "object"
@@ -1716,7 +1903,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       );
     }
     window.dispatchEvent(new CustomEvent("sglang-deploy-sel", { detail: sel }));
-  }, [sel, selectionHydrated]);
+  }, [sel, selectionHydrated, syncHash]);
 
   const [modal, setModal] = useState(null); // 'curl' | 'env' | 'bench' | null
   const modalBoxRef = useRef(null);
@@ -1778,7 +1965,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const [copied, setCopied] = useState(false);
   const [curlCopied, setCurlCopied] = useState(false);
   const [envDraft, setEnvDraft] = useState(env);
-  // "⚡ Reproduce" modal: chip-selected concurrency / eval / last-copied block.
+  // "Reproduce" modal: chip-selected concurrency / eval / last-copied block.
   // null falls back to the first option in the render.
   const [benchConc, setBenchConc] = useState(null);
   const [benchAcc, setBenchAcc] = useState(null);
@@ -1786,7 +1973,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const configuredRunModes = typeof config.runModes === "function"
     ? config.runModes(sel)
     : config.runModes;
-  const runModes = configuredRunModes || ["python", "docker"];
+  const runModes = configuredRunModes || (isDynamic ? ["python"] : ["python", "docker"]);
   const [runMode, setRunMode] = useState(runModes[0]); // "python" | "docker"
   const [builderScope, setBuilderScope] = useState("base");
   const [builderAdvanced, setBuilderAdvanced] = useState(false);
@@ -1916,8 +2103,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       ratingPendingGetRef.current = {};
     };
   }, []);
+  const dynamicCommentOnly = isDynamic && isCommentOnlyCommand(renderCommand(cell, sel, env, activeRunMode));
   const recipeId =
-    ratingsEnabled && ratingPath && cell && !cell.redirect
+    ratingsEnabled && ratingPath && cell && !cell.redirect && !dynamicCommentOnly
       ? `${ratingPath}|${ratingKey(sel)}`
       : null;
   // Fingerprint of the command the reader saw, stored with each vote so votes
@@ -2086,17 +2274,17 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
     if (name === "up") {
       return (
-        <svg {...svgProps} style={{ display: "block", flexShrink: 0, transform: "translateY(-0.5px)" }}>
-          <path d="M7 10v12" />
-          <path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
+        <svg {...svgProps} viewBox="0 0 18 18" strokeWidth="1.5">
+          <path d="M5.25 7.494C5.25 7.014 5.423 6.55 5.736 6.187L10 1.25C10.854 1.677 11.25 2.678 10.92 3.574L9.75 6.75H14.152C15.465 6.75 16.421 7.993 16.085 9.262L14.894 13.762C14.662 14.639 13.868 15.25 12.961 15.25H7.25C6.145 15.25 5.25 14.355 5.25 13.25" />
+          <path d="M4.25 6.75H2.75C2.19772 6.75 1.75 7.19772 1.75 7.75V14.25C1.75 14.8023 2.19772 15.25 2.75 15.25H4.25C4.80228 15.25 5.25 14.8023 5.25 14.25V7.75C5.25 7.19772 4.80228 6.75 4.25 6.75Z" />
         </svg>
       );
     }
     if (name === "down") {
       return (
-        <svg {...svgProps} style={{ display: "block", flexShrink: 0, transform: "translateY(0.5px)" }}>
-          <path d="M17 14V2" />
-          <path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z" />
+        <svg {...svgProps} viewBox="0 0 18 18" strokeWidth="1.5">
+          <path d="M5.25 10.506C5.25 10.986 5.423 11.45 5.736 11.813L10 16.75C10.854 16.323 11.25 15.322 10.92 14.426L9.75 11.25H14.152C15.465 11.25 16.421 10.007 16.085 8.738L14.894 4.238C14.662 3.361 13.868 2.75 12.961 2.75H7.25C6.145 2.75 5.25 3.645 5.25 4.75" />
+          <path d="M4.25 2.75H2.75C2.19772 2.75 1.75 3.19772 1.75 3.75V10.25C1.75 10.8023 2.19772 11.25 2.75 11.25H4.25C4.80228 11.25 5.25 10.8023 5.25 10.25V3.75C5.25 3.19772 4.80228 2.75 4.25 2.75Z" />
         </svg>
       );
     }
@@ -2314,7 +2502,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   // the Spec Decode overlay as well as the cell. SGLang resets
   // --max-running-requests to 48 when spec is on and it's unset; verified for both
   // EAGLE/MTP and DSPARK (server_args reports max_running_requests=48 either way).
-  const effFlags = cell ? overlayCompose(cell.flags, sel) : [];
+  const isCommentOnlyCmd = isDynamic && isCommentOnlyCommand(command);
+  const effFlags = isCommentOnlyCmd
+    ? []
+    : isDynamic
+      ? extractCommandFlags(command)
+      : (cell ? overlayCompose(cell.flags, sel) : []);
   const specAlgoFlag = effFlags.find(
     (f) => f.split(/[\s=]/)[0] === "--speculative-algorithm");
   const specMrrFlag = effFlags.find(
@@ -2332,7 +2525,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   // applies to DSpark and friends, and a DSpark user reading "(MTP)" would be
   // misled. The cookbook calls the EAGLE-based path MTP, so keep that mapping.
   const SPEC_ALGO_LABEL = {
-    EAGLE: "MTP", EAGLE3: "MTP", FROZEN_KV_MTP: "MTP",
+    EAGLE: "MTP", EAGLE3: "MTP", FROZEN_KV_MTP: "MTP", NEXTN: "MTP",
     DSPARK: "DSpark", DFLASH: "DFlash", NGRAM: "N-gram",
     STANDALONE: "standalone draft",
   };
@@ -2341,38 +2534,57 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const v = specAlgoFlag.split(/[\s=]/).filter(Boolean)[1] || "";
     return SPEC_ALGO_LABEL[v.toUpperCase()] || v || "MTP";
   })();
-  // cell.warn may embed [label](#anchor) links — rendered as scrollIntoView
-  // buttons, not hrefs, so the hash (which carries the selection) isn't overwritten.
+  // cell.warn may embed [label](#anchor), [label](https://...), and `code` spans.
+  // Anchor links render as scrollIntoView buttons so the selection hash is preserved.
   const renderWarn = (text) => {
     const out = [];
-    const re = /\[([^\]]+)\]\(#([^)]+)\)/g;
+    const re = /\[([^\]]+)\]\((#[^)]+|https:\/\/[^)]+)\)|`([^`]+)`/g;
+    const linkStyle = {
+      color: isDark ? "#FDBA74" : "#C2410C",
+      fontWeight: 600,
+      textDecoration: "underline",
+      textUnderlineOffset: "2px",
+    };
     let last = 0;
     for (let m; (m = re.exec(text)); last = m.index + m[0].length) {
       if (m.index > last) out.push(text.slice(last, m.index));
-      const anchor = m[2];
-      out.push(
-        <button
-          key={m.index}
-          type="button"
-          onClick={() => {
-            const el = document.getElementById(anchor);
-            if (el) el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
-          }}
-          style={{
-            background: "transparent",
-            border: "none",
-            padding: 0,
-            color: isDark ? "#FDBA74" : "#C2410C",
-            cursor: "pointer",
-            font: "inherit",
-            fontWeight: 600,
-            textDecoration: "underline",
-            textUnderlineOffset: "2px",
-          }}
-        >
-          {m[1]}
-        </button>
-      );
+      if (m[3] !== undefined) {
+        out.push(<code key={m.index}>{m[3]}</code>);
+      } else if (m[2].startsWith("#")) {
+        const anchor = m[2].slice(1);
+        out.push(
+          <button
+            key={m.index}
+            type="button"
+            onClick={() => {
+              const el = document.getElementById(anchor);
+              if (el) el.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+            }}
+            style={{
+              font: "inherit",
+              ...linkStyle,
+              background: "transparent",
+              border: "none",
+              padding: 0,
+              cursor: "pointer",
+            }}
+          >
+            {m[1]}
+          </button>
+        );
+      } else {
+        out.push(
+          <a
+            key={m.index}
+            href={m[2]}
+            target="_blank"
+            rel="noopener noreferrer"
+            style={linkStyle}
+          >
+            {m[1]}
+          </a>
+        );
+      }
     }
     if (last < text.length) out.push(text.slice(last));
     return out;
@@ -2389,12 +2601,22 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   // unless it says otherwise; only match dims get the grey-out scan.
   const isOverlayDim = (dim) => overlayDimSpecs.some((d) => d.id === dim);
   const findOption = (dim, value) => {
+    if (dim === "hw") {
+      for (const g of hwGroups) {
+        const hit = g.items.find((o) => o.id === value);
+        if (hit) return hit;
+      }
+      return null;
+    }
     const spec = [...matchDimSpecs, ...overlayDimSpecs].find((d) => d.id === dim);
-    return spec && (spec.options || []).find((o) => o.id === value);
+    if (!spec) return null;
+    const opts = isDynamic ? resolveDimOptions(spec, sel) : (spec.options || []);
+    return opts.find((o) => o.id === value);
   };
   const isEnabled = (dim, value) => {
     const opt = findOption(dim, value);
     if (opt && optionDisabled(opt, sel)) return false;
+    if (isDynamic) return true;
     if (commandBuilder && dim === "hw") return true;
     return isOverlayDim(dim) || isOptionAvailable(config.cells || [], sel, dim, value);
   };
@@ -2421,14 +2643,38 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const siblingIds = [];
     const seen = new Set([recipeId]);
     const enqueue = (nextSel) => {
-      const c = findCell(config.cells || [], nextSel);
-      if (!c || c.redirect) return;
+      if (isDynamic) {
+        if (isCommentOnlyCommand(config.resolveCommand(nextSel))) return;
+      } else {
+        const c = findCell(config.cells || [], nextSel);
+        if (!c || c.redirect) return;
+      }
       const id = `${ratingPath}|${ratingKey(nextSel)}`;
       if (seen.has(id) || ratings.cache[id] || ratingInflightRef.current.has(id) || ratingPostInFlightRef.current[id]) return;
       seen.add(id);
       siblingIds.push(id);
     };
     for (const spec of [...matchDimSpecs, ...overlayDimSpecs]) {
+      if (isDynamic) {
+        if (spec.kind === "text" || !dynamicDimVisible(spec, sel)) continue;
+        const opts = resolveDimOptions(spec, sel);
+        if (spec.kind === "multi") {
+          const cur = Array.isArray(sel[spec.id]) ? sel[spec.id] : [];
+          for (const opt of opts) {
+            if (opt.required || optionDisabled(opt, sel)) continue;
+            const nextList = cur.includes(opt.id)
+              ? cur.filter((id) => id !== opt.id)
+              : [...cur, opt.id];
+            enqueue(normalizeDynamicSelection(sel, spec.id, nextList));
+          }
+        } else {
+          for (const opt of opts) {
+            if (opt.id === sel[spec.id] || optionDisabled(opt, sel)) continue;
+            enqueue(normalizeDynamicSelection(sel, spec.id, opt.id));
+          }
+        }
+        continue;
+      }
       if (!rowVisible(spec, sel)) continue;
       for (const opt of visibleOptions(spec, sel)) {
         if (opt.id === sel[spec.id] || !isEnabled(spec.id, opt.id)) continue;
@@ -2443,7 +2689,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     for (const g of hwGroups) {
       for (const item of g.items) {
         if (item.id === sel.hw || !isEnabled("hw", item.id)) continue;
-        enqueue(reseatHiddenPicks(snapToValidCell(config.cells || [], sel, "hw", item.id)));
+        enqueue(
+          isDynamic
+            ? normalizeDynamicSelection(sel, "hw", item.id)
+            : reseatHiddenPicks(snapToValidCell(config.cells || [], sel, "hw", item.id)),
+        );
       }
     }
     if (!siblingIds.length) return;
@@ -2530,6 +2780,10 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       });
       return;
     }
+    if (isDynamic) {
+      setSel((prev) => normalizeDynamicSelection(prev, dim, value));
+      return;
+    }
     setSel((prev) =>
       reseatHiddenPicks(
         isOverlayDim(dim)
@@ -2537,6 +2791,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           : snapToValidCell(config.cells, prev, dim, value),
       ),
     );
+  };
+  const handleMultiToggle = (dim, itemId) => {
+    setSel((prev) => {
+      const cur = Array.isArray(prev[dim]) ? prev[dim] : [];
+      const nextList = cur.includes(itemId)
+        ? cur.filter((id) => id !== itemId)
+        : [...cur, itemId];
+      return normalizeDynamicSelection(prev, dim, nextList);
+    });
+  };
+  const handleTextChange = (dim, value) => {
+    setSel((prev) => ({ ...prev, [dim]: value }));
   };
 
   const commitBuilderNumber = (event, currentValue, bounds, commit) => {
@@ -2769,10 +3035,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const renderButton = (item, dim, selectedId, stacked = false) => {
     const checked = selectedId === item.id;
     const disabled = !isEnabled(dim, item.id);
+    const rawReason = item.disableReason ?? item.disabledReason;
     const disableReason = disabled
-      ? (typeof item.disableReason === "function"
-          ? item.disableReason(sel)
-          : item.disableReason) || "Not supported for current selection"
+      ? (typeof rawReason === "function"
+          ? rawReason(sel)
+          : rawReason) || "Not supported for the current selection"
       : "";
     const baseStyle = stacked ? s.stackedChoiceBase : s.hwChoiceBase;
     return (
@@ -2786,13 +3053,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         style={{
           ...baseStyle,
           ...(checked ? s.checked : {}),
-          ...(disabled ? s.disabled : {}),
+          ...(disabled ? (checked ? { cursor: "default" } : s.disabled) : {}),
         }}
-        title={disableReason}
+        title={disabled && !checked ? disableReason : ""}
         onClick={(e) => {
           if (disabled) {
             e.preventDefault();
-            flashBlockedNote(dim, disableReason);
+            if (!checked) flashBlockedNote(dim, disableReason);
             return;
           }
           handleSelect(dim, item.id);
@@ -2830,10 +3097,74 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     );
   };
 
-  const visibleSelectorDims = [
-    ...matchDimSpecs.filter((d) => rowVisible(d, sel)),
-    ...overlayDimSpecs.filter((d) => rowVisible(d, sel)),
-  ];
+  const renderMultiChip = (item, dim, selectedIds) => {
+    if (item.required) {
+      return (
+        <span
+          key={item.id}
+          style={s.fixedChoicePill}
+          data-fixed="true"
+          title="Always enabled"
+        >
+          <span style={s.fixedChoiceDot} aria-hidden="true" />
+          <span>{typeof item.label === "string" ? item.label.replace(/\s*\u00b7\s*/g, ", ") : item.label}</span>
+          {item.subtitle && (
+            <small style={s.hwSubtitle}>{renderAutoParenthetical(item.subtitle)}</small>
+          )}
+        </span>
+      );
+    }
+    const checked = selectedIds.includes(item.id);
+    const disabled = optionDisabled(item, sel);
+    const rawReason = item.disableReason ?? item.disabledReason;
+    const disableReason = disabled
+      ? (typeof rawReason === "function" ? rawReason(sel) : rawReason) || "Not supported for the current selection"
+      : "";
+    return (
+      <button
+        key={item.id}
+        type="button"
+        className="sg-command-visualizer-choice sg-multi-chip"
+        aria-pressed={checked}
+        aria-disabled={disabled}
+        style={{
+          ...s.multiChipBase,
+          ...(checked ? s.checked : {}),
+          ...(disabled ? s.disabled : {}),
+        }}
+        title={disableReason}
+        onClick={(e) => {
+          if (disabled) {
+            e.preventDefault();
+            flashBlockedNote(dim, disableReason);
+            return;
+          }
+          handleMultiToggle(dim, item.id);
+        }}
+      >
+        <span
+          className="sg-multi-chip-icon"
+          aria-hidden="true"
+          style={{ display: "inline-flex", alignItems: "center", opacity: checked ? 1 : 0.65 }}
+        >
+          {renderUiIcon(checked ? "check" : "plus", 12)}
+        </span>
+        <span>{typeof item.label === "string" ? item.label.replace(/\s*\u00b7\s*/g, ", ") : item.label}</span>
+        {item.subtitle && (
+          <small style={{ ...s.hwSubtitle, ...(checked ? { color: "rgba(255,255,255,0.88)" } : {}) }}>
+            {renderAutoParenthetical(item.subtitle)}
+          </small>
+        )}
+      </button>
+    );
+  };
+
+  const visibleSelectorDims = isDynamic
+    ? matchDimSpecs.filter((d) => dynamicDimVisible(d, sel))
+    : [
+        ...matchDimSpecs.filter((d) => rowVisible(d, sel)),
+        ...overlayDimSpecs.filter((d) => rowVisible(d, sel)),
+      ];
 
   if (commandBuilder) {
     const scopeLabel = { base: "Setup", serve: "Server", request: "Request" };
@@ -2952,6 +3283,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const dimDesc = cleanBuilderText(dim.description);
       const optionDesc = cleanBuilderText(currentOption?.description);
       const showOptionDesc = Boolean(optionDesc && optionDesc !== dimDesc);
+      const isCurrentSoft = Boolean(currentOption && optionSoft(currentOption, sel));
+      const softNoteText = isCurrentSoft
+        ? (cleanBuilderText(
+            typeof currentOption.softReason === "function"
+              ? currentOption.softReason(sel)
+              : currentOption.softReason
+          ) || "Not verified yet for this hardware configuration.")
+        : "";
       return (
         <section className="sgd-builder-section sgd-builder-row-section" key={dim.id}>
           <div className="sgd-builder-section-heading">
@@ -3651,54 +3990,114 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     );
   }
 
+  const selectedHwDesc = hwGroups.flatMap((g) => g.items).find((item) => item.id === sel.hw)?.description || "";
+  const dynamicNote = typeof config.note === "function" ? config.note(sel) : config.note;
+  const showVerifyBadge = !isDynamic || typeof config.verificationStatus === "function" || !!config.verifyStatus;
+  const showCurlBtn = !!config.curl;
+  const showEnvBtn = Object.keys(config.placeholders || {}).length > 0;
+  const commentOnlyLines = isCommentOnlyCmd
+    ? command.trim().split("\n").map((line) => line.replace(/^#\s?/, "").trim()).filter(Boolean)
+    : [];
+
   return (
     <div
       id={DEPLOYMENT_COMPONENT_ID}
       style={{ ...s.container, scrollMarginTop: "104px" }}
       className="not-prose sg-command-visualizer"
     >
-      <div style={s.cardColumn} role="radiogroup" aria-label="Hardware Platform">
-        <div style={s.title}>Hardware Platform</div>
-        {hwGroups.map((g, groupIndex) => (
-          <div
-            key={g.label || "hardware"}
-            className="sg-dep-row"
-            style={groupIndex > 0 ? s.vendorRowSeparated : s.vendorRow}
-          >
-            {g.label && (
-              <div className="sg-dep-row-label" style={s.vendorLabel}>
-                {g.label}
+      {hwGroups.length > 0 && (
+        <div style={s.cardColumn} role="radiogroup" aria-label="Hardware Platform">
+          <div style={s.title}>Hardware Platform</div>
+          {hwGroups.map((g, groupIndex) => (
+            <div
+              key={g.label || "hardware"}
+              className="sg-dep-row"
+              style={groupIndex > 0 ? s.vendorRowSeparated : s.vendorRow}
+            >
+              {g.label && (
+                <div className="sg-dep-row-label" style={s.vendorLabel}>
+                  {g.label}
+                </div>
+              )}
+              <div className="sg-hw-choices" style={s.hwItemsRow}>
+                {g.items.map((item) => renderButton(item, "hw", sel.hw))}
+                {selectedHwDesc && g.items.some((item) => item.id === sel.hw) && (
+                  <p style={s.rowCaption}>{selectedHwDesc}</p>
+                )}
               </div>
-            )}
-            <div className="sg-hw-choices" style={s.hwItemsRow}>
-              {g.items.map((item) => renderButton(item, "hw", sel.hw))}
             </div>
-          </div>
-        ))}
-        {blockedNote && blockedNote.dim === "hw" && (
-          <p className="sg-dep-blocked-note" role="status">
-            <span aria-hidden="true">{renderUiIcon("warning")}</span>
-            <span>{blockedNote.reason}</span>
-          </p>
-        )}
-      </div>
+          ))}
+          {blockedNote && blockedNote.dim === "hw" && (
+            <p className="sg-dep-blocked-note" role="status">
+              <span aria-hidden="true">{renderUiIcon("warning")}</span>
+              <span>{blockedNote.reason}</span>
+            </p>
+          )}
+        </div>
+      )}
 
       {visibleSelectorDims.length > 0 && (
         <div style={s.cardColumn}>
           {visibleSelectorDims.map((d, rowIndex) => {
-            const opts = visibleOptions(d, sel);
+            const rowTitle = typeof d.title === "function" ? d.title(sel) : d.title;
+            if (d.kind === "text") {
+              const inputId = `${DEPLOYMENT_COMPONENT_ID}-field-${d.id}`;
+              return (
+                <div key={d.id} className="sg-dep-row" style={rowIndex > 0 ? s.selectorRowSeparated : s.selectorRow}>
+                  <label htmlFor={inputId} className="sg-dep-row-label" style={s.selectorRowLabel}>
+                    {rowTitle}
+                  </label>
+                  <div className="sg-sel-choices" style={s.hwItemsRow}>
+                    <input
+                      id={inputId}
+                      type="text"
+                      className="sg-command-input"
+                      value={String(sel[d.id] ?? "")}
+                      placeholder={d.placeholder || ""}
+                      onChange={(e) => handleTextChange(d.id, e.target.value)}
+                      style={s.inlineTextInput}
+                    />
+                  </div>
+                </div>
+              );
+            }
+            const opts = isDynamic ? resolveDimOptions(d, sel) : visibleOptions(d, sel);
+            const displayVal = typeof d.getValue === "function" ? d.getValue(sel) : sel[d.id];
+            if (d.kind === "multi") {
+              const selectedList = Array.isArray(displayVal) ? displayVal : [];
+              return (
+                <div key={d.id} className="sg-dep-row" style={rowIndex > 0 ? s.selectorRowSeparated : s.selectorRow}>
+                  <div className="sg-dep-row-label" style={s.selectorRowLabel}>{rowTitle}</div>
+                  <div
+                    className="sg-sel-choices"
+                    role="group"
+                    aria-label={rowTitle}
+                    style={s.hwItemsRow}
+                  >
+                    {opts.map((item) => renderMultiChip(item, d.id, selectedList))}
+                    {blockedNote && blockedNote.dim === d.id && (
+                      <p className="sg-dep-blocked-note" role="status" style={{ flexBasis: "100%", margin: "2px 0 0" }}>
+                        <span aria-hidden="true">{renderUiIcon("warning")}</span>
+                        <span>{blockedNote.reason}</span>
+                      </p>
+                    )}
+                  </div>
+                </div>
+              );
+            }
             const isSingle = opts.length === 1;
             const stackRow = opts.some((o) => o.subtitle && (
               String(o.subtitle).length > 14
               || (String(o.label || "").length + String(o.subtitle).length) > 28
             ));
+            const selectedDesc = opts.find((o) => o.id === displayVal)?.description || "";
             return (
               <div key={d.id} className="sg-dep-row" style={rowIndex > 0 ? s.selectorRowSeparated : s.selectorRow}>
-                <div className="sg-dep-row-label" style={s.selectorRowLabel}>{d.title}</div>
+                <div className="sg-dep-row-label" style={s.selectorRowLabel}>{rowTitle}</div>
                 <div
                   className="sg-sel-choices"
                   role={isSingle ? undefined : "radiogroup"}
-                  aria-label={isSingle ? undefined : d.title}
+                  aria-label={isSingle ? undefined : rowTitle}
                   data-stacked={stackRow && !isSingle ? "true" : undefined}
                   style={s.hwItemsRow}
                 >
@@ -3727,8 +4126,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                       )}
                     </span>
                   ) : (
-                    opts.map((item) => renderButton(item, d.id, sel[d.id], stackRow))
+                    opts.map((item) => renderButton(item, d.id, displayVal, stackRow))
                   )}
+                  {selectedDesc && <p style={s.rowCaption}>{selectedDesc}</p>}
                   {blockedNote && blockedNote.dim === d.id && (
                     <p className="sg-dep-blocked-note" role="status" style={{ flexBasis: "100%", margin: "2px 0 0" }}>
                       <span aria-hidden="true">{renderUiIcon("warning")}</span>
@@ -3739,6 +4139,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               </div>
             );
           })}
+          {dynamicNote && (
+            <div role="note" style={s.cardNote}>
+              <span style={{ display: "inline-flex", flexShrink: 0, marginTop: "2px" }} aria-hidden="true">
+                {renderUiIcon("info", 13)}
+              </span>
+              <span>{dynamicNote}</span>
+            </div>
+          )}
         </div>
       )}
 
@@ -3753,43 +4161,58 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 <div>{renderWarn(cell.warn)}</div>
               </div>
             )
+          ) : isCommentOnlyCmd ? (
+            <div style={s.mtpWarn} role="status">
+              <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
+              <div style={{ display: "flex", flexDirection: "column", gap: "2px" }}>
+                {commentOnlyLines.map((line, i) => <div key={i}>{line}</div>)}
+              </div>
+            </div>
           ) : (<>
             <div className="sg-cmd-head" style={s.commandHeader}>
               <div className="sg-cmd-head-left" style={s.headerLeft}>
-                <div
-                  style={s.badge(verifyStatus)}
-                  title={verifyStatus === "in-progress" ? "Final verification in progress" : undefined}
-                >
-                  <span style={s.badgeDot(verifyStatus)} />
-                  <span>{VERIFY_LABEL[verifyStatus]}</span>
-                </div>
-                <div style={s.runModeWrap} role="tablist" aria-label="Output format">
-                  {runModes.map((mode, index) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      className="sg-command-visualizer-tab"
-                      tabIndex={activeRunMode === mode ? 0 : -1}
-                      style={s.runModeChip(activeRunMode === mode, index, runModes.length)}
-                      onClick={() => setRunMode(mode)}
-                      onKeyDown={(e) => {
-                        if (runModes.length < 2) return;
-                        if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
-                        e.preventDefault();
-                        const nextIdx = e.key === "Home" ? 0
-                          : e.key === "End" ? runModes.length - 1
-                          : (index + (e.key === "ArrowRight" ? 1 : -1) + runModes.length) % runModes.length;
-                        setRunMode(runModes[nextIdx]);
-                        const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
-                        if (btns && btns[nextIdx]) btns[nextIdx].focus();
-                      }}
-                      role="tab"
-                      aria-selected={activeRunMode === mode}
-                    >
-                      {mode === "docker" ? "Docker" : "Python"}
-                    </button>
-                  ))}
-                </div>
+                {showVerifyBadge && (
+                  <div
+                    style={s.badge(verifyStatus)}
+                    title={verifyStatus === "in-progress" ? "Final verification in progress" : undefined}
+                  >
+                    <span style={s.badgeDot(verifyStatus)} />
+                    <span>{VERIFY_LABEL[verifyStatus]}</span>
+                  </div>
+                )}
+                {runModes.length > 1 ? (
+                  <div style={s.runModeWrap} role="tablist" aria-label="Output format">
+                    {runModes.map((mode, index) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className="sg-command-visualizer-tab"
+                        tabIndex={activeRunMode === mode ? 0 : -1}
+                        style={s.runModeChip(activeRunMode === mode, index, runModes.length)}
+                        onClick={() => setRunMode(mode)}
+                        onKeyDown={(e) => {
+                          if (runModes.length < 2) return;
+                          if (e.key !== "ArrowLeft" && e.key !== "ArrowRight" && e.key !== "Home" && e.key !== "End") return;
+                          e.preventDefault();
+                          const nextIdx = e.key === "Home" ? 0
+                            : e.key === "End" ? runModes.length - 1
+                            : (index + (e.key === "ArrowRight" ? 1 : -1) + runModes.length) % runModes.length;
+                          setRunMode(runModes[nextIdx]);
+                          const btns = e.currentTarget.parentElement?.querySelectorAll('[role="tab"]');
+                          if (btns && btns[nextIdx]) btns[nextIdx].focus();
+                        }}
+                        role="tab"
+                        aria-selected={activeRunMode === mode}
+                      >
+                        {mode === "docker" ? "Docker" : "Python"}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <span style={s.commandFormatLabel}>
+                    {isDynamic ? "Shell" : (activeRunMode === "docker" ? "Docker" : "Python")}
+                  </span>
+                )}
               </div>
               <div className="sg-cmd-head-actions" style={s.iconRow}>
                 <button
@@ -3802,14 +4225,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 >
                   {renderCopyLabel(copied)}
                 </button>
-                <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={(e) => openModal("curl", e.currentTarget)}>
-                  {renderUiIcon("curl")}
-                  <span>cURL</span>
-                </button>
-                <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={(e) => openModal("env", e.currentTarget)}>
-                  {renderUiIcon("env")}
-                  <span>Env</span>
-                </button>
+                {showCurlBtn && (
+                  <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={(e) => openModal("curl", e.currentTarget)}>
+                    {renderUiIcon("curl")}
+                    <span>cURL</span>
+                  </button>
+                )}
+                {showEnvBtn && (
+                  <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={(e) => openModal("env", e.currentTarget)}>
+                    {renderUiIcon("env")}
+                    <span>Env</span>
+                  </button>
+                )}
               </div>
             </div>
             <pre className="sg-cmd-pre" style={s.commandPre}>{command}</pre>
@@ -3851,10 +4278,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     onClick={() => castVote("up")}
                     style={s.ratingButton("up", rating ? rating.mine === "up" : false, ratingBusy)}
                   >
-                    {renderUiIcon("up")}
-                    <span style={{ display: "inline-block", minWidth: "15px", textAlign: "left" }}>
-                      {rating ? rating.up : 0}
-                    </span>
+                    {renderUiIcon("up", 14)}
+                    <span style={{ display: "inline-flex", alignItems: "center", lineHeight: 1 }}>{rating ? rating.up : 0}</span>
                   </button>
                   <span style={s.ratingDivider} aria-hidden="true" />
                   <button
@@ -3866,10 +4291,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     onClick={() => castVote("down")}
                     style={s.ratingButton("down", rating ? rating.mine === "down" : false, ratingBusy)}
                   >
-                    {renderUiIcon("down")}
-                    <span style={{ display: "inline-block", minWidth: "15px", textAlign: "left" }}>
-                      {rating ? rating.down : 0}
-                    </span>
+                    {renderUiIcon("down", 14)}
+                    <span style={{ display: "inline-flex", alignItems: "center", lineHeight: 1 }}>{rating ? rating.down : 0}</span>
                   </button>
                 </div>
               </div>
@@ -3912,7 +4335,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
       {/* Playground link — scrollIntoView, not an href, so the hash (which
           carries the selection) isn't overwritten. */}
-      {config.showPlaygroundLink !== false && (
+      {(isDynamic ? config.showPlaygroundLink === true : config.showPlaygroundLink !== false) && (
         <div
           className="sg-dep-footer-note"
           style={{
@@ -3963,7 +4386,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             gap: "2px 6px",
           }}
         >
-          <span>Need to serve Agentic Long-Context workloads?</span>
+          <span>Need to serve agentic long-context workloads?</span>
           <button
             type="button"
             onClick={() => {
@@ -3984,7 +4407,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               gap: "4px",
             }}
           >
-            <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>Refer to the Agentic Long-Context section</span>
+            <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>Jump to the Agentic Long-Context section</span>
             {renderUiIcon("arrow-right", 12)}
           </button>
         </div>
@@ -4013,6 +4436,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     type="button"
                     className="sg-command-action-btn"
                     data-copied={curlCopied === "copied" || curlCopied === true ? "true" : undefined}
+                    data-copy-failed={curlCopied === "failed" ? "true" : undefined}
                     style={s.iconButton}
                     onClick={copyCurl}
                   >
@@ -4028,7 +4452,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 {curlFooterInfo.kind === "host-routed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is set by the PD router.</>)}
                 {curlFooterInfo.kind === "host-fixed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is fixed by this recipe.</>)}
                 {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
-                {curlFooterInfo.kind === "generic" && "Edit placeholder values in Env."}
+                {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
               </p>
               <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => setModal("env")}>
                 {renderUiIcon("env")}
@@ -4105,7 +4529,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             </div>
             <div className="sg-modal-foot" style={s.modalFooter}>
               <p style={s.modalFooterNote}>
-                Values persist in localStorage across cookbooks.
+                Values persist in browser storage across cookbooks.
               </p>
               <div className="sg-modal-actions" style={s.modalActionGrid}>
                 <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}>Cancel</button>
@@ -4116,7 +4540,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         </div>
       )}
 
-      {/* "⚡ Reproduce" modal — benchmark commands for the current selection. */}
+      {/* "Reproduce" modal — benchmark commands for the current selection. */}
       {modal === "bench" && benchEntry && (() => {
         const bc = buildBenchCommands(benchEntry, sel);
         if (!bc) return null;
@@ -4171,10 +4595,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   <div style={s.sectionHeading}>Accuracy</div>
                   {bc.accuracy.length > 1 && (
                     <div style={s.benchChipRow}>
-                      <span style={{ fontSize: 11, opacity: 0.7 }}>benchmark:</span>
+                      <span style={{ fontSize: 11, opacity: 0.7 }}>Benchmark:</span>
                       {bc.accuracy.map((a) => (
                         <button
                           key={a.key}
+                          type="button"
                           style={{ ...s.benchChip, ...(a.key === selAcc.key ? s.benchChipActive : {}) }}
                           onClick={() => setBenchAcc(a.key)}
                         >
@@ -4201,7 +4626,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   </div>
                   {bc.accuracy.length > 1 && (
                     <p style={{ fontSize: 11, opacity: 0.7, margin: "0 0 4px" }}>
-                      Switch the benchmark chip to see each eval's command.
+                      Switch the benchmark chip to see each evaluation command.
                     </p>
                   )}
                 </div>
@@ -4212,10 +4637,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   <div style={s.sectionHeading}>Speed</div>
                   {bc.speed.concurrencies.length > 1 && (
                     <div style={s.benchChipRow}>
-                      <span style={{ fontSize: 11, opacity: 0.7 }}>max-concurrency:</span>
+                      <span style={{ fontSize: 11, opacity: 0.7 }}>Max concurrency:</span>
                       {bc.speed.concurrencies.map((c) => (
                         <button
                           key={c}
+                          type="button"
                           style={{ ...s.benchChip, ...(c === selConc ? s.benchChipActive : {}) }}
                           onClick={() => setBenchConc(c)}
                         >

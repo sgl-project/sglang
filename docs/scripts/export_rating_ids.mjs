@@ -20,7 +20,7 @@ if (start < 0 || end < start) throw new Error("_deployment.jsx is missing the CO
 const createEngine = new Function(
   "config",
   `${engineSource.slice(start, end)}
-  return { findCell, validateSelection, ratingKey, overlayDimSpecs, rowVisible, optionVisible, optionDisabled };`,
+  return { findCell, validateSelection, ratingKey, matchDimSpecs, overlayDimSpecs, rowVisible, optionVisible, optionDisabled, resolveDimOptions, dynamicDimVisible, initialDynamicSelection, normalizeDynamicSelection, isCommentOnlyCommand };`,
 );
 
 const walk = (dir) =>
@@ -55,11 +55,62 @@ const overlayCombos = (specs) =>
     [{}],
   );
 
+const dynamicSelections = (config, engine) => {
+  const seen = new Set();
+  const queue = [];
+  const init = engine.initialDynamicSelection();
+  const push = (sel) => {
+    const key = engine.ratingKey(sel);
+    if (seen.has(key)) return;
+    seen.add(key);
+    queue.push(sel);
+  };
+  push(init);
+  for (let i = 0; i < queue.length && queue.length < 4000; i++) {
+    const cur = queue[i];
+    for (const hw of (config.supportedHardware || [])) {
+      if (hw === cur.hw) continue;
+      const hwMeta = (config.hardware || []).find((h) => h.id === hw);
+      if (hwMeta && engine.optionDisabled(hwMeta, cur)) continue;
+      push(engine.normalizeDynamicSelection(cur, "hw", hw));
+    }
+    for (const spec of engine.matchDimSpecs) {
+      if (spec.kind === "text" || !engine.dynamicDimVisible(spec, cur)) continue;
+      const opts = engine.resolveDimOptions(spec, cur);
+      if (spec.kind === "multi") {
+        const list = Array.isArray(cur[spec.id]) ? cur[spec.id] : [];
+        for (const opt of opts) {
+          if (opt.required || engine.optionDisabled(opt, cur)) continue;
+          const nextList = list.includes(opt.id)
+            ? list.filter((id) => id !== opt.id)
+            : [...list, opt.id];
+          push(engine.normalizeDynamicSelection(cur, spec.id, nextList));
+        }
+      } else {
+        for (const opt of opts) {
+          if (opt.id === cur[spec.id] || engine.optionDisabled(opt, cur)) continue;
+          push(engine.normalizeDynamicSelection(cur, spec.id, opt.id));
+        }
+      }
+    }
+  }
+  return queue;
+};
+
 const idsForPage = async (pagePath, { file, name }) => {
   const config = (await load(file))[name];
   // The component shows no rating on builder pages or pages that opt out.
   if (!config || config.commandBuilder || config.ratings === false) return [];
   const engine = createEngine(config);
+  if (typeof config.resolveCommand === "function") {
+    const ids = new Set();
+    for (const sel of dynamicSelections(config, engine)) {
+      const cmd = config.resolveCommand(sel);
+      if (engine.isCommentOnlyCommand(cmd)) continue;
+      ids.add(`${pagePath}|${engine.ratingKey(sel)}`);
+    }
+    return [...ids];
+  }
   const combos = overlayCombos(engine.overlayDimSpecs);
   const ids = new Set();
   for (const base of config.cells) {

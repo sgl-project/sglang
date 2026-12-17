@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const root = new URL("../../", import.meta.url);
@@ -162,7 +162,7 @@ test("Deployment and Playground makeStyles enforce neutral dark palette, aligned
     assert.match(s.commandFooter.padding, /^\d+px\s+[1-9]\d*px$/);
     assert.equal(s.ratingGroup.overflow, undefined);
     assert.equal(s.ratingGroup.display, "inline-grid");
-    assert.equal(s.ratingGroup.gridTemplateColumns, "minmax(48px, 1fr) 1px minmax(48px, 1fr)");
+    assert.equal(s.ratingGroup.gridTemplateColumns, "minmax(50px, 1fr) 1px minmax(50px, 1fr)");
     assert.equal(s.modalHeader.alignItems, "center");
     assert.equal(pg.modalHeader.alignItems, "center");
     assert.equal(s.formLabel.alignItems, "baseline");
@@ -309,8 +309,8 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
   const footerBlock = deploymentSource.slice(footerStart, footerEnd);
   assert.match(footerBlock, /s\.commandFooter/);
   assert.match(footerBlock, /className="sg-recipe-rating-btn"/);
-  assert.match(footerBlock, /renderUiIcon\("up"\)/);
-  assert.match(footerBlock, /renderUiIcon\("down"\)/);
+  assert.match(footerBlock, /renderUiIcon\("up",\s*14\)/);
+  assert.match(footerBlock, /renderUiIcon\("down",\s*14\)/);
   assert.doesNotMatch(footerBlock, /👍|👎/);
   assert.match(deploymentSource, /const \[ratings, setRatings\] = useState\(\{/);
   assert.match(deploymentSource, /const ratingRevRef = useRef\(\{\}\);/);
@@ -325,7 +325,7 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
   assert.match(playgroundSource, /const verifiedSibling = matchedStatus === "verified"/);
   assert.doesNotMatch(playgroundSource, /window\.location\.hash\s*=/);
   assert.match(cssSource, /\.sgc-dir-status-bar\s*\{[^}]*min-height:\s*28px;/);
-  assert.match(cssSource, /\.sg-legacy-plate label\s*\{[^}]*transition:\s*none !important;/);
+  assert.doesNotMatch(cssSource, /\.sg-legacy-plate\b/);
   assert.doesNotMatch(cssSource, /\.sgd-builder-choice\[data-soft="true"\]\[data-selected="true"\]::after/);
 
   for (const src of [deploymentSource, playgroundSource]) {
@@ -339,7 +339,7 @@ test("Deployment and Playground parse cURL endpoints and port sources accurately
     assert.doesNotMatch(src, /runModeChipLast/);
     assert.doesNotMatch(src, /⧉|\$ cURL|⚙ Env/);
   }
-  assert.equal((deploymentSource.match(/htmlFor=\{inputId\}/g) || []).length, 3);
+  assert.equal((deploymentSource.match(/htmlFor=\{inputId\}/g) || []).length, 4);
   assert.equal((playgroundSource.match(/htmlFor=\{\x60sg-pg-env-/g) || []).length, 2);
   assert.match(deploymentSource, /initialTarget\.focus\(\)/);
   assert.match(deploymentSource, /\.sg-modal-close-btn/);
@@ -487,7 +487,7 @@ test("ModelDirectory uses uniform zero-jump cards, adaptive single-row tag packi
   assert.doesNotMatch(directorySource, / \u00b7 |\u2014|decoding modes\x3b some/);
 });
 
-test("custom.css enforces tonal hover, single-ring search, full-width popover corridor, centered +N, and smooth Assistant cap", () => {
+test("custom.css enforces tonal hover, single-ring search, full-width popover corridor, centered +N, and smooth Assistant cap", async () => {
   const legacyStart = cssSource.indexOf("/* Legacy command visualizer controls.");
   const legacyEnd = cssSource.indexOf("/* Premium responsive diffusion command builder.", legacyStart);
   assert.ok(legacyStart >= 0 && legacyEnd > legacyStart, "Could not locate legacy visualizer CSS section");
@@ -568,7 +568,8 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /\.sg-command-visualizer \.sg-modal-body \.sg-command-input\s*\{[^}]*padding:\s*10px 12px 6px !important;/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-table\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/);
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) :where\(\.sg-command-visualizer, \.sgc-dir\) :not\(pre\) > code\s*\{[^}]*color:\s*#ededed;/);
-  assert.match(cssSource, /\.sg-legacy-plate label:has\(> input\[type="checkbox"\]:checked\)::before/);
+  assert.match(deploymentSource, /className="sg-command-visualizer-choice sg-multi-chip"/);
+  assert.match(deploymentSource, /isCommentOnlyCommand/);
   assert.match(deploymentSource, /formInput:\s*\{\s*padding:\s*"9px 10px 5px",/);
   assert.match(playgroundSource, /formInput:\s*\{\s*padding:\s*"9px 10px 5px",/);
   assert.doesNotMatch(cssSource, /\.sg-command-visualizer-choice\[aria-disabled="false"\]:active|\.sgd-command-builder button:not\(:disabled\):not\(\[data-blocked="true"\]\):active/);
@@ -580,8 +581,6 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /\.sg-agentx \.sg-agentx-win-actions\s*\{[^}]*grid-template-columns:\s*repeat\(3, minmax\(0, 1fr\)\);/);
   assert.match(cssSource, /\.sg-agentx \.sg-agentx-tabs\s*\{[^}]*flex-wrap:\s*nowrap !important;/);
   assert.match(cssSource, /\.sg-command-visualizer:not\(\.sgd-command-builder\) input\[type="checkbox"\]\s*\{[^}]*accent-color:\s*#D45D44;/);
-  assert.match(cssSource, /\.sg-legacy-plate > div > div:nth-child\(2\)\s*\{[^}]*align-items:\s*stretch !important;/);
-  assert.match(cssSource, /\.sg-legacy-plate label\s*\{[^}]*flex:\s*1 0 auto !important;[^}]*white-space:\s*nowrap;/);
   assert.match(cssSource, /\.sg-mamba-calc \.sg-mamba-grid\s*\{[^}]*grid-template-columns:\s*1fr !important;/);
   assert.match(cssSource, /\.sg-specbundle \.sg-specbundle-card\s*\{[^}]*flex-direction:\s*column !important;[^}]*align-items:\s*stretch !important;/);
 
@@ -594,14 +593,8 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(axStyles, /const cleanAgentxText = /);
   assert.match(axStyles, /className="sg-agentx-card"/);
 
-  const legacyDir = new URL("src/snippets/autoregressive/", root);
-  const legacyFiles = readdirSync(legacyDir).filter((f) => f.endsWith(".jsx"));
-  assert.ok(legacyFiles.length >= 60);
-  for (const file of legacyFiles) {
-    const src = readFileSync(new URL(file, legacyDir), "utf8");
-    assert.doesNotMatch(src, /#1f2937|#111827|#374151|#4b5563|#9ca3af/i, `${file} still contains blue-slate hex`);
-    assert.match(src, /sg-command-visualizer sg-legacy-plate/, `${file} missing sg-legacy-plate class`);
-  }
+  // Legacy autoregressive/*.jsx deployment pickers are deprecated and replaced by <Deployment /> configs.
+  assert.equal(existsSync(new URL("src/snippets/autoregressive/", root)), false);
 
   const specbundleSource = readFileSync(new URL("src/snippets/specbundle/specbundle-deployment.jsx", root), "utf8");
   assert.doesNotMatch(specbundleSource, /#1f2937|#111827|#374151|#4b5563|#9ca3af/i);
@@ -610,21 +603,15 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(specbundleSource, /Model &amp; Connection/);
   assert.match(specbundleSource, /Server Options/);
 
-  const dsR1Source = readFileSync(new URL("src/snippets/autoregressive/deepseek-r1-basic-deployment.jsx", root), "utf8");
-  const dsR1Gen = extractFn(
-    dsR1Source,
-    "  const generateCommand = (values) => {",
-    "\n  const getUpdatedValues =",
-    "generateCommand",
-    ["generateAscendA3Command"],
-  )(() => "");
+  const dsR1Source = readFileSync(new URL("src/snippets/configs/deepseek-ai/deepseek-r1-basic.jsx", root), "utf8");
+  const { config: dsR1Config } = await import("data:text/javascript," + encodeURIComponent(dsR1Source));
   for (const combo of [
-    { hardware: "b200", quantization: "fp8", strategy: ["tp"], thinking: "enabled", toolcall: "enabled" },
-    { hardware: "b300", quantization: "fp4", strategy: ["tp", "mtp"], thinking: "disabled", toolcall: "disabled" },
-    { hardware: "mi355x", quantization: "fp8", strategy: ["tp", "ep"], thinking: "enabled", toolcall: "disabled" },
-    { hardware: "h200", quantization: "fp8", strategy: ["tp", "dp"], thinking: "enabled", toolcall: "enabled" },
+    { hw: "b200", quantization: "fp8", strategy: ["tp"], thinking: "enabled", toolcall: "enabled" },
+    { hw: "b300", quantization: "fp4", strategy: ["tp", "mtp"], thinking: "disabled", toolcall: "disabled" },
+    { hw: "mi355x", quantization: "fp8", strategy: ["tp", "ep"], thinking: "enabled", toolcall: "disabled" },
+    { hw: "h200", quantization: "fp8", strategy: ["tp", "dp"], thinking: "enabled", toolcall: "enabled" },
   ]) {
-    const out = dsR1Gen(combo);
+    const out = dsR1Config.resolveCommand(combo);
     for (const line of out.split("\n")) {
       if (line.trimStart().startsWith("#")) continue;
       assert.doesNotMatch(line, /#.*\\$/, `Broken Bash continuation comment in ${JSON.stringify(combo)}: ${line}`);
@@ -674,8 +661,17 @@ test("Round 2 rating stability, Playground Inherited base layout, AgentX badges,
   assert.doesNotMatch(ratingJsx, /opacity:\s*rating \? 1 : 0\.45/);
   assert.doesNotMatch(ratingJsx, /disabled=\{ratingBusy \|\| !rating\}/);
   assert.match(ratingJsx, /disabled=\{ratingBusy\}/);
-  assert.match(ratingJsx, /minWidth:\s*"15px"/);
-  assert.match(deploymentSource, /if \(name === "down"\)[\s\S]{0,160}translateY\(0\.5px\)/);
+  assert.doesNotMatch(ratingJsx, /minWidth:\s*"15px"/);
+  assert.match(deploymentSource, /gridTemplateColumns:\s*"minmax\(50px, 1fr\) 1px minmax\(50px, 1fr\)"/);
+  assert.equal(depMakeStyles(false).ratingGroup.borderRadius, "9999px");
+  assert.equal(depMakeStyles(false).ratingDivider.height, "14px");
+  assert.equal(depMakeStyles(false).ratingButton("up", false, false).height, "26px");
+  assert.equal(depMakeStyles(false).ratingButton("up", false, false).lineHeight, "1");
+  assert.match(ratingJsx, /renderUiIcon\("up",\s*14\)/);
+  assert.match(ratingJsx, /renderUiIcon\("down",\s*14\)/);
+  assert.match(deploymentSource, /if \(name === "up"\)[\s\S]{0,120}viewBox="0 0 18 18"/);
+  assert.match(deploymentSource, /if \(name === "down"\)[\s\S]{0,120}viewBox="0 0 18 18"/);
+  assert.doesNotMatch(deploymentSource, /if \(name === "down"\)[\s\S]{0,160}translateY\(0\.5px\)/);
 
   // Reproduce icon uses Wonder-adapted play path (no lightning polygon)
   const benchIconBlock = deploymentSource.slice(deploymentSource.indexOf('if (name === "bench")'), deploymentSource.indexOf('if (name === "close")'));
@@ -740,6 +736,27 @@ test("Round 2 rating stability, Playground Inherited base layout, AgentX badges,
   const specSrc = readFileSync(new URL("src/snippets/specbundle/specbundle-deployment.jsx", root), "utf8");
   assert.match(specSrc, /paddingTop:\s*'6\.5px'/);
   assert.match(specSrc, /transform:\s*'translateY\(1px\)'[\s\S]{0,60}Enable \{item\.label\}/);
+
+  // Universal fixed 108px Deployment label rail, symmetric 8px row bands, matched 28px label/pill heights, visible benchmark horizontal scrollbar, and zero stale lightning Reproduce copy
+  assert.equal(depMakeStyles(false).selectorRowLabel.width, "108px");
+  assert.equal(depMakeStyles(true).selectorRowLabel.width, "108px");
+  for (const s of [depMakeStyles(false), depMakeStyles(true)]) {
+    assert.equal(s.cardColumn.gap, "8px");
+    assert.equal(s.vendorRow.alignItems, "flex-start");
+    assert.equal(s.vendorRowSeparated.alignItems, "flex-start");
+    assert.equal(s.vendorRowSeparated.paddingTop, "8px");
+    assert.equal(s.selectorRowSeparated.paddingTop, "8px");
+    assert.equal(s.vendorLabel.minHeight, "28px");
+    assert.equal(s.selectorRowLabel.minHeight, "28px");
+    assert.equal(s.fixedChoicePill.minHeight, "28px");
+    assert.equal(s.hwChoiceBase.minHeight, "28px");
+    assert.equal(s.multiChipBase.minHeight, "28px");
+  }
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-scroll::-webkit-scrollbar-thumb\s*\{[^}]*background:\s*rgba\(0, 0, 0, 0\.26\);/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-scroll\s*\{[^}]*scrollbar-width:\s*thin;[^}]*scrollbar-color:/);
+  assert.doesNotMatch(deploymentSource, /⚡\s*Reproduce/);
+  const mistral4Mdx = readFileSync(new URL("cookbook/autoregressive/Mistral/Mistral-Large-4.mdx", root), "utf8");
+  assert.doesNotMatch(mistral4Mdx, /⚡\s*Reproduce/);
 });
 
 test("Deployment rating GET/POST race recovers real counts on failed vote and preserves saved votes over stale GETs", async () => {
@@ -965,4 +982,39 @@ test("Playground writeClipboard fallback mounts textarea inside active modal dia
   assert.equal(bodyRes.ok, true);
   assert.deepEqual(bodyRes.mountedTargets, ["body"]);
   assert.equal(bodyRes.bodyChildren, 0);
+});
+
+test("Legacy picker deprecation, runtime bug guards, and website-wide copy invariants hold", () => {
+  // Legacy autoregressive snippet directory is deprecated and removed.
+  assert.equal(existsSync(new URL("src/snippets/autoregressive", root)), false);
+
+  // _agentx.jsx missing-data guard runs before const S and never references S.code.
+  const agentxSrc = readFileSync(new URL("src/snippets/_agentx.jsx", root), "utf8");
+  const missingDataIdx = agentxSrc.indexOf("if (!data || !data.cells)");
+  const constSIdx = agentxSrc.indexOf("const S =");
+  assert.ok(missingDataIdx > 0 && constSIdx > missingDataIdx);
+  assert.doesNotMatch(agentxSrc.slice(missingDataIdx, missingDataIdx + 200), /style=\{S\./);
+
+  // _deployment.jsx renderBuilderDimension declares isCurrentSoft and softNoteText locally.
+  const builderDimStart = deploymentSource.indexOf("const renderBuilderDimension = (dim) => {");
+  const builderDimEnd = deploymentSource.indexOf("const renderStepper =", builderDimStart);
+  const builderDimBlock = deploymentSource.slice(builderDimStart, builderDimEnd);
+  assert.match(builderDimBlock, /const isCurrentSoft =/);
+  assert.match(builderDimBlock, /const softNoteText =/);
+
+  // Benchmark labels and renderWarn inline code / https link support.
+  assert.match(deploymentSource, /\["tokens_per_sec_per_gpu",\s*"Throughput per GPU",\s*"tok\/s"\]/);
+  assert.match(deploymentSource, /\["interactivity",\s*"Interactivity",\s*"tokens\/s\/user"/);
+  assert.match(deploymentSource, /<span>Measured on SGLang<\/span>/);
+  assert.match(deploymentSource, /renderWarn\(entry\.notes\)/);
+  assert.match(deploymentSource, /https:\\\/\\\/\[\^\)\]\+/);
+
+  // Playground GitHub issue fallback uses config.modelName rather than a hardcoded model.
+  assert.doesNotMatch(playgroundSource, /gh\.cookbookModel \|\| "deepseek-ai\/deepseek-v4"/);
+  assert.match(playgroundSource, /gh\.cookbookModel \|\| config\.modelName \|\| ""/);
+
+  // Omni overview card uses a clean Mintlify route without trailing .mdx.
+  const omniIntro = readFileSync(new URL("cookbook/omni/intro.mdx", root), "utf8");
+  assert.doesNotMatch(omniIntro, /FishAudio\/S2-Pro\.mdx/);
+  assert.match(omniIntro, /href="\/cookbook\/omni\/FishAudio\/S2-Pro"/);
 });

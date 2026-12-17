@@ -397,7 +397,11 @@ export const KimiK31MambaRatioCalculator = () => {
 
       {!valid ? (
         <div style={{ color: colors.error, fontSize: "12px" }}>
-          Enter a valid request length.
+          {!(length > 0)
+            ? "Enter a valid request length."
+            : 96 % attnTp !== 0
+              ? `Attention TP (${attnTp}) must divide 96 KDA heads evenly.`
+              : "Unable to compute a valid ratio for the current configuration."}
         </div>
       ) : (
         <div

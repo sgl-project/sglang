@@ -195,8 +195,9 @@ export const CommunityNotes = () => {
   const accent = isDark ? "#FDBA74" : "#C2410C";
   const danger = isDark ? "#fca5a5" : "#b91c1c";
   const button = {
-    padding: "4px 10px", border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`, borderRadius: "4px",
+    padding: "5px 10px", border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`, borderRadius: "4px",
     background: isDark ? "#1f2937" : "#fff", color: text, fontSize: "12px", fontWeight: 500,
+    lineHeight: "1",
     fontVariantNumeric: "tabular-nums",
     cursor: "pointer", display: "inline-flex", alignItems: "center", gap: "4px",
     transition: "background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1)",
@@ -244,17 +245,17 @@ export const CommunityNotes = () => {
     };
     if (name === "up") {
       return (
-        <svg {...props} width="13" height="13" style={{ display: "block", flexShrink: 0, transform: "translateY(-0.5px)" }}>
-          <path d="M7 10v12" />
-          <path d="M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88Z" />
+        <svg {...props} width="14" height="14" viewBox="0 0 18 18" strokeWidth="1.5">
+          <path d="M5.25 7.494C5.25 7.014 5.423 6.55 5.736 6.187L10 1.25C10.854 1.677 11.25 2.678 10.92 3.574L9.75 6.75H14.152C15.465 6.75 16.421 7.993 16.085 9.262L14.894 13.762C14.662 14.639 13.868 15.25 12.961 15.25H7.25C6.145 15.25 5.25 14.355 5.25 13.25" />
+          <path d="M4.25 6.75H2.75C2.19772 6.75 1.75 7.19772 1.75 7.75V14.25C1.75 14.8023 2.19772 15.25 2.75 15.25H4.25C4.80228 15.25 5.25 14.8023 5.25 14.25V7.75C5.25 7.19772 4.80228 6.75 4.25 6.75Z" />
         </svg>
       );
     }
     if (name === "down") {
       return (
-        <svg {...props} width="13" height="13" style={{ display: "block", flexShrink: 0, transform: "translateY(0.5px)" }}>
-          <path d="M17 14V2" />
-          <path d="M9 18.12 10 14H4.17a2 2 0 0 1-1.92-2.56l2.33-8A2 2 0 0 1 6.5 2H20a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2.76a2 2 0 0 0-1.79 1.11L12 22a3.13 3.13 0 0 1-3-3.88Z" />
+        <svg {...props} width="14" height="14" viewBox="0 0 18 18" strokeWidth="1.5">
+          <path d="M5.25 10.506C5.25 10.986 5.423 11.45 5.736 11.813L10 16.75C10.854 16.323 11.25 15.322 10.92 14.426L9.75 11.25H14.152C15.465 11.25 16.421 10.007 16.085 8.738L14.894 4.238C14.662 3.361 13.868 2.75 12.961 2.75H7.25C6.145 2.75 5.25 3.645 5.25 4.75" />
+          <path d="M4.25 2.75H2.75C2.19772 2.75 1.75 3.19772 1.75 3.75V10.25C1.75 10.8023 2.19772 11.25 2.75 11.25H4.25C4.80228 11.25 5.25 10.8023 5.25 10.25V3.75C5.25 3.19772 4.80228 2.75 4.25 2.75Z" />
         </svg>
       );
     }
@@ -352,7 +353,7 @@ export const CommunityNotes = () => {
         <div style={{ marginBottom: "4px" }}>
           {Object.keys(n.tags || {}).length
             ? Object.entries(n.tags).map(([k, v]) => <span key={k} style={chip}>{v}</span>)
-            : <span style={chip}>whole page</span>}
+            : <span style={chip}>Whole page</span>}
         </div>
         <div>{renderBody(n.body, long && !open)}</div>
         <div style={{ display: "flex", alignItems: "center", gap: "6px", marginTop: "8px", flexWrap: "wrap" }}>
@@ -392,9 +393,9 @@ export const CommunityNotes = () => {
     return (
       <div style={{ ...card, marginTop: "10px", display: "grid", gap: "8px" }}>
         <div style={{ fontWeight: 600 }}>{f.editing ? "Edit your note" : "Share a note"}</div>
-        <input style={field} maxLength={120} placeholder="Title, e.g. “--mem-fraction-static 0.8 avoids OOM on GB300”"
+        <input style={field} aria-label="Note title" maxLength={120} placeholder="Title, e.g. “--mem-fraction-static 0.8 avoids OOM on GB300”"
           value={f.title} onChange={(e) => set({ title: e.target.value })} />
-        <textarea style={{ ...field, minHeight: "120px", fontFamily: "inherit" }} maxLength={5000}
+        <textarea style={{ ...field, minHeight: "120px", fontFamily: "inherit" }} aria-label="Note details" maxLength={5000}
           placeholder={"What did you run, what happened, what fixed it? Put commands between ``` lines."}
           value={f.body} onChange={(e) => set({ body: e.target.value })} />
         {recipe.command && (
@@ -409,14 +410,14 @@ export const CommunityNotes = () => {
         <div style={{ color: muted, fontSize: "12px", display: "flex", alignItems: "center", flexWrap: "wrap", gap: "4px" }}>
           <span>Applies to:</span>
           {Object.keys(f.tags).length ? Object.entries(f.tags).map(([k, v]) => (
-            <button key={k} type="button" title="Remove this tag" style={{ ...chip, marginRight: 0, display: "inline-flex", alignItems: "center", gap: "4px", cursor: "pointer", background: "none" }}
+            <button key={k} type="button" title="Remove this tag" aria-label={`Remove ${v} tag`} style={{ ...chip, marginRight: 0, display: "inline-flex", alignItems: "center", gap: "4px", cursor: "pointer", background: "none" }}
               onClick={() => { const t = { ...f.tags }; delete t[k]; set({ tags: t }); }}>
               <span>{v}</span>
               {renderIcon("close", 11)}
             </button>
           )) : <span>the whole page</span>}
         </div>
-        <input style={{ ...field, maxWidth: "220px" }} maxLength={40}
+        <input style={{ ...field, maxWidth: "220px" }} aria-label="SGLang version" maxLength={40}
           placeholder={f.body.includes("```") ? "SGLang version (required)" : "SGLang version (optional)"}
           value={f.version} onChange={(e) => set({ version: e.target.value })} />
         <label style={{ display: "flex", gap: "6px", alignItems: "flex-start", fontSize: "12px", color: muted }}>

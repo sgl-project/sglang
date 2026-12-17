@@ -50,7 +50,7 @@ export const AgentX = ({ data: input }) => {
     };
   }, { ...input[0], hardware: [], checkpoints: [], cells: [], envs: [], files: {}, kvMooncake: null, hardwareText: {} });
   if (!data || !data.cells) {
-    return <div style={{padding: 12, color: "#b91c1c"}}>AgentX: missing <code style={S.code}>data</code> prop</div>;
+    return <div style={{padding: 12, color: "#b91c1c"}}>AgentX: missing <code>data</code> prop</div>;
   }
 
   // ==== 1. Decoder ====

@@ -9,17 +9,60 @@
 }
 
 /* Anything that scrolls must be listed here or it scrolls invisibly.
-   .sg-bench-scroll is the cookbook benchmark table's scroll box. */
+   .sg-bench-scroll is the cookbook benchmark table's scroll box.
+   Keep scrollbar-width/color at auto in Chromium/Safari so ::-webkit-scrollbar
+   renders an always-visible pill track & thumb; apply standard thin scrollbars
+   exclusively for browsers without ::-webkit-scrollbar (Firefox). */
 :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body),
 :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body) * {
   scrollbar-width: auto;
+  scrollbar-color: auto;
   -ms-overflow-style: auto;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body),
+  :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body) * {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(0, 0, 0, 0.24) transparent;
+  }
+
+  :is(html.dark, [data-theme="dark"]) :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body),
+  :is(html.dark, [data-theme="dark"]) :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body) * {
+    scrollbar-color: rgba(255, 255, 255, 0.26) transparent;
+  }
 }
 
 :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body)::-webkit-scrollbar,
 :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body) *::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 8px;
+  height: 8px;
+}
+
+:where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body)::-webkit-scrollbar-track,
+:where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body) *::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+:where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body)::-webkit-scrollbar-thumb,
+:where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body) *::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.24);
+  border-radius: 999px;
+}
+
+:where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body)::-webkit-scrollbar-thumb:hover,
+:where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body) *::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.42);
+}
+
+:is(html.dark, [data-theme="dark"]) :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body)::-webkit-scrollbar-thumb,
+:is(html.dark, [data-theme="dark"]) :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body) *::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+:is(html.dark, [data-theme="dark"]) :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body)::-webkit-scrollbar-thumb:hover,
+:is(html.dark, [data-theme="dark"]) :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body) *::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.44);
 }
 
 /* Global table styling to match vision-language-models.mdx reference */
@@ -785,8 +828,6 @@ html.dark .sgc-dir-options,
 ):not(:disabled):not([aria-disabled="true"]),
 .sg-agentx button:not(:disabled),
 .sg-specbundle button:not(:disabled),
-.sg-legacy-plate button:not(:disabled),
-.sg-legacy-plate label,
 .sg-command-visualizer:not(.sgd-command-builder) input[type="checkbox"] {
   transition:
     background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -866,36 +907,11 @@ html.dark .sg-command-visualizer input[type="range"],
   accent-color: #D45D44;
 }
 
-.sg-legacy-plate > div {
-  border-left: 1px solid #e5e5e5 !important;
-}
-
-html.dark .sg-legacy-plate > div,
-[data-theme="dark"] .sg-legacy-plate > div {
-  border-left-color: #323232 !important;
-}
-
-.sg-legacy-plate > div > div:nth-child(2) {
-  align-items: stretch !important;
-  row-gap: 6px !important;
-}
-
-.sg-legacy-plate label {
-  position: relative;
-  flex: 1 0 auto !important;
-  white-space: nowrap;
-  max-width: 100%;
-  line-height: 1.2 !important;
-  padding: 6.5px 10px !important;
-  transition: none !important;
-}
-
 .sg-specbundle label {
   position: relative;
   transition: none !important;
 }
 
-.sg-legacy-plate label > input:is([type="radio"], [type="checkbox"]),
 .sg-specbundle label > input[type="radio"] {
   display: block !important;
   position: absolute;
@@ -906,62 +922,24 @@ html.dark .sg-legacy-plate > div,
   pointer-events: none;
 }
 
-:where(.sg-legacy-plate, .sg-specbundle) label:has(> input:focus-visible) {
+.sg-specbundle label:has(> input:focus-visible) {
   outline: 2px solid #C54E36;
   outline-offset: 2px;
 }
 
-:is(html.dark, [data-theme="dark"]) :where(.sg-legacy-plate, .sg-specbundle) label:has(> input:focus-visible) {
+:is(html.dark, [data-theme="dark"]) .sg-specbundle label:has(> input:focus-visible) {
   outline-color: #E06D53;
 }
 
-.sg-legacy-plate label:has(> input[type="checkbox"]) {
-  gap: 6px;
-}
-
-.sg-legacy-plate label:has(> input[type="checkbox"])::before {
-  content: "";
-  display: inline-block;
-  width: 12px;
-  height: 12px;
-  flex-shrink: 0;
-  border-radius: 3px;
-  border: 1.5px solid #a3a3a3;
-  box-sizing: border-box;
-  background-color: transparent;
-}
-
-:is(html.dark, [data-theme="dark"]) .sg-legacy-plate label:has(> input[type="checkbox"])::before {
-  border-color: #737373;
-}
-
-.sg-legacy-plate label:has(> input[type="checkbox"]:checked)::before {
-  border-color: #ffffff;
-  background-color: #ffffff;
-  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 8.5 6.5 12 13 4.5'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 8.5 6.5 12 13 4.5'/%3E%3C/svg%3E") center / 12px 12px no-repeat;
-}
-
-.sg-legacy-plate label:has(> input:checked) {
-  background: #C54E36 !important;
-  border-color: #C54E36 !important;
-}
-
-.sg-legacy-plate label:has(> input:checked:disabled) {
-  opacity: 1 !important;
-  cursor: default !important;
-}
-
-.sg-legacy-plate label:has(small),
 .sg-specbundle label:has(small) {
   line-height: 1.2 !important;
   padding: 6px 10px !important;
   gap: 3px;
 }
 
-.sg-legacy-plate label small,
 .sg-specbundle label small {
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
   margin-top: 0 !important;
   font-size: 10.5px !important;
   line-height: 1.2 !important;
@@ -969,19 +947,11 @@ html.dark .sg-legacy-plate > div,
   color: #6b6b6b !important;
 }
 
-.sg-specbundle label small {
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-html.dark .sg-legacy-plate label small,
-[data-theme="dark"] .sg-legacy-plate label small,
 html.dark .sg-specbundle label small,
 [data-theme="dark"] .sg-specbundle label small {
   color: #a1a1a1 !important;
 }
 
-.sg-legacy-plate label:has(> input:checked) small,
 .sg-specbundle label:has(> input:checked) small {
   color: #ffffff !important;
 }
@@ -990,7 +960,7 @@ html.dark .sg-specbundle label small,
   margin: 0 !important;
 }
 
-:where(.sg-legacy-plate, .sg-specbundle, .sg-mamba-calc) input:not([type="checkbox"]):not([type="radio"]) {
+:where(.sg-specbundle, .sg-mamba-calc) input:not([type="checkbox"]):not([type="radio"]) {
   line-height: 1.25 !important;
   padding-top: 9px !important;
   padding-bottom: 7px !important;
@@ -1053,11 +1023,59 @@ html.dark .sg-command-visualizer .sg-command-action-btn[data-copied="true"],
   min-width: 0;
 }
 
+.sg-command-visualizer .sg-bench-scroll {
+  padding-bottom: 6px;
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  .sg-command-visualizer .sg-bench-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(0, 0, 0, 0.26) rgba(0, 0, 0, 0.05);
+  }
+
+  :is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-scroll {
+    scrollbar-color: rgba(255, 255, 255, 0.28) rgba(255, 255, 255, 0.06);
+  }
+}
+
+.sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar {
+  height: 7px;
+  width: 7px;
+}
+
+.sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-track {
+  background: rgba(0, 0, 0, 0.05);
+  border-radius: 999px;
+}
+
+.sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.26);
+  border-radius: 999px;
+}
+
+.sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.44);
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.28);
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.46);
+}
+
 .sg-command-visualizer .sg-bench-scroll-wrap::after {
   position: absolute;
   top: 0;
   right: 0;
-  bottom: 0;
+  bottom: 11px;
   width: 32px;
   background: linear-gradient(to right, transparent, #fafafa);
   content: "";
@@ -1678,7 +1696,7 @@ html.dark .sg-command-visualizer .sg-pg-axes > * + *,
 
 @media (hover: hover) and (pointer: fine) {
   .sg-command-visualizer .sg-command-visualizer-choice[aria-disabled="false"][aria-checked="false"]:hover,
-  .sg-command-visualizer button.sg-command-visualizer-choice[aria-pressed="false"]:hover {
+  .sg-command-visualizer button.sg-command-visualizer-choice[aria-pressed="false"]:not([aria-disabled="true"]):hover {
     background-color: #f0f0f0;
     border-color: #a3a3a3;
     color: #111111;
@@ -1686,8 +1704,8 @@ html.dark .sg-command-visualizer .sg-pg-axes > * + *,
 
   html.dark .sg-command-visualizer .sg-command-visualizer-choice[aria-disabled="false"][aria-checked="false"]:hover,
   [data-theme="dark"] .sg-command-visualizer .sg-command-visualizer-choice[aria-disabled="false"][aria-checked="false"]:hover,
-  html.dark .sg-command-visualizer button.sg-command-visualizer-choice[aria-pressed="false"]:hover,
-  [data-theme="dark"] .sg-command-visualizer button.sg-command-visualizer-choice[aria-pressed="false"]:hover {
+  html.dark .sg-command-visualizer button.sg-command-visualizer-choice[aria-pressed="false"]:not([aria-disabled="true"]):hover,
+  [data-theme="dark"] .sg-command-visualizer button.sg-command-visualizer-choice[aria-pressed="false"]:not([aria-disabled="true"]):hover {
     background-color: #2c2c2c;
     border-color: #575757;
     color: #ffffff;
@@ -1730,13 +1748,13 @@ html.dark .sg-command-visualizer .sg-pg-axes > * + *,
     color: #fbc2b4;
   }
 
-  :where(.sg-legacy-plate, .sg-specbundle) label:not(:has(> input:checked)):not(:has(> input:disabled)):hover {
+  .sg-specbundle label:not(:has(> input:checked)):not(:has(> input:disabled)):hover {
     background: #f0f0f0 !important;
     border-color: #a3a3a3 !important;
   }
 
-  html.dark :where(.sg-legacy-plate, .sg-specbundle) label:not(:has(> input:checked)):not(:has(> input:disabled)):hover,
-  [data-theme="dark"] :where(.sg-legacy-plate, .sg-specbundle) label:not(:has(> input:checked)):not(:has(> input:disabled)):hover {
+  html.dark .sg-specbundle label:not(:has(> input:checked)):not(:has(> input:disabled)):hover,
+  [data-theme="dark"] .sg-specbundle label:not(:has(> input:checked)):not(:has(> input:disabled)):hover {
     background: #2c2c2c !important;
     border-color: #575757 !important;
   }
@@ -1844,6 +1862,7 @@ body:has(.sg-modal-backdrop) #content-area {
   .sg-command-visualizer .sg-dep-row-label {
     width: auto !important;
     min-width: 0 !important;
+    min-height: 0 !important;
     padding-top: 0 !important;
   }
 
@@ -1876,6 +1895,15 @@ body:has(.sg-modal-backdrop) #content-area {
     padding: 5.5px 10px 6.5px !important;
     align-items: baseline !important;
     align-content: center;
+  }
+
+  .sg-command-visualizer .sg-sel-choices:not([data-stacked="true"]) [data-fixed="true"] {
+    min-height: 34px;
+    align-items: center !important;
+  }
+
+  .sg-command-visualizer .sg-sel-choices:not([data-stacked="true"]) .sg-multi-chip {
+    align-items: center !important;
   }
 
   .sg-command-visualizer .sg-dep-cmd-title {
@@ -1928,6 +1956,25 @@ body:has(.sg-modal-backdrop) #content-area {
     padding: 6px 4px !important;
     gap: 4px !important;
     box-sizing: border-box;
+  }
+
+  .sg-command-visualizer .sg-cmd-head:has(> .sg-cmd-head-actions > :only-child) {
+    flex-direction: row !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    padding: 6px 10px !important;
+  }
+
+  .sg-command-visualizer .sg-cmd-head:has(> .sg-cmd-head-actions > :only-child) .sg-cmd-head-left,
+  .sg-command-visualizer .sg-cmd-head:has(> .sg-cmd-head-actions > :only-child) .sg-cmd-head-actions {
+    width: auto !important;
+    display: inline-flex !important;
+  }
+
+  .sg-command-visualizer .sg-cmd-head:has(> .sg-cmd-head-actions > :only-child) .sg-command-action-btn {
+    width: auto !important;
+    min-height: 30px;
+    padding: 4px 12px !important;
   }
 
   .sg-command-visualizer .sg-cmd-pre {
@@ -2552,30 +2599,6 @@ body:has(.sg-modal-backdrop) #content-area {
     padding-top: 0 !important;
   }
 
-  .sg-legacy-plate > div {
-    flex-direction: column !important;
-    align-items: stretch !important;
-    gap: 6px !important;
-  }
-
-  .sg-legacy-plate > div > div:first-child {
-    min-width: 0 !important;
-  }
-
-  .sg-legacy-plate > div {
-  border-left: 1px solid #e5e5e5 !important;
-}
-
-html.dark .sg-legacy-plate > div,
-[data-theme="dark"] .sg-legacy-plate > div {
-  border-left-color: #323232 !important;
-}
-
-.sg-legacy-plate > div > div:nth-child(2) {
-    flex: 0 0 auto !important;
-  }
-
-  .sg-legacy-plate label small,
   .sg-specbundle label small {
     white-space: normal;
   }

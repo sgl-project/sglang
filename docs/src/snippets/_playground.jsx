@@ -1474,7 +1474,7 @@ export const Playground = ({ config }) => {
                 )}
                 {hasRatios && (
                   <span className="sg-pg-field" style={s.field}>
-                    <span id={`sg-pg-lbl-${axisId}-host-ratio`} style={s.fieldLabel}>Host ratio</span>
+                    <span id={`sg-pg-lbl-${axisId}-host-ratio`} style={s.fieldLabel}>Host Ratio</span>
                     {renderSelect(value.hostRatio, fc.hostRatios,
                       (v) => setSlot("hostRatio", v), base, undefined,
                       { selectId: `${axisId}-host-ratio`, labelId: `sg-pg-lbl-${axisId}-host-ratio` })}
@@ -2379,7 +2379,7 @@ export const Playground = ({ config }) => {
     const owner = gh.owner || "sgl-project";
     const repo  = gh.repo  || "sglang";
     const tmpl  = gh.issueTemplate || "3-playground-verified-cell.yml";
-    const cookbookModel = gh.cookbookModel || "deepseek-ai/deepseek-v4";
+    const cookbookModel = gh.cookbookModel || config.modelName || "";
     const combo = `${sel.hw} / ${sel.variant} / ${sel.quant} / ${sel.strategy} / ${sel.nodes}`;
     const params = new URLSearchParams({
       template: tmpl,
@@ -3794,7 +3794,7 @@ export const Playground = ({ config }) => {
               </div>
             ) : (
               <code style={s.baseStripSummary}>
-                (no verified cell at the current Deploy selection, showing playground only)
+                (No verified cell at the current Deployment selection, showing Playground overrides only)
               </code>
             )}
           </div>
@@ -3874,7 +3874,7 @@ export const Playground = ({ config }) => {
       <div className="sg-pg-cmd-card sg-pg-cmd-card--split" style={s.card}>
         <div className="sg-pg-cmd-title">
           <span>Command</span>
-          <small>compare with base</small>
+          <small>Compare with base</small>
         </div>
         <div style={s.commandWrap}>
           <div className="sg-cmd-head" style={s.commandHeader}>
@@ -4052,7 +4052,7 @@ export const Playground = ({ config }) => {
           </div>
           <div style={s.commandWrap}>
             <div style={s.commandHeader}>
-              <div style={{ fontSize: 11, opacity: 0.7 }}>port {pdRouter.port}</div>
+              <div style={{ fontSize: 11, opacity: 0.7 }}>Port {pdRouter.port}</div>
               <button
                 type="button"
                 className="sg-command-action-btn"
@@ -4104,7 +4104,7 @@ export const Playground = ({ config }) => {
           </div>
           {pdRouter && (
             <p style={{ fontSize: 11, opacity: 0.85, marginTop: 8 }}>
-              <strong>PD-Disaggregation active.</strong>{" "}
+              <strong>PD disaggregation active.</strong>{" "}
               {curlFooterInfo.kind === "host-routed" ? (
                 <>This targets the router on <code>:{pdRouter.port}</code>. Client traffic must not hit the role servers directly.</>
               ) : curlFooterInfo.kind === "host-fixed" ? (
@@ -4122,7 +4122,7 @@ export const Playground = ({ config }) => {
               {curlFooterInfo.kind === "host-role" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is set by the PD role.</>)}
               {curlFooterInfo.kind === "host-fixed" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>. Port <span style={s.modalFooterCode}>{curlFooterInfo.port}</span> is fixed by this recipe.</>)}
               {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
-              {curlFooterInfo.kind === "generic" && "Edit placeholder values in Env."}
+              {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
             </p>
             <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => setModal("env")}>
               {renderUiIcon("env")}
@@ -4193,7 +4193,7 @@ export const Playground = ({ config }) => {
           </div>
           <div className="sg-modal-foot" style={s.modalFooter}>
             <p style={s.modalFooterNote}>
-              Values persist in localStorage and are shared with the Deployment panel.
+              Values persist in browser storage and are shared with the Deployment panel.
             </p>
             <div className="sg-modal-actions" style={s.modalActionGrid}>
               <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}>Cancel</button>
@@ -4218,7 +4218,7 @@ export const Playground = ({ config }) => {
             <p style={{ fontSize: 12, opacity: 0.85, marginTop: 0, marginBottom: 12 }}>
               You've put together a combination that isn't in the verified
               catalog yet. After you've run the command end-to-end on the
-              target hardware, this submits a pre-filled GitHub Issue that a
+              target hardware, this submits a pre-filled GitHub issue that a
               maintainer can convert into a PR.
             </p>
 
@@ -4286,7 +4286,7 @@ export const Playground = ({ config }) => {
               id="sg-pg-submit-version"
               className="sg-command-input"
               style={{ ...s.formInput, width: "100%", boxSizing: "border-box" }}
-              placeholder="sglang==0.5.4  (or git SHA abc1234)"
+              placeholder="sglang==0.5.4 (or git SHA abc1234)"
               value={submitDraft.sglangVersion}
               onChange={(e) => setSubmitDraft({ ...submitDraft, sglangVersion: e.target.value })}
             />
@@ -4313,7 +4313,7 @@ export const Playground = ({ config }) => {
             />
 
             <p style={{ fontSize: 11, lineHeight: 1.65, opacity: 0.7, marginTop: 10, marginBottom: 0 }}>
-              The CTA opens a pre-filled GitHub Issue using the{" "}
+              This button opens a pre-filled GitHub issue using the{" "}
               <code>3-playground-verified-cell.yml</code> template. A
               maintainer with the listed hardware will review and convert it
               into a cookbook PR.
@@ -4323,7 +4323,7 @@ export const Playground = ({ config }) => {
             <div className="sg-modal-foot" style={s.modalFooter}>
               {!submitReady && (
                 <p style={s.modalFooterNote}>
-                  Tick all attestations and fill SGLang version to enable submit.
+                  Check all attestations and enter an SGLang version to enable submission.
                 </p>
               )}
               <div className="sg-modal-actions" style={{ display: "inline-flex", gap: 8, marginLeft: "auto" }}>
