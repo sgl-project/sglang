@@ -8,8 +8,8 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include "canary_bindings.cuh"
 #include "canary_common.cuh"
-#include "canary_label_rows.cuh"
 #include <cstdint>
 
 namespace sglang {

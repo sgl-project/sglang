@@ -15,8 +15,8 @@ struct RealKvSourceHandle {
   int64_t row_stride_bytes;      // tensor.stride(0) in bytes: one row per page
   int64_t segment_stride_bytes;  // between a slot's segments within its row
   int32_t page_size;
-  int32_t num_bytes_per_token;  // between consecutive slots of one segment
-  int32_t read_bytes;           // per segment
+  int32_t token_stride_bytes;  // between consecutive slots of one segment
+  int32_t read_bytes_per_segment;
   int32_t num_segments;
 };
 
@@ -34,14 +34,14 @@ SGL_DEVICE uint64_t splitmix64_mix3(uint64_t a, uint64_t b, uint64_t c) {
 }
 
 // Folds slot_idx's bytes in one source, 16 aligned bytes at a time as two little-endian words:
-// read_bytes of each of its segments in order, or the first 16 bytes of its first segment in partial
+// read_bytes_per_segment of each of its segments in order, or the first 16 bytes of its first segment in partial
 // mode. Matches _compute_real_kv_hash_scalar in kv_canary/verify_ref.py.
 SGL_DEVICE uint64_t real_kv_fold_one_source(const RealKvSourceHandle& src, int64_t slot_idx, RealKvHashMode mode) {
   const bool partial = mode == RealKvHashMode::kPartial;
   const int32_t num_segments = partial ? 1 : src.num_segments;
-  const int64_t read_bytes = partial ? static_cast<int64_t>(16) : src.read_bytes;
+  const int64_t read_bytes = partial ? static_cast<int64_t>(16) : src.read_bytes_per_segment;
   const uint8_t* slot_bytes = src.tensor + (slot_idx / src.page_size) * src.row_stride_bytes +
-                              (slot_idx % src.page_size) * static_cast<int64_t>(src.num_bytes_per_token);
+                              (slot_idx % src.page_size) * static_cast<int64_t>(src.token_stride_bytes);
   uint64_t acc = 0ULL;
   for (int32_t segment = 0; segment < num_segments; ++segment) {
     const uint8_t* segment_bytes = slot_bytes + segment * src.segment_stride_bytes;

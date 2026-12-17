@@ -198,7 +198,7 @@ class _MaterializedRealKvSource(NamedTuple):
     tensor_u8: torch.Tensor
     row_lookup: dict[int, int]
     page_size: int
-    num_bytes_per_token: int
+    token_stride_bytes: int
     effective_read_bytes: int
     effective_num_segments: int
     segment_stride_bytes: int
@@ -242,8 +242,8 @@ def materialize_real_kv_sources(
                 tensor_u8=tensor_u8,
                 row_lookup={row: i for i, row in enumerate(rows)},
                 page_size=source.page_size,
-                num_bytes_per_token=source.num_bytes_per_token,
-                effective_read_bytes=16 if partial else source.read_bytes,
+                token_stride_bytes=source.token_stride_bytes,
+                effective_read_bytes=16 if partial else source.read_bytes_per_segment,
                 effective_num_segments=1 if partial else source.num_segments,
                 segment_stride_bytes=source.segment_stride_bytes,
             )
@@ -264,7 +264,7 @@ def _compute_real_kv_hash_scalar(
     for source in host_sources:
         row = source.row_lookup[slot_idx // source.page_size]
         col_within_page = slot_idx % source.page_size
-        col_start = col_within_page * source.num_bytes_per_token
+        col_start = col_within_page * source.token_stride_bytes
 
         # A slot's segments fold as one run of bytes: each is a multiple of 16
         # bytes, so no 8-byte word straddles two of them.

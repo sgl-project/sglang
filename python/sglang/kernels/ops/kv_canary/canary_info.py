@@ -6,7 +6,7 @@ import torch
 
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.ops.kv_canary._dispatch import use_torch_reference
-from sglang.kernels.ops.kv_canary.label_rows import as_label_rows, is_paged
+from sglang.kernels.ops.kv_canary.label_rows import as_label_rows, needs_page_addressing
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -70,7 +70,7 @@ def launch_canary_info_kernel(
         return
 
     label_rows = as_label_rows(canary_buf)
-    _jit_canary_info_module(is_paged(label_rows)).canary_info_cuda(
+    _jit_canary_info_module(needs_page_addressing(label_rows)).canary_info_cuda(
         label_rows,
         out_cache_loc,
         next_token_ids,

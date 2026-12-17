@@ -9,8 +9,8 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include "canary_bindings.cuh"
 #include "canary_common.cuh"
-#include "canary_label_rows.cuh"
 #include <cstdint>
 
 namespace sglang {
@@ -133,15 +133,6 @@ __global__ void canary_verify_kernel(const VerifyKernelParams __grid_constant__ 
   }
 }
 
-// API source of truth: docstring of canary_verify_step in python/sglang/kernels/ops/kv_canary/verify.py.
-//
-// ABI notes:
-// - real_kv_buf_0 .. real_kv_buf_3 are 4 fixed uint8 tensor slots. Unused slots are dummy 1-byte tensors;
-//   the host wrapper leaves their parameters zero.
-// - real_kv_source_params is a CPU int32 tensor of shape [kMaxRealKvSources, kRealKvSourceFieldsPerEntry]:
-//   per-source (page_size, num_bytes_per_token, read_bytes, num_segments, segment_stride_bytes). Lives on
-//   CPU because the host wrapper materializes it from a tuple of Python dataclasses.
-// - num_sources is passed as int64 (tvm-ffi scalar convention) but always in [0, kMaxRealKvSources].
 template <bool CHECK_VERIFY_EXPECTED_TOKEN, bool PAGED>
 struct CanaryVerifyKernel {
   static void
@@ -194,51 +185,9 @@ struct CanaryVerifyKernel {
         .verify(slot_run_counter)
         .verify(kernel_run_counter);
 
-    // Real-KV sources are CUDA byte views with one row per page. The CPU parameter
-    // table describes the segments to read from each source.
-    SymbolicSize N_real_kv_rows_0 = {"real_kv_rows_0"};
-    SymbolicSize N_real_kv_cols_0 = {"real_kv_cols_0"};
-    TensorMatcher({N_real_kv_rows_0, N_real_kv_cols_0})
-        .with_strides({-1, 1})
-        .with_dtype<uint8_t>()
-        .with_device<kDLGPU>(device_)
-        .verify(real_kv_buf_0);
-    SymbolicSize N_real_kv_rows_1 = {"real_kv_rows_1"};
-    SymbolicSize N_real_kv_cols_1 = {"real_kv_cols_1"};
-    TensorMatcher({N_real_kv_rows_1, N_real_kv_cols_1})
-        .with_strides({-1, 1})
-        .with_dtype<uint8_t>()
-        .with_device<kDLGPU>(device_)
-        .verify(real_kv_buf_1);
-    SymbolicSize N_real_kv_rows_2 = {"real_kv_rows_2"};
-    SymbolicSize N_real_kv_cols_2 = {"real_kv_cols_2"};
-    TensorMatcher({N_real_kv_rows_2, N_real_kv_cols_2})
-        .with_strides({-1, 1})
-        .with_dtype<uint8_t>()
-        .with_device<kDLGPU>(device_)
-        .verify(real_kv_buf_2);
-    SymbolicSize N_real_kv_rows_3 = {"real_kv_rows_3"};
-    SymbolicSize N_real_kv_cols_3 = {"real_kv_cols_3"};
-    TensorMatcher({N_real_kv_rows_3, N_real_kv_cols_3})
-        .with_strides({-1, 1})
-        .with_dtype<uint8_t>()
-        .with_device<kDLGPU>(device_)
-        .verify(real_kv_buf_3);
-    TensorMatcher({static_cast<int64_t>(kMaxRealKvSources), static_cast<int64_t>(kRealKvSourceFieldsPerEntry)})
-        .with_dtype<int32_t>()
-        .with_device<kDLCPU>()
-        .verify(real_kv_source_params);
-
     const int32_t verify_capacity = static_cast<int32_t>(N_verify.unwrap());
     const int32_t ring_capacity = static_cast<int32_t>(N_ring.unwrap());
     const DLDevice device = device_.unwrap();
-
-    RuntimeCheck(
-        num_sources >= 0 && num_sources <= static_cast<int64_t>(kMaxRealKvSources),
-        "canary_verify: num_sources must be in [0, ",
-        static_cast<int64_t>(kMaxRealKvSources),
-        "], got ",
-        num_sources);
 
     VerifyKernelParams p{};
     p.labels = labels;
@@ -256,19 +205,12 @@ struct CanaryVerifyKernel {
     p.slot_run_counter = static_cast<int64_t*>(slot_run_counter.data_ptr());
     p.kernel_run_counter = static_cast<int64_t*>(kernel_run_counter.data_ptr());
 
-    // Materialize the source handle array on the host. The CPU param tensor carries the per-source ints.
-    const int32_t* params = static_cast<const int32_t*>(real_kv_source_params.data_ptr());
-    tvm::ffi::TensorView source_bufs[kMaxRealKvSources] = {real_kv_buf_0, real_kv_buf_1, real_kv_buf_2, real_kv_buf_3};
-    for (int s = 0; s < kMaxRealKvSources; ++s) {
-      const int32_t* source_params = params + s * kRealKvSourceFieldsPerEntry;
-      p.sources[s].tensor = static_cast<const uint8_t*>(source_bufs[s].data_ptr());
-      p.sources[s].row_stride_bytes = source_bufs[s].stride(0);
-      p.sources[s].segment_stride_bytes = source_params[kRealKvSourceFieldSegmentStrideBytes];
-      p.sources[s].page_size = source_params[kRealKvSourceFieldPageSize];
-      p.sources[s].num_bytes_per_token = source_params[kRealKvSourceFieldNumBytesPerToken];
-      p.sources[s].read_bytes = source_params[kRealKvSourceFieldReadBytes];
-      p.sources[s].num_segments = source_params[kRealKvSourceFieldNumSegments];
-    }
+    match_real_kv_sources(
+        p.sources,
+        {real_kv_buf_0, real_kv_buf_1, real_kv_buf_2, real_kv_buf_3},
+        real_kv_source_params,
+        num_sources,
+        device_);
     p.num_sources = static_cast<int32_t>(num_sources);
     p.real_kv_hash_mode = static_cast<RealKvHashMode>(real_kv_hash_mode);
 
