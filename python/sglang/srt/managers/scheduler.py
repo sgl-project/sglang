@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from torch.cuda import Stream as CudaStream
 
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.scala.prefill_budget import ScalaPrefillGraph
 
 try:
     from sglang.kernels.ops.mamba.triton_ops import (
@@ -566,6 +567,7 @@ class Scheduler(
     rust_server: Optional[RustServer] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
+    scala_prefill_graph: Optional["ScalaPrefillGraph"] = None
 
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
@@ -1618,6 +1620,20 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        self.scala_prefill_graph = None
+        if (
+            get_memory().enable_scala
+            and self.disaggregation_mode != DisaggregationMode.DECODE
+        ):
+            from sglang.srt.scala.prefill_budget import ScalaPrefillGraph
+
+            runner = self.tp_worker.model_runner
+            if runner.scala_runtime.requires_prefill_graph:
+                self.scala_prefill_graph = ScalaPrefillGraph(
+                    runner.prefill_cuda_graph_runner,
+                    chunk_size=self.chunked_prefill_size,
+                    disable_radix_cache=self.disable_radix_cache,
+                )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4566,6 +4582,10 @@ class Scheduler(
         finished and leaves for no list."""
         # Earlier arrivals queue first, before a rejected request's error.
         self._flush_linker_ingress_batch()
+        if self.scala_prefill_graph is not None:
+            if error := self.scala_prefill_graph.validate_request(req):
+                self._reject_bad_request(req, error)
+                return
         if self._uses_pp_linker_boundary():
             req.pp_linker_verdict_end = req.pp_linker_owed_verdict_end()
         # Every request the scheduler keeps owes its output from here; one rejected
@@ -5474,6 +5494,8 @@ class Scheduler(
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
+        if self.scala_prefill_graph is not None:
+            adder.scala_prefill_graph = self.scala_prefill_graph
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
@@ -5687,6 +5709,26 @@ class Scheduler(
                     unschedulable.append(req)
                     continue
                 break
+
+        if (
+            self.scala_prefill_graph is not None
+            and adder.unreplayable_prefill is not None
+        ):
+            req, tokens = adder.unreplayable_prefill
+            reason = FINISH_ABORT(
+                f"SCALA cannot replay a prefill CUDA graph for {tokens} tokens.",
+                HTTPStatus.BAD_REQUEST,
+            )
+            if req is resumed_req:
+                # An earlier chunk may still be in flight under overlap.
+                self._pending_chunked_abort_req = req
+                self._pending_chunked_abort_reason = reason
+            else:
+                if self.disaggregation_mode == DisaggregationMode.PREFILL:
+                    self.release_prefill_sender(req, abort_sender=True)
+                self.request_retirer.abort(
+                    req, reason=reason, finished_reason=reason.to_json()
+                )
 
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:

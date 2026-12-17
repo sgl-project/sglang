@@ -78,6 +78,7 @@ if TYPE_CHECKING:
         RequestRetirer,
     )
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+    from sglang.srt.scala.prefill_budget import ScalaPrefillGraph
 
 # Clip the estimation of max_new_tokens for the request whose max_new_tokens is very large.
 # This can prevent the server from being too conservative.
@@ -226,6 +227,8 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
 
 class PrefillAdder:
     _scala_admission = False
+    scala_prefill_graph: Optional[ScalaPrefillGraph] = None
+    unreplayable_prefill: Optional[Tuple[Req, int]] = None
 
     def __init__(
         self,
@@ -429,6 +432,22 @@ class PrefillAdder:
     def _admit(self, req: Req) -> None:
         self.can_run_list.append(req)
         self.counted_reqs.append(req)
+
+    def _can_replay_prefill(self, req: Req, extend_len: int) -> bool:
+        graph = self.scala_prefill_graph
+        tokens = self.log_input_tokens + extend_len
+        if graph.can_replay(req, len(self.can_run_list) + 1, tokens):
+            # Do not split a second request into an unreplayable final chunk.
+            if self.can_run_list and graph.chunk_size:
+                rest = len(req.full_untruncated_fill_ids) - req.prefix_len - extend_len
+                if 0 < rest <= graph.chunk_size:
+                    return graph.can_replay(req, 1, rest)
+            return True
+        # A combined size can land in a padding gap. Launch the current batch
+        # and retry the candidate alone before declaring it unsupported.
+        if not self.can_run_list:
+            self.unreplayable_prefill = (req, tokens)
+        return False
 
     @property
     def rem_total_tokens(self):
@@ -1115,6 +1134,8 @@ class PrefillAdder:
             credited_window_tokens=self._credited_window_tokens(req, req.prefix_len),
         ):
             return None
+        if self.scala_prefill_graph and not self._can_replay_prefill(req, new_len):
+            return None
         if self._scala_admission and not self.memory_budget.reserve_pages(
             prefix_len=req.prefix_len, seq_len=req.prefix_len + new_len
         ):
@@ -1465,6 +1486,10 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
+            if self.scala_prefill_graph and not self._can_replay_prefill(
+                req, admission.extend_len
+            ):
+                return AddReqResult.OTHER
             if self._scala_admission and not self.memory_budget.reserve_pages(
                 prefix_len=admission.prefix_len,
                 seq_len=admission.prefix_len + admission.extend_len,

@@ -65,7 +65,7 @@ def _prefill_capture_tokens(cfg, chunked_prefill_size: int) -> int:
     if chunked_prefill_size > 0:
         return chunked_prefill_size
     # Without chunking, batches of several requests stay below the input cap;
-    # a single longer request is still admitted alone, and no bucket covers it.
+    # admission checks a longer singleton against the actual captured buckets.
     return cfg.max_prefill_tokens
 
 
@@ -96,7 +96,7 @@ def check_scala_prefill_capture(
         logger.warning(
             "SCALA prefill CUDA graphs %s leave %d extend-size range(s) without a "
             "bucket within the 2x padding limit (first: %d..%d tokens); SCALA has no "
-            "eager prefill fallback, so such a prefill raises at runtime.",
+            "eager prefill fallback, so admission may reject such requests.",
             buckets,
             len(gaps),
             gaps[0][0],

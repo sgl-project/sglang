@@ -16,6 +16,54 @@ from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 
 
+class ScalaPrefillGraph:
+    """Check the captured runner before committing a request or a chunk."""
+
+    def __init__(self, runner, *, chunk_size: int | None, disable_radix_cache: bool):
+        from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+            PrefillCudaGraphRunner,
+        )
+
+        if not isinstance(runner, PrefillCudaGraphRunner):
+            raise ValueError("SCALA requires a captured prefill CUDA graph runner.")
+        self.runner = runner
+        self.chunk_size = chunk_size
+        # Otherwise only admission knows the length left after matching and cutting.
+        self.whole_prompt = chunk_size is None and disable_radix_cache
+
+    def validate_request(self, req) -> str | None:
+        # These features force eager dispatch regardless of the prefix match.
+        if req.input_embeds is not None:
+            return "SCALA prefill CUDA graphs do not support input_embeds."
+        if req.positional_embed_overrides is not None:
+            return (
+                "SCALA prefill CUDA graphs do not support positional_embed_overrides."
+            )
+        if req.token_indices_to_pool is not None:
+            return "SCALA prefill CUDA graphs do not support token_indices_to_pool."
+        if req.bidir_prefix_len >= 0:
+            return "SCALA prefill CUDA graphs do not support bidir_prefix_len."
+        if self.whole_prompt and len(req.origin_input_ids) > self.runner.max_num_tokens:
+            return (
+                f"SCALA cannot prefill {len(req.origin_input_ids)} tokens without "
+                f"chunking. The largest graph covers {self.runner.max_num_tokens} tokens."
+            )
+        return None
+
+    def can_replay(self, req, batch_size: int, num_tokens: int) -> bool:
+        return self.runner.can_replay_locally(
+            batch_size=batch_size,
+            num_tokens=num_tokens,
+            input_embeds=req.input_embeds,
+            replace_embeds=req.positional_embed_overrides,
+            prefix_lens=None,
+            is_target_verify=False,
+            capture_hidden_mode=req.return_hidden_states_mode,
+            return_logprob=req.return_logprob,
+            has_bidir_blocks=req.bidir_prefix_len >= 0,
+        )
+
+
 class ScalaPrefillBudget(PrefillBudget):
     # Gate state of one prefill pass (the adder builds one budget per pass).
     reserved_tokens = 0
