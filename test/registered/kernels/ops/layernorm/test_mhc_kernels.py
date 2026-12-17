@@ -261,7 +261,31 @@ def _mhc_mix_reference(x, w, scale, base):
     return pre, post, comb
 
 
-@pytest.mark.parametrize("num_tokens", [32, 33, 64, 128, 257, 4096, 4097, 8192])
+@pytest.mark.parametrize("num_tokens", [96, 512, 513, 4010])
+def test_hopper_bf16x3_last_k_tiles(num_tokens):
+    from sglang.srt.utils import is_sm90_supported
+
+    if not is_sm90_supported():
+        pytest.skip("Hopper compensated mHC dispatch")
+
+    # Exercise the last two K tiles of each slice in the third dot product.
+    # Each post logit is exactly 16 * 128 / 2048 - 1 = 0 before sigmoid.
+    x = torch.ones((num_tokens, 20480), device="cuda", dtype=torch.bfloat16)
+    parts = [x.new_zeros((24, x.shape[1])) for _ in range(3)]
+    parts[2].view(24, 16, -1)[:, :, -128:] = 1
+    scale = torch.full((3,), 1.0 / 2048, device="cuda", dtype=torch.float32)
+    base = torch.full((24,), -1.0, device="cuda", dtype=torch.float32)
+
+    for _ in range(10):
+        _, post, _ = mhc.hc_mix_stats_sinkhorn_bf16x3(
+            x, parts, scale, base, sinkhorn_iters=20, rms_eps=0.0, hc_eps=1e-6
+        )
+        torch.testing.assert_close(post, torch.ones_like(post), rtol=0, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "num_tokens", [32, 33, 64, 128, 257, 513, 1280, 4096, 4097, 8192]
+)
 def test_hopper_compensated_mhc(num_tokens):
     from sglang.srt.environ import envs
     from sglang.srt.models import deepseek_v4_mhc as model_mhc

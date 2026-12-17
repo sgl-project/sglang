@@ -2638,23 +2638,40 @@ def _hc_mix_stats_bf16x3_kernel(
     MIX_PAD: tl.constexpr,
     BLOCK_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    SPLIT_SQ: tl.constexpr,
+    RELOAD_SQ: tl.constexpr,
 ):
     # M stays runtime-valued so variable prefill lengths reuse the same binary.
     rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
     cols = tl.arange(0, MIX_PAD)
     start = tl.program_id(1) * K_PER_SLICE
     ks = start + tl.arange(0, BLOCK_K)
+    # On SM90 with Triton 3.8, using the same X tile for WGMMA and the
+    # sum of squares can corrupt the low-part dot at the end of the loop.
+    # Small grids have room to compute the reduction in independent CTAs.
+    if SPLIT_SQ:
+        if tl.program_id(2) == 1:
+            sq = tl.zeros((BLOCK_M,), tl.float32)
+            for block in range(K_PER_SLICE // BLOCK_K):
+                k = ks + block * BLOCK_K
+                x = tl.load(
+                    X + rows[:, None].to(tl.int64) * K + k[None, :],
+                    rows[:, None] < M,
+                    0,
+                )
+                xf = x.to(tl.float32)
+                sq += tl.sum(xf * xf, 1)
+            tl.store(SQ + tl.program_id(1) * M + rows, sq, rows < M)
+            return
+
     hi = tl.zeros((BLOCK_M, MIX_PAD), tl.float32)
     mid = tl.zeros((BLOCK_M, MIX_PAD), tl.float32)
     lo = tl.zeros((BLOCK_M, MIX_PAD), tl.float32)
     sq = tl.zeros((BLOCK_M,), tl.float32)
     for block in range(K_PER_SLICE // BLOCK_K):
         k = ks + block * BLOCK_K
-        x = tl.load(
-            X + rows[:, None].to(tl.int64) * K + k[None, :],
-            rows[:, None] < M,
-            0,
-        )
+        x_ptrs = X + rows[:, None].to(tl.int64) * K + k[None, :]
+        x = tl.load(x_ptrs, rows[:, None] < M, 0)
         offsets = cols[None, :] * K + k[:, None]
         w_hi = tl.load(W_HI + offsets, cols[None, :] < MIX_COLS, 0)
         w_mid = tl.load(W_MID + offsets, cols[None, :] < MIX_COLS, 0)
@@ -2662,13 +2679,18 @@ def _hc_mix_stats_bf16x3_kernel(
         hi = tl.dot(x, w_hi, hi)
         mid = tl.dot(x, w_mid, mid)
         lo = tl.dot(x, w_lo, lo)
-        xf = x.to(tl.float32)
-        sq += tl.sum(xf * xf, 1)
+        if not SPLIT_SQ:
+            if RELOAD_SQ:
+                # Keep this load separate from the pipelined dot operand.
+                x = tl.load(x_ptrs, rows[:, None] < M, 0, volatile=True)
+            xf = x.to(tl.float32)
+            sq += tl.sum(xf * xf, 1)
     offsets = (tl.program_id(1) * M + rows[:, None]) * MIX_COLS + cols[None, :]
     tl.store(
         MIX + offsets, (hi + mid) + lo, (rows[:, None] < M) & (cols[None, :] < MIX_COLS)
     )
-    tl.store(SQ + tl.program_id(1) * M + rows, sq, rows < M)
+    if not SPLIT_SQ:
+        tl.store(SQ + tl.program_id(1) * M + rows, sq, rows < M)
 
 
 def hc_mix_stats_sinkhorn_bf16x3(
@@ -2685,11 +2707,13 @@ def hc_mix_stats_sinkhorn_bf16x3(
     m, k = x.shape
     mix = (2 + hc_mult) * hc_mult
     hopper_medium = get_platform().is_sm90 and 32 <= m < 4096
+    # With 16 K slices and 64 rows per tile, 512 rows give 128 dot CTAs.
+    split_sq = hopper_medium and not decode_grid and m <= 512
     if decode_grid:
         slices, block_m = 64, 64
     else:
         slices = _HC_MIX_COMPENSATED_SLICES
-        block_m = 64 if hopper_medium else _HC_MIX_BF16X3_BLOCK_M
+        block_m = 64 if split_sq else _HC_MIX_BF16X3_BLOCK_M
     assert x.is_contiguous() and x.dtype == torch.bfloat16
     assert decode_grid or hopper_medium or 4096 <= m <= 65536
     assert k % (slices * _HC_MIX_BF16X3_BLOCK_K) == 0
@@ -2703,7 +2727,8 @@ def hc_mix_stats_sinkhorn_bf16x3(
     pre = torch.empty((m, hc_mult), device=x.device, dtype=torch.float32)
     post = torch.empty_like(pre)
     comb = torch.empty((m, hc_mult, hc_mult), device=x.device, dtype=torch.float32)
-    _hc_mix_stats_bf16x3_kernel[(triton.cdiv(m, block_m), slices)](
+    grid = (triton.cdiv(m, block_m), slices, 2 if split_sq else 1)
+    _hc_mix_stats_bf16x3_kernel[grid](
         x,
         *weight_parts,
         part_mix,
@@ -2715,6 +2740,8 @@ def hc_mix_stats_sinkhorn_bf16x3(
         MIX_PAD=triton.next_power_of_2(mix),
         BLOCK_K=_HC_MIX_BF16X3_BLOCK_K,
         BLOCK_M=block_m,
+        SPLIT_SQ=split_sq,
+        RELOAD_SQ=hopper_medium and not decode_grid and not split_sq,
         num_warps=4,
         num_stages=3,
     )
