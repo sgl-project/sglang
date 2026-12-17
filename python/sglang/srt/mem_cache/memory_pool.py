@@ -3022,6 +3022,10 @@ class MHATokenToKVPool(KVCache, MHAKVView):
                     k_shape, v_shape = self._kv_buffer_shapes()
 
                     def _zeros(shape):
+                        if self.store_dtype == getattr(torch, "float4_e2m1fn_x2", None):
+                            return torch.zeros(
+                                shape, dtype=torch.uint8, device=self.device
+                            ).view(self.store_dtype)
                         return torch.zeros(
                             shape, dtype=self.store_dtype, device=self.device
                         )
