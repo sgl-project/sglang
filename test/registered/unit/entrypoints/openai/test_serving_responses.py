@@ -79,6 +79,7 @@ def test_glm45_skipped_think_response_and_stream(constrained):
         store=False,
         text={"format": {"type": "json_object"}} if constrained else None,
     )
+    request.to_sampling_params()
     terminal = engine_chunk("answer", finish=True)
     terminal["meta_info"]["finish_reason"] = {"type": "stop", "matched": 4}
     output = serving._make_response_output_items(

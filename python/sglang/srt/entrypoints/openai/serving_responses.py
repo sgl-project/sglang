@@ -79,6 +79,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
     UsageInfo,
+    has_answer_grammar,
 )
 from sglang.srt.entrypoints.openai.responses_adapters import (
     custom_tool_description,
@@ -848,6 +849,14 @@ class OpenAIServingResponses(OpenAIServingChat):
                     )
                 except ValueError as e:
                     return self.create_error_response(str(e))
+
+            # Match the tokenizer manager's effective sampling parameters.
+            request._answer_grammar = has_answer_grammar(
+                {
+                    **(get_serving().preferred_sampling_params or {}),
+                    **adapted_request.sampling_params,
+                }
+            )
 
             # Store the input messages
             persist = self.enable_response_store and bool(request.store)

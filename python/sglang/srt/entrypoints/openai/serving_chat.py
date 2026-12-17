@@ -84,6 +84,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolCallProcessingResult,
     ToolChoice,
     TopLogprob,
+    has_answer_grammar,
 )
 from sglang.srt.entrypoints.openai.serving_base import (
     OpenAIServingBase,
@@ -1889,6 +1890,13 @@ class OpenAIServingChat(OpenAIServingBase):
                     processed_messages.message_start_tool_call_constraint
                 ),
             )
+        # Match the tokenizer manager's effective sampling parameters.
+        request._answer_grammar = has_answer_grammar(
+            {
+                **(get_serving().preferred_sampling_params or {}),
+                **adapted_request.sampling_params,
+            }
+        )
         return adapted_request, request
 
     def _tool_call_constraint(
