@@ -16,9 +16,19 @@
 namespace sglang {
 
 #ifdef USE_ROCM
+// RDNA (gfx10xx/11xx/12xx) executes in wave32; only CDNA/GCN (__GFX9__) is wave64.
+// The !__HIP_DEVICE_COMPILE__ arm keeps the host pass agreeing with the widest
+// device, matching kernels/aot/include/utils.h. BallotMask stays 64-bit on ROCm
+// regardless of lane count: HIP's __ballot_sync static_asserts a 64-bit mask on
+// every target, so only the lane count and the full-wave mask may narrow.
+#if defined(__GFX9__) || !defined(__HIP_DEVICE_COMPILE__)
 constexpr int WARP_SIZE = 64;
+constexpr uint64_t FULL_WARP_MASK = 0xFFFFFFFFFFFFFFFFull;
+#else
+constexpr int WARP_SIZE = 32;
+constexpr uint64_t FULL_WARP_MASK = 0xFFFFFFFFull;
+#endif
 using BallotMask = uint64_t;
-constexpr BallotMask FULL_WARP_MASK = 0xFFFFFFFFFFFFFFFFull;
 #else
 constexpr int WARP_SIZE = 32;
 using BallotMask = unsigned int;
