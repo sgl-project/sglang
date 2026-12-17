@@ -20,6 +20,7 @@ layout; the scale parameters keep their checkpoint dtype (e8m0 has the same widt
 
 import functools
 import inspect
+import os
 from types import SimpleNamespace
 
 import torch
@@ -403,12 +404,39 @@ def uses_fused_front(experts, gate, x) -> bool:
     )
 
 
+_COMBINE_BF16_AR = os.environ.get("SGLANG_INKLING2_MOE_COMBINE_BF16_AR", "0") == "1"
+
+
+def _try_bf16_combine(group, out):
+    """Use the custom BF16 EP path where the upcast-capable backend is available."""
+    ca = group.ca_comm
+    if (
+        out.dtype != torch.bfloat16
+        or ca is None
+        or not hasattr(ca, "custom_all_reduce_upcast")
+        or group.pymscclpp_comm is not None
+        or getattr(group, "_fi_workspace_hint", None) is not None
+        or torch.compiler.is_compiling()
+    ):
+        return None
+    return ca.custom_all_reduce(out)
+
+
 def _reduce(experts, out, tokens, combine, dtype):
     if experts.ep_size > 1:
-        # The fake-quantized path's dtypes: FP32 sums for small batches, bf16 above (stage 2 writes bf16)
+        group = get_parallel().moe_ep_group
         if tokens <= BF16_COMBINE_MIN_TOKENS:
+            if (
+                _COMBINE_BF16_AR
+                and combine
+                and dtype == torch.bfloat16
+                and is_gfx95_supported()
+            ):
+                reduced = _try_bf16_combine(group, out)
+                if reduced is not None:
+                    return reduced
             out = out.float()
-        out = get_parallel().moe_ep_group.all_reduce(out)
+        out = group.all_reduce(out)
     if not combine:
         return RoutedOutput(out, None, 0)
     return out.to(dtype)
