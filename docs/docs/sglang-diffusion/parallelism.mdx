@@ -103,16 +103,6 @@ mis-mapped layout stays numerically correct and silently loses the performance
   leave `--sp-degree` unset to have it derived so the degrees multiply to
   `num_gpus`.
 
-## Spatial-parallel VAE decoding on CPU
-
-Spatial-parallel VAE convolutions exchange top and bottom halo rows between
-neighboring decode ranks. CPU/Gloo sends and receives require
-default-contiguous buffers, even when the convolution input uses channels-last
-layout. The runtime packs only the communicated rows and reuses compatible
-receive buffers; it does not change the input layout, padding mode, or
-accelerator halo layout. This applies to both the concatenated and in-place
-halo exchange paths.
-
 ## The Ulysses transport
 
 On CUDA, the plain Ulysses all-to-all normally uses NCCL. On a single host
