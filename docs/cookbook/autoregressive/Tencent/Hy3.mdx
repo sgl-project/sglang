@@ -175,7 +175,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 <table style={{width: "100%", borderCollapse: "collapse"}}>
   <thead>
-    <tr style={{borderBottom: "2px solid #0052d9"}}>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Parameter</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Value</th>
     </tr>
@@ -204,7 +204,7 @@ import { Playground } from "/src/snippets/_playground.jsx";
 
 <table style={{width: "100%", borderCollapse: "collapse"}}>
   <thead>
-    <tr style={{borderBottom: "2px solid #0052d9"}}>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Hardware</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Device memory</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>TP</th>
