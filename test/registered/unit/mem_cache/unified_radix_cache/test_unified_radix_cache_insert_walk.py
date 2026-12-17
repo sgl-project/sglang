@@ -62,9 +62,9 @@ register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd")
 class TestResumableInsertWalk(UnifiedRadixCacheFixtures, CustomTestCase):
     cfg = CacheConfig()
 
-    def test_walk_backup_can_host_evict_on_path_h_leaf(self):
-        """A crossing node's backup runs at its walk step, so its host eviction
-        can still take an H-leaf deeper on the inserted path."""
+    def test_crossing_backup_keeps_the_on_path_h_leaf(self):
+        """A crossing node's backup runs at flush, after the walk re-attached the
+        on-path H-leaf, so its host eviction takes another node and the leaf stays."""
         cache, allocator, req_to_token_pool = self._build_hicache_fixture()
 
         self._insert(cache, allocator, req_to_token_pool, [1, 2, 3, 4])
@@ -98,19 +98,17 @@ class TestResumableInsertWalk(UnifiedRadixCacheFixtures, CustomTestCase):
             self.assertTrue(cache.tree_core.is_full_device_evicted(filler))
         cache.dec_lock_ref(top, top_lock.to_dec_params())
 
-        # The crossing backup evicts exactly the on-path H-leaf, then the
-        # remaining suffix is recreated as a fresh leaf.
+        # The walk re-attaches the on-path H-leaf and hangs the suffix below it.
         cache.write_through_threshold = cache.tree_core.get_node_hit_count(top) + 1
         self._insert(cache, allocator, req_to_token_pool, list(range(1, 13)))
         cache.writing_check(write_back=True)
 
         self.assertTrue(cache.tree_core.is_backuped(top))
-        self.assertNotIn(h_leaf, node_children(cache, top))
-        self.assertFalse(cache.tree_core.contains_node(h_leaf))
-        (child_key_len,) = {
-            node_key_length(cache, child) for child in node_children(cache, top)
-        }
-        self.assertEqual(child_key_len, 8)
+        self.assertEqual(node_children(cache, top), [h_leaf])
+        self.assertFalse(cache.tree_core.is_full_device_evicted(h_leaf))
+        self.assertTrue(cache.tree_core.is_backuped(h_leaf))
+        (suffix,) = node_children(cache, h_leaf)
+        self.assertEqual(node_key_length(cache, suffix), 4)
         cache.sanity_check()
 
     def test_insert_aborts_continuation_when_action_apply_fails(self):
@@ -121,7 +119,7 @@ class TestResumableInsertWalk(UnifiedRadixCacheFixtures, CustomTestCase):
         self._insert(cache, allocator, req_to_token_pool, [1, 2])
 
         with mock.patch.object(
-            cache, "_execute_and_commit_kv_backup", side_effect=RuntimeError("boom")
+            cache, "_queue_write_through_backup", side_effect=RuntimeError("boom")
         ):
             with self.assertRaises(RuntimeError):
                 self._insert(cache, allocator, req_to_token_pool, [1, 2, 3, 4])
@@ -288,8 +286,9 @@ class TestResumableInsertWalk(UnifiedRadixCacheFixtures, CustomTestCase):
         the finalizers, so a finalizer failure cannot strand the stale record."""
         cache, allocator, req_to_token_pool = self._build_hicache_fixture()
         cache.write_through_threshold = 1
-        # The leaf backs up on insert; its ack stays pending (no writing_check).
+        # The leaf backs up at flush; its ack stays pending (no writing_check).
         self._insert(cache, allocator, req_to_token_pool, [1, 2, 3, 4])
+        cache.flush_pending_backups()
         self.assertTrue(cache.ongoing_write_through)
 
         full_comp = cache.components[ComponentType.FULL]
