@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -35,7 +35,7 @@ from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils import empty_context, get_bool_env_var, get_compiler_backend
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
@@ -62,6 +62,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> None:
         self._decode_runner = cuda_graph_runner
         self._graphs: Dict[Any, Any] = {}
+        self._afd_packets = {}
         self._outputs: Dict[Any, Any] = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
@@ -458,14 +459,27 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         else:
             graph_ctx = torch.npu.graph
 
-        with graph_ctx(
-            graph,
-            pool=self._pool,
-            stream=self._capture_stream,
-            auto_dispatch_capture=True,
+        # CAMP2P control packets are host operations. Capture their actual
+        # order for each bucket, including all slices of a long activation.
+        packet_ctx = nullcontext()
+        if get_disagg().afd_config is not None:
+            from sglang.srt.hardware_backend.npu.afd.packets import record_packets
+
+            packet_ctx = record_packets()
+        with (
+            packet_ctx as packets,
+            graph_ctx(
+                graph,
+                pool=self._pool,
+                stream=self._capture_stream,
+                auto_dispatch_capture=True,
+            ),
         ):
             out = forward_fn()
 
+        self._afd_packets.pop(shape_key, None)
+        if packets is not None and (packets.data or packets.mega is not None):
+            self._afd_packets[shape_key] = packets
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
 
@@ -538,13 +552,30 @@ class NPUCudaGraphBackend(BaseGraphBackend):
                     return self.replay_with_input_update(
                         shape_key, seq_lens=None, cpu_update_input=cpu_update_input
                     )
+                lengths = self._decode_update_lengths(static_forward_batch)
+                attr_name = self.get_update_attr_name()
+                if shape_key in self._afd_packets and runner.enable_two_batch_overlap:
+                    from sglang.srt.hardware_backend.npu.afd.packets import (
+                        v2_tbo_lengths,
+                    )
+
+                    return self.replay_with_input_update(
+                        shape_key,
+                        seq_lens=None,
+                        cpu_update_input=v2_tbo_lengths(lengths, attr_name, hf_config),
+                    )
                 return self.replay_with_input_update(
                     shape_key,
-                    seq_lens=self._decode_update_lengths(static_forward_batch),
-                    attr_name=self.get_update_attr_name(),
+                    seq_lens=lengths,
+                    attr_name=attr_name,
                     attr_type=[],
                 )
+        packets = self._afd_packets.get(shape_key)
+        if packets is not None:
+            packets.submit()
         self._graphs[shape_key].replay()
+        if packets is not None:
+            packets.finish()
         return self._outputs[shape_key]
 
     def _eagle_draft_extend_update_lengths(self, runner, forward_batch):
@@ -599,8 +630,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         update_future = self._update_executor.submit(
             graph.update, cpu_update_input=cpu_update_input
         )
+        packets = self._afd_packets.get(shape_key)
+        if packets is not None:
+            packets.submit()
         graph.replay()
         update_future.result()
+        if packets is not None:
+            packets.finish()
 
         fence = self._device_module.Event()
         fence.record()
@@ -613,6 +649,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             self._rebind_fence.synchronize()
             self._rebind_fence = None
         self._graphs.clear()
+        self._afd_packets.clear()
         self._outputs.clear()
         self._pool = None
         self._decode_runner = None

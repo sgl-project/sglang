@@ -137,6 +137,18 @@ class TboAttnBackend(AttentionBackend):
                 tok_slice=tok_slice,
                 token_num_per_seq=token_num_per_seq,
             )
+            if (
+                forward_mode.is_decode()
+                and getattr(fb_view, "out_cache_loc_dsv4", None) is not None
+            ):
+                from sglang.srt.runtime_context import get_disagg
+
+                if get_disagg().afd_config is not None:
+                    from sglang.srt.hardware_backend.npu.afd.overlap import (
+                        bind_decode_slots,
+                    )
+
+                    bind_decode_slots(fb_view, child_fb_view, tok_slice)
             child.init_forward_metadata_out_graph(
                 forward_batch=child_fb_view, in_capture=False
             )
@@ -161,6 +173,17 @@ class TboAttnBackend(AttentionBackend):
                     )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        from sglang.srt.utils import is_npu
+
+        if is_npu():
+            from sglang.srt.runtime_context import get_disagg
+
+            if get_disagg().afd_config is not None:
+                from sglang.srt.hardware_backend.npu.afd.overlap import (
+                    prepare_local_batch,
+                )
+
+                prepare_local_batch(forward_batch)
         self.primary.init_forward_metadata(forward_batch=forward_batch)
         if forward_batch.tbo_children is not None:
             for child, forward_batch_child in zip(

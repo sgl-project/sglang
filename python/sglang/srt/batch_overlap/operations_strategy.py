@@ -80,6 +80,10 @@ def _compute_moe_deepseek_layer_operations_strategy_tbo(
     forward_mode: ForwardMode,
 ) -> OperationsStrategy:
     assert layer.is_layer_sparse, "dense layer TBO not yet implemented"
+    if getattr(layer.mlp, "afd", False):
+        from sglang.srt.hardware_backend.npu.afd.overlap import afd_strategy
+
+        return afd_strategy(layer, v4=False)
     if forward_mode == ForwardMode.EXTEND:
         return _compute_moe_deepseek_blog_prefill(layer)
     elif (
@@ -161,6 +165,10 @@ def compute_moe_deepseek_v4_layer_operations_strategy_tbo(
     layer: torch.nn.Module,
     forward_mode: ForwardMode,
 ) -> OperationsStrategy:
+    if getattr(layer.mlp, "afd", False):
+        from sglang.srt.hardware_backend.npu.afd.overlap import afd_strategy
+
+        return afd_strategy(layer)
     if forward_mode == ForwardMode.EXTEND:
         return _compute_moe_deepseek_v4_prefill(layer)
     else:

@@ -23,6 +23,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     ForwardMetadata,
 )
 from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
+    MAX_AFD_PREFILL_GRAPH_REQS,
     MAX_PREFILL_GRAPH_REQS,
     Dsv4PrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
@@ -38,7 +39,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import DSV4OutCacheLoc
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
     ragged_verify_token_rows,
@@ -3194,6 +3195,18 @@ class DeepseekV4AscendAttnBackend(
         )
         if self.use_captured_forward_metadata_for_breakable_cuda_graph:
             self.prefill_cuda_graph_max_batch_size = MAX_PREFILL_GRAPH_REQS
+            afd_config = get_disagg().afd_config
+            if afd_config is not None and get_parallel().tp_size == 1:
+                from sglang.srt.hardware_backend.npu.afd.config import AFDConfig
+
+                if not AFDConfig.parse(afd_config).draft_layers:
+                    # Each supported request count gets its own attention
+                    # graph. Larger batches retain the eager path.
+                    self.prefill_cuda_graph_max_batch_size = min(
+                        get_schedule().prefill_max_requests or 1,
+                        MAX_AFD_PREFILL_GRAPH_REQS,
+                    )
+                    self.prefill_cuda_graph_exact_batch_size = True
             logger.info(
                 "DSV4%s NPU breakable prefill graph: %s captured, "
                 "max %d request(s) per replay.",
@@ -3203,7 +3216,7 @@ class DeepseekV4AscendAttnBackend(
                     if self._dsv4_is_v41_model
                     else "compressor/indexer"
                 ),
-                MAX_PREFILL_GRAPH_REQS,
+                self.prefill_cuda_graph_max_batch_size,
             )
         elif self._dsv4_is_v41_model:
             logger.info(
@@ -4885,13 +4898,12 @@ class DeepseekV4AscendAttnBackend(
         hook copies them into fixed tensors and replaces every field a
         captured kernel reads by address.
         """
-        if forward_batch.batch_size > MAX_PREFILL_GRAPH_REQS:
+        limit = self.prefill_cuda_graph_max_batch_size or MAX_PREFILL_GRAPH_REQS
+        if forward_batch.batch_size > limit:
             raise RuntimeError(
                 "DSV4 prefill graph capture batch has "
                 f"{forward_batch.batch_size} requests, capacity is "
-                f"{MAX_PREFILL_GRAPH_REQS}. Reduce the prefill token bucket or "
-                "raise MAX_PREFILL_GRAPH_REQS after verifying zero-length "
-                "request slots."
+                f"{limit}. Reduce the prefill token bucket."
             )
         if forward_batch.can_run_tbo:
             raise RuntimeError(

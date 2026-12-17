@@ -24,6 +24,11 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
     """Validate and normalize PD-disaggregation server args."""
     cfg = resolving_view(server_args)
 
+    if getattr(cfg, "afd_config", None) is not None:
+        from sglang.srt.hardware_backend.npu.afd.config import validate_attention
+
+        validate_attention(cfg, model_config_of(server_args).hf_config)
+
     # "mooncake_tcp" is mooncake with the TCP transport forced: set MC_FORCE_TCP
     # so mooncake installs TcpTransport instead of RDMA, rewrite the backend to
     # mooncake, and skip RDMA HCA selection. Must run before backend-name checks.

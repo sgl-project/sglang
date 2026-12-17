@@ -75,6 +75,7 @@ from sglang.srt.models.dspark import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_parallel,
     get_platform,
 )
@@ -1047,7 +1048,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             if _uses_stage_local_draft_weights()
             else self._remap_dspark_weight_name
         )
+        afd = _is_npu and get_disagg().afd_config is not None
         for name, loaded_weight in weights:
+            if afd and ".experts." in name:
+                continue
             mapped = remap(name)
             if mapped is None:
                 continue

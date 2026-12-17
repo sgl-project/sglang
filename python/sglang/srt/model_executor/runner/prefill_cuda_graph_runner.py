@@ -410,6 +410,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _backend_vote_prefill_cuda_graph = None
     _backend_prefill_graph_replay_matches_eager = None
     _captured_attn_metadata_max_bs: Optional[int] = None
+    _exact_prefill_max_bs = 1
     _dcp_extend_active = False
     _kimi_k31_rocm_bcg = False
     _is_breakable_backend = False
@@ -808,6 +809,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self.attn_metadata_buffers: Optional[Dict[ShapeKey, object]] = (
             {} if self.use_captured_attn_metadata else None
         )
+        if (
+            self._captured_attn_metadata_max_bs is not None
+            and model_runner.attn_backend.prefill_cuda_graph_exact_batch_size
+        ):
+            self._captured_attn_metadata_max_bs = min(
+                self._captured_attn_metadata_max_bs, self.max_bs
+            )
+            self._exact_prefill_max_bs = self._captured_attn_metadata_max_bs
 
         # BCG and Full CG capture only the transformer body (layer_model.forward),
         # not the LM head + logits_processor — the eager tail keeps the captured
@@ -1304,7 +1313,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     "prefix batch has no captured FullCG variant"
                 )
                 variant = _chunked_prefix_variant(captured_n)
-        return ShapeKey(size=num_tokens, variant_label=variant)
+        return ShapeKey(
+            size=num_tokens,
+            variant_label=variant,
+            attention_variant=self._request_variant(forward_batch.batch_size)
+            if self._exact_prefill_max_bs > 1
+            else None,
+        )
+
+    @staticmethod
+    def _request_variant(bs: int) -> Optional[str]:
+        return f"requests_{bs}" if bs > 1 else None
 
     def _create_chunked_prefix_buffers(self) -> _ChunkedPrefixCaptureBuffers:
         """Allocate the stable chunk-metadata tensors shared by all variants."""
@@ -1775,7 +1794,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             hidden_states=self.static_draft_hidden_states[:num_tokens],
         )
 
-    def capture_prepare(self, num_tokens: int) -> tuple[ForwardBatch, AttentionBackend]:
+    def capture_prepare(
+        self, num_tokens: int, *, request_count: int = 1
+    ) -> tuple[ForwardBatch, AttentionBackend]:
         """Build a dummy prefill ForwardBatch for capture/warmup at this shape.
 
         Default tensor inputs are fresh literals; under a Breakable
@@ -1795,13 +1816,22 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             )
             if query_limit is not None:
                 context_length = min(context_length, query_limit)
-        # A prefill bucket is an aggregate token count. Capture it as the
-        # fewest synthetic requests, with every request containing no more
-        # than context_length tokens.
-        capture_seq_lens = [
-            min(context_length, num_tokens - start)
-            for start in range(0, num_tokens, context_length)
-        ]
+        if self._exact_prefill_max_bs > 1:
+            # Capture a real, nonempty request for every row of the page
+            # tables. The replay metadata supplies the actual boundaries.
+            if num_tokens > context_length * request_count:
+                raise ValueError(
+                    f"Prefill bucket {num_tokens} exceeds the capacity of "
+                    f"{request_count} request(s) with context length {context_length}"
+                )
+            per_req, extra = divmod(num_tokens, request_count)
+            capture_seq_lens = [per_req + (i < extra) for i in range(request_count)]
+        else:
+            # Use the fewest context-bounded synthetic requests.
+            capture_seq_lens = [
+                min(context_length, num_tokens - start)
+                for start in range(0, num_tokens, context_length)
+            ]
         if self.prefill_backend_name == Backend.FULL:
             # Full captures a fixed request-axis shape; unused slots are
             # zero-length sentinels after the context-bounded real requests.
@@ -2030,6 +2060,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         dp_flags = get_flags().dp
         dp_flags.prefill_graph_shape_has_rank_barrier = False
         self.capture_one_shape(num_tokens)
+        for bs in range(2, min(num_tokens, self._exact_prefill_max_bs) + 1):
+            self.capture_one_shape(num_tokens, request_count=bs)
         if self._capture_chunked_prefix:
             for captured_n in self._prefix_capture_variants:
                 self.capture_one_shape(
@@ -2105,12 +2137,16 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if prepare is not None:
             prepare(forward_batch)
 
-    def capture_one_shape(self, size: int, *, prefix_num_chunks: int = 0) -> None:
+    def capture_one_shape(
+        self, size: int, *, prefix_num_chunks: int = 0, request_count: int = 1
+    ) -> None:
         """Per-shape capture: build dummy ForwardBatch + run_once,
         delegate to backend. size is the prefill token count.
         """
         num_tokens = size
-        forward_batch, attn_backend = self.capture_prepare(num_tokens)
+        forward_batch, attn_backend = self.capture_prepare(
+            num_tokens, request_count=request_count
+        )
         self._prepare_model_for_capture_batch(forward_batch)
         if self.enable_cp_bcg_capture:
             assert self.prefill_cp_bcg_input is not None
@@ -2132,6 +2168,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             lora_manager.prepare_lora_batch(forward_batch)
         shape_key = ShapeKey(
             size=num_tokens,
+            attention_variant=self._request_variant(request_count),
             variant_label=(
                 _chunked_prefix_variant(prefix_num_chunks)
                 if prefix_num_chunks
@@ -2764,7 +2801,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
-            # The only variants this runner records are chunked-prefix ones.
+            # Attention variants are independent of the chunked-prefix label.
             if shape_key.variant_label is not None:
                 self._prepare_chunked_prefix_replay(shape_key, forward_batch)
             # Publish after replay prep, including the chunked-prefix gather

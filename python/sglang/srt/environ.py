@@ -1419,6 +1419,9 @@ class Envs:
     # Ascend NPU
     # ===================================================================
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
+    SGLANG_NPU_AFD_DBO_PREFILL_MIN_TOKENS = EnvInt(2)
+    SGLANG_NPU_AFD_DBO_DECODE_MIN_TOKENS = EnvInt(2)
+    SGLANG_NPU_AFD_MHC_PRE_V2 = EnvBool(False)
     # True means an unrotated dense DSpark draft needs correction for a GLM DSA
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.

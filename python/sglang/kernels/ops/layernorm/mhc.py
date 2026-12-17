@@ -19,7 +19,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.utils import is_dsa_prefill_cp_interleave
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.utils.common import strict_contiguous
-from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_platform
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
 from sglang.srt.utils.device import is_gfx1250_supported, is_npu
 
@@ -2171,6 +2171,11 @@ def npu_hc_pre(
         return y, post, comb, False
 
     from sgl_kernel_npu.operators.hyper_conn import mhc_pre_dpskv4
+
+    if envs.SGLANG_NPU_AFD_MHC_PRE_V2.get() and get_disagg().afd_config is not None:
+        mhc_pre_dpskv4 = functools.partial(
+            mhc_pre_dpskv4, impl="cann_ops_transformers_cann920_v2"
+        )
 
     y, post, comb = mhc_pre_dpskv4(
         x, hc_fn, hc_scale, hc_base, hc_mult, hc_sinkhorn_iters, hc_eps, rms_norm_eps
