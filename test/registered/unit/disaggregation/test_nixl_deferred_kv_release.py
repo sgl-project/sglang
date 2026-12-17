@@ -190,7 +190,7 @@ class TestNixlAbortNotification(
                 agent_name, manager._peers[agent_name].keys.kv, num_slots=4
             )
             manager.decode_kv_args_table[agent_name] = SimpleNamespace(
-                unified_layout_error=None,
+                layout_error=None,
                 decode_tp_size=1,
                 requires_dcp_relayout=False,
                 kv_xfer_segments=None,

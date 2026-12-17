@@ -8,8 +8,12 @@ from torch import nn
 
 from sglang.srt.hf_transformers import AutoConfig
 from sglang.srt.lora.lora_config import (
+    DSV41_ATTN_LORA_NAMES,
+    DSV41_COMPRESSOR_LORA_NAMES,
+    DSV41_MAIN_ATTN_LORA_NAMES,
     PRESERVED_LORA_TARGET_NAMES,
     get_normalized_target_modules,
+    is_dsv41_lora_config,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
@@ -291,6 +295,21 @@ def get_default_hidden_dim(
             config.kv_lora_rank,
             config.num_attention_heads * (qk_nope + config.v_head_dim),
         )
+    elif module_name == "self_attn.wq_a":
+        return config.hidden_size, config.q_lora_rank
+    elif module_name == "compressor.wkv_gate":
+        return config.hidden_size, 2 * head_dim
+    elif module_name in ("self_attn.wkv", "compressor.wkv", "compressor.wgate"):
+        return config.hidden_size, head_dim
+    elif module_name == "self_attn.wq_b":
+        return config.q_lora_rank, config.num_attention_heads * head_dim
+    elif module_name == "self_attn.wo_a":
+        return (
+            config.num_attention_heads * head_dim // config.o_groups,
+            config.o_groups * config.o_lora_rank,
+        )
+    elif module_name == "self_attn.wo_b":
+        return config.o_groups * config.o_lora_rank, config.hidden_size
     elif module_name in DSA_INDEXER_LORA_NAMES:
         from sglang.srt.configs.model_config import (
             get_dsa_index_head_dim,
@@ -343,6 +362,7 @@ def get_stacked_multiply(
         "gate_up_proj": 2,
         "gate_up_proj_moe": 2,
         "gate_up_proj_shared_moe": 2,
+        "compressor.wkv_gate": 2,
         "in_proj": 2,
         "fused_qkv_a_proj_with_mqa": 2,
     }
@@ -379,6 +399,7 @@ ROW_PARALLELISM_LINEAR_LORA_NAMES = [
     "down_proj_moe",
     "down_proj_shared_moe",
     "wo_ud",
+    "self_attn.wo_b",
 ]
 DSA_INDEXER_LORA_NAMES = frozenset(
     {"indexer.wq_b", "indexer.wk", "indexer.weights_proj"}
@@ -388,6 +409,9 @@ REPLICATED_LINEAR_LORA_NAMES = [
     "fused_qkv_a_proj_with_mqa",
     "fc1_latent_proj",
     "fc2_latent_proj",
+    "self_attn.wq_a",
+    "self_attn.wkv",
+    *DSV41_COMPRESSOR_LORA_NAMES,
     *DSA_INDEXER_LORA_NAMES,
 ]
 # Attention-projection LoRA modules shard on the attention-TP group, which
@@ -408,6 +432,9 @@ ATTN_TP_LORA_MODULE_NAMES = frozenset(
         "in_proj",
         "in_proj_qkvz",
         "self_attn.gate_proj",
+        "self_attn.wq_b",
+        "self_attn.wo_a",
+        "self_attn.wo_b",
     }
 )
 
@@ -437,6 +464,7 @@ _KNOWN_LORA_TARGET_MODULES = frozenset(
     }
     | DSA_INDEXER_LORA_NAMES
     | PRESERVED_LORA_TARGET_NAMES
+    | DSV41_ATTN_LORA_NAMES
 )
 
 
@@ -455,12 +483,16 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
         VocabParallelEmbedding,
     )
 
+    config = getattr(model, "config", None)
+    dsv41 = is_dsv41_lora_config(config)
     raw_names: set = set()
     dsa_indexer_leaf_names = {
         target_name.split(".")[-1] for target_name in DSA_INDEXER_LORA_NAMES
     }
     should_apply_lora = getattr(model, "should_apply_lora", None)
     for name, module in model.named_modules():
+        if dsv41 and name.startswith(("vision.", "aligner.")):
+            continue
         # Embeddings sit outside the gate, as in LoRAManager.init_lora_modules.
         if isinstance(module, ParallelLMHead):
             raw_names.add("lm_head")
@@ -471,10 +503,22 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
         elif isinstance(module, FusedMoE):
             raw_names.add("gate_up_proj")
             raw_names.add("down_proj")
+        elif dsv41 and getattr(module, "is_dsv41_compressor_linear", False):
+            if name.endswith(".wkv_gate"):
+                raw_names.update(("compressor.wkv", "compressor.wgate"))
+            else:
+                raw_names.add(name)
         elif isinstance(module, LinearBase):
             parts = name.split(".")
             leaf_name = parts[-1]
             parent_qualified_name = ".".join(parts[-2:])
+            if dsv41 and (
+                leaf_name in dsa_indexer_leaf_names
+                or f"self_attn.{leaf_name}" in DSV41_MAIN_ATTN_LORA_NAMES
+            ):
+                if parent_qualified_name in DSV41_MAIN_ATTN_LORA_NAMES:
+                    raw_names.add(parent_qualified_name)
+                continue
             if parent_qualified_name in (
                 DSA_INDEXER_LORA_NAMES | PRESERVED_LORA_TARGET_NAMES
             ):
@@ -487,7 +531,7 @@ def auto_detect_lora_target_modules(model: "torch.nn.Module") -> set:
             else:
                 raw_names.add(leaf_name)
 
-    normalized = get_normalized_target_modules(raw_names, base_model=model)
+    normalized = get_normalized_target_modules(raw_names, config, base_model=model)
     result = normalized & _KNOWN_LORA_TARGET_MODULES
 
     # Allow models to declare additional LoRA-compatible modules that

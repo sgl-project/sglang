@@ -466,7 +466,13 @@ def _build_action_model_sampling_params(
         "deadline_ms": runtime.get("deadline_ms"),
     }
     # Optional per-request overrides; absent keys keep the model defaults.
-    for name in ("seed", "guidance_scale", "guidance_scale_action", "rtc_guidance"):
+    for name in (
+        "seed",
+        "guidance_scale",
+        "guidance_scale_action",
+        "rtc_guidance",
+        "quality",
+    ):
         value = parameters.get(name, observation.get(name))
         if value is not None:
             sampling_kwargs[name] = value

@@ -122,7 +122,7 @@ def _manager():
         return LoRAManager(
             base_model=nn.Linear(2, 2),
             base_hf_config=SimpleNamespace(vocab_size=128),
-            max_loras_per_batch=2,
+            max_device_loras=2,
             load_config=None,
             dtype=torch.float32,
             server_args=args,
@@ -433,7 +433,7 @@ class TestMistralLarge4LoRA(unittest.TestCase):
 
     def _init_state(self, *, loras, cli_targets, resolved_targets) -> LoRAManager:
         mgr = _manager()
-        mgr.base_model = None
+        mgr.base_model.config = SimpleNamespace(n_routed_experts=8)
         mgr.lora_backend = SimpleNamespace(validate_lora_targets=lambda **_: None)
         mgr._experts_shared_outer_override = False
         mgr.moe_lora_runner_backend = None
