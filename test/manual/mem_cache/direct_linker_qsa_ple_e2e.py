@@ -215,7 +215,9 @@ def main():
                 ("device", device_cached, device_details),
                 ("l3", l3_cached, l3_details),
             ):
-                print(f"[perf]   {label}: cached={cached} details={details}", flush=True)
+                print(
+                    f"[perf]   {label}: cached={cached} details={details}", flush=True
+                )
             if cold_cached:
                 failures.append(
                     f"perf {i}: cold arm was not cold (cached={cold_cached} {cold_details})"
@@ -227,9 +229,7 @@ def main():
                     f"perf {i}: device arm is not a device hit ({device_details})"
                 )
             if int(l3_details.get("storage", 0)) != PREFIX_LEN:
-                failures.append(
-                    f"perf {i}: l3 arm is not a storage hit ({l3_details})"
-                )
+                failures.append(f"perf {i}: l3 arm is not a storage hit ({l3_details})")
 
         def summarize(name, values):
             if not values:

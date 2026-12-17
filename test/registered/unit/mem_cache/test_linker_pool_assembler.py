@@ -727,20 +727,25 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             self.assertTrue(indexer.dcp_sharded)
             self.assertEqual(indexer.page_size, 1)
 
-    def _qsa_pool(self, full_kv_pool):
+    def _qsa_pool(self):
         from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 
-        kvcache = QSATokenToKVPool.__new__(QSATokenToKVPool)
-        kvcache.start_layer = 0
-        kvcache.full_attention_layer_id_mapping = {1: 0, 3: 1}
-        kvcache.page_size = 4
-        kvcache.qsa_compress_ratio = 2
-        kvcache.qsa_compressed_page_size = 2
-        kvcache.qsa_compressed_k_buffer_pool = [
-            torch.zeros((8, 1, 3), dtype=torch.uint8) for _ in range(2)
-        ]
-        kvcache.full_kv_pool = full_kv_pool
-        return kvcache
+        # The linker reads the Mamba state from params, never from this pool.
+        return QSATokenToKVPool(
+            size=8,
+            dtype=torch.bfloat16,
+            page_size=4,
+            head_num=1,
+            head_dim=4,
+            full_attention_layer_ids=[1, 3],
+            device="cpu",
+            mamba_pool=None,
+            qsa_index_kv_heads=1,
+            qsa_index_head_dim=3,
+            qsa_compress_ratio=2,
+            qsa_token_topk=2,
+            num_request_slots=1,
+        )
 
     def _mamba_state(self, **overrides):
         state = SimpleNamespace(
@@ -774,9 +779,7 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             patch.object(
                 linker_pool_assembler,
                 "get_parallel",
-                return_value=SimpleNamespace(
-                    attn_dcp_size=dcp_size, attn_dcp_rank=0
-                ),
+                return_value=SimpleNamespace(attn_dcp_size=dcp_size, attn_dcp_rank=0),
             ),
         ):
             return resolve_hybrid_device_pool_group(
@@ -792,16 +795,9 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             )
 
     def test_qsa_mamba_links_compressed_indexer_pages(self):
-        from sglang.srt.mem_cache.memory_pool import (
-            MHATokenToKVPool,
-            MLATokenToKVPool,
-        )
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 
-        mha = MHATokenToKVPool.__new__(MHATokenToKVPool)
-        mha.k_scale_buffer = mha.native_k_scale_buffer = None
-        mha.k_buffer = [torch.zeros((16, 3), dtype=torch.uint8) for _ in range(2)]
-        mha.v_buffer = [torch.zeros((16, 4), dtype=torch.uint8) for _ in range(2)]
-        kvcache = self._qsa_pool(mha)
+        kvcache = self._qsa_pool()
         buffers = kvcache.qsa_compressed_k_buffer_pool
 
         group = self._resolve_mamba(kvcache, self._mamba_state(), page_size=4)
@@ -822,22 +818,29 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         self.assertEqual(indexer.prepare_locations(compressed), [2])
         pointers, sizes = indexer.get_page_buffer_meta(compressed)
         self.assertEqual(pointers, [buffer[2].data_ptr() for buffer in buffers])
-        # One page object holds two 3-byte rows of every layer.
-        self.assertEqual(sizes, [6, 6])
+        # One page object holds two 6-byte rows of every layer.
+        self.assertEqual(sizes, [12, 12])
 
         pointers, sizes, offsets = indexer.get_prepared_layer_range_meta([2], 3)
         self.assertEqual(pointers, [[buffers[1][2].data_ptr()]])
-        self.assertEqual(sizes, [[6]])
-        self.assertEqual(offsets, [[6]])
+        self.assertEqual(sizes, [[12]])
+        self.assertEqual(offsets, [[12]])
 
         # Two pages map to two contiguous compressed runs, not one flat block.
         both = indexer.translate_indices(torch.arange(0, 8))
         self.assertEqual(both.tolist(), [0, 1, 2, 3])
         self.assertEqual(indexer.prepare_locations(both), [0, 2])
 
-        mla = MLATokenToKVPool.__new__(MLATokenToKVPool)
-        mla.kv_buffer = [torch.zeros((16, 1, 5), dtype=torch.uint8) for _ in range(2)]
-        kvcache.full_kv_pool = mla
+        kvcache.full_kv_pool = MLATokenToKVPool(
+            size=8,
+            page_size=4,
+            dtype=torch.bfloat16,
+            kv_lora_rank=4,
+            qk_rope_head_dim=2,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
         with self.assertRaisesRegex(ValueError, "DCP with a QSA pool"):
             self._resolve_mamba(kvcache, self._mamba_state(), page_size=4, dcp_size=2)
 
@@ -847,13 +850,28 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             MLATokenToKVPool,
         )
 
-        kvcache = HybridLinearKVPool.__new__(HybridLinearKVPool)
-        kvcache.start_layer = 0
-        kvcache.full_attention_layer_id_mapping = {1: 0, 3: 1}
-        kvcache.full_kv_pool = MLATokenToKVPool.__new__(MLATokenToKVPool)
-        kvcache.full_kv_pool.kv_buffer = [
-            torch.zeros((8, 1, 5), dtype=torch.uint8) for _ in range(2)
-        ]
+        # The linker reads the Mamba state from params, never from this pool.
+        kvcache = HybridLinearKVPool(
+            size=8,
+            dtype=torch.bfloat16,
+            page_size=2,
+            head_num=1,
+            head_dim=4,
+            full_attention_layer_ids=[1, 3],
+            device="cpu",
+            mamba_pool=None,
+            use_mla=True,
+            full_kv_pool=MLATokenToKVPool(
+                size=8,
+                page_size=2,
+                dtype=torch.bfloat16,
+                kv_lora_rank=4,
+                qk_rope_head_dim=2,
+                layer_num=2,
+                device="cpu",
+                enable_memory_saver=False,
+            ),
+        )
         conv_state = torch.zeros((1, 5, 2), dtype=torch.uint8)
         context = torch.zeros((5, 4), dtype=torch.long)
         state = self._mamba_state(
