@@ -24,6 +24,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.lease_refresh import LeaseRefresher
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -183,6 +184,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
         self.prefetch_async_lookup = extra_config.pop("prefetch_async_lookup", False)
+        refresh_s = extra_config.pop("lease_refresh_interval_s", 0)
+        if type(refresh_s) not in (int, float) or not 0 <= refresh_s < float("inf"):
+            raise ValueError("lease_refresh_interval_s must be finite and nonnegative")
+        if refresh_s and self.load_mode != "prefetch":
+            raise ValueError("lease refresh needs load_mode=prefetch")
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -340,6 +346,29 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+
+        self.refresh_device_hits = bool(refresh_s and self.offload_owner)
+        self._leases = (
+            LeaseRefresher(refresh_s, self._renew_pages)
+            if self.refresh_device_hits
+            else None
+        )
+
+    def refresh_leases(self, hashes: list[str]) -> None:
+        if self._leases is not None:
+            self._leases.submit(hashes)
+
+    def _renew_pages(self, hashes: list[str]) -> None:
+        # Use the same key expansion and namespace as lookup. Tail-only
+        # components need their own window and cannot be renewed as full KV.
+        children = self.pool_group.resolve_transfers(
+            [PoolTransfer(name=PoolName.KV, keys=hashes)], allow_partial=True
+        )
+        for child in children:
+            if child.hit_policy == PoolHitPolicy.ALL_PAGES:
+                keys, _ = self.storage._get_hybrid_page_component_keys(hashes, child)
+                if keys:
+                    self.storage._batch_exist(self.storage._tag_keys(keys))
 
     def register_buffers(self) -> None:
         seen = set()
@@ -1038,6 +1067,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return self.offload_results.get_nowait()
 
     def reset(self) -> None:
+        if self.refresh_device_hits:
+            self._leases.reset()
         self.pending_loads.clear()
         # Both load modes must stop writing before any destination is recycled.
         self.lookup_queue.join()
@@ -1063,6 +1094,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.join()
         self.load_io_executor.shutdown()
         logger.info("Mooncake direct linker stats: %s", self.stats)
+        if self.refresh_device_hits:
+            self._leases.close()
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()

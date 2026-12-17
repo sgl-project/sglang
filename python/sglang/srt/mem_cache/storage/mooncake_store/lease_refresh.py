@@ -1,0 +1,72 @@
+"""Best-effort Mooncake lease refresh for prefixes served entirely from device."""
+
+import logging
+import math
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable
+from queue import Full, Queue
+
+logger = logging.getLogger(__name__)
+
+
+class LeaseRefresher:
+    """One store worker. Only the scheduler owns the per-page cooldowns.
+
+    Hashes, unlike tree node IDs, survive a split and cannot alias a recycled
+    node. The queue contains only strings, never device buffers or tree refs.
+    """
+
+    def __init__(self, interval: float, renew: Callable[[list[str]], None]):
+        if not math.isfinite(interval) or interval <= 0:
+            raise ValueError("lease_refresh_interval_s must be finite and positive")
+        self.interval = interval
+        self.renew = renew
+        self._recent: OrderedDict[str, float] = OrderedDict()
+        self._queue: Queue[list[str] | None] = Queue(maxsize=64)
+        self._worker = threading.Thread(
+            target=self._run, daemon=True, name="moon-lease"
+        )
+        self._worker.start()
+
+    def submit(self, hashes: list[str]) -> None:
+        now = time.monotonic()
+        # Bound the backlog even for very long contexts. Drop work under
+        # pressure instead of blocking admission or marking dropped pages hot.
+        for start in range(0, len(hashes), 512):
+            pages = [
+                h for h in hashes[start : start + 512] if self._recent.get(h, 0) <= now
+            ]
+            if not pages:
+                continue
+            try:
+                self._queue.put_nowait(pages)
+            except Full:
+                return
+            for h in pages:
+                self._recent[h] = now + self.interval
+                self._recent.move_to_end(h)
+            while len(self._recent) > 65536:
+                self._recent.popitem(last=False)
+
+    def _run(self) -> None:
+        while True:
+            pages = self._queue.get()
+            try:
+                if pages is None:
+                    return
+                self.renew(pages)
+            except Exception:
+                # Keep the cooldown even on failure to avoid a retry storm.
+                logger.warning("Mooncake lease refresh failed", exc_info=True)
+            finally:
+                self._queue.task_done()
+
+    def reset(self) -> None:
+        self._queue.join()
+        self._recent.clear()
+
+    def close(self) -> None:
+        self._queue.put(None)
+        self._worker.join()

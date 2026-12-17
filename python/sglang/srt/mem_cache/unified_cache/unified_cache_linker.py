@@ -231,11 +231,16 @@ class UnifiedCacheLinker(ABC):
     total_prefetch_reqs = 0
     prefetch_policy = "timeout"
     prefetch_async_lookup = False
+    refresh_device_hits = False
+
     publishes_inserted_kv = False
     supports_peer_hint = False
     supernode_domain: Optional[str] = None
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
+
+    def refresh_leases(self, hashes: list[str]) -> None:
+        """Notify an opt-in backend of resident prefix hits at enqueue."""
 
     def record_transfer_ready(self) -> TransferReady:
         """Record what a transfer waits on before it touches device pages.
@@ -795,6 +800,18 @@ class UnifiedCacheLinkerWrapper:
             ),
         ).page_aligned(page)
         start = req.prefix_len
+        # Even a full device hit needs a lease refresh. No tail lookup
+        # will touch those objects while this prefix remains resident.
+        if start and self.cache_linker.refresh_device_hits:
+            tree = self.cache.tree_core
+            hashes = []
+            for info in tree.collect_path_info([req.last_node])[0]:
+                pages = tree.get_hash_values(info.node_id)
+                if not pages:
+                    break
+                hashes.extend(pages)
+            if hashes:
+                self.cache_linker.refresh_leases(hashes)
         last_hash = self.cache.get_last_hash_value(req.last_node)
         if len(key) <= start or (start and last_hash is None):
             return
