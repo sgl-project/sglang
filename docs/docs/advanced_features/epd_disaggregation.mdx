@@ -19,6 +19,17 @@ When launching a language-only model, you must additionally specify the encoder 
 
 We support multiple encoder transfer backends, including zmq_to_scheduler, zmq_to_tokenizer, and mooncake. The default is `auto`, which selects a backend based on the model and the TP size. The backend can be selected using `--encoder-transfer-backend`.
 
+### Restrict encoder destinations
+
+On each encoder, use `--encoder-peer-hosts worker-a worker-b 2001:db8::1` to limit
+where it sends embeddings. Include the scheduler or tokenizer hosts and, for
+Mooncake, both the transfer session and acknowledgement hosts. The encoder
+checks registered destinations and direct sends before delivery.
+
+Omit the flag to allow all hosts. Entries match host strings exactly, without
+ports or IPv6 brackets. The encoder does not resolve hostnames for comparison.
+This setting does not authenticate clients or change the encoder's listening address.
+
 ### External encoder selection
 
 By default the language worker chooses the encoder. An external router, such as

@@ -300,6 +300,17 @@ class InternalError(MMError):
         super().__init__(message, code=HTTPStatus.INTERNAL_SERVER_ERROR)
 
 
+def _check_encoder_peer(endpoint: str, allowed_hosts: List[str]) -> None:
+    if not isinstance(endpoint, str):
+        raise BadRequestError("Invalid encoder destination address")
+    try:
+        host = NetworkAddress.parse(endpoint).host
+    except ValueError as exc:
+        raise BadRequestError("Invalid encoder destination address") from exc
+    if host not in allowed_hosts:
+        raise BadRequestError("Destination host is not in --encoder-peer-hosts")
+
+
 class EncodeContext(msgspec.Struct):
     """One flattened encode batch; a single request is the N=1 case."""
 
@@ -893,6 +904,12 @@ class MMEncoder:
         expected_destination_count: int,
         destination_urls: Iterable[str],
     ) -> None:
+        if allowed_hosts := get_disagg().encoder_peer_hosts:
+            # Validate the entire iterable before creating any registration state.
+            destination_urls = tuple(destination_urls)
+            for url in destination_urls:
+                _check_encoder_peer(url, allowed_hosts)
+
         state = self.req_states.get(req_id)
         if state is None:
             # registration can beat /encode or its queued batch; only encode creates state
@@ -2306,15 +2323,18 @@ class MMEncoder:
                 f"(already released or unknown)"
             )
             return False
-        await self.send_to_destination(
-            state,
-            SendDestination.from_host_port(
-                prefill_host,
-                embedding_port,
-                session_id=session_id,
-                buffer_address=buffer_address,
-            ),
+        destination = SendDestination.from_host_port(
+            prefill_host,
+            embedding_port,
+            session_id=session_id,
+            buffer_address=buffer_address,
         )
+        if allowed_hosts := get_disagg().encoder_peer_hosts:
+            _check_encoder_peer(destination.endpoint, allowed_hosts)
+            # Mooncake transfers data to the session and sends the ack separately.
+            if session_id is not None:
+                _check_encoder_peer(session_id, allowed_hosts)
+        await self.send_to_destination(state, destination)
         return True
 
     # For zmq_to_scheduler
