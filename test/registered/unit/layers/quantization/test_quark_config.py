@@ -2,7 +2,7 @@
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import unittest
 from contextlib import contextmanager
@@ -22,6 +22,7 @@ from sglang.srt.layers.quantization.quark.quark import (
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
+from sglang.srt.runtime_context import override_platform
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -184,56 +185,6 @@ class TestFusedExpertConfig(CustomTestCase):
 
     def test_experts_without_per_expert_entries_fall_through_to_global(self):
         self.assertEqual(self._lookup({})["weight"]["dtype"], "fp4")
-
-
-class TestQuarkPerLayerBlockFp8(CustomTestCase):
-    _BLOCK_FP8_CONFIG = {
-        "weight": {
-            "dtype": "fp8_e4m3",
-            "qscheme": "per_block",
-            "block_size": [128, 128],
-            "is_dynamic": False,
-        },
-        "input_tensors": {
-            "dtype": "fp8_e4m3",
-            "qscheme": "per_group",
-            "group_size": 128,
-            "is_dynamic": True,
-        },
-        "output_tensors": None,
-        "bias": None,
-    }
-
-    def _build_bare_config(self) -> QuarkConfig:
-        config = _bare_config()
-        config.quant_config = {
-            "layer_quant_config": {
-                "model.language_model.layers.0.mlp.down_proj": self._BLOCK_FP8_CONFIG
-            },
-            "layer_type_quant_config": {},
-            "global_quant_config": {
-                "weight": {
-                    "dtype": "fp4",
-                    "qscheme": "per_group",
-                    "group_size": 32,
-                    "is_dynamic": False,
-                    "scale_format": "e8m0",
-                },
-                "input_tensors": {
-                    "dtype": "fp4",
-                    "qscheme": "per_group",
-                    "group_size": 32,
-                    "is_dynamic": True,
-                    "scale_format": "e8m0",
-                },
-            },
-        }
-        config.exclude_layers = []
-        config.kv_cache_group = []
-        config.packed_modules_mapping = {}
-        config.excluded_fp8_config = None
-        config._online_quantized_layers = set()
-        return config
 
 
 class TestQuarkMxfp4MoEPaddedTpLoading(CustomTestCase):
@@ -475,6 +426,7 @@ class TestSharedExpertOnlineMxfp4Gate(CustomTestCase):
         with (
             envs.SGLANG_USE_AITER.override(use_aiter),
             patch.object(quark_config_mod, "is_hip", return_value=rocm),
+            override_platform(is_hip=rocm),
             patch.object(quark_config_mod, "is_gfx95_supported", return_value=gfx95),
             patch.object(
                 quark_config_mod,

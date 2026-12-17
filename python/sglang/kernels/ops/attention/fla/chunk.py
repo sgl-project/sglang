@@ -18,6 +18,7 @@ from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
 from sglang.kernels.ops.attention.fla.utils import (
     SUPPRESS_LEVEL,
     autocast_custom_fwd,
+    has_packed_slots,
     input_guard,
     is_intel,
 )
@@ -96,14 +97,6 @@ def chunk_gated_delta_rule_fwd(
         return g, o, A, None, h, None
     elif SUPPRESS_LEVEL >= 3:
         return g, o, A, w, h, v_new
-
-
-def _has_packed_slots(state: torch.Tensor) -> bool:
-    # Each slot's [H, V, K] state is contiguous and no two slots overlap; only
-    # the slot stride may exceed a packed pool's.
-    return state.is_contiguous() or (
-        state[0].is_contiguous() and state.stride(0) >= state[0].numel()
-    )
 
 
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
@@ -323,7 +316,7 @@ def chunk_gated_delta_rule(
             )
     if scale is None:
         scale = k.shape[-1] ** -0.5
-    if initial_state is not None and not _has_packed_slots(initial_state):
+    if initial_state is not None and not has_packed_slots(initial_state):
         initial_state = initial_state.contiguous()
     o, h = ChunkGatedDeltaRuleFunction.apply(
         q,
