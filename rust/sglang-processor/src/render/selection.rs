@@ -197,10 +197,16 @@ pub fn select_chat_formatter(
         Ok((mut formatter, template_source)) => {
             match &mut formatter {
                 ChatFormatter::HuggingFace {
-                    response_template_parser: flag,
+                    jinja,
+                    response_template_parser,
                     ..
+                } => {
+                    if let Some(jinja) = jinja {
+                        jinja.configure_reasoning_parser(parser);
+                    }
+                    *response_template_parser = response_template;
                 }
-                | ChatFormatter::Beam {
+                ChatFormatter::Beam {
                     response_template_parser: flag,
                     ..
                 }
@@ -1920,6 +1926,35 @@ mod tests {
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message.contains("legacy reasoning prefix")
         ));
+    }
+
+    #[test]
+    fn legacy_checkpoint_template_error_fails_closed_for_hunyuan_parser() {
+        let dir = TempDir(temp_checkpoint_dir("legacy-corrupt-ckpt-hunyuan"));
+        std::fs::write(dir.0.join("tokenizer_config.json"), "{not-valid-json").unwrap();
+        let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+            tokenizer_path: dir.0.to_str().unwrap().into(),
+            chat_template: Some("llama-2".into()),
+            reasoning_parser: Some("HUNYUAN".into()),
+            ..Default::default()
+        });
+        assert!(error.is_none(), "{error:?}");
+        let formatter = formatter.unwrap();
+        // Corrupt checkpoint must fail closed to `Always`, declining both unset effort
+        // and explicit `reasoning_effort: "none"`.
+        for body in [
+            json!({"messages": [{"role": "user", "content": "hi"}]}),
+            json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "none",
+            }),
+        ] {
+            assert!(matches!(
+                formatter.prepare_chat(&body, &HashMap::new()),
+                Err(TemplateError::NeedsRenderFallback { ref message })
+                    if message.contains("legacy reasoning prefix")
+            ));
+        }
     }
 
     #[test]
