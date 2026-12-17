@@ -178,6 +178,7 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
                         offset=None,
                         replace=False,
                         drop_previous_output=False,
+                        share_history=None,
                     ),
                     # The default top_k is invalid together with a sampling mask.
                     sampling_params=SamplingParams(max_new_tokens=8),

@@ -298,16 +298,16 @@ def handle_load_format(server_args: Any):
             "that selects IPC loading automatically."
         )
 
-    # Speculative decoding loads an extra draft model whose weights the
-    # daemon does not export, so refuse the combination up front instead of
-    # failing deep inside draft-worker load (draft-model daemon TBD).
-    if cfg.weight_cache_mode != "off" and cfg.speculative_algorithm is not None:
-        raise ValueError(
-            "--weight-cache-mode is not supported together with speculative "
-            "decoding (--speculative-algorithm): the weight cache daemon does "
-            "not export the draft model's weights. Disable one of them "
-            "(--weight-cache-mode off) for this configuration."
+    if cfg.weight_cache_mode != "off":
+        from sglang.srt.weight_cache.protocol import weight_cache_incompatibility
+
+        reason = weight_cache_incompatibility(
+            speculative_algorithm=cfg.speculative_algorithm,
+            elastic_ep_backend=cfg.elastic_ep_backend,
+            enable_eplb=bool(cfg.enable_eplb),
         )
+        if reason is not None:
+            raise ValueError(reason)
 
 
 def validate_transfer_engine(server_args: Any):

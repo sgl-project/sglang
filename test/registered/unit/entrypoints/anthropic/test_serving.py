@@ -96,25 +96,46 @@ class _FakeNonStreamingErrorOpenAI:
         )
 
 
-def _chunk(choices=None, usage=None):
+def _chunk(delta=None, *, finish_reason=None, usage=None):
+    choices = []
+    if delta is not None:
+        choices.append({"index": 0, "delta": delta, "finish_reason": finish_reason})
     data = {
         "id": "chatcmpl-test",
         "object": "chat.completion.chunk",
         "created": 0,
         "model": "test-model",
-        "choices": choices or [],
+        "choices": choices,
     }
     if usage is not None:
         data["usage"] = usage
     return f"data: {json.dumps(data)}\n\n"
 
 
-def _choice(delta, finish_reason=None):
-    return {
-        "index": 0,
-        "delta": delta,
-        "finish_reason": finish_reason,
-    }
+def _tool_chunk(**call):
+    return _chunk({"tool_calls": [call]})
+
+
+def _chat_response(message, *, usage, finish_reason="stop", **metadata):
+    return ChatCompletionResponse.model_validate(
+        {
+            "id": "chatcmpl-test",
+            **metadata,
+            "model": "test-model",
+            "choices": [
+                {"index": 0, "message": message, "finish_reason": finish_reason}
+            ],
+            "usage": usage,
+        }
+    )
+
+
+def _block_events(events):
+    return [
+        (event["type"], event.get("content_block", {}).get("type"))
+        for event in events
+        if event["type"].startswith("content_block")
+    ]
 
 
 async def _collect_anthropic_events(serving, anthropic_request):
@@ -158,6 +179,25 @@ class TestAnthropicServing(unittest.TestCase):
     def _serving(self, stream_lines=None, chat_template=None):
         return AnthropicServing(_FakeOpenAIServingChat(stream_lines, chat_template))
 
+    def _stream_events(self, *lines):
+        serving = self._serving(list(lines))
+        return asyncio.run(
+            _collect_anthropic_events(serving, self._anthropic_request())
+        )
+
+    def _assert_text_closed_before(self, events, next_type):
+        blocks = _block_events(events)
+        self.assertEqual(blocks[0], ("content_block_start", "text"))
+        stop = next(
+            i for i, block in enumerate(blocks) if block == ("content_block_stop", None)
+        )
+        start = next(
+            i
+            for i, block in enumerate(blocks)
+            if block == ("content_block_start", next_type)
+        )
+        self.assertLess(stop, start)
+
     def _anthropic_request(self, **overrides):
         data = {
             "model": "test-model",
@@ -167,6 +207,18 @@ class TestAnthropicServing(unittest.TestCase):
         }
         data.update(overrides)
         return AnthropicMessagesRequest.model_validate(data)
+
+    def _non_streaming_error(self, serving):
+        chat_request = ChatCompletionRequest(
+            model="test-model",
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hello"}],
+        )
+        anthropic_request = self._anthropic_request(stream=False)
+        response = asyncio.run(
+            serving._handle_non_streaming(chat_request, anthropic_request, object())
+        )
+        return response, json.loads(response.body)
 
     def _non_streaming_exception_response(self, exception):
         serving = AnthropicServing(_FakeNonStreamingErrorOpenAI(exception=exception))
@@ -228,57 +280,22 @@ class TestAnthropicServing(unittest.TestCase):
                     self.assertEqual(converted.cache_salt, expected)
 
     def test_stream_closes_tool_block_before_text_delta(self):
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant", "content": ""})]),
-                _chunk(
-                    [
-                        _choice(
-                            {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": "call_1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "lookup",
-                                            "arguments": '{"query"',
-                                        },
-                                    }
-                                ]
-                            }
-                        )
-                    ]
-                ),
-                _chunk(
-                    [
-                        _choice(
-                            {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "type": "function",
-                                        "function": {"arguments": ': "sglang"}'},
-                                    }
-                                ]
-                            }
-                        )
-                    ]
-                ),
-                _chunk([_choice({"content": "done"})]),
-                _chunk([_choice({}, finish_reason="stop")]),
-                "data: [DONE]\n\n",
-            ]
+        events = self._stream_events(
+            _chunk({"role": "assistant", "content": ""}),
+            _tool_chunk(
+                index=0,
+                id="call_1",
+                type="function",
+                function={"name": "lookup", "arguments": '{"query"'},
+            ),
+            _tool_chunk(
+                index=0, type="function", function={"arguments": ': "sglang"}'}
+            ),
+            _chunk({"content": "done"}),
+            _chunk({}, finish_reason="stop"),
+            "data: [DONE]\n\n",
         )
-
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
-        )
-        block_events = [
-            (event["type"], event.get("content_block", {}).get("type"))
-            for event in events
-            if event["type"].startswith("content_block")
-        ]
+        block_events = _block_events(events)
 
         self.assertEqual(
             block_events,
@@ -302,18 +319,12 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(text_delta["index"], 1)
 
     def test_stream_reasoning_content_uses_thinking_block(self):
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant", "content": ""})]),
-                _chunk([_choice({"reasoning_content": "think first"})]),
-                _chunk([_choice({"content": "answer"})]),
-                _chunk([_choice({}, finish_reason="stop")]),
-                "data: [DONE]\n\n",
-            ]
-        )
-
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
+        events = self._stream_events(
+            _chunk({"role": "assistant", "content": ""}),
+            _chunk({"reasoning_content": "think first"}),
+            _chunk({"content": "answer"}),
+            _chunk({}, finish_reason="stop"),
+            "data: [DONE]\n\n",
         )
         content_events = [
             event for event in events if event["type"].startswith("content_block")
@@ -350,17 +361,11 @@ class TestAnthropicServing(unittest.TestCase):
             "total_tokens": 12,
             "prompt_tokens_details": {"cached_tokens": 4},
         }
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant", "content": ""})]),
-                _chunk([_choice({"content": "hi"})], usage=usage),
-                _chunk([], usage=final_usage),
-                "data: [DONE]\n\n",
-            ]
-        )
-
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
+        events = self._stream_events(
+            _chunk({"role": "assistant", "content": ""}),
+            _chunk({"content": "hi"}, usage=usage),
+            _chunk(usage=final_usage),
+            "data: [DONE]\n\n",
         )
         message_start = [event for event in events if event["type"] == "message_start"][
             0
@@ -377,24 +382,14 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(message_delta["usage"]["output_tokens"], 2)
 
     def test_non_streaming_usage_subtracts_cache_read_tokens(self):
-        response = ChatCompletionResponse.model_validate(
-            {
-                "id": "chatcmpl-test",
-                "model": "test-model",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "ok"},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 10,
-                    "completion_tokens": 2,
-                    "total_tokens": 12,
-                    "prompt_tokens_details": {"cached_tokens": 4},
-                },
-            }
+        response = _chat_response(
+            {"role": "assistant", "content": "ok"},
+            usage={
+                "prompt_tokens": 10,
+                "completion_tokens": 2,
+                "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 4},
+            },
         )
 
         anthropic_response = self._serving()._convert_response(response)
@@ -622,80 +617,32 @@ class TestAnthropicServing(unittest.TestCase):
 
     def test_stream_text_then_tool_use_closes_text_block(self):
         """Text deltas followed by tool_use must close the text block before opening tool_use index."""
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant", "content": "Hello"})]),
-                _chunk([_choice({"content": " world"})]),
-                _chunk(
-                    [
-                        _choice(
-                            {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": "call_1",
-                                        "type": "function",
-                                        "function": {
-                                            "name": "search",
-                                            "arguments": '{"q":"hello"}',
-                                        },
-                                    }
-                                ]
-                            }
-                        )
-                    ]
-                ),
-                _chunk([_choice({}, finish_reason="tool_calls")]),
-                "data: [DONE]\n\n",
-            ]
+        events = self._stream_events(
+            _chunk({"role": "assistant", "content": "Hello"}),
+            _chunk({"content": " world"}),
+            _tool_chunk(
+                index=0,
+                id="call_1",
+                type="function",
+                function={"name": "search", "arguments": '{"q":"hello"}'},
+            ),
+            _chunk({}, finish_reason="tool_calls"),
+            "data: [DONE]\n\n",
         )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
-        )
-        block_events = [
-            (event["type"], event.get("content_block", {}).get("type"))
-            for event in events
-            if event["type"].startswith("content_block")
-        ]
-        # text block (start, delta, delta, stop) then tool_use (start, delta, stop)
-        self.assertEqual(block_events[0], ("content_block_start", "text"))
-        text_stop_idx = next(
-            i for i, ev in enumerate(block_events) if ev == ("content_block_stop", None)
-        )
-        tool_start_idx = next(
-            i
-            for i, ev in enumerate(block_events)
-            if ev == ("content_block_start", "tool_use")
-        )
-        self.assertLess(text_stop_idx, tool_start_idx)
+        self._assert_text_closed_before(events, "tool_use")
 
     def test_stream_tool_use_without_arguments_is_not_empty_completion(self):
         """A zero-argument tool call is valid content even without input_json_delta."""
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant", "content": ""})]),
-                _chunk(
-                    [
-                        _choice(
-                            {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": "call_1",
-                                        "type": "function",
-                                        "function": {"name": "ping", "arguments": ""},
-                                    }
-                                ]
-                            }
-                        )
-                    ]
-                ),
-                _chunk([_choice({}, finish_reason="tool_calls")]),
-                "data: [DONE]\n\n",
-            ]
-        )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
+        events = self._stream_events(
+            _chunk({"role": "assistant", "content": ""}),
+            _tool_chunk(
+                index=0,
+                id="call_1",
+                type="function",
+                function={"name": "ping", "arguments": ""},
+            ),
+            _chunk({}, finish_reason="tool_calls"),
+            "data: [DONE]\n\n",
         )
 
         self.assertFalse(any(event["type"] == "error" for event in events))
@@ -713,10 +660,7 @@ class TestAnthropicServing(unittest.TestCase):
 
     def test_stream_no_usage_chunk_emits_error_event(self):
         """Stream that yields only [DONE] (no content delta) must surface as an error event."""
-        serving = self._serving(["data: [DONE]\n\n"])
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
-        )
+        events = self._stream_events("data: [DONE]\n\n")
         types = [event["type"] for event in events]
         # Sequence: message_start, error, message_stop
         self.assertEqual(types, ["message_start", "error", "message_stop"])
@@ -732,16 +676,11 @@ class TestAnthropicServing(unittest.TestCase):
             "total_tokens": 4,
             "prompt_tokens_details": {"cached_tokens": 10},
         }
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant", "content": ""})]),
-                _chunk([_choice({"content": "ok"})], usage=usage),
-                _chunk([_choice({}, finish_reason="stop")]),
-                "data: [DONE]\n\n",
-            ]
-        )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
+        events = self._stream_events(
+            _chunk({"role": "assistant", "content": ""}),
+            _chunk({"content": "ok"}, usage=usage),
+            _chunk({}, finish_reason="stop"),
+            "data: [DONE]\n\n",
         )
         message_start = next(e for e in events if e["type"] == "message_start")
         usage_out = message_start["message"]["usage"]
@@ -756,16 +695,7 @@ class TestAnthropicServing(unittest.TestCase):
                 body=b"<html>upstream gateway rejected: bad payload</html>",
             )
         )
-        chat_request = ChatCompletionRequest(
-            model="test-model",
-            max_tokens=16,
-            messages=[{"role": "user", "content": "hello"}],
-        )
-        anthropic_request = self._anthropic_request(stream=False)
-        response = asyncio.run(
-            serving._handle_non_streaming(chat_request, anthropic_request, object())
-        )
-        payload = json.loads(response.body)
+        response, payload = self._non_streaming_error(serving)
         self.assertEqual(response.status_code, 400)
         self.assertEqual(payload["error"]["type"], "invalid_request_error")
         self.assertIn("upstream gateway rejected", payload["error"]["message"])
@@ -784,16 +714,7 @@ class TestAnthropicServing(unittest.TestCase):
                     body=b'{"error":{"message":"sensitive internals: /opt/secret","type":"internal"}}',
                 )
             )
-            chat_request = ChatCompletionRequest(
-                model="test-model",
-                max_tokens=16,
-                messages=[{"role": "user", "content": "hello"}],
-            )
-            anthropic_request = self._anthropic_request(stream=False)
-            response = asyncio.run(
-                serving._handle_non_streaming(chat_request, anthropic_request, object())
-            )
-            payload = json.loads(response.body)
+            response, payload = self._non_streaming_error(serving)
             self.assertEqual(
                 response.status_code,
                 status_code,
@@ -812,27 +733,13 @@ class TestAnthropicServing(unittest.TestCase):
 
     def test_non_streaming_response_includes_thinking_block(self):
         """When the OpenAI response carries reasoning_content, the Anthropic response has a thinking block first."""
-        response = ChatCompletionResponse.model_validate(
+        response = _chat_response(
             {
-                "id": "chatcmpl-test",
-                "model": "test-model",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": "the answer is 4",
-                            "reasoning_content": "2 + 2 = 4",
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 3,
-                    "completion_tokens": 5,
-                    "total_tokens": 8,
-                },
-            }
+                "role": "assistant",
+                "content": "the answer is 4",
+                "reasoning_content": "2 + 2 = 4",
+            },
+            usage={"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
         )
         anthropic_response = self._serving()._convert_response(response)
         # thinking block first, then text block
@@ -1057,80 +964,25 @@ class TestAnthropicServing(unittest.TestCase):
 
     def test_stream_text_then_thinking_closes_text_block(self):
         """Text deltas followed by reasoning_content must close the text block before opening thinking."""
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant", "content": "Direct"})]),
-                _chunk([_choice({"reasoning_content": "but wait, let me think"})]),
-                _chunk([_choice({}, finish_reason="stop")]),
-                "data: [DONE]\n\n",
-            ]
+        events = self._stream_events(
+            _chunk({"role": "assistant", "content": "Direct"}),
+            _chunk({"reasoning_content": "but wait, let me think"}),
+            _chunk({}, finish_reason="stop"),
+            "data: [DONE]\n\n",
         )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
-        )
-        block_events = [
-            (event["type"], event.get("content_block", {}).get("type"))
-            for event in events
-            if event["type"].startswith("content_block")
-        ]
-        # text (start, delta, stop) then thinking (start, delta, stop)
-        self.assertEqual(block_events[0], ("content_block_start", "text"))
-        text_stop_idx = next(
-            i for i, ev in enumerate(block_events) if ev == ("content_block_stop", None)
-        )
-        thinking_start_idx = next(
-            i
-            for i, ev in enumerate(block_events)
-            if ev == ("content_block_start", "thinking")
-        )
-        self.assertLess(text_stop_idx, thinking_start_idx)
+        self._assert_text_closed_before(events, "thinking")
 
     def test_stream_consecutive_tool_calls_get_separate_blocks(self):
         """Two tool_use calls in sequence must occupy distinct content_block indices."""
-        serving = self._serving(
-            [
-                _chunk(
-                    [
-                        _choice(
-                            {
-                                "tool_calls": [
-                                    {
-                                        "index": 0,
-                                        "id": "call_a",
-                                        "function": {
-                                            "name": "alpha",
-                                            "arguments": '{"x":1}',
-                                        },
-                                    }
-                                ]
-                            }
-                        )
-                    ]
-                ),
-                _chunk(
-                    [
-                        _choice(
-                            {
-                                "tool_calls": [
-                                    {
-                                        "index": 1,
-                                        "id": "call_b",
-                                        "function": {
-                                            "name": "beta",
-                                            "arguments": '{"y":2}',
-                                        },
-                                    }
-                                ]
-                            }
-                        )
-                    ]
-                ),
-                _chunk([_choice({}, finish_reason="tool_calls")]),
-                "data: [DONE]\n\n",
-            ]
-        )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
+        events = self._stream_events(
+            _tool_chunk(
+                index=0, id="call_a", function={"name": "alpha", "arguments": '{"x":1}'}
+            ),
+            _tool_chunk(
+                index=1, id="call_b", function={"name": "beta", "arguments": '{"y":2}'}
+            ),
+            _chunk({}, finish_reason="tool_calls"),
+            "data: [DONE]\n\n",
         )
         starts = [
             (e["index"], e["content_block"]["name"])
@@ -1153,15 +1005,10 @@ class TestAnthropicServing(unittest.TestCase):
 
     def test_stream_finish_chunk_with_payload_emits_delta(self):
         """A chunk carrying both finish_reason and content must not drop the content."""
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant"})]),
-                _chunk([_choice({"content": "last token"}, finish_reason="stop")]),
-                "data: [DONE]\n\n",
-            ]
-        )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
+        events = self._stream_events(
+            _chunk({"role": "assistant"}),
+            _chunk({"content": "last token"}, finish_reason="stop"),
+            "data: [DONE]\n\n",
         )
         text_deltas = [
             e["delta"]["text"]
@@ -1176,15 +1023,10 @@ class TestAnthropicServing(unittest.TestCase):
 
     def test_stream_empty_completion_with_finish_reason_emits_message_delta(self):
         """An empty stream with a finish_reason is a legitimate stop, not api_error."""
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant"})]),
-                _chunk([_choice({}, finish_reason="length")]),
-                "data: [DONE]\n\n",
-            ]
-        )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
+        events = self._stream_events(
+            _chunk({"role": "assistant"}),
+            _chunk({}, finish_reason="length"),
+            "data: [DONE]\n\n",
         )
         types = [e["type"] for e in events]
         self.assertIn("message_start", types)
@@ -1204,14 +1046,9 @@ class TestAnthropicServing(unittest.TestCase):
                 "code": 400,
             }
         }
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant"})]),
-                f"data: {json.dumps(upstream_error)}\n\n",
-            ]
-        )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
+        events = self._stream_events(
+            _chunk({"role": "assistant"}),
+            f"data: {json.dumps(upstream_error)}\n\n",
         )
         err = next(e for e in events if e["type"] == "error")
         self.assertEqual(err["error"]["type"], "invalid_request_error")
@@ -1221,14 +1058,9 @@ class TestAnthropicServing(unittest.TestCase):
 
     def test_stream_parse_failure_closes_open_content_block(self):
         """Unparsable mid-stream chunk must still close any open content_block."""
-        serving = self._serving(
-            [
-                _chunk([_choice({"role": "assistant", "content": "first"})]),
-                "data: {not-json\n\n",
-            ]
-        )
-        events = asyncio.run(
-            _collect_anthropic_events(serving, self._anthropic_request())
+        events = self._stream_events(
+            _chunk({"role": "assistant", "content": "first"}),
+            "data: {not-json\n\n",
         )
         types = [e["type"] for e in events]
         # Sequence: message_start, content_block_start, content_block_delta,
@@ -1402,25 +1234,11 @@ class TestAnthropicServing(unittest.TestCase):
 
     def test_convert_response_non_streaming_empty_content_keeps_block(self):
         """Empty-string completion must still produce a content list of len 1."""
-        response = ChatCompletionResponse.model_validate(
-            {
-                "id": "chatcmpl-test",
-                "object": "chat.completion",
-                "created": 0,
-                "model": "test-model",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": ""},
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 5,
-                    "completion_tokens": 0,
-                    "total_tokens": 5,
-                },
-            }
+        response = _chat_response(
+            {"role": "assistant", "content": ""},
+            usage={"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+            object="chat.completion",
+            created=0,
         )
         serving = self._serving()
         anthropic_response = serving._convert_response(response)
@@ -1473,12 +1291,12 @@ class TestAnthropicServing(unittest.TestCase):
         # strict role-alternation chat templates (qwen, llama, mistral).
         self.assertEqual(roles, ["user", "assistant", "user"])
 
-    def test_in_messages_system_merged_when_template_requires_first(self):
+    def test_in_messages_system_attached_in_place_when_template_requires_first(self):
         """When the chat template rejects mid-conversation ``role: "system"``
-        (e.g. Qwen's system-first guard), the converter folds the inline
-        system turn into the leading system block so the template doesn't
-        400. The request object itself is no longer mutated — detection runs
-        in the serving layer on conversion."""
+        (e.g. Qwen's system-first guard), inline system messages are attached
+        to the preceding user message instead of being hoisted into the leading
+        system block.  This keeps earlier turns identical across requests so the
+        prefix cache keeps matching."""
         serving = self._serving()
         request = self._anthropic_request(
             stream=False,
@@ -1491,15 +1309,15 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertIsNone(request.system)
         self.assertEqual([m.role for m in request.messages], ["user", "system", "user"])
         chat_request = serving._convert_to_chat_completion_request(request)
-        self.assertEqual(
-            [m.role for m in chat_request.messages], ["system", "user", "user"]
+        self.assertEqual([m.role for m in chat_request.messages], ["user", "user"])
+        self.assertIn(
+            "<system>Reply with exactly: OK</system>", chat_request.messages[0].content
         )
-        self.assertEqual(chat_request.messages[0].content, "Reply with exactly: OK")
 
-    def test_in_messages_system_merged_with_top_level_when_merge(self):
-        """On the merge path, a top-level ``system`` field and a mid-conversation
-        system turn are joined into the leading system block; top-level text
-        comes first."""
+    def test_in_messages_system_kept_separate_from_top_level_on_merge_path(self):
+        """On the merge path, the top-level ``system`` field stays in the leading
+        system block while mid-conversation system messages are attached in place
+        to the preceding user message."""
         serving = self._serving()
         request = self._anthropic_request(
             stream=False,
@@ -1516,8 +1334,9 @@ class TestAnthropicServing(unittest.TestCase):
         self.assertEqual(
             [m.role for m in chat_request.messages], ["system", "user", "user"]
         )
-        self.assertEqual(
-            chat_request.messages[0].content, "You are terse.\nOne word only."
+        self.assertEqual(chat_request.messages[0].content, "You are terse.")
+        self.assertIn(
+            "<system>One word only.</system>", chat_request.messages[1].content
         )
 
     def test_in_messages_system_passed_through_when_template_allows_inline(self):
@@ -1565,10 +1384,10 @@ class TestAnthropicServing(unittest.TestCase):
         )
         self.assertEqual(converted.messages[0].content, "Stable instructions")
 
-    def test_constructed_message_objects_merged_on_merge_path(self):
+    def test_constructed_message_objects_attached_on_merge_path(self):
         """Requests built programmatically with ``AnthropicMessage`` objects
-        (e.g. ``handle_count_tokens``) also get inline system folded into the
-        leading block on the merge path."""
+        (e.g. ``handle_count_tokens``) also get inline system attached in place
+        on the merge path."""
         serving = self._serving()
         request = AnthropicMessagesRequest(
             model="m",
@@ -1581,10 +1400,133 @@ class TestAnthropicServing(unittest.TestCase):
         )
         self.assertEqual([m.role for m in request.messages], ["user", "system", "user"])
         chat_request = serving._convert_to_chat_completion_request(request)
+        self.assertEqual([m.role for m in chat_request.messages], ["user", "user"])
+        self.assertIn("<system>be terse</system>", chat_request.messages[0].content)
+
+    def _converted(self, serving, **overrides):
+        request = self._anthropic_request(stream=False, **overrides)
+        chat_request = serving._convert_to_chat_completion_request(request)
+        return [
+            m.model_dump(include={"role", "content"}) for m in chat_request.messages
+        ]
+
+    def test_inline_system_prefix_cache_stability(self):
+        """On the merge path, a request that extends a conversation converts
+        to the previous request's messages followed by new ones, so the radix
+        cache keeps matching the earlier turns."""
+        serving = self._serving()
+        turn1 = [
+            {"role": "user", "content": "task"},
+            {"role": "system", "content": "env"},
+        ]
+        turn2 = turn1 + [
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"},
+            {"role": "system", "content": "budget: 9"},
+        ]
+        msgs1 = self._converted(serving, system="top", messages=turn1)
+        msgs2 = self._converted(serving, system="top", messages=turn2)
         self.assertEqual(
-            [m.role for m in chat_request.messages], ["system", "user", "user"]
+            msgs1,
+            [
+                {"role": "system", "content": "top"},
+                {"role": "user", "content": "task\n\n<system>env</system>"},
+            ],
         )
-        self.assertEqual(chat_request.messages[0].content, "be terse")
+        self.assertEqual(msgs2[: len(msgs1)], msgs1)
+        self.assertEqual(
+            msgs2[len(msgs1) :],
+            [
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "next\n\n<system>budget: 9</system>"},
+            ],
+        )
+
+    def test_inline_system_attached_to_tool_result(self):
+        """An inline system message after a tool result goes at the end of
+        that tool message."""
+        serving = self._serving()
+        messages = self._converted(
+            serving,
+            messages=[
+                {"role": "user", "content": "call tool"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "t1",
+                            "name": "fn",
+                            "input": {"x": 1},
+                        }
+                    ],
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": "result",
+                        }
+                    ],
+                },
+                {"role": "system", "content": "new context"},
+                {"role": "user", "content": "continue"},
+            ],
+        )
+        self.assertEqual(
+            [m["role"] for m in messages], ["user", "assistant", "tool", "user"]
+        )
+        self.assertEqual(
+            messages[2]["content"], "result\n\n<system>new context</system>"
+        )
+
+    def test_inline_system_after_assistant_becomes_user_message(self):
+        """With no user or tool message right before it, an inline system
+        message becomes a user message of its own, in place."""
+        serving = self._serving()
+        messages = self._converted(
+            serving,
+            messages=[
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+                {"role": "system", "content": "note"},
+                {"role": "user", "content": "next"},
+            ],
+        )
+        self.assertEqual(
+            messages,
+            [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": "<system>note</system>"},
+                {"role": "user", "content": "next"},
+            ],
+        )
+
+    def test_leading_inline_system_joins_leading_system_message(self):
+        """System messages before the first user or assistant message stay in
+        the leading system message: nothing renders before them, so they do
+        not change how later turns render."""
+        serving = self._serving()
+        messages = self._converted(
+            serving,
+            system="top",
+            messages=[
+                {"role": "system", "content": "context"},
+                {"role": "system", "content": "more"},
+                {"role": "user", "content": "go"},
+                {"role": "system", "content": "late"},
+            ],
+        )
+        self.assertEqual(
+            messages,
+            [
+                {"role": "system", "content": "top\ncontext\nmore"},
+                {"role": "user", "content": "go\n\n<system>late</system>"},
+            ],
+        )
 
     def test_thinking_history_drop_on_missing_detector(self):
         """Replaying a thinking block on a non-reasoning model should not 400."""
@@ -1623,25 +1565,12 @@ class TestAnthropicServing(unittest.TestCase):
         """
         import logging
 
-        response = ChatCompletionResponse.model_validate(
-            {
-                "id": "chatcmpl-test",
-                "object": "chat.completion",
-                "created": 0,
-                "model": "test-model",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "hi"},
-                        "finish_reason": "content_filter",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 1,
-                    "completion_tokens": 1,
-                    "total_tokens": 2,
-                },
-            }
+        response = _chat_response(
+            {"role": "assistant", "content": "hi"},
+            usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            object="chat.completion",
+            created=0,
+            finish_reason="content_filter",
         )
         serving = self._serving()
         with self.assertLogs(
@@ -1653,6 +1582,64 @@ class TestAnthropicServing(unittest.TestCase):
             any("content_filter" in rec for rec in log.output),
             f"expected a warning mentioning the unmapped finish_reason: {log.output}",
         )
+
+    def test_ergo_adjacent_assistant_tool_use_joins_turn(self):
+        from sglang.srt.entrypoints.openai.serving_ergo import ErgoChatEncodingAdapter
+
+        ks = "open close reasoning_open reasoning_close function_open function_close"
+        ids_map = dict(zip((f"{k}_id" for k in ks.split()), (99, 100, 1, 2, 3, 4)))
+        tok = SimpleNamespace(
+            control_protocol=SimpleNamespace(**ids_map),
+            encode=lambda s: [s] if s else [],
+        )
+        kw = dict(tokenizer=tok, reasoning_parser="ergo", tool_call_parser="ergo")
+        adp = ErgoChatEncodingAdapter(**kw, chat_hooks=None)
+
+        def _proc(req, _mm):
+            ms = [m.model_dump(exclude_none=True) for m in req.messages]
+            ids = adp.encode_messages(
+                messages=ms, request=req, tools=None, thinking=True, image_data=[]
+            )
+            return SimpleNamespace(prompt_ids=ids)
+
+        chat = _FakeOpenAIServingChat()
+        chat.native_reasoning_history = True
+        chat.encoding_adapter, chat._process_messages = adp, _proc
+        chat.tokenizer_manager.model_config = SimpleNamespace(is_multimodal=False)
+        srv = AnthropicServing(chat)
+        tu = lambda i, n: {"type": "tool_use", "id": i, "name": n, "input": {}}
+        tr = lambda i, c: {"type": "tool_result", "tool_use_id": i, "content": c}
+        tu1, tu2 = tu("c1", "f1"), tu("c2", "f2")
+        tr1, tr2 = tr("c1", "r1"), tr("c2", "r2")
+        _t = lambda s: {"type": "text", "text": s}
+        _th = lambda s: {"type": "thinking", "thinking": s}
+        _a = lambda c: {"role": "assistant", "content": c}
+        _u = lambda c: {"role": "user", "content": c}
+        u = _u("hi")
+        adj = [u, _a([tu1]), _a([tu2]), _u([tr2, tr1])]
+        post = [u, _a([_t("A"), tu1]), _a("B"), _u([tr1])]
+        tail = [u, _a([tu1]), _a([tu2, _t("Z")]), _u([tr1, tr2])]
+        mid = [u, _a([_t("T1"), tu1, _t("T2"), tu2, _t("T3")]), _u([tr1, tr2])]
+        th_mid = [u, _a([tu1, _th("R2"), _t("T2")]), _u([tr1])]
+        th_both = [u, _a([_th("R1"), tu1, _th("R2"), _t("T2")]), _u([tr1])]
+        cases = [(adj, {2}, ("r1", "r2")), (post, {2}, ("B", "r1"))]
+        cases += [(tail, {2, 3}, ("f2", "Z", "r1", "r2"))]
+        cases += [([u, _a("a"), _a("b")], (), None)]
+        cases += [(mid, {2, 3}, ("T1", "f1", "T2", "f2", "T3", "r1", "r2"))]
+        cases += [(th_mid, {2}, ("f1", "R2", "T2", "r1"))]
+        cases += [(th_both, {2}, ("R1", "f1", "R2", "T2", "r1"))]
+        for msgs, exp, order in cases:
+            ar = self._anthropic_request(messages=msgs)
+            req = srv._convert_to_chat_completion_request(ar)
+            self.assertEqual(req._joined_assistant_indices, frozenset(exp))
+            if order:
+                enc = "".join(map(str, _proc(req, False).prompt_ids))
+                pos = [enc.index(s) for s in order]
+                self.assertEqual(pos, sorted(pos))
+        for msgs in (adj, tail, mid, th_mid):
+            ct = AnthropicCountTokensRequest(model="m", messages=msgs)
+            res = asyncio.run(srv.handle_count_tokens(ct, object()))
+            self.assertEqual(res.status_code, 200)
 
 
 class TestDetectInlineSystemSupport(unittest.TestCase):
