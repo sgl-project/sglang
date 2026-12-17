@@ -612,6 +612,16 @@ class CudaJitKernelAdapter(KernelAdapter):
 
         live_jit_root = self._resolve_live_jit_root()
         self._artifact_root.mkdir(parents=True, exist_ok=True)
+        st_noexec = getattr(os, "ST_NOEXEC", 0)
+        if st_noexec:
+            try:
+                if os.statvfs(self._artifact_root).f_flag & st_noexec:
+                    raise RuntimeError(
+                        f"CUDA JIT artifact directory {self._artifact_root} is on a "
+                        "noexec filesystem; set TMPDIR to an executable local directory"
+                    )
+            except OSError:
+                pass
         ordered_sids = sorted(affected_sids)
         try:
             avail_cpus = max(1, len(os.sched_getaffinity(0)))
