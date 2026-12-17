@@ -17,7 +17,12 @@ def patch_cpu_copy_methods(sub_pool: object, *, group: CanaryBufferGroup) -> Non
     A copy that is not a list of per-layer entries has no place for them, and
     is refused.
     """
-    label_buffers = _label_buffers(group)
+    patch_label_copy(sub_pool, label_buffers=_label_buffers(group))
+
+
+def patch_label_copy(
+    sub_pool: object, *, label_buffers: tuple[torch.Tensor, ...]
+) -> None:
     chunk_size = sub_pool.cpu_offloading_chunk_size
 
     def _get_cpu_copy(
