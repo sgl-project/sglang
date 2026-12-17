@@ -65,7 +65,7 @@ impl Transport {
         let msg = match self.socket.recv().await {
             Ok(msg) => msg,
             Err(error) => {
-                tracing::warn!(%error,"KV receiver disconnected");
+                tracing::warn!(%error, "KV receiver disconnected");
                 return None;
             }
         };

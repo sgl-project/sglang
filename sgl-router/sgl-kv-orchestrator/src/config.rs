@@ -29,8 +29,9 @@ pub struct OrchestrationConfig {
 }
 
 impl std::fmt::Debug for OrchestrationConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OrchestrationConfig")
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OrchestrationConfig")
             .field("caller_id", &self.caller_id)
             .field("queue_capacity", &self.queue_capacity)
             .field("max_operations", &self.max_operations)

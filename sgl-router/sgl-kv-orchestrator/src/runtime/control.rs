@@ -81,7 +81,7 @@ impl Actor {
             let intent = self.operations.get_mut(&key).ok_or("unknown intent")?;
             if kind == ControlKind::Cancel {
                 for job in &mut intent.jobs {
-                    job.cancel()
+                    job.cancel();
                 }
             }
             return Ok(intent.view(&key.1));
@@ -162,11 +162,8 @@ impl Actor {
             sequence: self.serial,
             fingerprint,
             snapshot_revision: revision,
-            scopes: vec![],
-            jobs: vec![],
-            gaps: vec![],
-            expires: None,
             automatic: end.is_some(),
+            ..Intent::default()
         };
         let targets = if stored {
             vec![None]
@@ -182,22 +179,7 @@ impl Actor {
             .or(request.ttl_ms)
             .unwrap_or(self.config.operation_ttl_ms)
             .min(self.config.operation_ttl_ms);
-        let mut candidates = (self.workers)();
-        if let Some(url) = &request.worker_url {
-            candidates.retain(|candidate| candidate == url)
-        }
-        if stored
-            && request.worker_url.is_none()
-            && !self.routes.keys().any(|(owner, _)| owner == task)
-        {
-            let domains: BTreeSet<_> = candidates
-                .iter()
-                .filter_map(|worker| self.domain(worker).ok())
-                .collect();
-            if domains.len() > 1 {
-                return Err("worker_url required for ambiguous storage pools".into());
-            }
-        }
+        let mut candidates = self.candidate_workers(task, request.worker_url.as_deref(), stored)?;
         for scope in targets {
             let branch = scope.as_ref().and_then(|prefix| prefix.branch.clone());
             if let Some(prefix) = &scope {
@@ -237,11 +219,32 @@ impl Actor {
             job.branch = branch;
             job.pages = pages;
             if action == Hint::Pin {
-                self.plan_claim(task, request, &mut job)?
+                self.plan_claim(task, request, &mut job)?;
             }
             intent.jobs.push(job);
         }
         self.admit(key, intent)
+    }
+
+    fn candidate_workers(
+        &self,
+        task: &SessionIdentity,
+        worker_url: Option<&str>,
+        stored: bool,
+    ) -> Result<Vec<String>> {
+        let mut candidates = (self.workers)();
+        if let Some(url) = worker_url {
+            candidates.retain(|candidate| candidate == url);
+        } else if stored && !self.routes.keys().any(|(owner, _)| owner == task) {
+            let domains: BTreeSet<_> = candidates
+                .iter()
+                .filter_map(|worker| self.domain(worker).ok())
+                .collect();
+            if domains.len() > 1 {
+                return Err("worker_url required for ambiguous storage pools".into());
+            }
+        }
+        Ok(candidates)
     }
 
     fn select_receiver(
@@ -263,7 +266,7 @@ impl Actor {
                 .max_by_key(|(_, _, at)| *at)
         };
         if let Some((url, _, _)) = route {
-            candidates.sort_by_key(|worker| worker != url)
+            candidates.sort_by_key(|worker| worker != url);
         }
         if scope.is_some_and(|scope| {
             scope.target.page_hashes.is_some() && scope.target.key_namespace.is_none()

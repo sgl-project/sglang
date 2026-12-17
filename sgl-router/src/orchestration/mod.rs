@@ -19,13 +19,16 @@ pub(crate) async fn start(
 ) -> anyhow::Result<Arc<Runtime>> {
     Runtime::start(config, move || {
         let mut workers = registry.healthy_workers_for(&model);
-        workers.retain(|w| matches!(w.mode(), WorkerMode::Plain | WorkerMode::Prefill));
-        workers.sort_by(|a, b| {
-            a.router_inflight_load()
-                .cmp(&b.router_inflight_load())
-                .then_with(|| a.id.0.cmp(&b.id.0))
+        workers.retain(|worker| matches!(worker.mode(), WorkerMode::Plain | WorkerMode::Prefill));
+        workers.sort_by(|left, right| {
+            left.router_inflight_load()
+                .cmp(&right.router_inflight_load())
+                .then_with(|| left.id.0.cmp(&right.id.0))
         });
-        workers.into_iter().map(|w| w.url.clone()).collect()
+        workers
+            .into_iter()
+            .map(|worker| worker.url.clone())
+            .collect()
     })
     .await
 }

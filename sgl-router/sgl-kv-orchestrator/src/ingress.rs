@@ -13,7 +13,7 @@ use crate::{
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -133,8 +133,9 @@ impl Runtime {
 
     fn bearer_matches(&self, header: Option<&HeaderValue>) -> bool {
         header
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.strip_prefix("Bearer ") == Some(self.config.control_bearer.as_str()))
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            == Some(self.config.control_bearer.as_str())
     }
 
     pub async fn api(&self, value: Value) -> Result<Value, ControlError> {
@@ -179,38 +180,40 @@ impl Runtime {
         if !may_have_kv_context(&body) {
             return Ok((body, None));
         }
-        let mut value: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-        let Some(meta) = value.as_object_mut().and_then(|v| v.remove("kv_context")) else {
+        let mut value: Value = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+        let Some(fields) = value.as_object_mut() else {
             return Ok((body, None));
         };
-        let meta: KvContext = serde_json::from_value(meta).map_err(|e| e.to_string())?;
-        if value
+        let Some(raw) = fields.remove("kv_context") else {
+            return Ok((body, None));
+        };
+        let context: KvContext = serde_json::from_value(raw).map_err(|error| error.to_string())?;
+        if fields
             .get("session_id")
-            .is_some_and(|s| s != &json!(meta.session_id))
+            .is_some_and(|id| id.as_str() != Some(&context.session_id))
         {
             return Err("session_id conflicts with kv_context".into());
         }
         for id in [
-            &meta.session_id,
-            &meta.incarnation,
-            &meta.branch_id,
-            &meta.request_id,
-            &meta.request_incarnation,
+            &context.session_id,
+            &context.incarnation,
+            &context.branch_id,
+            &context.request_id,
+            &context.request_incarnation,
         ] {
             if id.is_empty() || id.len() > max_identifier_bytes {
                 return Err("invalid kv_context identity".into());
             }
         }
         // Forward only the native session field used by linker writes.
-        if value.get("session_id").is_none() && value.get("session_params").is_none() {
-            if let Some(fields) = value.as_object_mut() {
-                fields.insert("session_id".into(), Value::String(meta.session_id.clone()));
-            }
+        if !fields.contains_key("session_id") && !fields.contains_key("session_params") {
+            fields.insert(
+                "session_id".into(),
+                Value::String(context.session_id.clone()),
+            );
         }
-        Ok((
-            Bytes::from(serde_json::to_vec(&value).map_err(|e| e.to_string())?),
-            Some(meta),
-        ))
+        let forwarded = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
+        Ok((forwarded.into(), Some(context)))
     }
 
     pub fn routed(
@@ -252,26 +255,26 @@ fn may_have_kv_context(body: &[u8]) -> bool {
     if !text.contains(r"\u") {
         return false;
     }
-    let mut i = 0;
-    while i < body.len() {
-        if body[i] != b'"' {
-            i += 1;
+    let mut cursor = 0;
+    while cursor < body.len() {
+        if body[cursor] != b'"' {
+            cursor += 1;
             continue;
         }
-        i += 1;
+        cursor += 1;
         let mut unicode = false;
-        while i < body.len() && body[i] != b'"' {
-            if body[i] == b'\\' {
-                i += 1;
-                unicode |= body.get(i) == Some(&b'u');
+        while cursor < body.len() && body[cursor] != b'"' {
+            if body[cursor] == b'\\' {
+                cursor += 1;
+                unicode |= body.get(cursor) == Some(&b'u');
             }
-            i += 1;
+            cursor += 1;
         }
-        i += 1;
+        cursor += 1;
         if unicode
             && body
-                .get(i..)
-                .and_then(|tail| tail.iter().find(|b| !b.is_ascii_whitespace()))
+                .get(cursor..)
+                .and_then(|tail| tail.iter().find(|byte| !byte.is_ascii_whitespace()))
                 == Some(&b':')
         {
             return true;

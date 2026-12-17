@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Immutable logical identities and version fences, independent of operations.
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -42,7 +43,10 @@ impl PrefixTarget {
     pub(crate) fn bytes(&self) -> usize {
         self.token_ids
             .as_ref()
-            .map_or(0, |t| t.len() * size_of::<u32>())
-            + self.page_hashes.as_ref().map_or(0, |h| h.len() * 64)
+            .map_or(0, |tokens| tokens.len() * size_of::<u32>())
+            + self
+                .page_hashes
+                .as_ref()
+                .map_or(0, |hashes| hashes.len() * 64)
     }
 }

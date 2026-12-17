@@ -25,13 +25,13 @@ pub enum IndexError {
 }
 
 impl std::fmt::Display for IndexError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UnknownSession => f.write_str("task_started required"),
-            Self::UnknownBranch => f.write_str("unknown branch"),
-            Self::UnknownRequest => f.write_str("unknown request"),
-            Self::Capacity(scope) => write!(f, "{scope} capacity"),
-            other => write!(f, "{other:?}"),
+            Self::UnknownSession => formatter.write_str("task_started required"),
+            Self::UnknownBranch => formatter.write_str("unknown branch"),
+            Self::UnknownRequest => formatter.write_str("unknown request"),
+            Self::Capacity(scope) => write!(formatter, "{scope} capacity"),
+            other => write!(formatter, "{other:?}"),
         }
     }
 }

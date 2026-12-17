@@ -67,6 +67,7 @@ struct EventReceipt {
     expires: Instant,
 }
 
+#[derive(Default)]
 struct Intent {
     sequence: u64,
     fingerprint: String,
@@ -204,11 +205,9 @@ impl Job {
             })
         });
         let action = match self.action {
-            Hint::Pin | Hint::SessionPin | Hint::Unpin => "sglang.pin",
-            Hint::Prefetch | Hint::SessionPrefetch => "sglang.prefetch",
-            Hint::Attach => "attach",
-            Hint::Close => "close",
-            Hint::Inspect => "inspect",
+            Hint::Pin | Hint::SessionPin | Hint::Unpin => json!(Action::Pin),
+            Hint::Prefetch | Hint::SessionPrefetch => json!(Action::Prefetch),
+            Hint::Attach | Hint::Close | Hint::Inspect => json!(self.action),
         };
         json!({
             "worker_url": self.worker,

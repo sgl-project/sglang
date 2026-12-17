@@ -34,7 +34,7 @@ impl Actor {
                     if let Some(other_claim) = &other.claim {
                         for page in policy::component_pages(&other.pages, *window) {
                             if let Some(until) = deadlines.get_mut(page) {
-                                *until = (*until).max(other_claim.until)
+                                *until = (*until).max(other_claim.until);
                             }
                         }
                     }
@@ -221,18 +221,19 @@ impl Actor {
                 Instant::now() + Duration::from_millis((self.config.poll_ms * 4).clamp(100, 1000)),
             );
         }
-        if job.claim.is_some() && job.update.status == Status::Completed {
-            if let Some(claim) = job.claim.as_mut() {
-                claim.confirmed |= claim.until > now_ms();
-            }
+        if let (Status::Completed, Some(claim)) = (job.update.status, &mut job.claim) {
+            claim.confirmed |= claim.until > now_ms();
             for ((owner, _), prior) in &mut self.operations {
-                if owner == &key.0 {
-                    for previous in &mut prior.jobs {
-                        if previous.matches(job) {
-                            if let Some(claim) = &mut previous.claim {
-                                claim.released = true
-                            }
-                        }
+                if owner != &key.0 {
+                    continue;
+                }
+                for previous in prior
+                    .jobs
+                    .iter_mut()
+                    .filter(|previous| previous.matches(job))
+                {
+                    if let Some(previous_claim) = &mut previous.claim {
+                        previous_claim.released = true;
                     }
                 }
             }

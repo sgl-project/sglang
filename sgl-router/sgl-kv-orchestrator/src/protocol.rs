@@ -5,8 +5,7 @@
 
 use crate::models::{Compatibility, PrefixTarget};
 use serde::{Deserialize, Serialize};
-
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 pub const PAGE_HASH_SCHEME: &str = "sglang.storage.sha256.u32le.v1";
 pub const HASH_SCHEME: &str = "sglang.sha256.u32le.i64.v1";
@@ -67,22 +66,30 @@ fn valid_text(text: &str) -> bool {
     (1..=256).contains(&text.chars().count())
 }
 
-pub(crate) fn validate_compatibility(c: &Compatibility) -> Result<(), Error> {
-    if ![&c.namespace, &c.layout_id]
-        .into_iter()
-        .all(|s| valid_text(s))
-        || !matches!(c.hash_scheme.as_str(), HASH_SCHEME | PAGE_HASH_SCHEME)
-        || c.cache_salt
+pub(crate) fn validate_compatibility(layout: &Compatibility) -> Result<(), Error> {
+    let components = &layout.components;
+    if !valid_text(&layout.namespace)
+        || !valid_text(&layout.layout_id)
+        || !matches!(layout.hash_scheme.as_str(), HASH_SCHEME | PAGE_HASH_SCHEME)
+        || layout
+            .cache_salt
             .as_ref()
-            .is_some_and(|s| s.chars().count() > 256)
-        || !(1..=256).contains(&c.page_size)
-        || !(1..=64).contains(&c.components.len())
-        || c.components.iter().any(|s| !valid_text(s))
-        || c.components.iter().collect::<HashSet<_>>().len() != c.components.len()
+            .is_some_and(|salt| salt.chars().count() > 256)
+        || !(1..=256).contains(&layout.page_size)
+        || !(1..=64).contains(&components.len())
+        || components.iter().any(|name| !valid_text(name))
+        || components.iter().collect::<HashSet<_>>().len() != components.len()
     {
         return Err(Error::InvalidPayload);
     }
     Ok(())
+}
+
+fn valid_page_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 pub(crate) fn validate_prefix(prefix: &PrefixTarget) -> Result<(), Error> {
@@ -92,14 +99,9 @@ pub(crate) fn validate_prefix(prefix: &PrefixTarget) -> Result<(), Error> {
         || prefix.start_token != 0
         || prefix.token_ids.is_some() == prefix.page_hashes.is_some()
         || prefix.page_hashes.is_some() != (prefix.compatibility.hash_scheme == PAGE_HASH_SCHEME)
-        || prefix.page_hashes.as_ref().is_some_and(|h| {
-            h.len() as u64 != prefix.end_token / page
-                || h.iter().any(|v| {
-                    v.len() != 64
-                        || !v
-                            .bytes()
-                            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                })
+        || prefix.page_hashes.as_ref().is_some_and(|hashes| {
+            hashes.len() as u64 != prefix.end_token / page
+                || hashes.iter().any(|hash| !valid_page_hash(hash))
         })
         || prefix.start_token >= prefix.end_token
         || prefix.end_token > MAX_SCOPE_TOKENS as u64
@@ -113,8 +115,6 @@ pub(crate) fn validate_prefix(prefix: &PrefixTarget) -> Result<(), Error> {
     }
     Ok(())
 }
-
-use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Task {
@@ -263,6 +263,7 @@ impl Domain {
             hash_scheme: HASH_SCHEME.into(),
         }
     }
+
     pub fn accepts(&self, prefix: &PrefixTarget) -> bool {
         let mut expected = self.compatibility(prefix.compatibility.cache_salt.clone());
         expected

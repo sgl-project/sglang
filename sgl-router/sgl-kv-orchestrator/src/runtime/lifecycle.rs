@@ -195,18 +195,40 @@ impl Actor {
                     (task.clone(), id),
                     Intent {
                         sequence: self.serial,
-                        fingerprint: String::new(),
-                        snapshot_revision: 0,
-                        scopes: vec![],
                         jobs,
-                        gaps: vec![],
-                        expires: None,
                         automatic: true,
+                        ..Intent::default()
                     },
                 );
             }
         }
         intents
+    }
+
+    fn cleanup_receipt(&mut self, ended: &[SessionIdentity]) -> Value {
+        let mut live = BTreeSet::new();
+        for ((owner, _), intent) in &self.operations {
+            if !ended.contains(owner) {
+                continue;
+            }
+            for job in intent.jobs.iter().filter(|job| job.live()) {
+                if let Some(claim) = &job.claim {
+                    live.insert((owner, &claim.id));
+                }
+            }
+        }
+        let claims: Vec<_> = live
+            .into_iter()
+            .map(|(owner, id)| json!({"task": owner, "claim_id": id}))
+            .collect();
+        let intents = self.end_sessions(ended);
+        json!({
+            "state": "cleanup_requested",
+            "tasks": ended,
+            "claims": claims,
+            "intents": intents,
+            "quiescent": intents.is_empty()
+        })
     }
 
     pub(super) fn event(
@@ -223,7 +245,7 @@ impl Actor {
             .unwrap_or_else(|| current.map_or(0, |rev| rev + 1));
         let result = match event {
             SessionEvent::TaskStarted => {
-                let parent = request.parent.map(|p| self.identity(p));
+                let parent = request.parent.map(|parent| self.identity(parent));
                 self.index.start_session(task.clone(), parent, revision)?;
                 self.last_seen.insert(task.clone(), Instant::now());
                 json!({"state": "active", "lifecycle": "explicit"})
@@ -259,28 +281,7 @@ impl Actor {
             }
             SessionEvent::TaskFinished | SessionEvent::TaskCancelled => {
                 let ended = self.index.finish(task, revision, request.cascade)?;
-                let mut claims = BTreeSet::new();
-                for ((owner, _), intent) in &self.operations {
-                    if ended.contains(owner) {
-                        for job in intent.jobs.iter().filter(|job| job.live()) {
-                            if let Some(claim) = &job.claim {
-                                claims.insert((owner.clone(), claim.id.clone()));
-                            }
-                        }
-                    }
-                }
-                let claims: Vec<_> = claims
-                    .into_iter()
-                    .map(|(owner, id)| json!({"task": owner, "claim_id": id}))
-                    .collect();
-                let intents = self.end_sessions(&ended);
-                json!({
-                    "state": "cleanup_requested",
-                    "tasks": ended,
-                    "claims": claims,
-                    "intents": intents,
-                    "quiescent": intents.is_empty()
-                })
+                self.cleanup_receipt(&ended)
             }
             SessionEvent::Prepare
             | SessionEvent::Resume
@@ -296,7 +297,7 @@ impl Actor {
                 };
                 request.action = Some(Action::Prefetch);
                 if hint.is_some() {
-                    request.target = Some(Selector::StoredSession)
+                    request.target = Some(Selector::StoredSession);
                 }
                 let data = self.submit(key, &request, fingerprint, None, hint)?;
                 self.index.advance_revision(task, revision)?;
