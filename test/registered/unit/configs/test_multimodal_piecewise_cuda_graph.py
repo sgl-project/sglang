@@ -68,6 +68,17 @@ class TestMultimodalPiecewiseCudaGraph(CustomTestCase):
             ):
                 self.assertEqual(runner.can_run_graph(forward_batch), expected)
 
+    def test_qwen4_exp_target_and_mtp_draft_replay_multimodal_batches(self):
+        """Under DP attention the MTP draft follows the vote cast on the
+        target's runner. A multimodal rule on one of the two sends the image
+        rank eager while text ranks replay, and their collectives hang."""
+        runner = self._make_prefill_runner(Backend.BREAKABLE)
+        forward_batch = self._make_multimodal_forward_batch()
+        for is_target in (True, False):
+            with self.subTest(is_target=is_target):
+                runner._qwen_bcg_hc_sidechannel = is_target
+                self.assertTrue(runner.can_run_graph(forward_batch))
+
 
 if __name__ == "__main__":
     unittest.main()
