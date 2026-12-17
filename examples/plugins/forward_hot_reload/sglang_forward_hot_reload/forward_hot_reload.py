@@ -105,6 +105,7 @@ class ForwardSlot:
         # True while no verified captured graph matches the served forward.
         self.broken = False
         self.calls = _no_calls()
+        self.draft = None
 
 
 def _no_calls() -> dict:
@@ -178,7 +179,7 @@ def _has_prefill_graph(runner) -> bool:
     return graph not in (None, getattr(runner, "eager_runner", None))
 
 
-def _recapture(runner) -> None:
+def _recapture(runner, *, draft=False) -> None:
     if _has_prefill_graph(runner):
         # Full and breakable prefill graphs replay the decoder layers, not
         # model.forward, and piecewise ones are compiled from it once.
@@ -187,7 +188,13 @@ def _recapture(runner) -> None:
             "--disable-prefill-cuda-graph"
         )
     with custom_allreduce.copy_in():
-        runner.recapture_decode_cuda_graph()
+        if draft:
+            # A failed capture can clear the draft graph. The generic
+            # recapture helper skips graphless drafts outside their placement
+            # scopes. Here we already validated ownership and entered them.
+            runner.init_decode_cuda_graph()
+        else:
+            runner.recapture_decode_cuda_graph()
 
 
 def _all_ranks(scheduler, check, *, collective=False):
@@ -321,7 +328,54 @@ def _verify_original(scheduler, slot, what: str) -> None:
         raise SystemExit(f"{what} but {exc}") from exc
 
 
-def _swap(scheduler, runner, slot, forward, name, *, rollback=True) -> float:
+class _DSparkDraft:
+    """A draft forward paired with a target until restore or rollback."""
+
+    def __init__(self, scheduler):
+        worker = getattr(scheduler, "draft_worker", None)
+        if worker is None:
+            raise RuntimeError("make_draft_forward requires DSpark")
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            DSparkWorkerV2,
+        )
+
+        if not isinstance(worker, DSparkWorkerV2) or not worker._hosts_draft:
+            raise RuntimeError("every TP rank must host a DSpark draft")
+        self.worker = worker
+        self.runner = worker.draft_model_runner
+        self.original = self.runner.model.forward
+        self.layout = parameter_layout(self.runner.model)
+        self.calls = _no_calls()
+        self.check()
+
+    def check(self):
+        runner = self.worker.draft_model_runner
+        graph = runner.decode_cuda_graph_runner
+        if (
+            runner is not self.runner
+            or graph is None
+            or graph is runner.eager_runner
+            or _has_prefill_graph(runner)
+        ):
+            raise RuntimeError("DSpark requires a draft decode graph and eager prefill")
+        _check_layout(self.runner, self)
+
+    def recapture(self):
+        from sglang.srt.speculative.dspark_components.dspark_worker_v2 import (
+            draft_pp_context,
+        )
+
+        # Reuse the sampler hooks installed at startup. Worker initialization
+        # would append them again. The draft has its own parallel placement.
+        with draft_pp_context(), self.worker._draft_context():
+            _recapture(self.runner, draft=True)
+        torch.cuda.synchronize()
+        self.check()
+
+
+def _swap(
+    scheduler, runner, slot, forward, name, *, rollback=True, draft=None
+) -> float:
     def drain():
         if not scheduler.flush_cache():
             raise RuntimeError("could not flush the KV cache")
@@ -330,29 +384,58 @@ def _swap(scheduler, runner, slot, forward, name, *, rollback=True) -> float:
     _all_ranks(scheduler, drain)
 
     previous_name, previous = slot.active, runner.model.forward
+    paired = draft or slot.draft
+    if paired is not None:
+        previous_draft = paired.runner.model.forward
     capture_s = None
 
-    def recapture():
+    def capture_target():
         nonlocal capture_s
         started = time.perf_counter()
         _recapture(runner)
         torch.cuda.synchronize()
         capture_s = time.perf_counter() - started
         _check_layout(runner, slot)
+        if paired is not None:
+            graph = runner.decode_cuda_graph_runner
+            if graph is None or graph is runner.eager_runner:
+                raise RuntimeError("lost the target decode graph")
+
+    def capture_draft():
+        nonlocal capture_s
+        before = paired.calls["capture"]
+        started = time.perf_counter()
+        paired.recapture()
+        capture_s += time.perf_counter() - started
+        if (
+            paired.runner.model.forward is paired.forward
+            and paired.calls["capture"] == before
+        ):
+            raise RuntimeError("DSpark capture bypassed the draft candidate")
+
+    def capture_pair():
+        _all_ranks(scheduler, capture_target, collective=True)
+        if paired is not None:
+            # No rank may enter draft collectives if target capture failed.
+            _all_ranks(scheduler, capture_draft, collective=True)
 
     slot.broken = True
     runner.model.forward = forward
+    if paired is not None:
+        paired.runner.model.forward = draft.forward if draft else paired.original
     try:
-        _all_ranks(scheduler, recapture, collective=True)
+        capture_pair()
     except Exception as rejected:
         if not rollback:
             raise
         runner.model.forward = previous
+        if paired is not None:
+            paired.runner.model.forward = previous_draft
         if name != previous_name:
             _unwind(scheduler, name, f"the capture was rejected ({rejected})")
             sys.modules.pop(_module_name(name), None)
         try:
-            _all_ranks(scheduler, recapture, collective=True)
+            capture_pair()
         except Exception as failed:
             # SystemExit escapes handle_rpc_request's handler: a rank without a
             # captured graph for its forward must not return to generation.
@@ -367,6 +450,7 @@ def _swap(scheduler, runner, slot, forward, name, *, rollback=True) -> float:
         raise RuntimeError(f"kept the previous forward: {rejected}") from rejected
     slot.broken = False
     slot.active = name
+    slot.draft = draft
     if previous_name not in (ORIGINAL, name):
         sys.modules.pop(_module_name(previous_name), None)
     return capture_s
@@ -394,6 +478,8 @@ def hot_reload_forward(
             # The engine has served on its original state and is about to leave
             # it: this is the state a later restore must find again.
             slot.guard.reference()
+        elif slot.draft is not None:
+            raise RuntimeError("restore the active DSpark candidate first")
         elif _teardown(active) is not None:
             # Its teardown would run before a candidate that may not load.
             raise RuntimeError(
@@ -402,15 +488,35 @@ def hot_reload_forward(
         return active
 
     _all_ranks(scheduler, preflight)
-    forward = None
+    forward = draft = None
 
     def build():
-        nonlocal forward
+        nonlocal forward, draft
         with _deadline(build_timeout_s):
-            candidate = load_make_forward(path, sha256)(slot.original)
+            factory = load_make_forward(path, sha256)
+            module = sys.modules[_module_name(sha256)]
+            if hasattr(module, "make_draft_forward"):
+                if slot.active != ORIGINAL or eager_fallback:
+                    raise RuntimeError(
+                        "restore first and disable eager fallback for DSpark"
+                    )
+                if runner.decode_cuda_graph_runner in (None, runner.eager_runner):
+                    raise RuntimeError("DSpark requires a target decode graph")
+                draft = _DSparkDraft(scheduler)
+                fn = module.make_draft_forward(draft.original)
+                if not callable(fn):
+                    raise TypeError("make_draft_forward must return a callable")
+                draft.forward = _counted(fn, draft, False)
+            candidate = factory(slot.original)
         if not callable(candidate):
             raise TypeError("make_forward must return a callable")
         forward = _counted(candidate, slot, eager_fallback)
+        return draft is not None
+
+    def check_weights():
+        _check_layout(runner, slot)
+        if draft is not None:
+            _check_layout(draft.runner, draft)
 
     try:
         _all_ranks(scheduler, build)
@@ -426,18 +532,23 @@ def hot_reload_forward(
         raise
     finally:
         try:
-            _all_ranks(scheduler, lambda: _check_layout(runner, slot))
+            _all_ranks(scheduler, check_weights)
         except RuntimeError as exc:
             slot.broken = True
             raise SystemExit(f"make_forward changed the weights: {exc}") from exc
     slot.calls = _no_calls()
-    capture_s = _swap(scheduler, runner, slot, forward, sha256)
+    capture_s = _swap(scheduler, runner, slot, forward, sha256, draft=draft)
     calls = _every_rank(scheduler, dict(slot.calls))
     return _report(
         scheduler,
         status_dir,
         {
             "active": sha256,
+            **(
+                {"draft_calls": _every_rank(scheduler, dict(draft.calls))}
+                if draft
+                else {}
+            ),
             "capture_s": capture_s,
             "custom_ar_capture": custom_allreduce.capture_mode(),
             "calls": calls,
@@ -448,7 +559,14 @@ def hot_reload_forward(
 def restore_forward(scheduler, *, status_dir=None) -> str:
     runner = scheduler.tp_worker.model_runner
     slot = _slot(runner)
-    _all_ranks(scheduler, lambda: _preflight(scheduler, runner, slot))
+
+    def preflight():
+        active = _preflight(scheduler, runner, slot)
+        if slot.draft is not None:
+            slot.draft.check()
+        return active, slot.draft is not None
+
+    _all_ranks(scheduler, preflight)
     capture_s = calls = custom_ar_capture = None
     if slot.active != ORIGINAL:
         custom_ar_capture = custom_allreduce.capture_mode()
