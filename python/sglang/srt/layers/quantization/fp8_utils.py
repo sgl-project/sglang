@@ -2309,6 +2309,14 @@ def aiter_w8a8_block_fp8_linear(
         if out is not None:
             return out.view(*output_shape)
 
+    # decode-sized M on gfx942: same fusion, on the weight preshuffled at load
+    if _use_aiter_gfx942 and bpreshuffled and input_scale is None and bias is None:
+        from sglang.kernels.ops.gemm import smallm_fp8_blockscale_gfx942 as smallm
+
+        out = smallm.try_smallm_fp8_bs_linear(input_2d, weight, weight_scale)
+        if out is not None:
+            return out.view(*output_shape)
+
     if _use_aiter_bpreshuffle_gfx95:
         use_triton = use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k)
     elif _use_aiter_gfx95:
