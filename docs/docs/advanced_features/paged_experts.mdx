@@ -435,12 +435,13 @@ python -m sglang.launch_server \
 3. Routing is remapped to the wave's device slots and the grouped matmul runs over the slot
    table. The compute stream waits on each slot's transfer event (no host sync); the routing
    kernel is enqueued before the wait so it overlaps the transfer.
-4. While the wave's expert compute runs, a predictor stream applies the next MoE layer's
-   router gate to the current hidden states and copies the predicted expert ids to pinned
-   host memory. After the wave finishes, the next layer's cache prefetches up to
-   `SGLANG_NPU_OFFLOAD_PREFETCH_MAX` predicted experts into its staging slots. Prefetch never
-   evicts a resident slot and reuses only staging slots, so a wrong prediction cannot disturb
-   current compute; prefetched pages that a demand miss evicts count as useless prefetches.
+4. Before the wave's transfers are planned, the next MoE layer's router gate is projected
+   on the current hidden states and its logits are copied to pinned host memory; softmax,
+   top-k and ranking run on the host once the routed ids arrive. After the wave finishes,
+   the next layer's cache prefetches up to `SGLANG_NPU_OFFLOAD_PREFETCH_MAX` predicted
+   experts into its staging slots. Prefetch never evicts a resident slot and reuses only
+   staging slots, so a wrong prediction cannot disturb current compute; prefetched pages
+   that a demand miss evicts count as useless prefetches.
 
 Events are pooled per slot and reused only after `query()` reports completion; a stream that
 writes a slot first waits on the slot's previous event, and `close()` releases the streams.
