@@ -17,8 +17,6 @@ torch.cuda.CUDAGraph per shape.
 
 from __future__ import annotations
 
-import os
-import re
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -29,7 +27,6 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
-from sglang.srt.model_executor.runner_backend import q38_ab
 from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
     BaseCudaGraphBackend,
 )
@@ -130,7 +127,6 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         self._precarve = GraphPoolPrecarve()
         self._reuse_output_buffer = reuse_output_buffer
         self._output_buffer: Optional[Any] = None
-        self._g3_root: Optional[torch.Tensor] = None
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
@@ -154,14 +150,7 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
-        arms = q38_ab.capture_arms(self._cuda_graph_runner, shape_key)
-        if arms is None:
-            return self._capture_one(shape_key, forward_fn, post_warmup_hook)
-        # q38_ab: one graph per arm, each warmed and captured with that arm's env applied
-        for i, key in arms:
-            q38_ab.apply(i)
-            self._capture_one(key, forward_fn, post_warmup_hook)
-        q38_ab.apply(0)
+        self._capture_one(shape_key, forward_fn, post_warmup_hook)
 
     def _capture_one(
         self,
@@ -212,10 +201,6 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
 
         # GLUE5 SGLANG_GLUE5_KEEP: the raw graph stays for composition as a child graph
         graph = torch.cuda.CUDAGraph(keep_graph=True) if lowm or _G5_KEEP else torch.cuda.CUDAGraph()
-        # GLUE3 probe SGLANG_Q38_G3_GDUMP=<dir>: TP0 writes each captured graph as a verbose DOT file
-        gdump = os.environ.get("SGLANG_Q38_G3_GDUMP", "") if get_parallel().tp_rank == 0 else ""
-        if gdump:
-            graph.enable_debug_mode()
 
         graph_ctx: Callable[..., AbstractContextManager]
         if (
@@ -231,17 +216,10 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         else:
             graph_ctx = self._device_module.graph
 
-        # GLUE3 SGLANG_Q38_G3_ROOTK=1 (read at capture): a 1-element add kernel as the graph's root, ahead of a
-        # captured memcpy or event-record root (draft / verify graphs enter 9.6 / 6.0 us after the last eager op)
-        rootk = os.environ.get("SGLANG_Q38_G3_ROOTK", "0") == "1"
-        if rootk and self._g3_root is None:
-            self._g3_root = torch.zeros(1, dtype=torch.int32, device=self._device_module.current_device())
         with (
             graph_pool_capture_scope(),
             graph_ctx(cuda_graph=graph, pool=self._pool, stream=self._capture_stream),
         ):
-            if rootk:
-                self._g3_root.add_(1)
             self._precarve.mint()
             out = forward_fn()
             if self._reuse_output_buffer:
@@ -252,10 +230,6 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
                 if shared_output is not None:
                     out = shared_output
 
-        if gdump:
-            os.makedirs(gdump, exist_ok=True)
-            tag = re.sub(r"[^A-Za-z0-9_.=-]+", "_", f"{type(runner).__name__}-{shape_key}")
-            graph.debug_dump(os.path.join(gdump, tag + ".dot"))
         if lowm:
             _l44_fi().lowm_fc2_end(graph, shape_key)
         if profiler is not None:
@@ -277,7 +251,6 @@ class FullCudaGraphBackend(BaseCudaGraphBackend):
         static_forward_batch: ForwardBatch,
         **kwargs,
     ) -> Any:
-        shape_key = q38_ab.replay_key(shape_key, self._graphs)
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.GB)
         with graph_pool_replay_scope():
