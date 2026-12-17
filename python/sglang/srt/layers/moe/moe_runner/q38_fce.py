@@ -16,6 +16,10 @@ logger = logging.getLogger(__name__)
 
 _FCE = os.environ.get("SGLANG_Q38_FCE", "0") == "1"
 ROWS = (4, 5, 6)
+# The front's PDL trigger while the engine is armed (MoeDecodeFrontKernel early: 2 = every CTA at its start): the
+# engine's prologue (weights into registers, TMEM, barriers) then runs under the front. Its pre-wait part reads only
+# weights and tensor maps.
+FRONT_EARLY = int(os.environ.get("SGLANG_Q38_FCE_FRONT_EARLY", "2"))
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -71,6 +75,11 @@ def _runner(dev, rows, maxt):
 
         _R[key] = FceFrontRunner(dev, rows, maxt)
     return _R[key]
+
+
+def front_early(rows, tile):
+    """decode_front's trigger mode for this call (None: the served default)."""
+    return FRONT_EARLY if _arm is not None and rows in ROWS and tile == 8 else None
 
 
 def run(*, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, hidden_states):

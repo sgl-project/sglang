@@ -61,8 +61,8 @@ def _table_sizes(rows, num_local, tile):
     return [rows * TOP_K, (ctas + 1) * tile, ctas, ctas, 1, 1]
 
 
-def _compile(rows, stride, num_local, tile):
-    early = _EARLY
+def _compile(rows, stride, num_local, tile, early=None):
+    early = _EARLY if early is None else early
     key = ("fn", rows, stride, num_local, tile, early)
     if key in _STATE:
         return _STATE[key]
@@ -132,7 +132,9 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
     _, tactic = AutoTuner.get().choose_one(qfr._MOE_OP, [runner], tuning_config, inputs.to_list(), **rkw)
     tactic = [-1, -1] if isinstance(tactic, int) else [int(v) for v in tactic]
     tile = tactic[0] if min(tactic) >= 0 else qfr._default_tile_n(rows, nl, torch.cuda.get_device_capability(dev) == (10, 7))
-    fn = _compile(rows, hidden_states.stride(0), nl, tile)
+    from sglang.srt.layers.moe.moe_runner import q38_fce
+
+    fn = _compile(rows, hidden_states.stride(0), nl, tile, early=q38_fce.front_early(rows, tile))
     if fn is None:
         return fallback()
     # Per layer (keyed by its expert weights): tables, ids, weights, staging buffer; the deferred finalize reads them later.
@@ -170,8 +172,6 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
        from_dlpack(logits, assumed_align=16), P(quant_info.w13_input_scale_quant), P(moe_kwargs["hidden_states"]),
        P(moe_kwargs["hidden_states_scale"]), P(tids), P(tw), P(tab), P(stage), cutlass.Int32(off),
        cuda.CUstream(torch.cuda.current_stream().cuda_stream))
-    from sglang.srt.layers.moe.moe_runner import q38_fce
-
     if q38_fce._arm is not None:  # MOEC5: FC engine (+ shared expert) on the front's tables instead of FC1 / FC2
         g2 = q38_fce.run(rows=rows, tile=tile, maxt=_table_sizes(rows, nl, tile)[2],
                          p2t=md.permuted_idx_to_token_idx, cte=md.cta_idx_xy_to_batch_idx,

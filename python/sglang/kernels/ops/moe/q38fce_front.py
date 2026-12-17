@@ -237,11 +237,11 @@ class FceFront(fe.FceTep):
         lane = cute.arch.lane_idx()
         ag = [Float32(0.0)] * self.M
         au = [Float32(0.0)] * self.M
-        for i in range(QPL):
+        for i in cutlass.range_constexpr(QPL):
             cq = cutlass.min(lane + 32 * i, Int32(KQ - 1)) + KQ * warp
-            for m in range(self.M):
+            for m in cutlass.range_constexpr(self.M):
                 xv = isl.ld_shared_v4(base + L.xs + m * (H * 2) + cq * 16)
-                for z in range(4):
+                for z in cutlass.range_constexpr(4):
                     wg = wv[z, i]
                     wu = wv[z, QPL + i]
                     xl = isl.lo_f(xv[z])
@@ -252,7 +252,7 @@ class FceFront(fe.FceTep):
                     au[m] = isl.fma_f32(isl.hi_f(wu), xh, au[m])
         sel_g = Int32(0)
         sel_u = Int32(0)
-        for m in range(self.M):
+        for m in cutlass.range_constexpr(self.M):
             sel_g = isl.sel_eq(lane, Int32(m), isl.f32_bits(self._wsum(ag[m])), sel_g)
             sel_u = isl.sel_eq(lane, Int32(m), isl.f32_bits(self._wsum(au[m])), sel_u)
         pt = _smem(base + L.acts, 2 * EPI_WARPS * 8, Float32)
