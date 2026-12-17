@@ -239,13 +239,6 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             config.text_config.vocab_size,
         )
 
-        # Text model — internal Gemma4TextModel is already PP-aware.
-        self.language_model = Gemma4TextModel(
-            config.text_config,
-            quant_config,
-            prefix=add_prefix("language_model", prefix),
-        )
-
         # Tied embeddings: under PP the embed_tokens lives on the first rank
         # while logits run on the last rank, so we can't reuse the embedding
         # module directly.  For PP=1 keep the original tying; for PP>1
@@ -257,6 +250,14 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             self.pp_group.world_size == 1
             and text_tie
             and not (_is_cpu and _is_cpu_amx_available)
+        )
+
+        # Text model — internal Gemma4TextModel is already PP-aware.
+        self.language_model = Gemma4TextModel(
+            config.text_config,
+            quant_config,
+            prefix=add_prefix("language_model", prefix),
+            lm_head_is_tied=self.lm_head_is_tied,
         )
         if self.lm_head_is_tied:
             self.lm_head = self.language_model.embed_tokens
@@ -752,13 +753,10 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states
 
-        head = (
-            self.language_model.embed_tokens if self.lm_head_is_tied else self.lm_head
-        )
         return self.logits_processor(
             input_ids,
             hidden_states,
-            head,
+            self.lm_head,
             forward_batch,
             aux_hidden_states,
         )
@@ -1164,6 +1162,16 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 "Please file an issue if you need support for non-uniform intermediate sizes."
             )
             return self.config.intermediate_size[0], self.config.hidden_size
+        elif module_name == "embed_tokens":
+            return (
+                self.config.text_config.vocab_size,
+                self.config.text_config.hidden_size,
+            )
+        elif module_name == "lm_head":
+            return (
+                self.config.text_config.hidden_size,
+                self.config.text_config.vocab_size,
+            )
         else:
             raise NotImplementedError()
 
