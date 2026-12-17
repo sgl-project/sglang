@@ -2,8 +2,9 @@ import unittest
 
 import torch
 
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.kits.attention_unittest import mla_cases
 from sglang.test.kits.attention_unittest.attention_methods.mla_attention import (
     MLAAttentionCase,
     make_mla_cases,
@@ -28,31 +29,24 @@ from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=18, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=38, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=36, stage="base-b", runner_config="1-gpu-large")
+register_amd_ci(est_time=45, stage="base-b", runner_config="1-gpu-large-amd")
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
 class TestTritonMLAAttentionBackendCorrectness(CustomTestCase):
     CASES = make_mla_cases("triton")
     CUDA_GRAPH_CASES = (
-        MLAAttentionCase(
-            name="runner_cuda_graph_decode_page_boundary",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
+        mla_cases.decode(
+            "triton", "runner_cuda_graph_decode_page_boundary", prefix_lens=(14, 15, 16)
         ),
     )
     SPLIT_OP_CASES = (
         (
-            MLAAttentionCase(
-                name="runner_split_op_mla_extend_ragged_page_boundary",
-                backend="triton",
-                forward_mode=ForwardMode.EXTEND,
-                num_heads=4,
-                page_size=16,
+            mla_cases.extend(
+                "triton",
+                "runner_split_op_mla_extend_ragged_page_boundary",
                 prefix_lens=(0, 8, 16),
                 extend_lens=(15, 8, 1),
             ),
@@ -64,140 +58,8 @@ class TestTritonMLAAttentionBackendCorrectness(CustomTestCase):
     # FlashMLA only support EAGLE — their forward_extend reads
     # EAGLE-specific spec_info attrs and trips a CUDA illegal-memory
     # access on the other kinds — so this matrix is Triton-only.
-    EAGLE_VERIFY_CASES = (
-        (
-            MLAAttentionCase(
-                name="runner_eagle_verify_mla_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            MLAAttentionCase(
-                name="runner_eagle_verify_mla_tree",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-        ),
-        (
-            MLAAttentionCase(
-                name="runner_frozen_kv_mtp_verify_mla_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            MLAAttentionCase(
-                name="runner_dflash_verify_mla_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            MLAAttentionCase(
-                name="runner_ngram_verify_mla_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
-    )
-    EAGLE_VERIFY_CUDA_GRAPH_CASES = (
-        (
-            MLAAttentionCase(
-                name="runner_cuda_graph_eagle_verify_mla_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            MLAAttentionCase(
-                name="runner_cuda_graph_eagle_verify_mla_tree",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-        ),
-        (
-            MLAAttentionCase(
-                name="runner_cuda_graph_frozen_kv_mtp_verify_mla_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            MLAAttentionCase(
-                name="runner_cuda_graph_dflash_verify_mla_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            MLAAttentionCase(
-                name="runner_cuda_graph_ngram_verify_mla_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=4,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
-    )
+    EAGLE_VERIFY_CASES = mla_cases.triton_verify_cases()
+    EAGLE_VERIFY_CUDA_GRAPH_CASES = mla_cases.triton_verify_cases(cuda_graph=True)
     DRAFT_EXTEND_V2_CUDA_GRAPH_CASES = (
         MLAAttentionCase(
             name="runner_cuda_graph_eagle_draft_extend_v2_mla_fixed_tokens",
@@ -222,25 +84,20 @@ class TestTritonMLAAttentionBackendCorrectness(CustomTestCase):
     )
     EAGLE_DRAFT_RUNNER_CASES = (
         (
-            MLAAttentionCase(
-                name="runner_eagle_draft_decode_mla_cuda_graph_chain",
-                backend="triton",
-                forward_mode=ForwardMode.DECODE,
-                num_heads=4,
-                page_size=16,
+            mla_cases.decode(
+                "triton",
+                "runner_eagle_draft_decode_mla_cuda_graph_chain",
                 prefix_lens=(4, 7),
             ),
             1,
             3,
         ),
         (
-            MLAAttentionCase(
-                name="runner_eagle_draft_decode_mla_cuda_graph_tree",
-                backend="triton",
-                forward_mode=ForwardMode.DECODE,
-                num_heads=4,
-                page_size=1,
+            mla_cases.decode(
+                "triton",
+                "runner_eagle_draft_decode_mla_cuda_graph_tree",
                 prefix_lens=(4, 7),
+                page_size=1,
             ),
             2,
             4,
@@ -258,25 +115,7 @@ class TestTritonMLAAttentionBackendCorrectness(CustomTestCase):
     # aggressive interleaved_pages + non_monotonic_extend layouts on a
     # representative MLA extend + decode case. MLA Triton handles all
     # non-tidy layouts cleanly.
-    LAYOUT_ROBUSTNESS_CASES = (
-        MLAAttentionCase(
-            name="layout_mla_extend_prefix_exact_page",
-            backend="triton",
-            forward_mode=ForwardMode.EXTEND,
-            num_heads=4,
-            page_size=16,
-            prefix_lens=(16,),
-            extend_lens=(2,),
-        ),
-        MLAAttentionCase(
-            name="layout_mla_decode_page_boundary",
-            backend="triton",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-    )
+    LAYOUT_ROBUSTNESS_CASES = mla_cases.layout_cases("triton")
 
     def test_layout_robustness_cases(self):
         for case in self.LAYOUT_ROBUSTNESS_CASES:

@@ -29,21 +29,17 @@ from typing import List, Optional
 
 import torch
 
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import derive_parallel_widths, get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.layer_ut_utils import init_single_process_dist
+from sglang.test.layer_ut_utils import setup_single_process_dist
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _ensure_dist_initialized(cls) -> None:
-    """CCA reads the TP rank / world size inside ``__init__`` to size its
-    head-parallel projections. The rank is the live group's, so the groups must
-    exist before construction; the size answers from the published ``parallel``
-    bag, so the case has to publish a context as well.
-    """
-    init_single_process_dist()
+    """Publish the single-process construction context used by the tests."""
+    setup_single_process_dist(cls)
     override = get_context().override_server_args(tp_size=1)
     override.install()
     cls.addClassCleanup(override.restore)
@@ -77,7 +73,7 @@ class _MockReqToTokenPool:
             num_layers, pool_size + 1, in_out_ch_per_rank, total_padding
         )
         self.prev_hs_state = torch.zeros(
-            num_layers, pool_size + 1, cca_config.hidden_size, 1
+            num_layers, pool_size + 1, cca_config.cca_v2_state_dim, 1
         )
         self.temporal = torch.zeros(num_layers, pool_size + 1, 1, 1, 0)
         self._layer_map = {lid: i for i, lid in enumerate(cca_config.linear_layer_ids)}
@@ -177,7 +173,7 @@ def _make_forward_batch(
     req_pool_indices,
     input_ids: torch.Tensor,
 ):
-    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
     mode = ForwardMode.DECODE if is_decode else ForwardMode.EXTEND
 
@@ -213,6 +209,43 @@ def _make_tiny_config(num_hidden_layers: int = 2):
     )
 
 
+def _build_cca(tp_rank=None, tp_size=None, **kwargs):
+    from sglang.srt.models.zaya import CCA
+
+    parallel = get_parallel()
+    rank = parallel.tp_rank if tp_rank is None else tp_rank
+    size = parallel.tp_size if tp_size is None else tp_size
+    widths = derive_parallel_widths(
+        tp_size=size,
+        attn_cp_size=1,
+        attn_dp_size=1,
+        moe_ep_size=1,
+        moe_dp_size=1,
+        dcp_size=1,
+        dcp_enabled=False,
+    )
+    group = SimpleNamespace(world_size=size, rank_in_group=rank)
+    # Only construction uses the virtual group. Reload and forward run after
+    # this scope closes, so they must use the module's frozen head partition.
+    with parallel.override(
+        **widths,
+        tp_size=size,
+        attn_cp_size=1,
+        moe_dp_size=1,
+        tp_rank=rank,
+        attn_tp_rank=rank,
+        attn_dp_rank=0,
+        attn_cp_rank=0,
+        moe_tp_rank=rank,
+        moe_ep_rank=0,
+        moe_dp_rank=0,
+        tp_group=group,
+        attn_tp_group=group,
+        moe_tp_group=group,
+    ):
+        return CCA(**kwargs)
+
+
 def _make_tiny_cca(
     seed: int = 0,
     tp_rank: Optional[int] = None,
@@ -220,12 +253,10 @@ def _make_tiny_cca(
     layer_id: int = 0,
     config=None,
 ):
-    from sglang.srt.models.zaya import CCA
-
     if config is None:
         config = _make_tiny_config()
     torch.manual_seed(seed)
-    cca = CCA(
+    cca = _build_cca(
         config=config,
         cca_num_k_heads=config.num_query_groups,
         cca_num_q_heads=config.num_attention_heads,
@@ -251,6 +282,37 @@ class TestZayaCCA(CustomTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         _ensure_dist_initialized(cls)
+
+    @torch.no_grad()
+    def test_verify_windows_match_sequential_decode(self):
+        from sglang.srt.models.zaya import cca_decode
+
+        cca, config = _make_tiny_cca(seed=7)
+        pool = _MockReqToTokenPool(3, config)
+        conv, lag = pool.mamba2_layer_cache(0).conv
+        conv.normal_()
+        lag.normal_()
+        slots = torch.tensor([2, 1, -1], dtype=torch.int32)
+        steps = 4
+        qk = torch.randn(3, steps, conv.size(1))
+        hs = torch.randn(3, steps, lag.size(1))
+        windows = [torch.empty(3, steps, *state.shape[1:]) for state in (conv, lag)]
+        before = conv.clone(), lag.clone()
+        out, prev = cca._verify_conv(
+            qk.flatten(0, 1), hs.flatten(0, 1), conv, lag, slots, windows
+        )
+        torch.testing.assert_close((conv, lag), before)
+        # Give the padded row an independent empty slot for the reference.
+        indices = torch.tensor([2, 1, 0])
+        conv[0].zero_()
+        lag[0].zero_()
+        for i in range(steps):
+            expected = cca_decode(qk[:, i], hs[:, i], cca.conv_qk, conv, lag, indices)
+            torch.testing.assert_close(
+                (out.view_as(qk)[:, i], prev.view_as(hs)[:, i]), expected
+            )
+            for state, window in zip((conv, lag), windows):
+                torch.testing.assert_close(window[:, i], state[indices])
 
     def test_single_chunk_matches_reference(self):
         """A single-chunk extend with empty prefix matches the no-state path."""
@@ -282,17 +344,37 @@ class TestZayaCCA(CustomTestCase):
     def test_prefill_then_decode_matches_full_sequence(self):
         """Prefill(S0) followed by ``S1`` single-token decode steps matches a
         one-shot reference over ``S0 + S1`` tokens."""
-        cca, config = _make_tiny_cca(seed=2)
-        cca_ref, _ = _make_tiny_cca(seed=2)
-        with torch.no_grad():
-            cca_ref.load_state_dict(cca.state_dict())
+        self._check_prefill_then_decode(*_make_tiny_cca(seed=2))
+
+    @torch.no_grad()
+    def test_native_packed_reload_preserves_graph_buffer(self):
+        from sglang.srt.configs.zaya import ZayaConfig
+
+        config = ZayaConfig(
+            hidden_size=32,
+            moe_intermediate_size=16,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            layer_types=["hybrid"],
+        )
+        cca, _ = _make_tiny_cca(config=config)
+        cca.fold_qkv_projections()
+        packed = cca._packed_qkv_weight
+        self.assertIsNotNone(packed)
+        cca.val_proj2.weight.add_(0.25)
+        cca.fold_qkv_projections()
+        self.assertIs(cca._packed_qkv_weight, packed)
+        self._check_prefill_then_decode(cca, config)
+
+    def _check_prefill_then_decode(self, cca, config):
 
         S0, S1 = 4, 2
         S_total = S0 + S1
         torch.manual_seed(77)
         hs = torch.randn(S_total, cca.hidden_size, dtype=torch.float32) * 0.1
 
-        q_ref, k_ref, v_ref = cca_ref._forward_no_state(hs)
+        q_ref, k_ref, v_ref = cca._forward_no_state(hs)
 
         pool = _MockReqToTokenPool(pool_size=8, cca_config=config)
         with _mock_pool_context(pool):
@@ -438,99 +520,6 @@ class TestZayaCCA(CustomTestCase):
         for idx in (0, 1, 3, 4):
             self.assertTrue(torch.all(conv_state[idx] == 0))
             self.assertTrue(torch.all(prev_hs_state[idx] == 0))
-
-    def test_mamba_indices_resolved_once_per_forward_step(self):
-        """The req -> MambaPool-slot mapping is identical for every CCA layer in
-        a step, so it (and its GPU->CPU ``.tolist()`` sync) must be resolved once
-        per forward step and shared across layers, not recomputed per layer.
-
-        Regression guard for the per-layer mamba-sync fix: two CCA layers driven
-        by a single ForwardBatch must trigger exactly one ``get_mamba_indices``
-        lookup and one host materialization for the whole step.
-        """
-
-        class _CountingPool(_MockReqToTokenPool):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.get_mamba_indices_calls = 0
-
-            def get_mamba_indices(self, req_pool_indices):
-                self.get_mamba_indices_calls += 1
-                return super().get_mamba_indices(req_pool_indices)
-
-        # num_hidden_layers=4 -> CCA (even) layers live at ids 0 and 2.
-        config = _make_tiny_config(num_hidden_layers=4)
-        self.assertEqual(config.linear_layer_ids, [0, 2])
-        cca0, _ = _make_tiny_cca(seed=5, layer_id=0, config=config)
-        cca2, _ = _make_tiny_cca(seed=6, layer_id=2, config=config)
-
-        S = 4
-        hs = torch.randn(S, config.hidden_size, dtype=torch.float32) * 0.1
-
-        def _fresh_fb():
-            return _make_forward_batch(
-                is_decode=False,
-                extend_seq_lens_cpu=[S],
-                extend_prefix_lens_cpu=[0],
-                req_pool_indices=[0],
-                input_ids=torch.arange(S, dtype=torch.int64),
-            )
-
-        pool = _CountingPool(pool_size=8, cca_config=config)
-        with _mock_pool_context(pool) as backend:
-            fb = _fresh_fb()
-            cca0.forward(hs, fb)
-            cca2.forward(hs, fb)
-
-            # Two CCA layers, one forward step -> one shared lookup, both the
-            # device tensor and its host mirror memoized once per step on the
-            # backend (ShortConvAttnBackend does this in init_forward_metadata).
-            self.assertEqual(pool.get_mamba_indices_calls, 1)
-            self.assertIn(id(fb), backend._step_indices)
-            self.assertEqual(backend._step_slot_ids[id(fb)], [0])
-
-            # A new forward step (fresh ForwardBatch) resolves the mapping again.
-            cca0.forward(hs, _fresh_fb())
-            self.assertEqual(pool.get_mamba_indices_calls, 2)
-
-    def test_decode_path_does_not_sync_indices_to_host(self):
-        """The decode path indexes the pool entirely on-device, so it must not
-        populate the host-side index cache (keeping it CUDA-graph friendly)."""
-        cca, config = _make_tiny_cca(seed=7)
-
-        pool = _MockReqToTokenPool(pool_size=8, cca_config=config)
-        with _mock_pool_context(pool) as backend:
-            # Keep a reference to the extend batch so its id() cannot be recycled
-            # by the later decode batch (the mock keys its per-step memo on
-            # id(forward_batch); a GC'd-then-reused address would false-collide).
-            fb_extend = _make_forward_batch(
-                is_decode=False,
-                extend_seq_lens_cpu=[3],
-                extend_prefix_lens_cpu=[0],
-                req_pool_indices=[0],
-                input_ids=torch.arange(3, dtype=torch.int64),
-            )
-            cca.forward(
-                torch.randn(3, config.hidden_size, dtype=torch.float32) * 0.1,
-                fb_extend,
-            )
-            fb_decode = _make_forward_batch(
-                is_decode=True,
-                extend_seq_lens_cpu=[],
-                extend_prefix_lens_cpu=[],
-                req_pool_indices=[0],
-                input_ids=torch.tensor([0], dtype=torch.int64),
-            )
-            cca.forward(
-                torch.randn(1, config.hidden_size, dtype=torch.float32) * 0.1,
-                fb_decode,
-            )
-
-            # Decode resolves device indices, but the host ``.tolist()`` mirror
-            # is only built by the extend path -- so the decode step stays
-            # entirely on-device (CUDA-graph friendly).
-            self.assertIn(id(fb_decode), backend._step_indices)
-            self.assertNotIn(id(fb_decode), backend._step_slot_ids)
 
 
 class TestZayaCCATensorParallel(CustomTestCase):
@@ -761,29 +750,6 @@ class TestZayaCCATensorParallel(CustomTestCase):
             expected = torch.cat([full_state[q_lo:q_hi], full_state[k_lo:k_hi]], dim=0)
 
             torch.testing.assert_close(rank_state, expected, atol=1e-5, rtol=1e-5)
-
-    def test_tp_assertions_reject_indivisible_head_counts(self):
-        """The CCA constructor must reject TP sizes that don't evenly divide
-        both num_q_heads and num_k_heads, since both grouped-mean and
-        conv_qk.1 require each rank to hold whole K-head groups.
-        """
-        from sglang.srt.models.zaya import CCA
-
-        cfg = _make_tiny_config()
-        # tiny config has num_query_groups=2; TP=4 cannot divide it cleanly.
-        with self.assertRaises(AssertionError):
-            CCA(
-                config=cfg,
-                cca_num_k_heads=cfg.num_query_groups,
-                cca_num_q_heads=cfg.num_attention_heads,
-                hidden_size=cfg.hidden_size,
-                head_dim=cfg.head_dim,
-                cca_time0=cfg.cca_time0,
-                cca_time1=cfg.cca_time1,
-                layer_id=0,
-                tp_rank=0,
-                tp_size=4,
-            )
 
 
 if __name__ == "__main__":

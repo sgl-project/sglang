@@ -1,7 +1,10 @@
 import unittest
 
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.kits.streaming_session_kit import StreamingSessionKitMixin
+from sglang.test.kits.streaming_session_kit import (
+    SessionShareHistoryKitMixin,
+    StreamingSessionKitMixin,
+)
 from sglang.test.server_fixtures.streaming_session_fixture import (
     StreamingSessionServerBase,
 )
@@ -10,7 +13,7 @@ from sglang.test.test_utils import (
     DEFAULT_TARGET_MODEL_EAGLE3,
 )
 
-register_cuda_ci(est_time=466, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=521, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=562, suite="extra-a-test-1-gpu-large-amd")
 
 
@@ -24,7 +27,7 @@ class TestStreamingSessionRetractMixedChunk(
 
 
 class TestStreamingSessionRetractLargePage(
-    StreamingSessionServerBase, StreamingSessionKitMixin
+    StreamingSessionServerBase, StreamingSessionKitMixin, SessionShareHistoryKitMixin
 ):
     """Retract + page=256: exercises page-aligned `_free_tail`. Partial-page
     free would corrupt pages still holding committed tokens."""
@@ -52,9 +55,8 @@ _EAGLE3_SPEC_ARGS = [
 
 
 class TestStreamingSessionEagle(StreamingSessionServerBase, StreamingSessionKitMixin):
-    """EAGLE3 spec v2, overlap disabled; inherited count jitters {0, -1} — see kit's note."""
+    """EAGLE3 spec v2, overlap disabled."""
 
-    kv_inherit_offsets = (0, -1)
     model = DEFAULT_TARGET_MODEL_EAGLE3
     extra_args = [
         "--disable-overlap-schedule",
@@ -83,10 +85,8 @@ class TestStreamingSessionEagleRetractLargePage(
     StreamingSessionServerBase, StreamingSessionKitMixin
 ):
     """EAGLE3 spec v2 (overlap disabled) + retract + page=256: max-pressure on
-    `_free_tail` (spec tail + retract alloc-commit gap + page alignment).
-    Inherited count jitters {0, -1} — see kit's note."""
+    `_free_tail` (spec tail + retract alloc-commit gap + page alignment)."""
 
-    kv_inherit_offsets = (0, -1)
     model = DEFAULT_TARGET_MODEL_EAGLE3
     extra_args = [
         "--disable-overlap-schedule",

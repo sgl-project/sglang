@@ -1,9 +1,7 @@
 // Adler-32 checksum CUDA kernels for tensor verification.
 //
-// Two modes:
-//   1. Whole-tensor: checksum all bytes of a contiguous tensor
-//   2. Strided: checksum selected items across multiple tensors,
-//      given precomputed byte pointers and per-item lengths
+// Checksums selected items across multiple tensors, given precomputed byte
+// pointers and per-item lengths.
 //
 // Adler-32:
 //   A = 1 + sum(bytes)              (mod 65521)
@@ -14,6 +12,8 @@
 //   A = A_left + A_right - 1             (mod 65521)
 //   B = B_left + B_right + len_right * (A_left - 1)  (mod 65521)
 
+#include <sgl_kernel/bits.h>
+#include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
 #include <sgl_kernel/utils.cuh>
@@ -21,6 +21,7 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/tensor.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -164,75 +165,7 @@ __device__ Adler32State adler32_block_reduce(Adler32State state, Adler32State* s
   return state;
 }
 
-// --- Kernel 1: Whole tensor ---
-
-__global__ void adler32_whole_kernel(
-    const uint8_t* __restrict__ data,
-    uint32_t* __restrict__ out_a,
-    uint32_t* __restrict__ out_b,
-    uint64_t* __restrict__ out_len,
-    uint64_t num_bytes,
-    uint64_t chunk_size) {
-  extern __shared__ Adler32State smem[];
-
-  uint64_t global_tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
-  uint64_t start = global_tid * chunk_size;
-
-  Adler32State state;
-  if (start < num_bytes) {
-    uint64_t end = start + chunk_size;
-    if (end > num_bytes) end = num_bytes;
-    state = adler32_compute(data + start, end - start);
-  } else {
-    state = adler32_identity();
-  }
-
-  uint32_t threads_in_block = blockDim.x;
-  uint64_t block_start = (uint64_t)blockIdx.x * blockDim.x;
-  uint64_t total_threads = (num_bytes + chunk_size - 1) / chunk_size;
-  if (block_start + threads_in_block > total_threads) {
-    threads_in_block = (uint32_t)(total_threads - block_start);
-  }
-
-  Adler32State result = adler32_block_reduce(state, smem, threads_in_block);
-
-  if (threadIdx.x == 0) {
-    out_a[blockIdx.x] = result.a;
-    out_b[blockIdx.x] = result.b;
-    out_len[blockIdx.x] = result.len;
-  }
-}
-
-struct Adler32WholeKernel {
-  static void run(tvm::ffi::TensorView data, tvm::ffi::TensorView states, int64_t num_bytes, int64_t chunk_size) {
-    using namespace host;
-
-    const uint8_t* data_ptr = static_cast<const uint8_t*>(data.data_ptr());
-
-    int64_t total_threads = (num_bytes + chunk_size - 1) / chunk_size;
-    int64_t num_blocks = (total_threads + kBlockSize - 1) / kBlockSize;
-
-    uint32_t* out_a = static_cast<uint32_t*>(states.data_ptr());
-    uint32_t* out_b = out_a + num_blocks;
-    uint64_t* out_len = reinterpret_cast<uint64_t*>(out_b + num_blocks);
-
-    DLDevice device;
-    device.device_type = kDLCUDA;
-    device.device_id = data.device().device_id;
-
-    size_t smem_bytes = (kBlockSize / 32) * sizeof(Adler32State);
-    LaunchKernel(num_blocks, kBlockSize, device, smem_bytes)(
-        adler32_whole_kernel,
-        data_ptr,
-        out_a,
-        out_b,
-        out_len,
-        static_cast<uint64_t>(num_bytes),
-        static_cast<uint64_t>(chunk_size));
-  }
-};
-
-// --- Kernel 2: Strided items ---
+// --- Kernel 1: Strided items ---
 
 __global__ void adler32_strided_kernel(
     const int64_t* __restrict__ ptrs,
@@ -274,26 +207,40 @@ struct Adler32StridedKernel {
   run(tvm::ffi::TensorView ptrs, tvm::ffi::TensorView lens, tvm::ffi::TensorView states, int64_t num_items) {
     using namespace host;
 
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    TensorMatcher({num_items})  // ptrs
+        .with_dtype<int64_t>()
+        .with_device(device)
+        .verify(ptrs);
+    TensorMatcher({num_items})  // lens
+        .with_dtype<int32_t>()
+        .with_device(device)
+        .verify(lens);
+    TensorMatcher({-1})  // states: a and b as uint32[num_blocks] each, then len as uint64[num_blocks]
+        .with_dtype<int64_t>()
+        .with_device(device)
+        .verify(states);
+    CHECK_HOST(num_items > 0);
+
     const int64_t* ptrs_ptr = static_cast<const int64_t*>(ptrs.data_ptr());
     const int32_t* lens_ptr = static_cast<const int32_t*>(lens.data_ptr());
 
-    int64_t num_blocks = (num_items + kBlockSize - 1) / kBlockSize;
+    const int64_t num_blocks = div_ceil(num_items, kBlockSize);
+    CHECK_HOST(states.size(0) >= 2 * num_blocks)
+        << "adler32: states holds " << states.size(0) << " int64, needs " << 2 * num_blocks;
 
     uint32_t* out_a = static_cast<uint32_t*>(states.data_ptr());
     uint32_t* out_b = out_a + num_blocks;
     uint64_t* out_len = reinterpret_cast<uint64_t*>(out_b + num_blocks);
 
-    DLDevice device;
-    device.device_type = kDLCUDA;
-    device.device_id = ptrs.device().device_id;
-
     size_t smem_bytes = (kBlockSize / 32) * sizeof(Adler32State);
-    LaunchKernel(num_blocks, kBlockSize, device, smem_bytes)(
+    LaunchKernel(num_blocks, kBlockSize, device.unwrap(), smem_bytes)(
         adler32_strided_kernel, ptrs_ptr, lens_ptr, out_a, out_b, out_len, num_items);
   }
 };
 
-// --- Kernel 3: Final reduction ---
+// --- Kernel 2: Final reduction ---
 
 __global__ void adler32_reduce_kernel(
     const uint32_t* __restrict__ in_a,
@@ -332,27 +279,30 @@ struct Adler32ReduceKernel {
   static void run(tvm::ffi::TensorView states, tvm::ffi::TensorView output, int64_t num_blocks_to_reduce) {
     using namespace host;
 
+    auto device = SymbolicDevice{};
+    device.set_options<kDLGPU>();
+    TensorMatcher({-1})  // states, as written by Adler32StridedKernel
+        .with_dtype<int64_t>()
+        .with_device(device)
+        .verify(states);
+    TensorMatcher({1})  // output
+        .with_dtype<int64_t>()
+        .with_device(device)
+        .verify(output);
+    CHECK_HOST(num_blocks_to_reduce > 0 && states.size(0) >= 2 * num_blocks_to_reduce)
+        << "adler32: states holds " << states.size(0) << " int64, cannot hold " << num_blocks_to_reduce << " blocks";
+
     uint32_t* in_a = static_cast<uint32_t*>(states.data_ptr());
     uint32_t* in_b = in_a + num_blocks_to_reduce;
     uint64_t* in_len = reinterpret_cast<uint64_t*>(in_b + num_blocks_to_reduce);
 
     int64_t* out_ptr = static_cast<int64_t*>(output.data_ptr());
 
-    uint32_t threads = kBlockSize;
-    if (num_blocks_to_reduce < (int64_t)threads) threads = (uint32_t)num_blocks_to_reduce;
-    // Round up to next power of 2 for reduction
-    uint32_t t = 1;
-    while (t < threads)
-      t *= 2;
-    threads = t;
-    if (threads > kBlockSize) threads = kBlockSize;
-
-    DLDevice device;
-    device.device_type = kDLCUDA;
-    device.device_id = states.device().device_id;
-
-    size_t smem_bytes = ((threads + 31) / 32) * sizeof(Adler32State);
-    LaunchKernel(1, threads, device, smem_bytes)(
+    // One thread per block to reduce, rounded up to a power of two for the tree reduction.
+    static_assert(is_pow2(kBlockSize), "the rounded-up thread count must stay within kBlockSize");
+    const auto threads = static_cast<uint32_t>(round_up_pow2(std::min<uint64_t>(num_blocks_to_reduce, kBlockSize)));
+    const size_t smem_bytes = div_ceil(threads, 32u) * sizeof(Adler32State);
+    LaunchKernel(1, threads, device.unwrap(), smem_bytes)(
         adler32_reduce_kernel, in_a, in_b, in_len, out_ptr, num_blocks_to_reduce);
   }
 };

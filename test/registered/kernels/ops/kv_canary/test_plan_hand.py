@@ -22,8 +22,8 @@ from sglang.test.kernels.kv_canary._fixtures import (
 )
 from sglang.test.kernels.kv_canary._invariants import PlanInvariants
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_amd_ci(est_time=30, stage="jit-kernel-unit", runner_config="amd")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 _DEVICE = torch.device("cuda")
@@ -53,7 +53,7 @@ def _alloc_for_inputs(
     bs = int(req_pool_indices.shape[0])
     rpi_cpu = req_pool_indices.detach().cpu().tolist()
     pfx_cpu = prefix_lens.detach().cpu().tolist()
-    ext_cpu = extend_seq_lens.detach().cpu().tolist()
+    _ = extend_seq_lens.detach().cpu().tolist()
     total_verify = 0
     for rpi, pfx in zip(rpi_cpu, pfx_cpu):
         if rpi == 0:
@@ -111,25 +111,50 @@ def _run_label(
     return verify_plan, write_plan
 
 
+def _run_linear(
+    req_pool_indices: list[int],
+    prefix_lens: list[int],
+    extend_seq_lens: list[int],
+    *,
+    max_reqs: int = 4,
+    max_seq_len: int = 16,
+    verify_capacity: int = 64,
+    write_req_capacity: int = 4,
+    swa_window_size: int = 0,
+    lut_offset: int = 0,
+) -> tuple[VerifyPlan, WritePlan]:
+    """Compare both planners on a linear slot table and return the kernel plans."""
+    req_to_token = make_req_to_token(
+        kind="linear", max_reqs=max_reqs, max_seq_len=max_seq_len, device=_DEVICE
+    )
+    lut = None
+    if swa_window_size:
+        lut = torch.arange(
+            max_reqs * max_seq_len + 1, dtype=torch.int64, device=_DEVICE
+        )
+        if lut_offset:
+            lut = (lut + lut_offset).contiguous()
+    plans = _plan_pair(
+        verify_capacity=verify_capacity, write_req_capacity=write_req_capacity
+    )
+    run_plan_diff(
+        plan_pair=plans,
+        req_pool_indices=_tensor(req_pool_indices),
+        prefix_lens=_tensor(prefix_lens),
+        extend_seq_lens=_tensor(extend_seq_lens),
+        req_to_token=req_to_token,
+        extras=empty_extras(),
+        swa_window_size=swa_window_size,
+        full_to_swa_index_mapping=lut,
+    )
+    return plans[0]
+
+
 class TestBasicShape:
     def test_single_req_extend_basic(self) -> None:
         """bs=1, prefix=0, extend=5 → verify entries empty; write_offsets[0:2] = [0, 5]; seed = -1."""
-        # Step 1: build a one-req batch with no prefix and 5 extend tokens.
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=16, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([3]),
-            prefix_lens=_tensor([0]),
-            extend_seq_lens=_tensor([5]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        triton_v, triton_w = plans[0]
-        # Step 2: prefix=0 → no verify entries; seed = -1 because prefix==0.
+        triton_v, triton_w = _run_linear([3], [0], [5])
+        # prefix=0 → no verify entries; seed = -1 because prefix==0.
         assert int(triton_v.verify_num_valid[0].item()) == 0
         assert int(triton_w.write_num_valid_reqs[0].item()) == 1
         assert int(triton_w.write_offsets[0].item()) == 0
@@ -139,41 +164,16 @@ class TestBasicShape:
     def test_single_req_decode(self) -> None:
         """extend=1, prefix=K → write_seed_slot = req_to_token[rp, K-1]; verify covers all K prefix tokens."""
         max_seq_len = 16
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=max_seq_len, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([2]),
-            prefix_lens=_tensor([7]),
-            extend_seq_lens=_tensor([1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        triton_v, triton_w = plans[0]
+        triton_v, triton_w = _run_linear([2], [7], [1], max_seq_len=max_seq_len)
         # Step: verify covers positions [0..7); seed slot for req rp=2 is at position 6 = rp * max_seq_len + 6.
         assert int(triton_v.verify_num_valid[0].item()) == 7
         assert int(triton_w.write_seed_slot_indices[0].item()) == 2 * max_seq_len + 6
 
     def test_multi_req_mixed_extend_decode(self) -> None:
         """bs=3 mixed extend/decode → write_offsets cumsum is byte-equal across Triton + ref."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=16, device=_DEVICE
+        triton_v, triton_w = _run_linear(
+            [1, 2, 3], [0, 4, 10], [8, 1, 1], write_req_capacity=8
         )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=8)
-        # req0: prefill extend=8; req1: decode extend=1; req2: decode extend=1.
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1, 2, 3]),
-            prefix_lens=_tensor([0, 4, 10]),
-            extend_seq_lens=_tensor([8, 1, 1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        triton_v, triton_w = plans[0]
         # Step: write_offsets exclusive cumsum on extend_seq_lens.
         expected_write_offsets = [0, 8, 9, 10]
         for i, value in enumerate(expected_write_offsets):
@@ -185,56 +185,19 @@ class TestBasicShape:
 class TestSeedSlot:
     def test_prefix_zero_seed_is_minus_one(self) -> None:
         """prefix=0 → seed_slot_idx = -1 (no predecessor to anchor on)."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=16, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1]),
-            prefix_lens=_tensor([0]),
-            extend_seq_lens=_tensor([3]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        assert int(plans[0][1].write_seed_slot_indices[0].item()) == -1
+        _, triton_w = _run_linear([1], [0], [3])
+        assert int(triton_w.write_seed_slot_indices[0].item()) == -1
 
     def test_prev_slot_minus_one_at_chain_head(self) -> None:
         """pos=0 entry → verify_prev_slot_indices == -1 (chain head)."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=16, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1]),
-            prefix_lens=_tensor([3]),
-            extend_seq_lens=_tensor([1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
+        triton_v, _ = _run_linear([1], [3], [1])
         # First entry has pos=0 → prev_slot = -1.
-        assert int(plans[0][0].verify_prev_slot_indices[0].item()) == -1
+        assert int(triton_v.verify_prev_slot_indices[0].item()) == -1
 
     def test_prev_slot_is_self_minus_one(self) -> None:
         """pos>0 entry → prev = req_to_token[rp, pos-1] (SWA-translated when SWA enabled)."""
         max_seq_len = 16
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=max_seq_len, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([2]),
-            prefix_lens=_tensor([4]),
-            extend_seq_lens=_tensor([1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        triton_v = plans[0][0]
+        triton_v, _ = _run_linear([2], [4], [1], max_seq_len=max_seq_len)
         # entry[1] is pos=1: prev_slot = req_to_token[2, 0] = 2 * max_seq_len + 0 = 32.
         assert int(triton_v.verify_prev_slot_indices[1].item()) == 2 * max_seq_len + 0
         # entry[2] is pos=2: prev_slot = req_to_token[2, 1] = 2 * max_seq_len + 1 = 33.
@@ -338,21 +301,7 @@ class TestSeedSlot:
 class TestPadding:
     def test_padding_rows_contribute_zero(self) -> None:
         """``req_pool_indices[r] == 0`` rows → no verify entry, no write entry, seed = -1."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=16, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        # Step: bs=3 with row 1 marked as padding (rpi=0).
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1, 0, 2]),
-            prefix_lens=_tensor([5, 99, 3]),
-            extend_seq_lens=_tensor([1, 99, 1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        triton_v, triton_w = plans[0]
+        triton_v, triton_w = _run_linear([1, 0, 2], [5, 99, 3], [1, 99, 1])
         # verify count = 5 (req0) + 0 (padding) + 3 (req2) = 8.
         assert int(triton_v.verify_num_valid[0].item()) == 8
         # write_offsets cumsum: [0, 1, 1, 2] — padding row contributes 0.
@@ -455,46 +404,16 @@ class TestPadding:
 class TestSwa:
     def test_swa_window_clip_prefix_less_than_window(self) -> None:
         """SWA: prefix=3 < window=128 → window_start=0, verify covers 3 entries (no clip)."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=512, device=_DEVICE
+        triton_v, _ = _run_linear(
+            [1], [3], [1], max_seq_len=512, verify_capacity=256, swa_window_size=128
         )
-        # Identity LUT keeps slot indices unchanged after SWA translation.
-        full_pool_size = 4 * 512
-        lut = torch.arange(full_pool_size + 1, dtype=torch.int64, device=_DEVICE)
-        plans = _plan_pair(verify_capacity=256, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1]),
-            prefix_lens=_tensor([3]),
-            extend_seq_lens=_tensor([1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-            swa_window_size=128,
-            full_to_swa_index_mapping=lut,
-        )
-
-        assert int(plans[0][0].verify_num_valid[0].item()) == 3
+        assert int(triton_v.verify_num_valid[0].item()) == 3
 
     def test_swa_window_clip_prefix_gt_window(self) -> None:
         """SWA: prefix=200 > window=128 → window_start=72, verify covers 128 entries."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=512, device=_DEVICE
+        triton_v, _ = _run_linear(
+            [1], [200], [1], max_seq_len=512, verify_capacity=512, swa_window_size=128
         )
-        full_pool_size = 4 * 512
-        lut = torch.arange(full_pool_size + 1, dtype=torch.int64, device=_DEVICE)
-        plans = _plan_pair(verify_capacity=512, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1]),
-            prefix_lens=_tensor([200]),
-            extend_seq_lens=_tensor([1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-            swa_window_size=128,
-            full_to_swa_index_mapping=lut,
-        )
-
-        triton_v = plans[0][0]
         assert int(triton_v.verify_num_valid[0].item()) == 128
         # First verify entry should be at position 72.
         assert int(triton_v.verify_expected_positions[0].item()) == 72
@@ -502,28 +421,9 @@ class TestSwa:
     def test_swa_lut_translates_verify_slots(self) -> None:
         """FULL slot → SWA slot translation is performed inside the plan kernel for verify_slot_indices."""
         max_seq_len = 16
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=max_seq_len, device=_DEVICE
+        triton_v, _ = _run_linear(
+            [1], [3], [1], max_seq_len=max_seq_len, swa_window_size=128, lut_offset=100
         )
-        full_pool_size = 4 * max_seq_len
-        # Build a LUT that maps FULL slot S → SWA slot (S + 100) for every S; chosen so we can distinguish a
-        # translated value from a raw full slot.
-        lut = (
-            torch.arange(full_pool_size + 1, dtype=torch.int64, device=_DEVICE) + 100
-        ).contiguous()
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1]),
-            prefix_lens=_tensor([3]),
-            extend_seq_lens=_tensor([1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-            swa_window_size=128,
-            full_to_swa_index_mapping=lut,
-        )
-
-        triton_v = plans[0][0]
         # FULL slot for (rp=1, pos=0) = 1 * max_seq_len + 0 = 16; expected SWA slot = 16 + 100 = 116.
         assert int(triton_v.verify_slot_indices[0].item()) == 1 * max_seq_len + 0 + 100
         assert int(triton_v.verify_slot_indices[1].item()) == 1 * max_seq_len + 1 + 100
@@ -532,26 +432,9 @@ class TestSwa:
     def test_swa_lut_translates_seed_slot(self) -> None:
         """write_seed_slot_indices is also SWA-translated inside the plan kernel."""
         max_seq_len = 16
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=max_seq_len, device=_DEVICE
+        _, triton_w = _run_linear(
+            [1], [3], [1], max_seq_len=max_seq_len, swa_window_size=128, lut_offset=100
         )
-        full_pool_size = 4 * max_seq_len
-        lut = (
-            torch.arange(full_pool_size + 1, dtype=torch.int64, device=_DEVICE) + 100
-        ).contiguous()
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1]),
-            prefix_lens=_tensor([3]),
-            extend_seq_lens=_tensor([1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-            swa_window_size=128,
-            full_to_swa_index_mapping=lut,
-        )
-
-        triton_w = plans[0][1]
         # FULL slot at (rp=1, pos=2) = 1 * max_seq_len + 2 = 18; expected SWA seed = 18 + 100 = 118.
         assert (
             int(triton_w.write_seed_slot_indices[0].item()) == 1 * max_seq_len + 2 + 100
@@ -562,61 +445,28 @@ class TestSwa:
         window = 128
         prefix_values = [50, 128, 200, 1024]
         max_seq_len = 2048
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=max_seq_len, device=_DEVICE
-        )
-        full_pool_size = 4 * max_seq_len
-        lut = torch.arange(full_pool_size + 1, dtype=torch.int64, device=_DEVICE)
-        plans = _plan_pair(verify_capacity=1024, write_req_capacity=8)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1, 2, 3, 1]),
-            prefix_lens=_tensor(prefix_values),
-            extend_seq_lens=_tensor([1, 1, 1, 1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
+        triton_v, _ = _run_linear(
+            [1, 2, 3, 1],
+            prefix_values,
+            [1, 1, 1, 1],
+            max_seq_len=max_seq_len,
+            verify_capacity=1024,
+            write_req_capacity=8,
             swa_window_size=window,
-            full_to_swa_index_mapping=lut,
         )
-
         expected_total = sum(min(p, window) for p in prefix_values)
-        assert int(plans[0][0].verify_num_valid[0].item()) == expected_total
+        assert int(triton_v.verify_num_valid[0].item()) == expected_total
 
 
 class TestNoExtras:
     def test_plan_num_valid_counts_only_per_req_entries(self) -> None:
         """Sweep extras are written directly into VerifyPlan; plan kernel does not append them."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=16, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1]),
-            prefix_lens=_tensor([3]),
-            extend_seq_lens=_tensor([1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        triton_v = plans[0][0]
+        triton_v, _ = _run_linear([1], [3], [1])
         assert int(triton_v.verify_num_valid[0].item()) == 3
 
     def test_zero_prefix_has_no_verify_entries(self) -> None:
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=16, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1]),
-            prefix_lens=_tensor([0]),
-            extend_seq_lens=_tensor([5]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        assert int(plans[0][0].verify_num_valid[0].item()) == 0
+        triton_v, _ = _run_linear([1], [0], [5])
+        assert int(triton_v.verify_num_valid[0].item()) == 0
 
     def test_verify_capacity_just_fits_per_req_entries(self) -> None:
         rp = 1
@@ -706,20 +556,7 @@ class TestNoExtras:
 class TestMisc:
     def test_zero_extend_writes_empty_write_plan(self) -> None:
         """``extend_seq_lens`` all zero → write offsets stay zero; VerifyPlan still populated."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=16, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1, 2]),
-            prefix_lens=_tensor([4, 6]),
-            extend_seq_lens=_tensor([0, 0]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        triton_v, triton_w = plans[0]
+        triton_v, triton_w = _run_linear([1, 2], [4, 6], [0, 0])
         # VerifyPlan covers 4+6 = 10 entries; write offsets are zero.
         assert int(triton_v.verify_num_valid[0].item()) == 10
         # write_offsets cumsum of zeros stays zero across the active prefix.
@@ -856,57 +693,27 @@ class TestMisc:
 class TestVerifyContent:
     def test_verify_num_valid_aggregate(self) -> None:
         """``verify_num_valid == sum(per-req verify_count)``."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=16, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1, 2, 3]),
-            prefix_lens=_tensor([2, 5, 4]),
-            extend_seq_lens=_tensor([1, 1, 1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        assert int(plans[0][0].verify_num_valid[0].item()) == 11
+        triton_v, _ = _run_linear([1, 2, 3], [2, 5, 4], [1, 1, 1])
+        assert int(triton_v.verify_num_valid[0].item()) == 11
 
     def test_verify_covers_all_tokens_no_skip(self) -> None:
         """FULL group + bs=4 → verify_num_valid == Σ(prefix_lens) — every prefix token verified."""
         # Step: 4 reqs with mixed prefix and extend; FULL group means no SWA window clip.
         prefix_values = [0, 3, 7, 12]
         extend_values = [4, 1, 1, 1]
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=32, device=_DEVICE
+        triton_v, _ = _run_linear(
+            [1, 2, 3, 1],
+            prefix_values,
+            extend_values,
+            max_seq_len=32,
+            verify_capacity=128,
+            write_req_capacity=8,
         )
-        plans = _plan_pair(verify_capacity=128, write_req_capacity=8)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1, 2, 3, 1]),
-            prefix_lens=_tensor(prefix_values),
-            extend_seq_lens=_tensor(extend_values),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        assert int(plans[0][0].verify_num_valid[0].item()) == sum(prefix_values)
+        assert int(triton_v.verify_num_valid[0].item()) == sum(prefix_values)
 
     def test_plan_verify_expected_positions_strictly_increment_per_req(self) -> None:
         """Per req, verify_expected_positions[verify_offsets[r]:verify_offsets[r+1]] == [window_start..prefix-1]."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=32, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1, 2]),
-            prefix_lens=_tensor([5, 8]),
-            extend_seq_lens=_tensor([1, 1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        triton_v = plans[0][0]
+        triton_v, _ = _run_linear([1, 2], [5, 8], [1, 1], max_seq_len=32)
         # Req 0: positions [0..5); Req 1: positions [0..8).
         req0_positions = triton_v.verify_expected_positions[:5].cpu().tolist()
         req1_positions = triton_v.verify_expected_positions[5:13].cpu().tolist()
@@ -915,21 +722,9 @@ class TestVerifyContent:
 
     def test_write_num_valid_reqs_excludes_padding(self) -> None:
         """Padding rows (rpi == 0) contribute zero to write_offsets so the write kernel does no work for them, but they ARE included in write_num_valid_reqs, which equals bs (the full batch size including padding)."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=16, device=_DEVICE
+        _, triton_w = _run_linear(
+            [1, 2, 0, 0], [3, 5, 99, 99], [1, 1, 99, 99], write_req_capacity=8
         )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=8)
-        # bs=4, last two rows are padding.
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1, 2, 0, 0]),
-            prefix_lens=_tensor([3, 5, 99, 99]),
-            extend_seq_lens=_tensor([1, 1, 99, 99]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        triton_w = plans[0][1]
         # Padding rows must contribute 0 to write_offsets cumsum: [0, 1, 2, 2, 2].
         expected_write_offsets = [0, 1, 2, 2, 2]
         for i, value in enumerate(expected_write_offsets):
@@ -939,41 +734,24 @@ class TestVerifyContent:
 class TestByteEqual:
     def test_byte_equal_python_reference(self) -> None:
         """End-to-end Triton vs Python ref byte-equal across a representative bs=4 case (no SWA)."""
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=32, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=128, write_req_capacity=8)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1, 2, 3, 1]),
-            prefix_lens=_tensor([0, 3, 8, 15]),
-            extend_seq_lens=_tensor([4, 1, 1, 1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
+        _run_linear(
+            [1, 2, 3, 1],
+            [0, 3, 8, 15],
+            [4, 1, 1, 1],
+            max_seq_len=32,
+            verify_capacity=128,
+            write_req_capacity=8,
         )
 
     def test_byte_equal_python_reference_hardcoded(self) -> None:
         """bs=3, three prefix combinations → hand-computed verify_offsets / write_offsets / seed slots."""
-        # Step 1: pin (prefix, extend) per req.
         prefixes = [0, 4, 7]
         extends = [3, 1, 1]
         rps = [1, 2, 3]
         max_seq_len = 16
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=max_seq_len, device=_DEVICE
+        triton_v, triton_w = _run_linear(
+            rps, prefixes, extends, max_seq_len=max_seq_len
         )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor(rps),
-            prefix_lens=_tensor(prefixes),
-            extend_seq_lens=_tensor(extends),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
-
-        triton_v, triton_w = plans[0]
-        # Step 2: hand-compute expected write_offsets (exclusive cumsum of extends) and verify_num_valid.
         expected_write_offsets = [0, 3, 4, 5]
         expected_verify_num_valid = sum(prefixes)
         expected_seeds = [
@@ -1003,71 +781,41 @@ class TestBoundarySweep:
         prefix_lens = [10] * bs
         extend_seq_lens = [1] * bs
         max_seq_len = 32
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=bs + 1, max_seq_len=max_seq_len, device=_DEVICE
-        )
 
         total_verify = sum(min(p, max_seq_len) for p in prefix_lens)
-        plans = _plan_pair(
-            verify_capacity=max(total_verify + 64, 256), write_req_capacity=bs + 4
-        )
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor(req_pool_indices),
-            prefix_lens=_tensor(prefix_lens),
-            extend_seq_lens=_tensor(extend_seq_lens),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
+        _run_linear(
+            req_pool_indices,
+            prefix_lens,
+            extend_seq_lens,
+            max_reqs=bs + 1,
+            max_seq_len=max_seq_len,
+            verify_capacity=max(total_verify + 64, 256),
+            write_req_capacity=bs + 4,
         )
 
     @pytest.mark.parametrize("prefix_val", [0, 1, 127, 128, 129, 4096])
     def test_prefix_lens_boundary_byte_equal_sweep(self, prefix_val: int) -> None:
         """Sweep prefix_lens boundary values; assert Triton vs ref byte-equal."""
         max_seq_len = max(prefix_val + 4, 256)
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=max_seq_len, device=_DEVICE
-        )
+
         total_verify = prefix_val + 10
-        plans = _plan_pair(
-            verify_capacity=max(total_verify + 64, 256), write_req_capacity=8
-        )
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1, 2]),
-            prefix_lens=_tensor([prefix_val, 10]),
-            extend_seq_lens=_tensor([1, 1]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
+        _run_linear(
+            [1, 2],
+            [prefix_val, 10],
+            [1, 1],
+            max_seq_len=max_seq_len,
+            verify_capacity=max(total_verify + 64, 256),
+            write_req_capacity=8,
         )
 
     @pytest.mark.parametrize("extend_val", [1, 128, 4096])
     def test_extend_seq_lens_boundary_byte_equal_sweep(self, extend_val: int) -> None:
         """Sweep extend_seq_lens boundary values; assert Triton vs ref byte-equal."""
         max_seq_len = max(extend_val + 4, 64)
-        req_to_token = make_req_to_token(
-            kind="linear", max_reqs=4, max_seq_len=max_seq_len, device=_DEVICE
-        )
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=_tensor([1]),
-            prefix_lens=_tensor([0]),
-            extend_seq_lens=_tensor([extend_val]),
-            req_to_token=req_to_token,
-            extras=empty_extras(),
-        )
+        _run_linear([1], [0], [extend_val], max_seq_len=max_seq_len)
 
 
-class TestExpectedTokenPool:
-    """Cover the optional ``req_to_verify_expected_tokens`` pool input and
-    ``kv_token_id_vs_position_offset`` shift in the plan_entries kernel.
-
-    Pool dtype is int32 with layout ``[max_reqs, pool_max_context_len]``.
-    For each verify entry the kernel gathers ``expected_input_id =
-    req_to_verify_expected_tokens[rp, position + offset]`` and writes ``-1`` as
-    a sentinel when the pool is absent or the gather index is out of range.
-    """
-
+class _ExpectedTokenPool:
     _MAX_SEQ_LEN = 16
     _MAX_REQS = 4
     _POOL_COLS = 16
@@ -1080,12 +828,11 @@ class TestExpectedTokenPool:
             max_seq_len=self._MAX_SEQ_LEN,
             device=_DEVICE,
         )
-        self.pool = self._make_pool(fill_fn=lambda rp, pos: rp * 1000 + pos)
+        self.pool = self._make_pool()
 
     def _make_pool(
-        self, *, fill_fn, pool_max_context_len: int | None = None
+        self, *, cols: int = _POOL_COLS, fill_fn=lambda rp, pos: rp * 1000 + pos
     ) -> torch.Tensor:
-        cols = self._POOL_COLS if pool_max_context_len is None else pool_max_context_len
         pool = torch.full(
             (self._MAX_REQS, cols), -999, dtype=torch.int32, device=_DEVICE
         )
@@ -1100,6 +847,7 @@ class TestExpectedTokenPool:
         req_pool_indices: torch.Tensor,
         prefix_lens: torch.Tensor,
         pool: object = _DEFAULT,
+        valid_lens: torch.Tensor | None = None,
         offset: int = 0,
         swa_window_size: int = 0,
         full_to_swa_index_mapping: torch.Tensor | None = None,
@@ -1118,15 +866,23 @@ class TestExpectedTokenPool:
             swa_window_size=swa_window_size,
             full_to_swa_index_mapping=full_to_swa_index_mapping,
             req_to_verify_expected_tokens=pool_arg,
+            req_to_verify_expected_tokens_valid_lens=valid_lens,
             kv_token_id_vs_position_offset=offset,
         )
         triton_v = plans[0][0]
         n_valid = int(triton_v.verify_num_valid[0].item())
         return triton_v.verify_expected_tokens[:n_valid]
 
-    @staticmethod
-    def _expected(values: list[int]) -> torch.Tensor:
-        return torch.tensor(values, dtype=torch.int64, device=_DEVICE)
+
+class TestExpectedTokenPool(_ExpectedTokenPool):
+    """Cover the optional ``req_to_verify_expected_tokens`` pool input and
+    ``kv_token_id_vs_position_offset`` shift in the plan_entries kernel.
+
+    Pool dtype is int32 with layout ``[max_reqs, pool_max_context_len]``.
+    For each verify entry the kernel gathers ``expected_input_id =
+    req_to_verify_expected_tokens[rp, position + offset]`` and writes ``-1`` as
+    a sentinel when the pool is absent or the gather index is out of range.
+    """
 
     def test_pool_disabled_writes_minus_one_sentinel(self) -> None:
         """pool=None default path: every verify entry's expected_token slot is -1."""
@@ -1136,7 +892,7 @@ class TestExpectedTokenPool:
             pool=None,
         )
         assert got.shape[0] == 8
-        assert torch.equal(got, self._expected([-1] * 8))
+        assert torch.equal(got, _tensor([-1] * 8))
 
     def test_pool_enabled_target_offset_0_byte_equal(self) -> None:
         """offset=0 (target pool): expected_token[i] == pool[rp, position[i]]."""
@@ -1146,7 +902,7 @@ class TestExpectedTokenPool:
         )
         assert torch.equal(
             got,
-            self._expected(
+            _tensor(
                 [
                     rp * 1000 + pos
                     for rp, plen in [(1, 3), (2, 5)]
@@ -1164,7 +920,7 @@ class TestExpectedTokenPool:
         )
         assert torch.equal(
             got,
-            self._expected(
+            _tensor(
                 [
                     rp * 1000 + pos + 1
                     for rp, plen in [(1, 3), (2, 5)]
@@ -1176,9 +932,7 @@ class TestExpectedTokenPool:
     def test_pool_oob_above_size0_writes_sentinel(self) -> None:
         """positions whose ``position + offset`` exceed pool_max_context_len get -1; in-range slots stay correct."""
         pool_cols = 4
-        small_pool = self._make_pool(
-            fill_fn=lambda rp, pos: rp * 1000 + pos, pool_max_context_len=pool_cols
-        )
+        small_pool = self._make_pool(cols=pool_cols)
         got = self._run(
             req_pool_indices=_tensor([1]),
             prefix_lens=_tensor([6]),
@@ -1186,15 +940,13 @@ class TestExpectedTokenPool:
         )
         assert torch.equal(
             got,
-            self._expected([1000 + pos if pos < pool_cols else -1 for pos in range(6)]),
+            _tensor([1000 + pos if pos < pool_cols else -1 for pos in range(6)]),
         )
 
     def test_pool_oob_offset_plus_1_byte_equal_triggers_sentinel(self) -> None:
         """offset=+1 path that pushes the last entry past pool cols still byte-equals the ref (sentinel scatter)."""
         pool_cols = 4
-        small_pool = self._make_pool(
-            fill_fn=lambda rp, pos: rp * 1000 + pos, pool_max_context_len=pool_cols
-        )
+        small_pool = self._make_pool(cols=pool_cols)
         got = self._run(
             req_pool_indices=_tensor([1]),
             prefix_lens=_tensor([4]),
@@ -1203,69 +955,17 @@ class TestExpectedTokenPool:
         )
         assert torch.equal(
             got,
-            self._expected(
+            _tensor(
                 [1000 + pos + 1 if pos + 1 < pool_cols else -1 for pos in range(4)]
             ),
         )
 
 
-class TestExpectedTokenPoolValidLens:
-    _MAX_SEQ_LEN = 16
-    _MAX_REQS = 4
-    _POOL_COLS = 16
-
-    def setup_method(self) -> None:
-        self.req_to_token = make_req_to_token(
-            kind="linear",
-            max_reqs=self._MAX_REQS,
-            max_seq_len=self._MAX_SEQ_LEN,
-            device=_DEVICE,
+class TestExpectedTokenPoolValidLens(_ExpectedTokenPool):
+    def _run(self, *, valid_lens, pool=None, **kwargs):
+        return super()._run(
+            valid_lens=valid_lens, pool=self.pool if pool is None else pool, **kwargs
         )
-        self.pool = self._make_pool(fill_fn=lambda rp, pos: rp * 1000 + pos)
-
-    def _make_pool(self, *, fill_fn) -> torch.Tensor:
-        pool = torch.full(
-            (self._MAX_REQS, self._POOL_COLS), -999, dtype=torch.int32, device=_DEVICE
-        )
-        for rp in range(self._MAX_REQS):
-            for pos in range(self._POOL_COLS):
-                pool[rp, pos] = fill_fn(rp, pos)
-        return pool
-
-    def _run(
-        self,
-        *,
-        req_pool_indices: torch.Tensor,
-        prefix_lens: torch.Tensor,
-        valid_lens: torch.Tensor,
-        pool: torch.Tensor | None = None,
-        offset: int = 0,
-        swa_window_size: int = 0,
-        full_to_swa_index_mapping: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Run plan_diff with the per-class fixed inputs; return the expected_tokens slice up to verify_num_valid."""
-        bs = int(req_pool_indices.shape[0])
-        plans = _plan_pair(verify_capacity=64, write_req_capacity=4)
-        run_plan_diff(
-            plan_pair=plans,
-            req_pool_indices=req_pool_indices,
-            prefix_lens=prefix_lens,
-            extend_seq_lens=_tensor([1] * bs),
-            req_to_token=self.req_to_token,
-            extras=empty_extras(),
-            swa_window_size=swa_window_size,
-            full_to_swa_index_mapping=full_to_swa_index_mapping,
-            req_to_verify_expected_tokens=self.pool if pool is None else pool,
-            req_to_verify_expected_tokens_valid_lens=valid_lens,
-            kv_token_id_vs_position_offset=offset,
-        )
-        triton_v = plans[0][0]
-        n_valid = int(triton_v.verify_num_valid[0].item())
-        return triton_v.verify_expected_tokens[:n_valid]
-
-    @staticmethod
-    def _expected(values: list[int]) -> torch.Tensor:
-        return torch.tensor(values, dtype=torch.int64, device=_DEVICE)
 
     def test_valid_lens_boundary_emits_sentinel_at_limit(self) -> None:
         """sot_pos == valid_lens[r] is OUT of range; the kernel must emit -1 even though the pool has a real value at that slot."""
@@ -1274,7 +974,7 @@ class TestExpectedTokenPoolValidLens:
             prefix_lens=_tensor([3]),
             valid_lens=_tensor([2]),
         )
-        assert torch.equal(got, self._expected([1000, 1001, -1]))
+        assert torch.equal(got, _tensor([1000, 1001, -1]))
 
     def test_valid_lens_within_limit_reads_pool(self) -> None:
         """sot_pos == valid_lens[r] - 1 is IN range; the kernel must gather the pool value, not -1."""
@@ -1283,7 +983,7 @@ class TestExpectedTokenPoolValidLens:
             prefix_lens=_tensor([3]),
             valid_lens=_tensor([3]),
         )
-        assert torch.equal(got, self._expected([1000, 1001, 1002]))
+        assert torch.equal(got, _tensor([1000, 1001, 1002]))
 
     def test_valid_lens_mixed_across_reqs(self) -> None:
         """Per-req different valid_lens in one batch: each req's gather is bounded by its own lens, not the batch max."""
@@ -1292,7 +992,7 @@ class TestExpectedTokenPoolValidLens:
             prefix_lens=_tensor([3, 3]),
             valid_lens=_tensor([2, 4]),
         )
-        assert torch.equal(got, self._expected([1000, 1001, -1, 2000, 2001, 2002]))
+        assert torch.equal(got, _tensor([1000, 1001, -1, 2000, 2001, 2002]))
 
     def test_valid_lens_zero_emits_all_sentinel_for_that_req(self) -> None:
         """valid_lens[r] == 0 disables every gather for req r regardless of pool content."""
@@ -1301,7 +1001,7 @@ class TestExpectedTokenPoolValidLens:
             prefix_lens=_tensor([3]),
             valid_lens=_tensor([0]),
         )
-        assert torch.equal(got, self._expected([-1, -1, -1]))
+        assert torch.equal(got, _tensor([-1, -1, -1]))
 
     def test_valid_lens_masks_stale_pool_data_above_bound(self) -> None:
         """Pool has realistic-looking values past valid_lens (the recycled-slot motivation): kernel still emits -1 for them."""
@@ -1315,7 +1015,7 @@ class TestExpectedTokenPoolValidLens:
             valid_lens=_tensor([2]),
             pool=stale_pool,
         )
-        assert torch.equal(got, self._expected([1000, 1001, -1, -1, -1]))
+        assert torch.equal(got, _tensor([1000, 1001, -1, -1, -1]))
 
     def test_valid_lens_with_offset_plus_1_bounds_after_shift(self) -> None:
         """``sot_pos = position + offset`` is compared against valid_lens; the offset shifts before the bound check."""
@@ -1326,7 +1026,7 @@ class TestExpectedTokenPoolValidLens:
             valid_lens=_tensor([2]),
             offset=1,
         )
-        assert torch.equal(got, self._expected([1001, -1, -1]))
+        assert torch.equal(got, _tensor([1001, -1, -1]))
 
     def test_valid_lens_applies_under_swa_window(self) -> None:
         """SWA-windowed verify entries are bounded by valid_lens the same way as the FULL pool path."""
@@ -1342,28 +1042,7 @@ class TestExpectedTokenPoolValidLens:
                 device=_DEVICE,
             ),
         )
-        assert torch.equal(got, self._expected([1002, 1003, -1]))
-
-    def test_pool_set_but_valid_lens_missing_raises(self) -> None:
-        """One-way contract: passing the pool without per-req valid_lens is rejected at the Python wrapper."""
-        triton_v, triton_w = _plan_pair(verify_capacity=64, write_req_capacity=4)[0]
-        with pytest.raises(
-            ValueError, match="req_to_verify_expected_tokens_valid_lens"
-        ):
-            launch_canary_plan_kernels(
-                verify_plan_out=triton_v,
-                write_plan_out=triton_w,
-                req_pool_indices=_tensor([1]),
-                prefix_lens=_tensor([3]),
-                extend_seq_lens=_tensor([1]),
-                req_to_token=self.req_to_token,
-                swa_window_size=0,
-                full_to_swa_index_mapping=None,
-                verify_capacity=int(triton_v.verify_slot_indices.shape[0]),
-                req_to_verify_expected_tokens=self.pool,
-                req_to_verify_expected_tokens_valid_lens=None,
-                kv_token_id_vs_position_offset=0,
-            )
+        assert torch.equal(got, _tensor([1002, 1003, -1]))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ import sglang.srt.layers.radix_linear_attention as radix_linear_attention
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _FakeAttentionBackend:
@@ -86,8 +86,8 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
         with (
             patch.object(
                 radix_linear_attention,
-                "get_tc_piecewise_forward_context",
-                return_value=None,
+                "is_in_full_prefill_graph",
+                return_value=False,
             ),
             patch.object(
                 radix_linear_attention,
@@ -126,8 +126,8 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
         with (
             patch.object(
                 radix_linear_attention,
-                "get_tc_piecewise_forward_context",
-                return_value=None,
+                "is_in_full_prefill_graph",
+                return_value=False,
             ),
             patch.object(
                 radix_linear_attention,
@@ -165,8 +165,8 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
         with (
             patch.object(
                 radix_linear_attention,
-                "get_tc_piecewise_forward_context",
-                return_value=None,
+                "is_in_full_prefill_graph",
+                return_value=False,
             ),
             patch.object(
                 radix_linear_attention,
@@ -201,8 +201,8 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
                 with (
                     patch.object(
                         radix_linear_attention,
-                        "get_tc_piecewise_forward_context",
-                        return_value=context,
+                        "is_in_full_prefill_graph",
+                        return_value=True,
                     ),
                     patch.object(
                         radix_linear_attention,
@@ -210,12 +210,13 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
                         return_value=_FakeAttentionBackend(),
                     ),
                 ):
-                    radix_linear_attention._unified_linear_attention_with_output_impl(
+                    radix_linear_attention._linear_attention_with_output_impl(
                         mixed_qkv=torch.zeros((padded_num_tokens, 8)),
                         a=torch.zeros((padded_num_tokens, 2)),
                         b=torch.zeros((padded_num_tokens, 2)),
                         output=output,
-                        layer_id=0,
+                        attention_layer=context.attention_layers[0],
+                        forward_batch=forward_batch,
                     )
 
                 torch.testing.assert_close(output[:, :3], torch.full((1, 3, 2, 4), 5.0))

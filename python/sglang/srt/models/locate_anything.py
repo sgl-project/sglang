@@ -28,21 +28,21 @@ from torch import nn
 from sglang.srt.configs.kimi_vl_moonvit import MoonViTConfig
 from sglang.srt.configs.locate_anything import LocateAnythingConfig
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
-    MultiModalityDataPaddingPatternMultimodalTokens,
     general_mm_embed_routine,
+    pad_mm_tokens,
 )
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputs,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.kimi_vl_moonvit import MoonVitPretrainedModel
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM
-from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
-from sglang.srt.utils import add_prefix
+from sglang.srt.multimodal.modality import Modality
+from sglang.srt.sampling.custom_logit_processor import (
+    CustomLogitProcessor,
+    output_ids_with_uncommitted,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -134,8 +134,7 @@ class LocateAnythingForConditionalGeneration(nn.Module):
         return self.multi_modal_projector(torch.cat(image_features))
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
-        pattern = MultiModalityDataPaddingPatternMultimodalTokens()
-        return pattern.pad_input_tokens(input_ids, mm_inputs)
+        return pad_mm_tokens(input_ids, mm_inputs)
 
     def forward(
         self,
@@ -312,6 +311,8 @@ class LocateAnythingBoxGrammarLogitProcessor(CustomLogitProcessor):
     no-ops — both must be present together.
     """
 
+    supports_uncommitted_output_ids = True
+
     @classmethod
     def build_sampling_params(cls, config: "LocateAnythingConfig") -> Dict[str, Any]:
         """Build the two request fields needed to enable constrained decoding.
@@ -365,7 +366,7 @@ class LocateAnythingBoxGrammarLogitProcessor(CustomLogitProcessor):
             # <box>: a closed <box>...</box> in a few-shot / multi-turn prompt is
             # harmless (last_open finds no open box here), but an unclosed <box>
             # left dangling in the prompt would not be constrained.
-            output_ids = list(req.output_ids)
+            output_ids = list(output_ids_with_uncommitted(req, params))
 
             # Find the last box_start; if a box_end follows it, no box is open.
             try:

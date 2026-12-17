@@ -54,8 +54,12 @@ impl ChildKeyType for CountedKey {
         Cow::Owned(Self::from(token_ids.into_owned()))
     }
 
-    fn hash_words(atom: &Self::Atom) -> impl Iterator<Item = u32> {
-        std::iter::once(*atom as u32)
+    fn atom_tokens(atom: &i64) -> impl Iterator<Item = (i64, Option<&[u8; 32]>)> {
+        std::iter::once((*atom, None))
+    }
+
+    fn hash_words(atom: &Self::Atom) -> impl Iterator<Item = u64> {
+        std::iter::once(*atom as u64)
     }
 
     fn raw_token_ids(atoms: &[Self::Atom]) -> Cow<'_, [i64]> {
@@ -67,6 +71,7 @@ impl ChildKeyType for CountedKey {
 fn evicted_only_for_attached_nodes_without_full_device_value() {
     let mut parent: Node<Vec<i64>> = Node::new_root(/* id = */ 0);
     assert!(!parent.evicted());
+    assert_eq!(parent.device_reclaimable_value_len(FULL), 0);
     let mut child = Node::new_child(
         /* id = */ 1,
         /* key = */ vec![7],
@@ -78,8 +83,12 @@ fn evicted_only_for_attached_nodes_without_full_device_value() {
         .attach_child(&mut child, /* page_size = */ 1)
         .unwrap();
     assert!(child.evicted());
+    assert_eq!(child.device_reclaimable_value_len(FULL), 0);
     child.set_device_value(FULL, Tensor::from_slice(&[1i64]));
     assert!(!child.evicted());
+    assert_eq!(child.device_reclaimable_value_len(FULL), 1);
+    let _ = child.take_device_value(FULL);
+    assert_eq!(child.device_reclaimable_value_len(FULL), 0);
 }
 
 #[test]
@@ -470,6 +479,10 @@ fn present_but_empty_tensor_has_value_true_len_zero() {
     node.state_mut_(ValueSlotIdx::device(FULL)).value = Some(Tensor::from_slice(&empty));
     assert!(node.has_device_value(FULL));
     assert_eq!(node.device_value_len(FULL), 0);
+    assert_eq!(node.device_reclaimable_value_len(FULL), 0);
+    node.state_mut_(ValueSlotIdx::device(FULL)).value = Some(Tensor::from_slice(&[1i64]));
+    assert_eq!(node.device_value_len(FULL), 1);
+    assert_eq!(node.device_reclaimable_value_len(FULL), 0);
 }
 
 #[test]
@@ -820,6 +833,145 @@ fn bigram_key_from_is_empty_below_one_pair() {
     );
 }
 
+fn check_query_against_expanded_key<K: ChildKeyType>(with_media: bool) {
+    let mut last_byte_differs = [3; 32];
+    last_byte_differs[31] = 4;
+    for length in 0..19 {
+        let tokens: Vec<_> = (0..length as i64).collect();
+        let histories = if with_media {
+            vec![
+                vec![],
+                vec![(0, [0; 32])],
+                vec![(3, [3; 32]), (7, last_byte_differs), (8, [3; 32])],
+                vec![(1, [3; 32]), (2, [3; 32]), (9, last_byte_differs)],
+            ]
+        } else {
+            vec![vec![]]
+        };
+        for history in &histories {
+            let boundaries: Vec<_> = history
+                .iter()
+                .copied()
+                .filter(|(i, _)| *i < length)
+                .collect();
+            let expanded = K::key_with_media(Cow::Borrowed(&tokens), &boundaries);
+            let query = K::query_key(&tokens, &boundaries);
+            assert_eq!(query.query_len(), expanded.atom_len());
+            for prefix_len in 0..=expanded.atom_len() {
+                assert!(
+                    query.owned_prefix(prefix_len).as_ref()
+                        == &expanded.as_ref().as_ref()[..prefix_len]
+                );
+            }
+            for page_size in [1, 2, 4, 8] {
+                for start in 0..=expanded.atom_len() {
+                    if start + page_size <= expanded.atom_len() {
+                        assert!(
+                            query.query_page(start, page_size).as_ref()
+                                == expanded.page_at(start, page_size)
+                        );
+                    }
+                    for other_history in &histories {
+                        let other_boundaries: Vec<_> = other_history
+                            .iter()
+                            .copied()
+                            .filter(|(i, _)| *i < length)
+                            .collect();
+                        // each token mismatch and slice start can cut a page or a bigram
+                        for mismatch in 0..=length {
+                            let mut other_tokens = tokens.clone();
+                            if mismatch < length {
+                                other_tokens[mismatch] += 100;
+                            }
+                            let other =
+                                K::key_with_media(Cow::Owned(other_tokens), &other_boundaries);
+                            for other_start in [0, start] {
+                                let suffix = other.suffix(other_start);
+                                assert_eq!(
+                                    query.common_prefix_len(start, &suffix, page_size),
+                                    expanded.match_len(start, &suffix, page_size),
+                                    "length={length} start={start} page={page_size} mismatch={mismatch} suffix={other_start} history={boundaries:?} other={other_boundaries:?}",
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn media_query_views_preserve_expanded_key_matching() {
+    check_query_against_expanded_key::<Vec<MediaToken>>(true);
+    check_query_against_expanded_key::<Vec<(MediaToken, MediaToken)>>(true);
+}
+
+fn check_media_query_page_boundaries<K: ChildKeyType>() {
+    let tokens: Vec<_> = (0..131).collect();
+    let mut last_byte_differs = [3; 32];
+    last_byte_differs[31] = 4;
+    for start in [0_usize, 1, 63, 64, 65] {
+        for boundaries in [
+            vec![],
+            vec![(0, [0; 32])],
+            vec![(start.saturating_sub(1), [3; 32])],
+            vec![(start, [3; 32])],
+            vec![
+                (start + 63, [3; 32]),
+                (start + 64, last_byte_differs),
+                (start + 65, [3; 32]),
+            ],
+        ] {
+            let expanded = K::key_with_media(Cow::Borrowed(&tokens), &boundaries);
+            let query = K::query_key(&tokens, &boundaries);
+            // the last bigram endpoint belongs to this page; the next boundary does not
+            assert!(
+                query.query_page(start, 64).as_ref() == expanded.page_at(start, 64),
+                "start={start} bigram={} boundaries={boundaries:?}",
+                K::IS_BIGRAM,
+            );
+        }
+    }
+}
+
+#[test]
+fn media_query_pages_rebase_full_identities_at_page_boundaries() {
+    check_media_query_page_boundaries::<Vec<MediaToken>>();
+    check_media_query_page_boundaries::<Vec<(MediaToken, MediaToken)>>();
+}
+
+#[test]
+fn ordinary_query_keys_preserve_existing_matching() {
+    check_query_against_expanded_key::<Vec<i64>>(false);
+    check_query_against_expanded_key::<Vec<(i64, i64)>>(false);
+}
+
+#[test]
+fn media_query_compares_both_bigram_endpoints() {
+    type Key = Vec<(MediaToken, MediaToken)>;
+    let tokens = vec![10, 11, 12, 13];
+    let boundaries = vec![(0, [0; 32])];
+    let expanded = Key::key_with_media(Cow::Borrowed(&tokens), &boundaries);
+    let query = Key::query_key(&tokens, &boundaries);
+    let mut other = expanded.clone().into_owned();
+    other[1].0.identity = None;
+    assert_eq!(query.common_prefix_len(0, &other, 1), 1);
+    other = expanded.into_owned();
+    other[1].0.token += 1;
+    assert_eq!(query.common_prefix_len(0, &other, 1), 1);
+}
+
+#[test]
+fn ordinary_query_rejects_media_identities_before_lookup() {
+    let tokens = vec![1, 2];
+    let boundaries = vec![(0, [0; 32])];
+    assert!(std::panic::catch_unwind(|| Vec::<i64>::query_key(&tokens, &boundaries)).is_err());
+    assert!(
+        std::panic::catch_unwind(|| Vec::<(i64, i64)>::query_key(&tokens, &boundaries)).is_err()
+    );
+}
+
 // Per-page hash chains.
 
 // Expected values are literals produced by the python native hash
@@ -880,13 +1032,15 @@ fn empty_key_yields_no_pages() {
 }
 
 #[test]
-#[should_panic(expected = "token id does not fit in uint32")]
-fn oversized_token_id_is_rejected() {
-    get_hash_str::<Vec<i64>>(&[1 << 33], None, 2);
+fn wide_token_ids_keep_their_high_bits() {
+    assert_ne!(
+        get_hash_str::<Vec<i64>>(&[1 << 33], None, 2),
+        get_hash_str::<Vec<i64>>(&[0], None, 2)
+    );
 }
 
 #[test]
-#[should_panic(expected = "token id does not fit in uint32")]
+#[should_panic(expected = "token id must be a non-negative int64")]
 fn negative_token_id_is_rejected() {
     get_hash_str::<Vec<i64>>(&[-1], None, 2);
 }
@@ -1106,6 +1260,44 @@ fn cache_salt_is_a_distinct_child_namespace_dimension() -> Result<(), TreeCoreRu
 }
 
 #[test]
+fn request_cache_salt_is_metadata_not_cache_identity() {
+    let internal = KeyNamespaceRef::new(None, Some("sglang-mm-v1:internal"));
+    assert_eq!(
+        internal.to_owned().request_cache_salt().as_deref(),
+        Some("sglang-mm-v1:internal")
+    );
+    for user_salt in [None, Some("tenant-a")] {
+        let labeled = internal.with_request_cache_salt(user_salt);
+        assert_eq!(labeled, internal);
+        let owned = labeled.to_owned();
+        let shared = owned.clone();
+        assert!(owned.ptr_eq(&shared));
+        assert_eq!(owned, shared);
+        let engine_namespace = internal.to_owned();
+        assert!(!owned.ptr_eq(&engine_namespace));
+        assert_eq!(owned, engine_namespace);
+        assert_eq!(owned.request_cache_salt(), user_salt.map(Arc::from));
+        let mut plain_hash = DefaultHasher::new();
+        let mut labeled_hash = DefaultHasher::new();
+        internal.hash(&mut plain_hash);
+        owned.hash(&mut labeled_hash);
+        assert_eq!(plain_hash.finish(), labeled_hash.finish());
+        let separate = owned.as_ref().to_owned();
+        assert!(!owned.ptr_eq(&separate));
+        assert_eq!(owned, separate);
+        assert_eq!(separate.request_cache_salt(), owned.request_cache_salt());
+    }
+    assert_eq!(KeyNamespace::default().request_cache_salt(), None);
+    assert!(KeyNamespace::default().ptr_eq(&KeyNamespace::default()));
+    let metadata_only = KeyNamespace::default().with_request_cache_salt(Some("tenant-a"));
+    assert_eq!(metadata_only, KeyNamespace::default());
+    assert!(!metadata_only.ptr_eq(&KeyNamespace::default()));
+    assert!(!KeyNamespace::default().ptr_eq(&metadata_only));
+    assert_eq!(KeyNamespaceRef::default().request_cache_salt(), None);
+    assert_eq!(KeyNamespaceRef::new(None, None).request_cache_salt(), None);
+}
+
+#[test]
 fn namespace_hashing_uses_the_cached_digest_but_equality_checks_strings() {
     let long_extra_key = "x".repeat(64 * 1024);
     let long_cache_salt = "y".repeat(64 * 1024);
@@ -1122,11 +1314,13 @@ fn namespace_hashing_uses_the_cached_digest_but_equality_checks_strings() {
     let first = KeyNamespaceRef {
         extra_key: Some("adapter-a"),
         cache_salt: Some("tenant-a"),
+        request_cache_salt: None,
         hash: 7,
     };
     let second = KeyNamespaceRef {
         extra_key: Some("adapter-b"),
         cache_salt: Some("tenant-b"),
+        request_cache_salt: None,
         hash: 7,
     };
     assert_ne!(first, second);

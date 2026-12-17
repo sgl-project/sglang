@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from typing import List, Optional, Sequence, Tuple
+from functools import partial
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import numpy.typing as npt
@@ -9,6 +10,7 @@ import torch
 
 from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+from sglang.srt.utils import device_stream_context
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +76,16 @@ def try_pack_dcp_src(
         src_token_indices, device=pack.device, dtype=torch.int64
     )
     gather_stream = pack_buffer.get_gather_stream()
-    gather_stream.wait_stream(torch.cuda.default_stream(pack.device))
-    with torch.cuda.stream(gather_stream):
-        copy_mla_rows_into_pack(
-            kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
-        )
+    gather_stream.wait_stream(pack_buffer.producer_stream())
+    with device_stream_context(gather_stream):
+        if pack.device.type == "npu":
+            pack_buffer.pack_rows(
+                kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
+            )
+        else:
+            copy_mla_rows_into_pack(
+                kv_data_ptrs, row_indices, pack, token_item_lens, src_token_item_lens
+            )
     gather_stream.synchronize()
 
     packed_ptrs: List[int] = []
@@ -90,6 +97,19 @@ def try_pack_dcp_src(
     return packed_ptrs, np.arange(n, dtype=np.int64)
 
 
+def dsa_index_k_item_lens(kv_args) -> List[int]:
+    if kv_args.dsa_index_k_token_bytes is None:
+        return []
+    from sglang.srt.disaggregation.base.conn import StateType
+
+    return [
+        item_len
+        for state_type, item_lens in zip(kv_args.state_types, kv_args.state_item_lens)
+        if state_type == StateType.DSA
+        for item_len in item_lens
+    ]
+
+
 def init_dcp_pack_buffers(
     register_fn,
     kv_args,
@@ -97,11 +117,32 @@ def init_dcp_pack_buffers(
     dcp_size: int,
     max_tokens: int,
     *,
+    device_type: str,
     include_draft: bool = False,
 ) -> List[StagingBuffer]:
     from sglang.srt.disaggregation.common.staging_handler import (
+        _bare_device_type,
         _get_custom_mem_pool,
     )
+
+    device_type = _bare_device_type(device_type)
+    if device_type == "npu":
+        from sglang.srt.hardware_backend.npu.dcp_pack import init_npu_dcp_pack_buffers
+
+        return init_npu_dcp_pack_buffers(
+            register_fn,
+            kv_args,
+            count,
+            dcp_size,
+            max_tokens,
+            device_type=device_type,
+            include_draft=include_draft,
+        )
+    # copy_mla_rows_into_pack packs kv_data_ptrs as int64, which rejects XPU
+    # pointers with bit 63 set; no buffers routes callers to per-token RDMA.
+    if device_type != "cuda":
+        logger.info("PD DCP pack disabled on %s; using per-token transfer", device_type)
+        return []
 
     kv_item_lens = kv_args.kv_item_lens
     if not include_draft and kv_args.num_draft_entries:
@@ -112,13 +153,31 @@ def init_dcp_pack_buffers(
     size_bytes = dcp_pack_buffer_bytes(
         kv_item_lens, kv_args.page_size, max_tokens, dcp_size
     )
+    index_k_token_bytes = sum(
+        item_len // kv_args.page_size for item_len in dsa_index_k_item_lens(kv_args)
+    )
+    size_bytes += dcp_size * -(-max_tokens // dcp_size) * index_k_token_bytes
     gpu_id = kv_args.gpu_id
-    device = f"cuda:{gpu_id}"
+    device = f"{device_type}:{gpu_id}"
     custom_mem_pool, _ = _get_custom_mem_pool(device)
+    make_buffer = partial(
+        StagingBuffer, size_bytes, device, gpu_id, custom_mem_pool=custom_mem_pool
+    )
+    return allocate_registered_pack_buffers(
+        register_fn, make_buffer, count, size_bytes, max_tokens
+    )
 
+
+def allocate_registered_pack_buffers(
+    register_fn,
+    make_buffer: Callable[[], StagingBuffer],
+    count: int,
+    size_bytes: int,
+    max_tokens: int,
+) -> List[StagingBuffer]:
     buffers = []
     for _ in range(count):
-        buf = StagingBuffer(size_bytes, device, gpu_id, custom_mem_pool=custom_mem_pool)
+        buf = make_buffer()
         register_fn(buf.get_ptr(), buf.get_size())
         buffers.append(buf)
     logger.info(

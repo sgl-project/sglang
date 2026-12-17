@@ -2,7 +2,7 @@ import unittest
 
 import torch
 
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kits.attention_unittest.attention_methods.kda_attention import (
@@ -22,9 +22,24 @@ from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=15, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-large")
-register_amd_ci(est_time=20, suite="stage-b-test-1-gpu-large-amd")
+register_cuda_ci(est_time=48, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=17, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-large-amd")
+
+
+def _verify_case(kind: str, *, tree: bool = False, cuda_graph: bool = False):
+    runner = "runner_cuda_graph" if cuda_graph else "runner"
+    shape = "tree" if tree else "chain"
+    return KDAAttentionCase(
+        name=f"{runner}_{kind}_verify_kda_{shape}",
+        backend="triton",
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        num_k_heads=2,
+        num_v_heads=2,
+        page_size=16,
+        prefix_lens=(5, 6) if tree else (4, 7),
+        extend_lens=(3, 3),
+    )
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
@@ -52,109 +67,15 @@ class TestTritonKDABackendCorrectness(CustomTestCase):
     # non-EAGLE kinds (kernel-side correctness is unchanged; only the
     # numerical headroom differs) so the matrix is complete.
     EAGLE_VERIFY_CASES = (
-        (
-            KDAAttentionCase(
-                name="runner_eagle_verify_kda_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-            None,
-        ),
-        (
-            KDAAttentionCase(
-                name="runner_eagle_verify_kda_tree",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(5, 6),
-                extend_lens=(3, 3),
-            ),
-            2,
-            "eagle",
-            None,
-        ),
-        (
-            KDAAttentionCase(
-                name="runner_frozen_kv_mtp_verify_kda_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-            2e-1,
-        ),
-        (
-            KDAAttentionCase(
-                name="runner_dflash_verify_kda_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-            2e-1,
-        ),
-        (
-            KDAAttentionCase(
-                name="runner_ngram_verify_kda_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-            2e-1,
-        ),
+        (_verify_case("eagle"), 1, "eagle", None),
+        (_verify_case("eagle", tree=True), 2, "eagle", None),
+        (_verify_case("frozen_kv_mtp"), 1, "frozen_kv_mtp", 2e-1),
+        (_verify_case("dflash"), 1, "dflash", 2e-1),
+        (_verify_case("ngram"), 1, "ngram", 2e-1),
     )
     EAGLE_VERIFY_CUDA_GRAPH_CASES = (
-        (
-            KDAAttentionCase(
-                name="runner_cuda_graph_eagle_verify_kda_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-        ),
-        (
-            KDAAttentionCase(
-                name="runner_cuda_graph_eagle_verify_kda_tree",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_k_heads=2,
-                num_v_heads=2,
-                page_size=16,
-                prefix_lens=(5, 6),
-                extend_lens=(3, 3),
-            ),
-            2,
-        ),
+        (_verify_case("eagle", cuda_graph=True), 1),
+        (_verify_case("eagle", tree=True, cuda_graph=True), 2),
     )
 
     def test_projected_kda_attention_cases(self):

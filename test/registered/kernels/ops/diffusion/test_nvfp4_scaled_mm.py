@@ -227,7 +227,9 @@ def _build_layer(
         input_size=input_size,
         output_size=output_size,
         params_dtype=DTYPE,
-        weight_loader=lambda *args, **kwargs: None,
+        weight_loader=lambda param, loaded_weight, *args, **kwargs: param.data.copy_(
+            loaded_weight
+        ),
     )
     layer = layer.to(device=DEVICE)
 
@@ -239,11 +241,10 @@ def _build_layer(
     layer.weight_scale_2.data.copy_(
         (1.0 / weight_global_scale).reshape_as(layer.weight_scale_2)
     )
-    layer.weight_scale.data.copy_(weight_scale_linear)
+    layer.weight_scale.weight_loader(layer.weight_scale, weight_scale_linear)
     if weight_scale_device is not None:
-        layer.weight_scale = torch.nn.Parameter(
-            layer.weight_scale.detach().to(weight_scale_device), requires_grad=False
-        )
+        # Move in place so the parameter keeps its ``nvfp4_scale_layout`` tag.
+        layer.weight_scale.data = layer.weight_scale.data.to(weight_scale_device)
 
     layer._interleave_for_swiglu_fusion = prepare_swiglu_fusion
     layer._accepts_prequantized_fp4 = accepts_prequantized_fp4
@@ -390,7 +391,7 @@ def test_flux2_fused_nvfp4_swiglu_quant_matches_unfused() -> None:
     reloaded_weight = _swap_fp4_nibbles(weight_in_fp4).clone()
     reloaded_weight.view(torch.uint8).flatten()[0] ^= 0x11
     layer_in.weight.data.copy_(reloaded_weight)
-    layer_in.weight_scale.data.copy_(weight_in_scale)
+    layer_in.weight_scale.weight_loader(layer_in.weight_scale, weight_in_scale)
     method_in.process_weights_after_loading(layer_in)
     assert layer_in.weight_swiglu_interleaved.data_ptr() == weight_ptr
     assert layer_in.weight_scale_swiglu_interleaved.data_ptr() == scale_ptr
@@ -407,6 +408,38 @@ def _resolve_mode(mode: str):
     raise ValueError(f"Unknown mode: {mode}")
 
 
+def _make_checkpoint_inputs(n: int, k: int, *, seed: int):
+    generator = torch.Generator(device=DEVICE)
+    generator.manual_seed(seed)
+
+    weight = torch.randn((n, k), device=DEVICE, dtype=DTYPE, generator=generator)
+    input_global_scale = torch.tensor(512.0, device=DEVICE, dtype=torch.float32)
+    weight_global_scale = _make_global_scale(weight)
+    weight_fp4, weight_scale_linear = _quantize_weight_for_checkpoint(
+        weight, weight_global_scale
+    )
+    return weight_fp4, weight_scale_linear, input_global_scale, weight_global_scale
+
+
+def _make_mm_inputs(m: int, n: int, k: int, *, seed: int):
+    generator = torch.Generator(device=DEVICE)
+    generator.manual_seed(seed)
+
+    x = torch.randn((m, k), device=DEVICE, dtype=DTYPE, generator=generator)
+    weight = torch.randn((n, k), device=DEVICE, dtype=DTYPE, generator=generator)
+    return x, weight, _make_global_scale(x), _make_global_scale(weight)
+
+
+def _quantize_pair(quantize_op, x, weight, input_global_scale, weight_global_scale):
+    x_fp4, x_scale_swizzled = quantize_op(x, input_global_scale)
+    weight_fp4, weight_scale_swizzled = quantize_op(weight, weight_global_scale)
+    if x_scale_swizzled.dtype == torch.uint8:
+        x_scale_swizzled = x_scale_swizzled.view(torch.float8_e4m3fn)
+    if weight_scale_swizzled.dtype == torch.uint8:
+        weight_scale_swizzled = weight_scale_swizzled.view(torch.float8_e4m3fn)
+    return x_fp4, x_scale_swizzled, weight_fp4, weight_scale_swizzled
+
+
 @pytest.mark.skipif(
     not _nvfp4_supported(),
     reason="Diffusion NVFP4 scaled mm correctness requires Blackwell GPUs",
@@ -419,19 +452,7 @@ def test_checkpoint_processing(
     monkeypatch: pytest.MonkeyPatch, backend: str | None, m: int, n: int, k: int
 ) -> None:
     _set_diffusion_fp4_backend(monkeypatch, backend)
-    generator = torch.Generator(device=DEVICE)
-    generator.manual_seed(20260404 + m + n + k)
-
-    weight = torch.randn((n, k), device=DEVICE, dtype=DTYPE, generator=generator)
-    input_global_scale = torch.tensor(512.0, device=DEVICE, dtype=torch.float32)
-    weight_global_scale = _make_global_scale(weight)
-    weight_fp4, weight_scale_linear = _quantize_weight_for_checkpoint(
-        weight, weight_global_scale
-    )
-
-    _build_layer(
-        weight_fp4, weight_scale_linear, input_global_scale, weight_global_scale
-    )
+    _build_layer(*_make_checkpoint_inputs(n, k, seed=20260404 + m + n + k))
 
 
 @pytest.mark.skipif(
@@ -442,21 +463,14 @@ def test_checkpoint_processing(
 def test_flux2_shape_correctness(mode: str) -> None:
     m, n, k = FLUX2_PROJECTION_SHAPE
     quantize_op, gemm_op, gemm_backend = _resolve_mode(mode)
-    generator = torch.Generator(device=DEVICE)
-    generator.manual_seed(20260404 + m + n + k)
-
-    x = torch.randn((m, k), device=DEVICE, dtype=DTYPE, generator=generator)
-    weight = torch.randn((n, k), device=DEVICE, dtype=DTYPE, generator=generator)
-    input_global_scale = _make_global_scale(x)
-    weight_global_scale = _make_global_scale(weight)
+    x, weight, input_global_scale, weight_global_scale = _make_mm_inputs(
+        m, n, k, seed=20260404 + m + n + k
+    )
     alpha = (1.0 / (input_global_scale * weight_global_scale)).to(torch.float32)
 
-    x_fp4, x_scale_swizzled = quantize_op(x, input_global_scale)
-    weight_fp4, weight_scale_swizzled = quantize_op(weight, weight_global_scale)
-    if x_scale_swizzled.dtype == torch.uint8:
-        x_scale_swizzled = x_scale_swizzled.view(torch.float8_e4m3fn)
-    if weight_scale_swizzled.dtype == torch.uint8:
-        weight_scale_swizzled = weight_scale_swizzled.view(torch.float8_e4m3fn)
+    x_fp4, x_scale_swizzled, weight_fp4, weight_scale_swizzled = _quantize_pair(
+        quantize_op, x, weight, input_global_scale, weight_global_scale
+    )
 
     expected = torch.matmul(
         _dequantize_nvfp4(x_fp4, x_scale_swizzled, input_global_scale),
@@ -487,13 +501,9 @@ def test_flux2_shape_correctness_flashinfer_trtllm(
     _set_diffusion_fp4_backend(monkeypatch, "flashinfer_trtllm")
 
     m, n, k = FLUX2_PROJECTION_SHAPE
-    generator = torch.Generator(device=DEVICE)
-    generator.manual_seed(20260404 + m + n + k + 17)
-
-    x = torch.randn((m, k), device=DEVICE, dtype=DTYPE, generator=generator)
-    weight = torch.randn((n, k), device=DEVICE, dtype=DTYPE, generator=generator)
-    input_global_scale = _make_global_scale(x)
-    weight_global_scale = _make_global_scale(weight)
+    x, weight, input_global_scale, weight_global_scale = _make_mm_inputs(
+        m, n, k, seed=20260404 + m + n + k + 17
+    )
     weight_fp4, weight_scale_linear = _quantize_weight_for_checkpoint(
         weight, weight_global_scale
     )
@@ -503,14 +513,9 @@ def test_flux2_shape_correctness_flashinfer_trtllm(
     )
     actual = method.apply(layer, x)
 
-    x_fp4, x_scale_swizzled = flashinfer.fp4_quantize(x, input_global_scale)
-    weight_fp4_ref, weight_scale_swizzled = flashinfer.fp4_quantize(
-        weight, weight_global_scale
+    x_fp4, x_scale_swizzled, weight_fp4_ref, weight_scale_swizzled = _quantize_pair(
+        flashinfer.fp4_quantize, x, weight, input_global_scale, weight_global_scale
     )
-    if x_scale_swizzled.dtype == torch.uint8:
-        x_scale_swizzled = x_scale_swizzled.view(torch.float8_e4m3fn)
-    if weight_scale_swizzled.dtype == torch.uint8:
-        weight_scale_swizzled = weight_scale_swizzled.view(torch.float8_e4m3fn)
 
     expected = torch.matmul(
         _dequantize_nvfp4(x_fp4, x_scale_swizzled, input_global_scale),
@@ -535,12 +540,9 @@ def test_prequantized_input_matches_regular_apply(
 ) -> None:
     _set_diffusion_fp4_backend(monkeypatch, backend)
     m, n, k = 19, 150, 80
-    generator = torch.Generator(device=DEVICE)
-    generator.manual_seed(20260831)
-    x = torch.randn((m, k), device=DEVICE, dtype=DTYPE, generator=generator)
-    weight = torch.randn((n, k), device=DEVICE, dtype=DTYPE, generator=generator)
-    input_global_scale = _make_global_scale(x)
-    weight_global_scale = _make_global_scale(weight)
+    x, weight, input_global_scale, weight_global_scale = _make_mm_inputs(
+        m, n, k, seed=20260831
+    )
     weight_fp4, weight_scale_linear = _quantize_weight_for_checkpoint(
         weight, weight_global_scale
     )
@@ -567,23 +569,14 @@ def test_flux2_swizzled_scale_checkpoint_flashinfer_trtllm_matches_cudnn(
     _set_diffusion_fp4_backend(monkeypatch, "flashinfer_trtllm")
 
     m, n, k = FLUX2_PROJECTION_SHAPE
-    generator = torch.Generator(device=DEVICE)
-    generator.manual_seed(20260517 + m + n + k)
-
-    x = torch.randn((m, k), device=DEVICE, dtype=DTYPE, generator=generator)
-    weight = torch.randn((n, k), device=DEVICE, dtype=DTYPE, generator=generator)
-    input_global_scale = _make_global_scale(x)
-    weight_global_scale = _make_global_scale(weight)
+    x, weight, input_global_scale, weight_global_scale = _make_mm_inputs(
+        m, n, k, seed=20260517 + m + n + k
+    )
     alpha = (1.0 / (input_global_scale * weight_global_scale)).to(torch.float32)
 
-    x_fp4, x_scale_swizzled = flashinfer.fp4_quantize(x, input_global_scale)
-    weight_fp4, weight_scale_swizzled = flashinfer.fp4_quantize(
-        weight, weight_global_scale
+    x_fp4, x_scale_swizzled, weight_fp4, weight_scale_swizzled = _quantize_pair(
+        flashinfer.fp4_quantize, x, weight, input_global_scale, weight_global_scale
     )
-    if x_scale_swizzled.dtype == torch.uint8:
-        x_scale_swizzled = x_scale_swizzled.view(torch.float8_e4m3fn)
-    if weight_scale_swizzled.dtype == torch.uint8:
-        weight_scale_swizzled = weight_scale_swizzled.view(torch.float8_e4m3fn)
 
     method, layer = _build_layer(
         weight_fp4,
@@ -618,21 +611,8 @@ def test_checkpoint_processing_flashinfer_trtllm_cpu_weight_scale(
     _set_diffusion_fp4_backend(monkeypatch, "flashinfer_trtllm")
 
     m, n, k = FLUX2_PROJECTION_SHAPE
-    generator = torch.Generator(device=DEVICE)
-    generator.manual_seed(20260413 + m + n + k)
-
-    weight = torch.randn((n, k), device=DEVICE, dtype=DTYPE, generator=generator)
-    input_global_scale = torch.tensor(512.0, device=DEVICE, dtype=torch.float32)
-    weight_global_scale = _make_global_scale(weight)
-    weight_fp4, weight_scale_linear = _quantize_weight_for_checkpoint(
-        weight, weight_global_scale
-    )
-
     _build_layer(
-        weight_fp4,
-        weight_scale_linear,
-        input_global_scale,
-        weight_global_scale,
+        *_make_checkpoint_inputs(n, k, seed=20260413 + m + n + k),
         weight_scale_device="cpu",
     )
 
