@@ -24,16 +24,36 @@ pub struct MediaRef {
 
 impl MediaRef {
     /// Stable identity key for cache/affinity routing combining `source` with
-    /// any per-item preprocessing `options` (sorted canonically by key).
+    /// normalized per-item preprocessing `options` (sorted canonically by key).
     ///
-    /// When `options` is empty, returns `source` unchanged so requests without
-    /// options keep identical hashes.
+    /// Mirrors `media_preprocess_kwargs` in
+    /// `python/sglang/srt/multimodal/cache/identity.py`: drops `null` values,
+    /// empty objects, and default `"detail": "auto"` (or `""`), and
+    /// canonicalizes equivalent integral representations (`560`, `560.0`,
+    /// `"560"` for known integer option fields). When no non-default options
+    /// remain, returns `source` unchanged.
     pub fn identity_key(&self) -> String {
         if self.options.is_empty() {
             return self.source.clone();
         }
-        let sorted: std::collections::BTreeMap<&str, &Value> =
-            self.options.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        let sorted: std::collections::BTreeMap<&str, Value> = self
+            .options
+            .iter()
+            .filter_map(|(k, v)| {
+                let key = k.as_str();
+                if v.is_null() || v.as_object().is_some_and(Map::is_empty) {
+                    return None;
+                }
+                if key == "detail" && matches!(v.as_str(), Some("auto" | "")) {
+                    return None;
+                }
+                let normalized = normalize_option_value(key, v);
+                Some((key, normalized))
+            })
+            .collect();
+        if sorted.is_empty() {
+            return self.source.clone();
+        }
         let opts = serde_json::to_string(&sorted).unwrap_or_default();
         format!("{}\0{opts}", self.source)
     }
@@ -127,6 +147,32 @@ fn image_url(part: &Value) -> Option<&str> {
     }
 }
 
+fn normalize_option_value(key: &str, value: &Value) -> Value {
+    match value {
+        Value::Number(n) => {
+            if n.is_u64() || n.is_i64() {
+                return value.clone();
+            }
+            if let Some(f) = n.as_f64()
+                && f.is_finite()
+                && f.fract() == 0.0
+                && f >= 0.0
+                && f <= (u64::MAX as f64)
+            {
+                return Value::from(f as u64);
+            }
+            value.clone()
+        }
+        Value::String(s)
+            if matches!(key, "max_long_side_pixel" | "max_dynamic_patch")
+                && s.trim().parse::<u64>().is_ok() =>
+        {
+            Value::from(s.trim().parse::<u64>().unwrap())
+        }
+        _ => value.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -195,5 +241,29 @@ mod tests {
         assert_eq!(opt560.identity_key(), opt560_reordered.identity_key());
         assert_ne!(opt560.identity_key(), opt1120.identity_key());
         assert_ne!(plain.identity_key(), opt560.identity_key());
+
+        let with_defaults = MediaRef::from_image_url(&json!({
+            "url": "https://ex/a.png",
+            "detail": "auto",
+            "max_dynamic_patch": null,
+            "extra": {}
+        }))
+        .unwrap();
+        assert_eq!(with_defaults.identity_key(), plain.identity_key());
+
+        let opt560_float = MediaRef::from_image_url(&json!({
+            "url": "https://ex/a.png",
+            "max_long_side_pixel": 560.0,
+            "detail": "high"
+        }))
+        .unwrap();
+        let opt560_str = MediaRef::from_image_url(&json!({
+            "url": "https://ex/a.png",
+            "max_long_side_pixel": "560",
+            "detail": "high"
+        }))
+        .unwrap();
+        assert_eq!(opt560.identity_key(), opt560_float.identity_key());
+        assert_eq!(opt560.identity_key(), opt560_str.identity_key());
     }
 }

@@ -177,7 +177,10 @@ pub fn compute(
     }
 }
 
-/// Matches `_check_max_long_side_pixel` in `minimax_m3_vl.py`.
+/// Matches `_check_max_long_side_pixel` in `minimax_m3_vl.py` and Pydantic's
+/// `Optional[int]` coercion on `ImageURL.max_long_side_pixel` (accepting
+/// integer JSON numbers, exact-integer floats such as `560.0`, and decimal
+/// integer strings such as `"560"`).
 fn parse_max_long_side_pixel(
     options: Option<&Map<String, Value>>,
     factor: u32,
@@ -188,13 +191,32 @@ fn parse_max_long_side_pixel(
     if value.is_null() {
         return Ok(None);
     }
-    let Some(v) = value.as_u64().and_then(|n| u32::try_from(n).ok()) else {
+    let Some(v) = parse_pydantic_u32(value) else {
         return Err(());
     };
     if !(MIN_LONG_SIDE_PIXEL..=MAX_LONG_SIDE_PIXEL).contains(&v) || v % factor != 0 {
         return Err(());
     }
     Ok(Some(v))
+}
+
+fn parse_pydantic_u32(value: &Value) -> Option<u32> {
+    match value {
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                u32::try_from(u).ok()
+            } else {
+                let f = n.as_f64()?;
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= f64::from(u32::MAX) {
+                    Some(f as u32)
+                } else {
+                    None
+                }
+            }
+        }
+        Value::String(s) => s.trim().parse::<u32>().ok(),
+        _ => None,
+    }
 }
 
 /// Matches `_compute_aligned_size(height, width, factor, max_long_side_pixel)`
@@ -425,5 +447,37 @@ mod tests {
             MiniMaxM3VisionConfig::from_configs(Some(&other), Some(&official_preproc), None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn coerces_pydantic_integer_forms_for_max_long_side_pixel() {
+        let cfg = MiniMaxM3VisionConfig {
+            patch_size: 14,
+            merge_size: 2,
+            max_pixels: EffectiveMaxPixels::Known(None),
+        };
+        let size = Some(ImageSize {
+            width: 2240,
+            height: 1120,
+        });
+        for raw in [json!(560), json!(560.0), json!("560"), json!(" 560 ")] {
+            let mut opts = Map::new();
+            opts.insert("max_long_side_pixel".into(), raw);
+            assert_eq!(
+                compute(size, Some(&opts), &cfg),
+                TokenComputation::Exact(202)
+            );
+        }
+        for invalid in [json!(560.5), json!("560.0"), json!("abc"), json!(true)] {
+            let mut opts = Map::new();
+            opts.insert("max_long_side_pixel".into(), invalid);
+            assert!(matches!(
+                compute(size, Some(&opts), &cfg),
+                TokenComputation::Heuristic {
+                    reason: FallbackReason::UnknownPreprocessingRules,
+                    ..
+                }
+            ));
+        }
     }
 }

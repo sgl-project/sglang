@@ -514,11 +514,44 @@ impl TokenizerRegistry {
 }
 
 #[cfg(test)]
+#[path = "../../tests/fixtures/kimi_k3.rs"]
+mod kimi_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
 
     use crate::config::PolicyKind;
+
+    #[test]
+    fn media_placeholder_resolution_on_both_tiktoken_backends() {
+        use crate::config::{TokenizerBackend, TokenizerConfig};
+        let dir = kimi_fixture::tokenizer();
+        let path = dir.path().join("tiktoken.model");
+        for backend in [TokenizerBackend::Hf, TokenizerBackend::Fast] {
+            let cfg = TokenizerConfig {
+                backend,
+                l1_cache_mb: 0,
+            };
+            let (tokenizer, _) = adapter::load_with(path.to_str().unwrap(), cfg).unwrap();
+            // The fixture declares one special token with this spelling.
+            assert_eq!(
+                resolve_media_token_id(&tokenizer, "<|media_pad|>"),
+                Some(329),
+                "{backend:?}"
+            );
+            assert_eq!(
+                resolve_media_token_id(&tokenizer, "<|not_a_placeholder|>"),
+                None,
+                "{backend:?}"
+            );
+            if matches!(backend, TokenizerBackend::Hf) {
+                // The fallback must reject ordinary text even if it encodes to one ID.
+                assert_eq!(resolve_media_token_id(&tokenizer, "a"), None);
+            }
+        }
+    }
 
     fn cfg() -> crate::config::Config {
         crate::config::Config {

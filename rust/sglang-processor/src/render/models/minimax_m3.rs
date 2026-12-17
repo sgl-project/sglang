@@ -462,7 +462,9 @@ fn template_message(
     })?;
     let mut texts = Vec::new();
     let mut kept = Vec::new();
+    let mut thinking_parts: Vec<&str> = Vec::new();
     let mut references = false;
+    let is_assistant = message["role"] == "assistant";
     for part in parts {
         match part["type"].as_str() {
             Some("text" | "input_text") => {
@@ -481,12 +483,37 @@ fn template_message(
             Some(kind) if MEDIA_PARTS.contains(&kind) => {
                 return Err(RenderError::Declined("MiniMax-M3 media".into()));
             }
+            Some("thinking" | "reasoning") if is_assistant => {
+                // Mirrors `jinja_template_utils.py::process_content_for_template_format`:
+                // fold assistant thinking/reasoning parts into `reasoning_content`
+                // only when `reasoning_content` is absent or null (preserving an
+                // explicit empty string `""`).
+                let piece = part
+                    .get("thinking")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| part.get("text"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RenderError::Declined("thinking content parts".into()))?;
+                thinking_parts.push(piece);
+            }
             Some("thinking" | "reasoning") => {
                 return Err(RenderError::Declined("thinking content parts".into()));
             }
             Some("tool_reference") => references = true,
             _ => {}
         }
+    }
+    if is_assistant
+        && !thinking_parts.is_empty()
+        && message.get("reasoning_content").is_none_or(Value::is_null)
+    {
+        let joined_thinking: String = thinking_parts.into_iter().collect();
+        if media.is_some() && joined_thinking.contains(IMAGE_PLACEHOLDER) {
+            return Err(RenderError::Declined(
+                "thinking that spells the image placeholder".into(),
+            ));
+        }
+        message["reasoning_content"] = joined_thinking.into();
     }
     let joined: String = texts.iter().filter_map(Value::as_str).collect();
     if media.is_some() && joined.contains(IMAGE_PLACEHOLDER) {

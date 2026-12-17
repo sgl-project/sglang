@@ -76,14 +76,11 @@ fn reasoning_history_renders_as_python_does() {
 }
 
 #[test]
-fn thinking_parts_fall_back() {
+fn thinking_parts_render_as_python_does() {
     for model in ["minimax-m3", "minimax-m3.1-flash"] {
         for representation in ["thinking", "reasoning"] {
-            let (rendered, _) = history(model, representation);
-            assert!(
-                matches!(rendered, Err(TemplateError::NeedsRenderFallback { .. })),
-                "{model} {representation}"
-            );
+            let (rendered, expected) = history(model, representation);
+            assert_eq!(rendered.unwrap(), (expected, 2), "{model} {representation}");
         }
     }
 }

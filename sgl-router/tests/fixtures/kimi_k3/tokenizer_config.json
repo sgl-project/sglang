@@ -6,7 +6,7 @@
     "325": {"content": "<|open|>"},
     "326": {"content": "<|close|>"},
     "327": {"content": "<|sep|>"},
-    "329": {"content": "<|media_pad|>"},
+    "329": {"content": "<|media_pad|>", "special": true},
     "562": {"content": "[UNK]"},
     "563": {"content": "[PAD]"}
   },
