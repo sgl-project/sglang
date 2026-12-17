@@ -20,35 +20,32 @@ if TYPE_CHECKING:
 for _op in ("mamba.causal_conv1d_fwd", "mamba.causal_conv1d_update"):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="causal_conv1d")
 del _op
-register_op(
-    "mamba.mamba2_replayssm_verify",
-    KernelBackend.FLASHINFER,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.mamba.mamba2_replayssm_spec:"
-    "verify_mamba2_replayssm_spec",
-)
-register_op(
-    "mamba.mamba2_replayssm_commit",
-    KernelBackend.FLASHINFER,
-    spec.CUDA_ONLY,
-    target="sglang.kernels.ops.mamba.mamba2_replayssm_spec:"
-    "commit_mamba2_replayssm_after_verify",
-)
-register_op(
-    "mamba.causal_conv1d_fn",
-    KernelBackend.TRITON,
-    target="sglang.kernels.ops.mamba.causal_conv1d_triton:"
-    "_CAUSAL_CONV1D_OP.forward_triton",
-)
+
+for _op, _fn in (
+    ("mamba.mamba2_replayssm_verify", "verify_mamba2_replayssm_spec"),
+    ("mamba.mamba2_replayssm_commit", "commit_mamba2_replayssm_after_verify"),
+):
+    register_op(
+        _op,
+        KernelBackend.FLASHINFER,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.mamba.mamba2_replayssm_spec:{_fn}",
+    )
+del _op, _fn
+
 # AITER FlyDSL on gfx950 under SGLANG_USE_AITER; CausalConv1dOp falls back to
 # Triton where it is unavailable or declines the batch.
-register_op(
-    "mamba.causal_conv1d_fn",
-    KernelBackend.FLYDSL,
-    spec.HIP_ONLY,
-    target="sglang.kernels.ops.mamba.causal_conv1d_triton:"
-    "_CAUSAL_CONV1D_OP.forward_flydsl",
-)
+for _backend, _caps, _method in (
+    (KernelBackend.TRITON, frozenset(), "forward_triton"),
+    (KernelBackend.FLYDSL, spec.HIP_ONLY, "forward_flydsl"),
+):
+    register_op(
+        "mamba.causal_conv1d_fn",
+        _backend,
+        _caps,
+        target=f"sglang.kernels.ops.mamba.causal_conv1d_triton:_CAUSAL_CONV1D_OP.{_method}",
+    )
+del _backend, _caps, _method
 
 
 def causal_conv1d_fwd(
