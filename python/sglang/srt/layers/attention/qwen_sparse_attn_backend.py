@@ -56,7 +56,7 @@ from sglang.srt.layers.cp.utils import (
     get_cp_strategy,
     is_cp_active,
 )
-from sglang.srt.layers.dp_attention import is_sm103_tep
+from sglang.srt.layers.dp_attention import is_sm103_tep, is_sm107_tep
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
@@ -89,27 +89,19 @@ _QSA_MTP_LOOKUP_BATCHED = os.environ.get("SGLANG_ENABLE_QSA_MTP_LOOKUP_BATCHED",
 # Default off, read once: MTP draft decode steps on an FP8 pool read the borrowed selection
 # straight from the pool (qsa/pool_decode.k14_mtp_lookup_pool_decode) instead of pack + trtllm.
 _K14_MTP_POOL_DECODE = os.environ.get("SGLANG_K14_MTP_POOL_DECODE", "0") == "1"
-# QSA4 (default off, q38_ab keys): K14 also at TEP (attention TP 4); K14F: the BF16 k/v cast rides the K14 write and
+# QSA4 (default off): K14 also at TEP (attention TP 4); K14F: the BF16 k/v cast rides the K14 write and
 # the output gate rides its merge (byte-equal to the stock casts / fused_sigmoid_mul).
 _QSA4_K14_TEP = os.environ.get("SGLANG_QSA4_K14_TEP", "0") == "1"
 _QSA4_K14F = os.environ.get("SGLANG_QSA4_K14F", "0") == "1"
-# QSA4 DEX (default off, q38_ab key): the TEP MTP draft extend attends on the target verify's E4M3 pool path.
-_QSA4_DEX = os.environ.get("SGLANG_QSA4_DEX", "0") == "1"
-# QSA4 DDX (default off, q38_ab key): TEP MTP draft decode passes on pool_decode_e4m3's lookup mode (cast write,
-# split-K over the borrowed selection + drafted tail, merge with the output gate) instead of casts + pack + trtllm.
-_QSA4_DDX = os.environ.get("SGLANG_QSA4_DDX", "0") == "1"
-# QSA5 DEXT (default off, q38_ab key): DEX's split-K reads the expanded token selection in place of the block ids
-# (drops draft_extend_union.block_indices_of's launch; bitwise the same).
-_QSA5_DEXT = os.environ.get("SGLANG_QSA5_DEXT", "0") == "1"
-# QSA5 DDXF (default off, q38_ab key; needs DDX): the draft decode pass's q/k norm-rope launch also stores the new K/V
-# into the E4M3 pool (rope_kv_write_target) and DDX's split-K reads q after its PDL wait (drops the write launch).
-_QSA5_DDXF = os.environ.get("SGLANG_QSA5_DDXF", "0") == "1"
-# QSA5 MAPPF (default off, q38_ab key): pool_decode_e4m3's split-K prefetches the row's req_to_token entries to L2
+# Rubin TEP (is_sm107_tep), all bitwise to the stock casts / launches:
+# - DEX: the MTP draft extend attends on the target verify's E4M3 pool path; its split-K reads the expanded token
+#   selection in place of the block ids, and its rope launch stores the new K/V (split-K reads q after its PDL wait).
+# - DDX: the MTP draft decode passes on pool_decode_e4m3's lookup mode (cast write, split-K over the borrowed
+#   selection + drafted tail, merge with the output gate) instead of casts + pack + trtllm; its q/k norm-rope launch
+#   also stores the new K/V into the E4M3 pool (rope_kv_write_target).
+# QSA5 MAPPF (default off): pool_decode_e4m3's split-K prefetches the row's req_to_token entries to L2
 # before its PDL wait (verify, DEX, DDX).
 _QSA5_MAPPF = os.environ.get("SGLANG_QSA5_MAPPF", "0") == "1"
-# QSA5 DEXF (default off, q38_ab key; needs DEX): the same for the draft extend: its rope launch stores the new K/V and
-# DEX's split-K reads q after its PDL wait (drops the extend's write launch).
-_QSA5_DEXF = os.environ.get("SGLANG_QSA5_DEXF", "0") == "1"
 
 
 def _k14_tp_ok() -> bool:
@@ -1171,7 +1163,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise RuntimeError(
                 "QSA backend requires a ModelRunner to initialize CUDA graph state"
             )
-        if is_sm103_tep() and (qsa_pool_decode.FUSED_FP8_KV_WRITE or _QSA4_K14F or _QSA4_DEX or _QSA4_DDX):
+        if is_sm103_tep() and (qsa_pool_decode.FUSED_FP8_KV_WRITE or _QSA4_K14F or is_sm107_tep()):
             # The cast-write check must run before capture, or the stock casts stay in the graph.
             pool = self.token_to_kv_pool or getattr(self.runner, "token_to_kv_pool", None)
             mapping = getattr(pool, "full_attention_layer_id_mapping", None)
@@ -1947,8 +1939,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         if not (
             is_sm103_tep()
             and (mode.is_target_verify()
-                 or (_QSA5_DDXF and _QSA4_DDX and mode.is_decode() and forward_batch.spec_info is not None)
-                 or (_QSA5_DEXF and _QSA4_DEX and mode.is_draft_extend_v2()))
+                 or (is_sm107_tep() and mode.is_decode() and forward_batch.spec_info is not None)
+                 or (is_sm107_tep() and mode.is_draft_extend_v2()))
             and int(getattr(forward_batch.spec_info, "topk", 1) or 1) == 1
             and rows <= _QSA_POOL_E4M3_MAX_ROWS
         ):
@@ -2142,10 +2134,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 and _k14_tp_ok()
             )
             or (
-                _QSA4_DDX
+                is_sm107_tep()
                 and forward_batch.forward_mode.is_decode()
                 and isinstance(indices, DeferredMtpSparseIndices)
-                and (not kv_prestored or _QSA5_DDXF)
                 and is_sm103_tep()
             ),
         )
@@ -2338,11 +2329,10 @@ class QwenSparseAttnBackend(AttentionBackend):
                     indices, width, kv_prestored,
                 )
         if (
-            _QSA4_DDX
+            is_sm107_tep()
             and mode.is_decode()
             and isinstance(indices, DeferredMtpSparseIndices)
             and is_sm103_tep()
-            and (not kv_prestored or _QSA5_DDXF)
         ):
             ddx_out = self._qsa4_ddx(q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, rows,
                                      output_gate, kv_prestored, qkf=qkf)
@@ -2411,7 +2401,7 @@ class QwenSparseAttnBackend(AttentionBackend):
 
     def _qsa4_ddx(self, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, rows, output_gate,
                   prestored=False, qkf=None):
-        """QSA4 DDX (SGLANG_QSA4_DDX): a TEP MTP draft decode pass over the E4M3 pool in place: one cast write of the
+        """DDX (Rubin TEP): an MTP draft decode pass over the E4M3 pool in place: one cast write of the
         new K/V, then pool_decode_e4m3's lookup split-K (the stock packer's attended set) and the merge with the
         output gate. None (stock path) when the kernel does not serve the shape."""
         from sglang.srt.layers.attention.qsa import pool_decode_e4m3
@@ -2428,7 +2418,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         ):
             if ("ddx-fallback", rows) not in _QSA_MTP_BATCHED_LOGGED:
                 _QSA_MTP_BATCHED_LOGGED.add(("ddx-fallback", rows))
-                logger.warning("QSA4_DDX fallback rows=%d: stock pack + trtllm (kc %s k %s seqlens %s loc %s)", rows,
+                logger.warning("QSA draft decode fallback rows=%d: stock pack + trtllm (kc %s k %s seqlens %s loc %s)", rows,
                                kc.dtype, k.dtype, metadata.sequence_lengths.dtype, loc.dtype)
             if qkf is not None:
                 _qkf_materialize(qkf)
@@ -2613,7 +2603,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if fused_output is not None:
                 return fused_output
             prestored = bool(kwargs.get("q38_kv_prestored", False))
-            if _QSA4_DEX and (not prestored or _QSA5_DEXF):
+            if is_sm107_tep():
                 dex_output = self._qsa4_dex(q, k, v, layer, forward_batch, topk_indices,
                                             kwargs.get("q38_output_gate"), prestored=prestored, qkf=qkf)
                 if dex_output is not None:
@@ -2892,7 +2882,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         return output
 
     def _qsa4_dex(self, q, k, v, layer, forward_batch, indices, output_gate, prestored=False, qkf=None):
-        """QSA4 DEX (SGLANG_QSA4_DEX): a TEP CUDA-graph spec-v2 draft extend (four rows per request in position order,
+        """DEX (Rubin TEP): a CUDA-graph spec-v2 draft extend (four rows per request in position order,
         as target verify) attends on the verify's E4M3 pool path (_pool_e4m3_verify: write the new K/V, split-K over
         the block selection + the uncompressed tail, merge with the output gate) instead of store +
         _forward_paged_attention (valid counts, _compact_kv, trtllm decode) + fused_sigmoid_mul. The block selection
@@ -2967,7 +2957,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 v = v.to(vc.dtype)
             if k.stride(1) != 256 or v.stride(1) != 256 or k.stride(2) != 1 or v.stride(2) != 1:
                 return None
-        tok_in = _QSA5_DEXT and indices.dtype == torch.int32 and indices.is_contiguous()
+        tok_in = is_sm107_tep() and indices.dtype == torch.int32 and indices.is_contiguous()
         blocks = indices if tok_in else draft_extend_union.block_indices_of(
             indices, ratio=ratio, block_topk=profile.block_topk)
         _log_qsa_mtp_batched_once(
@@ -3883,7 +3873,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if save_kv_cache:
             fused_output = self._try_fused_kv_attention(
                 q, k, v, layer, forward_batch, topk_indices,
-                output_gate=kwargs.get("q38_output_gate") if (_QSA4_K14F or _QSA4_DDX) else None,
+                output_gate=kwargs.get("q38_output_gate") if (_QSA4_K14F or is_sm107_tep()) else None,
                 kv_prestored=bool(kwargs.get("q38_kv_prestored", False)),
                 qkf=qkf,
             )

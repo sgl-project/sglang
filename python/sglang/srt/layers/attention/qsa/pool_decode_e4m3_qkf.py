@@ -1,6 +1,6 @@
 """QSA12 QKF: the q/k GemmaRMSNorm + NeoX RoPE + new-K/V store folded into pool_decode_e4m3's split-K.
 
-Default off (`SGLANG_QSA12_QKF`, read per call). With it, the qk-norm launch (fused_qk_gemma_rmsnorm_rope_gate with
+On Rubin TEP MTP draft decode (qwen4_exp), the qk-norm launch (fused_qk_gemma_rmsnorm_rope_gate with
 kv_write, one PDL boundary between GEMM b and the attention) is skipped at the TEP E4M3 sites (target verify, MTP
 draft extend, MTP draft decode). Each split-K CTA, after its PDL wait, normalizes its row's query heads and the
 k rows of every new token from the raw qkv output, with the qk-norm kernel's exact op order (the PTX of the served
@@ -53,10 +53,6 @@ MAX_ROWS = 8
 ROT = 64
 #: Entry code of a table slot patched from new token r: PATCH - r (<= -16; -1 masked, -2 zeros).
 PATCH = -16
-
-
-def enabled() -> bool:
-    return os.environ.get("SGLANG_QSA12_QKF", "0") == "1"
 
 
 # inline PTX: the qk-norm kernel's instructions

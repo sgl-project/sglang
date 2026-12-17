@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import itertools
 import logging
-import os
 from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple
 
 import msgspec
@@ -1784,13 +1783,13 @@ class RowParallelLinear(LinearBase):
             symm_ctx = use_symmetric_memory(
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             )
-        # AR1 PUB1: the GEMM publishes its output to the peers' TP-sum slot when the TP sum below takes it.
+        # TEP4 (Rubin): the GEMM publishes its output to the peers' TP-sum slot when the TP sum below takes it.
         pub_armed = False
-        if tp_size == 4 and not skip_all_reduce and os.environ.get("SGLANG_Q38_TEP_PUB", "0") in ("1", "2"):
-            pub_group = self._q38_tep_pub_group(forward_batch)
-            if pub_group is not None:
-                from sglang.srt.distributed.device_communicators import tep_tp_sum
+        if tp_size == 4 and not skip_all_reduce:
+            from sglang.srt.distributed.device_communicators import tep_tp_sum
 
+            pub_group = self._q38_tep_pub_group(forward_batch) if tep_tp_sum.pub_on() else None
+            if pub_group is not None:
                 pub_armed = tep_tp_sum.arm_publish(pub_group)
         with symm_ctx:
             if output_tensor is None:

@@ -76,7 +76,7 @@ def fused_replay_state_indices(
 
     Returns the filled ``out_state_indices[:total_bs]`` view.
     """
-    # SGLANG_Q38_EAGER2_R3: inside the verify runner's eager2 region the job joins the region's single launch
+    # eager2 region R3: inside the verify runner's eager2 region the job joins the region's single launch
     if eager2_prep.active():
         launch = lambda: _launch(req_pool_indices, mamba_index_mapping, out_state_indices, valid_bs, total_bs, v2p)
         if eager2_prep.defer_mamba(

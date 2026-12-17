@@ -30,6 +30,7 @@ from sglang.srt.layers.attention.linear.gdn_replayssm_ucache import (
 )
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
+from sglang.srt.layers.dp_attention import is_sm107_tep
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
     Mamba2Metadata,
@@ -823,7 +824,7 @@ class MambaAttnBackendBase(AttentionBackend):
             )
         else:
             if eager2_prep.active():
-                eager2_prep.flush()  # SGLANG_Q38_EAGER2_R3: the ops below read the deferred copies
+                eager2_prep.flush()  # region R3: the ops below read the deferred copies
             # Make sure forward metadata is correctly handled for padding reqs
             req_pool_indices[bs - num_padding :] = 0
             mamba_indices = self.req_to_token_pool.get_mamba_indices(req_pool_indices)
@@ -832,10 +833,10 @@ class MambaAttnBackendBase(AttentionBackend):
             mamba_indices = self._translate_mamba_indices(mamba_indices)
             mamba_indices[bs - num_padding :] = -1
             self.state_indices_list[bs - 1][: len(mamba_indices)].copy_(mamba_indices)
-        # SGLANG_Q38_EAGER2_TRACK (GLUE2): the track-index refresh below joins the region's launch
+        # Rubin TEP: the track-index refresh below joins the region's launch
         track_folded = (
             mamba_track_indices is not None
-            and eager2_prep.TRACK
+            and is_sm107_tep()
             and eager2_prep.active()
             and self._state_ids.write is None
             and not (_validate_mamba_replay_state_indices and not in_capture)
@@ -849,7 +850,7 @@ class MambaAttnBackendBase(AttentionBackend):
             or (mamba_track_indices is not None and not track_folded)
             or self.replayssm_write_pos_list is not None
         ):
-            # SGLANG_Q38_EAGER2_R3: the GPU work below reads what the region deferred
+            # eager2 region R3: the GPU work below reads what the region deferred
             eager2_prep.flush()
         if _validate_mamba_replay_state_indices and not in_capture:
             # This pre-replay diagnostic intentionally syncs to reject malformed

@@ -118,7 +118,7 @@ def hc_tep_pdl(rows: int) -> bool:
 def _hc_tep_pdl_log(site: str, rows: int) -> None:
     if (site, rows) not in _HC_TEP_PDL_LOGGED:  # once per site and row count, at graph capture
         _HC_TEP_PDL_LOGGED.add((site, rows))
-        print(f"L3HCFIX_TEP_PDL_ENGAGED site={site} rows={rows}", flush=True)
+        print(f"HC TEP PDL in use: site={site} rows={rows}", flush=True)
 
 
 # L3 draftfix b (SGLANG_Q38_HC_FIRST2_MIN_ROWS, default the L1E floor = off): below the L1E floor, a read that starts a

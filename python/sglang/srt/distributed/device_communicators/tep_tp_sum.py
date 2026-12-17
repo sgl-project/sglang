@@ -7,14 +7,10 @@ captured call count mod 3. The workspace is built at the first eligible eager ca
 rank makes.
 """
 import logging
-import os
 import sys
 
 import torch
 
-# SGLANG_Q38_TEP_WIDE_ROWS above 16 widens to the kernel's TP_SUM_MAX_ROWS (32, the slot size build_tp_sum allocates).
-_MAX_ROWS = min(max(16, int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))), 32)
-_WIDE_LOGGED: set = set()
 _PUB_LOGGED: set = set()
 _STATE = {"op": None, "calls": 0, "arm": None, "pending": None}
 _HCPF_MOD = "sglang.srt.layers.q38_hcpf"
@@ -30,16 +26,23 @@ def _fold_pub_ready(rank) -> bool:
     """AR1 x LLHC2: the reduce-only folded TP sum is compiled for every partial-slot count (outside capture)."""
     from sglang.kernels.ops.gemm import hcpf_kern
 
-    ge = os.environ.get("SGLANG_Q38_HC_GE", "0") == "1"
-    return all((int(rank), int(n), True, ge) in hcpf_kern._TP_FOLD for n in _fold_npins())
+    return all((int(rank), int(n), True, True) in hcpf_kern._TP_FOLD for n in _fold_npins())
 
 
 def pub_mode() -> int:
-    """AR1 SGLANG_Q38_TEP_PUB (read per call: q38_ab key). 1 = PUB1 (SR): the split-K GEMM before a TP sum publishes
-    its output to the peers' slot and the TP sum runs reduce-only. 2 = F: that GEMM also reduces (the TP sum lands in
-    its output, no TP-sum launch). 0 = the served path."""
-    v = os.environ.get("SGLANG_Q38_TEP_PUB", "0")
-    return 2 if v == "2" else (1 if v == "1" else 0)
+    """1 = PUB1 (SR, Rubin TEP): the split-K GEMM before a TP sum publishes its output to the peers' slot and the
+    TP sum runs reduce-only. 2 = F: that GEMM also reduces (the TP sum lands in its output, no TP-sum launch).
+    0 = the served path."""
+    from sglang.srt.layers.dp_attention import is_sm107_tep
+
+    return 1 if is_sm107_tep() else 0
+
+
+def _max_rows() -> int:
+    """Row cap: Rubin widens to the kernel's TP_SUM_MAX_ROWS (32, the slot size build_tp_sum allocates)."""
+    from sglang.srt.layers.dp_attention import is_sm107_tep
+
+    return 32 if is_sm107_tep() else 16
 
 
 def pub_on() -> bool:
@@ -75,22 +78,18 @@ def take_publish(out, fused: bool = False):
         if not _fold_pub_ready(_STATE["op"].rank):
             if "skip" not in _PUB_LOGGED:
                 _PUB_LOGGED.add("skip")
-                logging.getLogger(__name__).warning("Q38_TEP_PUB_SKIP: reduce-only fold not compiled, fold sites run served")
+                logging.getLogger(__name__).warning("TEP publish skipped: reduce-only fold not compiled, fold sites run served")
             return None
         fused = False
     slot = _STATE["calls"] % tep_allreduce.SLOTS
     _STATE["pending"] = (out.data_ptr(), tuple(out.shape), slot, bool(fused))
-    if (out.shape[0], bool(fused)) not in _PUB_LOGGED:
-        _PUB_LOGGED.add((out.shape[0], bool(fused)))
-        logging.getLogger(__name__).info("Q38_TEP_PUB_ENGAGED rank=%d rows=%d mode=%s", group.rank_in_group,
-                                         out.shape[0], "F" if fused else "SR")
     op = _STATE["op"]
     return op.pub_views(slot, out.shape[0]), (op.own_views(slot, out.shape[0]) if fused else None)
 
 
 def _eligible(group, x) -> bool:
     if not (group.world_size == 4 and x.dtype is torch.bfloat16 and x.dim() == 2
-            and x.shape[1] == 2560 and 1 <= x.shape[0] <= _MAX_ROWS):
+            and x.shape[1] == 2560 and 1 <= x.shape[0] <= _max_rows()):
         return False
     import torch.distributed as dist
 
@@ -135,9 +134,6 @@ def all_reduce(group, x):
                         hcpf_kern._tp_fold_fn(dist.get_rank(), npin, True, ge)
         return None
     x = x.contiguous()
-    if x.shape[0] > 16 and x.shape[0] not in _WIDE_LOGGED:
-        _WIDE_LOGGED.add(x.shape[0])
-        logging.getLogger(__name__).info("Q38_TEP_WIDE_ENGAGED site=tp_sum rows=%d", x.shape[0])
     slot = _STATE["calls"] % tep_allreduce.SLOTS
     _STATE["calls"] += 1
     hcpf = sys.modules.get(_HCPF_MOD)

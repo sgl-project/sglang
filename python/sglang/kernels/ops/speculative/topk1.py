@@ -4,8 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.pdl_small import EARLY as _PDL_EARLY
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
+from sglang.kernels.ops.pdl_small import early as _pdl_early
 
 _DRAFT_TOPK1_BLOCK = 8192
 
@@ -92,7 +92,7 @@ def _draft_topk1_finalize_kernel(
         tl.store(draft_tokens + row * draft_tokens_stride + draft_token_column, index)
 
     position = tl.load(positions + row)
-    # GLUE3 SGLANG_Q38_G3_FIN_FOLD: the last draft pass adds 1 - (steps - 1), folding the runner's positions.sub_
+    # The last draft pass adds 1 - (steps - 1), folding the runner's positions.sub_
     tl.store(positions + row, position + POS_DELTA)
     if WRITE_MROPE:
         for axis in tl.static_range(3):
@@ -163,7 +163,7 @@ def draft_topk1_postprocess(
         num_warps=8,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
-        EARLY=_PDL_SMALL and _PDL_EARLY,
+        EARLY=_pdl_early(),
     )
     # Dummy operand for the disabled draft-token slot: the pointer must be
     # valid even though the kernel never dereferences it (gated off by
@@ -187,7 +187,7 @@ def draft_topk1_postprocess(
         num_warps=1,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
-        EARLY=_PDL_SMALL and _PDL_EARLY,
+        EARLY=_pdl_early(),
     )
     return topk_p, topk_index
 
@@ -203,7 +203,7 @@ def draft_topk1_from_ids(
 ):
     """draft_topk1_postprocess for an argmax already reduced to token ids [bs, 1]
     (SGLANG_Q38_HEAD_SHARD): only the finalize kernel runs, over one split. pos_delta: what the
-    finalize adds to positions (GLUE3 SGLANG_Q38_G3_FIN_FOLD; default 1)."""
+    finalize adds to positions (greedy draft fast path)."""
     bs = topk_ids.shape[0]
     write_draft_token = draft_tokens is not None
     topk_vals = topk_vals[:bs, :1].contiguous()
@@ -231,7 +231,7 @@ def draft_topk1_from_ids(
         num_warps=1,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
-        EARLY=_PDL_SMALL and _PDL_EARLY,
+        EARLY=_pdl_early(),
         POS_DELTA=pos_delta,
     )
     return topk_p, topk_index

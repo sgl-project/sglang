@@ -1,4 +1,4 @@
-"""LLK3 I1a: the FN MTP input fusion of the draft decode as one CuTe DSL launch (TP1, HC4, H2560, BF16).
+"""The FN MTP input fusion of the draft decode as one CuTe DSL launch (TP1, HC4, H2560, BF16).
 
 Replaces pre_fc_norm_embedding -> fc_embedding, pre_fc_norm_hidden -> fc_hidden and the broadcast add of
 Qwen4ExpForCausalLMMTP._fuse_residual_linear_shared (five launches) for T <= 4 token rows:
@@ -10,14 +10,13 @@ Numerics: the norms round to BF16 like the served GemmaRMSNorm and e / h round t
 served; the FP32 sum orders of the RMS and of the K dot products differ (Q2).
 """
 
-import os
 from functools import cache
 
 import torch
 
 H = 2560
 HC = 4
-IMPL = os.environ.get("SGLANG_LLK3_I1A_IMPL", "warp") or "warp"  # read per call (q38_ab key)
+IMPL = "mma"  # "warp": one warp per output column, T <= MAX_T
 MAX_T = 2  # warp impl: ALU / shared-memory bound above (T 4 ties the served chain, i1a2)
 MAX_T_MMA = 4  # mma impl: shared memory holds T rows of both inputs (T 8 would need ~240 KB)
 _SLICES = 320  # 8-element K slices of a 2560-wide row: threads 0..319 run the norm phase

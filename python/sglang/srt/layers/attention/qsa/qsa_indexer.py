@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import math
 import functools
@@ -50,7 +49,7 @@ from sglang.srt.layers.cp.utils import (
     cp_shard_position_ids,
     get_cp_strategy,
 )
-from sglang.srt.layers.dp_attention import is_sm103_tep
+from sglang.srt.layers.dp_attention import is_sm103_tep, is_sm107_tep
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
@@ -199,8 +198,8 @@ def _log_decode_path_once(path: str, rows: int) -> None:
     _DECODE_PATH_LOGGED.add(path)
     name = {"mk_score": "SGLANG_Q38C_MK_QSA (score megakernel)",
             "split_topk": "SGLANG_QSA_SPLIT_TOPK (split top-k)",
-            "score_pdl_verify": "SGLANG_QSA_SCORE_PDL (score_pdl_verify)",
-            "score_pdl": "SGLANG_QSA_SCORE_PDL (score_pdl)"}[path]
+            "score_pdl_verify": "score_pdl_verify",
+            "score_pdl": "score_pdl"}[path]
     logger.info("QSA decode path engaged: %s, rows=%d", name, rows)
 
 
@@ -259,15 +258,11 @@ def _qsa_shadow_check(q, cache, table, lengths, max_model_len, k, logits, indice
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
 _Q38C_SCORE_Q4 = os.environ.get("SGLANG_Q38C_SCORE_Q4", "0") == "1"
 _Q38C_MK_QSA = os.environ.get("SGLANG_Q38C_MK_QSA", "0") == "1"
-# LLQSA1 SP1: score_mk's math with page-table / K prefetch ahead of the PDL wait on the fold (read per call).
-_QSA_SCORE_PDL = os.environ.get("SGLANG_QSA_SCORE_PDL", "0") == "1"
-# QSA4 FS: TEP target verify runs the index prologue fold and the rows4 score as one launch (fold_score.py).
-_QSA4_FS = os.environ.get("SGLANG_QSA4_FS", "0") == "1"
-# QSA11 FG: the FS launch on a fixed grid of _QSA11_FG_CTAS CTAs per group, keys gathered before the wait
-# (fold_score_fg.py; both read per call, q38_ab keys).
-_QSA11_FG = os.environ.get("SGLANG_QSA11_FG", "0") == "1"
-_QSA11_FG_CTAS = int(os.environ.get("SGLANG_QSA11_FG_CTAS", "48") or 48)
-_QSA11_FG_PV = int(os.environ.get("SGLANG_QSA11_FG_PV", "3") or 3)  # fold_score_fg PV bits (7 = keys in TMEM)
+# Rubin TEP (is_sm107_tep): score_mk's math with page-table / K prefetch ahead of the PDL wait on the fold
+# (score_pdl.py); target verify runs the index prologue fold and the rows4 score as one launch (fold_score.py), on
+# a fixed grid of _QSA11_FG_CTAS CTAs per group with the keys gathered before the wait (fold_score_fg.py).
+_QSA11_FG_CTAS = 48
+_QSA11_FG_PV = 3  # fold_score_fg PV bits (7 = keys in TMEM)
 # qsa/prefill_select.py: the same prefill selection with fewer, fuller launches.
 _QSA_PREFILL_FAST_SELECT = _qsa_env_flag("SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT", "0")
 
@@ -283,13 +278,8 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
 
 
 def _fg_warm_ctas():
-    """QSA11 FG grid sizes this boot may run (its env and every q38_ab arm that turns FG on)."""
-    out = {(_QSA11_FG_CTAS, _QSA11_FG_PV)} if _QSA11_FG else set()
-    for arm in json.loads(os.environ.get("SGLANG_Q38_AB_ARMS") or "[]"):
-        if arm.get("SGLANG_QSA11_FG", os.environ.get("SGLANG_QSA11_FG", "0")) == "1":
-            out.add((int(arm.get("SGLANG_QSA11_FG_CTAS") or os.environ.get("SGLANG_QSA11_FG_CTAS", "48") or 48),
-                     int(arm.get("SGLANG_QSA11_FG_PV") or os.environ.get("SGLANG_QSA11_FG_PV", "3") or 3)))
-    return sorted(out)
+    """Fixed-grid fold-score grid sizes this boot may run."""
+    return [(_QSA11_FG_CTAS, _QSA11_FG_PV)]
 
 
 class QSAIndexer(MultiPlatformOp):
@@ -336,8 +326,8 @@ class QSAIndexer(MultiPlatformOp):
         self._rope_axis_map_cache = None
         self._qpf_shadow_q_ref = None
         self._fs_pending = None
-        if _QSA4_FS and torch.cuda.is_available():
-            # Compile before any graph capture (the q38_ab FS arm may first run inside one).
+        if torch.cuda.is_available() and is_sm107_tep():
+            # Compile before any graph capture.
             from sglang.srt.layers.attention.qsa import fold_score as FS
 
             FS.warm(torch.cuda.current_device())
@@ -620,7 +610,7 @@ class QSAIndexer(MultiPlatformOp):
             k_eps=self.k_layernorm.variance_epsilon,
         )
         snap = qpf.shadow_snapshot(ring, rope_buffer) if qpf.QPF_SHADOW else None
-        if defer_fs and _QSA4_FS and snap is None:
+        if defer_fs and snap is None and is_sm107_tep():
             # The decode branch runs fold_score (fold + rows4 score) in its place, or this fold if FS does not apply.
             self._fs_pending = dict(kwargs, key_state_buffer=ring, rope_position_buffer=rope_buffer,
                                     compressed_k_buffer=compressed)
@@ -1137,7 +1127,7 @@ class QSAIndexer(MultiPlatformOp):
         if not (all(ok for _, ok in gate) and FS.applies(*fs_check)):
             if not getattr(self, "_fs_fallback_logged", False):
                 why = [n for n, ok in gate if not ok] + FS.reasons(*fs_check)
-                logger.info("QSA4_FS fallback layer=%s rows=%s rpg=%s why=%s", self.layer_id, rows, rows_per_group,
+                logger.info("QSA fold-score fallback layer=%s rows=%s rpg=%s why=%s", self.layer_id, rows, rows_per_group,
                             ",".join(why))
                 self._fs_fallback_logged = True
             return None
@@ -1149,22 +1139,14 @@ class QSAIndexer(MultiPlatformOp):
             fs_args["write_locs"], fs_args["compressed_k_buffer"], fs_args["k_eps"], k_cache, pt, cl, logits,
             math.sqrt(q.shape[-1]), self.block_topk,
         )
-        if _QSA11_FG:
-            from sglang.srt.layers.attention.qsa import fold_score_fg as FG
+        from sglang.srt.layers.attention.qsa import fold_score_fg as FG
 
-            if FG.fits(_QSA11_FG_CTAS, pt.shape[1]):
-                FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV)
-                if not getattr(self, "_fg_logged", False):
-                    logger.info("QSA11_FG_ACTIVE layer=%s rows=%s ctas=%s pv=%s pages=%s", self.layer_id, rows,
-                                _QSA11_FG_CTAS, _QSA11_FG_PV, pt.shape[1])
-                    self._fg_logged = True
-                return logits
-            if not getattr(self, "_fg_logged", False):
-                logger.info("QSA11_FG_FALLBACK layer=%s ctas=%s pages=%s", self.layer_id, _QSA11_FG_CTAS, pt.shape[1])
-                self._fg_logged = True
+        if FG.fits(_QSA11_FG_CTAS, pt.shape[1]):
+            FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV)
+            return logits
         FS.fold_score(*fs_call)
         if not getattr(self, "_fs_logged", False):
-            logger.info("QSA4_FS_ACTIVE layer=%s rows=%s max_model_len=%s positions=%s", self.layer_id, rows,
+            logger.info("QSA fold-score active layer=%s rows=%s max_model_len=%s positions=%s", self.layer_id, rows,
                         max_model_len, tuple(fs_args["positions"].shape))
             self._fs_logged = True
         return logits
@@ -1210,7 +1192,7 @@ class QSAIndexer(MultiPlatformOp):
         use_mk = _Q38C_MK_QSA and score_q4_requests is not None and not is_batch_invariant_mode_enabled()
         if logits_in is not None:
             logits = logits_in  # QSA4 FS: scored together with the prologue fold
-        elif (score_pdl_requests is not None and _QSA_SCORE_PDL and use_fast_topk and rows_per_group == 4
+        elif (score_pdl_requests is not None and use_fast_topk and rows_per_group == 4 and is_sm107_tep()
                 and not is_batch_invariant_mode_enabled()):
             # LLQSA1 SP1, TP1 target verify: one 4-row group, same bits as the grouped TileLang scorer.
             from sglang.srt.layers.attention.qsa.score_pdl import score_pdl
@@ -1221,7 +1203,7 @@ class QSAIndexer(MultiPlatformOp):
                 max_model_len, score_pdl_requests, long_min=0,
             )
         elif score_q4_requests is not None and not is_batch_invariant_mode_enabled():
-            if use_mk and _QSA_SCORE_PDL:
+            if use_mk and is_sm107_tep():
                 from sglang.srt.layers.attention.qsa.score_pdl import score_pdl as score_q4
 
                 _log_decode_path_once("score_pdl", q.shape[0])
@@ -1612,10 +1594,10 @@ class QSAIndexer(MultiPlatformOp):
                 score_q4_requests = indexer_metadata.req_pool_indices
             score_pdl_requests = None
             if (
-                _QSA_SCORE_PDL
-                and score_q4_requests is None
+                score_q4_requests is None
                 and is_target_verify
                 and rows_per_group == 4
+                and is_sm107_tep()
                 and indexer_metadata.is_cuda_graph
                 and q.is_cuda
                 and is_sm100_supported()

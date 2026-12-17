@@ -340,7 +340,7 @@ def _sigmoid_f32(v):
     return cute_math.rcp(cute_math.exp(v * -1.0) + 1.0)
 
 
-#: HCK2 SKS (SGLANG_Q38_SK_SGF): d = exp(-v) + 1 below this takes the branch-free reciprocal (normal result).
+#: Sigmoid fast path: d = exp(-v) + 1 below this takes the branch-free reciprocal (normal result).
 SIG_FAST_LIM = 8.507059173023462e37  # 2^126
 
 
@@ -368,7 +368,7 @@ _GATE_TILE_ALIGN_BYTES = 16
 class SplitKDenseGemmKernel:
     """Standalone BF16/FP16 GEMM with a cluster-local split-K reduction."""
 
-    # LLGF1 SGLANG_Q38_HC_REAL_SMEM: _get_compiled_splitk_kernel may lower it; the default is the whole SM (stock).
+    # real_smem: _get_compiled_splitk_kernel may lower it; the default is the whole SM (stock).
     launch_smem = utils.get_smem_capacity_in_bytes("sm_100")
 
     def __init__(
@@ -882,7 +882,7 @@ class SplitKDenseGemmKernel:
                 )
                 rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
-        # HCK1 SGLANG_Q38_HC_UPF: the gate epilogue's mX loads issue right after the grid wait, overlapping the
+        # upf: the gate epilogue's mX loads issue right after the grid wait, overlapping the
         # activation TMA and the MMA, instead of after the MMA + TMEM load + smem staging (same loads and math).
         pf_vals = []
         if cutlass.const_expr(self.upf and self.epilogue_mode == "gate"):
@@ -1031,7 +1031,7 @@ class SplitKDenseGemmKernel:
 
 import torch as _torch
 
-from sglang.kernels.ops.q38_engaged import log_captured
+from sglang.srt.utils.common import is_sm107
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
 
@@ -1196,7 +1196,7 @@ _SPLITK_COMPILE_CACHE: dict = {}
 
 
 def splitk_early_trigger() -> bool:
-    # SKEW1 SGLANG_Q38_SPLITK_EARLY_TRIGGER, read per call (q38_ab key); compile-cache key in both split-K files.
+    # SKEW1 SGLANG_Q38_SPLITK_EARLY_TRIGGER, read per call; compile-cache key in both split-K files.
     return os.environ.get("SGLANG_Q38_SPLITK_EARLY_TRIGGER", "0") == "1"
 
 
@@ -1210,14 +1210,10 @@ def _get_compiled_splitk_kernel(
     epilogue_scale: float = 1.0,
     epilogue_group: int = 1,
 ):
-    # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
-    # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
-    real_smem = os.environ.get("SGLANG_Q38_HC_REAL_SMEM", "0") == "1"
+    real_smem = False  # launch with the whole SM's smem (the kernel can also run with its own accounting)
     early_trigger = splitk_early_trigger()
-    # HCK1: gate-epilogue operand prefetch, read per call (q38_ab key); same bits.
-    upf = os.environ.get("SGLANG_Q38_HC_UPF", "0") == "1"
-    # HCK2 SKS: branch-free exact sigmoid in the silu / gate epilogues, read per call (q38_ab key); same bits.
-    sgf = os.environ.get("SGLANG_Q38_SK_SGF", "0") == "1"
+    # Rubin: gate-epilogue operand prefetch and the branch-free exact sigmoid in the silu / gate epilogues (bitwise).
+    upf = sgf = is_sm107()
     key = (
         real_smem,
         early_trigger,
@@ -1232,10 +1228,6 @@ def _get_compiled_splitk_kernel(
         epilogue_group,
         *leading_dims,
     )
-    if real_smem:
-        log_captured("SGLANG_Q38_HC_REAL_SMEM", key, "fold=none epi=%s dims=%d/%d/%d", epilogue_mode, *leading_dims)
-    if early_trigger:
-        log_captured("SGLANG_Q38_SPLITK_EARLY_TRIGGER", key, "epi=%s dims=%d/%d/%d", epilogue_mode, *leading_dims)
     cached = _SPLITK_COMPILE_CACHE.get(key)
     if cached is not None:
         return cached

@@ -13,6 +13,8 @@ import cutlass
 import torch
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.runtime import from_dlpack
+
+from sglang.srt.layers.dp_attention import is_sm107_tep
 from .q38_mkgdn_front_core import MkGdnFront
 
 _CACHE = {}
@@ -23,16 +25,13 @@ def _view(t, align=2):
 
 
 def _split_k(rows, channels, width):
-    """In-kernel split-K factor. TP4 (channels 2560, 65 M tiles); TP1 (channels 10240) only with
-    SGLANG_Q38_GDN_FRONT_SPLITK_TP1=1: its 258 M tiles are 1.22 tiles per SM on VR200's 212 SMs, so the SMs
-    with two tiles stream twice the bytes (LLMK1)."""
-    split = int(os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK", "1") or 1)
-    tp1 = channels == 10240 and os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK_TP1", "0") == "1"
-    if split <= 1 or (channels != 2560 and not tp1) or rows < int(
-            os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK_MIN_ROWS", "16")):
+    """In-kernel split-K factor: 2 on Rubin TEP4 (channels 2560, 65 M tiles) from 4 rows. TP1 (channels 10240,
+    258 M tiles) stays at 1: 1.22 tiles per SM on VR200's 212 SMs, so the SMs with two tiles stream twice the bytes."""
+    split = 2
+    if channels != 2560 or rows < 4 or not is_sm107_tep():
         return 1
-    if split not in (2, 4) or (width // 128) % split:
-        raise ValueError(f"SGLANG_Q38_GDN_FRONT_SPLITK={split}: K tiles {width // 128} need split 2 or 4")
+    if (width // 128) % split:
+        raise ValueError(f"GDN front split-K {split}: K tiles {width // 128} need split 2 or 4")
     return split
 
 
@@ -48,14 +47,13 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
     """
     rows, width = x.shape
     channels = conv_weight.shape[0]
-    # G4 (SGLANG_Q38_MK_GDN_ROWS32): TP4 M20-M32, 5..8 requests in one 32-token tile.
-    g4 = (rows in (20, 24, 28, 32) and channels == 2560
-          and os.environ.get("SGLANG_Q38_MK_GDN_ROWS32", "0") == "1")
+    # Rubin TEP4 M20-M32: 5..8 requests in one 32-token tile (q38_mkgdn_rows32).
+    g4 = rows in (20, 24, 28, 32) and channels == 2560 and is_sm107_tep()
     if ((rows not in (4, 8, 12) and not (
             rows == 16 and channels == 2560
             and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") and not g4)
             or width != 2560 or channels not in (2560, 10240)):
-        raise ValueError('MK_GDN front requires M4/M8/M12; TP4 M16 needs MK_GDN_WIDE, M20-M32 MK_GDN_ROWS32')
+        raise ValueError('MK_GDN front requires M4/M8/M12; TP4 M16 needs MK_GDN_WIDE, M20-M32 Rubin TEP4')
     hv = channels // 128 * 3 // 5
     packed_width = channels + hv * 128 + 2 * hv
     if packed_weight.shape != (packed_width, 2560):
@@ -79,15 +77,13 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
               if rows == 4 and channels == 2560 else 6)
     split_k = _split_k(rows, channels, width)
     if split_k > 1:
-        # Split 4 at 4 stages keeps two CTAs per SM (260 CTAs in one wave).
-        stages = int(os.environ.get("SGLANG_Q38_GDN_FRONT_SPLITK_STAGES",
-                                    "6" if split_k == 2 else "4"))
+        stages = 10
     cta_n = 8 if rows == 4 else 32 if g4 else 16
     if g4:
         # A 64x32 stage is 24 KB: 8 stages leave room for sE (4 KB) and a split-4 mailbox (24 KB) in 227 KB.
         stages = min(stages, 8)
-    # GDN1 CP (read per call, in the compile key; same bits): conv inputs loaded before the PDL wait.
-    conv_pre = os.environ.get("SGLANG_Q38_GDN_FRONT_CONV_PRE", "0") == "1"
+    # Rubin TEP4 (in the compile key; same bits): conv inputs loaded before the PDL wait.
+    conv_pre = channels == 2560 and is_sm107_tep()
     key = (stages, split_k, conv_pre, x.device.index, conv_bias is not None, int(pad_slot),
            tuple((tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors))
     args = tuple(_view(t, 16 if i in (0, 1, 2, 3) else 2)
@@ -108,14 +104,5 @@ def run(x, packed_weight, conv_weight, conv_bias, conv_state, state_indices,
         op.conv_preload = conv_pre
         compiled = cute_ext.compile(op, *args, stream)
         _CACHE[key] = compiled
-        if split_k > 1:
-            m_tiles = -(-packed_width // 64)
-            print(f"Q38_GDN_FRONT_SPLITK_ENGAGED rows={rows} split_k={split_k} ctas={m_tiles * split_k} "
-                  f"(m_tiles={m_tiles} x split={split_k}, cluster 1x{split_k}x1) stages={stages} "
-                  f"k_tiles_per_cta={width // 128 // split_k} kernel={op!r} "
-                  f"capturing={int(torch.cuda.is_current_stream_capturing())}", flush=True)
-        if g4:
-            print(f"G4_MKGDN_ENGAGED site=front rows={rows} cta_n={cta_n} stages={stages} split_k={split_k} "
-                  f"ctas={-(-packed_width // 64) * split_k} kernel={op!r}", flush=True)
     compiled(*args, stream)
     return packed, conv_out

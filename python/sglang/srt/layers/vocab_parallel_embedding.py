@@ -13,14 +13,9 @@ from torch.nn.parameter import Parameter, UninitializedParameter
 from sglang.kernels.ops.embeddings.vocab_parallel_embedding import (
     vocab_parallel_embedding as fused_vocab_parallel_embedding,
 )
-from sglang.kernels.ops.q38_engaged import log_captured
 from sglang.srt.distributed import (
     divide,
     tensor_model_parallel_all_reduce,
-)
-from sglang.srt.distributed.parallel_state import (
-    get_tensor_model_parallel_rank,
-    get_tensor_model_parallel_world_size,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -57,9 +52,6 @@ _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
 _is_npu = is_npu()
 _SPEC_GLUE = not _is_npu and os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
-# TOPX1 E1 one-boot A/B (q38_ab key): on a replicated table (SGLANG_ENABLE_EMBED_REPLICATION=1), redo the TP
-# vocab-shard lookup + all-reduce, i.e. the sharded baseline's kernels and bits. Read per call.
-_Q38_EMBED_SHARD_EMU = os.environ.get("SGLANG_Q38_EMBED_SHARD_EMU", "0") == "1"
 _EMBED_REPL = envs.SGLANG_ENABLE_EMBED_REPLICATION.get()
 if _SPEC_GLUE:
     from sglang.kernels.ops.memory import spec_glue
@@ -536,11 +528,6 @@ class VocabParallelEmbedding(torch.nn.Module):
         maybe_detect_oob(
             input_, 0, self.num_embeddings, "VocabParallelEmbedding input id"
         )
-        if _EMBED_REPL and not self.enable_tp:
-            log_captured("SGLANG_ENABLE_EMBED_REPLICATION", _Q38_EMBED_SHARD_EMU, "emu=%d rows=%d vocab=%d",
-                         _Q38_EMBED_SHARD_EMU, input_.shape[0], self.num_embeddings_per_partition)
-        if _Q38_EMBED_SHARD_EMU and not self.enable_tp and get_tensor_model_parallel_world_size() > 1:
-            return self._embed_shard_emulated(input_)
         output_parallel = self._embed_local_shard(input_)
         # Replicated attention-TP peers have matching shapes, so all of them
         # can skip the collective for an empty idle batch.
@@ -555,15 +542,6 @@ class VocabParallelEmbedding(torch.nn.Module):
                 # Reduce across all the model parallel GPUs.
                 output_parallel = tensor_model_parallel_all_reduce(output_parallel)
         return output_parallel
-
-    def _embed_shard_emulated(self, input_: torch.Tensor) -> torch.Tensor:
-        tp, rank = get_tensor_model_parallel_world_size(), get_tensor_model_parallel_rank()
-        per = -(-self.org_vocab_size // tp)
-        lo = min(rank * per, self.org_vocab_size)
-        hi = min(lo + per, self.org_vocab_size)
-        with use_symmetric_memory(get_parallel().tp_group, disabled=not is_allocation_symmetric()):
-            out = fused_vocab_parallel_embedding(input_, self.weight[lo:hi], lo, hi, 0, hi, hi)
-        return tensor_model_parallel_all_reduce(out)
 
     def extra_repr(self) -> str:
         s = f"num_embeddings={self.num_embeddings_per_partition}"

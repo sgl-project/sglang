@@ -1,4 +1,4 @@
-"""MOEC8 F form at the TEP4 decode MoE finalize sites (SGLANG_Q38_FIN_F): the FC engine's FC2 epilogue publishes every
+"""F form at the Rubin TEP4 decode MoE finalize sites (q38_fin_f): the FC engine's FC2 epilogue publishes every
 routed expert row, and its shared down every shared-partial row, straight into a symmetric ring; the finalize is
 reduce-only ("finred").
 
@@ -584,8 +584,7 @@ def finred(ring, slot, tids, weights, gate, res, part, normw, wait=True, sleep_n
     if impl == "w":  # v2 (warp per rank, then warp per branch); the gate is the same expression in both GE modes
         mod = _module_w(part.shape[1] // HC, wait, trig_late)
     else:
-        mod = _module(part.shape[1] // HC, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1", wait, sleep_ns, probe4,
-                      trig_late)
+        mod = _module(part.shape[1] // HC, True, wait, sleep_ns, probe4, trig_late)
     mod.run(y, ring, int(slot), tids, weights, gate, res, part, normw, comb, yw, ss)
     return y, comb, yw, ss
 

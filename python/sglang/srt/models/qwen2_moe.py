@@ -51,6 +51,7 @@ from sglang.srt.layers.aux_hidden_states import (
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
     is_sm103_tep,
+    is_sm107_tep,
 )
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 from sglang.srt.layers.layer_boundary import (
@@ -243,7 +244,7 @@ def get_num_shared_experts(config: PretrainedConfig) -> int:
 
 
 _SHARED_EXPERT_FIRST = os.environ.get("SGLANG_Q38_SHARED_EXPERT_FIRST", "0") == "1"
-# MOEC2: shared-expert act_and_mul + down in one PDL kernel at 1-16 rows (q38_shared_down; q38_ab key).
+# MOEC2: shared-expert act_and_mul + down in one PDL kernel at 1-16 rows (q38_shared_down).
 _Q38_SHARED_DOWN = os.environ.get("SGLANG_Q38_SHARED_DOWN_ACT", "0") == "1"
 
 
@@ -447,12 +448,12 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not self.enable_shared_expert_fusion
         )
         experts_quant_config = quant_config
-        # AR1 D6: the Qwen4 MTP draft's FP8 block-scale experts return the unfinalized triple, so the
+        # Rubin TEP: the Qwen4 MTP draft's FP8 block-scale experts return the unfinalized triple, so the
         # draft's decode MoE runs the fused finalize + shared gate + TP all-reduce (qwen4_decode_moe).
         self._q38_d6 = (
             is_nextn
             and config.model_type == "qwen4_exp_text"
-            and os.environ.get("SGLANG_Q38_DRAFT_FP8_DEFER", "0") == "1"
+            and is_sm107_tep()
         )
         if (
             is_nextn

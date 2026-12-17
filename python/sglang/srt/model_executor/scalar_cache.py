@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 def _engaged(kind, rows):
     if (kind, rows) not in _seen:
         _seen.add((kind, rows))
-        logger.info("L44_SCALARCACHE_ENGAGED kind=%s rows=%s", kind, rows)
+        logger.info("Spec scalar cache in use: kind=%s rows=%s", kind, rows)
 
 
 def _h2d(values, dtype, device):

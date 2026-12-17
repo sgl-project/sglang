@@ -512,8 +512,14 @@ def is_tep_layout() -> bool:
 
 @functools.lru_cache(maxsize=1)
 def is_sm103_tep() -> bool:
-    """GB300, or Rubin unless SGLANG_Q38_TEP_SM107=0, in the TEP layout: the gate of the TEP decode paths."""
-    return (is_sm103() or (is_sm107() and envs.SGLANG_Q38_TEP_SM107.get())) and is_tep_layout()
+    """GB300 or Rubin in the TEP layout: the gate of the TEP decode paths."""
+    return (is_sm103() or is_sm107()) and is_tep_layout()
+
+
+@functools.lru_cache(maxsize=1)
+def is_sm107_tep() -> bool:
+    """Rubin in the TEP layout: the Qwen3.8 Rubin TEP decode kernels run by default here."""
+    return is_sm107() and is_tep_layout()
 
 
 def get_dp_tp_group() -> GroupCoordinator:

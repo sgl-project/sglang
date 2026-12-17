@@ -889,7 +889,6 @@ class SplitKDenseGemmKernel:
 
 import torch as _torch
 
-from sglang.kernels.ops.q38_engaged import log_captured
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
 
@@ -1009,7 +1008,7 @@ def _to_cute_swap(a, b, out, bias):
 
 
 def splitk_early_trigger() -> bool:
-    # SKEW1 SGLANG_Q38_SPLITK_EARLY_TRIGGER, read per call (q38_ab key); part of the compile-cache key.
+    # SKEW1 SGLANG_Q38_SPLITK_EARLY_TRIGGER, read per call; part of the compile-cache key.
     return os.environ.get("SGLANG_Q38_SPLITK_EARLY_TRIGGER", "0") == "1"
 
 
@@ -1093,9 +1092,6 @@ def run_splitk_dense(
     validate_tactic(tactic, *_validate_runtime_tensors(a, b, bias, out))
     has_bias = bias is not None
     early_trigger = splitk_early_trigger()
-    if early_trigger:
-        log_captured("SGLANG_Q38_SPLITK_EARLY_TRIGGER", (tactic, a.shape, b.shape), "epi=none m=%d n=%d k=%d",
-                     a.shape[0], b.shape[1], a.shape[1])
     with _torch.cuda.device(a.device):
         tensors = _to_cute_swap(a, b, out, bias)
         compiled = _get_compiled_splitk_kernel(

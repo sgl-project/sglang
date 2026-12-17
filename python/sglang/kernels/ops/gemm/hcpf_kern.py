@@ -1,4 +1,4 @@
-"""LLHC2 form c at TEP4 decode (SGLANG_Q38_HC_PFOLD): the HC write-back folded into the two all-reduce epilogues.
+"""Rubin TEP4 decode: the HC write-back folded into the two all-reduce epilogues.
 
 Both all-reduces of a TEP4 decode layer (the attention / GDN out-projection TP sum, tep_allreduce.build_tp_sum, and
 the MoE finalize + shared gate + TP4 push all-reduce, all_reduce_fusion.cuh) end with the reduced bf16 row y of
@@ -13,7 +13,7 @@ and the next read is the split-K down' / up' of hcpf_splitk (rstd from ss; xn = 
 loads issue right after the PDL wait, ahead of the exchange, and the dependents are released right after the wait.
 The TP sum's y is still stored (any other reader keeps working); the finalize's too.
 
-HCK2 SGLANG_Q38_HC_GE=1 (read per call, compile key; same bits as off):
+Gate-early (GE) forms (same bits as the plain forms):
   finalize: the gate (slot sum, exp, div.rn) is computed between the push and the poll, while the peers' rows are in
     flight (ge1 4-rank rig: -0.45 us/site; in the TP sum the same move costs +0.12, the exchange is too short);
   TP sum: the gate stays after the poll, with div.rn(2, d) as 2 * rcp.rn(d) through rcp.rn's fast path written out
@@ -242,9 +242,8 @@ _TP_FOLD: dict = {}
 
 
 def ge_variants():
-    """HCK2 GE variants to compile outside capture: both when SGLANG_Q38_HC_GE is set or A/B'd in q38_ab arms."""
-    k = "SGLANG_Q38_HC_GE"
-    return (False, True) if k in os.environ or k in os.environ.get("SGLANG_Q38_AB_ARMS", "") else (False,)
+    """GE variants to compile outside capture."""
+    return (True,)
 
 
 def _tp_fold_fn(rank: int, npin: int, pub: bool = False, ge: bool = False):
@@ -269,7 +268,7 @@ def tp_sum_fold(op, x, slot, res, part, normw, pub=False):
     comb = torch.empty((rows, HC * H), dtype=torch.bfloat16, device=x.device)
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=x.device)
-    _tp_fold_fn(op.rank, part.shape[1] // HC, pub, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1")(
+    _tp_fold_fn(op.rank, part.shape[1] // HC, pub, True)(
         x.data_ptr(), x.stride(0) * 2, y.data_ptr(), op.peers[0], op.peers[1], op.peers[2], op.peers[3], int(slot),
         res.data_ptr(), part.data_ptr(), normw.data_ptr(), comb.data_ptr(), yw.data_ptr(), ss.data_ptr(), op.state,
         int(rows), TA._stream())
@@ -659,17 +658,6 @@ def finalize_fold(gemm2_out, idx, weights, shared, gate, comm, res, part, normw)
     comb = torch.empty((rows, HC * H), dtype=torch.bfloat16, device=shared.device)
     yw = torch.empty_like(comb)
     ss = torch.empty((rows, NPP * HC), dtype=torch.float32, device=shared.device)
-    _finalize_module(comm.world_size, weights.shape[1], weights.dtype, part.shape[1] // HC,
-                     os.environ.get("SGLANG_Q38_HC_GE", "0") == "1").run(
+    _finalize_module(comm.world_size, weights.shape[1], weights.dtype, part.shape[1] // HC, True).run(
         comm, y, gemm2_out, idx, weights, shared, gate, res, part, normw, comb, yw, ss)
     return y, comb, yw, ss
-
-
-def q38_preflight():
-    """ovlpre hook (DRAFTS1): compile yw_ss; y_w bitwise and ss against torch on two rows."""
-    c = torch.randn(2, HC * H, device="cuda").to(torch.bfloat16)
-    w = (torch.randn(HC * H, device="cuda") * 0.1).to(torch.bfloat16)
-    yw, ss = yw_ss(c, w)
-    assert torch.equal(yw, (c.float() * (w.float() + 1.0)).to(torch.bfloat16)), "yw_ss: y_w not bitwise"
-    ref = c.float().view(2, HC, H).pow(2).sum(-1)
-    assert torch.allclose(ss.view(2, NPP, HC).sum(1), ref, rtol=1e-4), "yw_ss: ss"

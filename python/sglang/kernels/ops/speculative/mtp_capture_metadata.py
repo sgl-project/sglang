@@ -4,8 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.pdl_small import EARLY as _PDL_EARLY
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
+from sglang.kernels.ops.pdl_small import early as _pdl_early
 
 
 @triton.jit
@@ -56,7 +56,7 @@ def try_capture_metadata(topk, extend, accept, req, lengths, seed, captured, fro
         ROWS=topk.shape[0], COLS=topk.shape[1], TOPK_STRIDE=topk.stride(0),
         SEED_STRIDE=seed.stride(0), FRONT=int(front), TRASH=int(trash),
         BLOCK=256, num_warps=4, launch_pdl=_PDL_SMALL,
-        PDL_SMALL=_PDL_SMALL, EARLY=_PDL_SMALL and _PDL_EARLY,
+        PDL_SMALL=_PDL_SMALL, EARLY=_pdl_early(),
     )
     return True
 
@@ -138,6 +138,6 @@ def try_capture_metadata_batched(
         BS_P2=triton.next_power_of_2(bs), COLS=topk.shape[1],
         TOPK_STRIDE=topk.stride(0), SEED_STRIDE=seed.stride(0), FRONT=int(front),
         TRASH=int(trash), HAS_ACCEPT=accept is not None, BLOCK=block, num_warps=4,
-        launch_pdl=_PDL_SMALL, PDL_SMALL=_PDL_SMALL, EARLY=_PDL_SMALL and _PDL_EARLY,
+        launch_pdl=_PDL_SMALL, PDL_SMALL=_PDL_SMALL, EARLY=_pdl_early(),
     )
     return True

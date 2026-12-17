@@ -1,4 +1,4 @@
-"""LLHC2 form c (SGLANG_Q38_HC_PFOLD=1): the TEP4 decode HC write-back folded into the all-reduce epilogues.
+"""Rubin TEP4 decode: the HC write-back folded into the all-reduce epilogues.
 
 A layer's read (mix) arms its write-back with (R, the read's gate partials, the next read's module). The next
 all-reduce of that kind (attention: the TP sum; FFN: the decode MoE finalize all-reduce) runs its folded form
@@ -7,14 +7,14 @@ write-back then hands (combined, y_w) on, and the next read runs the split-K dow
 sums, xn = y_w * rstd in fp32, next gate partials: 16 slots when the next write-back folds too, else the served
 [rows, 8, 4] layout). Captured decode calls of 1..8 rows only (SGLANG_Q38_HC_PFOLD_ROWS; t4d: rows 9-16 take split_k 8,
 where a gate warp would load a 1280-column span); anything else (eager, other rows, a site whose operands do not fit) keeps the served path, and the arm is
-dropped at the write-back. qwen4_exp's _HCPF handle is the q38_ab toggle.
+dropped at the write-back. qwen4_exp's _hcpf() returns this module on Rubin TEP only.
 
-HCK2 ARD (SGLANG_Q38_HC_ARD=1, read per call, q38_ab key): at an attention fold site whose split-K GEMM already
+ARD (16 slots): at an attention fold site whose split-K GEMM already
 published (AR1 SR), tp_sum launches nothing; the next read's down' (hcpf_ard, 16 slots, split_k 16) polls the peers'
 slot rows itself, sums in rank order and writes y, combined and y_w (bitwise the TP-sum fold -> down'). A read that
 cannot take it (8 slots: its write-back stays served) launches the reduce-only TP-sum fold late into the same tensors.
 
-DRAFTS1 (qwen4_exp passes the reads; keys read per call, q38_ab): the next read may be a terminal mixer (no
+MTP draft (qwen4_exp passes the reads): the next read may be a terminal mixer (no
 block_inject_weight: down' gets zero inject columns and its partials go unused), and entry() runs a read with no folded
 write-back before it (the MTP layer's first) as yw_ss + down' / up'.
 """
@@ -35,19 +35,13 @@ assert SLOTS in K.NPINS, SLOTS
 _arm = None  # (kind, rows, R, partials [rows, 32], next read's GatedResidual)
 _out = None  # (y, combined, yw, ss, next read)
 _pend = None  # (yw, ss, next read)
-_seen: set = set()
 _warm: set = set()
 _ard_warm: set = set()  # (rows, npin, rank) with hcpf_ard compiled
 _ARD_CNT: dict = {}  # device -> hcpf_ard reader counters (int32 [16], allocated outside capture)
 
 
 def _ard_on() -> bool:
-    return SLOTS == 16 and os.environ.get("SGLANG_Q38_HC_ARD", "0") == "1"
-
-
-def _ard_maybe() -> bool:
-    return SLOTS == 16 and (os.environ.get("SGLANG_Q38_HC_ARD", "0") == "1"
-                            or "SGLANG_Q38_HC_ARD" in os.environ.get("SGLANG_Q38_AB_ARMS", ""))
+    return SLOTS == 16
 
 
 def _ard_ok(hc, rows) -> bool:
@@ -70,19 +64,11 @@ class _Ard:
         """The served reduce-only TP-sum fold into this site's tensors; returns its ss."""
         rows, op = self.x.shape[0], self.op
         ss = torch.empty((rows, K.NPP * K.HC), dtype=torch.float32, device=yw.device)
-        K._tp_fold_fn(op.rank, self.part.shape[1] // K.HC, True, os.environ.get("SGLANG_Q38_HC_GE", "0") == "1")(
+        K._tp_fold_fn(op.rank, self.part.shape[1] // K.HC, True, True)(
             self.x.data_ptr(), self.x.stride(0) * 2, self.y.data_ptr(), op.peers[0], op.peers[1], op.peers[2],
             op.peers[3], int(self.slot), self.R.data_ptr(), self.part.data_ptr(), self.normw.data_ptr(),
             self.comb.data_ptr(), yw.data_ptr(), ss.data_ptr(), op.state, int(rows), K.TA._stream())
-        _say("ard-late", rows)
         return ss
-
-
-def _say(site, rows):
-    if (site, rows) not in _seen:
-        _seen.add((site, rows))
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        print(f"HCPF_ENGAGED rank={rank} site={site} rows={rows}", flush=True)
 
 
 def _tactics(hc, rows):
@@ -213,7 +199,7 @@ def arm(kind, R, part, next_hc):
             yw = torch.zeros((rows, K.HC * K.H), dtype=torch.bfloat16, device=R.device)
             for slots in {K.NPIN, _slots(next_hc, rows)}:
                 _run_mix(yw, torch.ones((rows, K.NPP * K.HC), dtype=torch.float32, device=R.device), next_hc, slots)
-        if kind == "attn" and _ard_maybe() and _ard_ok(next_hc, rows) and not any(k[0] == rows for k in _ard_warm):
+        if kind == "attn" and _ard_on() and _ard_ok(next_hc, rows) and not any(k[0] == rows for k in _ard_warm):
             _ard_compile(R, next_hc)
         return
     wide = part is not None and part.numel() == rows * 16 * K.HC
@@ -266,20 +252,17 @@ def tp_sum(op, x, slot, pub=False):
         comb = torch.empty((rows, K.HC * K.H), dtype=torch.bfloat16, device=x.device)
         yw = torch.empty_like(comb)
         _out = (y, comb, yw, _Ard(op, x, slot, R, part, nxt.hc_norm.weight.data, y, comb), nxt)
-        _say("attn-ard", rows)
         return y
     y, comb, yw, ss = K.tp_sum_fold(op, x, slot, R, part, nxt.hc_norm.weight.data, pub)
     _out = (y, comb, yw, ss, nxt)
-    _say("attn", rows)
     return y
 
 
 def finalize(gemm2_out, idx, weights, shared, gate, comm):
     global _arm, _out
-    (_, rows, R, part, nxt), _arm = _arm, None
+    (_, _, R, part, nxt), _arm = _arm, None
     y, comb, yw, ss = K.finalize_fold(gemm2_out, idx, weights, shared, gate, comm, R, part, nxt.hc_norm.weight.data)
     _out = (y, comb, yw, ss, nxt)
-    _say("ffn", rows)
     return y
 
 
@@ -288,11 +271,10 @@ def finalize_f(fin, weights, gate):
     global _arm, _out
     from sglang.kernels.ops.gemm import hcpf_finred as FR
 
-    (_, rows, R, part, nxt), _arm = _arm, None
+    (_, _, R, part, nxt), _arm = _arm, None
     ring, slot, tids = fin
     y, comb, yw, ss = FR.finred(ring.buffer, slot, tids, weights, gate, R, part, nxt.hc_norm.weight.data)
     _out = (y, comb, yw, ss, nxt)
-    _say("ffn-f", rows)
     return y
 
 
@@ -304,7 +286,6 @@ def combine(block):
         if dropped is not None:
             if dropped[3].shape[1] != K.NPIN * K.HC:  # the served combine reads the [rows, 8, 4] layout only
                 raise RuntimeError("LLHC2 HC fold: an armed write-back with 16-slot partials was not folded")
-            _say("dropped-" + dropped[0], dropped[1])
         return None
     y = out[0]
     if block.data_ptr() != y.data_ptr() or block.shape != y.shape:
@@ -333,7 +314,6 @@ def entry(c, hc, next_hc):
     yw, ss = K.yw_ss(c, hc.hc_norm.weight.data)
     slots = _slots(hc, rows) if _will_arm(rows, next_hc) else K.NPIN
     mixed, part = _run_mix(yw, ss, hc, slots)
-    _say("entry", rows)
     return mixed, yw, part.view(rows, slots, K.HC)
 
 
@@ -357,7 +337,6 @@ def mix(normed, hc, next_hc=None):
         mixed, part = _run_mix_ard(yw, ard, hc)
     else:
         mixed, part = _run_mix(yw, ard.late(yw) if ard is not None else ss, hc, slots)
-    _say("mix", yw.shape[0])
     # [rows, slots, 4]: a served write-back reads 2-D partials as extend gate totals and recomputes the gate from
     # residuals[1], which here is y_w, not xn (pf4/pf5 G1c and AL failure before PLE layers and the last layer)
     return mixed, part.view(part.shape[0], slots, K.HC)

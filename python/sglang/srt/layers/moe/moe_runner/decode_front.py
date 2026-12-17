@@ -13,16 +13,16 @@ import torch
 
 import os
 
-from sglang.kernels.ops.q38_engaged import log_captured
+from sglang.srt.layers.dp_attention import is_sm107_tep
 
-# SGLANG_Q38_TEP_WIDE_ROWS above 16 adds the verify shapes up to the kernel's 32-token mask.
-ROWS = tuple(r for r in range(4, 33, 4) if r <= max(16, int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))))
-_WIDE_LOGGED: set = set()
+ROWS = (4, 8, 12, 16)
+# Rubin TEP also takes the verify shapes up to the kernel's 32-token mask.
+WIDE_ROWS = ROWS + (20, 24, 28, 32)
 E, TOP_K, H, K_WARPS = 512, 10, 2560, 20
 _STATE: dict = {}
 # Table buffer words past npd: 64 spare + 128 aux words (MOEC7: kernel probe stamps / LL hand-off at off_aux).
 AUX_PAD = 64 + 128
-# MOEC2 SGLANG_Q38_FRONT_EARLY (q38_ab key; part of the compile key): MoeDecodeFrontKernel's early PDL trigger mode.
+# MOEC2 SGLANG_Q38_FRONT_EARLY (part of the compile key): MoeDecodeFrontKernel's early PDL trigger mode.
 _EARLY = int(os.environ.get("SGLANG_Q38_FRONT_EARLY", "0") or 0)
 # (router logits placeholder, router weight, hidden states) from defer_router to run
 _PENDING: dict = {}
@@ -30,7 +30,7 @@ _PENDING: dict = {}
 
 def wants(hidden_states, gate_weight, experts) -> bool:
     rows = hidden_states.shape[0]
-    if rows not in ROWS:
+    if rows not in (WIDE_ROWS if is_sm107_tep() else ROWS):
         return False
     from sglang.srt.layers.moe.moe_runner import q38_fused_routing as qfr
 
@@ -148,16 +148,12 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
                   ll=bool(q38_fce.front_ctrl(plan)), tk=q38_fce.front_tk(plan),
                   tkr=q38_fce.TK_REPS if q38_fce.front_tk(plan) else 1)
     if fn is None:
-        log_captured("Q38_DECODE_FRONT_FALLBACK", ("compile", rows, tile), "why=compile rows=%d tile=%d", rows, tile)
         return fallback()
     early = _EARLY if early is None else early
-    if early:
-        log_captured("SGLANG_Q38_FRONT_EARLY", (rows, tile, early), "early=%d rows=%d tile=%d", early, rows, tile)
     # Per layer (keyed by its expert weights): tables, ids, weights, staging buffer; the deferred finalize reads them later.
     tkey = ("tab", quant_info.w13_weight.data_ptr(), rows, tile)
     if tkey not in _STATE:
         if torch.cuda.is_current_stream_capturing():
-            log_captured("Q38_DECODE_FRONT_FALLBACK", ("table", rows, tile), "why=table rows=%d tile=%d", rows, tile)
             return fallback()
         sizes = _table_sizes(rows, nl, tile)
         tab = torch.zeros(sum(sizes) + AUX_PAD, dtype=torch.int32, device=dev)
@@ -172,11 +168,6 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
             cta_idx_xy_to_batch_idx=cte, cta_idx_xy_to_mn_limit=ctl, num_non_exiting_ctas=nct)
         _STATE[tkey] = (tab, tids, tw, stage, md, e2p)
     tab, tids, tw, stage, md, e2p = _STATE[tkey]
-    if rows > 16 and rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
-        import logging
-
-        _WIDE_LOGGED.add(rows)
-        logging.getLogger(__name__).info("Q38_TEP_WIDE_ENGAGED site=decode_front rows=%d tile=%d", rows, tile)
     inputs = MoeRunnerInputs(output=moe_kwargs["output"], routing_logits=logits, topk_ids=tids, expert_weights=tw,
                              hidden_states=moe_kwargs["hidden_states"], hidden_states_scale=moe_kwargs["hidden_states_scale"],
                              gemm1_lora_delta=None, per_token_scale=None)

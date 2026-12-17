@@ -1072,8 +1072,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             backend = get_attn_backend()
             backend = getattr(backend, "linear_attn_backend", backend)
             if backend.q38_inproj_conv_supported(forward_batch):
-                if _g4.admits(hidden_states.shape[0]):
-                    _g4.maybe_check(self, hidden_states, forward_batch, backend)
                 normalized, _ = backend.forward_inproj_conv(
                     self.attn, forward_batch, hidden_states, self._fused_in_proj_weight,
                     norm_weight=self.norm.weight, norm_eps=self.norm.eps,

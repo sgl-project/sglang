@@ -28,7 +28,6 @@ _TACTIC = tuple(int(v) for v in os.environ.get("SGLANG_Q38_LMHEAD_WSK_TACTIC", "
 _PDL = os.environ.get("SGLANG_Q38_LMHEAD_WSK_PDL", "1") == "1"
 _split: dict[int, int] = {}  # data_ptr of a placed weight -> N0
 _keep: list = []
-_logged: set = set()
 
 
 def place_model(model) -> bool:
@@ -104,11 +103,6 @@ def matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> Optional[torch.
     x = hidden_states.to(weight.dtype).contiguous()
     v = weight.shape[0]
     out = torch.empty(m, v, dtype=weight.dtype, device=weight.device)
-    key = (m, n0 is not None)
-    if key not in _logged and not torch.cuda.is_current_stream_capturing():
-        _logged.add(key)
-        logger.info("Q38_LMHEAD_WSK_ENGAGED rows=%d vocab=%d die_local=%s kernel=%s tactic=%s pdl=%s", m, v,
-                    n0 is not None, "wsk" if small else "torch.mm", _TACTIC, _PDL)
     if n0 is None:
         _run(x, weight, out)
         return out

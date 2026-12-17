@@ -11,8 +11,8 @@ import triton.language as tl
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_hip
 
-from sglang.kernels.ops.pdl_small import EARLY as _PDL_EARLY
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
+from sglang.kernels.ops.pdl_small import early as _pdl_early
 
 
 def average_pool_qsa_keys(key_groups: torch.Tensor) -> torch.Tensor:
@@ -257,7 +257,7 @@ def triton_expand_qsa_block_indices(
         num_warps=8,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
-        EARLY=_PDL_SMALL and _PDL_EARLY,
+        EARLY=_pdl_early(),
     )
     return output
 

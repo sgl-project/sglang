@@ -27,6 +27,7 @@ two kernels on snapshots in the same graph and counts mismatches on the device
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -412,27 +413,35 @@ void qsa_index_prologue_fold(
 }  // namespace sglang
 """
 
-# LLQSA1 SP1: release PDL dependents (the prefetching score) at entry; they still griddepcontrol.wait for completion.
-if os.environ.get("SGLANG_QSA_QPF_EARLY_TRIGGER", "0") == "1":
-    _SOURCE = _SOURCE.replace(
-        "  __shared__ T smem_rows[5][kHeadDim];\n",
-        "  __shared__ T smem_rows[5][kHeadDim];\n  device::PDLTriggerSecondary<kUsePDL>();\n", 1)
 
-_SOURCE_DIGEST = hashlib.sha256(_SOURCE.encode()).hexdigest()[:16]
+
+@functools.lru_cache(maxsize=1)
+def _variant() -> tuple:
+    """(source, digest). Rubin TEP releases the PDL dependents (the prefetching score) at entry; they still
+    griddepcontrol.wait for completion."""
+    from sglang.srt.layers.dp_attention import is_sm107_tep
+
+    source = _SOURCE
+    if is_sm107_tep():
+        source = source.replace(
+            "  __shared__ T smem_rows[5][kHeadDim];\n",
+            "  __shared__ T smem_rows[5][kHeadDim];\n  device::PDLTriggerSecondary<kUsePDL>();\n", 1)
+    return source, hashlib.sha256(source.encode()).hexdigest()[:16]
 
 
 def _source_path() -> str:
+    source, digest = _variant()
     configured = os.environ.get("SGLANG_QSA_QPF_SRC_DIR")
     if not configured or not pathlib.Path(configured).is_absolute():
         raise RuntimeError("QPF requires an absolute, node-local SGLANG_QSA_QPF_SRC_DIR")
     root = pathlib.Path(configured).resolve()
     root.mkdir(parents=True, exist_ok=True)
-    path = root / f"qsa_prologue_fold_{_SOURCE_DIGEST}.cuh"
+    path = root / f"qsa_prologue_fold_{digest}.cuh"
     if not path.exists():
         tmp = root / f".{path.name}.{os.getpid()}"
-        tmp.write_text(_SOURCE)
+        tmp.write_text(source)
         os.replace(tmp, path)
-    logger.info("Q38_QPF_SOURCE_PATH path=%s source_digest=%s", path, _SOURCE_DIGEST)
+    logger.info("QSA prologue fold source path=%s source_digest=%s", path, digest)
     return str(path)
 
 
@@ -444,7 +453,7 @@ def _module(dtype: torch.dtype, out_dtype: torch.dtype, head_dim: int, is_neox_s
     return load_jit(
         "qsa_prologue_fold",
         *args,
-        "s" + _SOURCE_DIGEST,
+        "s" + _variant()[1],
         cuda_files=[_source_path()],
         cuda_wrappers=[("fold", f"qsa_index_prologue_fold<{args}>")],
         extra_include_paths=[str(KERNEL_PATH / "csrc")],

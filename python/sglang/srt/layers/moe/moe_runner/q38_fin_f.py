@@ -1,4 +1,4 @@
-"""MOEC8 (SGLANG_Q38_FIN_F=1, q38_ab key, read per call; default off): the TEP4 verify MoE finalize in F form.
+"""Rubin TEP4 verify MoE finalize in F form (with the FC engine, q38_fce).
 
 With the FC engine on 2a-LL (q38fce_front opts ll + pub), the engine's FC2 epilogue writes every routed row value,
 and its shared down every shared-partial value, straight into the four ranks' finalize rings (hcpf_finred.Ring,
@@ -8,20 +8,14 @@ for "ffn") on a 4-rank TP group whose ranks own experts [128 r, 128 r + 128). Th
 eager calls (the capture's warmup), never in a capture; every decision here is the same on all ranks."""
 from __future__ import annotations
 
-import logging
-import os
 import sys
 
 import torch
 
-logger = logging.getLogger(__name__)
-
-_F = os.environ.get("SGLANG_Q38_FIN_F", "0") == "1"
 ROWS = (4, 5, 6)
 _ring = None
 _slot: dict = {}  # engine weight pointer -> ring slot (first-seen layer order, mod SLOTS: the same on every rank)
 _pend = None  # (ring, slot, tids) of the engine call that published, until its finalize takes it
-_seen: set = set()
 
 
 def _fr():
@@ -34,7 +28,7 @@ def prepare(rows, quant_info) -> bool:
     """q38_fce.prepare under ll: True when this call's engine publishes into the rings. Eager calls build the ring
     (a collective: every rank runs the same warmup) and compile the finalize."""
     global _ring
-    if not _F or rows not in ROWS:
+    if rows not in ROWS:
         return False
     import torch.distributed as dist
 
@@ -73,8 +67,3 @@ def take():
     p, _pend = _pend, None
     return p
 
-
-def say(rows):
-    if rows not in _seen and torch.cuda.is_current_stream_capturing():
-        _seen.add(rows)
-        logger.info("Q38_FIN_F_ENGAGED rank=%d rows=%d slots=%d", _ring.rank, rows, len(_slot))

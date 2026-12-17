@@ -58,6 +58,7 @@ from sglang.srt.layers.attention.graph_variants import (
 from sglang.srt.layers.cp.utils import is_mla_cp_enabled
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
+    is_sm107_tep,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -94,7 +95,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
 )
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
-from sglang.srt.model_executor.runner_backend import ab_variants, q38_ab
+from sglang.srt.model_executor.runner_backend import ab_variants
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
@@ -149,7 +150,7 @@ except ImportError:
 from sglang.kernels.ops.speculative import eager2_prep as _eager2
 
 logger = logging.getLogger(__name__)
-# SGLANG_Q35MF_MKH_N3B, read per call so q38_ab can toggle it (EAGER1); self._restage_skip marks the runners whose
+# SGLANG_Q35MF_MKH_N3B, read per call (EAGER1); self._restage_skip marks the runners whose
 # __init__ ran (the class default keeps the others off)
 _N3B = envs.SGLANG_Q35MF_MKH_N3B.get()
 
@@ -384,6 +385,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 if not self.model_runner.spec_algorithm.supports_target_verify_for_draft():
                     raise RuntimeError("This should not happen")
             self.capture_forward_mode = ForwardMode.TARGET_VERIFY
+            if is_sm107_tep() and not self.model_runner.is_draft_worker:
+                _eager2.build()
         elif self.is_dllm:
             self.capture_forward_mode = ForwardMode.DLLM_EXTEND
 
@@ -1556,7 +1559,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         buf = self.buffers.num_token_non_padded
         if buf is not None and _dp_tp_moe_masks_pad_rows():
             if _eager2.active():
-                _eager2.flush()  # SGLANG_Q38_EAGER2_R3: stream order with a deferred copy into the same slot
+                _eager2.flush()  # region R3: stream order with a deferred copy into the same slot
             buf.fill_(raw_num_token)
 
     def _validate_capture_hidden_mode(self, forward_batch: ForwardBatch) -> None:
@@ -1680,8 +1683,6 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
             )
-            if q38_ab.ACTIVE and self.capture_forward_mode.is_target_verify():
-                q38_ab.tick(bs)
 
         attention_variant = self._resolve_attention_variant(forward_batch, bs)
         glue_key = self._glue_key(
@@ -1690,9 +1691,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         early_staged = self._take_early_verify_metadata(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
         )
-        # SGLANG_Q38_EAGER2_R3 (read per call): the verify replay's input copy, QSA metadata and mamba state
-        # indices as one launch (kernels/ops/speculative/eager2_prep.py)
-        e2 = _eager2.R3 and self._eager2_r3_ok(is_ragged=is_ragged, early_staged=early_staged)
+        # Rubin TEP: the verify replay's input copy, QSA metadata and mamba state indices as one launch
+        # (kernels/ops/speculative/eager2_prep.py region R3)
+        e2 = is_sm107_tep() and self._eager2_r3_ok(is_ragged=is_ragged, early_staged=early_staged)
         if e2:
             _eager2.begin("R3")
         try:
@@ -1776,7 +1777,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def _eager2_r3_ok(self, *, is_ragged: bool, early_staged: bool) -> bool:
-        """SGLANG_Q38_EAGER2_R3 applies: a target verify replay whose metadata prep runs eagerly from the view."""
+        """Region R3 applies: a target verify replay whose metadata prep runs eagerly from the view."""
         return (
             not is_ragged
             and not early_staged

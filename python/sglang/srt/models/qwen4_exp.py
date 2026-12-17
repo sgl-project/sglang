@@ -1,5 +1,6 @@
 """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
 
+import functools
 import math
 import re
 import os
@@ -45,6 +46,7 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
     is_sm103_tep,
+    is_sm107_tep,
     set_dp_buffer_len,
 )
 from sglang.srt.layers.hyperconnection import (
@@ -121,7 +123,6 @@ from sglang.srt.runtime_context import get_parallel, linear_attn_parallel_group
 from sglang.srt.utils import get_bool_env_var, is_hip, logger
 
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
-from sglang.kernels.ops import q38_engaged as _q38e
 from sglang.srt.models import qwen4_exp_ple_gather as _ple_gather
 from sglang.srt.models import qwen4_exp_ple_codec as _ple_codec
 
@@ -154,11 +155,10 @@ _K14_LOGGED: set = set()
 
 
 def _draftx1_mode() -> int:
-    """SGLANG_DRAFTX1_PRUNE (read per call, q38_ab key), with the prune on and attention TP > 1 (the o_proj output still
-    owes its TP sum): 1 = cut before o_proj (gate partials joined, the HCPF attention fold re-armed at the kept rows), so
-    everything after attention runs the rows-1 forms; 2 = HCPF in the extend's read, no prune; 0 = the cut after o_proj."""
-    v = os.environ.get("SGLANG_DRAFTX1_PRUNE", "0")
-    return 1 if v == "1" else (2 if v == "2" else 0)
+    """With the prune on and attention TP > 1 (the o_proj output still owes its TP sum): 1 (Rubin TEP) = cut before
+    o_proj (gate partials joined, the HCPF attention fold re-armed at the kept rows), so everything after attention
+    runs the rows-1 forms; 0 = the cut after o_proj."""
+    return 1 if is_sm107_tep() else 0
 
 
 _SPEC_GLUE = os.environ.get("SGLANG_Q38_SPEC_GLUE", "0").lower() in ("1", "true", "yes")
@@ -219,17 +219,10 @@ def _k46_ple_tail(full_hidden, gated_value, conv_output, valid, out, batch) -> b
         _K46_PLE_TAIL_LOGGED[0] = True
         logger.info("K46 PLE tail fused: first call live=%d total=%d valid=%s", live, total, valid is not None)
     return True
-# GLUE8 (q38_ab key): PLE work that does not read the hidden states moves off the decode critical chain onto the
-# PLE prefetch stream. 1 = the PLE batch layout, n-gram ids and gather run there; 2 = also the table all-reduce,
-# scale, key/value projections and the key norm (the layer then only joins). Same kernels and inputs (bitwise).
-_GLUE8_PLE_EARLY = int(os.environ.get("SGLANG_GLUE8_PLE_EARLY", "0") or 0)
-_GLUE8_LOGGED: set = set()
-
-
-def _glue8_say(tag, mode):
-    if (tag, mode) not in _GLUE8_LOGGED:
-        _GLUE8_LOGGED.add((tag, mode))
-        logger.info("GLUE8_PLE_EARLY engaged %s mode=%d", tag, mode)
+def _ple_early() -> bool:
+    """Rubin TEP: PLE work that does not read the hidden states (batch layout, n-gram ids, gather, table all-reduce,
+    scale, key/value projections, key norm) runs on the PLE prefetch stream off the decode critical chain (bitwise)."""
+    return is_sm107_tep()
 
 
 # Opt-in, read once: target-verify PLE layout in one launch at any batch.
@@ -238,15 +231,11 @@ _Q38_PLE_VERIFY_PREPARE_BATCHED = get_bool_env_var(
 )
 # Opt-in, read once: pass the attention output gate to the QSA pool-decode merge.
 _QSA_POOL_MERGE_GATE = get_bool_env_var("SGLANG_ENABLE_QSA_POOL_MERGE_GATE", "False")
-# QSA4 K14F (q38_ab key): MTP draft decode hands the output gate to the K14 merge (the backend says if it applied it).
+# QSA4 K14F: MTP draft decode hands the output gate to the K14 merge (the backend says if it applied it).
 _QSA4_K14F = get_bool_env_var("SGLANG_QSA4_K14F", "False")
-# QSA4 DEX (q38_ab key): the TEP draft extend hands the output gate to the pool path's merge.
-_QSA4_DEX = get_bool_env_var("SGLANG_QSA4_DEX", "False")
-# QSA4 DDX (q38_ab key): MTP draft decode hands the output gate to pool_decode_e4m3's merge (the backend says if it did).
-_QSA4_DDX = get_bool_env_var("SGLANG_QSA4_DDX", "False")
-# QSA5 DCAP (default off, q38_ab key; with DEX): the draft extend's MTP seed capture runs on the indexer stream after
-# the attention join (off the attention's critical path), joined back after o_proj.
-_QSA5_DCAP = get_bool_env_var("SGLANG_QSA5_DCAP", "False")
+# Rubin TEP (is_sm107_tep): the draft extend and the MTP draft decode hand the output gate to the pool path's merge
+# (the backend says if it applied it), and the draft extend's MTP seed capture runs on the indexer stream after the
+# attention join (off the attention's critical path), joined back after o_proj.
 
 
 def _mask_state_indices(
@@ -1733,20 +1722,19 @@ class Qwen4ExpPLELayer(nn.Module):
         if self._prefetch_state is not None:
             raise RuntimeError("PLE prefetch state was not consumed before reuse")
         if (
-            _GLUE8_PLE_EARLY
-            and batch is not None
+            batch is not None
             and not self.ple_embedding.gather_dp_tokens
             and torch.cuda.is_current_stream_capturing()
             and not is_in_breakable_cuda_graph()
             and torch.cuda.current_stream() != self._prefetch_stream
+            and _ple_early()
         ):
             stream = self._prefetch_stream
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
                 self.start_prefetch(batch, forward_batch)
-                if _GLUE8_PLE_EARLY >= 2 and self._prefetch_state is not None:
+                if self._prefetch_state is not None:
                     self._glue8_early_projections(forward_batch, batch)
-            _glue8_say("prefetch", _GLUE8_PLE_EARLY)
             return
         if batch is None:
             if not self.ple_embedding.gather_dp_tokens:
@@ -1794,7 +1782,6 @@ class Qwen4ExpPLELayer(nn.Module):
         key = key.reshape(key.shape[0], self.hc_count, self.hidden_size)
         key_normed = self._apply_ple_norm(self.norm_key, key)
         self._prefetch_state = ("glue8", key_normed, value, token_count)
-        _glue8_say("projections", 2)
 
     def _consume_prefetched_embeddings(
         self, forward_batch: ForwardBatch
@@ -1831,10 +1818,10 @@ class Qwen4ExpPLELayer(nn.Module):
         if early and state[1].shape[0] != token_count:
             raise RuntimeError(f"GLUE8 PLE early rows {state[1].shape[0]} != {token_count}")
         if (
-            _GLUE8_PLE_EARLY
-            and not early
+            not early
             and self._prefetch_stream is not None
             and torch.cuda.is_current_stream_capturing()
+            and _ple_early()
         ):
             # GLUE8: the batch layout may come from the prefetch stream.
             torch.cuda.current_stream().wait_stream(self._prefetch_stream)
@@ -1973,8 +1960,9 @@ class _MixStreams:
         self.normalized_input = normalized_input
 
     def __call__(self, hidden_states):
-        if _HCPF is not None and self.normalized_input is not None:
-            folded = _HCPF.mix(self.normalized_input, self.hyper_connection_mixer, None)
+        hcpf = _hcpf()
+        if hcpf is not None and self.normalized_input is not None:
+            folded = hcpf.mix(self.normalized_input, self.hyper_connection_mixer, None)
             if folded is not None:  # DRAFTS1: the last write-back was folded; the terminal read is down' / up'
                 return folded[0]
         return self.hyper_connection_mixer.mix(
@@ -1992,9 +1980,16 @@ _RS_INJECT = os.environ.get("SGLANG_Q38_DP_RS_INJECT", "0") == "1"  # arm C (nee
 _HC_FOLD = None
 if os.environ.get("SGLANG_Q38_HC_OUT_PROJ_FOLD", "0") == "1":  # L49: GDN out_proj + MoE-side HC site in 3 launches (TRT DP_OUT_PROJ_INJECT)
     from sglang.srt.layers.q38_dp import hc_fold as _HC_FOLD
-_HCPF = None
-if os.environ.get("SGLANG_Q38_HC_PFOLD", "0") == "1":  # LLHC2 form c: TEP4 decode HC write-back in the AR epilogues
-    from sglang.srt.layers import q38_hcpf as _HCPF
+
+
+@functools.lru_cache(maxsize=1)
+def _hcpf():
+    """Rubin TEP4 decode: the HC write-back folded into the all-reduce epilogues (layers/q38_hcpf.py), else None."""
+    if not is_sm107_tep():
+        return None
+    from sglang.srt.layers import q38_hcpf
+
+    return q38_hcpf
 
 
 def _hcpf_join(hc, part, rows):
@@ -2006,17 +2001,16 @@ def _hcpf_join(hc, part, rows):
         part.record_stream(current)
 
 
-def _hcpf_key(key) -> bool:
-    """DRAFTS1 keys, read per call (q38_ab): SGLANG_Q38_DRAFT_HCPF (the MTP layer's attention / FFN write-backs, the
-    latter into the terminal mix), SGLANG_Q38_DRAFT_HCPF_A (its first read as yw_ss + down' / up'),
-    SGLANG_Q38_HCPF_VHEAD (the target's last FFN write-back into the terminal mix)."""
-    return os.environ.get(key, "0") == "1"
 # L42 (SGLANG_Q38_HC_QSA_FOLD=1): the L49 fold also at the attention o_proj (no-gate GEMM + HC inject; target layers only).
 _L42_QSA_FOLD = _HC_FOLD is not None and os.environ.get("SGLANG_Q38_HC_QSA_FOLD", "0") == "1"
 _l42_qsa_seen = set()
 _L42_RSD = _RS_INJECT and os.environ.get("SGLANG_Q38_DP_RS_FINALIZE", "0") == "1"  # arm D: MoE finalize folded into the fused RS
-# TEP decode MoE (fused finalize + shared gate + TP4 push all-reduce) row cap; the kernel takes up to 512.
-_TEP_DECODE_MOE_MAX_ROWS = int(os.environ.get("SGLANG_Q38_TEP_WIDE_ROWS", "16"))
+
+
+def _tep_decode_moe_max_rows() -> int:
+    """TEP decode MoE (fused finalize + shared gate + TP4 push all-reduce) row cap; the kernel takes up to 512."""
+    return 48 if is_sm107_tep() else 16
+
 _L47_PACK = _L42_RSD and os.environ.get("SGLANG_Q38_DP_PACKED_GATHER", "0") == "1"  # L47: TRT packed gather (+ OWNK) on D2
 if _L47_PACK:
     from sglang.srt.layers.q38_dp import packed_moe as _packed_moe
@@ -2277,16 +2271,14 @@ class Qwen4ExpLayerExtensionMixin:
         # DRAFTS1: not in a pruned draft extend (K14 cuts rows between this read and its write-back), unless DRAFTX1
         # moves the cut before o_proj and re-arms the fold there (1) or turns the prune off (2)
         dx1 = getattr(self, "_q38_dx1", 0)
-        hcpf = _HCPF if prepared and (not nextn or (_hcpf_key("SGLANG_Q38_DRAFT_HCPF")
-                                                    and (dx1 or not getattr(self, "_q38_dext", False)))) else None
+        hcpf = _hcpf() if prepared and (not nextn or dx1 or not getattr(self, "_q38_dext", False)) else None
         folded = (hcpf.mix(self._hc_norms.attn_input, self.attn_hyper_connection, self.mlp_hyper_connection)
                   if hcpf is not None else None)
         if folded is not None:  # LLHC2: the previous write-back was folded; this read is down' / up'
             out = folded[0], (residual, self._hc_norms.attn_input, folded[1])
         else:
             entry = (hcpf.entry(residual, self.attn_hyper_connection, self.mlp_hyper_connection)
-                     if hcpf is not None and nextn and self._hc_norms.attn_input is None
-                     and _hcpf_key("SGLANG_Q38_DRAFT_HCPF_A") else None)
+                     if hcpf is not None and nextn and self._hc_norms.attn_input is None else None)
             if entry is not None:  # DRAFTS1 site A: yw_ss + down' / up', no grouped norm or side-stream gate
                 out = entry[0], (residual, entry[1], entry[2])
             else:
@@ -2322,8 +2314,8 @@ class Qwen4ExpLayerExtensionMixin:
     def _attn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
             return self.attn_hyper_connection.combine(hidden_states, residuals)
-        if _HCPF is not None:
-            fold = _HCPF.combine(hidden_states)
+        if _hcpf() is not None:
+            fold = _hcpf().combine(hidden_states)
             if fold is not None:  # LLHC2: the TP sum already wrote combined and y_w
                 self._hc_norms.ffn_partials = None
                 hidden_states, self._hc_norms.ffn_input = fold
@@ -2414,13 +2406,12 @@ class Qwen4ExpLayerExtensionMixin:
     def _ffn_mix(self, residual):
         prepared = self._hc_norms is not None
         nextn = getattr(self, "_q38_mtp_is_nextn", False)
-        hcpf = _HCPF if prepared and (not nextn or _hcpf_key("SGLANG_Q38_DRAFT_HCPF")) else None
+        hcpf = _hcpf() if prepared else None
         if hcpf is None:
             return self._ffn_mix_served(residual, prepared)
         nxt = self._hc_norms.next_mix if self._decode_moe_comm is not None else None
-        if nxt is not None and self._hc_norms.next_inject_weight is None and not (
-                "block_inject_weight" not in nxt._modules  # DRAFTS1: the terminal mix
-                and _hcpf_key("SGLANG_Q38_DRAFT_HCPF" if nextn else "SGLANG_Q38_HCPF_VHEAD")):
+        if nxt is not None and self._hc_norms.next_inject_weight is None and (
+                "block_inject_weight" in nxt._modules):  # a terminal mix (no block_inject_weight) still folds
             nxt = None
         folded = hcpf.mix(self._hc_norms.ffn_input, self.mlp_hyper_connection, nxt)
         if folded is not None:  # LLHC2: the attention write-back was folded; this read is down' / up'
@@ -2449,8 +2440,8 @@ class Qwen4ExpLayerExtensionMixin:
         )
 
     def _ffn_combine(self, hidden_states, residuals):
-        if _HCPF is not None and self._hc_norms is not None:
-            fold = _HCPF.combine(hidden_states)
+        if _hcpf() is not None and self._hc_norms is not None:
+            fold = _hcpf().combine(hidden_states)
             if fold is not None:  # LLHC2: the decode MoE all-reduce already wrote combined and y_w
                 hidden_states, self._hc_norms.output = fold
                 self._hc_norms.output_partials = None
@@ -2571,11 +2562,9 @@ class Qwen4ExpLayerExtensionMixin:
         l47 = _packed_moe.take() if _L47_PACK else None
         if (
             self._decode_moe_comm is not None
-            # AR1 D6: a draft layer takes the fused route only while its key is on (q38_ab may toggle it per arm).
-            and (not self.mlp._q38_d6 or os.environ.get("SGLANG_Q38_DRAFT_FP8_DEFER", "0") == "1")
             and (
                 hidden_states.shape[0] == 1
-                or (is_sm103_tep() and 1 <= hidden_states.shape[0] <= _TEP_DECODE_MOE_MAX_ROWS)
+                or (is_sm103_tep() and 1 <= hidden_states.shape[0] <= _tep_decode_moe_max_rows())
             )
             and hidden_states.dtype == torch.bfloat16
             and not get_attn_tp_context().input_scattered
@@ -2798,9 +2787,8 @@ class Qwen4ExpAttentionDecoderLayer(
         )
         if should_capture is not None and should_capture(forward_batch):
             if (
-                _QSA5_DCAP
-                and _QSA4_DEX
-                and forward_batch.forward_mode.is_draft_extend_v2()
+                forward_batch.forward_mode.is_draft_extend_v2()
+                and is_sm107_tep()
                 and self.alt_stream is not None
                 and get_is_capture_mode()
                 and torch.cuda.current_stream().cuda_stream == self.alt_stream.cuda_stream
@@ -3121,11 +3109,10 @@ class Qwen4ExpAttentionDecoderLayer(
             if kv_fold is not None:
                 attention_kwargs["q38_kv_prestored"] = True
         qkf = None
-        qkf_mode = os.environ.get("SGLANG_QSA12_QKF", "0")
         if (kv_fold is not None and not _Q38_QSA_KV_PRESTORE
-                and (qkf_mode == "all" or (qkf_mode == "1" and forward_batch.forward_mode.is_decode()))):
-            # QSA12 QKF: the attention's split-K does the q/k norm-rope and the new-K/V store (no separate launch).
-            # "1" = MTP draft decode only (rows 1; verify / draft extend at rows 4 are slower folded, CLOSED.md).
+                and forward_batch.forward_mode.is_decode() and is_sm107_tep()):
+            # Rubin TEP MTP draft decode: the attention's split-K does the q/k norm-rope and the new-K/V store (no
+            # separate launch); verify / draft extend at rows 4 are slower folded.
             q, k, v, gate, qkf = self._qsa12_prepare(positions, hidden_states, kv_fold)
             if qkf is not None:
                 attention_kwargs["q38_qkf"] = qkf
@@ -3265,17 +3252,17 @@ class Qwen4ExpAttentionDecoderLayer(
               and forward_batch.forward_mode.is_target_verify()):
             # Only the pool-decode merge consumes it (and says so); others leave it to us.
             attention_kwargs["q38_output_gate"] = gate
-        elif ((_QSA4_K14F or _QSA4_DDX) and gate is not None and self.is_qsa
+        elif ((_QSA4_K14F or is_sm107_tep()) and gate is not None and self.is_qsa
               and q.is_cuda and q.dtype == torch.bfloat16
               and forward_batch.forward_mode.is_decode()):
             attention_kwargs["q38_output_gate"] = gate
-        elif (_QSA4_DEX and gate is not None and self.is_qsa
+        elif (gate is not None and self.is_qsa
               and q.is_cuda and q.dtype == torch.bfloat16
-              and forward_batch.forward_mode.is_draft_extend_v2()):
+              and forward_batch.forward_mode.is_draft_extend_v2() and is_sm107_tep()):
             attention_kwargs["q38_output_gate"] = gate
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if qkf is not None and not qkf.used:
-            raise RuntimeError("SGLANG_QSA12_QKF: the attention path neither folded nor materialized q/k")
+            raise RuntimeError("QSA q/k fold: the attention path neither folded nor materialized q/k")
         gate_applied = False
         if isinstance(attn_output, tuple):
             attn_output, gate_applied = attn_output
@@ -3324,9 +3311,6 @@ class Qwen4ExpAttentionDecoderLayer(
             )
             if _K14_EXTEND_PRUNE and self._q38_mtp_is_nextn and not self._q38_dx1:
                 hidden_states = self._k14_keep_selected_rows(hidden_states, forward_batch)
-            elif self._q38_dx1 == 2:
-                _q38e.log_captured("DRAFTX1_PRUNE", ("mode2", hidden_states.shape[0]), "sites mode2=1 (rows=%d)",
-                                   hidden_states.shape[0])
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         return self._run_ffn_stage(hidden_states, forward_batch)
@@ -3349,9 +3333,6 @@ class Qwen4ExpAttentionDecoderLayer(
                 if key not in _K14_LOGGED:
                     _K14_LOGGED.add(key)
                     logger.info("L67_DRAFT_LAST_REFUSED rows=%d reason=%s", rows, refusal)
-                if dx1:
-                    _q38e.log_captured("DRAFTX1_PRUNE", ("refused", refusal, rows), "sites refused:%s=1 (rows=%d)",
-                                       refusal, rows)
                 if selected:
                     raise RuntimeError("K14: select_index-row attention without the matching stream gather")
                 return hidden_states
@@ -3401,11 +3382,8 @@ class Qwen4ExpAttentionDecoderLayer(
                 state.gate_partials = state.gate_partials.index_select(0, select)
         forward_batch._k14_pruned = True
         if dx1:  # the cut sits before o_proj: the armed attention fold follows the rows (TP sum at the kept rows)
-            armed = _HCPF is not None and _HCPF.follow_rows(
-                "attn", rows, stream.residual, state.gate_partials, self.mlp_hyper_connection)
-            # M13 q38_engaged (ENG1 form): one line per rank and (HCPF state, rows), at the first captured call
-            _q38e.log_captured("DRAFTX1_PRUNE", ("cut", armed, rows), "sites cut=1 %s=1 (rows=%d kept=%d)",
-                               "hcpf_rearmed" if armed else "hcpf_served", rows, select.numel())
+            if _hcpf() is not None:
+                _hcpf().follow_rows("attn", rows, stream.residual, state.gate_partials, self.mlp_hyper_connection)
         dp_note = ""
         if _L67_DRAFT_LAST and getattr(forward_batch, "global_dp_buffer_len", None):
             dp_note = self._l67_shrink_dp_gather(forward_batch, select.numel())
@@ -3453,7 +3431,8 @@ class Qwen4ExpAttentionDecoderLayer(
                 and _hcmod._HC_INJECT_NORM_MIN_ROWS <= rows <= getattr(hc, "_splitk_mix_wide_max_rows", 0)
             ):
                 return "gate_not_l1b"
-        if dx1 and _HCPF is not None and _HCPF.wants("attn", rows) and not _HCPF.can_follow(
+        hcpf = _hcpf() if dx1 else None
+        if hcpf is not None and hcpf.wants("attn", rows) and not hcpf.can_follow(
                 select.numel(), self.mlp_hyper_connection):
             return "hcpf_kept_rows"
         if self._hc_norms is None:
@@ -3518,6 +3497,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         is_nextn: bool = False,
     ) -> None:
         super().__init__(config, quant_config, prefix, is_nextn)
+        _hcpf()  # load the HC write-back fold before the first all-reduce sees it (Rubin TEP)
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.has_ple = any(
@@ -3590,10 +3570,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 holder=ple_batch,
             )
         elif self.has_ple:
-            side = _glue8_side_stream(self) if _GLUE8_PLE_EARLY else None
+            side = _glue8_side_stream(self) if _ple_early() else None
             if side is not None:
                 side.wait_stream(torch.cuda.current_stream())  # fork before switching (the side joins the capture)
-                _glue8_say("layout", _GLUE8_PLE_EARLY)
             with (torch.cuda.stream(side) if side is not None else nullcontext()):
                 ple_batch = _prepare_ple_batch(
                     input_ids=input_ids,

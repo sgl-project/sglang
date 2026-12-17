@@ -3380,9 +3380,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ):
             from sglang.kernels.ops.attention.q38_mkgdn import core
 
-            if _g4.admits(seq_len):
-                _g4.log_engaged("core", seq_len, f" grid={seq_len // 4 * HV} fused_norm=1")
-
             normalized = torch.empty_like(out) if norm_weight is not None else None
             result = core(
                 packed_qkv, a, b, layer.A_log, layer.dt_bias,

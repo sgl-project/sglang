@@ -10,7 +10,7 @@ to rank 0 through DSMEM; rank 0 reduces, casts, and stores once. The public
 ``A[M, K] @ B[K, N]`` problem is swapped internally, so tile dimensions below
 use kernel coordinates: kernel-M carries public N and kernel-N carries public M.
 
-LLHC2 copy (base: LLGF1 overlay f8k1-393f8222 = V6f + SGLANG_Q38_HC_REAL_SMEM) with the HC producer-epilogue fold
+LLHC2 copy (base: the dense split-K epilogue GEMM) with the HC producer-epilogue fold
 ("form c"), off unless ``fold`` is set:
   fold="down" (silu, split-K by branch): the activation is y_w = bf16(c * (1 + w)); the epilogue warps read the
     producer's per-(row, branch) sum-of-squares partials ss [rows, npp, 4], form rstd = rsqrt(sum / 2560 + eps), and
@@ -19,11 +19,11 @@ LLHC2 copy (base: LLGF1 overlay f8k1-393f8222 = V6f + SGLANG_Q38_HC_REAL_SMEM) w
     branch) rstd [rows, 4].
   fold="up" (gate): x = y_w and xv = fp32(y_w) * rstd[m, g].
 
-HCK2 options (off by default; read per call, compile-cache key; all bitwise):
-  SGLANG_Q38_HC_RS=1 (fold down): rank-0 DSMEM gather of the live rows only (rows bucket fold_rows).
-  SGLANG_Q38_HC_RS=2 (fold down): reduce-scatter; live thread t sends its 4 values to rank t // (16 * rows / split_k),
+Options (compile-cache key; all bitwise; the served values are fixed in _get_compiled_splitk_kernel):
+  rs=1 (fold down): rank-0 DSMEM gather of the live rows only (rows bucket fold_rows).
+  rs=2 (fold down): reduce-scatter; live thread t sends its 4 values to rank t // (16 * rows / split_k),
     each rank sums its slice over source ranks 0..split_k-1 in order (the served order), applies silu, stores it.
-  SGLANG_Q38_HC_SGF=1 (fold down silu, gate sigmoid): sigmoid = rcp(exp(-v) + 1) with rcp.rn's fast path
+  sgf=1 (fold down silu, gate sigmoid): sigmoid = rcp(exp(-v) + 1) with rcp.rn's fast path
     written out branch-free (rcp.approx + one FMA Newton step), so the per-thread sigmoids interleave instead of
     running one branchy rcp.rn / div.rn at a time; any d = exp(-v) + 1 outside [1, 2^126) sends the thread through
     the served expression. Exhaustively equal to rcp.rn on [1, 2^126) (hck2/bench/sgx.py).
@@ -33,8 +33,6 @@ HCK2 options (off by default; read per call, compile-cache key; all bitwise):
 from __future__ import annotations
 
 import dataclasses
-import logging
-import os
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -536,7 +534,7 @@ _GATE_TILE_ALIGN_BYTES = 16
 class SplitKDenseGemmKernel:
     """Standalone BF16/FP16 GEMM with a cluster-local split-K reduction."""
 
-    # LLGF1 SGLANG_Q38_HC_REAL_SMEM: _get_compiled_splitk_kernel may lower it; the default is the whole SM (stock).
+    # real_smem: _get_compiled_splitk_kernel may lower it; the default is the whole SM (stock).
     launch_smem = utils.get_smem_capacity_in_bytes("sm_100")
 
     def __init__(
@@ -1448,7 +1446,7 @@ class SplitKDenseGemmKernel:
                 )
                 rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
-        # HCK1 SGLANG_Q38_HC_UPF: the gate epilogue's mX (and fold rstd) loads issue right after the grid wait,
+        # upf: the gate epilogue's mX (and fold rstd) loads issue right after the grid wait,
         # overlapping the activation TMA and the MMA, instead of after the MMA + TMEM load + smem staging (same bits).
         pf_vals = []
         if cutlass.const_expr(self.upf and self.epilogue_mode == "gate" and (self.ko & 8)):
@@ -2021,7 +2019,6 @@ class SplitKDenseGemmKernel:
 
 import torch as _torch
 
-from sglang.kernels.ops.q38_engaged import log_captured
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
 
@@ -2271,8 +2268,6 @@ def _to_cute_swap(a, b, out, bias):
 
 # Tactic hashes all compile-time tile, split, and stage fields.
 _SPLITK_COMPILE_CACHE: dict = {}
-_GSH_LOGGED = []  # HCX2 GSH: non-empty once the ENGAGED line is logged
-_DX_LOGGED = []  # HCX3 DX: non-empty once the ENGAGED line is logged
 
 
 def _get_compiled_splitk_kernel(
@@ -2293,48 +2288,25 @@ def _get_compiled_splitk_kernel(
     bld_ok: bool = False,
     fold_kreal: int = 0,
 ):
-    # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
-    # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
-    real_smem = os.environ.get("SGLANG_Q38_HC_REAL_SMEM", "0") == "1"
-    # HCK1: gate-epilogue operand prefetch, read per call (q38_ab key SGLANG_Q38_HC_UPF); same bits.
-    upf = os.environ.get("SGLANG_Q38_HC_UPF", "0") == "1"
-    # HCK2: down' reduce-scatter / live-row gather and the interleaved exact sigmoid, read per call; same bits.
-    rs = int(os.environ.get("SGLANG_Q38_HC_RS", "0")) if fold == "down" else 0
-    sgf = int(os.environ.get("SGLANG_Q38_HC_SGF", "0")) if (fold == "down" or epilogue_mode == "gate") else 0
+    # Served options, all bitwise: whole-SM smem launch (real_smem off), gate-epilogue operand prefetch (upf),
+    # down' live-row gather (rs 1) and the interleaved exact sigmoid (sgf); no rig knockouts (ko), plain-load B
+    # stages (bld) or partial-tile K padding (padk).
+    real_smem = False
+    upf = True
+    rs = 1 if fold == "down" else 0
+    sgf = 1 if (fold == "down" or epilogue_mode == "gate") else 0
     stamp = STAMP_BASE if fold in ("down", "up") else 0
-    # HCX1 rig knockouts, read per call (down: SGLANG_HCX1_KOD, up: SGLANG_HCX1_KOU); 0 = served code.
-    ko = int(os.environ.get("SGLANG_HCX1_KOD" if fold == "down" else "SGLANG_HCX1_KOU", "0")) if fold in ("down", "up") else 0
-    # HCX1 BLD (bitwise): B stages written by warp 1 from plain loads instead of the TMA; read per call (q38_ab key).
-    # The wrapper sets bld_ok for the shapes it covers (t / y_w row-major, <= 8 rows, K = 3 / 16 x 5 k-tiles).
-    bld = int(os.environ.get("SGLANG_HCX1_BLD", "0")) if bld_ok and tactic.mma_n == 8 and (
-        (fold == "up" and tactic.split_k == 1 and tactic.ab_stages >= 3)
-        or (fold == "down" and tactic.split_k == 16 and tactic.ab_stages >= 5)) else 0
-    # HCX1 PADK: the up wrapper passes fold_kreal (the real K, pad columns zero) when only the last k-tile is padded.
-    padk = (fold_kreal % _CTA_K) // 16 if (fold == "up" and fold_kreal and fold_kreal % 16 == 0
-                                           and os.environ.get("SGLANG_HCX1_PADK", "0") != "0") else 0
-    # HCX1 TS: up' weights to TMEM before the grid wait, A-from-TMEM MMAs (read per call; fold up M128 N8 only).
-    ts = int(os.environ.get("SGLANG_HCX1_TS", "0")) if (fold == "up" and tactic.mma_m == 128 and tactic.mma_n == 8
-                                                         and tactic.split_k == 1 and tactic.ab_stages >= 3) else 0
-    # HCX2 GSH: up' gate by warp shuffles (SGLANG_HCX2_GSH=1, read per call; fold up gate M128 N8 group 4 with UPF)
+    ko = bld = padk = 0
+    # up' weights to TMEM before the grid wait, A-from-TMEM MMAs (fold up M128 N8 only).
+    ts = int(fold == "up" and tactic.mma_m == 128 and tactic.mma_n == 8
+             and tactic.split_k == 1 and tactic.ab_stages >= 3)
+    # up' gate by warp shuffles (fold up gate M128 N8 group 4 with upf).
     gsh = int(fold == "up" and epilogue_mode == "gate" and epilogue_group == 4 and tactic.mma_m == 128
-              and tactic.mma_n == 8 and bool(upf) and os.environ.get("SGLANG_HCX2_GSH", "0") == "1")
-    if gsh and log_rows and not _GSH_LOGGED:
-        _GSH_LOGGED.append(1)  # once per process (rank), at the first launch or capture that selects GSH
-        logging.getLogger(__name__).info(
-            "SGLANG_HCX2_GSH ENGAGED rank=%d rows=%d tactic=%d,%d,%d,%d ts=%d", _torch.distributed.get_rank()
-            if _torch.distributed.is_initialized() else 0, log_rows, tactic.mma_m, tactic.mma_n, tactic.split_k,
-            tactic.ab_stages, ts)
-    # HCX3 DX (fold down 64 x 8 split_k 16 with RS 1; read per call, q38_ab key): bits 1 direct send, 2 hand-built SS
-    # MMA loop, 4 A on its own barriers. Default 0 = served code.
-    dx = int(os.environ.get("SGLANG_HCX3_DX", "0")) if (
+              and tactic.mma_n == 8 and upf)
+    # fold down 64 x 8 split_k 16 with rs 1: the served dx form (bits 1, 8 and 16; bit 1 = direct send).
+    dx = 25 if (
         fold == "down" and tactic.mma_m == 64 and tactic.mma_n == 8 and tactic.split_k == 16 and rs == 1
-        and not ts and not bld and not padk) else 0
-    if dx and log_rows and not _DX_LOGGED:
-        _DX_LOGGED.append(1)  # once per process (rank), at the first launch or capture that selects DX
-        logging.getLogger(__name__).info(
-            "SGLANG_HCX3_DX ENGAGED rank=%d dx=%d rows=%d tactic=%d,%d,%d,%d", _torch.distributed.get_rank()
-            if _torch.distributed.is_initialized() else 0, dx, log_rows, tactic.mma_m, tactic.mma_n, tactic.split_k,
-            tactic.ab_stages)
+        and not ts) else 0
     key = (
         dx,
         gsh,
@@ -2361,10 +2333,6 @@ def _get_compiled_splitk_kernel(
         fold_rows,
         *leading_dims,
     )
-    if real_smem:
-        log_captured("SGLANG_Q38_HC_REAL_SMEM", key, "fold=%s epi=%s dims=%d/%d/%d", fold, epilogue_mode, *leading_dims)
-    if padk:
-        log_captured("SGLANG_HCX1_PADK", key, "padk=%d kreal=%d dims=%d/%d/%d", padk, fold_kreal, *leading_dims)
     cached = _SPLITK_COMPILE_CACHE.get(key)
     if cached is not None:
         return cached

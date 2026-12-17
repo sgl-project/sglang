@@ -10,7 +10,7 @@ to rank 0 through DSMEM; rank 0 reduces, casts, and stores once. The public
 ``A[M, K] @ B[K, N]`` problem is swapped internally, so tile dimensions below
 use kernel coordinates: kernel-M carries public N and kernel-N carries public M.
 
-LLHC2 copy (base: LLGF1 overlay f8k1-393f8222 = V6f + SGLANG_Q38_HC_REAL_SMEM) with the HC producer-epilogue fold
+LLHC2 copy (base: the dense split-K epilogue GEMM) with the HC producer-epilogue fold
 ("form c"), off unless ``fold`` is set:
   fold="down" (silu, split-K by branch): the activation is y_w = bf16(c * (1 + w)); the epilogue warps read the
     producer's per-(row, branch) sum-of-squares partials ss [rows, npp, 4], form rstd = rsqrt(sum / 2560 + eps), and
@@ -19,11 +19,11 @@ LLHC2 copy (base: LLGF1 overlay f8k1-393f8222 = V6f + SGLANG_Q38_HC_REAL_SMEM) w
     branch) rstd [rows, 4].
   fold="up" (gate): x = y_w and xv = fp32(y_w) * rstd[m, g].
 
-HCK2 options (off by default; read per call, compile-cache key; all bitwise):
-  SGLANG_Q38_HC_RS=1 (fold down): rank-0 DSMEM gather of the live rows only (rows bucket fold_rows).
-  SGLANG_Q38_HC_RS=2 (fold down): reduce-scatter; live thread t sends its 4 values to rank t // (16 * rows / split_k),
+Options (compile-cache key; all bitwise):
+  rs=1 (fold down): rank-0 DSMEM gather of the live rows only (rows bucket fold_rows).
+  rs=2 (fold down): reduce-scatter; live thread t sends its 4 values to rank t // (16 * rows / split_k),
     each rank sums its slice over source ranks 0..split_k-1 in order (the served order), applies silu, stores it.
-  SGLANG_Q38_HC_SGF=1 (fold down silu, gate sigmoid): sigmoid = rcp(exp(-v) + 1) with rcp.rn's fast path
+  sgf=1 (fold down silu, gate sigmoid): sigmoid = rcp(exp(-v) + 1) with rcp.rn's fast path
     written out branch-free (rcp.approx + one FMA Newton step), so the per-thread sigmoids interleave instead of
     running one branchy rcp.rn / div.rn at a time; any d = exp(-v) + 1 outside [1, 2^126) sends the thread through
     the served expression. Exhaustively equal to rcp.rn on [1, 2^126) (hck2/bench/sgx.py).
@@ -38,7 +38,6 @@ HCK3 ARD v2 (ver=2, the default; SplitKArd2Kernel): every warp of the CTA produc
 from __future__ import annotations
 
 import dataclasses
-import os
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -543,7 +542,7 @@ _GATE_TILE_ALIGN_BYTES = 16
 class SplitKDenseGemmKernel:
     """Standalone BF16/FP16 GEMM with a cluster-local split-K reduction."""
 
-    # LLGF1 SGLANG_Q38_HC_REAL_SMEM: _get_compiled_splitk_kernel may lower it; the default is the whole SM (stock).
+    # real_smem: _get_compiled_splitk_kernel may lower it; the default is the whole SM (stock).
     launch_smem = utils.get_smem_capacity_in_bytes("sm_100")
 
     def __init__(
@@ -1253,7 +1252,7 @@ class SplitKDenseGemmKernel:
                 )
                 rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
-        # HCK1 SGLANG_Q38_HC_UPF: the gate epilogue's mX (and fold rstd) loads issue right after the grid wait,
+        # upf: the gate epilogue's mX (and fold rstd) loads issue right after the grid wait,
         # overlapping the activation TMA and the MMA, instead of after the MMA + TMEM load + smem staging (same bits).
         pf_vals = []
         if cutlass.const_expr(self.upf and self.epilogue_mode == "gate"):
@@ -1573,7 +1572,6 @@ class SplitKDenseGemmKernel:
 
 import torch as _torch
 
-from sglang.kernels.ops.q38_engaged import log_captured
 
 _SUPPORTED_TORCH_DTYPES = (_torch.bfloat16, _torch.float16)
 
@@ -1840,14 +1838,12 @@ def _get_compiled_splitk_kernel(
     fold_slots: int = 16,
     fold_rows: int = 8,
 ):
-    # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
-    # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
-    real_smem = os.environ.get("SGLANG_Q38_HC_REAL_SMEM", "0") == "1"
-    # HCK1: gate-epilogue operand prefetch, read per call (q38_ab key SGLANG_Q38_HC_UPF); same bits.
-    upf = os.environ.get("SGLANG_Q38_HC_UPF", "0") == "1"
-    # HCK2: down' reduce-scatter / live-row gather and the interleaved exact sigmoid, read per call; same bits.
-    rs = int(os.environ.get("SGLANG_Q38_HC_RS", "0")) if fold == "down" else 0
-    sgf = int(os.environ.get("SGLANG_Q38_HC_SGF", "0")) if (fold == "down" or epilogue_mode == "gate") else 0
+    # Served options, all bitwise: whole-SM smem launch, gate-epilogue operand prefetch (upf), down' live-row
+    # gather (rs 1) and the interleaved exact sigmoid (sgf).
+    real_smem = False
+    upf = True
+    rs = 1 if fold == "down" else 0
+    sgf = 1 if (fold == "down" or epilogue_mode == "gate") else 0
     stamp = STAMP_BASE if fold in ("down", "up") else 0
     key = (
         real_smem,
@@ -1869,8 +1865,6 @@ def _get_compiled_splitk_kernel(
         fold_rows,
         *leading_dims,
     )
-    if real_smem:
-        log_captured("SGLANG_Q38_HC_REAL_SMEM", key, "fold=%s epi=%s dims=%d/%d/%d", fold, epilogue_mode, *leading_dims)
     cached = _SPLITK_COMPILE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -3366,8 +3360,8 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
     [rows, 4 * 2560], pprev = the gate partials [rows, npin * 4] the write-back closes, normw = the next read's
     hc_norm) + run_splitk_dense_silu_fold. Writes y [rows, 2560], comb and yw [rows, 4 * 2560], rstd [rows, 4],
     part [rows, 16 * 4] and out; all bitwise the _TpSumFold -> down' chain. Rows 1..8.
-    ver (default env SGLANG_Q38_ARD_V, 2): 1 = HCK2 v1 (4 producer warps, rows buckets 1/2/4/8), 2 = HCK3 v2 (every
-    warp produces, sized by the exact rows); warps (v2; default env SGLANG_Q38_ARD_W, 0 = ard2_warps(rows))."""
+    ver (default 2): 1 = HCK2 v1 (4 producer warps, rows buckets 1/2/4/8), 2 = HCK3 v2 (every
+    warp produces, sized by the exact rows); warps (v2; default 0 = ard2_warps(rows))."""
     rows = x.shape[0]
     m, n, k = _validate_runtime_tensors(yw, b, None, out)
     validate_tactic(tactic, m, n, k)
@@ -3379,25 +3373,19 @@ def run_splitk_dense_silu_ard(x, slot_buf, res, pprev, normw, b, out, tactic: Sp
     assert comb.shape == yw.shape == (rows, k) and y.shape == (rows, _FOLD_HIDDEN) and cnt.numel() == 16
     assert rstd.shape == (rows, 4) and part.shape == (rows, 4 * slots) and inject.shape == (4, k)
     cute_tensors = _to_cute_swap(yw, b, out, None)
-    rs = int(os.environ.get("SGLANG_Q38_HC_RS", "0"))
-    sgf = int(os.environ.get("SGLANG_Q38_HC_SGF", "0"))
-    ver = int(os.environ.get("SGLANG_Q38_ARD_V", "2")) if ver is None else int(ver)
+    rs, sgf = 1, 1
+    ver = 2 if ver is None else int(ver)
     fr = next(r for r in (1, 2, 4, 8) if r >= rows)
-    # HCK5/HCK6 v2 variants, read per call (q38_ab keys): LEAF, TSW, GE (1; 2 = smem y_w + bulk inj), PW (bitwise),
-    # ACC (Q2)
+    # v2 variants (LEAF, TSW, GE, ACC, PW); served: GE 2 = smem y_w + bulk inject, ACC 1
     v2x = (0, 0, 0, 1, 0)
     if ver == 1:
         nw, pr = 8, fr
     else:
-        nw = int(os.environ.get("SGLANG_Q38_ARD_W", "0")) if warps is None else int(warps)
+        nw = 0 if warps is None else int(warps)
         nw, pr = nw or ard2_warps(rows), rows
-        v2x = (int(os.environ.get("SGLANG_HCK5_LEAF", "0")), int(os.environ.get("SGLANG_HCK6_TSW", "0")),
-               int(os.environ.get("SGLANG_HCK6_GE", "0")), int(os.environ.get("SGLANG_HCK5_ACC", "1") or 1),
-               int(os.environ.get("SGLANG_HCK6_PW", "0")))
+        v2x = (0, 0, 2, 1, 0)
     key = (ver, nw, pr, rs, sgf, int(rank), npin, fr, x.dtype, tactic, float(scale), float(eps), cute_tensors[4],
            HK_RING if ver != 1 else 0, v2x)
-    if v2x != (0, 0, 0, 1, 0):
-        log_captured("SGLANG_HCK6_ARD2", key, "v2x=%d/%d/%d/%d/%d rows=%d warps=%d", *v2x, rows, nw)
     compiled = _ARD_COMPILE_CACHE.get(key)
     if compiled is None:
         kw = dict(rank=int(rank), npin=npin, tactic=tactic, use_pdl=True, has_bias=False, epilogue_mode="silu",

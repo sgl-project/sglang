@@ -1,8 +1,8 @@
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.pdl_small import EARLY as _PDL_EARLY
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
+from sglang.kernels.ops.pdl_small import early as _pdl_early
 from sglang.srt.layers.attention.qsa.mtp_lookup import DeferredMtpSparseIndices
 
 
@@ -252,5 +252,5 @@ def fused_kv_prepare(
         num_warps=4,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
-        EARLY=_PDL_SMALL and _PDL_EARLY,
+        EARLY=_pdl_early(),
     )

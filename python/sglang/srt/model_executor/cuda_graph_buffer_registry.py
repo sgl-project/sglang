@@ -69,7 +69,7 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
                 dst.copy_(src)
 
     if dsts and dsts[0].is_cuda:
-        # SGLANG_Q38_EAGER2_R3: inside the verify runner's eager2 region the copy joins the region's single launch
+        # eager2 region R3: inside the verify runner's eager2 region the copy joins the region's single launch
         if _eager2.active() and _eager2.defer_copy(dsts, srcs):
             return
         if _FIELD_COPY:
@@ -565,7 +565,7 @@ class CudaGraphBufferRegistry:
             and s.name not in paired
             for s in self._slots.values()
         ):
-            _eager2.flush()  # SGLANG_Q38_EAGER2_R3: a hook may read what the region deferred
+            _eager2.flush()  # eager2 region R3: a hook may read what the region deferred
         for slot in self._slots.values():
             if (
                 not slot.enabled
@@ -665,7 +665,7 @@ class CudaGraphBufferRegistry:
         for dst, src in cpu_pairs:
             dst.copy_(src)
         if _eager2.active() and any(slot.name not in paired for slot in post_fills):
-            _eager2.flush()  # SGLANG_Q38_EAGER2_R3: a hook may read what the region deferred
+            _eager2.flush()  # eager2 region R3: a hook may read what the region deferred
         for slot in post_fills:
             if slot.name not in paired:
                 slot.post_fill(slot.buffer, forward_batch, ctx)

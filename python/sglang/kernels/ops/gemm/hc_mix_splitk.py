@@ -73,7 +73,7 @@ def _tuned_tactic(m: int, n: int, k: int, SplitKTactic, validate_tactic):
             wide = SplitKTactic(mma_m=64, mma_n=16, split_k=8, ab_stages=8)
             try:
                 validate_tactic(wide, m, n, k)
-                logger.info("Q38_TEP_WIDE_ENGAGED site=hc_down_n16 rows=%d n=%d k=%d", m, n, k)
+                logger.info("HC down split-K: 16-row token tiles, rows=%d n=%d k=%d", m, n, k)
                 return wide
             except ValueError as err:
                 logger.info("Q38_TEP_WIDE_REJECTED site=hc_down_n16 rows=%d n=%d k=%d: %s", m, n, k, err)

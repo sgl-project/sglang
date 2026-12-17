@@ -12,7 +12,6 @@ import torch.nn.functional as F
 from torch.nn.parameter import Parameter
 
 from sglang.kernels.fused_op import BaseFusedOp
-from sglang.kernels.ops.q38_engaged import log_captured
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import (
@@ -446,19 +445,10 @@ def _bf16_splitk_gemm_out(
         _run_direct_dense(x_2d, weight.T, out, True, tactic)
     else:
         tactic = _splitk_tactic(*_BF16_SPLITK_TUNED_TACTICS[(m, n, k)])
-        # GDN3 (read per call, q38_ab key): another split-K tactic for the GDN out_proj "mma_m,mma_n,split_k,stages"
-        ov3 = os.environ.get("SGLANG_GDN3_OUT_TACTIC") if (n, k) == (2560, 1536) and m <= 8 else None
-        if ov3:
-            tactic = _splitk_tactic(*(int(v) for v in ov3.split(",")))
-        # KAUD1 (read per call, q38_ab key): split-K tactic overrides "m,n,k=mma_m,mma_n,split_k,stages;..."
-        ov = os.environ.get("SGLANG_KAUD1_SK_TACTIC")
-        tac_k = _kaud1_tactic(ov, (m, n, k), tactic) if ov else tactic
-        views = _tep_pub_peers(x_2d, weight, bias, out, tac_k, (m, n, k))
-        if ov3 or tac_k is not tactic:
-            name = "SGLANG_KAUD1_SK_TACTIC" if tac_k is not tactic else "SGLANG_GDN3_OUT_TACTIC"
-            log_captured(name, (m, n, k, tac_k), "tactic=%d/%d/%d/%d m=%d n=%d k=%d pub=%d", tac_k.mma_m, tac_k.mma_n,
-                         tac_k.split_k, tac_k.ab_stages, m, n, k, views is not None)
-        tactic = tac_k
+        rubin = _rubin_tactic(m, n, k)
+        if rubin is not None:
+            tactic = _splitk_tactic(*rubin)
+        views = _tep_pub_peers(x_2d, weight, bias, out, tactic, (m, n, k))
         if views is not None:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import run_splitk_dense_pub
 
@@ -478,13 +468,23 @@ def _bf16_splitk_gemm_out(
 _TEP_PUB_READY: set = set()
 
 
-def _kaud1_tactic(ov: str, key, tactic):
-    # PWA1: "|" also separates items (the MB_ENV / env-file strings split on ";")
-    for item in ov.replace("|", ";").split(";"):
-        shape, _, tac = item.partition("=")
-        if tuple(int(v) for v in shape.split(",")) == key:
-            return _splitk_tactic(*(int(v) for v in tac.split(",")))
-    return tactic
+# Rubin TEP4 decode split-K tactics (mma_m, mma_n, split_k, stages), measured on the served shapes.
+_SM107_TEP_SPLITK_TACTICS = {
+    (4, 3584, 2560): (64, 8, 2, 10),
+    (4, 2560, 2560): (64, 8, 2, 10),
+    (1, 3584, 2560): (64, 8, 2, 10),
+}
+_SM107_TEP_GDN_OUT_TACTIC = (64, 8, 4, 3)  # GDN out_proj (n, k) = (2560, 1536), m <= 8
+
+
+def _rubin_tactic(m: int, n: int, k: int):
+    from sglang.srt.layers.dp_attention import is_sm107_tep
+
+    if not is_sm107_tep():
+        return None
+    if (n, k) == (2560, 1536) and m <= 8:
+        return _SM107_TEP_GDN_OUT_TACTIC
+    return _SM107_TEP_SPLITK_TACTICS.get((m, n, k))
 
 
 def _tep_rank() -> int:
@@ -494,12 +494,16 @@ def _tep_rank() -> int:
 
 
 def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):
-    """AR1 PUB1 / F (SGLANG_Q38_TEP_PUB 1 / 2, per call): (peer slot views, own slot views or None) when this
-    captured split-K GEMM is armed to publish (tep_tp_sum.arm_publish); eager calls with the key on compile it."""
-    mode = os.environ.get("SGLANG_Q38_TEP_PUB", "0")
-    if bias is not None or key[1] != 2560 or key[0] > 16 or mode not in ("1", "2"):
+    """TEP publish (tep_tp_sum.pub_mode 1 / 2): (peer slot views, own slot views or None) when this captured
+    split-K GEMM is armed to publish (tep_tp_sum.arm_publish); eager calls compile it."""
+    if bias is not None or key[1] != 2560 or key[0] > 16:
         return None
-    rkey = key + (mode, tactic, os.environ.get("SGLANG_PDLR1_TAW", "0"))  # PDLR1: TAW compiles its own variant
+    from sglang.srt.distributed.device_communicators import tep_tp_sum
+
+    mode = str(tep_tp_sum.pub_mode())
+    if mode not in ("1", "2"):
+        return None
+    rkey = key + (mode, tactic)
     if not torch.cuda.is_current_stream_capturing():
         if rkey not in _TEP_PUB_READY:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import compile_pub
@@ -510,10 +514,7 @@ def _tep_pub_peers(x_2d, weight, bias, out, tactic, key):
             _TEP_PUB_READY.add(rkey)
         return None
     if rkey not in _TEP_PUB_READY:
-        log_captured("Q38_TEP_PUB_FALLBACK", rkey, "why=not_compiled m=%d n=%d k=%d mode=%s", *key, mode)
         return None
-    from sglang.srt.distributed.device_communicators import tep_tp_sum
-
     return tep_tp_sum.take_publish(out, mode == "2")
 
 

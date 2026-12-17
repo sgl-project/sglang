@@ -113,7 +113,7 @@ SM103_NONBITWISE_LOWM_ROUTES = {
     **{(m, *_GDN_IN_PROJ): ("warp", (16, 8, 128, 4, 1)) for m in range(1, 8)},
 }
 # SGLANG_Q38_TP1_LOWM_ROUTES=1 (SM107, with the LOWM routes on) installs TP1 B1-B2 keys (verify M 4-8, draft M 1-4) in
-# their own table, checked at load like NONBITWISE_ROUTES and served first while TP1_SERVE (per call; q38_ab arms) is on.
+# their own table, checked at load like NONBITWISE_ROUTES and served first while TP1_SERVE (per call) is on.
 # Stock runs attn_qkv as cuBLAS split-K plus a reduce, gdn_in_proj as TGV on 258 CTAs (1.2 waves on 212 SMs), out_proj
 # at M 1-3 as TGV and at M 4 as cluster split-K on 160 CTAs. Per call, cold weights, graph (llk2 gemm1/gemm2): qkv 8.7
 # -> 6.2-6.3 us, in_proj TGV 10.2 -> 9.1, out_proj 5.8 (M1) / 4.3 (M4) -> 3.5, MTP fc 2560x2560 4.4 -> 2.5.

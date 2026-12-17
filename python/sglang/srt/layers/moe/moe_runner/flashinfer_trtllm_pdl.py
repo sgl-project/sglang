@@ -23,7 +23,7 @@ from sglang.srt.runtime_context import get_parallel
 logger = logging.getLogger(__name__)
 
 # FlashInfer op (the caller of the gate) -> mode token.
-# Also open the gate when the MoE runs whole experts per rank (MoE TP 1: TEP / DEP). Read per call (q38_ab toggles it).
+# Also open the gate when the MoE runs whole experts per rank (MoE TP 1: TEP / DEP). Read per call.
 _EP = envs.SGLANG_TRTLLM_MOE_SM107_PDL_EP.get()
 
 _GATE_CALLERS = {

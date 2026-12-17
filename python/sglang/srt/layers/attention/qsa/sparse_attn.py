@@ -6,8 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.pdl_small import EARLY as _PDL_EARLY
 from sglang.kernels.ops.pdl_small import ENABLED as _PDL_SMALL
+from sglang.kernels.ops.pdl_small import early as _pdl_early
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 _H20_CONFIGS = [
@@ -668,7 +668,7 @@ def qwen_sparse_fa2_cu_seqlens_triton(
         num_warps=8,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
-        EARLY=_PDL_SMALL and _PDL_EARLY,
+        EARLY=_pdl_early(),
     )
     # Prefix sum is only over the batch dimension and remains a small 1-D
     # tensor, including during CUDA graph capture.
@@ -769,7 +769,7 @@ def qwen_sparse_valid_counts_triton(seq_lens, indices, counts, batch, topk):
         num_warps=8,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
-        EARLY=_PDL_SMALL and _PDL_EARLY,
+        EARLY=_pdl_early(),
     )
 
 
@@ -829,7 +829,7 @@ def qwen_sparse_kv_extraction_compact_triton(
         num_warps=8,
         launch_pdl=_PDL_SMALL,
         PDL_SMALL=_PDL_SMALL,
-        EARLY=_PDL_SMALL and _PDL_EARLY,
+        EARLY=_pdl_early(),
     )
 
 

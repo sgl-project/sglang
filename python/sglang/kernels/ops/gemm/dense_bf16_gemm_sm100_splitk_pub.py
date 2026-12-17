@@ -18,7 +18,6 @@ served TP sum), stores the sum over the output in place and writes the marker ba
 from __future__ import annotations
 
 import functools
-import os
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -558,8 +557,8 @@ def _swap_c(t):
 
 
 def _trigger_mode():
-    """PDLR1 SGLANG_PDLR1_TAW=1 (read per call, q38_ab key): trigger-after-wait (mode 2), else SKEW1's bool."""
-    return 2 if os.environ.get("SGLANG_PDLR1_TAW", "0") == "1" else _base.splitk_early_trigger()
+    """Trigger-after-wait (mode 2): the publish variant releases its dependents after the PDL wait."""
+    return 2
 
 
 def compile_pub(a, b, out, pdl: bool, tactic: SplitKTactic, fuse: bool = False, rank: int = 0):
