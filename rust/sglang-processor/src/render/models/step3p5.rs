@@ -7,43 +7,15 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::glm53::has_negative_zero;
 use super::pydantic_dump::{
-    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    continues_final_message, engine_message, parse_tool_arguments, split_jinja_continuation,
 };
-use super::qwen38::{template_args, template_tools};
-use super::template_context::PreservedRequest;
-use crate::py::py_truthy;
+use super::template_context::{
+    has_negative_zero, prepare_model_jinja_args, render_model_jinja, template_tools,
+};
 use crate::render::RenderError;
-use crate::render::reasoning::{EFFORT_TIERS, requested_effort};
-
-/// `apply_chat_template` arguments SGLang passes itself, which fail its call as
-/// kwargs. A falsy `continue_final_message` or `return_assistant_tokens_mask` is
-/// that argument's default and a server's default `chat_template` renders
-/// another template; the engine renders those.
-const FAILING_KWARGS: &[&str] = &[
-    "add_generation_prompt",
-    "conversation",
-    "messages",
-    "return_dict",
-    "tokenize",
-    "tools",
-];
-
-/// `apply_chat_template` flags that fail its call only when truthy.
-const DEFAULT_FALSE_KWARGS: &[&str] = &["continue_final_message", "return_assistant_tokens_mask"];
-
-/// Dynamo's own template context, which `chat_template_kwargs` cannot override
-/// as they override `apply_chat_template`'s special tokens in Python.
-const CONTEXT_TOKENS: &[&str] = &["bos_token", "eos_token", "unk_token"];
-
-const MEDIA_PARTS: &[&str] = &[
-    "image_url",
-    "input_image",
-    "video_url",
-    "audio_url",
-    "input_audio",
-];
+use crate::render::media::is_media_part_type;
+use crate::render::template::ChatInput;
 
 /// StepFun's templates (Step-3.5-Flash, Step-3.7-Flash, Step-5-Preview):
 /// Qwen3-Coder's tool-call format, tool results in a `tool_response` turn, and
@@ -65,25 +37,22 @@ pub(crate) fn render(
     formatter: &PromptFormatter,
     content_parts: Option<bool>,
     message_context: &str,
-    mut request: Value,
+    request: &Value,
     defaults: &HashMap<String, Value>,
+    input: ChatInput,
 ) -> Result<(String, String), RenderError> {
-    let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
+    let format = input.format();
+    let Some(messages) = request["messages"].as_array() else {
         return Err("messages must be an array".into());
     };
     // `_validate_request`.
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    validate_tool_choice(&request, &messages)?;
-    coerce_effort(&mut request)?;
-    failing_kwargs(&request, defaults)?;
-    let mut args = template_args(&request, defaults)?;
-    if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
-        return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
-    }
-    let tools = template_tools(&request)?;
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let (args, kwargs_continuation) =
+        prepare_model_jinja_args(request, defaults, input, Default::default(), true)?;
+    let tools = template_tools(request, input)?;
+    let mut messages: Vec<Value> = messages.iter().map(engine_message).collect();
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -91,7 +60,8 @@ pub(crate) fn render(
         .into_iter()
         .map(|message| template_message(message, content_parts))
         .collect::<Result<Vec<_>, _>>()?;
-    let prefix = split_continuation(&mut messages, continues_final_message(&request)?);
+    let continuing = continues_final_message(request)?;
+    let prefix = split_jinja_continuation(&mut messages, continuing, format);
     // `apply_chat_template` fails on an empty conversation.
     if messages.is_empty() {
         return Err("no messages to render".into());
@@ -103,105 +73,16 @@ pub(crate) fn render(
     {
         return Err(RenderError::Declined("-0".into()));
     }
-    let PromptFormatter::OAI(formatter) = formatter;
-    args.insert(message_context.into(), Value::Array(messages));
-    let prompt = formatter
-        .render(&PreservedRequest { tools, args })
-        .map_err(|error| format!("{error:#}"))?;
+    let prompt = render_model_jinja(
+        formatter,
+        Some(message_context),
+        messages,
+        tools,
+        args,
+        format,
+        kwargs_continuation,
+    )?;
     Ok((prompt, prefix))
-}
-
-/// `_validate_request`'s `tool_choice` checks, over the request's tools and the
-/// tools `root`, `system` and `developer` messages carry (`_effective_tools`).
-fn validate_tool_choice(request: &Value, messages: &[Value]) -> Result<(), String> {
-    let message_tools: Vec<&Value> = messages
-        .iter()
-        .filter(|message| {
-            let role = message["role"].as_str().unwrap_or_default().to_lowercase();
-            ["root", "system", "developer"].contains(&role.as_str())
-        })
-        .filter_map(|message| message["tools"].as_array())
-        .flatten()
-        .collect();
-    let tools: Vec<&Value> = request["tools"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(message_tools.iter().copied())
-        .collect();
-    let name = |tool: &Value| tool["function"]["name"].clone();
-    match &request["tool_choice"] {
-        Value::String(choice) if choice.eq_ignore_ascii_case("required") && tools.is_empty() => {
-            return Err("Tools cannot be empty if tool choice is set to required.".into());
-        }
-        Value::Null | Value::String(_) => {}
-        choice => {
-            if tools.is_empty() {
-                return Err(
-                    "Tools cannot be empty if tool choice is set to a specific tool.".into(),
-                );
-            }
-            let wanted = &choice["function"]["name"];
-            if !tools.iter().any(|tool| name(tool) == *wanted) {
-                let wanted = wanted.as_str().unwrap_or_default();
-                return Err(format!("Tool '{wanted}' not found in tools list."));
-            }
-        }
-    }
-    if message_tools.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<Value> = tools.iter().map(|tool| name(tool)).collect();
-    if (1..names.len()).any(|i| names[..i].contains(&names[i])) {
-        return Err("Tool names must be unique across request and message tools.".into());
-    }
-    Ok(())
-}
-
-/// The request's kwargs over the server's defaults that `apply_chat_template`
-/// rejects, a 400 in Python rather than a different render; `_validate_request`
-/// rejects the request's own `chat_template` unless the server trusts it.
-fn failing_kwargs(request: &Value, defaults: &HashMap<String, Value>) -> Result<(), String> {
-    let own = request["chat_template_kwargs"].as_object();
-    if own.is_some_and(|kwargs| kwargs.contains_key("chat_template")) {
-        return Err("Request-supplied chat_template is not allowed.".into());
-    }
-    let kwarg = |key: &&str| {
-        own.and_then(|kwargs| kwargs.get(*key))
-            .or_else(|| defaults.get(*key))
-    };
-    let failing = FAILING_KWARGS.iter().find(|key| kwarg(key).is_some());
-    let truthy = DEFAULT_FALSE_KWARGS
-        .iter()
-        .find(|key| kwarg(key).is_some_and(py_truthy));
-    match failing.or(truthy) {
-        Some(key) => Err(format!("chat_template_kwargs.{key}")),
-        None => Ok(()),
-    }
-}
-
-/// pydantic's `ReasoningEffortType` on the request's own effort (`reasoning`'s
-/// first, as `normalize_reasoning_inputs` reads it): a tier, or a float in
-/// [0, 0.99], numeric strings included. The float reaches the template, which
-/// cannot print it unless a kwargs effort replaces it.
-fn coerce_effort(request: &mut Value) -> Result<(), String> {
-    let Some(effort) = requested_effort(request).cloned() else {
-        return Ok(());
-    };
-    let float = match &effort {
-        Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => return Ok(()),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        Value::Number(number) => number.as_f64(),
-        _ => None,
-    }
-    .filter(|f| (0.0..=0.99).contains(f))
-    .ok_or_else(|| format!("invalid reasoning effort: {effort}"))?;
-    if let Some(reasoning) = request.get_mut("reasoning").and_then(Value::as_object_mut) {
-        reasoning.remove("effort");
-        reasoning.remove("reasoning_effort");
-    }
-    request["reasoning_effort"] = float.into();
-    Ok(())
 }
 
 /// The message SGLang's Jinja path hands the template: content as
@@ -222,8 +103,11 @@ fn template_message(mut message: Value, content_parts: Option<bool>) -> Result<V
     for part in parts {
         match part["type"].as_str() {
             Some("text" | "input_text") => kept.push(json!({"type": "text", "text": part["text"]})),
-            Some(kind) if MEDIA_PARTS.contains(&kind) => {
+            Some(kind) if is_media_part_type(kind) => {
                 return Err(RenderError::Declined("StepFun media".into()));
+            }
+            Some("thinking" | "reasoning") => {
+                return Err(RenderError::Declined("thinking content parts".into()));
             }
             // The template skips every part but text and images.
             Some("tool_reference") if content_parts => {
@@ -331,35 +215,64 @@ mod tests {
     /// engine; Dynamo's special tokens would win over kwargs, so those decline too.
     #[test]
     fn declines_what_it_cannot_render_as_sglang() {
-        let declined = |result: Result<String, TemplateError>| {
-            matches!(result, Err(TemplateError::NeedsRenderFallback { .. }))
+        let assert_declined = |result: Result<String, TemplateError>, expected: &str| {
+            assert!(
+                matches!(
+                    result,
+                    Err(TemplateError::NeedsRenderFallback { ref message }) if message == expected
+                ),
+                "expected decline `{expected}`, got {result:?}"
+            );
         };
-        // Without the keyword, the format comes from the template's syntax tree,
-        // which HF's `generation` block keeps minijinja from parsing.
-        let unparsable = formatter(&format!(
+        // HF `generation` blocks are preprocessed so the AST still resolves
+        // `content_parts: Some(false)`; an unknown format (`None`) declines parts.
+        let parsed_generation = formatter(&format!(
             "{}{{% generation %}}{{% endgeneration %}}",
             MARKERS.replace("image", "")
         ));
         assert!(matches!(
-            unparsable,
+            parsed_generation,
             ChatFormatter::Step3p5 {
-                content_parts: None,
+                content_parts: Some(false),
                 ..
             }
         ));
+        let ChatFormatter::Step3p5 {
+            formatter: inner,
+            thinking,
+            message_context,
+            response_template_parser,
+            ..
+        } = parsed_generation
+        else {
+            unreachable!()
+        };
+        let unknown_format = ChatFormatter::Step3p5 {
+            formatter: inner,
+            thinking,
+            content_parts: None,
+            message_context,
+            response_template_parser,
+        };
         let parts =
             json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "A"}]}]});
-        assert!(declined(render(&unparsable, parts)));
+        assert_declined(
+            render(&unknown_format, parts),
+            "cannot determine the template's content format",
+        );
         let checkpoint = formatter(&format!("{MARKERS}{{{{ bos_token }}}}"));
         let kwargs = json!({
             "messages": [{"role": "user", "content": "Hi"}],
             "chat_template_kwargs": {"bos_token": "X"},
         });
-        assert!(declined(render(&checkpoint, kwargs)));
+        assert_declined(
+            render(&checkpoint, kwargs),
+            "chat_template_kwargs.bos_token",
+        );
         let media = json!({"messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
         ]}]});
-        assert!(declined(render(&checkpoint, media)));
+        assert_declined(render(&checkpoint, media), "StepFun media");
         // orjson parses nesting serde_json's recursion limit rejects.
         let nested = format!("{{\"a\": {}{}}}", "[".repeat(200), "]".repeat(200));
         let deep = json!({"messages": [
@@ -369,7 +282,7 @@ mod tests {
             ]},
             {"role": "tool", "tool_call_id": "a", "content": "r"},
         ]});
-        assert!(declined(render(&checkpoint, deep)));
+        assert_declined(render(&checkpoint, deep), "deeply nested tool arguments");
     }
 
     /// Kwargs that fail Python's `apply_chat_template` fail here too, rather than
@@ -383,43 +296,50 @@ mod tests {
                 "chat_template_kwargs": kwargs,
             })
         };
-        for kwargs in [
-            json!({"tokenize": false}),
-            json!({"tools": []}),
-            json!({"continue_final_message": true}),
+        for (kwargs, expected) in [
+            (json!({"tokenize": false}), "chat_template_kwargs.tokenize"),
+            (json!({"tools": []}), "chat_template_kwargs.tools"),
+            (
+                json!({"continue_final_message": true}),
+                "continue_final_message is incompatible with add_generation_prompt or an assistant mask",
+            ),
         ] {
             assert!(
                 matches!(
                     render(&checkpoint, request(kwargs.clone())),
-                    Err(TemplateError::Renderer { .. })
+                    Err(TemplateError::Renderer { ref message }) if message == expected
                 ),
-                "{kwargs}"
+                "{kwargs}: expected Renderer `{expected}`"
             );
         }
         let defaults = HashMap::from([("return_dict".to_owned(), json!(false))]);
         assert!(matches!(
             checkpoint.render_request(request(json!({})), &defaults),
-            Err(TemplateError::Renderer { .. })
+            Err(TemplateError::Renderer { ref message })
+                if message == "chat_template_kwargs.return_dict"
         ));
         // The request's own template is a 400 (`_validate_request`); a server
         // default renders another template, on the engine.
         assert!(matches!(
             render(&checkpoint, request(json!({"chat_template": "X"}))),
-            Err(TemplateError::Renderer { .. })
+            Err(TemplateError::Renderer { ref message })
+                if message == "Request-supplied chat_template is not allowed."
         ));
         let defaults = HashMap::from([("chat_template".to_owned(), json!("X"))]);
         assert!(matches!(
             checkpoint.render_request(request(json!({})), &defaults),
-            Err(TemplateError::NeedsRenderFallback { .. })
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message == "chat_template_kwargs.chat_template"
         ));
-        // A falsy flag is `apply_chat_template`'s default: left to the engine.
-        assert!(matches!(
+        // A falsy flag is `apply_chat_template`'s default and renders identically.
+        assert_eq!(
             render(
                 &checkpoint,
                 request(json!({"continue_final_message": false}))
-            ),
-            Err(TemplateError::NeedsRenderFallback { .. })
-        ));
+            )
+            .unwrap(),
+            render(&checkpoint, request(json!({}))).unwrap(),
+        );
     }
 
     /// pydantic reads a numeric-string effort as a float, which a kwargs effort can
@@ -447,13 +367,75 @@ mod tests {
             "low"
         );
         for invalid in [json!("bogus"), json!(5), json!(true), json!("nan")] {
-            assert!(
-                matches!(
-                    render(&formatter, request(invalid.clone(), json!({}))),
-                    Err(TemplateError::Renderer { .. })
-                ),
-                "{invalid}"
-            );
+            match render(&formatter, request(invalid.clone(), json!({}))) {
+                Err(TemplateError::Renderer { message }) => {
+                    assert!(
+                        message.contains("invalid reasoning effort")
+                            || message.contains("[0, 0.99]"),
+                        "{invalid}: {message}"
+                    );
+                }
+                other => panic!("{invalid}: expected Renderer error, got {other:?}"),
+            }
+        }
+    }
+
+    /// `thinking.effort` outranks `reasoning_effort` and is normalized like it
+    /// (`"off"` -> `"none"`, numeric strings -> float) so
+    /// `template_reasoning_args` does not leave the raw `thinking.effort` value
+    /// shadowing the coerced field.
+    #[test]
+    fn thinking_effort_is_normalized_and_coerced() {
+        let formatter = formatter(&format!(
+            "{MARKERS}{{{{ reasoning_effort | tojson }}}}|\
+             {{{{ reasoning_effort is number }}}}|\
+             {{{{ enable_thinking }}}}"
+        ));
+        let off = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"effort": "off"},
+        });
+        assert_eq!(render(&formatter, off).unwrap(), "\"none\"|False|False");
+
+        let numeric = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"effort": "0.5"},
+        });
+        assert_eq!(render(&formatter, numeric).unwrap(), "0.5|True|True");
+
+        let overridden = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"effort": "0.5"},
+            "chat_template_kwargs": {"reasoning_effort": "low"},
+        });
+        assert_eq!(
+            render(&formatter, overridden).unwrap(),
+            "\"low\"|False|True"
+        );
+
+        let bogus = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"effort": "bogus"},
+        });
+        match render(&formatter, bogus) {
+            Err(TemplateError::Renderer { message }) => {
+                assert!(message.contains("invalid reasoning effort"), "{message}");
+            }
+            other => panic!("expected invalid effort error, got {other:?}"),
+        }
+
+        let required_without_tools = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tool_choice": "required",
+        });
+        match render(&formatter, required_without_tools) {
+            Err(TemplateError::Renderer { message }) => {
+                assert_eq!(
+                    message,
+                    "Tools cannot be empty if tool choice is set to required."
+                );
+            }
+            other => panic!("expected required-without-tools error, got {other:?}"),
         }
     }
 }
