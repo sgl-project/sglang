@@ -1152,7 +1152,7 @@ class MetadataBuffers:
                 req.metadata_buffer_index, : len(chunk.logprobs)
             ].copy_(torch.from_numpy(chunk.logprobs))
         # For PD + spec decode
-        if req.hidden_states_tensor is not None:
+        if req.output_topk_p is not None and req.output_topk_index is not None:
             # speculative_eagle_topk should not be greater than 16 currently
             topk = req.output_topk_p.size(0)
 
@@ -1162,9 +1162,12 @@ class MetadataBuffers:
             self.output_topk_index[req.metadata_buffer_index, :topk].copy_(
                 req.output_topk_index
             )
-            self.output_hidden_states[req.metadata_buffer_index].copy_(
-                req.hidden_states_tensor
-            )
+            if req.hidden_states_tensor is not None:
+                self.output_hidden_states[req.metadata_buffer_index].copy_(
+                    req.hidden_states_tensor
+                )
+            else:
+                self.output_hidden_states[req.metadata_buffer_index].zero_()
             if self.output_dsa_topk_indices is not None:
                 dsa_topk_indices = req.output_dsa_topk_indices
                 if dsa_topk_indices is not None:

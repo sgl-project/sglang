@@ -1440,9 +1440,10 @@ class SchedulerDisaggregationPrefillMixin:
                 draft_hidden_states_cpu = draft_host.hidden_states
                 draft_dsa_topk_indices_cpu = draft_host.dsa_topk_indices
             else:
-                draft_hidden_states_cpu = draft_input.hidden_states.to(
-                    "cpu", non_blocking=False
-                )
+                if draft_input.hidden_states is not None:
+                    draft_hidden_states_cpu = draft_input.hidden_states.to(
+                        "cpu", non_blocking=False
+                    )
                 if batch.spec_info.dsa_topk_indices is not None:
                     draft_dsa_topk_indices_cpu = batch.spec_info.dsa_topk_indices.to(
                         "cpu", non_blocking=False
@@ -1550,7 +1551,11 @@ class SchedulerDisaggregationPrefillMixin:
                     else:
                         req.output_topk_p = draft_input.topk_p[i]
                         req.output_topk_index = draft_input.topk_index[i]
-                    req.hidden_states_tensor = draft_hidden_states_cpu[i].clone()
+                    req.hidden_states_tensor = (
+                        draft_hidden_states_cpu[i].clone()
+                        if draft_hidden_states_cpu is not None
+                        else None
+                    )
                     if draft_dsa_topk_indices_cpu is not None:
                         req.output_dsa_topk_indices = draft_dsa_topk_indices_cpu[
                             i
@@ -1558,6 +1563,8 @@ class SchedulerDisaggregationPrefillMixin:
                     else:
                         req.output_dsa_topk_indices = None
                 else:
+                    req.output_topk_p = None
+                    req.output_topk_index = None
                     req.hidden_states_tensor = None
                     req.output_dsa_topk_indices = None
                 if req.return_logprob:
@@ -2628,6 +2635,8 @@ class SchedulerDisaggregationPrefillMixin:
         req.end_send_idx = -1
         req.disagg_decode_prefix_len = 0
         req.early_send_prefix_end = None
+        req.output_topk_p = None
+        req.output_topk_index = None
         req.hidden_states_tensor = None
         req.output_dsa_topk_indices = None
         req.pending_bootstrap = True

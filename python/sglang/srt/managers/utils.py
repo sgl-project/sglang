@@ -115,7 +115,7 @@ def _async_d2h_rows(rows: List[Any]) -> List[Any]:
 class PrefillDraftHostRows(msgspec.Struct, frozen=True, kw_only=True):
     """Host copies of a PD prefill result's EAGLE draft rows, one row per request."""
 
-    hidden_states: torch.Tensor
+    hidden_states: Optional[torch.Tensor]
     topk_p: torch.Tensor
     topk_index: torch.Tensor
     dsa_topk_indices: Optional[torch.Tensor]
@@ -535,7 +535,11 @@ def copy_pp_prefill_result_to_host(result: GenerationBatchResult) -> None:
     if not isinstance(draft_input, EagleDraftInput):
         return
     result.prefill_draft_host = PrefillDraftHostRows(
-        hidden_states=_async_d2h(draft_input.hidden_states),
+        hidden_states=(
+            None
+            if draft_input.hidden_states is None
+            else _async_d2h(draft_input.hidden_states)
+        ),
         topk_p=_async_d2h(draft_input.topk_p),
         topk_index=_async_d2h(draft_input.topk_index),
         dsa_topk_indices=(
