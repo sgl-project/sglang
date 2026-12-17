@@ -137,7 +137,8 @@ Notes:
 
 - **No restart required**: attach/detach switches in-process at runtime
 - **Must be idle**: otherwise the request is rejected to avoid consistency issues
-- **Host KV layout constraints still apply**: for example, Mooncake still requires layouts like `page_first/page_first_direct/page_head`; if the server's HiCache host-memory layout does not satisfy the backend requirements, attach will fail with an error
+- **Host KV layout**. Choose a layout supported by the storage backend. Attachment fails if the host pool has an incompatible layout.
+- **DCP with `buffer_only`**. Start the server with an MLA model and a `file` or `mooncake` L3 backend. While the server is idle, detach the backend before attaching it again or switching to the other supported backend. The existing host pool must use a supported MLA layout (`layer_first`, `page_first`, or `page_first_direct`) with the `rank-suffix` key scheme.
 - **Observability**:
   - After attach, `server_args.hicache_storage_backend*` is updated on both the tokenizer and scheduler sides
   - If metrics are enabled, attach will create a storage metrics collector in `UnifiedRadixCache` on demand

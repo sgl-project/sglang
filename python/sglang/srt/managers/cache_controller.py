@@ -721,11 +721,6 @@ class HiCacheController:
                 f"backends; got {storage_backend!r}."
             )
         if get_parallel().attn_dcp_size > 1:
-            if self.host_memory_mode == "buffer_only":
-                # Buffer-mode write staging still budgets physical host rows.
-                raise NotImplementedError(
-                    "HiCache L3 with DCP does not support buffer_only host memory."
-                )
             from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 
             if storage_backend not in ("file", "mooncake"):

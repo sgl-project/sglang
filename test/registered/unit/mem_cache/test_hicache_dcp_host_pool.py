@@ -153,7 +153,7 @@ class TestDcpKernelIndices(CustomTestCase):
 
 class TestHostPoolSizingUnderDcp(CustomTestCase):
     @staticmethod
-    def _attach_storage(pool, mode="cache", *, dcp_size=None):
+    def _attach_storage(pool, mode="cache", backend="file"):
         cc = HiCacheController.__new__(HiCacheController)
         cc.mem_pool_host = cc.storage_host_pool = pool
         cc.page_size = pool.logical_page_size
@@ -171,15 +171,13 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
             ),
             mock.patch(
                 "sglang.srt.managers.cache_controller.get_parallel",
-                return_value=SimpleNamespace(
-                    attn_dcp_size=pool.dcp_size if dcp_size is None else dcp_size
-                ),
+                return_value=SimpleNamespace(attn_dcp_size=pool.dcp_size),
             ),
             mock.patch(
                 "sglang.srt.mem_cache.storage.StorageBackendFactory.create_backend"
             ),
         ):
-            cc.attach_storage_backend("file")
+            cc.attach_storage_backend(backend)
         return cc
 
     def test_unified_mla_dcp_keeps_native_l3_host_layout(self):
@@ -312,21 +310,28 @@ class TestHostPoolSizingUnderDcp(CustomTestCase):
                     )
                 )
 
-    def test_runtime_attach_rejects_dcp_buffer_only(self):
-        for dcp_size in (2, 8):
-            with self.subTest(dcp_size=dcp_size):
-                pool = _make_host_pool(0, dcp_size=dcp_size)
-                with self.assertRaisesRegex(NotImplementedError, "buffer_only"):
-                    self._attach_storage(pool, mode="buffer_only")
+    def test_runtime_attach_accepts_dcp_buffer_only(self):
+        for dcp_size in (2, 4, 8):
+            for backend in ("file", "mooncake"):
+                with self.subTest(dcp_size=dcp_size, backend=backend):
+                    pool = _make_host_pool(0, dcp_size=dcp_size, layout="page_first")
+                    self.addCleanup(pool.destroy)
+                    cc = self._attach_storage(pool, mode="buffer_only", backend=backend)
+                    self.assertTrue(cc.enable_storage)
+                    self.assertEqual(
+                        cc.prefetch_capacity_limit,
+                        int(HICACHE_LOAD_POOL_USAGE_FRACTION * pool.logical_size),
+                    )
+                    if backend == "mooncake":
+                        self.assertEqual(cc.page_get_func, cc._page_get_zero_copy)
+                        self.assertEqual(cc.page_set_func, cc._page_set_zero_copy)
 
     def test_buffer_only_prefetch_throttles_on_logical_capacity(self):
         for dcp_size in (1, 2, 4, 8):
             with self.subTest(dcp_size=dcp_size):
                 pool = _make_host_pool(0, dcp_size=dcp_size)
                 self.addCleanup(pool.destroy)
-                # Exercise accounting with the widened pool while the attach
-                # gate still rejects this combination in production.
-                cc = self._attach_storage(pool, mode="buffer_only", dcp_size=1)
+                cc = self._attach_storage(pool, mode="buffer_only")
                 self.assertEqual(
                     cc.prefetch_capacity_limit,
                     int(HICACHE_LOAD_POOL_USAGE_FRACTION * pool.logical_size),
