@@ -7,13 +7,14 @@ const effectiveAttention = (s) => s.attention === "platform" || (sm12Hardware.in
 
 const config = {
   modelName: "Qwen-Image 2.1 / Turbo",
-  supportedHardware: ["h200", "b200", "rtxpro6000", "rtx5090", "rtx4090", "dgx-spark", "a3", "xeon"],
+  supportedHardware: ["h200", "b200", "rtxpro6000", "rtx5090", "rtx4090", "dgx-spark", "a3", "xeon", "arc_b"],
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "consumer" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "consumer" },
     { id: "rtx4090", label: "RTX 4090", vram: "24GB", vendor: "consumer" },
     { id: "a3", label: "Ascend A3", vram: "2 NPUs / card", vendor: "npu" },
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
   groupHardware: false,
   matchDims: [],
@@ -52,8 +53,8 @@ const config = {
       options: [
         {
           id: "resident", label: "Resident",
-          recommendedWhen: (s) => ["h200", "b200", "rtxpro6000", "dgx-spark", "a3", "xeon"].includes(s.hw),
-          disabled: (s) => ["rtx5090", "rtx4090"].includes(s.hw) && Number(s.gpus_per_node) === 1,
+          recommendedWhen: (s) => ["h200", "b200", "rtxpro6000", "dgx-spark", "a3", "xeon"].includes(s.hw) || (s.hw === "arc_b" && Number(s.gpus_per_node) >= 2),
+          disabled: (s) => ["rtx5090", "rtx4090", "arc_b"].includes(s.hw) && Number(s.gpus_per_node) === 1,
           disableReason: "The full resident pipeline exceeds one consumer GPU's memory. Select CPU offload.",
           flags: (s) => ["a3", "xeon"].includes(s.hw) ? [] : ["--performance-mode speed"],
           description: "Keep all components resident. Recommended for H200, B200, RTX PRO 6000 96GB, DGX Spark 128GB unified memory, Intel Xeon CPUs, and Ascend NPU. RTX 5090 and RTX 4090 need offload.",
@@ -340,11 +341,12 @@ const config = {
         { id: "rtx4090-1-offload", hw: "rtx4090", nodes: 1, gpus_per_node: 1, placement: "offload", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa", "sdpa"], batchSizes: [1, 2], batchAttentions: ["fa"], default: true },
         { id: "dgx-spark-1-resident", hw: "dgx-spark", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["sdpa"], batchSizes: [1], default: true },
         { id: "a3-1-resident", hw: "a3", nodes: 1, gpus_per_node: 1, placement: "resident", tp_size: 1, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["sdpa"], batchSizes: [1], default: true },
+        { id: "arc_b-2-tp", hw: "arc_b", nodes: 1, gpus_per_node: 2, placement: "resident", tp_size: 2, ulysses_degree: 1, ring_degree: 1, encoder: "auto", attentions: ["fa"], batchSizes: [1], verifiedWhen: (s) => (!s.batching || s.batching === "off"), default: true },
       ],
       // B200 x2 (b200-2-tp above), 1024x1024 40 steps: TP2 1.43 s vs Ulysses 2
       // 1.59 s.
       autoTopology: (s) => Number(s.gpus_per_node) === 2
-        && ((s.weights === "turbo" && s.hw === "h200") || s.hw === "b200")
+        && ((s.weights === "turbo" && s.hw === "h200") || s.hw === "b200" || s.hw === "arc_b")
         ? { tp_size: 2, ulysses_degree: 1, ring_degree: 1 }
         : { tp_size: 1, ulysses_degree: Number(s.gpus_per_node), ring_degree: 1 },
       validateTopology: (s, topology) => {
@@ -360,7 +362,7 @@ const config = {
         if (32 % (tp * ulysses) !== 0) errors.push("32 attention heads must be divisible by TP × Ulysses.");
         if (ring > 1 && ["sdpa", "cudnn"].includes(effectiveAttention(s))) errors.push(`Ring requires FlashAttention or SageAttention; ${effectiveAttention(s) === "sdpa" ? "Torch" : "cuDNN"} SDPA is unsupported.`);
         if (s.precision?.startsWith("nvfp4_") && !["b200", "rtxpro6000", "rtx5090", "dgx-spark"].includes(s.hw)) errors.push("Native NVFP4 requires a Blackwell GPU. Select B200, RTX PRO 6000, RTX 5090, or DGX Spark.");
-        if (perNode === 1 && ["rtx5090", "rtx4090"].includes(s.hw) && s.placement === "resident") errors.push("The full resident pipeline exceeds this GPU's memory. Select CPU offload.");
+        if (perNode === 1 && ["rtx5090", "rtx4090", "arc_b"].includes(s.hw) && s.placement === "resident") errors.push("The full resident pipeline exceeds this GPU's memory. Select CPU offload.");
         return errors;
       },
     },
