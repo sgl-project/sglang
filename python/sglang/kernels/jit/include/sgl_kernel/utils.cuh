@@ -32,6 +32,11 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if defined(USE_MUSA)
+#ifndef CUDA_VERSION
+#define CUDA_VERSION 0
+#endif
+#endif
 #else
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -41,8 +46,24 @@
 #endif
 using cudaError_t = hipError_t;
 using cudaStream_t = hipStream_t;
+#if HIP_VERSION_MAJOR >= 7
 using cudaLaunchConfig_t = hipLaunchConfig_t;
 using cudaLaunchAttribute = hipLaunchAttribute;
+#else
+// hipLaunchConfig_t / hipLaunchAttribute are ROCm >= 7 only. LaunchKernel launches
+// through hipLaunchKernelGGL on ROCm and only reads these fields.
+struct cudaLaunchAttribute {
+  int id;
+};
+struct cudaLaunchConfig_t {
+  dim3 gridDim;
+  dim3 blockDim;
+  size_t dynamicSmemBytes;
+  hipStream_t stream;
+  cudaLaunchAttribute* attrs;
+  unsigned int numAttrs;
+};
+#endif
 inline constexpr auto cudaSuccess = hipSuccess;
 #define cudaStreamPerThread hipStreamPerThread
 #define cudaGetErrorString hipGetErrorString
@@ -102,12 +123,15 @@ using fp32x4_t = float4;
 #endif
 
 // DLPack device type for the current platform
-#ifndef USE_ROCM
+#if !defined(USE_ROCM) && !defined(USE_MUSA)
 inline constexpr auto kDLGPU = kDLCUDA;
 inline constexpr auto kDLGPUHost = kDLCUDAHost;
-#else
+#elif defined(USE_ROCM)
 inline constexpr auto kDLGPU = kDLROCM;
 inline constexpr auto kDLGPUHost = kDLROCMHost;
+#elif defined(USE_MUSA)
+inline constexpr auto kDLGPU = kDLExtDev;
+inline constexpr auto kDLGPUHost = kDLExtDev;
 #endif
 
 namespace device {
