@@ -454,9 +454,11 @@ def ascend_allgather_row_sizes_for_batch(
 
     if parallel.attn_cp_size != 1:
         return None
-    # A single DP replica still publishes its padded prefill total before TP slices it.
     if parallel.attn_dp_size == 1 and (
-        not use_tp_attn_a2a_scatter or forward_batch.forward_mode != ForwardMode.EXTEND
+        # Without a TP split, each rank may hold the full MoE input.
+        not use_tp_attn_a2a_scatter
+        # EXTEND is regular prefill. We know the padded row count before the TP split.
+        or forward_batch.forward_mode != ForwardMode.EXTEND
     ):
         return None
     dp_rows = forward_batch.global_num_tokens_padded_cpu
