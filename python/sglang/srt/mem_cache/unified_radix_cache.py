@@ -150,6 +150,7 @@ from sglang.srt.utils.device import get_device_module
 from sglang.srt.utils.poll_timer import PollTimer
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.kv_events import EncodedKVEvents
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.cache_controller import HiCacheAck
     from sglang.srt.managers.req import Req, ReqKvInfo
@@ -6219,6 +6220,9 @@ class UnifiedRadixCache(BasePrefixCache):
     def take_events(self):
         # Drain the KV event queue from the TreeCore.
         return self.tree_core.take_events()
+
+    def take_encoded_events(self) -> Optional[EncodedKVEvents]:
+        return self.tree_core.take_encoded_events()
 
     def resolve_node_handle(self, node_handle):
         """Look up the node object from its NodeId.

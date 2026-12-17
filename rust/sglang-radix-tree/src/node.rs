@@ -14,7 +14,7 @@ use tch::Tensor;
 
 use crate::components::{ComponentType, FULL, NUM_COMPONENT_TYPES};
 
-const BIDIR_EXTRA_KEY_PREFIX: &str = "\x1fsglang_bidir:";
+pub(crate) const BIDIR_EXTRA_KEY_PREFIX: &str = "\x1fsglang_bidir:";
 const BIDIR_EXTRA_KEY_ESCAPE: &str = "\x1fsglang_bidir-";
 const BIDIR_EXTRA_KEY_ESCAPED_PREFIX: &str = "\x1fsglang_bidir-\x1fsglang_bidir";
 
@@ -1277,6 +1277,10 @@ fn collect_media_boundaries<'a>(
 }
 
 impl MediaToken {
+    pub(crate) fn token(&self) -> i64 {
+        self.token
+    }
+
     fn hash_words(&self) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(hash_word(self.token)).chain(self.identity.iter().flat_map(|identity| {
             // token IDs cannot occupy this tag, making the encoding unambiguous

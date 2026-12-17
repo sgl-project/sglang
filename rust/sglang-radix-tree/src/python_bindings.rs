@@ -14,6 +14,7 @@ use tch::{Kind, Tensor};
 
 use crate::cache_action::{DeviceFree, DeviceFrees};
 use crate::components::{ComponentSet, ComponentType, FULL, Family, MAMBA, SWA};
+use crate::kv_event_wire::{EventLookups, WireAtom, encode_events};
 use crate::node::{ChildKeyType, KeyQuery, MediaToken};
 use crate::node::{KeyNamespaceRef, NodeAccessError, NodeId, TreeCoreRuntimeError};
 use crate::unified_lru_list::{TlruFloatConfig, TlruPromptEstimate};
@@ -112,6 +113,51 @@ where
         list.append(item)?;
     }
     Ok(list.unbind())
+}
+
+/// The Python tables the event encoder reads. A Python error is kept in
+/// `error` and raised once the events are encoded; the lookup reads as absent.
+struct PyEventLookups<'a, 'py> {
+    lora_names: &'a Bound<'py, PyAny>,
+    mm_labels: &'a Bound<'py, PyAny>,
+    mm_pad_shift: i64,
+    error: Option<PyErr>,
+}
+
+impl PyEventLookups<'_, '_> {
+    fn keep<T>(&mut self, result: PyResult<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.error.get_or_insert(error);
+                None
+            }
+        }
+    }
+}
+
+impl EventLookups for PyEventLookups<'_, '_> {
+    fn lora_name(&mut self, extra_key: Option<&str>, resolve: bool) -> Option<String> {
+        let method = if resolve { "resolve" } else { "get" };
+        let name = self.lora_names.call_method1(method, (extra_key,));
+        let name = name.and_then(|name| name.extract::<Option<String>>());
+        self.keep(name).flatten()
+    }
+
+    fn has_mm_labels(&mut self) -> bool {
+        let truthy = self.mm_labels.is_truthy();
+        self.keep(truthy).unwrap_or(false)
+    }
+
+    fn mm_label(&mut self, token: i64) -> Option<String> {
+        let label = self.mm_labels.call_method1("get", (token,));
+        let label = label.and_then(|label| label.extract::<Option<String>>());
+        self.keep(label).flatten()
+    }
+
+    fn mm_pad_shift(&self) -> i64 {
+        self.mm_pad_shift
+    }
 }
 
 /// Map a Python ComponentType value onto the Rust enum.
@@ -2331,6 +2377,26 @@ macro_rules! tree_core_methods {
                 kv_events_to_py(py, events)
             }
 
+            /// Drain the queued placement events, encoded as msgspec encodes
+            /// the `KVEventBatch.events` elements: (count, concatenated bytes).
+            fn take_encoded_events(
+                &self,
+                py: Python<'_>,
+                lookups: &mut PyEventLookups<'_, '_>,
+            ) -> PyResult<(usize, Py<PyBytes>)>
+            where
+                K::Atom: WireAtom,
+            {
+                let (events, dynamo_format) = py.detach(|| {
+                    let mut core = self.core();
+                    (core.take_events(), core.dynamo_kv_event_format)
+                });
+                let mut out = Vec::new();
+                encode_events(&events, dynamo_format, lookups, &mut out);
+                lookups.error.take().map_or(Ok(()), Err)?;
+                Ok((events.len(), PyBytes::new(py, &out).unbind()))
+            }
+
             /// Drop the subtree rooted at an unbacked D-leaf; not dropped when a lock
             /// blocks it.
             fn drop_subtree_no_host(
@@ -3704,6 +3770,26 @@ macro_rules! tree_core_binding {
             /// Drain the queued placement events as tagged tuples.
             fn take_events(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
                 catch_native_panic(|| self.inner.take_events(py))
+            }
+
+            /// Drain the queued placement events as msgpack: the event count and
+            /// the events' bytes, without building Python event objects.
+            /// ``lora_names`` is the ``KvEventLoraNames``; ``mm_labels`` is
+            /// ``MM_ROUTING_LABELS``, consulted for the dynamo format only.
+            fn take_encoded_events(
+                &self,
+                py: Python<'_>,
+                lora_names: &Bound<'_, PyAny>,
+                mm_labels: &Bound<'_, PyAny>,
+                mm_pad_shift: i64,
+            ) -> PyResult<(usize, Py<PyBytes>)> {
+                let mut lookups = PyEventLookups {
+                    lora_names,
+                    mm_labels,
+                    mm_pad_shift,
+                    error: None,
+                };
+                catch_native_panic(|| self.inner.take_encoded_events(py, &mut lookups))
             }
 
             /// Drop the subtree rooted at an unbacked D-leaf; not dropped when a lock

@@ -18,6 +18,8 @@
 
 mod cache_action;
 mod components;
+#[cfg(feature = "python-extension")]
+mod kv_event_wire;
 mod node;
 #[cfg(feature = "python-extension")]
 mod python_bindings;

@@ -1,3 +1,4 @@
+import itertools
 import unittest
 from array import array
 from unittest import mock
@@ -6,13 +7,19 @@ import msgspec
 import torch
 
 from sglang.srt.disaggregation.kv_events import (
+    BlockStored,
+    EncodedKVEvents,
+    KVEventBatch,
     StorageMedium,
+    _encode_bidir_extra_key,
+    encode_kv_event_batch,
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
 from sglang.srt.mem_cache import events
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
+    InsertParams,
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.events import KvEventLoraNames
@@ -34,8 +41,8 @@ from sglang.test.kits.unified_radix_cache.kv_events import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=5, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=5, suite="base-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd")
 
 
 class TestUnifiedRadixCacheKVEvents(UnifiedRadixCacheKVEventsFixtures, CustomTestCase):
@@ -553,6 +560,126 @@ class TestUnifiedRadixCacheKVEvents(UnifiedRadixCacheKVEventsFixtures, CustomTes
         self.assertFalse(cache.tree_core.is_full_device_evicted(node))
         self.assertCountEqual(self._event_hashes(restored_gpu), stored_hashes)
         self.assertEqual(restored_gpu[0].session_id, "session-a")
+
+
+_ENCODER = msgspec.msgpack.Encoder()
+_LORA_KEY = "0123456789abcdef0123456789abcdef"
+_LABEL = "9e3779b97f4a7c15"
+_PADS = [11_000_000_001, 12_000_000_002, 13_000_000_003, 14_000_000_004]
+# msgpack int widths on both sides of each boundary.
+_WIDE_TOKENS = [0, 127, 128, 255, 256, 65535, 65536, 2**32 - 1, 2**32, 2**40]
+
+
+class TestRustTreeCoreEncodedKVEvents(CustomTestCase):
+    """The Rust tree core's natively encoded events are the bytes msgspec
+    writes for the same events built in Python."""
+
+    cfg = CacheConfig(page_size=2, kv_size=512, max_context_len=512)
+
+    def setUp(self):
+        self.addCleanup(setattr, events, "MM_ROUTING_LABELS", events.MM_ROUTING_LABELS)
+        self.lora_names, self._lora_reqs = make_lora_names(**{_LORA_KEY: "adapter-a"})
+
+    def test_encoded_events_match_msgspec(self):
+        for dynamo_format, is_eagle, media in itertools.product(
+            (False, True), (False, True), (False, True)
+        ):
+            with self.subTest(dynamo_format=dynamo_format, eagle=is_eagle, media=media):
+                self._run_scenario(
+                    dynamo_format=dynamo_format, is_eagle=is_eagle, media=media
+                )
+
+    def test_python_tree_core_keeps_the_object_path(self):
+        cache, _ = self._cache(
+            "python", dynamo_format=False, is_eagle=False, media=False
+        )
+        self.assertIsNone(cache.take_encoded_events())
+
+    def _run_scenario(self, *, dynamo_format, is_eagle, media):
+        events.MM_ROUTING_LABELS = events.MmRoutingLabels()
+        twins = [
+            self._cache(
+                "rust", dynamo_format=dynamo_format, is_eagle=is_eagle, media=media
+            )
+            for _ in range(2)
+        ]
+        events.MM_ROUTING_LABELS.register(_PADS, _LABEL)
+        self._check(twins)  # The reset's AllBlocksCleared.
+
+        bidir_key = _encode_bidir_extra_key(state_hash="ab12", caller_key=_LORA_KEY)
+        for tokens, namespace in (
+            ([1, 2, 3, 4, 5, 6], dict(session_id="session-1")),
+            ([1, 2, 3, 4, 7, 8], {}),  # Splits the first node.
+            ([1, 2] + _PADS, {}),
+            (_WIDE_TOKENS, dict(cache_salt="tenant-a")),
+            ([9, 10, 11, 12], dict(cache_salt="t" * 40, request_cache_salt=None)),
+            ([9, 10, 11, 12], dict(cache_salt="tenant-b", request_cache_salt="req")),
+            ([21, 22, 23, 24], dict(extra_key=_LORA_KEY)),
+            ([21, 22, 23, 24], dict(extra_key=bidir_key)),
+            ([21, 22, 23, 24], dict(extra_key="")),
+            (list(range(100, 140)), {}),  # More than 16 blocks in one event.
+        ):
+            for cache, allocator in twins:
+                self._insert(cache, allocator, tokens, is_eagle=is_eagle, **namespace)
+            self._check(twins)
+
+        # A Python-queued event (a storage backend's) follows the Rust ones.
+        for cache, _ in twins:
+            cache.tree_core.kv_events._queue.append(
+                BlockStored(
+                    block_hashes=[7],
+                    parent_block_hash=None,
+                    token_ids=[1, 2],
+                    block_size=2,
+                    lora_id=None,
+                    medium=StorageMedium.DISK,
+                    ownership="backend",
+                )
+            )
+            cache.evict(EvictParams(num_tokens=512))
+        removed = self._check(twins)
+        self.assertTrue(removed)
+
+    def _cache(self, backend, *, dynamo_format, is_eagle, media):
+        cfg = CacheConfig(
+            page_size=self.cfg.page_size,
+            kv_size=self.cfg.kv_size,
+            max_context_len=self.cfg.max_context_len,
+            is_eagle=is_eagle,
+        )
+        cache, allocator, _ = build_fixture(
+            cfg,
+            enable_kv_cache_events=True,
+            dynamo_kv_event_format=dynamo_format,
+            tree_core_backend=backend,
+            kv_event_lora_names=self.lora_names,
+            enable_media_prefix=media,
+        )
+        return cache, allocator
+
+    def _insert(self, cache, allocator, tokens, *, is_eagle, session_id=None, **key):
+        radix_key = RadixKey(array("q", tokens), is_bigram=is_eagle, **key)
+        value = allocator.alloc(len(radix_key))
+        self.assertIsNotNone(value)
+        cache.insert(InsertParams(key=radix_key, value=value, session_id=session_id))
+
+    def _check(self, twins):
+        (encoded_cache, _), (object_cache, _) = twins
+        encoded = encoded_cache.take_encoded_events()
+        expected = object_cache.take_events()
+        self.assertIsInstance(encoded, EncodedKVEvents)
+        self.assertEqual(encoded.count, len(expected))
+        self.assertEqual(encoded.data, b"".join(map(_ENCODER.encode, expected)))
+        for attn_dp_rank in (None, 3):
+            self.assertEqual(
+                encode_kv_event_batch(
+                    ts=1.25, events=encoded, attn_dp_rank=attn_dp_rank
+                ),
+                _ENCODER.encode(
+                    KVEventBatch(ts=1.25, events=expected, attn_dp_rank=attn_dp_rank)
+                ),
+            )
+        return expected
 
 
 if __name__ == "__main__":

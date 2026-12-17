@@ -201,6 +201,13 @@ class SchedulerKvEventsPublisher:
         if not self.enable_kv_cache_events:
             return
 
+        # A tree that encodes its events natively hands over bytes, so its
+        # events never become Python objects on the scheduler thread.
+        encoded = self.tree_cache.take_encoded_events()
+        if encoded is not None:
+            if encoded.count:
+                self.kv_event_publisher.publish_encoded(ts=time.time(), events=encoded)
+            return
         events = self.tree_cache.take_events()
         if events:
             batch = KVEventBatch(ts=time.time(), events=events)

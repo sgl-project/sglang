@@ -27,15 +27,19 @@ from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
+    EncodedKVEvents,
     EventBatch,
     EventPublisherFactory,
     KVEventBatch,
+    NullEventPublisher,
+    RustZmqEventPublisher,
     StorageMedium,
     ZmqEventPublisher,
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
-from sglang.srt.utils.network import get_free_port
+from sglang.srt.environ import envs
+from sglang.srt.utils.network import get_free_port, get_free_port_below_ephemeral
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -48,28 +52,43 @@ RUST_KV_EVENT_BATCH_FIXTURE = os.path.join(
 )
 
 
-class TestLocalKvEventSource(CustomTestCase):
-    def _publisher(self, attn_dp_rank=0, local_relay=False, **config):
+def create_zmq_publisher(
+    test, *, backend="python", attn_dp_rank=0, local_relay=False, **config
+):
+    with envs.SGLANG_KV_EVENT_PUBLISHER_BACKEND.override(backend):
         publisher = EventPublisherFactory.create(
             json.dumps({"publisher": "zmq", **config}),
             attn_dp_rank=attn_dp_rank,
             local_relay=local_relay,
         )
-        atexit.unregister(publisher.shutdown)
-        self.addCleanup(publisher.shutdown)
-        return publisher
+    atexit.unregister(publisher.shutdown)
+    test.addCleanup(publisher.shutdown)
+    return publisher
 
+
+class TestLocalKvEventSource(CustomTestCase):
     def test_advertised_source_delivers_events(self):
-        for host, bind, topic in (("*", None, "kv"), ("127.0.0.1", True, "")):
-            with self.subTest(host=host):
-                # A ZMQ probe socket releases its port asynchronously, so the
-                # publisher could race it; a plain socket closes synchronously.
-                port = get_free_port()
-                publisher = self._publisher(
+        cases = [
+            (backend, host, bind, topic)
+            for backend in ("python", "rust")
+            for host, bind, topic in (("*", None, "kv"), ("127.0.0.1", True, ""))
+        ]
+        for backend, host, bind, topic in cases:
+            with self.subTest(backend=backend, host=host):
+                # Below the ephemeral range: a subscriber's source port can take
+                # an ephemeral one between this probe and the publisher's bind.
+                port = get_free_port_below_ephemeral()
+                publisher = create_zmq_publisher(
+                    self,
+                    backend=backend,
                     attn_dp_rank=4,
                     endpoint=f"tcp://{host}:{port - 4}",
                     bind=bind,
                     topic=topic,
+                )
+                self.assertIsInstance(
+                    publisher,
+                    RustZmqEventPublisher if backend == "rust" else ZmqEventPublisher,
                 )
                 source = publisher.describe_local_source(64)
                 self.assertEqual(
@@ -85,7 +104,7 @@ class TestLocalKvEventSource(CustomTestCase):
 
     def test_wildcard_bind_reports_the_advertised_host(self):
         port = get_free_port()
-        publisher = self._publisher(endpoint=f"tcp://*:{port}")
+        publisher = create_zmq_publisher(self, endpoint=f"tcp://*:{port}")
         self.assertEqual(
             publisher.describe_local_source(64, advertise_host="10.1.2.3")["endpoint"],
             f"tcp://10.1.2.3:{port}",
@@ -118,25 +137,90 @@ class TestLocalKvEventSource(CustomTestCase):
             off = EventPublisherFactory.create(config, local_relay=True)
             self.assertIsNone(off.local_relay_endpoint())
 
-        publisher = self._publisher(local_relay=True, endpoint="inproc://kv-relay-test")
-        relay = {
-            "endpoint": publisher.local_relay_endpoint(),
-            "topic": "",
-            "dp_rank": 0,
-        }
-        self._assert_event_received(publisher, relay)
+        for backend, endpoint in (
+            ("python", "inproc://kv-relay-test"),
+            ("rust", f"tcp://127.0.0.1:{get_free_port_below_ephemeral()}"),
+        ):
+            with self.subTest(backend=backend):
+                publisher = create_zmq_publisher(
+                    self,
+                    backend=backend,
+                    local_relay=True,
+                    endpoint=endpoint,
+                    bind=True,
+                )
+                self.assertIsInstance(
+                    publisher,
+                    RustZmqEventPublisher if backend == "rust" else ZmqEventPublisher,
+                )
+                relay = publisher.local_relay_endpoint()
+                self.assertTrue(relay.startswith("ipc://"))
+                self._assert_event_received(
+                    publisher, {"endpoint": relay, "topic": "", "dp_rank": 0}
+                )
+                publisher.shutdown()
+                self.assertFalse(
+                    os.path.exists(os.path.dirname(relay[len("ipc://") :]))
+                )
 
     def test_relay_socket_that_cannot_bind_leaves_the_launch_running(self):
         """A TMPDIR too long for a socket path turns off only the gRPC stream."""
         long_tmpdir = os.path.join(tempfile.mkdtemp(), "d" * 120)
         os.mkdir(long_tmpdir)
         self.addCleanup(shutil.rmtree, os.path.dirname(long_tmpdir))
-        with patch.object(tempfile, "tempdir", long_tmpdir):
-            publisher = self._publisher(
-                local_relay=True, endpoint="inproc://kv-relay-too-long"
+        for backend, endpoint in (
+            ("python", "inproc://kv-relay-too-long"),
+            ("rust", f"tcp://127.0.0.1:{get_free_port_below_ephemeral()}"),
+        ):
+            with (
+                self.subTest(backend=backend),
+                patch.object(tempfile, "tempdir", long_tmpdir),
+            ):
+                publisher = create_zmq_publisher(
+                    self,
+                    backend=backend,
+                    local_relay=True,
+                    endpoint=endpoint,
+                    bind=True,
+                )
+                self.assertIsNone(publisher.local_relay_endpoint())
+                self.assertEqual(os.listdir(long_tmpdir), [])
+
+
+class TestKvEventPublisherBackend(CustomTestCase):
+    def test_rust_backend_leaves_unsupported_endpoints_to_python(self):
+        """The Rust publisher only binds, has no inproc or abstract ipc transport
+        and does not resolve host names; selecting it there would turn a working
+        config into a startup failure or a bind on another address."""
+        for config in (
+            dict(endpoint="inproc://kv-fallback-test"),
+            dict(endpoint=f"ipc://@kv-fallback-{get_free_port()}"),
+            dict(endpoint=f"tcp://127.0.0.1:{get_free_port()}"),
+            dict(endpoint=f"tcp://localhost:{get_free_port()}", bind=True),
+            dict(
+                endpoint=f"tcp://*:{get_free_port()}",
+                replay_endpoint="inproc://kv-fallback-replay",
+            ),
+        ):
+            with self.subTest(config=config):
+                publisher = create_zmq_publisher(self, backend="rust", **config)
+                self.assertIsInstance(publisher, ZmqEventPublisher)
+
+    def test_unknown_backend_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "SGLANG_KV_EVENT_PUBLISHER_BACKEND"):
+            create_zmq_publisher(
+                self, backend="cpp", endpoint=f"tcp://*:{get_free_port()}"
             )
-        self.assertIsNone(publisher.local_relay_endpoint())
-        self.assertEqual(os.listdir(long_tmpdir), [])
+
+
+class TestNullPublisherConfig(CustomTestCase):
+    def test_config_without_a_real_publisher_builds_the_noop(self):
+        """A config that names the "null" publisher, or omits the key (the schema
+        default), builds the no-op publisher instead of failing at startup."""
+        for config in ({"publisher": "null"}, {"endpoint": "tcp://*:5557"}):
+            with self.subTest(config=config):
+                publisher = EventPublisherFactory.create(json.dumps(config))
+                self.assertIsInstance(publisher, NullEventPublisher)
 
 
 class TestShutdown(CustomTestCase):
@@ -463,25 +547,42 @@ class TestNamespacedBlockHash(CustomTestCase):
 class TestReplay(CustomTestCase):
     def test_router_serves_buffered_batches_then_end_seq(self):
         # The router's DEALER client relies on this exact framing.
+        for backend in ("python", "rust"):
+            with self.subTest(backend=backend):
+                self._assert_replay_framing(backend)
+
+    def _assert_replay_framing(self, backend):
         replay = f"tcp://127.0.0.1:{get_free_port()}"
-        publisher = ZmqEventPublisher(
-            attn_dp_rank=0,
-            endpoint="inproc://kv-replay-test",
+        publisher = create_zmq_publisher(
+            self,
+            backend=backend,
+            endpoint=f"tcp://*:{get_free_port()}",
             replay_endpoint=replay,
             topic="kv@prefill@model",
         )
         dealer = zmq.Context.instance().socket(zmq.DEALER)
+        self.addCleanup(dealer.close, linger=0)
         dealer.setsockopt(zmq.RCVTIMEO, 5000)
         dealer.connect(replay)
-        try:
-            for _ in range(3):
-                publisher.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
-            publisher._event_queue.join()
+        # Batch 1 arrives pre-encoded, as the Rust tree core hands it over, and
+        # must go out as the same bytes as the batch built in Python.
+        cleared = EncodedKVEvents(
+            count=1, data=msgspec.msgpack.encode(AllBlocksCleared())
+        )
+        publisher.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
+        publisher.publish_encoded(ts=1.0, events=cleared)
+        publisher.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
+        # Ask until batch 1 is buffered; a replay that comes too early holds only
+        # the end marker.
+        deadline = time.monotonic() + 5
+        while True:
             dealer.send_multipart([b"", (1).to_bytes(8, "big")])
-            frames = [dealer.recv_multipart() for _ in range(3)]
-        finally:
-            dealer.close(linger=0)
-            publisher.shutdown()
+            frames = [dealer.recv_multipart()]
+            while frames[-1][2] != ZmqEventPublisher.END_SEQ:
+                frames.append(dealer.recv_multipart())
+            if len(frames) == 3 or time.monotonic() > deadline:
+                break
+            time.sleep(0.01)
         self.assertEqual([len(f) for f in frames], [4, 4, 4])
         seqs = [int.from_bytes(f[2], "big", signed=True) for f in frames]
         self.assertEqual(seqs, [1, 2, -1])
@@ -492,6 +593,7 @@ class TestReplay(CustomTestCase):
             self.assertEqual(batch.events, [AllBlocksCleared()])
             self.assertEqual(batch.attn_dp_rank, 0)
         self.assertEqual(frames[2][3], b"")
+        self.assertEqual(frames[0][3], frames[1][3])
 
 
 class TestZmqReplayBackpressure(CustomTestCase):

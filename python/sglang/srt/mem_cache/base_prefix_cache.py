@@ -38,6 +38,7 @@ from sglang.srt.observability.metrics_collector import (
 from sglang.srt.runtime_context import get_observability, get_parallel
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.kv_events import EncodedKVEvents
     from sglang.srt.managers.cache_controller import HiCacheController
     from sglang.srt.managers.kv_hints import KvHintsEnvelope
     from sglang.srt.managers.req import Req, ReqKvInfo
@@ -887,6 +888,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
 
     def take_events(self):
         return [] if self.kv_events is None else self.kv_events.take()
+
+    def take_encoded_events(self) -> Optional[EncodedKVEvents]:
+        """The queued events as msgpack, or None when this cache encodes none
+        natively; the caller then uses take_events."""
+        return None
 
     def supports_swa(self) -> bool:
         return False
