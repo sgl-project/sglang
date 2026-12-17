@@ -144,6 +144,7 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         eviction_interval: int,
         checkpoint_interval: int = 0,
         decode_retire_lag: int = 0,
+        reprefill_tail_tokens: int = 0,
         chunk_align: int | None = None,
         shares_prefixes: bool = True,
     ) -> int | None:

@@ -662,6 +662,10 @@ def post(
         return torch.empty((0, cfg.mult, x.shape[-1]), dtype=x.dtype, device=x.device)
 
     if _is_npu:
+        if cfg.pre_from_prev and not is_npu_arch35():
+            from sglang.srt.hardware_backend.npu.dsv4.dsv4_mhc import post as post_npu
+
+            return post_npu(x, residual, post_mix, comb)
         if cfg.pre_from_prev and is_npu_arch35():
             # V4.1 (A5) CANN mhc_post(x, hRes, hOut, hPost): the residual is
             # the base stream, comb its res-mixing matrix, x the sublayer
