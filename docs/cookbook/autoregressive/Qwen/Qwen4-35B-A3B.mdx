@@ -293,6 +293,133 @@ The command keeps 32 of 256 routed experts per layer on the GPU. The backing sto
 
 `RadixArk/Qwen4-35B-A3B-NVFP4` and `nvidia/Qwen4-35B-A3B-NVFP4` are both ModelOpt `MIXED_PRECISION` exports with the same layout: the routed experts are NVFP4 (W4A4, group size 16), the n-gram PLE table is FP8 E4M3, and everything else, including the MTP head and the vision tower, stays BF16. Neither export quantizes the KV cache. SGLang resolves both to `modelopt_mixed`, so do not pass `--quantization`. The two exports carry the same tensors and differ only in their calibrated scales, so the **NVFP4 (NVIDIA)** option uses the same flags as **NVFP4** on every platform.
 
+<a id="speculative-crossover-rtx-pro-6000" />
+
+### 2.10 Speculative decoding concurrency crossovers & reasoning accuracy on RTX PRO 6000
+
+Speculative decoding (**MTP** and **DFlash2**) speeds up single-user and low-concurrency decode on RTX PRO 6000 (96 GB), but flips below autoregressive (**None**) throughput at moderate-to-high concurrency as draft verification overhead saturates compute. The measurements below come from an open benchmark sweep on `lmsysorg/sglang:qwen4` across `Qwen/Qwen4-35B-A3B` (BF16), `Qwen/Qwen4-35B-A3B-FP8`, and `RadixArk/Qwen4-35B-A3B-NVFP4` (`RadixArk/Qwen4-35B-A3B-Dflash2` for DFlash2) on 1x RTX PRO 6000 PCIe (96 GB), published in [Spheron Research Study 7](https://www.spheron.network/research/qwen4-35b-a3b-quantization-mtp/) (raw CSVs on [GitHub](https://github.com/spheronai/research/tree/main/2026-12-12-qwen4-35b-a3b-quantization-mtp) and [Hugging Face](https://huggingface.co/datasets/spheron/qwen4-35b-a3b-quantization-mtp)).
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "18%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "10%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "15%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 8px", fontWeight: 700}}>Precision</th>
+      <th style={{textAlign: "left", padding: "10px 8px", fontWeight: 700}}>Strategy</th>
+      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700}}>C</th>
+      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700}}>None (tok/s)</th>
+      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700}}>Spec (tok/s)</th>
+      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700}}>Speedup</th>
+      <th style={{textAlign: "right", padding: "10px 8px", fontWeight: 700}}>TPOT (None / Spec)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{background: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 8px"}}>NVFP4 (RadixArk)</td>
+      <td style={{padding: "9px 8px"}}>MTP</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>165.62</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>212.10</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1.28x</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>5.95 / 4.56 ms</td>
+    </tr>
+    <tr style={{background: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 8px"}}>NVFP4 (RadixArk)</td>
+      <td style={{padding: "9px 8px"}}>MTP</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>8</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>944.22</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>996.44</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1.06x</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>8.25 / 7.47 ms</td>
+    </tr>
+    <tr style={{background: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 8px"}}>NVFP4 (RadixArk)</td>
+      <td style={{padding: "9px 8px"}}>MTP</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>16</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1,543.89</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1,488.55</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>0.96x</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>10.02 / 10.13 ms</td>
+    </tr>
+    <tr style={{background: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 8px"}}>NVFP4 (RadixArk)</td>
+      <td style={{padding: "9px 8px"}}>MTP</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>64</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>3,475.73</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>2,208.87</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>0.64x</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>17.44 / 17.78 ms</td>
+    </tr>
+    <tr style={{background: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 8px"}}>NVFP4 (RadixArk)</td>
+      <td style={{padding: "9px 8px"}}>DFlash2</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>2</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>288.70</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>314.19</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1.09x</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>6.80 / 6.03 ms</td>
+    </tr>
+    <tr style={{background: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 8px"}}>NVFP4 (RadixArk)</td>
+      <td style={{padding: "9px 8px"}}>DFlash2</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>4</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>549.79</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>487.73</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>0.89x</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>7.15 / 7.64 ms</td>
+    </tr>
+    <tr style={{background: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 8px"}}>FP8</td>
+      <td style={{padding: "9px 8px"}}>MTP</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>153.88</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>204.69</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1.33x</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>6.43 / 4.78 ms</td>
+    </tr>
+    <tr style={{background: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 8px"}}>FP8</td>
+      <td style={{padding: "9px 8px"}}>MTP</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>16</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1,245.96</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1,301.82</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1.05x</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>12.53 / 11.53 ms</td>
+    </tr>
+    <tr style={{background: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 8px"}}>FP8</td>
+      <td style={{padding: "9px 8px"}}>MTP</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>32</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1,914.94</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1,887.15</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>0.99x</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>16.28 / 16.25 ms</td>
+    </tr>
+    <tr style={{background: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 8px"}}>FP8</td>
+      <td style={{padding: "9px 8px"}}>MTP</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>64</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>2,816.79</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>1,892.25</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>0.67x</td>
+      <td style={{padding: "9px 8px", textAlign: "right"}}>21.90 / 16.35 ms</td>
+    </tr>
+  </tbody>
+</table>
+
+- **Concurrency rule of thumb:** Enable **MTP** for low-concurrency interactive traffic (`C <= 8` on NVFP4, `C <= 16` on FP8). Switch to **None** (autoregressive) for high-concurrency serving (`C >= 16–32`), where NVFP4 reaches **3,475.73 tok/s** at `C=64` (`17.44 ms` TPOT) and FP8 reaches **2,816.79 tok/s** (`21.90 ms` TPOT).
+- **Paired thinking-mode accuracy (120 AIME 24+25 rollouts, 175 LiveCodeBench v6, 393 MMLU-Pro Hard-393 per arm, 0% repetition loops):** `RadixArk/Qwen4-35B-A3B-NVFP4` held BF16 quality across AIME 24+25 (**90.83%** vs. **89.17%** BF16, **88.33%** FP8), LiveCodeBench v6 (**58.86%** vs. **60.57%** BF16, **57.71%** FP8), and MMLU-Pro Hard-393 (**40.46%** vs. **41.73%** BF16, **43.26%** FP8).
+- **Operational tips on RTX PRO 6000:**
+  - When serving BF16 on VM or container host kernels that lack HMM file-offload support, pass `--ple-offload-backend pinned` instead of `file`.
+  - On `lmsysorg/sglang:qwen4`, DFlash2 required `--speculative-draft-kv-cache-dtype bf16`.
+
 ## 3. Advanced Usage
 
 <Note>
