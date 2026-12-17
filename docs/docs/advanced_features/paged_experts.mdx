@@ -425,9 +425,10 @@ python -m sglang.launch_server \
 
 ### How a step runs
 
-1. The distinct experts a step routes to are split into waves of at most
-   `min(K, S)` experts; experts already resident or staged go first. The limit keeps every
-   miss of a wave inside the staging slots.
+1. The distinct experts a step routes to are sorted and split into waves of at most
+   `min(K, S)` experts, independent of what the cache currently holds; warm pages are
+   protected from eviction until their wave. Outputs are therefore bitwise identical
+   across prefetch settings. The limit keeps every miss of a wave inside the staging slots.
 2. Each wave pins its experts, evicts least-recently-used residents outside the wave, copies
    missing pages host-to-device (H2D) into staging slots, and promotes them to resident slots
    with device-to-device (D2D) copies. Transfers run on dedicated H2D and D2D streams.
@@ -443,7 +444,8 @@ python -m sglang.launch_server \
 
 Events are pooled per slot and reused only after `query()` reports completion; a stream that
 writes a slot first waits on the slot's previous event, and `close()` releases the streams.
-The compute stream never blocks on the host.
+The compute stream waits only on transfer events; the host reads routed ids and predicted
+ids once per layer.
 
 ### Configuration
 
@@ -469,7 +471,7 @@ planned on the host every step, so captured graphs cannot replay them.
 The process-wide `ExpertOffloadManager` (`get_offload_manager()`) owns the layers, gate
 weights, predictor and aggregated metrics. `snapshot()` reports per layer and totals:
 cache hit rate, prefetch accuracy, demand/prefetch H2D bytes, D2D bytes, useless prefetches,
-sampled exposed wait time, and device bytes.
+sampled exposed wait time (sum and mean per sampled wait), wait calls, and device bytes.
 
 ### Multi-device budget extension
 

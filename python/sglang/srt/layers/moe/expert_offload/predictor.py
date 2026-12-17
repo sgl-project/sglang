@@ -107,12 +107,16 @@ class NextLayerRouterPredictor:
 
     def __init__(self, gate_lookup: Callable[[int], Optional[torch.Tensor]]):
         self._gate_lookup = gate_lookup
+        self._stream = None
+        self._ready_event = None
         self._done_event = None
         self._ids_cpu: Optional[torch.Tensor] = None
         self._values_cpu: Optional[torch.Tensor] = None
 
     def close(self) -> None:
-        """Drop the predictor event and pinned buffers; recreated on next prediction."""
+        """Drop the predictor stream, events and pinned buffers; recreated on demand."""
+        self._stream = None
+        self._ready_event = None
         self._done_event = None
         self._ids_cpu = None
         self._values_cpu = None
@@ -143,12 +147,13 @@ class NextLayerRouterPredictor:
         return Prediction(layer_id=target, experts=experts)
 
     def start(self, ctx: PredictContext) -> PredictionHandle:
-        """Project the gate on the current stream and copy ids to pinned host memory.
+        """Project the gate on a side stream and copy ids to pinned host memory.
 
-        Decode is serial, so one pinned buffer pair and one event are reused; the
-        caller consumes result() before starting the next prediction. No host sync is
-        issued here: the copy completes before the event, which result() only waits on
-        if its query() still reports pending.
+        The gate must not sit in front of the caller's routing sync on the compute
+        stream. Decode is serial, so one side stream, two events and one pinned buffer
+        pair are reused; the caller consumes result() before starting the next
+        prediction. No host sync is issued here: the copy completes before the event,
+        which result() only waits on if query() still reports pending.
         """
         target, weight = self._target_and_weight(ctx)
         if weight is None:
@@ -157,18 +162,25 @@ class NextLayerRouterPredictor:
             return _ReadyPrediction(self.predict(ctx))
         width = min(max(ctx.top_k, 1), weight.shape[0])
         npu = torch.npu
-        if self._done_event is None:
+        if self._stream is None:
+            self._stream = npu.Stream()
+            self._ready_event = npu.Event()
             self._done_event = npu.Event()
+        stream = self._stream
+        ready = self._ready_event
         done = self._done_event
         ids_cpu, values_cpu = self._host_buffers(
             (ctx.hidden_states.shape[0], width)
         )
-        logits = F.linear(ctx.hidden_states, weight)
-        probs = torch.softmax(logits.float(), dim=-1)
-        values, ids = torch.topk(probs, k=width, dim=-1)
-        ids_cpu.copy_(ids, non_blocking=True)
-        values_cpu.copy_(values, non_blocking=True)
-        done.record(npu.current_stream())
+        ready.record(npu.current_stream())
+        stream.wait_event(ready)
+        with npu.stream(stream):
+            logits = F.linear(ctx.hidden_states, weight)
+            probs = torch.softmax(logits.float(), dim=-1)
+            values, ids = torch.topk(probs, k=width, dim=-1)
+            ids_cpu.copy_(ids, non_blocking=True)
+            values_cpu.copy_(values, non_blocking=True)
+            done.record(stream)
         return _AsyncNextLayerPrediction(
             done, ids_cpu, values_cpu, target, weight.shape[0]
         )
