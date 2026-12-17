@@ -114,6 +114,11 @@ class TestSearchPayloads(unittest.TestCase):
         for domains, excluded, expected in (
             (docs + spam, spam, (docs, [])),
             (None, spam, ([], spam)),
+            (
+                ["example.com"],
+                ["sub.example.com", *spam],
+                (["example.com"], ["sub.example.com"]),
+            ),
             (["sub.spam.example"], spam, None),
             (["   "], None, None),
         ):
@@ -121,13 +126,20 @@ class TestSearchPayloads(unittest.TestCase):
                 self.assertEqual(resolve_domain_filters(domains, excluded), expected)
 
     def test_each_backend_spells_the_resolved_filters_its_own_way(self):
-        epochal = EpochalClient("k")._search_payload("sglang", domains=["docs.io"])
-        self.assertEqual(epochal["domains"], ["docs.io"])
+        epochal = EpochalClient("k")._search_payload(
+            "sglang",
+            domains=["example.com"],
+            exclude_domains=["sub.example.com", "unrelated.example"],
+        )
+        self.assertEqual(epochal["domains"], ["example.com"])
+        self.assertEqual(epochal["exclude_domains"], ["sub.example.com"])
 
         # Exa rejects a payload carrying includeDomains and excludeDomains.
         exa = ExaClient("exa-secret")
-        allowed = exa._search_payload("sglang", domains=["docs.io"])
-        self.assertEqual(allowed["includeDomains"], ["docs.io"])
+        allowed = exa._search_payload(
+            "sglang", domains=["example.com"], exclude_domains=["sub.example.com"]
+        )
+        self.assertEqual(allowed["includeDomains"], ["example.com"])
         self.assertNotIn("excludeDomains", allowed)
         blocked = exa._search_payload("sglang", exclude_domains=["spam.example"])
         self.assertEqual(blocked["excludeDomains"], ["spam.example"])
@@ -136,14 +148,26 @@ class TestSearchPayloads(unittest.TestCase):
         self.assertEqual(exa._headers()[EXA_INTEGRATION_HEADER], EXA_INTEGRATION_NAME)
 
     def test_a_coordinate_that_is_not_a_finite_number_falls_back_to_the_country(self):
-        """NaN, infinity and 10**400 are not JSON numbers, so a client sending
-        one must get a country-only location rather than a failed request."""
+        """Non-numeric, boolean, non-finite and out-of-range coordinates drop out
+        to a country-only location rather than failing or sending bad geography."""
         client = EpochalClient("k")
-        for latitude in ("nope", float("inf"), float("nan"), 10**400):
-            with self.subTest(latitude=latitude):
+        for latitude, longitude in (
+            ("nope", 1.0),
+            (True, 1.0),
+            (float("inf"), 1.0),
+            (float("nan"), 1.0),
+            (10**400, 1.0),
+            (91.0, 1.0),
+            (1.0, -181.0),
+        ):
+            with self.subTest(latitude=latitude, longitude=longitude):
                 payload = client._search_payload(
                     "sglang",
-                    location={"country": "us", "latitude": latitude, "longitude": 1.0},
+                    location={
+                        "country": "us",
+                        "latitude": latitude,
+                        "longitude": longitude,
+                    },
                 )
                 self.assertEqual(payload["location"], "US")
         placed = client._search_payload(
@@ -258,6 +282,47 @@ class TestEpochalOverHttp(unittest.IsolatedAsyncioTestCase):
         pages = await self.client.contents([TARGET_URL])
         self.assertEqual(pages["results"][0]["error"], "TimeoutError")
 
+    async def test_cancellation_propagates_out_of_contents(self):
+        """CancelledError is a BaseException, not a per-URL fetch failure."""
+
+        async def cancelled(url):
+            raise asyncio.CancelledError()
+
+        self.client.fetch = cancelled
+        with self.assertRaises(asyncio.CancelledError):
+            await self.client.contents([TARGET_URL])
+
+    async def test_exa_post_filters_subdomain_exclusions_under_an_allowlist(self):
+        """Exa rejects payloads carrying both includeDomains and excludeDomains,
+        so narrower subdomain exclusions are filtered from the response."""
+        seen_payloads: list[dict] = []
+
+        async def handle_exa_search(request: web.Request):
+            seen_payloads.append(await request.json())
+            return web.json_response(
+                {
+                    "results": [
+                        {"url": "https://example.com/keep", "title": "Keep"},
+                        {"url": "https://sub.example.com/drop", "title": "Drop"},
+                        {"url": "https://a.sub.example.com/drop2", "title": "Drop 2"},
+                    ]
+                }
+            )
+
+        runner, base_url = await _start_mock_server({"/search": handle_exa_search})
+        client = ExaClient("exa-secret", base_url=base_url)
+        self.addAsyncCleanup(runner.cleanup)
+        self.addAsyncCleanup(client.close)
+
+        data = await client.search(
+            "sglang", domains=["example.com"], exclude_domains=["sub.example.com"]
+        )
+        self.assertEqual(seen_payloads[0]["includeDomains"], ["example.com"])
+        self.assertNotIn("excludeDomains", seen_payloads[0])
+        self.assertEqual(
+            [item["url"] for item in data["results"]], ["https://example.com/keep"]
+        )
+
     async def test_an_http_error_carries_its_status_and_the_vendor_message(self):
         async def unauthorized(request: web.Request):
             self.api_keys.append(request.headers.get("x-api-key", ""))
@@ -273,11 +338,16 @@ class TestEpochalOverHttp(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(runner.cleanup)
         self.addAsyncCleanup(client.close)
 
-        with self.assertRaises(SearchClientError) as refused:
-            await client.search("sglang")
+        with self.assertLogs(
+            "sglang.srt.entrypoints.search.epochal_client", "WARNING"
+        ) as logs:
+            with self.assertRaises(SearchClientError) as refused:
+                await client.search("sglang")
         self.assertEqual(refused.exception.status_code, 401)
         self.assertIn("bad key", str(refused.exception))
         self.assertEqual(self.api_keys, ["keyless"])
+        self.assertIn("keyless access", "\n".join(logs.output))
+        self.assertNotIn("rejected EPOCHAL_API_KEY", "\n".join(logs.output))
 
         with self.assertRaises(SearchClientError) as throttled:
             await client.fetch("https://docs.sglang.io")
