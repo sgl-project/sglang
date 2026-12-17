@@ -104,6 +104,9 @@ _QSA5_DEXT = os.environ.get("SGLANG_QSA5_DEXT", "0") == "1"
 # QSA5 DDXF (default off, q38_ab key; needs DDX): the draft decode pass's q/k norm-rope launch also stores the new K/V
 # into the E4M3 pool (rope_kv_write_target) and DDX's split-K reads q after its PDL wait (drops the write launch).
 _QSA5_DDXF = os.environ.get("SGLANG_QSA5_DDXF", "0") == "1"
+# QSA5 MAPPF (default off, q38_ab key): pool_decode_e4m3's split-K prefetches the row's req_to_token entries to L2
+# before its PDL wait (verify, DEX, DDX).
+_QSA5_MAPPF = os.environ.get("SGLANG_QSA5_MAPPF", "0") == "1"
 
 
 def _k14_tp_ok() -> bool:
@@ -2075,7 +2078,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q3, kc, vc, self.req_to_token_pool.req_to_token, row_requests.to(torch.int32),
                 indices if tok_in else indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
                 indexer.decode_logical_positions, loc.to(torch.int64), layer.scaling,
-                ratio=self.compress_ratio, gate=merge_gate, token_indices=tok_in,
+                ratio=self.compress_ratio, gate=merge_gate, token_indices=tok_in, map_pf=_QSA5_MAPPF,
             )
         else:
             from sglang.srt.layers.attention.qsa.pool_decode import qsa_pool_sparse_decode
@@ -2428,7 +2431,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k.dtype != kc.dtype, merge_gate is not None, prestored), rows)
         output = pool_decode_e4m3.sparse_decode_e4m3_lookup(
             q3, kc, vc, self.req_to_token_pool.req_to_token, row_requests, indices, metadata.sequence_lengths, loc,
-            layer.scaling, gate=merge_gate, q_post=prestored,
+            layer.scaling, gate=merge_gate, q_post=prestored, map_pf=_QSA5_MAPPF,
         )
         if merge_gate is not None:
             return output, True
