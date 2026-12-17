@@ -26,6 +26,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
@@ -227,6 +228,14 @@ def compute_yarn_parameters(
     return factor, low, high, attention_factor
 
 
+def _use_ep_invariant_combine(config) -> bool:
+    # Other models reuse the block or the decoder stage declaration.
+    return (
+        envs.SGLANG_QWEN3_EP_INVARIANT_COMBINE.get()
+        and config.model_type == "qwen3_moe"
+    )
+
+
 class Qwen3MoeSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -252,6 +261,27 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         if isinstance(quant_config, GGUFConfig):
             norm_topk_prob = False
 
+        tree_combine = _use_ep_invariant_combine(config)
+        if tree_combine and (
+            not _is_cuda
+            or quant_config is not None
+            or torch.get_default_dtype() != torch.bfloat16
+            or not self.moe_a2a_backend.is_none()
+            or self.tp_size != 1
+            or self.ep_size != get_parallel().tp_size
+            or get_exec().moe.init_expert_location != "trivial"
+            or get_exec().moe.enable_eplb
+            or get_exec().moe.ep_num_redundant_experts
+            or config.num_experts & (config.num_experts - 1)
+            or config.num_experts % self.ep_size
+            or config.hidden_size % self.ep_size
+        ):
+            raise ValueError(
+                "Qwen3 EP-invariant combine requires CUDA BF16, standard dispatch, "
+                "TP=EP, power-of-two experts evenly sharded in ID order, hidden "
+                "size divisible by EP, and no EPLB or redundant experts"
+            )
+
         self.experts = get_moe_impl_class(quant_config)(
             num_experts=config.num_experts + get_exec().moe.ep_num_redundant_experts,
             top_k=config.num_experts_per_tok,
@@ -261,6 +291,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("experts", prefix),
             routing_method_type=RoutingMethodType.Renormalize,
+            ep_invariant_combine=tree_combine,
         )
 
         # Router gate: description-driven quant. Only the offline ModelSlim path
@@ -873,6 +904,8 @@ class Qwen3MoeDecoderLayer(nn.Module):
             declare_ffn(
                 sparse=is_layer_sparse,
                 next_layer_sparse=is_next_layer_sparse,
+                # The tree already returns a complete output on every EP rank.
+                output_complete=_use_ep_invariant_combine(config),
             ),
         )
 

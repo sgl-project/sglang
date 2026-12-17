@@ -1,8 +1,8 @@
-"""Check MoE combine across EP sizes and benchmark its communication phase.
+"""Check and time the Qwen3 MoE EP-invariant combine.
 
 Run on one node, e.g. torchrun --standalone --nproc-per-node=4 <this file>.
 The same preweighted BF16 routes are used at every EP size. Routing, expert
-GEMMs and building the local partials are outside the timed region.
+GEMMs and building the reference are outside the timed region.
 """
 
 import argparse
@@ -11,6 +11,8 @@ from statistics import median
 
 import torch
 import torch.distributed as dist
+
+from sglang.kernels.ops.moe.ep_invariant_combine import ep_invariant_combine
 
 
 def pairwise(rows):
@@ -22,7 +24,6 @@ def pairwise(rows):
 
 def local_roots(rows, ids, experts, rank, world):
     # A deliberately simple dense oracle, chunked to bound scratch memory.
-    # A serving kernel would walk only the nonempty paths of the tree.
     tokens, _, hidden = rows.shape
     width = experts // world
     start = rank * width
@@ -37,21 +38,8 @@ def local_roots(rows, ids, experts, rank, world):
     return result
 
 
-def tree_exchange(partial, world):
-    # Each rank finishes the tree for 1/world of the output elements.
-    # all_to_all_single places received slices in source-rank order.
-    recv = torch.empty_like(partial)
-    dist.all_to_all_single(recv, partial)
-    root = pairwise(recv.view(world, -1)).bfloat16()
-    out = torch.empty_like(partial, dtype=torch.bfloat16)
-    dist.all_gather_into_tensor(out.view(-1), root)
-    return out
-
-
-def time_us(fn, warmup, repeats, prepare=None):
+def time_us(fn, warmup, repeats):
     for _ in range(warmup):
-        if prepare is not None:
-            prepare()
         fn()
     torch.cuda.synchronize()
     dist.barrier()
@@ -60,8 +48,6 @@ def time_us(fn, warmup, repeats, prepare=None):
         for _ in range(repeats)
     ]
     for start, end in events:
-        if prepare is not None:
-            prepare()
         start.record()
         fn()
         end.record()
@@ -101,20 +87,15 @@ def run(args, tokens):
         rows[0, :4] = torch.tensor([2**30, -(2**30), 1, 1], device="cuda")[:, None]
     reference = local_roots(rows, ids, args.experts, 0, 1).bfloat16()
     partial = local_roots(rows, ids, args.experts, rank, world)
-    slots = rows.masked_fill((ids // (args.experts // world) != rank).unsqueeze(-1), 0)
+    local = rows.masked_fill(
+        (ids // (args.experts // world) != rank).unsqueeze(-1), torch.nan
+    )
+    ids = ids.int()
 
-    buf = slots.clone()
+    def combine():
+        return ep_invariant_combine(local, ids, args.experts, dist.group.WORLD)
 
-    def exchange_slots():
-        # Each slot has a single writer. The result is still uncombined.
-        dist.all_reduce(buf)
-        return buf
-
-    def exchange_tree():
-        return tree_exchange(partial, world)
-
-    torch.testing.assert_close(exchange_slots(), rows, atol=0, rtol=0)
-    result = exchange_tree()
+    result = combine()
     torch.testing.assert_close(
         result.view(torch.int16), reference.view(torch.int16), atol=0, rtol=0
     )
@@ -123,15 +104,12 @@ def run(args, tokens):
     rounded = partial.bfloat16()
     dist.all_reduce(rounded)
     mismatches = (rounded.view(torch.int16) != reference.view(torch.int16)).sum().item()
-    slots_us = time_us(
-        exchange_slots, args.warmup, args.repeats, lambda: buf.copy_(slots)
-    )
-    tree_us = time_us(exchange_tree, args.warmup, args.repeats)
+    tree_us = time_us(combine, args.warmup, args.repeats)
     if rank == 0:
         print(
             f"EP={world} tokens={tokens} hidden={args.hidden} topk={args.topk} "
             f"tree_mismatches=0 rounded_mismatches={mismatches}/{result.numel()} "
-            f"slots_us={slots_us:.1f} tree_us={tree_us:.1f}"
+            f"combine_us={tree_us:.1f}"
         )
 
 

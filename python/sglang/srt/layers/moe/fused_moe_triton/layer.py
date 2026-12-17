@@ -454,6 +454,7 @@ class FusedMoE(torch.nn.Module):
         uses_expert_location: bool = True,
         allow_fp8_blockwise_tail: bool = False,
         host_backed_weights: bool = False,
+        ep_invariant_combine: bool = False,
     ):
         super().__init__()
         if params_dtype is None:
@@ -547,6 +548,12 @@ class FusedMoE(torch.nn.Module):
             hidden_size = round_up(hidden_size, 256)
         self.hidden_size = hidden_size
 
+        self.ep_invariant_combine = ep_invariant_combine
+        if ep_invariant_combine:
+            # Keep the router multiplication in the down-GEMM epilogue. The
+            # fixed tree needs one weighted row per route before any local sum.
+            inplace = False
+            no_combine = True
         self.moe_runner_config = MoeRunnerConfig(
             num_experts=num_experts,
             num_local_experts=self.num_local_experts,
@@ -560,6 +567,7 @@ class FusedMoE(torch.nn.Module):
             apply_router_weight_on_input=apply_router_weight_on_input,
             inplace=inplace,
             no_combine=no_combine,
+            no_combine_keep_router_weight=ep_invariant_combine,
             no_combine_rows=no_combine_rows,
             routed_scaling_factor=routed_scaling_factor,
             gemm1_alpha=gemm1_alpha,
@@ -698,6 +706,12 @@ class FusedMoE(torch.nn.Module):
         _validate_gluon_quant_method(self, self.quant_method)
         self.quant_method.create_moe_runner(self, self.moe_runner_config)
         self.runner_backend = self.quant_method.get_moe_runner_backend(self)
+        if ep_invariant_combine and (
+            self.runner_backend is None or not self.runner_backend.is_triton()
+        ):
+            raise ValueError(
+                "EP-invariant combine requires --moe-runner-backend triton"
+            )
         self.moe_runner_config.runner_backend = self.runner_backend
         self._set_runner_flags()
         self.supports_deferred_finalize = (
@@ -2006,6 +2020,18 @@ class FusedMoE(torch.nn.Module):
             final_hidden_states = final_hidden_states[
                 ..., :origin_hidden_states_dim
             ].contiguous()
+
+        if self.ep_invariant_combine:
+            from sglang.kernels.ops.moe.ep_invariant_combine import ep_invariant_combine
+
+            # Standard dispatch remaps a copy. The original IDs still index
+            # the global tree, including routes owned by other ranks.
+            return ep_invariant_combine(
+                final_hidden_states,
+                topk_output.topk_ids,
+                self.num_experts,
+                get_parallel().moe_ep_group.device_group,
+            )
 
         if self.reduce_results and (self.moe_tp_size > 1 or self.moe_ep_size > 1):
             final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
