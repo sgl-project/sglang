@@ -383,10 +383,10 @@ for where in runner container; do
   echo "=== tls probe: $where ==="
   if [[ $where == runner ]]; then
     command -v python3 >/dev/null && python3 /tmp/tls_probe.py "$PROBE_HOST" || echo "no python3 on runner"
-    cat /sys/class/net/eth0/mtu 2>/dev/null; ip -br addr 2>/dev/null | head -5
+    echo "runner eth0 mtu=$(cat /sys/class/net/eth0/mtu 2>/dev/null)"
   else
     docker cp /tmp/tls_probe.py "$CI_CONTAINER_NAME":/tmp/tls_probe.py && docker exec "$CI_CONTAINER_NAME" python3 /tmp/tls_probe.py "$PROBE_HOST" || true
-    docker exec "$CI_CONTAINER_NAME" sh -c 'curl -V | head -1; openssl version' || true
+    docker exec "$CI_CONTAINER_NAME" sh -c 'curl -V | head -1; openssl version; echo container eth0 mtu=$(cat /sys/class/net/eth0/mtu)' || true
   fi
 done
 echo "=== dind MTU ==="
