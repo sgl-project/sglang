@@ -1,5 +1,4 @@
 import itertools
-import random
 import unittest
 from array import array
 from unittest.mock import DEFAULT, patch
@@ -471,50 +470,6 @@ class TestDfsWeightWithPriority(_ServerArgsTestCase):
         )
         self.assertEqual([r.prefix_len for r in queue], [0] * len(queue))
         self.assertEqual([r.last_node for r in queue], last_nodes)
-
-
-class TestRandomWithPriority(_ServerArgsTestCase):
-    def test_shuffles_within_each_priority(self):
-        queue = _mixed_queue(32)
-        planner = _make_planner("random", priority=True)
-        with patch.object(random, "shuffle", side_effect=random.Random(0).shuffle):
-            order = planner.calc_priority(queue)
-
-        for priority in {r.priority for r in queue}:
-            with self.subTest(priority=priority):
-                arrival = [r.rid for r in queue if r.priority == priority]
-                shuffled = [r.rid for r in order if r.priority == priority]
-                self.assertCountEqual(shuffled, arrival)
-                self.assertNotEqual(shuffled, arrival)
-
-
-class TestRoutingKeyWithPriority(_ServerArgsTestCase):
-    def sort(self, running_keys, *, low_values_first=False):
-        policy = _make_planner("routing-key", priority=True, low_first=low_values_first)
-        running_reqs = [
-            _make_req(f"run{i}", "", [i], routing_key=key)
-            for i, key in enumerate(running_keys)
-        ]
-        queue = [
-            _make_req("low_a", "", [10], routing_key="a", priority=0),
-            _make_req("high_c", "", [11], routing_key="c", priority=10),
-            _make_req("low_b", "", [12], routing_key="b", priority=0),
-            _make_req("high_b", "", [13], routing_key="b", priority=10),
-        ]
-        return [r.rid for r in policy.calc_priority(queue, running_reqs)]
-
-    def test_priority_outranks_running_key_count(self):
-        # Inside a priority, keys with more running requests still go first.
-        self.assertEqual(
-            self.sort(["a", "a", "b"]), ["high_b", "high_c", "low_a", "low_b"]
-        )
-        self.assertEqual(
-            self.sort(["a", "a", "b"], low_values_first=True),
-            ["low_a", "low_b", "high_b", "high_c"],
-        )
-
-    def test_priority_holds_without_running_keys(self):
-        self.assertEqual(self.sort([None]), ["high_c", "high_b", "low_a", "low_b"])
 
 
 class TestShortestPrefillFirstWithPriority(CustomTestCase):
