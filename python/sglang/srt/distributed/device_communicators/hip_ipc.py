@@ -184,6 +184,43 @@ class HipRTLibrary:
         )
 
 
+class SharedSetupError(RuntimeError):
+    """A collective IPC step failed on at least one rank.
+
+    Raised by the same step on every rank of the group, so the ranks stay in
+    step: either all of them complete a setup or all of them abandon it.
+    """
+
+
+def exchange(group: Optional[ProcessGroup], value, error, what: str) -> list:
+    """Gather ``value`` from every rank, or fail on every rank together.
+
+    A rank whose local work failed must still take part in the collective:
+    skipping it would leave its peers blocked in the gather, or worse, running
+    a path this rank has abandoned. So the failure travels in the payload.
+    ``error`` is this rank's local exception (or message), ``None`` on success.
+    If any rank reports one, every rank raises :class:`SharedSetupError` here.
+
+    Returns the gathered values in global rank order.
+    """
+    world_size = dist.get_world_size(group=group)
+    report = None if error is None else f"{type(error).__name__}: {error}"
+    gathered: list = [None] * world_size
+    dist.all_gather_object(gathered, (value, report), group=group)
+    failed = {r: msg for r, (_, msg) in enumerate(gathered) if msg is not None}
+    if failed:
+        raise SharedSetupError(
+            f"{what} failed on rank(s) {sorted(failed)}: "
+            + "; ".join(f"rank {r}: {msg}" for r, msg in sorted(failed.items()))
+        )
+    return [v for v, _ in gathered]
+
+
+def agree(group: Optional[ProcessGroup], error, what: str) -> None:
+    """Collective check that a rank-local step succeeded on every rank."""
+    exchange(group, None, error, what)
+
+
 def create_shared_buffer(
     size_in_bytes: int,
     group: Optional[ProcessGroup] = None,
@@ -234,35 +271,48 @@ def create_shared_tensor(
 
     ``peer_pointers`` is in global rank order; entry ``rank`` aliases
     ``tensor.data_ptr()``.
+
+    Collective, and all-or-nothing across the group: a failure on any rank,
+    whether exporting its own tensor or mapping a peer's, raises
+    :class:`SharedSetupError` on every rank with nothing left mapped.
     """
     import torch
 
-    lib = HipRTLibrary()
-    # Always zero-initialised: the synchronisation rows require counters to
-    # start at zero, and a zeroed staging buffer is harmless.
-    tensor = torch.zeros(shape, dtype=dtype, device=device)
-
-    data_ptr = tensor.data_ptr()
-    base_value, _ = lib.get_address_range(data_ptr)
-    offset = data_ptr - base_value
-    handle = lib.get_ipc_handle(ctypes.c_void_p(base_value))
-
-    world_size = dist.get_world_size(group=group)
     rank = dist.get_rank(group=group)
-    payload = [None] * world_size
-    dist.all_gather_object(payload, (handle, offset), group=group)
+    tensor, data_ptr, local, error = None, 0, None, None
+    try:
+        lib = HipRTLibrary()
+        # Always zero-initialised: the synchronisation rows require counters to
+        # start at zero, and a zeroed staging buffer is harmless.
+        tensor = torch.zeros(shape, dtype=dtype, device=device)
+        data_ptr = tensor.data_ptr()
+        base_value, _ = lib.get_address_range(data_ptr)
+        local = (
+            lib.get_ipc_handle(ctypes.c_void_p(base_value)),
+            data_ptr - base_value,
+        )
+    except Exception as exc:  # noqa: BLE001 - reported to the group below
+        error = exc
+    payload = exchange(group, local, error, "exporting a shared tensor")
 
     pointers: List[int] = []
     opened_bases: List[int] = []
-    for i, (h, off) in enumerate(payload):
-        if i == rank:
-            pointers.append(data_ptr)
-        else:
-            peer_base = lib.open_ipc_handle(h)
-            opened_bases.append(peer_base)
-            pointers.append(peer_base + off)
-    if pointers[rank] != data_ptr:
-        raise RuntimeError("local IPC pointer does not alias the source tensor")
+    error = None
+    try:
+        for i, (h, off) in enumerate(payload):
+            if i == rank:
+                pointers.append(data_ptr)
+            else:
+                peer_base = lib.open_ipc_handle(h)
+                opened_bases.append(peer_base)
+                pointers.append(peer_base + off)
+    except Exception as exc:  # noqa: BLE001 - reported to the group below
+        error = exc
+    try:
+        agree(group, error, "mapping the peers' shared tensor")
+    except SharedSetupError:
+        close_shared_tensor(opened_bases)
+        raise
     # `opened_bases` must be handed to close_shared_tensor(); closing
     # base+offset is invalid, and the local side is owned by torch.
     return tensor, pointers, opened_bases
@@ -306,45 +356,68 @@ def register_peer_pointers(tensors, group: Optional[ProcessGroup] = None):
     Returns ``(rows, opened_bases)`` where ``rows[i]`` is the global-rank-ordered
     peer pointer list for ``tensors[i]``.
 
-    Every rank must pass the same number of tensors in the same order.
-    """
-    lib = HipRTLibrary()
-    local = []
-    for t in tensors:
-        data_ptr = t.data_ptr()
-        base_value, _ = lib.get_address_range(data_ptr)
-        local.append(
-            (
-                lib.get_ipc_handle(ctypes.c_void_p(base_value)),
-                data_ptr - base_value,
-            )
-        )
+    Every rank must pass the same number of tensors in the same order, and
+    every rank must call this, including one with nothing to publish: the
+    count check below runs on the gathered lists, so a rank that skipped the
+    call would leave its peers blocked instead of reporting the mismatch.
 
+    Collective, and all-or-nothing like :func:`create_shared_tensor`: a count
+    mismatch or a failure on any rank raises :class:`SharedSetupError` on every
+    rank with nothing left mapped.
+    """
     world_size = dist.get_world_size(group=group)
     rank = dist.get_rank(group=group)
-    gathered = [None] * world_size
-    dist.all_gather_object(gathered, local, group=group)
-    if any(len(g) != len(local) for g in gathered):
-        raise RuntimeError("ranks captured different numbers of collective sites")
+    local, error = [], None
+    try:
+        lib = HipRTLibrary() if tensors else None
+        for t in tensors:
+            data_ptr = t.data_ptr()
+            base_value, _ = lib.get_address_range(data_ptr)
+            local.append(
+                (
+                    lib.get_ipc_handle(ctypes.c_void_p(base_value)),
+                    data_ptr - base_value,
+                )
+            )
+    except Exception as exc:  # noqa: BLE001 - reported to the group below
+        error = exc
+    gathered = exchange(group, local, error, "exporting captured activations")
+    counts = [len(g) for g in gathered]
+    if len(set(counts)) != 1:
+        raise SharedSetupError(
+            "ranks captured different numbers of collective sites: "
+            f"{counts} (in rank order)"
+        )
+    if not counts[0]:
+        return [], []
 
     rows, opened_bases = [], []
-    # Reopening the same segment handle repeatedly is wasteful and can exhaust
-    # the mapping table, so cache per (rank, handle).
-    cache = {}
-    for i in range(len(local)):
-        row = []
-        for r in range(world_size):
-            handle, offset = gathered[r][i]
-            if r == rank:
-                row.append(tensors[i].data_ptr())
-                continue
-            key = (r, handle)
-            if key not in cache:
-                peer_base = lib.open_ipc_handle(handle)
-                cache[key] = peer_base
-                opened_bases.append(peer_base)
-            row.append(cache[key] + offset)
-        rows.append(row)
+    error = None
+    try:
+        # Reopening the same segment handle repeatedly is wasteful and can
+        # exhaust the mapping table, so cache per (rank, handle).
+        cache = {}
+        for i in range(len(local)):
+            row = []
+            for r in range(world_size):
+                handle, offset = gathered[r][i]
+                if r == rank:
+                    row.append(tensors[i].data_ptr())
+                    continue
+                key = (r, handle)
+                if key not in cache:
+                    peer_base = lib.open_ipc_handle(handle)
+                    cache[key] = peer_base
+                    opened_bases.append(peer_base)
+                row.append(cache[key] + offset)
+            rows.append(row)
+    except Exception as exc:  # noqa: BLE001 - reported to the group below
+        error = exc
+    try:
+        agree(group, error, "mapping the peers' captured activations")
+    except SharedSetupError:
+        close_shared_tensor(opened_bases)
+        raise
     return rows, opened_bases
 
 
