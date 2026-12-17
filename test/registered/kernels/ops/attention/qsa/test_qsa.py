@@ -1,6 +1,7 @@
 import sys
 from itertools import accumulate
 from types import MethodType, ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -192,7 +193,7 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
     monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: True)
     monkeypatch.setattr("sglang.srt.utils.is_hip", lambda: False)
     monkeypatch.setattr(attn_ops, "can_use_kda_qwen38_qsa_sm121", fake_can_use)
-    monkeypatch.setattr(attn_ops, "qwen38_qsa_sm121_varlen", fake_kda)
+    monkeypatch.setattr(attn_ops, "get_kernel", lambda *args: fake_kda)
     monkeypatch.setitem(sys.modules, "flash_attn", flash_attn)
 
     try:
@@ -210,6 +211,7 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
             is kda_sentinel
         )
         assert fn(None, None, None, None, None, 1, 2048) is kda_sentinel
+        assert fn(None, None, None, None, None, 2, 2048) is fallback_sentinel
         allow_kda = False
         assert (
             fn(
@@ -228,6 +230,7 @@ def test_qsa_sm121_resolves_kda_varlen_kernel_with_fallback(monkeypatch):
             "kda",
             ("can_use", 2048),
             "kda",
+            "fallback",
             ("can_use", 2048),
             "fallback",
         ]
@@ -260,30 +263,45 @@ def test_qsa_sm121_head_topology_gate(num_q_heads, num_kv_heads, expected):
 
 
 @pytest.mark.parametrize(
-    "hip,sm121,kda_ok,expected",
-    [
-        (True, False, False, True),
-        (False, False, False, False),
-        (False, True, True, False),
-        (False, True, False, True),
-    ],
+    "batch,num_q_heads,expected",
+    [(128, 6, "kda"), (128, 3, "kda"), (129, 6, "fallback"), (160, 3, "fallback")],
 )
-def test_qsa_packed_decode_generic_triton_fallback(
-    monkeypatch, hip, sm121, kda_ok, expected
-):
-    monkeypatch.setattr(qsa_backend_module, "is_hip", lambda: hip)
-    monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: sm121)
+def test_qsa_sm121_packed_decode_dispatch(monkeypatch, batch, num_q_heads, expected):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    import sglang.kernels.ops.attention as attn_ops
+
+    monkeypatch.setattr("sglang.srt.utils.is_sm121", lambda: True)
     monkeypatch.setattr(
-        "sglang.kernels.ops.attention.can_use_kda_qwen38_qsa_sm121",
-        lambda *args: kda_ok,
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(major=12, minor=1),
     )
+    kda = Mock(return_value="kda")
+    fallback = Mock(return_value="fallback")
+    monkeypatch.setattr(attn_ops, "get_kernel", lambda *args: kda)
+    monkeypatch.setattr(
+        qsa_backend_module, "_resolve_default_flash_attn_varlen_func", lambda: fallback
+    )
+
+    resolver = qsa_backend_module._resolve_flash_attn_varlen_func
+    resolver.cache_clear()
+    try:
+        with FakeTensorMode():
+            q = torch.empty(
+                batch, num_q_heads, 256, dtype=torch.bfloat16, device="cuda:0"
+            )
+            kv = q.new_empty((batch * FINAL_TOPK, 1, 256))
+            cu = q.new_empty((batch + 1,), dtype=torch.int32)
+            assert resolver()(q, kv, kv, cu, cu, 1, FINAL_TOPK) == expected
+    finally:
+        resolver.cache_clear()
+
+
+def test_qsa_sm121_direct_call_validates_inputs():
     tensor = torch.empty(0)
-    assert (
-        qsa_backend_module._packed_decode_uses_generic_triton(
-            tensor, tensor, tensor, tensor, tensor, FINAL_TOPK
-        )
-        is expected
-    )
+    with pytest.raises(ValueError, match="unsupported SM121 QSA call"):
+        qwen38_qsa_sm121_varlen(tensor, tensor, tensor, tensor, tensor)
 
 
 @pytest.mark.parametrize(
@@ -371,16 +389,37 @@ def test_qsa_sm121_compaction_and_attention_match_sparse_reference(
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
 
 
+def _run_sm121_packed_decode(
+    q, k_cache, v_cache, req_to_token, indices, sequence_lengths
+):
+    backend = QwenSparseAttnBackend()
+    backend.token_to_kv_pool = routed(
+        SimpleNamespace(
+            get_key_buffer=lambda layer_id: k_cache,
+            get_value_buffer=lambda layer_id: v_cache,
+        )
+    )
+    backend.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
+    backend.forward_metadata = SimpleNamespace(
+        sequence_lengths=sequence_lengths,
+        row_req_pool_indices=None,
+        is_cuda_graph=False,
+    )
+    layer = SimpleNamespace(layer_id=0, scaling=q.shape[-1] ** -0.5)
+    forward_batch = SimpleNamespace(
+        req_pool_indices=torch.arange(q.shape[0], dtype=torch.int32, device=q.device)
+    )
+    return backend._forward_paged_attention(q, layer, forward_batch, indices)
+
+
 @pytest.mark.parametrize(
     "num_q_heads,num_kv_heads",
     [(12, 1), (6, 1), (3, 1)],
     ids=["tp2", "tp4", "tp8"],
 )
-def test_qsa_sm121_large_batch_decode_falls_back_to_generic_triton(
-    num_q_heads, num_kv_heads
+def test_qsa_sm121_large_batch_varlen_matches_sparse_reference(
+    monkeypatch, num_q_heads, num_kv_heads
 ):
-    """Past the KDA kernel's 128-row envelope the packed decode must take the
-    generic Triton GQA kernel and still match the sparse reference."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 1):
         pytest.skip("SM121-only dispatch")
     torch.manual_seed(2029)
@@ -411,52 +450,20 @@ def test_qsa_sm121_large_batch_decode_falls_back_to_generic_triton(
         device=device,
     )
     v_cache = torch.randn_like(k_cache)
-    valid_counts = torch.empty(batch, dtype=torch.int32, device=device)
-    cu_k = torch.empty(batch + 1, dtype=torch.int32, device=device)
-    cu_q = torch.arange(batch + 1, dtype=torch.int32, device=device)
-    qwen_sparse_fa2_cu_seqlens_triton(
-        sequence_lengths.to(device), indices, valid_counts, cu_k, batch, topk
+    fallback = Mock(wraps=qsa_backend_module._resolve_default_flash_attn_varlen_func())
+    monkeypatch.setattr(
+        qsa_backend_module, "_resolve_default_flash_attn_varlen_func", lambda: fallback
     )
-    packed_k = torch.empty(
-        batch * topk, num_kv_heads, head_dim, dtype=torch.bfloat16, device=device
-    )
-    packed_v = torch.empty_like(packed_k)
-    qwen_sparse_kv_extraction_compact_triton(
-        k_cache,
-        v_cache,
-        req_to_token,
-        torch.arange(batch, dtype=torch.int32, device=device),
-        indices,
-        sequence_lengths.to(device),
-        cu_k,
-        packed_k,
-        packed_v,
-        batch,
-        topk,
-    )
-    assert qsa_backend_module._packed_decode_uses_generic_triton(
-        q, packed_k, packed_v, cu_q, cu_k, topk
-    )
-
-    relative_indices = torch.arange(topk, dtype=torch.int32, device=device).expand(
-        batch, -1
-    )
-    relative_indices = relative_indices.masked_fill(
-        relative_indices >= valid_counts[:, None], -1
-    ).contiguous()
-    scale = head_dim**-0.5
-    actual = qsa_backend_module.sparse_gqa_packed_decode_triton(
-        q.contiguous(),
-        packed_k,
-        packed_v,
-        relative_indices,
-        cu_q,
-        cu_k,
-        valid_counts,
-        scale,
-    )
-    expected = qsa_sparse_attention(q, k_cache, v_cache, slots, scale)
-    assert valid_counts.tolist() == valid_counts_cpu
+    resolver = qsa_backend_module._resolve_flash_attn_varlen_func
+    resolver.cache_clear()
+    try:
+        actual = _run_sm121_packed_decode(
+            q, k_cache, v_cache, req_to_token, indices, sequence_lengths.to(device)
+        )
+        fallback.assert_called_once()
+    finally:
+        resolver.cache_clear()
+    expected = qsa_sparse_attention(q, k_cache, v_cache, slots, head_dim**-0.5)
     torch.testing.assert_close(
         actual.reshape(expected.shape), expected, rtol=2e-2, atol=2e-2
     )
@@ -2471,8 +2478,6 @@ def test_qsa_extend_reads_cached_prefix_in_place(
     matches the packed fallback bit for bit."""
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 9):
         pytest.skip("FP8-capable CUDA GPU required")
-    from unittest.mock import Mock
-
     torch.manual_seed(11)
     extend_lens = [40, 27]
     case = _qsa_prefix_case(cache_dtype, list(prefix_lens), extend_lens)

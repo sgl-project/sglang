@@ -9,23 +9,27 @@ The kernel is specialized for the packed QSA decode tensors captured from
 
 - BF16 query, key, value, and output with head dimension 256
 - one packed query row per sequence and device-side `cu_seqlens`
-- 12 query heads per KV head: TP1 uses 24Q/2KV and TP2 uses 12Q/1KV (the
-  KDA-qualified shapes); TP4 (6Q/1KV) and TP8 (3Q/1KV) replicate the single
-  KV head and run the same code with the unused tile rows masked
+- one or two KV heads per rank and up to 16 query heads per KV head
+- TP1 uses 24Q/2KV and TP2 uses 12Q/1KV. TP4 (6Q/1KV) and TP8 (3Q/1KV)
+  replicate KV heads across ranks.
 - all query-row counts in the validated `1 <= bs <= 128` envelope
 - `max_seqlen_k` capacity up to 2055 and captured logical selected-KV lengths
   up to 2051 rows per sequence
 
-The implementation groups the 12 query heads that share one KV head into one
-CTA, uses BF16 tensor-core QK/PV products with FP32 online-softmax state, and
-splits long KV rows across multiple CTAs. The last arriving split performs a
-stable FP32 merge and resets its device counter in the same launch. A
-host-visible shape/topology policy selects the two measured schedules, while
-the live device `cu_seqlens_k` selects one, two, four, or eight active splits
-without a host synchronization.
+Each CTA processes one group of query heads sharing a KV head and masks
+unused rows of its 16-row tile. The kernel uses BF16 tensor-core QK/PV products
+with FP32 online-softmax state and splits long KV rows across multiple CTAs.
+The last arriving split performs a stable FP32 merge and resets its device
+counter in the same launch. The host selects a schedule based on tensor
+shapes. On device, `cu_seqlens_k` selects one, two, four, or eight active
+splits without host synchronization.
 
-SM121 dispatch checks the exact Qwen3.8 contract and routes directly to this
-kernel; it is the only packed-QSA attention implementation added by this PR.
+On SM121, packed decode outside these limits (including batches above 128
+rows) uses the default varlen fallback from #55679. It tries FlashAttention 2
+first and uses the vendored FlashAttention 4 CuTe kernel if FA2 is unavailable.
+
+## TP1 and TP2 validation
+
 The KDA replay passed all 15 TP1/TP2 production tensors on two independent GB10
 GPUs, and the final source passed 150,000 consecutive launches with all
 counters returning to zero.
@@ -48,9 +52,3 @@ A follow-up extended-batch sweep covers both TP topologies, batch sizes
 passed with maximum relative L2 0.002410. Geomean speedup was 4.48x, the slowest
 case still improved by 1.58x, and no case regressed. The packaged scratch space
 is therefore sized for the largest tested batch, 128.
-
-Dispatch accepts any per-rank layout with one or two KV heads and at most 16
-query heads per KV head (the kernel's `BLOCK_M` tile), since a CTA loads only
-`NUM_Q_HEADS // NUM_KV_HEADS` query rows and masks the rest. Calls outside the
-contract (for example more than 128 rows) fall back to the generic Triton
-packed GQA decode in `qwen_sparse_attn_backend.py` instead of raising.

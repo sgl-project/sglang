@@ -80,7 +80,10 @@ def qwen38_qsa_sm121(
     """Run the KDA-generated Qwen3.8 packed QSA decode kernel."""
     global _logged_fast_path
     if not can_use_qwen38_qsa_sm121(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k):
-        raise ValueError("unsupported call for the KDA Qwen3.8 SM121 QSA kernel")
+        raise ValueError(
+            "unsupported SM121 QSA call: expected BF16 D=256, at most 16 query "
+            "heads per KV head over 1 or 2 KV heads, bs<=128, and selected KV<=2055"
+        )
 
     from .kernel import qwen38_qsa_sm121 as run_kernel
 
