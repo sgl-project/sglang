@@ -102,13 +102,7 @@ class DeepEPMoE(FusedMoE):
         )
         backend = self.runner_backend
         is_humming = backend is not None and backend.is_humming()
-        if get_moe_a2a_backend().is_deepep_v2():
-            self.deprecate_flag = True
-        elif is_humming:
-            self.deprecate_flag = True
-        elif _use_aiter:
-            self.deprecate_flag = True
-        elif _is_npu:
+        if get_moe_a2a_backend().is_deepep_v2() or is_humming or _use_aiter or _is_npu:
             self.deprecate_flag = True
         elif deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM and (
             isinstance(quant_config, Fp8Config)
@@ -124,18 +118,15 @@ class DeepEPMoE(FusedMoE):
                     or quant_config is None
                 )
             )
-        ):
-            self.deprecate_flag = True
-        elif (
-            deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
-            and envs.SGLANG_DEEPEP_BF16_DISPATCH.get()
+            or envs.SGLANG_DEEPEP_BF16_DISPATCH.get()
         ):
             self.deprecate_flag = True
         elif (
             backend is not None
             and backend.is_flashinfer_cutedsl()
             and quant_config is not None
-            and quant_config.get_name() in ("modelopt_fp4", "modelopt_mixed")
+            and quant_config.get_name()
+            in ("modelopt_fp4", "modelopt_mixed", "minimax_m3_nvfp4")
         ):
             self.deprecate_flag = True
         elif (
