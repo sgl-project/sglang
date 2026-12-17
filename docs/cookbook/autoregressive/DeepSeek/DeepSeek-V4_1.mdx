@@ -71,6 +71,11 @@ Pick your hardware + recipe to generate the launch command:
 - **Low-Latency** — fastest reply for a single user. Pick for chat.
 - **High-Throughput** — most tokens per second across many users. Best for batch jobs.
 
+For **Flash-1214** on Ascend, select **Balanced** and **Single Node**. The recipes were tested with CANN 9.2.0 B067 on A3 and 950DT. Both use static DSpark and serve `dsv41` on port `8001`.
+
+- **A3 Series (W4A8)** uses TP16 and attention DP16. Point the model path at a prepared ModelSlim checkpoint. The INT8 Engram tables need E8M0 scales and `optional.embedding_storage` in `quant_model_description.json`. Place the indexed shards in the model directory and exclude duplicate Engram tensors from auxiliary shards.
+- **950PR/DT Series (A5)** uses TP8 and attention DP8. Set the model path to the local `deepseek-ai/DeepSeek-V4.1-Flash-1214` checkpoint.
+
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/deepseek-ai/deepseek-v4_1.jsx";
 

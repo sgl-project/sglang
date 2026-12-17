@@ -7,12 +7,13 @@ from __future__ import annotations
 import copy
 import logging
 from functools import partial
-from typing import Iterable, Optional, Tuple
+from typing import TYPE_CHECKING, Iterable, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
+from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.dflash import (
     dflash_grouped_conv,
     selector_walk_triton,
@@ -39,6 +40,8 @@ from sglang.srt.layers.logits_processor import (
 from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
+    bf16_gemm_dispatch,
+    get_bf16_gemm_backend,
     register_gfx950_unquantized_gemm_shapes,
 )
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
@@ -60,14 +63,17 @@ from sglang.srt.runtime_context import get_parallel, get_spec
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
     muse_gfx95_like,
+    unsharded_head_vocab_size,
 )
 from sglang.srt.speculative.dflash_utils import (
     can_dflash_slice_qkv_weight,
     get_dflash_attention_sliding_window_size,
     get_dflash_layer_types,
+    is_dense_head_weight,
     is_nemotron_35_draft_config,
     parse_dflash_draft_config,
 )
+from sglang.srt.speculative.draft_lm_head_nvfp4 import derived_weights_region
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     BumpAllocator,
@@ -104,6 +110,9 @@ if muse_gfx95_like:
 _GFX950_ROWMAJOR_WEIGHTS = ((2560, 8192), (8192, 7168), (14336, 8192))
 _GFX950_HIPBLASLT_WEIGHTS = ((14336, 8192),)
 _GFX950_HIPBLASLT_ROWS = range(33, 129)
+if TYPE_CHECKING:
+    from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
 logger = logging.getLogger(__name__)
 
 
@@ -1133,6 +1142,9 @@ class DFlashDraftModel(nn.Module):
     own_quant_config = staticmethod(keeps_no_quant_config)
     # `project_target_hidden` gathers a TP-split `fc` (SGLANG_OPT_DFLASH_TP_AUX_FC).
     supports_fc_tp_split = True
+    # A sequence-parallel target may project its context token shards with this draft's fc
+    # (project_context_shard).
+    token_shards_context_fc = False
     _embed_cast_dtype: Optional[torch.dtype] = None
     _checkpoint_loaded = False
 
@@ -2041,6 +2053,26 @@ class CandidateSelector(nn.Module):
         return tokens, q_rows
 
 
+def _check_hot_token_ids(
+    token_ids: torch.Tensor, *, vocab_size: int, top_k: int
+) -> None:
+    if token_ids.ndim != 1 or token_ids.dtype.is_floating_point:
+        raise ValueError("--speculative-token-map must be a 1-D list of token ids.")
+    if token_ids.numel() < top_k:
+        raise ValueError(
+            f"--speculative-token-map has {token_ids.numel()} ids; DFLASH draws "
+            f"{top_k} candidates per position and needs at least that many."
+        )
+    lo, hi = int(token_ids.min()), int(token_ids.max())
+    if lo < 0 or hi >= vocab_size:
+        raise ValueError(
+            f"--speculative-token-map ids must lie in [0, {vocab_size}); "
+            f"got [{lo}, {hi}]."
+        )
+    if torch.unique(token_ids).numel() != token_ids.numel():
+        raise ValueError("--speculative-token-map has repeated ids.")
+
+
 class DFlash2DraftModel(DFlashDraftModel):
     """DFlash backbone + candidate selector. Reuses the DFLASH speculative worker."""
 
@@ -2083,6 +2115,10 @@ class DFlash2DraftModel(DFlashDraftModel):
         # The draft has no head of its own; the worker points this at the target's
         # before capture.
         self.lm_head: Optional[nn.Module] = None
+        # --speculative-token-map: the target head rows of the hot ids, so the
+        # draft proposes only hot tokens; the target still verifies over the full vocab.
+        self.hot_token_ids: Optional[torch.Tensor] = None
+        self.hot_head_weight: Optional[torch.Tensor] = None
         # MI355X (SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES): under TP the ranks' candidates
         # travel in one all-gather and one kernel merges them and applies the transform.
         # The head's shard count is checked per call: the head is attached later.
@@ -2091,6 +2127,48 @@ class DFlash2DraftModel(DFlashDraftModel):
             and envs.SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES.get()
             and int(config.vocab_size) < MAX_PACKED_ID
         )
+        # gfx950 (SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD): a sequence-parallel Muse Spark target projects each rank's
+        # token rows of its packed captures with this fc and gathers [N, hidden] rows instead of
+        # [N, captures x hidden] (project_context_shard). Only the whole, plain fc that project_target_hidden may
+        # split over the TP ranks by output features; a rank's GEMM may round a few elements differently from that
+        # split, accepted for the draft's context.
+        parallel = get_parallel()
+        self.token_shards_context_fc = (
+            _is_gfx95
+            and envs.SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD.get()
+            and self.shards_context_fc
+            and parallel.tp_size > 1
+            and not parallel.attn_dp_enabled
+            and not self.quantizable
+            and self.fc_tp_columns is None
+            and self.fc.in_features != self.fc.out_features
+        )
+        # Set by the DFlash worker once the target projects its sequence-parallel captures with
+        # project_context_shard.
+        self.context_projected_by_target = False
+
+    def project_context_shard(self, shard: torch.Tensor) -> Optional[torch.Tensor]:
+        """``fc`` over one rank's sequence-parallel token rows of the target's packed captures, or None when this
+        draft does not project them (the caller then gathers the captures)."""
+        weight = self.fc.weight
+        if not (
+            self.token_shards_context_fc
+            and shard.dim() == 2
+            and shard.dtype == weight.dtype
+            and shard.shape[1] == weight.shape[1]
+        ):
+            return None
+        return F.linear(shard, weight)
+
+    def project_target_hidden(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        if (
+            self.context_projected_by_target
+            and target_hidden.dim() == 2
+            and target_hidden.shape[-1] == self.fc.out_features
+        ):
+            # Already projected by the target (project_context_shard).
+            return self.hidden_norm(target_hidden)
+        return super().project_target_hidden(target_hidden)
 
     def _transform_unary_logits(self, logits: torch.Tensor) -> torch.Tensor:
         logits = logits.float()
@@ -2101,12 +2179,63 @@ class DFlash2DraftModel(DFlashDraftModel):
             logits.div_(softcap).tanh_().mul_(softcap)
         return logits
 
+    def set_hot_vocab(
+        self,
+        token_ids: torch.Tensor,
+        *,
+        memory_saver_adapter: Optional[TorchMemorySaverAdapter] = None,
+    ) -> None:
+        """Restrict draft candidates to token_ids (a dense, unsharded head only)."""
+        head = self.lm_head
+        assert head is not None, "draft_model.lm_head unset before set_hot_vocab"
+        vocab_size = unsharded_head_vocab_size(head)
+        if vocab_size is None or not is_dense_head_weight(head.weight):
+            raise ValueError(
+                "--speculative-token-map with DFLASH needs a dense, unsharded lm_head."
+            )
+        _check_hot_token_ids(
+            token_ids,
+            vocab_size=vocab_size,
+            top_k=self.candidate_selector.top_k,
+        )
+        weight = head.weight
+        ids = token_ids.to(device=weight.device, dtype=torch.long)
+        self.hot_token_ids = ids
+        # A copy of the selected rows; refresh_hot_vocab() re-copies them after
+        # online weight updates.
+        with derived_weights_region(memory_saver_adapter):
+            self.hot_head_weight = weight[ids].contiguous()
+
+    @torch.no_grad()
+    def refresh_hot_vocab(self) -> None:
+        """Re-copy the hot rows from the current lm_head after a weight update.
+
+        Writes into the existing buffer, so captured CUDA graphs keep reading it.
+        """
+        if self.hot_head_weight is None:
+            return
+        self.hot_head_weight.copy_(self.lm_head.weight[self.hot_token_ids])
+
     def compute_candidates(
         self, hidden: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Top-k base candidates via the target lm_head: hidden [N, H] -> global
         candidate_ids / unary_logits [N, K]."""
         assert self.lm_head is not None, "draft_model.lm_head unset before capture"
+        if self.hot_head_weight is not None:
+            w = self.hot_head_weight
+            h = hidden.to(w.dtype)
+            backend = get_bf16_gemm_backend()
+            if (
+                (backend.is_cutedsl() or backend.is_gemv())
+                and h.is_cuda
+                and w.dtype == torch.bfloat16
+            ):
+                logits = bf16_gemm_dispatch(h, w, None)
+            else:
+                logits = torch.matmul(h, w.T)
+            vals, ids = radix_topk(logits, self.candidate_selector.top_k)
+            return self.hot_token_ids[ids.long()], self._transform_unary_logits(vals)
         fused = self.merge_candidates_fused and _is_pow2_above_one(
             getattr(self.lm_head, "tp_size", 1)
         )

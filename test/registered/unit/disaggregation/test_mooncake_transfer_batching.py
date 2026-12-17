@@ -24,6 +24,7 @@ from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
 )
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.test_utils import CustomTestCase
@@ -76,6 +77,18 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
             is_last_chunk=False,
         )
 
+    def test_without_room_queue_sharding_same_sessions_share_one_queue(self):
+        # Off by default: the dst sessions' port sum picks the queue.
+        rooms = range(100, 132)
+        manager, queued_rooms = self._make_manager(rooms)
+
+        for room in rooms:
+            self._enqueue(manager, room)
+
+        expected = [[] for _ in queued_rooms]
+        expected[(15001 + 15002 + 15003 + 15004) % len(expected)] = list(rooms)
+        self.assertEqual(queued_rooms, expected)
+
     def test_congruent_rooms_distribute_across_queues(self):
         room_count = 32
         queue_count = 4
@@ -83,8 +96,9 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
         rooms = range(100, 100 + room_count * queue_count, queue_count)
         manager, queued_rooms = self._make_manager(rooms, queue_count)
 
-        for room in rooms:
-            self._enqueue(manager, room)
+        with envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.override(True):
+            for room in rooms:
+                self._enqueue(manager, room)
 
         used_queues = [items for items in queued_rooms if items]
         self.assertEqual(len(used_queues), min(room_count, queue_count))
@@ -93,8 +107,9 @@ class TestMooncakeTransferQueueSharding(CustomTestCase):
         room = 100
         manager, queued_rooms = self._make_manager([room])
 
-        self._enqueue(manager, room)
-        self._enqueue(manager, room)
+        with envs.SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING.override(True):
+            self._enqueue(manager, room)
+            self._enqueue(manager, room)
 
         used_queues = [items for items in queued_rooms if items]
         self.assertEqual(len(used_queues), 1)
