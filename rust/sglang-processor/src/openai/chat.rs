@@ -26,11 +26,14 @@ use super::{OPENAI_MAX_N, OpenAiHeaders, OpenAiSettings, OpenAiTokenizer, Unsupp
 use crate::py::python_json;
 use crate::think::{ReasoningDefault, ReasoningOptions, ThinkConfig, ThinkDetector, think_config};
 
-use crate::tool_call::{ToolCallItem, ToolDetector, tool_call_id, tool_detector};
+use crate::tool_call::{
+    ToolCallItem, ToolDetector, tool_call_id, tool_detector, tool_detector_with_prefix,
+};
 mod tools;
 
 use tools::RequestTools;
 
+mod beam;
 #[cfg(feature = "render")]
 mod deepseek;
 /// Without `render` there is no recipe: requests whose output it would parse
@@ -437,6 +440,27 @@ pub fn lower_chat(
     render: impl FnOnce(&Value) -> Option<Vec<u32>>,
     tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
 ) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
+    lower_chat_with_prompt(
+        body,
+        headers,
+        settings,
+        model,
+        |request| render(request).map(|ids| (ids, None)),
+        tokenizer,
+    )
+}
+
+/// Like [`lower_chat`], when `render` also returns the rendered prompt text
+/// (including any continuation suffix) for prompt-prefix priming and stop
+/// settlement (`entrypoints/openai/serving_chat.py`).
+pub fn lower_chat_with_prompt(
+    body: &[u8],
+    headers: &OpenAiHeaders<'_>,
+    settings: &OpenAiSettings,
+    model: &ChatModel,
+    render: impl FnOnce(&Value) -> Option<(Vec<u32>, Option<String>)>,
+    tokenizer: Option<Arc<dyn OpenAiTokenizer>>,
+) -> Result<(GenerateRequest, ChatResponder), Unsupported> {
     let original: Value =
         serde_json::from_slice(body).map_err(|_| Unsupported("unparsed_request"))?;
     let Value::Object(mut raw) = original.clone() else {
@@ -461,15 +485,23 @@ pub fn lower_chat(
     }
     let reasoning_parser = settings.reasoning_parser.as_deref();
     let tool_call_parser = settings.tool_call_parser.as_deref();
-    let tools = RequestTools::parse(&raw)?;
-    if let Some(tools) = &tools
-        && (tools.choice.forces_call() || tools.strict())
-        && (tool_call_parser.is_some() || model.chat_encoding_spec.is_some())
-    {
-        return Err(Unsupported("tool_choice"));
-    }
+    let (beam_tool_choice, tools, has_tools) = if tool_call_parser == Some("beam") {
+        let beam_tool_choice = beam::parse_tool_choice(raw.get("tool_choice"))?;
+        let has_tools = beam::request_tools(&raw, &beam_tool_choice)?;
+        (beam_tool_choice, None, has_tools)
+    } else {
+        let tools = RequestTools::parse(&raw)?;
+        if let Some(tools) = &tools
+            && (tools.choice.forces_call() || tools.strict())
+            && (tool_call_parser.is_some() || model.chat_encoding_spec.is_some())
+        {
+            return Err(Unsupported("tool_choice"));
+        }
+        let has_tools = tools.is_some();
+        (beam::BeamToolChoice::Auto, tools, has_tools)
+    };
     // recipe parses DeepSeek output from its token ids in place of both parsers.
-    let deepseek = deepseek::parsing(model, settings, &original, tools.is_some())?;
+    let deepseek = deepseek::parsing(model, settings, &original, has_tools)?;
     let parser = match reasoning_parser {
         Some(name) if deepseek.is_none() => {
             Some(think_config(name).ok_or(Unsupported("reasoning_parser"))?)
@@ -489,8 +521,8 @@ pub fn lower_chat(
     }
     let tool_definitions = raw.get("tools").and_then(Value::as_array).cloned();
     let parallel_tool_calls = raw.get("parallel_tool_calls") != Some(&Value::Bool(false));
-    let tool_parsing = match (tool_call_parser, &tools, &tool_definitions) {
-        (Some(parser), Some(_), Some(definitions)) if deepseek.is_none() => {
+    let tool_parsing = match (tool_call_parser, has_tools, &tool_definitions) {
+        (Some(parser), true, Some(definitions)) if deepseek.is_none() => {
             tool_detector(parser, definitions).ok_or(Unsupported("tool_parser"))?;
             Some((parser.to_owned(), definitions.clone()))
         }
@@ -518,7 +550,7 @@ pub fn lower_chat(
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
     }
-    let prompt_ids = render(&original).ok_or(Unsupported("render"))?;
+    let (prompt_ids, rendered_prompt) = render(&original).ok_or(Unsupported("render"))?;
 
     let kwargs = template_kwargs(
         request.chat_template_kwargs.take().unwrap_or_default(),
@@ -530,7 +562,7 @@ pub fn lower_chat(
         request.skip_special_tokens = false;
     }
     // `_process_messages`: tool output keeps the parser's special tokens.
-    if tools.is_some() {
+    if has_tools {
         request.skip_special_tokens = false;
     }
     // K3 also stops on its tool parser's `eot_token`.
@@ -541,22 +573,24 @@ pub fn lower_chat(
         },
         _ => None,
     };
-    let previous_content = match request.messages.last() {
-        Some(last)
-            // Roles are compared lowercased, as Pydantic normalizes them.
-            if request.continue_final_message
-                && last["role"]
-                    .as_str()
-                    .is_some_and(|r| r.eq_ignore_ascii_case("assistant")) =>
-        {
-            // Python's reasoning parser raises on null content.
-            if last["content"].is_null() && parser.is_some() && request.separate_reasoning {
-                return Err(Unsupported("invalid_request"));
-            }
-            Some(last["content"].as_str().unwrap_or_default().to_owned())
-        }
-        _ => None,
-    };
+    let continuation_message = request.messages.last().filter(|last| {
+        // Roles are compared lowercased, as Pydantic normalizes them.
+        request.continue_final_message
+            && last["role"]
+                .as_str()
+                .is_some_and(|r| r.eq_ignore_ascii_case("assistant"))
+    });
+    if let Some(last) = continuation_message
+        && last["content"].is_null()
+        && parser.is_some()
+        && request.separate_reasoning
+    {
+        // Python's reasoning parser raises on null content.
+        return Err(Unsupported("invalid_request"));
+    }
+    let previous_content = continuation_message
+        .and_then(|last| last["content"].as_str())
+        .map(str::to_owned);
 
     let mut lowered = generate_body(
         &request, &kwargs, model, prompt_ids, thinking, headers, settings,
@@ -569,20 +603,19 @@ pub fn lower_chat(
     else {
         unreachable!("one sampling configuration")
     };
-    if reasoning_parser == Some("beam") {
-        if request.continue_final_message {
-            return Err(Unsupported("continue_final_message"));
-        }
-        if sampling.structural_tag.is_none()
-            && sampling
-                .json_schema
-                .as_deref()
-                .is_some_and(|s| !s.is_empty())
-        {
-            return Err(Unsupported("response_format"));
-        }
-        sampling.spaces_between_special_tokens = Some(false);
-    }
+    let beam_lowered = beam::lower(
+        beam::BeamLowerContext {
+            reasoning_parser,
+            tool_call_parser,
+            has_tools,
+            tool_choice: &beam_tool_choice,
+            tool_definitions: tool_definitions.as_deref(),
+            parallel_tool_calls,
+            continuation_message,
+            rendered_prompt,
+        },
+        sampling,
+    )?;
     // `get_structure_constraint`: K3's tool parser constrains `auto` calls by
     // its structural tag, unless the request is already constrained; Python
     // tests the constraints by truthiness, so empty strings are unset.
@@ -639,6 +672,7 @@ pub fn lower_chat(
                 force_reasoning: Some(thinking),
                 stream_reasoning: request.stream_reasoning,
                 previous_content,
+                rendered_prefix: Some(beam_lowered.prompt_prefix.clone()),
                 force_nonempty_content: kwargs.get("force_nonempty_content")
                     == Some(&Value::Bool(true)),
             },
@@ -679,6 +713,7 @@ pub fn lower_chat(
         finish_reasons: Vec::new(),
         tool_detectors: HashMap::new(),
         has_tool_calls: HashSet::new(),
+        beam_prompt_prefix: beam_lowered.prompt_prefix,
     };
     Ok((lowered, responder))
 }
@@ -894,10 +929,20 @@ fn validate(
     Ok(())
 }
 
+/// Whether Pydantic accepts `message` as a text-only
+/// `ChatCompletionMessageParam`, allowing per-message `tools` on generic roles.
+pub fn valid_chat_message(message: &Value) -> bool {
+    valid_message_inner(message, true)
+}
+
 /// Whether Pydantic accepts `message` as a `ChatCompletionMessageParam` with
 /// text-only content. The renderer drops content parts it does not know, so
 /// any other message goes to the engine, which validates it as Python does.
 fn valid_message(message: &Value) -> bool {
+    valid_message_inner(message, false)
+}
+
+fn valid_message_inner(message: &Value, allow_message_tools: bool) -> bool {
     let Some(message) = message.as_object() else {
         return false;
     };
@@ -923,9 +968,11 @@ fn valid_message(message: &Value) -> bool {
                         .as_array()
                         .is_some_and(|calls| calls.iter().all(valid_tool_call))
                 })
-                // Non-empty tools never get here.
                 && optional(message, "tools", |tools| {
-                    tools.as_array().is_some_and(Vec::is_empty)
+                    tools.as_array().is_some_and(|items| {
+                        items.is_empty()
+                            || (allow_message_tools && items.iter().all(valid_tool_definition))
+                    })
                 })
         }
         _ => false,
@@ -955,6 +1002,35 @@ fn valid_tool_call(call: &Value) -> bool {
             .is_some_and(|function| {
                 optional(function, "name", Value::is_string)
                     && optional(function, "arguments", |a| a.is_string() || a.is_object())
+            })
+}
+
+fn is_pydantic_bool(value: &Value) -> bool {
+    match value {
+        Value::Bool(_) => true,
+        Value::Number(n) => matches!(n.as_f64(), Some(0.0 | 1.0)),
+        Value::String(s) => matches!(
+            s.to_ascii_lowercase().as_str(),
+            "0" | "1" | "off" | "on" | "f" | "t" | "false" | "true" | "n" | "y" | "no" | "yes"
+        ),
+        _ => false,
+    }
+}
+
+fn valid_tool_definition(tool: &Value) -> bool {
+    let Some(tool) = tool.as_object() else {
+        return false;
+    };
+    tool.get("type").is_none_or(Value::is_string)
+        && optional(tool, "defer_loading", is_pydantic_bool)
+        && tool
+            .get("function")
+            .and_then(Value::as_object)
+            .is_some_and(|function| {
+                function.get("name").is_some_and(Value::is_string)
+                    && optional(function, "description", Value::is_string)
+                    && optional(function, "strict", is_pydantic_bool)
+                    && optional(function, "defer_loading", is_pydantic_bool)
             })
 }
 
@@ -1130,6 +1206,7 @@ pub struct ChatResponder {
     tool_detectors: HashMap<u64, Box<dyn ToolDetector>>,
     has_tool_calls: HashSet<u64>,
     finish_reasons: Vec<(u64, String, Value)>,
+    beam_prompt_prefix: String,
 }
 
 impl ChatResponder {
@@ -1208,7 +1285,8 @@ impl ChatResponder {
         }
         let mut calls = Vec::new();
         if let Some((parser, tools)) = tools
-            && let Some(detector) = tool_detector(parser, tools)
+            && let Some(detector) =
+                tool_detector_with_prefix(parser, tools, &self.beam_prompt_prefix)
             && detector.has_tool_call(&text)
         {
             (text, calls) = detector.parse_non_stream(&text);
@@ -1355,8 +1433,10 @@ impl ChatResponder {
         if let Some(tools) = tools {
             // `_process_tool_call_stream`, whose chunks are Pydantic models.
             let flush = finish_type.as_deref().is_some_and(|t| t != "abort");
+            let prefix = self.beam_prompt_prefix.as_str();
             let detector = self.tool_detectors.entry(index).or_insert_with(|| {
-                tool_detector(&tools.0, &tools.1).expect("checked when lowering")
+                tool_detector_with_prefix(&tools.0, &tools.1, prefix)
+                    .expect("checked when lowering")
             });
             let (normal, calls) = detector.parse_stream(&delta, flush);
             let usage = self.chunk_usage(index).unwrap_or(Value::Null);

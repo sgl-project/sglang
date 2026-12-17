@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use crate::py::{python_float, python_json, python_json_reencode};
 
-const START_ANCHOR: &str = "<|start|>assistant";
+pub(crate) const START_ANCHOR: &str = "<|start|>assistant";
 
 #[cfg(feature = "tokenizer")]
 const BEAM_TOOL_CLOSE_TOKEN: &str = "<|call|>";
@@ -18,6 +18,18 @@ pub(crate) const THINK_END: &str = "<|end|><|start|>assistant";
 pub(crate) const CONTENT_OPEN: &str = "<|channel|>final<|message|>";
 pub(crate) const CONTENT_CLOSES: &[&str] = &["<|return|>", "<|end|>", "<|call|>"];
 pub(crate) const TOOL_CLOSES: &[&str] = &["<|end|><|start|>assistant", "<|call|>"];
+
+/// Apply parser-specific continuation opener for `continue_final_message`
+/// (`entrypoints/openai/serving_chat.py:_append_assistant_prefix_to_prompt_ids`).
+pub fn apply_continuation_opener(
+    reasoning_parser: Option<&str>,
+    prompt: &str,
+    continuation: &mut String,
+) {
+    if reasoning_parser == Some("beam") {
+        prepend_beam_continuation_opener(prompt, continuation);
+    }
+}
 
 /// Stop token IDs that the detokenizer must preserve in decoded text for the
 /// configured tool-call parser (e.g. Beam's `<|call|>` closing delimiter).
@@ -661,4 +673,107 @@ pub(crate) fn coerce_xml_value(raw: &str, types: &[String]) -> String {
         }
     }
     python_json(&Value::String(raw.to_owned()), false)
+}
+
+fn prepend_beam_continuation_opener(prompt: &str, continuation: &mut String) {
+    if !continuation.is_empty() && prompt.ends_with(START_ANCHOR) {
+        continuation.insert_str(0, CONTENT_OPEN);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RawRegionState {
+    Outside,
+    InThinking,
+    InContent,
+    InToolCall { tool_name: String },
+}
+
+struct RawRegionScan {
+    state: RawRegionState,
+    tail: String,
+}
+
+fn advance_outside(slice: &str) -> Option<(usize, RawRegionState)> {
+    let tool_match = find_tool_opener(slice);
+    let earliest = [
+        slice.find(THINK_OPEN).map(|p| (p, 0u8)),
+        slice.find(CONTENT_OPEN).map(|p| (p, 1u8)),
+        tool_match.map(|(p, _, _)| (p, 2u8)),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|&(p, k)| (p, k));
+    match earliest {
+        Some((p, 0)) => Some((p + THINK_OPEN.len(), RawRegionState::InThinking)),
+        Some((p, 1)) => Some((p + CONTENT_OPEN.len(), RawRegionState::InContent)),
+        Some((_, 2)) => {
+            let (_, name, end) = tool_match.expect("matched tool opener");
+            Some((
+                end,
+                RawRegionState::InToolCall {
+                    tool_name: name.to_owned(),
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn scan_beam_regions(prefix: &str, output: &str) -> RawRegionScan {
+    let tail = beam_assistant_tail(prefix);
+    let mut text = String::with_capacity(tail.len() + output.len());
+    text.push_str(tail);
+    text.push_str(output);
+    let mut pos = 0usize;
+    let mut state = RawRegionState::Outside;
+    while pos < text.len() {
+        let slice = &text[pos..];
+        let step = match &state {
+            RawRegionState::Outside => advance_outside(slice),
+            RawRegionState::InThinking => find_earliest_literal(slice, THINK_CLOSES)
+                .map(|(p, len)| (p + len, RawRegionState::Outside)),
+            RawRegionState::InContent => find_earliest_literal(slice, CONTENT_CLOSES)
+                .map(|(p, len)| (p + len, RawRegionState::Outside)),
+            RawRegionState::InToolCall { .. } => find_earliest_literal(slice, TOOL_CLOSES)
+                .map(|(p, len)| (p + len, RawRegionState::Outside)),
+        };
+        let Some((advance, next_state)) = step else {
+            break;
+        };
+        pos += advance;
+        state = next_state;
+    }
+    RawRegionScan {
+        state,
+        tail: text[pos..].to_owned(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BeamPrefixState {
+    Outside,
+    InThinking,
+    InContent,
+    InToolCall { tool_name: String, body: String },
+}
+
+pub(crate) fn beam_assistant_tail(prefix: &str) -> &str {
+    match prefix.rfind(START_ANCHOR) {
+        Some(idx) => &prefix[idx + START_ANCHOR.len()..],
+        None => prefix,
+    }
+}
+
+pub(crate) fn beam_prefix_region_state(prefix: &str) -> BeamPrefixState {
+    let scan = scan_beam_regions(prefix, "");
+    match scan.state {
+        RawRegionState::InContent => BeamPrefixState::InContent,
+        RawRegionState::InThinking => BeamPrefixState::InThinking,
+        RawRegionState::InToolCall { tool_name } => BeamPrefixState::InToolCall {
+            tool_name,
+            body: scan.tail,
+        },
+        RawRegionState::Outside => BeamPrefixState::Outside,
+    }
 }

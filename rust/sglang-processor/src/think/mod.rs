@@ -22,6 +22,9 @@ pub struct ReasoningOptions {
     pub stream_reasoning: bool,
     /// The final assistant message continued under `continue_final_message`.
     pub previous_content: Option<String>,
+    /// The rendered prompt text (including any continuation) for prefix-aware
+    /// detectors (`parser/reasoning_parser.py`).
+    pub rendered_prefix: Option<String>,
     pub force_nonempty_content: bool,
 }
 
@@ -31,6 +34,7 @@ impl Default for ReasoningOptions {
             force_reasoning: None,
             stream_reasoning: true,
             previous_content: None,
+            rendered_prefix: None,
             force_nonempty_content: false,
         }
     }
