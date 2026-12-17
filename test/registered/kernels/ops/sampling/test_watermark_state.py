@@ -750,7 +750,7 @@ def test_chain_commit_matches_explicit_accept_index():
 def test_seed_disagg_decode_matches_continuous_history_and_fake_transfer(
     prompt, outputs, is_fake
 ):
-    from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
+    from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 
     window = _FEATURES.watermark_context_window
     capacity = 2
