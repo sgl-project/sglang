@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4 import dsv4_mhc as npu_mhc
 from sglang.srt.models import deepseek_v4
 from sglang.srt.models import deepseek_v4_mhc as mhc
@@ -183,6 +184,58 @@ class TestBindNext(CustomTestCase):
         self.assertIsNone(layers[2]._next_layer)
         layers[0].bind_next(None)
         self.assertIsNone(layers[0]._next_layer)
+
+
+class TestMhcPrewarm(CustomTestCase):
+    def test_load_time_prewarm_skips_mhc_pre_for_pre_from_prev_layers(self):
+        """
+        Load-time prewarm skips prewarm_mhc_pre when hc_pre_from_prev_sublayer is True
+        and calls it when False; both still run mhc_post and the tp_group barrier.
+        """
+        for pre_from_prev in (True, False):
+            with self.subTest(hc_pre_from_prev_sublayer=pre_from_prev):
+                layer = deepseek_v4.DeepseekV4DecoderLayer.__new__(
+                    deepseek_v4.DeepseekV4DecoderLayer
+                )
+                torch.nn.Module.__init__(layer)
+                layer.hc_pre_from_prev_sublayer = pre_from_prev
+                layer.hc_mult, layer.hidden_size = 4, 8
+                layer.hc_attn_fn = torch.zeros(24, 32)
+                layer.hc_attn_scale = layer.hc_attn_base = None
+                layer.rms_norm_eps = layer.hc_eps = 1e-6
+                layer.hc_sinkhorn_iters = 20
+                layer.input_layernorm = SimpleNamespace(
+                    weight=SimpleNamespace(data=None), variance_epsilon=1e-6
+                )
+                model = deepseek_v4.DeepseekV4ForCausalLM.__new__(
+                    deepseek_v4.DeepseekV4ForCausalLM
+                )
+                torch.nn.Module.__init__(model)
+                model._mhc_prewarmed_at_load = False
+                model.model = SimpleNamespace(layers=[layer])
+                barrier = Mock()
+                with (
+                    patch.object(deepseek_v4, "_is_npu", False),
+                    patch.object(deepseek_v4, "_is_xpu", False),
+                    envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.override(True),
+                    patch.object(
+                        deepseek_v4,
+                        "get_parallel",
+                        return_value=SimpleNamespace(
+                            tp_group=SimpleNamespace(barrier=barrier)
+                        ),
+                    ),
+                    patch(
+                        "sglang.kernels.ops.layernorm.mhc.prewarm_mhc_pre"
+                    ) as prewarm_pre,
+                    patch("sglang.kernels.ops.layernorm.mhc.mhc_post") as post,
+                    patch("torch.cuda.synchronize"),
+                    patch("torch.cuda.empty_cache"),
+                ):
+                    model._prewarm_mhc_kernels()
+                self.assertEqual(prewarm_pre.called, not pre_from_prev)
+                post.assert_called_once()
+                barrier.assert_called_once()
 
 
 if __name__ == "__main__":
