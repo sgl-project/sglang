@@ -1192,7 +1192,16 @@ class MlxModelRunner:
         ints, so this is chained-decode safe.
         """
         if not self._enable_sampling:
-            return mx.argmax(last_logits, axis=-1), None
+            tokens = mx.argmax(last_logits, axis=-1)
+            if logprob_spec is None:
+                return tokens, None
+            params = [GREEDY_PARAMS] * len(req_ids)
+            return tokens, compute_logprobs(
+                last_logits=last_logits,
+                params=params,
+                tokens=tokens,
+                spec=logprob_spec,
+            )
         params = [self._req_sampling[rid] for rid in req_ids]
         edited = self._edited_logits(last_logits, edit_rows)
         greedy = all_greedy(params)
