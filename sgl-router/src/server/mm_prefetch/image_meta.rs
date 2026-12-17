@@ -50,6 +50,11 @@ impl ImageMetadata {
 pub struct RequestImageTokenEstimate {
     pub image_count: usize,
     pub estimated_tokens: usize,
+    /// Total byte length of `image_url` URL strings scanned from the parsed
+    /// request body, or `None` if the body was not parsed. Used to strip inline
+    /// Base64 image data from body-length text token estimates when
+    /// tokenization is unavailable.
+    pub image_url_bytes: Option<usize>,
 }
 
 /// Parse post-EXIF `(width, height)` and compute `sha256` from raw image bytes.
@@ -83,6 +88,23 @@ pub fn estimate_image_tokens(dims: Option<(u32, u32)>) -> usize {
     }
 }
 
+/// Apply an optional `max_long_side_pixel` resize cap while preserving aspect
+/// ratio, matching standard VLM image processors when a request explicitly sets
+/// `image_url.max_long_side_pixel`.
+fn apply_max_long_side((w, h): (u32, u32), max_long_side: Option<u32>) -> (u32, u32) {
+    let Some(limit) = max_long_side.filter(|&v| v > 0) else {
+        return (w, h);
+    };
+    let long_side = w.max(h);
+    if long_side <= limit {
+        return (w, h);
+    }
+    let scale = f64::from(limit) / f64::from(long_side);
+    let sw = ((f64::from(w) * scale).round() as u32).max(1);
+    let sh = ((f64::from(h) * scale).round() as u32).max(1);
+    (sw, sh)
+}
+
 /// Estimate total visual tokens across all `image_url` parts in `value`.
 ///
 /// Prefers cached `(width, height)` from `prefetched` (O(1), zero base64
@@ -95,7 +117,12 @@ pub fn estimate_request_image_tokens(
     let Some(messages) = value.get("messages").and_then(Value::as_array) else {
         return RequestImageTokenEstimate::default();
     };
-    let mut est = RequestImageTokenEstimate::default();
+    let mut est = RequestImageTokenEstimate {
+        image_count: 0,
+        estimated_tokens: 0,
+        image_url_bytes: Some(0),
+    };
+    let mut url_bytes = 0usize;
     for message in messages {
         let Some(parts) = message.get("content").and_then(Value::as_array) else {
             continue;
@@ -104,23 +131,34 @@ pub fn estimate_request_image_tokens(
             if part.get("type").and_then(Value::as_str) != Some("image_url") {
                 continue;
             }
-            let url = match part.get("image_url") {
-                Some(Value::String(s)) => Some(s.as_str()),
-                Some(Value::Object(map)) => map.get("url").and_then(Value::as_str),
-                _ => None,
+            let (url, max_long_side) = match part.get("image_url") {
+                Some(Value::String(s)) => (Some(s.as_str()), None),
+                Some(Value::Object(map)) => (
+                    map.get("url").and_then(Value::as_str),
+                    map.get("max_long_side_pixel")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok()),
+                ),
+                _ => (None, None),
             };
-            let dims = url.and_then(|u| {
-                prefetched
-                    .and_then(|p| p.metadata_for(u))
-                    .map(|m| (m.width, m.height))
-                    .or_else(|| parse_data_url_dimensions(u))
-            });
+            if let Some(u) = url {
+                url_bytes = url_bytes.saturating_add(u.len());
+            }
+            let dims = url
+                .and_then(|u| {
+                    prefetched
+                        .and_then(|p| p.metadata_for(u))
+                        .map(|m| (m.width, m.height))
+                        .or_else(|| parse_data_url_dimensions(u))
+                })
+                .map(|d| apply_max_long_side(d, max_long_side));
             est.image_count += 1;
             est.estimated_tokens = est
                 .estimated_tokens
                 .saturating_add(estimate_image_tokens(dims));
         }
     }
+    est.image_url_bytes = Some(url_bytes);
     est
 }
 
@@ -241,12 +279,12 @@ fn parse_bmp(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 fn parse_webp(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 30 {
+    if bytes.len() < 25 {
         return None;
     }
     match &bytes[12..16] {
         b"VP8 " => {
-            if bytes[23..26] != [0x9d, 0x01, 0x2a] {
+            if bytes.len() < 30 || bytes[23..26] != [0x9d, 0x01, 0x2a] {
                 return None;
             }
             let w = (u16::from_le_bytes(bytes[26..28].try_into().ok()?) & 0x3fff) as u32;
@@ -254,7 +292,7 @@ fn parse_webp(bytes: &[u8]) -> Option<(u32, u32)> {
             Some((w, h))
         }
         b"VP8L" => {
-            if bytes[20] != 0x2f || bytes.len() < 25 {
+            if bytes[20] != 0x2f {
                 return None;
             }
             let bits = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
@@ -263,6 +301,9 @@ fn parse_webp(bytes: &[u8]) -> Option<(u32, u32)> {
             Some((w, h))
         }
         b"VP8X" => {
+            if bytes.len() < 30 {
+                return None;
+            }
             let w = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1;
             let h = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1;
             if (bytes[20] & 0x04) != 0 {
@@ -456,11 +497,211 @@ mod tests {
         assert_eq!(est.estimated_tokens, 200 + UNKNOWN_IMAGE_TOKENS);
     }
 
+    fn make_png_with_chunk(w: u32, h: u32, chunk_type: &[u8; 4], chunk_data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&[8, 2, 0, 0, 0]);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&(chunk_data.len() as u32).to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(chunk_data);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out
+    }
+
+    fn make_tiff_orientation(orientation: u16) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD entry
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation tag
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+        tiff.extend_from_slice(&orientation.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff
+    }
+
+    fn make_jpeg(w: u16, h: u16, app1: Option<&[u8]>) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8];
+        if let Some(payload) = app1 {
+            out.extend_from_slice(&[0xFF, 0xE1]);
+            out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        // SOF0
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 8]);
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&[1, 1, 0x11, 0]);
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    fn make_webp_vp8(w: u16, h: u16) -> Vec<u8> {
+        let mut chunk = vec![0u8; 10];
+        chunk[3..6].copy_from_slice(&[0x9D, 0x01, 0x2A]);
+        chunk[6..8].copy_from_slice(&(w & 0x3FFF).to_le_bytes());
+        chunk[8..10].copy_from_slice(&(h & 0x3FFF).to_le_bytes());
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((4 + 8 + chunk.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(b"VP8 ");
+        out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        out.extend_from_slice(&chunk);
+        out
+    }
+
+    fn make_webp_vp8l(w: u32, h: u32) -> Vec<u8> {
+        let bits = (w - 1) | ((h - 1) << 14);
+        let mut chunk = vec![0x2F];
+        chunk.extend_from_slice(&bits.to_le_bytes());
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((4 + 8 + chunk.len() + 1) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(b"VP8L");
+        out.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        out.extend_from_slice(&chunk);
+        out.push(0); // even padding
+        out
+    }
+
+    fn make_webp_vp8x(
+        w: u32,
+        h: u32,
+        flags: u8,
+        extra_chunk: Option<(&[u8; 4], &[u8])>,
+    ) -> Vec<u8> {
+        let mut vp8x = vec![flags, 0, 0, 0];
+        let wm1 = (w - 1).to_le_bytes();
+        let hm1 = (h - 1).to_le_bytes();
+        vp8x.extend_from_slice(&wm1[..3]);
+        vp8x.extend_from_slice(&hm1[..3]);
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WEBP");
+        body.extend_from_slice(b"VP8X");
+        body.extend_from_slice(&(vp8x.len() as u32).to_le_bytes());
+        body.extend_from_slice(&vp8x);
+        if let Some((tag, data)) = extra_chunk {
+            body.extend_from_slice(tag);
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                body.push(0);
+            }
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn make_gif(w: u16, h: u16) -> Vec<u8> {
+        let mut out = b"GIF89a".to_vec();
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out
+    }
+
+    fn make_bmp(w: i32, h: i32) -> Vec<u8> {
+        let mut out = vec![0u8; 26];
+        out[0..2].copy_from_slice(b"BM");
+        out[14..18].copy_from_slice(&40u32.to_le_bytes());
+        out[18..22].copy_from_slice(&w.to_le_bytes());
+        out[22..26].copy_from_slice(&h.to_le_bytes());
+        out
+    }
+
     #[test]
     fn parses_metadata_and_sha256_hex() {
         let png = make_png(640, 480);
         let meta = parse_image_metadata(&png).expect("valid png");
         assert_eq!((meta.width, meta.height), (640, 480));
         assert_eq!(meta.sha256_hex().len(), 64);
+    }
+
+    #[test]
+    fn parses_all_formats_exif_rotation_and_xmp_bailout() {
+        // PNG EXIF Orientation=6 swaps dimensions; PNG XMP bails out.
+        let png_rot = make_png_with_chunk(560, 280, b"eXIf", &make_tiff_orientation(6));
+        assert_eq!(parse_image_dimensions(&png_rot), Some((280, 560)));
+        let png_xmp = make_png_with_chunk(560, 280, b"iTXt", b"XML:com.adobe.xmp\0<x/>");
+        assert_eq!(parse_image_dimensions(&png_xmp), None);
+
+        // JPEG plain, EXIF Orientation=6, and Adobe XMP bailout.
+        assert_eq!(
+            parse_image_dimensions(&make_jpeg(560, 280, None)),
+            Some((560, 280))
+        );
+        let mut exif_app1 = b"Exif\0\0".to_vec();
+        exif_app1.extend_from_slice(&make_tiff_orientation(6));
+        assert_eq!(
+            parse_image_dimensions(&make_jpeg(560, 280, Some(&exif_app1))),
+            Some((280, 560))
+        );
+        let xmp_app1 = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+        assert_eq!(
+            parse_image_dimensions(&make_jpeg(560, 280, Some(xmp_app1))),
+            None
+        );
+
+        // WebP VP8, VP8L, VP8X+EXIF Orientation=6, and VP8X+XMP bailout.
+        assert_eq!(
+            parse_image_dimensions(&make_webp_vp8(560, 280)),
+            Some((560, 280))
+        );
+        assert_eq!(
+            parse_image_dimensions(&make_webp_vp8l(560, 280)),
+            Some((560, 280))
+        );
+        let webp_rot = make_webp_vp8x(560, 280, 0x08, Some((b"EXIF", &make_tiff_orientation(6))));
+        assert_eq!(parse_image_dimensions(&webp_rot), Some((280, 560)));
+        let webp_xmp = make_webp_vp8x(560, 280, 0x04, Some((b"XMP ", b"<x/>")));
+        assert_eq!(parse_image_dimensions(&webp_xmp), None);
+
+        // GIF and BMP (including top-down negative height).
+        assert_eq!(
+            parse_image_dimensions(&make_gif(320, 240)),
+            Some((320, 240))
+        );
+        assert_eq!(
+            parse_image_dimensions(&make_bmp(640, -480)),
+            Some((640, 480))
+        );
+    }
+
+    #[test]
+    fn respects_max_long_side_pixel_in_request_estimate() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(make_png(2240, 1120));
+        let req = json!({
+            "model": "m",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:image/png;base64,{b64}"),
+                        "max_long_side_pixel": 560
+                    }
+                }]
+            }]
+        });
+        let est = estimate_request_image_tokens(&req, None);
+        assert_eq!(est.image_count, 1);
+        // 2240x1120 scaled to long side 560 -> 560x280 -> 20 * 10 = 200 tokens.
+        assert_eq!(est.estimated_tokens, 200);
+        assert!(est.image_url_bytes.unwrap() > 0);
     }
 }

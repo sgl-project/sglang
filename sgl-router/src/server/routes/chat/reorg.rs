@@ -43,14 +43,24 @@ pub(super) async fn select_workers(
     } else {
         None
     };
-    let buckets = resolver
-        .resolve(
+    let buckets = if request.has_heuristic_image_estimate() {
+        resolver.resolve_with_heuristic(
+            input_tokens,
+            expected_peak_tokens,
+            request.hard_sequence_token_count() as u64,
+            request.hard_expected_peak_sequence_tokens(),
+            ttft_ms,
+            tokens_per_second,
+        )
+    } else {
+        resolver.resolve(
             input_tokens,
             expected_peak_tokens,
             ttft_ms,
             tokens_per_second,
         )
-        .map_err(|error| selection_error(error, &request.model, None))?;
+    }
+    .map_err(|error| selection_error(error, &request.model, None))?;
     if buckets.is_empty() {
         return Err(selection_error(
             PickError::NoMatchingBucket,

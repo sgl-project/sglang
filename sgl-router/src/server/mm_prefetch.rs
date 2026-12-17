@@ -78,32 +78,32 @@ pub fn shared_media_url_policy(workers: &[Arc<Worker>]) -> Option<MediaUrlPolicy
         .then(|| policy.clone())
 }
 
+#[derive(Debug)]
+struct PrefetchedImage {
+    data_url: Arc<str>,
+    metadata: Option<ImageMetadata>,
+}
+
 #[derive(Debug, Default)]
 pub struct PrefetchedMedia {
-    by_url: HashMap<String, Arc<str>>,
-    metadata_by_url: HashMap<String, ImageMetadata>,
-    metadata_by_data_url: HashMap<String, ImageMetadata>,
+    by_url: HashMap<String, PrefetchedImage>,
 }
 
 impl PrefetchedMedia {
     pub fn apply(&self, value: &mut Value) -> usize {
         let mut rewritten = 0;
         for_each_image_url_mut(value, |url| {
-            if let Some(data_url) = self.by_url.get(url.as_str()) {
-                *url = data_url.to_string();
+            if let Some(image) = self.by_url.get(url.as_str()) {
+                *url = image.data_url.to_string();
                 rewritten += 1;
             }
         });
         rewritten
     }
 
-    /// Look up cached `(width, height, sha256)` by either the original HTTP URL
-    /// or the rewritten `data:` URL.
+    /// Look up cached `(width, height, sha256)` by the original HTTP URL.
     pub fn metadata_for(&self, url: &str) -> Option<ImageMetadata> {
-        self.metadata_by_url
-            .get(url)
-            .or_else(|| self.metadata_by_data_url.get(url))
-            .copied()
+        self.by_url.get(url).and_then(|image| image.metadata)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -337,13 +337,13 @@ impl MmPrefetcher {
         let mut media = PrefetchedMedia::default();
         for (raw, i) in by_raw {
             if let Some((data_url, metadata)) = &resolved[i] {
-                media.by_url.insert(raw.to_owned(), Arc::clone(data_url));
-                if let Some(meta) = *metadata {
-                    media.metadata_by_url.insert(raw.to_owned(), meta);
-                    media
-                        .metadata_by_data_url
-                        .insert(data_url.as_ref().to_owned(), meta);
-                }
+                media.by_url.insert(
+                    raw.to_owned(),
+                    PrefetchedImage {
+                        data_url: Arc::clone(data_url),
+                        metadata: *metadata,
+                    },
+                );
             }
         }
         Ok((!media.is_empty()).then_some(media))

@@ -426,20 +426,74 @@ impl BucketResolver {
             .filter(|bucket| bucket.fits(input_tokens, expected_peak_tokens))
             .collect();
         buckets.sort_by_key(|bucket| {
-            let ttft_matches = ttft_ms.map(|target| {
-                bucket
-                    .ttft_ms
-                    .is_some_and(|estimate| estimate > 0 && estimate <= target)
-            });
-            let tps_matches = tokens_per_second.map(|target| {
-                bucket.tokens_per_second.is_some_and(|estimate| {
-                    estimate.is_finite() && estimate > 0.0 && estimate >= target
-                })
-            });
-            let penalty = self.ttft_slo.penalty(ttft_matches) + self.tps_slo.penalty(tps_matches);
+            let penalty = self.slo_penalty(bucket, ttft_ms, tokens_per_second);
             (penalty, bucket.input_capacity(), bucket.rank, &bucket.id)
         });
         Ok(buckets)
+    }
+
+    fn slo_penalty(
+        &self,
+        bucket: &Bucket,
+        ttft_ms: Option<u64>,
+        tokens_per_second: Option<f64>,
+    ) -> u8 {
+        let ttft_matches = ttft_ms.map(|target| {
+            bucket
+                .ttft_ms
+                .is_some_and(|estimate| estimate > 0 && estimate <= target)
+        });
+        let tps_matches = tokens_per_second.map(|target| {
+            bucket.tokens_per_second.is_some_and(|estimate| {
+                estimate.is_finite() && estimate > 0.0 && estimate >= target
+            })
+        });
+        self.ttft_slo.penalty(ttft_matches) + self.tps_slo.penalty(tps_matches)
+    }
+
+    /// Resolve buckets using a heuristic token count (`estimated_input_tokens`,
+    /// `estimated_peak_tokens`) for preference, falling back to non-heuristic
+    /// (`hard_input_tokens`, `hard_peak_tokens`) bounds if no bucket fits the
+    /// heuristic so an overestimate never hard-rejects a valid request.
+    ///
+    /// When falling back, buckets are ordered by SLO preference, then largest
+    /// `input_capacity()` first (since the request is expected to be larger
+    /// than `hard_input_tokens`), then `rank` and `id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_with_heuristic(
+        &self,
+        estimated_input_tokens: u64,
+        estimated_peak_tokens: Option<u64>,
+        hard_input_tokens: u64,
+        hard_peak_tokens: Option<u64>,
+        ttft_ms: Option<u64>,
+        tokens_per_second: Option<f64>,
+    ) -> Result<Vec<&Bucket>, PickError> {
+        let buckets = self.resolve(
+            estimated_input_tokens,
+            estimated_peak_tokens,
+            ttft_ms,
+            tokens_per_second,
+        )?;
+        if !buckets.is_empty() {
+            return Ok(buckets);
+        }
+        let mut fallback = self.resolve(
+            hard_input_tokens,
+            hard_peak_tokens,
+            ttft_ms,
+            tokens_per_second,
+        )?;
+        fallback.sort_by_key(|bucket| {
+            let penalty = self.slo_penalty(bucket, ttft_ms, tokens_per_second);
+            (
+                penalty,
+                std::cmp::Reverse(bucket.input_capacity()),
+                bucket.rank,
+                &bucket.id,
+            )
+        });
+        Ok(fallback)
     }
 }
 
@@ -496,5 +550,52 @@ mod tests {
         assert!(BucketResolver::new(vec![load_only_bucket("a"), bounded])
             .unwrap()
             .needs_request_tokens());
+    }
+
+    #[test]
+    fn heuristic_estimate_steers_to_larger_bucket_without_hard_rejecting() {
+        let bucket = |id: &str, max_ctx: u64| {
+            let mut b = load_only_bucket(id);
+            b.max_context_tokens = Some(max_ctx);
+            b
+        };
+
+        // Single 2048 bucket: heuristic overestimate (3223) must fall back to
+        // hard text count (24 + 16 = 40) instead of rejecting with empty list.
+        let single = BucketResolver::new(vec![bucket("medium", 2048)]).unwrap();
+        let chosen = single
+            .resolve_with_heuristic(3207, Some(3223), 24, Some(40), None, None)
+            .unwrap();
+        assert_eq!(
+            chosen.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+            vec!["medium"]
+        );
+
+        // 2048 + 8192 buckets: heuristic steers directly to 8192.
+        let two = BucketResolver::new(vec![bucket("medium", 2048), bucket("large", 8192)]).unwrap();
+        let chosen = two
+            .resolve_with_heuristic(3207, Some(3223), 24, Some(40), None, None)
+            .unwrap();
+        assert_eq!(
+            chosen.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+            vec!["large"]
+        );
+
+        // 1024 + 2048 buckets: heuristic exceeds both, fallback prefers 2048 before 1024.
+        let capped =
+            BucketResolver::new(vec![bucket("small", 1024), bucket("medium", 2048)]).unwrap();
+        let chosen = capped
+            .resolve_with_heuristic(3207, Some(3223), 24, Some(40), None, None)
+            .unwrap();
+        assert_eq!(
+            chosen.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+            vec!["medium", "small"]
+        );
+
+        // Genuinely oversized text (hard_peak = 3000 > 2048) is still rejected.
+        let rejected = capped
+            .resolve_with_heuristic(3207, Some(3223), 2984, Some(3000), None, None)
+            .unwrap();
+        assert!(rejected.is_empty());
     }
 }

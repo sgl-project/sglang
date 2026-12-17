@@ -287,8 +287,13 @@ pub(super) struct PreparedRequest {
     /// Token count for routing/load accounting; estimated from body size when unavailable.
     pub(super) input_token_count: usize,
     /// Unexpanded base input token count before visual-token estimation, kept
-    /// so `prefetch_media` can refine the estimate without double-counting.
+    /// so `prefetch_media` can refine the estimate without double-counting and
+    /// bucket selection can avoid hard-rejecting requests on heuristic
+    /// visual-token overestimates.
     base_input_tokens: usize,
+    /// True once `apply_image_token_estimate` adds a heuristic visual-token
+    /// estimate to `sequence_token_count` / `expected_peak_sequence_tokens`.
+    has_heuristic_image_estimate: bool,
     /// The longest prompt, for bucket and context checks.
     pub(super) sequence_token_count: usize,
     /// The longest prompt plus its own output budget.
@@ -411,6 +416,7 @@ impl Preprocessor {
             output_tokens,
             input_token_count: input_tokens,
             base_input_tokens: input_tokens,
+            has_heuristic_image_estimate: false,
             sequence_token_count: input_tokens,
             expected_peak_sequence_tokens: output_tokens
                 .map(|output| (input_tokens as u64).saturating_add(output)),
@@ -451,6 +457,7 @@ impl Preprocessor {
                     image_count: prepared.media.images as usize,
                     estimated_tokens: (prepared.media.images as usize)
                         .saturating_mul(UNKNOWN_IMAGE_TOKENS),
+                    image_url_bytes: None,
                 }
             };
             prepared.apply_image_token_estimate(est);
@@ -549,6 +556,7 @@ impl Preprocessor {
                 .sum::<usize>()
                 .max(1)
                 .saturating_mul(samples as usize),
+            has_heuristic_image_estimate: false,
             sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: outputs.map(|outputs| {
                 let peaks = lengths.iter().zip(outputs);
@@ -687,6 +695,7 @@ impl Preprocessor {
             tokens,
             input_token_count: input.saturating_mul(samples as usize),
             base_input_tokens: input.saturating_mul(samples as usize),
+            has_heuristic_image_estimate: false,
             sequence_token_count: input,
             expected_peak_sequence_tokens: output
                 .map(|output| (input as u64).saturating_add(output)),
@@ -743,6 +752,7 @@ impl PreparedRequest {
             output_tokens: Some(0),
             input_token_count: lengths.iter().sum::<usize>().max(1),
             base_input_tokens: lengths.iter().sum::<usize>().max(1),
+            has_heuristic_image_estimate: false,
             sequence_token_count: sequence_tokens,
             expected_peak_sequence_tokens: Some(sequence_tokens as u64),
             body,
@@ -777,23 +787,61 @@ impl PreparedRequest {
         Some(uuid::Uuid::new_v4().simple().to_string())
     }
 
+    /// Whether `sequence_token_count` / `expected_peak_sequence_tokens`
+    /// include a heuristic visual-token estimate.
+    pub(super) fn has_heuristic_image_estimate(&self) -> bool {
+        self.has_heuristic_image_estimate
+    }
+
+    /// Non-heuristic text-only sequence token count, used as a fallback by
+    /// bucket selection so heuristic visual-token overestimates never
+    /// hard-reject a request that an engine bucket can actually serve.
+    pub(super) fn hard_sequence_token_count(&self) -> usize {
+        self.base_input_tokens
+    }
+
+    /// Non-heuristic text-only peak sequence token count.
+    pub(super) fn hard_expected_peak_sequence_tokens(&self) -> Option<u64> {
+        self.output_tokens
+            .map(|output| (self.base_input_tokens as u64).saturating_add(output))
+    }
+
     /// Update routing/bucket token counts from a visual-token estimate.
     ///
-    /// Idempotent against `base_input_tokens`: calling it once in `prepare()`
-    /// and again after `prefetch_media()` resolves exact image dimensions never
-    /// double-counts visual tokens.
+    /// Idempotent against `base_input_tokens` and `self.body`: calling it once
+    /// in `prepare()` and again after `prefetch_media()` resolves exact image
+    /// dimensions never double-counts visual tokens.
     pub(super) fn apply_image_token_estimate(&mut self, est: RequestImageTokenEstimate) {
         if est.image_count == 0 {
             return;
         }
-        let updated = if self.tokens.is_some() {
-            self.base_input_tokens
+        let updated = match &self.tokens {
+            // Rendered chat prompt includes one image placeholder token per image.
+            Some(tokens) if tokens.rendered_from_chat => self
+                .base_input_tokens
                 .saturating_sub(est.image_count)
                 .saturating_add(est.estimated_tokens)
-                .max(1)
-        } else {
-            self.base_input_tokens.max(est.estimated_tokens)
+                .max(1),
+            // Text-only fallback tokenization (or caller `input_ids`) does not
+            // contain router-rendered image placeholders; do not subtract them.
+            Some(_) => self
+                .base_input_tokens
+                .saturating_add(est.estimated_tokens)
+                .max(1),
+            // Untokenized request: strip image URL payload bytes (e.g. inline
+            // Base64) before estimating text tokens from body length so image
+            // compression ratio does not distort routing.
+            None => match est.image_url_bytes {
+                Some(url_bytes) => {
+                    let text_bytes = self.body.len().saturating_sub(url_bytes);
+                    let text_tokens = text_bytes / BYTES_PER_TOKEN_ESTIMATE;
+                    self.base_input_tokens = text_tokens.max(1);
+                    text_tokens.saturating_add(est.estimated_tokens).max(1)
+                }
+                None => self.base_input_tokens.max(est.estimated_tokens),
+            },
         };
+        self.has_heuristic_image_estimate = true;
         self.input_token_count = updated;
         self.sequence_token_count = updated;
         self.expected_peak_sequence_tokens = self
@@ -3335,7 +3383,11 @@ mod tests {
         req.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 2,
             estimated_tokens: 2 * UNKNOWN_IMAGE_TOKENS,
+            image_url_bytes: Some(40),
         });
+        assert!(req.has_heuristic_image_estimate());
+        assert_eq!(req.hard_sequence_token_count(), 20);
+        assert_eq!(req.hard_expected_peak_sequence_tokens(), Some(120));
         assert_eq!(req.input_token_count, 20 - 2 + 2 * UNKNOWN_IMAGE_TOKENS);
         assert_eq!(req.sequence_token_count, 20 - 2 + 2 * UNKNOWN_IMAGE_TOKENS);
         assert_eq!(
@@ -3347,9 +3399,65 @@ mod tests {
         req.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 2,
             estimated_tokens: 1000,
+            image_url_bytes: Some(40),
         });
         assert_eq!(req.input_token_count, 20 - 2 + 1000);
         assert_eq!(req.sequence_token_count, 20 - 2 + 1000);
         assert_eq!(req.expected_peak_sequence_tokens, Some(1118));
+    }
+
+    #[test]
+    fn image_token_estimate_distinguishes_text_only_and_untokenized_base64() {
+        // Case 1: text-only fallback tokenization (`rendered_from_chat == false`)
+        // must not subtract `image_count` from real text tokens.
+        let mut text_only =
+            PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[5]);
+        text_only.tokens = Some(RequestTokens {
+            ids: vec![1; 5],
+            rendered_from_chat: false,
+        });
+        text_only.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 3,
+            estimated_tokens: 48,
+            image_url_bytes: Some(90),
+        });
+        assert_eq!(text_only.input_token_count, 5 + 48);
+        assert_eq!(text_only.hard_sequence_token_count(), 5);
+
+        // Case 2: untokenized (`tokens == None`) must strip inline Base64 bytes
+        // so identical-dimension images with different compression ratios yield
+        // the same token estimate and hard fallback count.
+        let small_url = "data:image/png;base64,AAAA";
+        let large_url = format!("data:image/png;base64,{}", "A".repeat(50_000));
+        let small_body = Bytes::from(format!(r#"{{"messages":[{{"url":"{small_url}"}}]}}"#));
+        let large_body = Bytes::from(format!(r#"{{"messages":[{{"url":"{large_url}"}}]}}"#));
+        let mut req_small = PreparedRequest::no_output(
+            CHAT_PATH,
+            ModelId("m".into()),
+            small_body.clone(),
+            &[estimate_prefill_tokens(small_body.len())],
+        );
+        let mut req_large = PreparedRequest::no_output(
+            CHAT_PATH,
+            ModelId("m".into()),
+            large_body.clone(),
+            &[estimate_prefill_tokens(large_body.len())],
+        );
+        req_small.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 1,
+            estimated_tokens: 16,
+            image_url_bytes: Some(small_url.len()),
+        });
+        req_large.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 1,
+            estimated_tokens: 16,
+            image_url_bytes: Some(large_url.len()),
+        });
+        assert_eq!(req_small.input_token_count, req_large.input_token_count);
+        assert_eq!(
+            req_small.hard_sequence_token_count(),
+            req_large.hard_sequence_token_count()
+        );
+        assert!(req_large.input_token_count < 100);
     }
 }

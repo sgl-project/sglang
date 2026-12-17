@@ -595,11 +595,18 @@ fn apply_rewrites_mixed_messages() {
     let mut media = PrefetchedMedia::default();
     media.by_url.insert(
         "https://h/a?sig=1".into(),
-        "data:image/png;base64,QQ==".into(),
+        PrefetchedImage {
+            data_url: "data:image/png;base64,QQ==".into(),
+            metadata: None,
+        },
     );
-    media
-        .by_url
-        .insert("https://h/b".into(), "data:image/jpeg;base64,Qg==".into());
+    media.by_url.insert(
+        "https://h/b".into(),
+        PrefetchedImage {
+            data_url: "data:image/jpeg;base64,Qg==".into(),
+            metadata: None,
+        },
+    );
     assert_eq!(media.apply(&mut req), 2);
     assert_eq!(
         req,
@@ -1139,7 +1146,7 @@ async fn cache_gauges_track_size_and_hits_share_one_allocation() {
         .await
         .unwrap()
         .unwrap();
-    assert!(Arc::ptr_eq(&first, &media.by_url[&a]));
+    assert!(Arc::ptr_eq(&first, &media.by_url[&a].data_url));
     assert_eq!(host.requests().len(), 1);
 }
 
