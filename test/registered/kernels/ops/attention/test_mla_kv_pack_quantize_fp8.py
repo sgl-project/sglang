@@ -156,13 +156,29 @@ def test_invalid_output(name, width, error, no_dispatch):
         mla_kv_pack_quantize_fp8(k_nope, k_pe, v, **{name: out})
 
 
-def test_padded_outputs():
-    k_nope = torch.randn((4, 2, 128), dtype=torch.bfloat16, device=DEVICE)
-    k_pe = torch.randn((4, 64), dtype=k_nope.dtype, device=DEVICE)
+@pytest.mark.parametrize("s", [0, 17])
+def test_invalid_v_out_before_k_allocation(s, no_dispatch):
+    k_nope = torch.empty((s, 2, 128), dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.empty((s, 64), dtype=k_nope.dtype, device=DEVICE)
+    v = torch.empty_like(k_nope)
+    v_out = torch.empty((s, 2, 127), dtype=torch.float8_e4m3fn, device=DEVICE)
+    with (
+        patch.object(
+            torch, "empty", side_effect=AssertionError("unexpected allocation")
+        ),
+        pytest.raises(ValueError, match="v_out.*shape"),
+    ):
+        mla_kv_pack_quantize_fp8(k_nope, k_pe, v, v_out=v_out)
+
+
+@pytest.mark.parametrize("s", [4, 17])
+def test_padded_outputs(s):
+    k_nope = torch.randn((s, 2, 128), dtype=torch.bfloat16, device=DEVICE)
+    k_pe = torch.randn((s, 64), dtype=k_nope.dtype, device=DEVICE)
     v = torch.randn_like(k_nope)
     fp8 = torch.float8_e4m3fn
-    k_buf = torch.ones((4, 2, 208), device=DEVICE).to(fp8)
-    v_buf = torch.ones((4, 2, 144), device=DEVICE).to(fp8)
+    k_buf = torch.ones((s, 2, 208), device=DEVICE).to(fp8)
+    v_buf = torch.ones((s, 2, 144), device=DEVICE).to(fp8)
     k_out, v_out = k_buf[..., :192], v_buf[..., :128]
 
     k_fp8, v_fp8 = mla_kv_pack_quantize_fp8(k_nope, k_pe, v, k_out=k_out, v_out=v_out)
