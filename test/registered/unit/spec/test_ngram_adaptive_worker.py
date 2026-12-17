@@ -41,31 +41,6 @@ def _make_stub_worker(
     max_batch_size: int = 4,
     has_decode_graph: bool = True,
 ):
-    worker = object.__new__(nw.NGRAMWorker)
-    worker._additional_graph_memory_usage = {}
-    worker._additional_graph_time_usage = {}
-    worker.device = "cpu"
-    worker.gpu_id = 0
-    worker.max_batch_size = max_batch_size
-    worker.max_trie_depth = 8
-    worker.speculative_num_steps = initial_steps
-    worker.speculative_num_draft_tokens = initial_steps + 1
-    worker.draft_token_num = initial_steps + 1
-    worker.max_draft_token_num = (
-        max(candidate_steps) + 1 if candidate_steps else initial_steps + 1
-    )
-    worker._prev_decode_rids = set()
-    worker.staged_tree_parts = None
-    worker.prev_token_ids = []
-    worker.prev_accept_lens = []
-    worker.prev_token_stride = 0
-    worker._batch_views = {}
-    worker._has_target_decode_graph = has_decode_graph
-    worker._zero_step_full_mask = None
-
-    worker.ngram_corpus = MagicMock()
-    worker.ngram_corpus.draft_token_num = worker.draft_token_num
-
     init_backend = SimpleNamespace(name="init_backend")
     init_runner = SimpleNamespace(name="init_runner") if has_decode_graph else None
     runner_ids = SimpleNamespace(bind_and_verify_backends=Mock())
@@ -90,9 +65,34 @@ def _make_stub_worker(
         ),
         _decode_cuda_graph_runner_cls=None,
     )
-    worker._target_worker = SimpleNamespace(model_runner=target_runner)
-    worker.model_runner = target_runner
-    worker.adaptive_controller = None
+    target_worker = SimpleNamespace(model_runner=target_runner)
+    mock_corpus = MagicMock()
+    mock_corpus.draft_token_num = initial_steps + 1
+
+    with (
+        get_context().override_server_args(
+            device="cpu",
+            speculative_algorithm="NGRAM",
+            speculative_num_steps=initial_steps,
+            speculative_num_draft_tokens=initial_steps + 1,
+            speculative_ngram_max_trie_depth=8,
+            speculative_adaptive=False,
+            speculative_ngram_external_corpus_path=None,
+        ) as server_args,
+        patch.object(nw, "NgramCorpus", return_value=mock_corpus),
+    ):
+        worker = nw.NGRAMWorker(
+            server_args=server_args,
+            gpu_id=0,
+            nccl_port=0,
+            target_worker=target_worker,
+        )
+
+    worker.max_batch_size = max_batch_size
+    worker.max_draft_token_num = (
+        max(candidate_steps) + 1 if candidate_steps else initial_steps + 1
+    )
+    worker._has_target_decode_graph = has_decode_graph
     return worker
 
 
@@ -757,40 +757,93 @@ class TestNgramRelayAndVerifyInputStride(CustomTestCase):
             self.assertEqual(rows[2][: lens[2]], [31])
 
 
+def _make_triton_backend(
+    *,
+    max_bs: int = 8,
+    max_kv_len: int = 64,
+    num_head: int = 4,
+    num_kv_head: int = 2,
+    head_dim: int = 64,
+    max_kv_splits: int = 8,
+):
+    from sglang.srt.configs.model_config import AttentionArch
+    from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
+    from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+
+    hf_config = SimpleNamespace(
+        architectures=["TinyForCausalLM"],
+        hidden_size=num_head * head_dim,
+        num_attention_heads=num_head,
+        num_key_value_heads=num_kv_head,
+        head_dim=head_dim,
+    )
+    hf_config.get_text_config = lambda: hf_config
+    model_config = SimpleNamespace(
+        attention_arch=AttentionArch.MHA,
+        hf_config=hf_config,
+        head_dim=head_dim,
+        v_head_dim=head_dim,
+        swa_v_head_dim=head_dim,
+        is_encoder_decoder=False,
+        linear_attn_registry_result=None,
+        get_max_num_attention_heads=lambda: num_head,
+        get_num_kv_heads=lambda tp_size, dcp_size=1: num_kv_head // tp_size,
+    )
+    req_to_token_pool = SimpleNamespace(
+        size=max_bs,
+        row_width=max_kv_len,
+        req_to_token=torch.zeros((max_bs, max_kv_len), dtype=torch.int32),
+    )
+    token_to_kv_pool = SimpleNamespace(
+        layer_router=SimpleNamespace(sub_pool=lambda _name: None),
+        start_layer=0,
+        get_value_buffer=lambda _layer_id: torch.zeros((1, num_kv_head, head_dim)),
+    )
+    runner_ids = SimpleNamespace(
+        is_translating=False,
+        window_sub_pools=(),
+        window_storage=IdSpaceKind.FULL.value,
+    )
+    model_runner = SimpleNamespace(
+        device="cpu",
+        gpu_id=0,
+        page_size=1,
+        sliding_window_size=None,
+        is_draft_worker=False,
+        kv_cache_dtype=torch.float16,
+        spec_algorithm=SpeculativeAlgorithm.NGRAM,
+        model_config=model_config,
+        req_to_token_pool=req_to_token_pool,
+        token_to_kv_pool=token_to_kv_pool,
+        token_to_kv_pool_allocator=None,
+        runner_ids=runner_ids,
+        decode_num_tokens_per_req=lambda: 1,
+    )
+    with get_context().override_server_args(
+        device="cpu",
+        speculative_algorithm="NGRAM",
+        speculative_num_steps=0,
+        speculative_num_draft_tokens=1,
+        speculative_eagle_topk=1,
+        triton_attention_num_kv_splits=max_kv_splits,
+        triton_attention_split_tile_size=None,
+        enable_deterministic_inference=False,
+        chunked_prefill_size=-1,
+        disable_cuda_graph=True,
+    ):
+        backend = TritonAttnBackend(model_runner)
+        backend.init_cuda_graph_state(max_bs=max_bs, max_num_tokens=max_bs)
+    return backend
+
+
 class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
     """Verify steps == 0 (draft_token_num == 1) routes TARGET_VERIFY through decode kernels."""
 
     def test_triton_single_token_verify_uses_decode_metadata_and_kernel(self):
-        from sglang.srt.layers.attention.triton_backend import TritonAttnBackend
         from sglang.srt.layers.radix_attention import AttentionType
 
-        backend = object.__new__(TritonAttnBackend)
-        backend.runs_decode = True
-        backend.is_draft_runner = False
-        backend.is_encoder_decoder = False
-        backend.target_verify_num_tokens_per_req = 1
-        backend.dcp_size = 1
-        backend.num_head = 4
-        backend.max_kv_splits = 8
-        backend.v_head_dim = 64
-        backend.extra_v_head_dims = ()
-        backend.max_kv_len = 64
-        backend.lean_total_programs = 1
-        backend.lean_block_m = 16
-        backend.lean_v_head_dim = 64
-        backend.device = "cpu"
-        backend.dllm_attention = None
-        backend.kv_indptr = torch.zeros((9,), dtype=torch.int32)
-        backend.cuda_graph_attn_logits = torch.zeros((8, 4, 8, 64), dtype=torch.float32)
-        backend.cuda_graph_extra_attn_logits = {}
-        backend.cuda_graph_attn_lse = torch.zeros((8, 4, 8), dtype=torch.float32)
-        backend.cuda_graph_num_kv_splits = torch.full((8,), 8, dtype=torch.int32)
-        backend.cuda_graph_kv_indices = torch.zeros((8 * 64,), dtype=torch.int64)
-        backend.cuda_graph_lean_Mp = torch.zeros((1, 16), dtype=torch.float32)
-        backend.cuda_graph_lean_Lp = torch.zeros((1, 16), dtype=torch.float32)
-        backend.cuda_graph_lean_Op = torch.zeros((1, 16, 64), dtype=torch.float32)
-        backend.cuda_graph_lean_locks = torch.zeros((1,), dtype=torch.int32)
-        backend.cuda_graph_uneven_batch = torch.zeros((1,), dtype=torch.int32)
+        backend = _make_triton_backend()
+        self.assertFalse(backend.use_verify_splitkv)
 
         spec1 = NgramVerifyInput(
             draft_token_num=1, new_seq_lens=torch.tensor([10, 20], dtype=torch.int64)
