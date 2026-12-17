@@ -98,6 +98,7 @@ KEYS = {
                         ("sglang.srt.models.qwen4_exp", "_QSA4_DDX", _b())],
     "SGLANG_QSA5_DEXT": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA5_DEXT", _b())],
     "SGLANG_QSA5_DDXF": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA5_DDXF", _b())],
+    "SGLANG_QSA5_DEXF": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA5_DEXF", _b())],
     "SGLANG_QSA5_DCAP": [("sglang.srt.models.qwen4_exp", "_QSA5_DCAP", _b())],
     "SGLANG_QSA5_MAPPF": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA5_MAPPF", _b())],
     "SGLANG_Q38_QSAF_STAGE1_REQ": [(_QI, "_QSAF_STAGE1_REQ", lambda v: tuple(

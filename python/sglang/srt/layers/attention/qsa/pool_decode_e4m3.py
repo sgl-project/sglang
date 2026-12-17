@@ -893,12 +893,13 @@ def supports(q, k_cache, rows, ratio, ib) -> bool:
 
 def sparse_decode_e4m3(q, k_cache, v_cache, req_to_token, row_requests, block_indices,
                        sequence_lens, query_positions, loc, scale, ratio=4, gate=None, pdl=True, token_indices=False,
-                       map_pf=False):
+                       q_post=False, map_pf=False):
     """q [rows, QH, 256] bf16; k/v_cache [slots, H, 256] E4M3 (the new K/V already written);
     req_to_token [reqs, W] int32; row_requests, sequence_lens, query_positions [rows] int32;
     block_indices [rows, IB] int32; loc [rows] int64 (0 = padding row); gate [rows, QH, 256]
     or None. Returns [rows, QH * 256] in q's dtype. token_indices: block_indices is instead the expanded
-    token selection [rows, IB * ratio + ratio - 1] int32 (contiguous), the blocks read in-kernel (bitwise the same)."""
+    token selection [rows, IB * ratio + ratio - 1] int32 (contiguous), the blocks read in-kernel (bitwise the same).
+    q_post: q comes from the grid ahead (it is read after the PDL wait)."""
     rows, ib = block_indices.shape
     tok_in = bool(token_indices)
     if tok_in:
@@ -915,8 +916,8 @@ def sparse_decode_e4m3(q, k_cache, v_cache, req_to_token, row_requests, block_in
     lse = torch.empty((n_splits, rows, heads), dtype=torch.float32, device=dev)
     fn = _compiled_splitk(rows, tuple(q3.shape), tuple(q3.stride()), heads // kv_heads, width, n_splits,
                           tps, float(scale), ib, ratio, tuple(req_to_token.shape), k_cache.shape[0],
-                          tuple(k_cache.stride()[:2]), tuple(v_cache.stride()[:2]), bool(pdl), None, tok_in, False,
-                          bool(map_pf))
+                          tuple(k_cache.stride()[:2]), tuple(v_cache.stride()[:2]), bool(pdl), None, tok_in,
+                          bool(q_post), bool(map_pf))
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(_dl(q3, 16), _ptr(k_cache, cutlass.Uint8), _ptr(v_cache, cutlass.Uint8), _dl(req_to_token),
        _dl(block_indices), _dl(row_requests), _dl(sequence_lens), _dl(query_positions), _dl(loc, 8),
