@@ -729,9 +729,10 @@ impl Drop for RuntimeCall {
             if self.admission.cancel_requires_abort() {
                 let rid = self.rid.clone();
                 let source = match self.expected_response {
-                    ExpectedResponse::Tokenize | ExpectedResponse::Detokenize => {
-                        AbortSource::Local(rid)
-                    }
+                    // Never at the scheduler: nothing there to abort.
+                    ExpectedResponse::Tokenize
+                    | ExpectedResponse::Detokenize
+                    | ExpectedResponse::Processed => AbortSource::Local(rid),
                     ExpectedResponse::Generate | ExpectedResponse::Control => {
                         AbortSource::Guard(rid)
                     }
@@ -749,7 +750,9 @@ impl Drop for RuntimeCall {
 fn request_rid(kind: &RequestKind) -> Rid {
     match kind {
         // Generate IDs are finalized while the transport request is normalized.
-        RequestKind::Generate(request) => request.rid.clone(),
+        RequestKind::Generate(request) | RequestKind::ProcessMultimodal { request, .. } => {
+            request.rid.clone()
+        }
         RequestKind::Control(request) => request.rid().into(),
         // Internal service calls are not client-addressable.
         RequestKind::Detokenize { .. } | RequestKind::Tokenize { .. } => Rid::new(),
@@ -762,6 +765,7 @@ pub(super) enum ExpectedResponse {
     Control,
     Detokenize,
     Tokenize,
+    Processed,
 }
 
 impl ExpectedResponse {
@@ -771,6 +775,7 @@ impl ExpectedResponse {
             RequestKind::Control(_) => Self::Control,
             RequestKind::Detokenize { .. } => Self::Detokenize,
             RequestKind::Tokenize { .. } => Self::Tokenize,
+            RequestKind::ProcessMultimodal { .. } => Self::Processed,
         }
     }
 
@@ -782,6 +787,7 @@ impl ExpectedResponse {
                     | (Self::Control, ResponseItem::Control(_))
                     | (Self::Detokenize, ResponseItem::Data(_))
                     | (Self::Tokenize, ResponseItem::TokenIds(_))
+                    | (Self::Processed, ResponseItem::Processed { .. })
             )
     }
 }

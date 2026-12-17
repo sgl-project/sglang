@@ -1909,19 +1909,31 @@ def unwrap_shm_features(obj):
     if isinstance(
         obj, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
     ) and isinstance(obj.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
-        for item in obj.mm_inputs.mm_items:
-            if item.feature is not None:
-                item.feature = _unwrap_tensor_or_list(item.feature)
-            if item.precomputed_embeddings is not None:
-                item.precomputed_embeddings = _unwrap_tensor_or_list(
-                    item.precomputed_embeddings
-                )
-            # Fresh dict, for the same copy.copy aliasing reason as the wrap.
-            unwrapped = None
-            for key, value in _model_specific_shm_values(item):
-                if unwrapped is None:
-                    unwrapped = dict(item.model_specific_data)
-                unwrapped[key] = value.materialize()
-            if unwrapped is not None:
-                item.model_specific_data = unwrapped
+        unwrap_shm_mm_inputs(obj.mm_inputs)
     return obj
+
+
+def unwrap_shm_mm_inputs(mm_inputs):
+    """Restore the ShmPointerMMData wrappers of one request's processed
+    multimodal inputs into tensors: ``unwrap_shm_features``'s step for a
+    generate request, and the whole of it for a request type of a caller's
+    own that carries such inputs (an in-process multimodal processing's
+    result, which rides no generate request)."""
+    if _get_is_default_transport() or get_serving().skip_tokenizer_init:
+        return mm_inputs
+    for item in mm_inputs.mm_items:
+        if item.feature is not None:
+            item.feature = _unwrap_tensor_or_list(item.feature)
+        if item.precomputed_embeddings is not None:
+            item.precomputed_embeddings = _unwrap_tensor_or_list(
+                item.precomputed_embeddings
+            )
+        # Fresh dict, for the same copy.copy aliasing reason as the wrap.
+        unwrapped = None
+        for key, value in _model_specific_shm_values(item):
+            if unwrapped is None:
+                unwrapped = dict(item.model_specific_data)
+            unwrapped[key] = value.materialize()
+        if unwrapped is not None:
+            item.model_specific_data = unwrapped
+    return mm_inputs
