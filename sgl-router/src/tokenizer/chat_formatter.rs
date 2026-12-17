@@ -230,17 +230,19 @@ impl ChatFormatter {
         }))
     }
 
-    /// Kimi-K3's native XTML formatter, rendered by `sglang_processor` and
+    /// Kimi-K3/K3.1 native XTML formatter, rendered by `sglang_processor` and
     /// tokenized with the checkpoint's chunked encoding.
     pub fn kimi_native(model_type: Option<&str>, model_id: &str) -> Option<Self> {
-        let model_type = model_type.map(str::to_lowercase);
+        let name = model_name(model_id);
+        let model_type_lower = model_type.map(str::to_lowercase);
         let PromptFormatter::OAI(formatter) =
-            kimi_k3_formatter_for(&model_type, &model_name(model_id), false)?;
+            kimi_k3_formatter_for(&model_type_lower, &name, false)?;
+        let processor = ProcessorFormatter::kimi_k3_for(model_type, &name);
         Some(Self {
             formatter,
             defaults: HashMap::new(),
             bos_token: Some("[BOS]".into()),
-            processor: Some(ProcessorFormatter::KimiK3),
+            processor: Some(processor),
             minimax_m31: false,
             worker_defaults: ChatTemplateKwargs::new(),
             prompt_affixes: None,
@@ -322,7 +324,10 @@ impl ChatFormatter {
     /// Kimi-K3 encodes in the checkpoint's chunks, and its OpenAI layer applies K3's rules
     /// (`chat_encoding_spec`).
     pub fn is_kimi_k3(&self) -> bool {
-        matches!(self.processor, Some(ProcessorFormatter::KimiK3))
+        matches!(
+            self.processor,
+            Some(ProcessorFormatter::KimiK3 | ProcessorFormatter::KimiK31)
+        )
     }
 
     /// MiniMax-M3.1, whose always-adaptive thinking contract the chat route
@@ -1423,6 +1428,12 @@ mod tests {
                 "defaults={defaults}, request={req}, prompt={prompt}"
             );
         }
+        let enc_k31 = ChatFormatter::kimi_native(Some("kimi_k31"), "kimi-k3.1").unwrap();
+        assert!(enc_k31.is_kimi_k3());
+        assert!(matches!(
+            enc_k31.processor(),
+            Some(ProcessorFormatter::KimiK31)
+        ));
     }
 
     #[test]
