@@ -1,6 +1,7 @@
-"""Quark MXFP4 SiTU MoE on gfx950: one token through AITER against a dequantized
-reference, for each AITER activation route whose w13 layout differs."""
+"""MXFP4 SiTU MoE on gfx950, native and Quark: one token through AITER against a
+dequantized reference, for each AITER activation route whose w13 layout differs."""
 
+import functools
 import sys
 from types import SimpleNamespace
 
@@ -10,13 +11,16 @@ import torch
 from sglang.srt.layers.moe import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
+from sglang.srt.layers.quantization import mxfp4
 from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
     QuarkW4A4MXFp4MoE,
 )
+from sglang.srt.runtime_context import get_context, get_flags
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 
-register_amd_ci(est_time=60, suite="base-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 pytestmark = pytest.mark.skipif(
     not is_gfx95_supported(), reason="AITER's A8W4 SiTU route is gfx950's"
@@ -90,27 +94,33 @@ def _cosine(a, b):
     return torch.nn.functional.cosine_similarity(a.float(), b.float(), dim=0).item()
 
 
-@pytest.mark.parametrize(
-    ("a8w4", "a4w4", "interleaved"),
-    [(None, None, False), ("1", None, True), ("1", "1", True)],
-    ids=["a16w4", "a8w4", "a8w4_over_a4w4"],
-)
-def test_one_token_matches_dequantized_reference(
-    monkeypatch, weights, a8w4, a4w4, interleaved
-):
-    from aiter.ops.flydsl.moe_common import GateMode
-
-    for name, value in (("AITER_SITUV2_A8W4", a8w4), ("AITER_SITUV2_A4W4", a4w4)):
-        if value is None:
-            monkeypatch.delenv(name, raising=False)
-        else:
-            monkeypatch.setenv(name, value)
-
-    config = MoeRunnerConfig(
-        activation="situ",
-        gemm1_alpha=SITU_BETA,
-        gemm1_clamp_limit=SITU_LINEAR_BETA,
+def _native_layer(monkeypatch, config, weights):
+    monkeypatch.setattr(mxfp4, "_use_aiter", True)
+    # Kimi-K3's 128 alignment keeps INTER unpadded.
+    monkeypatch.setattr(mxfp4, "_aiter_k3_opt", True)
+    method = mxfp4.Mxfp4MoEMethod(prefix="model.layers.0.mlp.experts")
+    layer = torch.nn.Module()
+    layer.hidden_size = HIDDEN
+    layer.intermediate_size_per_partition = INTER
+    layer.num_local_experts = NUM_EXPERTS
+    layer.moe_runner_config = config
+    method.create_weights(
+        layer,
+        num_experts=NUM_EXPERTS,
+        hidden_size=HIDDEN,
+        intermediate_size_per_partition=INTER,
+        params_dtype=torch.bfloat16,
     )
+    for name, tensor in weights.items():
+        param = getattr(layer, name)
+        assert param.shape == tensor.shape, (name, param.shape)
+        param.data = tensor.clone()
+    method.create_moe_runner(layer, config)
+    method.process_weights_after_loading(layer)
+    return layer, method.apply
+
+
+def _quark_layer(monkeypatch, config, weights):
     scheme = QuarkW4A4MXFp4MoE(
         weight_config={"qscheme": "per_group"},
         input_config={"qscheme": "per_group", "is_dynamic": True},
@@ -123,16 +133,49 @@ def test_one_token_matches_dequantized_reference(
     layer.moe_runner_config = config
     scheme.create_moe_runner(layer, config)
     scheme.process_weights_after_loading(layer)
-    layer.dispatcher = SimpleNamespace(expert_mask_gpu=None)
+    return layer, scheme.apply_weights
+
+
+def _spy_fused_moe(monkeypatch):
+    import aiter.fused_moe
 
     captured = {}
-    run = scheme.runner.run
+    fused_moe = aiter.fused_moe.fused_moe
 
-    def spy(dispatch_output, quant_info):
-        captured["quant_info"] = quant_info
-        return run(dispatch_output, quant_info)
+    @functools.wraps(fused_moe)
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return fused_moe(*args, **kwargs)
 
-    monkeypatch.setattr(scheme.runner, "run", spy)
+    monkeypatch.setattr(aiter.fused_moe, "fused_moe", spy)
+    return captured
+
+
+@pytest.mark.parametrize("path", ["native", "quark"])
+@pytest.mark.parametrize(
+    ("a8w4", "a4w4", "interleaved"),
+    [(None, None, False), ("1", None, True), ("1", "1", True)],
+    ids=["a16w4", "a8w4", "a8w4_over_a4w4"],
+)
+def test_one_token_matches_dequantized_reference(
+    monkeypatch, weights, path, a8w4, a4w4, interleaved
+):
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    for name, value in (("AITER_SITUV2_A8W4", a8w4), ("AITER_SITUV2_A4W4", a4w4)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    # Kimi-K3's: w13 loads as [gate; up] and the SiTU betas come from the config.
+    config = MoeRunnerConfig(
+        activation="situ",
+        gate_up_interleaved=False,
+        gemm1_alpha=SITU_BETA,
+        gemm1_clamp_limit=SITU_LINEAR_BETA,
+    )
+    captured = _spy_fused_moe(monkeypatch)
 
     g = torch.Generator(device="cuda").manual_seed(1)
     x = torch.randn(1, HIDDEN, dtype=torch.bfloat16, device="cuda", generator=g)
@@ -148,11 +191,20 @@ def test_one_token_matches_dequantized_reference(
         ),
     )
 
-    out = scheme.apply_weights(layer, dispatch_output).hidden_states
+    with (
+        get_context().override_server_args(model_path="dummy"),
+        get_flags().moe.override(
+            runner_backend=MoeRunnerBackend.AITER, a2a_backend=MoeA2ABackend.NONE
+        ),
+    ):
+        build = _native_layer if path == "native" else _quark_layer
+        layer, apply = build(monkeypatch, config, weights)
+        layer.dispatcher = SimpleNamespace(expert_mask_gpu=None)
+        out = apply(layer, dispatch_output).hidden_states
 
     gate_mode = GateMode.INTERLEAVE if interleaved else GateMode.SEPARATED
-    assert captured["quant_info"].fused_moe_kwargs == {"gate_mode": gate_mode.value}
-    assert captured["quant_info"].w13_scale.dim() == 2
+    assert captured.get("gate_mode") == gate_mode.value
+    assert captured["w1_scale"].dim() == 2
     expected = _reference(weights, x, topk_weights, topk_ids)
     misread = _reference(
         weights, x, topk_weights, topk_ids, read_w13=_interleave_gate_up
