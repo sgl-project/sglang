@@ -435,7 +435,7 @@ def test_non_gfx1201_device_uses_generic_aiter(backend, monkeypatch, fp8):
     def unsupported_launch(*args, **kwargs):
         pytest.fail("Input on a non-gfx1201 device reached gfx1201 FlyDSL")
 
-    monkeypatch.setattr(backend, "_is_gfx1201_device", lambda device_index: False)
+    monkeypatch.setattr(backend, "_is_gfx1201_device", lambda device: False)
     monkeypatch.setattr(backend, "_aiter_flash_attn_gfx1201", unsupported_launch)
     monkeypatch.setattr(backend, "_aiter_fp8_quant_gfx1201", unsupported_launch)
     out = impl.forward(q, k, v)
@@ -453,13 +453,13 @@ def test_flydsl_checks_the_query_device(backend, monkeypatch):
     impl = backend.AITerImpl(2, 128, 0.07)
     checked = []
 
-    def is_gfx1201_device(device_index):
-        checked.append(device_index)
+    def is_gfx1201_device(device):
+        checked.append(device)
         return True
 
     monkeypatch.setattr(backend, "_is_gfx1201_device", is_gfx1201_device)
     impl.forward(q, k, v)
-    assert checked and set(checked) == {q.device.index}
+    assert checked and set(checked) == {q.device}
 
 
 if __name__ == "__main__":

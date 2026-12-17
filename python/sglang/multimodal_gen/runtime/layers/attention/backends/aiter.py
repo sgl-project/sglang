@@ -73,11 +73,9 @@ def _flydsl_gfx1201_fits(query, key, value, *, fp8: bool) -> bool:
     return batch * max(q_rows, kv_rows) * row <= _GFX1201_INT32_MAX
 
 
-@functools.lru_cache(maxsize=None)
-def _is_gfx1201_device(device_index: int) -> bool:
+def _is_gfx1201_device(device: torch.device) -> bool:
     return (
-        torch.cuda.get_device_properties(device_index).gcnArchName.split(":")[0]
-        == "gfx1201"
+        torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] == "gfx1201"
     )
 
 
@@ -558,11 +556,7 @@ class AITerImpl(AttentionImpl):
         support the current shapes, in which case the caller falls back to the
         (compilable) BF16 path.
         """
-        if (
-            USE_AITER_GFX1201
-            and query.is_cuda
-            and _is_gfx1201_device(query.device.index)
-        ):
+        if USE_AITER_GFX1201 and query.is_cuda and _is_gfx1201_device(query.device):
             if (
                 _aiter_fp8_quant_gfx1201 is None
                 or not self._can_use_flydsl_gfx1201(query, key, value)
@@ -675,7 +669,7 @@ class AITerImpl(AttentionImpl):
             USE_AITER_GFX1201
             and _aiter_flash_attn_gfx1201 is not None
             and query.is_cuda
-            and _is_gfx1201_device(query.device.index)
+            and _is_gfx1201_device(query.device)
             and query.dtype == key.dtype == value.dtype
             and query.shape[-1] >= 64
             and query.shape[-1] % 32 == 0
