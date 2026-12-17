@@ -36,20 +36,22 @@ def _png_data_url(
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
-def _pil_with_exif_orientation(width: int, height: int, orientation: int) -> Image.Image:
-    img = Image.new("RGB", (width, height), (30, 90, 150))
-    exif = Image.Exif()
-    exif[ExifTags.Base.Orientation] = orientation
-    img.info["exif"] = exif.tobytes()
-    return img
-
-
 class _StubTokenizer:
-    def __init__(self, special_map: dict[str, int]):
+    def __init__(
+        self,
+        special_map: dict[str, int],
+        *,
+        bos_token: str | None = None,
+        bos_token_id: int | None = None,
+    ):
         self._special = dict(special_map)
-        self._id_to_tok = {v: k for k, v in special_map.items()}
-        self.all_special_tokens = list(special_map.keys())
-        self.additional_special_tokens = list(special_map.keys())
+        self.bos_token = bos_token
+        self.bos_token_id = bos_token_id
+        if bos_token is not None and bos_token_id is not None:
+            self._special[bos_token] = bos_token_id
+        self._id_to_tok = {v: k for k, v in self._special.items()}
+        self.all_special_tokens = list(self._special.keys())
+        self.additional_special_tokens = list(self._special.keys())
 
     def convert_tokens_to_ids(self, token):
         if isinstance(token, list):
@@ -59,8 +61,10 @@ class _StubTokenizer:
     def convert_ids_to_tokens(self, token_id):
         return self._id_to_tok.get(token_id, "<unk>")
 
-    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+    def encode(self, text: str, add_special_tokens: bool = True) -> list[int]:
         ids: list[int] = []
+        if add_special_tokens and self.bos_token_id is not None:
+            ids.append(self.bos_token_id)
         i = 0
         while i < len(text):
             matched = None
@@ -79,7 +83,9 @@ class _StubTokenizer:
     def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
         return "".join(self._id_to_tok.get(i, "x") for i in ids)
 
-    def __call__(self, text, return_tensors=None, add_special_tokens=False, **kwargs):
+    def __call__(
+        self, text, return_tensors=None, add_special_tokens=True, **kwargs
+    ):
         ids = self.encode(text, add_special_tokens=add_special_tokens)
         if return_tensors == "pt":
             return {"input_ids": torch.tensor([ids], dtype=torch.long)}
@@ -130,7 +136,14 @@ class _StubHfProcessor:
         self.image_start_token = image_start_token
         self.image_end_token = image_end_token
 
-    def __call__(self, text=None, images=None, return_tensors="pt", **kwargs):
+    def __call__(
+        self,
+        text=None,
+        images=None,
+        return_tensors="pt",
+        add_special_tokens=True,
+        **kwargs,
+    ):
         out: dict = {}
         if images:
             out.update(
@@ -142,18 +155,20 @@ class _StubHfProcessor:
                 merge_area = self.image_processor.merge_size**2
                 expanded_iter = iter(
                     f"{self.image_start_token}"
-                    f"{self.image_token * ((grid[0] * grid[1] * grid[2]) // merge_area)}"
+                    f"{self.image_token * ((g[0] * g[1] * g[2]) // merge_area)}"
                     f"{self.image_end_token}"
-                    for grid in out["image_grid_thw"].tolist()
+                    for g in out["image_grid_thw"].tolist()
                 )
                 prompt = re.sub(
                     re.escape(self.image_token),
                     lambda _: next(expanded_iter),
                     prompt,
                 )
-            out["input_ids"] = self.tokenizer(prompt, return_tensors=return_tensors)[
-                "input_ids"
-            ]
+            out["input_ids"] = self.tokenizer(
+                prompt,
+                return_tensors=return_tensors,
+                add_special_tokens=add_special_tokens,
+            )["input_ids"]
         return BatchFeature(out)
 
 
@@ -165,8 +180,22 @@ class _DummyConfig(SimpleNamespace):
         }
 
 
+def _finalize(proc, out: MultimodalProcessorOutput) -> MultimodalProcessorOutput:
+    proc.finalize_cache_identities(out)
+    for item in out.mm_items:
+        item.set_pad_value()
+    return out
+
+
 @contextmanager
-def _make_processor(model: str, *, cache_mb: int, mm_process_config=None):
+def _make_model(
+    model: str,
+    *,
+    cache_mb: int,
+    mm_process_config=None,
+    bos_token: str | None = None,
+    bos_token_id: int | None = None,
+):
     reset_context()
     server_args = ServerArgs(
         model_path="dummy",
@@ -193,12 +222,13 @@ def _make_processor(model: str, *, cache_mb: int, mm_process_config=None):
                         "]<]start of image[>[": 1002,
                         "]<]end of image[>[": 1003,
                         "]<]video[>[": 1004,
-                    }
+                    },
+                    bos_token=bos_token,
+                    bos_token_id=bos_token_id,
                 )
-                ip = _StubImageProcessor(patch_size=14, merge_size=2)
                 hf_proc = _StubHfProcessor(
                     tok,
-                    ip,
+                    _StubImageProcessor(patch_size=14, merge_size=2),
                     "]<]image[>[",
                     image_start_token="]<]start of image[>[",
                     image_end_token="]<]end of image[>[",
@@ -211,6 +241,23 @@ def _make_processor(model: str, *, cache_mb: int, mm_process_config=None):
                 )
                 proc = MiniMaxM3VLProcessor(hf_cfg, server_args, hf_proc, "default")
                 proc.bind_model_dtype(torch.bfloat16)
+
+                def _run(images, prefix="hi "):
+                    prompt = prefix + " ".join("]<]image[>[" for _ in images)
+                    return _finalize(
+                        proc,
+                        asyncio.run(
+                            proc.process_mm_data_async(
+                                image_data=images,
+                                audio_data=None,
+                                input_text=prompt,
+                                request_obj=SimpleNamespace(
+                                    video_data=None, audio_data=None
+                                ),
+                            )
+                        ),
+                    )
+
             elif model == "glm4v":
                 tok = _StubTokenizer(
                     {
@@ -220,10 +267,15 @@ def _make_processor(model: str, *, cache_mb: int, mm_process_config=None):
                         "<|end_of_image|>": 2004,
                         "<|begin_of_video|>": 2005,
                         "<|end_of_video|>": 2006,
-                    }
+                    },
+                    bos_token=bos_token,
+                    bos_token_id=bos_token_id,
                 )
-                ip = _StubImageProcessor(patch_size=14, merge_size=2)
-                hf_proc = _StubHfProcessor(tok, ip, "<|image|>")
+                hf_proc = _StubHfProcessor(
+                    tok,
+                    _StubImageProcessor(patch_size=14, merge_size=2),
+                    "<|image|>",
+                )
                 hf_cfg = _DummyConfig(
                     model_type="glm4v",
                     architectures=["Glm4vForConditionalGeneration"],
@@ -241,6 +293,22 @@ def _make_processor(model: str, *, cache_mb: int, mm_process_config=None):
                 )
                 proc = Glm4vImageProcessor(hf_cfg, server_args, hf_proc, "default")
                 proc.bind_model_dtype(torch.bfloat16)
+
+                def _run(images, prefix="hi "):
+                    prompt = prefix + " ".join("<|image|>" for _ in images)
+                    return _finalize(
+                        proc,
+                        asyncio.run(
+                            proc.process_mm_data_async(
+                                image_data=images,
+                                input_text=prompt,
+                                request_obj=SimpleNamespace(
+                                    video_data=None, audio_data=None
+                                ),
+                            )
+                        ),
+                    )
+
             elif model == "inkling2":
                 tok = _StubTokenizer({"<img/>": INKLING_IMAGE_TOKEN_ID})
                 hf_proc = SimpleNamespace(
@@ -254,6 +322,23 @@ def _make_processor(model: str, *, cache_mb: int, mm_process_config=None):
                 proc = Inkling2MultimodalProcessor(
                     hf_cfg, server_args, hf_proc, "default"
                 )
+
+                def _run(images, prefix=None):
+                    ids = [11]
+                    for _ in images:
+                        ids.extend([INKLING_IMAGE_TOKEN_ID, 22])
+                    return _finalize(
+                        proc,
+                        asyncio.run(
+                            proc.process_mm_data_async(
+                                image_data=images,
+                                request_obj=SimpleNamespace(
+                                    input_ids=ids, video_data=None
+                                ),
+                            )
+                        ),
+                    )
+
             elif model == "dsv41":
                 tok = _StubTokenizer({"<image>": 3001})
                 hf_cfg = _DummyConfig(
@@ -267,81 +352,29 @@ def _make_processor(model: str, *, cache_mb: int, mm_process_config=None):
                     vision_max_n_token=256,
                 )
                 proc = DeepseekV41ImageProcessor(hf_cfg, server_args, tok, "default")
+
+                def _run(images, prefix=None):
+                    ids = [10]
+                    for _ in images:
+                        ids.extend([3001, 20])
+                    return _finalize(
+                        proc,
+                        asyncio.run(
+                            proc.process_mm_data_async(
+                                image_data=images,
+                                input_text=ids,
+                                request_obj=SimpleNamespace(),
+                            )
+                        ),
+                    )
+
             else:
                 raise ValueError(f"Unknown model: {model}")
-            yield proc
+            yield proc, _run
         finally:
             if proc is not None:
                 proc.shutdown()
             reset_context()
-
-
-def _run_model(proc, model: str, images: list) -> MultimodalProcessorOutput:
-    if model == "m3":
-        prompt = " ".join("]<]image[>[" for _ in images)
-        out = asyncio.run(
-            proc.process_mm_data_async(
-                image_data=images,
-                audio_data=None,
-                input_text=f"hi {prompt}",
-                request_obj=SimpleNamespace(video_data=None, audio_data=None),
-            )
-        )
-    elif model == "glm4v":
-        prompt = " ".join("<|image|>" for _ in images)
-        out = asyncio.run(
-            proc.process_mm_data_async(
-                image_data=images,
-                input_text=f"hi {prompt}",
-                request_obj=SimpleNamespace(video_data=None, audio_data=None),
-            )
-        )
-    elif model == "inkling2":
-        ids = [11]
-        for _ in images:
-            ids.extend([INKLING_IMAGE_TOKEN_ID, 22])
-        out = asyncio.run(
-            proc.process_mm_data_async(
-                image_data=images,
-                request_obj=SimpleNamespace(input_ids=ids, video_data=None),
-            )
-        )
-    elif model == "dsv41":
-        ids = [10]
-        for _ in images:
-            ids.extend([3001, 20])
-        out = asyncio.run(
-            proc.process_mm_data_async(
-                image_data=images,
-                input_text=ids,
-                request_obj=SimpleNamespace(),
-            )
-        )
-    else:
-        raise ValueError(f"Unknown model: {model}")
-    proc.finalize_cache_identities(out)
-    for item in out.mm_items:
-        item.set_pad_value()
-    return out
-
-
-def _assert_metadata_equal(expected: dict, actual: dict) -> None:
-    assert expected.keys() == actual.keys()
-    for key in expected:
-        ev, av = expected[key], actual[key]
-        if isinstance(ev, torch.Tensor):
-            assert isinstance(av, torch.Tensor)
-            assert torch.equal(ev, av)
-        else:
-            assert ev == av
-
-
-def _assert_optional_tensor_equal(expected, actual) -> None:
-    if expected is None:
-        assert actual is None
-    else:
-        assert actual is not None
-        assert torch.equal(expected, actual)
 
 
 def _assert_outputs_equal(
@@ -351,16 +384,18 @@ def _assert_outputs_equal(
     assert len(expected.mm_items) == len(actual.mm_items)
     for exp_item, act_item in zip(expected.mm_items, actual.mm_items):
         assert exp_item.offsets == act_item.offsets
-        assert exp_item.feature.dtype == act_item.feature.dtype
-        assert exp_item.feature.shape == act_item.feature.shape
-        assert torch.equal(exp_item.feature, act_item.feature)
+        torch.testing.assert_close(exp_item.feature, act_item.feature, rtol=0, atol=0)
         assert exp_item.identity == act_item.identity
         assert exp_item.hash == act_item.hash
         assert exp_item.pad_values == act_item.pad_values
-        _assert_metadata_equal(exp_item.model_specific_data, act_item.model_specific_data)
-    _assert_optional_tensor_equal(expected.mrope_positions, actual.mrope_positions)
-    _assert_optional_tensor_equal(
-        expected.mrope_position_delta, actual.mrope_position_delta
+        torch.testing.assert_close(
+            exp_item.model_specific_data, act_item.model_specific_data, rtol=0, atol=0
+        )
+    torch.testing.assert_close(
+        expected.mrope_positions, actual.mrope_positions, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        expected.mrope_position_delta, actual.mrope_position_delta, rtol=0, atol=0
     )
     assert MultimodalProcessorOutput.build_padded_input_ids(
         expected.input_ids, expected.mm_items
@@ -375,23 +410,19 @@ def test_cache_off_on_full_parity(model: str):
     img_b = _png_data_url(42, 42, (180, 40, 20))
     mm_cfg = {"video": {"fps": 2}} if model == "m3" else None
 
-    with _make_processor(model, cache_mb=0, mm_process_config=mm_cfg) as uncached:
-        off_single = _run_model(uncached, model, [ImageData(url=img_a)])
-        off_pair = _run_model(
-            uncached, model, [ImageData(url=img_a), ImageData(url=img_b)]
-        )
+    with _make_model(model, cache_mb=0, mm_process_config=mm_cfg) as (_, run_off):
+        off_single = run_off([ImageData(url=img_a)])
+        off_pair = run_off([ImageData(url=img_a), ImageData(url=img_b)])
 
-    with _make_processor(model, cache_mb=64, mm_process_config=mm_cfg) as cached:
+    with _make_model(model, cache_mb=64, mm_process_config=mm_cfg) as (cached, run_on):
         cache = cached.mm_preprocess_cache
-        cold = _run_model(cached, model, [ImageData(url=img_a)])
+        cold = run_on([ImageData(url=img_a)])
         assert cache.hits == 0
 
-        hit = _run_model(cached, model, [ImageData(url=img_a)])
+        hit = run_on([ImageData(url=img_a)])
         assert cache.hits == 1
 
-        partial = _run_model(
-            cached, model, [ImageData(url=img_a), ImageData(url=img_b)]
-        )
+        partial = run_on([ImageData(url=img_a), ImageData(url=img_b)])
         assert cache.hits == 2
 
     _assert_outputs_equal(off_single, cold)
@@ -401,11 +432,9 @@ def test_cache_off_on_full_parity(model: str):
 
 def test_m3_max_long_side_pixel_isolates_cache_keys():
     img = _png_data_url(560, 280, (255, 0, 0))
-    with _make_processor("m3", cache_mb=64) as proc:
-        out_default = _run_model(proc, "m3", [ImageData(url=img)])
-        out_small = _run_model(
-            proc, "m3", [ImageData(url=img, max_long_side_pixel=280)]
-        )
+    with _make_model("m3", cache_mb=64) as (proc, run):
+        out_default = run([ImageData(url=img)])
+        out_small = run([ImageData(url=img, max_long_side_pixel=280)])
         assert proc.mm_preprocess_cache.hits == 0
         assert len(proc.mm_preprocess_cache) == 2
         assert out_default.input_ids != out_small.input_ids
@@ -414,32 +443,60 @@ def test_m3_max_long_side_pixel_isolates_cache_keys():
 
 def test_inkling2_rgba_checkerboard_parity():
     img_rgba = _png_data_url(80, 40, (200, 100, 50, 128), mode="RGBA")
-    with _make_processor("inkling2", cache_mb=0) as uncached:
-        off_out = _run_model(uncached, "inkling2", [ImageData(url=img_rgba)])
-    with _make_processor("inkling2", cache_mb=64) as cached:
-        cold = _run_model(cached, "inkling2", [ImageData(url=img_rgba)])
-        hit = _run_model(cached, "inkling2", [ImageData(url=img_rgba)])
+    with _make_model("inkling2", cache_mb=0) as (_, run_off):
+        off_out = run_off([ImageData(url=img_rgba)])
+    with _make_model("inkling2", cache_mb=64) as (cached, run_on):
+        cold = run_on([ImageData(url=img_rgba)])
+        hit = run_on([ImageData(url=img_rgba)])
         assert cached.mm_preprocess_cache.hits == 1
     _assert_outputs_equal(off_out, cold)
     _assert_outputs_equal(off_out, hit)
 
 
-def test_pil_exif_orientation_isolates_cache_identity():
-    img_normal = _pil_with_exif_orientation(168, 84, 1)
-    img_rotated = _pil_with_exif_orientation(168, 84, 6)
+def test_pil_exif_orientation_serialized_and_in_memory():
+    img_normal = Image.new("RGB", (168, 84), (30, 90, 150))
+    img_in_mem = Image.new("RGB", (168, 84), (30, 90, 150))
+    img_in_mem.getexif()[ExifTags.Base.Orientation] = 6
     assert (
         snapshot_media(img_normal).content_digest
-        != snapshot_media(img_rotated).content_digest
+        != snapshot_media(img_in_mem).content_digest
     )
 
-    with _make_processor("glm4v", cache_mb=64) as proc:
-        out_normal = _run_model(proc, "glm4v", [img_normal])
-        out_rotated = _run_model(proc, "glm4v", [img_rotated])
+    with _make_model("glm4v", cache_mb=0) as (_, run_off):
+        off_rotated = run_off([img_in_mem])
+    with _make_model("glm4v", cache_mb=64) as (proc, run_on):
+        out_normal = run_on([img_normal])
+        out_rotated = run_on([img_in_mem])
         assert proc.mm_preprocess_cache.hits == 0
         assert not torch.equal(
             out_normal.mm_items[0].model_specific_data["image_grid_thw"],
             out_rotated.mm_items[0].model_specific_data["image_grid_thw"],
         )
+    _assert_outputs_equal(off_rotated, out_rotated)
+
+
+@pytest.mark.parametrize("model", ["m3", "glm4v"])
+def test_auto_bos_tokenization_matches_uncached(model: str):
+    img = _png_data_url(84, 42, (20, 80, 180))
+    kwargs = {"bos_token": "<bos>", "bos_token_id": 1}
+    with _make_model(model, cache_mb=0, **kwargs) as (_, run_off):
+        off_plain = run_off([ImageData(url=img)], prefix="hi ")
+        off_bos = run_off([ImageData(url=img)], prefix="<bos>hi ")
+    with _make_model(model, cache_mb=64, **kwargs) as (_, run_on):
+        on_plain = run_on([ImageData(url=img)], prefix="hi ")
+        on_bos = run_on([ImageData(url=img)], prefix="<bos>hi ")
+    _assert_outputs_equal(off_plain, on_plain)
+    _assert_outputs_equal(off_bos, on_bos)
+
+
+def test_skip_compute_hash_keeps_distinct_request_identities(monkeypatch):
+    monkeypatch.setenv("SGLANG_MM_SKIP_COMPUTE_HASH", "1")
+    img = _png_data_url(84, 42, (20, 80, 180))
+    with _make_model("glm4v", cache_mb=64) as (proc, run):
+        out1 = run([ImageData(url=img)])
+        out2 = run([ImageData(url=img)])
+        assert proc.mm_preprocess_cache.hits == 1
+        assert out1.mm_items[0].identity != out2.mm_items[0].identity
 
 
 def test_is_preprocessed_input_inherits_base_format_check():

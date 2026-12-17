@@ -75,11 +75,16 @@ class MediaSnapshot:
 
 
 def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
+    from sglang.srt.multimodal.media_io import get_effective_exif_orientation
+
     try:
         snapshot = image.copy()
         snapshot.load()
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
+    orientation = get_effective_exif_orientation(image)
+    if get_effective_exif_orientation(snapshot) != orientation:
+        snapshot.getexif()[ExifTags.Base.Orientation] = orientation
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -94,11 +99,6 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         transparency_payload = (
             f"{type(transparency).__name__}:{transparency!r}".encode()
         )
-    try:
-        raw_orientation = snapshot.getexif().get(ExifTags.Base.Orientation, 1)
-        orientation = raw_orientation if raw_orientation in (2, 3, 4, 5, 6, 7, 8) else 1
-    except Exception:
-        orientation = 1
     digest = _hash_parts(
         b"pil",
         snapshot.mode.encode(),

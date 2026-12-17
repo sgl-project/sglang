@@ -651,7 +651,10 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             **(self.image_config or {}),
         )
         return self.build_image_grid_artifacts(
-            entries, result, cast_feature=self._cast_pixel_values
+            entries,
+            result,
+            merge_size=self._image_merge_size(),
+            cast_feature=self._cast_pixel_values,
         )
 
     def compose_image_artifacts(
@@ -671,28 +674,11 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
         if placeholder_count != len(artifacts):
             return None
 
-        merge_size = self._image_merge_size()
-        merge_area = merge_size * merge_size
-        grids = [
-            artifact.model_specific_data["image_grid_thw"].reshape(-1)
-            for artifact in artifacts
-        ]
-        token_counts = [
-            int(grid[0] * grid[1] * grid[2]) // merge_area for grid in grids
-        ]
-
-        expanded_ids: list[int] = []
-        offsets: list[tuple[int, int]] = []
-        image_index = 0
-        for token_id in input_ids:
-            if token_id != self.IM_TOKEN_ID:
-                expanded_ids.append(int(token_id))
-                continue
-            count = token_counts[image_index]
-            start = len(expanded_ids)
-            expanded_ids.extend([self.IM_TOKEN_ID] * count)
-            offsets.append((start, start + count - 1))
-            image_index += 1
+        expanded_ids, offsets = self.expand_image_placeholders(
+            input_ids,
+            self.IM_TOKEN_ID,
+            [artifact.num_tokens for artifact in artifacts],
+        )
 
         mm_items = [
             self.build_mm_item(artifact, offsets=[offset])
@@ -737,12 +723,9 @@ class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 image_data,
                 content_hashes=getattr(request_obj, "mm_content_hashes", None),
             )
-            input_ids = (
-                input_text
-                if isinstance(input_text, list)
-                else self._tokenizer.encode(input_text, add_special_tokens=False)
+            composed = self.compose_image_artifacts(
+                self.tokenize_image_prompt(input_text), artifacts
             )
-            composed = self.compose_image_artifacts(input_ids, artifacts)
             if composed is not None:
                 return composed
         # Bare base64 video must use SGLang's decoder because HF treats it as a path-like string.

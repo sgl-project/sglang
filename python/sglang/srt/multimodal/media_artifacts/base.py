@@ -24,6 +24,7 @@ media, a prompt-specific ``MultimodalDataItem``, or a ViT embedding-cache entry.
 from __future__ import annotations
 
 import asyncio
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from copy import deepcopy
@@ -34,6 +35,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.cache import (
     CacheLookup,
@@ -45,6 +47,7 @@ from sglang.srt.multimodal.cache import (
     parse_content_hash,
     snapshot_media,
 )
+from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.identity import resolve_multimodal_item_identity
 from sglang.srt.multimodal.media_budget import (
     decoding_admitted_media,
@@ -99,7 +102,7 @@ class TensorMediaArtifact:
     feature_hash: int
     feature: Optional[torch.Tensor]
     model_specific_data: dict[str, Any]
-    num_tokens: Optional[int] = None
+    num_tokens: int
 
     @property
     def has_feature(self) -> bool:
@@ -283,7 +286,10 @@ class MediaArtifactCacheMixin:
             model_specific_data=deepcopy(artifact.model_specific_data),
             processor_fingerprint=self.processor_fingerprint,
         )
-        item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+        if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+            item.set_identity(structured_digest(("uncached-mm", uuid.uuid4().bytes)))
+        else:
+            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
         return item
 
     def build_image_grid_artifacts(
@@ -291,19 +297,24 @@ class MediaArtifactCacheMixin:
         entries: Sequence[MediaArtifactInput],
         result: Mapping[str, Any],
         *,
+        merge_size: int = 1,
         cast_feature: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     ) -> list[TensorMediaArtifact]:
         """Split batched pixel_values / image_grid_thw outputs into TensorMediaArtifacts."""
         features = result["pixel_values"]
-        image_grid_thw = torch.as_tensor(result["image_grid_thw"], dtype=torch.long)
-        if image_grid_thw.ndim == 1:
-            image_grid_thw = image_grid_thw.unsqueeze(0)
+        image_grid_thw = self._as_grid_batch(result["image_grid_thw"])
+        if image_grid_thw is None or image_grid_thw.shape[0] != len(entries):
+            got = 0 if image_grid_thw is None else image_grid_thw.shape[0]
+            raise ValueError(
+                f"Image processor grid count does not match entries: {got} != {len(entries)}"
+            )
         feature_lengths = image_grid_thw.prod(dim=1).tolist()
         if sum(feature_lengths) != features.shape[0]:
             raise ValueError(
                 "Image processor feature count does not match image grids: "
                 f"{features.shape[0]} != {sum(feature_lengths)}"
             )
+        merge_area = merge_size * merge_size
         artifacts: list[TensorMediaArtifact] = []
         for entry, part, grid in zip(
             entries, features.split(feature_lengths), image_grid_thw
@@ -324,6 +335,7 @@ class MediaArtifactCacheMixin:
                     feature_hash=feature_hash,
                     feature=feature,
                     model_specific_data=model_specific_data,
+                    num_tokens=int(grid[0] * grid[1] * grid[2]) // merge_area,
                 )
             )
         return artifacts

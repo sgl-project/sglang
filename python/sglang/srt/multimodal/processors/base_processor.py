@@ -14,6 +14,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -1716,6 +1717,46 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             output.padded_input_ids = output.build_padded_input_ids(
                 output.input_ids, output.mm_items
             )
+
+    def tokenize_image_prompt(
+        self, input_text: Union[str, Sequence[int]]
+    ) -> List[int]:
+        """Tokenize a raw prompt while preserving pre-tokenized IDs and BOS rules."""
+        if not isinstance(input_text, str):
+            return list(input_text)
+        add_special_tokens = True
+        if self._tokenizer_auto_adds_specials:
+            bos = getattr(self._tokenizer, "bos_token", None)
+            if bos and input_text.startswith(bos):
+                add_special_tokens = False
+        return list(
+            self._tokenizer.encode(input_text, add_special_tokens=add_special_tokens)
+        )
+
+    @staticmethod
+    def expand_image_placeholders(
+        input_ids: Sequence[int],
+        image_token_id: int,
+        token_counts: Sequence[int],
+    ) -> Tuple[List[int], List[Tuple[int, int]]]:
+        """Expand each image placeholder token to its visual token count."""
+        count = sum(1 for token_id in input_ids if token_id == image_token_id)
+        if count != len(token_counts):
+            raise ValueError(
+                f"Image placeholder count {count} does not match "
+                f"image count {len(token_counts)}"
+            )
+        expanded_ids: List[int] = []
+        offsets: List[Tuple[int, int]] = []
+        for token_id in input_ids:
+            if token_id != image_token_id:
+                expanded_ids.append(int(token_id))
+                continue
+            num_tokens = token_counts[len(offsets)]
+            start = len(expanded_ids)
+            expanded_ids.extend([image_token_id] * num_tokens)
+            offsets.append((start, start + num_tokens - 1))
+        return expanded_ids, offsets
 
     @staticmethod
     def _as_grid_batch(value):

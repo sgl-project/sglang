@@ -139,20 +139,14 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         input_ids: Sequence[int],
         artifacts: Sequence[TensorMediaArtifact],
     ) -> MultimodalProcessorOutput:
-        tokens: list[int] = []
+        tokens, offsets = self.expand_image_placeholders(
+            input_ids,
+            self.image_token_id,
+            [artifact.num_tokens for artifact in artifacts],
+        )
         items: list[MultimodalDataItem] = []
-        artifact_iter = iter(artifacts)
-        for token in input_ids:
-            if token != self.image_token_id:
-                tokens.append(token)
-                continue
-            artifact = next(artifact_iter)
-            assert artifact.num_tokens is not None
-            start = len(tokens)
-            tokens.extend([self.image_token_id] * artifact.num_tokens)
-            item = self.build_mm_item(
-                artifact, offsets=[(start, start + artifact.num_tokens - 1)]
-            )
+        for artifact, offset in zip(artifacts, offsets):
+            item = self.build_mm_item(artifact, offsets=[offset])
             if item.feature is not None and self.keep_mm_features_on_device:
                 item.feature = item.feature.to(
                     torch.device("cuda", self.server_args.base_gpu_id)

@@ -544,11 +544,13 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
     def feature_dtype(self) -> torch.dtype:
         return model_config_of(self.server_args).dtype
 
+    def _cast_feature_dtype(self, tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.to(self.feature_dtype) if tensor.is_floating_point() else tensor
+
     def preprocess_fingerprint_payload(self) -> dict[str, Any]:
         payload = super().preprocess_fingerprint_payload()
         payload.update(
             {
-                "image_config": dict(self.image_config or {}),
                 "video_config": {
                     k: v
                     for k, v in (self.video_config or {}).items()
@@ -581,9 +583,8 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         return self.build_image_grid_artifacts(
             entries,
             result,
-            cast_feature=lambda part: (
-                part.to(self.feature_dtype) if part.is_floating_point() else part
-            ),
+            merge_size=self.spatial_merge_size,
+            cast_feature=self._cast_feature_dtype,
         )
 
     def compose_image_artifacts(
@@ -743,7 +744,7 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         input_text: str | list[int],
         request_obj,
         **kwargs,
-    ) -> dict:
+    ) -> MultimodalProcessorOutput:
         cache = getattr(self, "mm_preprocess_cache", None)
         if (
             cache is not None
@@ -757,12 +758,9 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
                 image_data,
                 content_hashes=getattr(request_obj, "mm_content_hashes", None),
             )
-            input_ids = (
-                input_text
-                if isinstance(input_text, list)
-                else self._tokenizer.encode(input_text, add_special_tokens=False)
+            return self.compose_image_artifacts(
+                self.tokenize_image_prompt(input_text), artifacts
             )
-            return self.compose_image_artifacts(input_ids, artifacts)
         return await self._process_mm_data_uncached(
             image_data, audio_data, input_text, request_obj, **kwargs
         )
@@ -774,7 +772,7 @@ class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
         input_text: str | list[int],
         request_obj,
         **kwargs,
-    ) -> dict:
+    ) -> MultimodalProcessorOutput:
         video_data = request_obj.video_data
         base_output = await self.load_mm_data(
             prompt=input_text,
