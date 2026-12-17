@@ -358,7 +358,6 @@ class CommonKVManager(BaseKVManager):
         self.dsv41_spec_layout = get_dsv41_spec_layout(args)
         self.spec_kv_layout = get_spec_kv_layout(args)
         self.kv_item_lens_sum = sum(args.kv_item_lens)
-        self.state_item_lens_sum = sum(x for comp in args.state_item_lens for x in comp)
         self.is_mla_backend = is_mla_backend
         # Per-sender fan-out of a KV copy onto N decode destinations
         # (MLA under Prefill-CP + Decode-TP, or decode_tp > prefill_tp).
@@ -2860,7 +2859,7 @@ class CommonKVSender(BaseKVSender):
         self.conclude_state: Optional[KVPoll] = None
         self._transfer_metric = KVTransferMetric()
         self._transfer_num_kv_indices = 0
-        self._transfer_num_state_indices = 0
+        self._transfer_state_bytes = 0
         self._transfer_start_time: Optional[float] = None
         self._next_send_wait_event: Optional[object] = None
         self.trace_ctx = TraceNullContext()
@@ -2972,9 +2971,7 @@ class CommonKVSender(BaseKVSender):
 
     def get_transfer_metric(self) -> KVTransferMetric:
         total_bytes = self._transfer_num_kv_indices * self.kv_mgr.kv_item_lens_sum
-        total_bytes += (
-            self._transfer_num_state_indices * self.kv_mgr.state_item_lens_sum
-        )
+        total_bytes += self._transfer_state_bytes
         # Pinned to 1 for MHA (disjoint slices); only MLA replication makes it > 1.
         total_bytes *= self.kv_mgr.get_kv_replica_factor()
         self._transfer_metric.transfer_total_bytes = total_bytes
@@ -2987,21 +2984,26 @@ class CommonKVSender(BaseKVSender):
     ):
         self._transfer_num_kv_indices += len(kv_indices)
         if state_indices:
+            args = self.kv_mgr.kv_args
             for i, indices in enumerate(state_indices):
-                if indices is None:
+                if indices is None or len(indices) == 0:
                     continue
-                if (
-                    self.kv_mgr.kv_shard_size > 1
-                    and self.kv_mgr.kv_args.state_types[i] == StateType.DSA
-                ):
-                    # Both workers receive logical indexer pages but only send
-                    # pages owned by this rank.
-                    self._transfer_num_state_indices += np.count_nonzero(
+                state_type = args.state_types[i]
+                item_bytes = sum(args.state_item_lens[i])
+                if state_type == StateType.DSA_TAIL:
+                    # The descriptor names two live segments of one ring row.
+                    _, _, first, _, second, ring_size = indices
+                    num_indices = first + second
+                    item_bytes //= ring_size
+                elif self.kv_mgr.kv_shard_size > 1 and state_type == StateType.DSA:
+                    # Workers receive logical pages but only send their own shard.
+                    num_indices = np.count_nonzero(
                         np.asarray(indices) % self.kv_mgr.kv_shard_size
                         == self.kv_mgr.kv_shard_rank
                     )
                 else:
-                    self._transfer_num_state_indices += len(indices)
+                    num_indices = len(indices)
+                self._transfer_state_bytes += int(num_indices) * item_bytes
 
     def _prepare_send_indices(
         self,
