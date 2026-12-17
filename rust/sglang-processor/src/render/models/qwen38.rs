@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{continues_final_message, engine_message, split_continuation};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
 use super::template_context::{
     ChatTemplateKwargMode, DefaultFalseKwargMode, KwargsPolicy, join_text_parts,
     prepare_model_jinja_args, prints_unlike_python, render_model_jinja, template_tools,
@@ -101,9 +103,7 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
     }
-    if message["role"] == "assistant" {
-        dump_tool_calls(&mut message)?;
-    }
+    parse_tool_arguments(&mut message)?;
     let Some(parts) = message["content"].as_array() else {
         return Ok(message);
     };
@@ -136,28 +136,6 @@ fn template_message(message: Value, content_parts: bool) -> Result<Value, Render
         kept.into()
     };
     Ok(message)
-}
-
-/// `FunctionResponse.model_dump()`, after `normalize_assistant_tool_call_arguments(strict=True)`:
-/// each function as its name and arguments, null when unset, and string arguments
-/// parsed to a JSON object.
-fn dump_tool_calls(message: &mut Value) -> Result<(), String> {
-    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
-    for function in calls
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function"))
-    {
-        let arguments = match &function["arguments"] {
-            Value::String(text) => serde_json::from_str::<Value>(text)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or("assistant tool arguments must be a JSON object")?,
-            arguments => arguments.clone(),
-        };
-        *function = json!({"name": function["name"], "arguments": arguments});
-    }
-    Ok(())
 }
 
 /// Whether the template's `trim` of the message's text differs: Python's also strips
@@ -243,5 +221,28 @@ mod tests {
             }
             other => panic!("{:?}", other.map(|(prompt, _)| prompt.into_text())),
         }
+    }
+
+    #[test]
+    fn deeply_nested_tool_arguments_fall_back() {
+        let template =
+            "<|im_start|><function=<parameter=preserve_thinkingReasoning effort is set to";
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
+        let nested = format!("{{\"a\": {}{}}}", "[".repeat(200), "]".repeat(200));
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "f", "arguments": nested}},
+                ]},
+                {"role": "tool", "tool_call_id": "a", "content": "r"},
+            ]
+        });
+        assert!(matches!(
+            formatter.render_request(body, &HashMap::new()),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message == "deeply nested tool arguments"
+        ));
     }
 }
