@@ -148,6 +148,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         self._q38_full_tails = {}
         self._q38_full_tail_tokens = {}
         self._q38c_extend_top1 = {}
+        # GLUE4 SGLANG_Q38_G4_MERGE: keys of the merged draft-extend + next-draft graphs (bs 1, one per arm)
+        self._g4_keys = set()
+        self._g4_side = None
         self.forward_mode = ForwardMode.DRAFT_EXTEND_V2
 
         # Fields the parent's capture() reads:
@@ -658,6 +661,106 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     capture_inputs=None,
                     post_warmup_hook=post_warmup_hook,
                 )
+                if graph_top1 is not None and attention_variant is None:
+                    self._g4_capture(shape_key, run_once, graph_top1, post_warmup_hook)
+
+    def _g4_capture(self, shape_key, run_once, top1, hook) -> None:
+        """GLUE4 SGLANG_Q38_G4_MERGE (read at capture, per q38_ab arm): this bs-1 draft extend and the next
+        round's draft as one graph. 1: the draft's QSA metadata in line between them; 2: on a side branch forked
+        at the graph's start. Width and passes are the runners' own (extend rows k + 1, k draft passes)."""
+        from dataclasses import replace
+
+        from sglang.srt.model_executor.runner_backend import q38_ab
+        from sglang.srt.speculative.eagle_draft_cuda_graph_runner import G4Refused
+
+        mkey = replace(shape_key, variant_label="g4m")
+        arms = q38_ab.capture_arms(self, mkey) or [(None, mkey)]
+        draft = self.eagle_worker.cuda_graph_runner
+        refusal = None
+        for i, key in arms:
+            if i is not None:
+                q38_ab.apply(i)
+            mode = os.environ.get("SGLANG_Q38_G4_MERGE", "0")
+            if mode not in ("1", "2"):
+                continue
+            if refusal is None:
+                refusal = (
+                    "no draft graph runner" if draft is None
+                    else "draft-extend megakernel or KV canary"
+                    if self.megakernel is not None or self.model_runner.canary_manager is not None
+                    else "DeepEP" if self.deepep_adapter._captured_deepep_mode is not None
+                    else draft.g4_refusal()
+                ) or ""
+            if refusal:
+                logger.warning("GLUE4_MERGE refused at capture: %s", refusal)
+                continue
+            meta, run, draft_hook = draft.g4_parts()
+            if mode == "2" and self._g4_aliases(draft):
+                logger.warning("GLUE4_MERGE mode 2: the draft metadata aliases the extend's; captured in line (1)")
+                mode = "1"
+            if mode == "2" and self._g4_side is None:
+                self._g4_side = torch.cuda.Stream(device=self.device)
+            side = self._g4_side
+
+            def merged(mode=mode):
+                if mode == "2":
+                    side.wait_stream(torch.cuda.current_stream())
+                    with torch.cuda.stream(side):
+                        meta()
+                ret = run_once()
+                if mode == "2":
+                    torch.cuda.current_stream().wait_stream(side)
+                else:
+                    meta()
+                return ret, run(top1, ret.hidden_states[:1])
+
+            def hooks():
+                for h in (hook, draft_hook):
+                    if h is not None:
+                        h()
+
+            try:
+                self.backend._capture_one(key, merged, hooks)
+            except G4Refused as e:
+                refusal = str(e)
+                logger.warning("GLUE4_MERGE refused at capture: %s", refusal)
+                continue
+            self._g4_keys.add(key)
+            logger.info(
+                "GLUE4_MERGE captured key=%s mode=%s extend_rows=%d draft_passes=%d",
+                key, mode, self.captured_req_width, draft.speculative_num_steps,
+            )
+        if arms[0][0] is not None:
+            q38_ab.apply(0)
+
+    def _g4_aliases(self, draft) -> bool:
+        """Whether a buffer the draft QSA metadata launch writes shares storage with a tensor of this runner's
+        attention backend or its metadata (MERGE=2 runs them concurrently)."""
+
+        def tensors(obj, depth):
+            if torch.is_tensor(obj):
+                yield obj
+                return
+            if depth <= 0:
+                return
+            if isinstance(obj, (list, tuple)):
+                items = obj
+            elif isinstance(obj, dict):
+                items = obj.values()
+            elif hasattr(obj, "__struct_fields__"):
+                items = [getattr(obj, f) for f in obj.__struct_fields__]
+            elif type(obj).__name__.endswith("Backend"):
+                items = vars(obj).values()
+            else:
+                return
+            for x in items:
+                yield from tensors(x, depth - 1)
+
+        written = {t.untyped_storage().data_ptr() for t in tensors(draft._g4_meta_args()[0], 3)}
+        return any(
+            t.untyped_storage().data_ptr() in written
+            for t in tensors(self.draft_extend_attn_backend, 5)
+        )
 
     def _copy_planned_inputs(
         self,
@@ -784,9 +887,12 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         select_index: torch.Tensor,
         *,
         inputs_staged: bool = False,
+        g4=None,
     ):
         """``inputs_staged`` (SGLANG_PERFLL_RS_D1): the post-verify graph already wrote this
-        unpadded batch's inputs, hidden rows included, into the static buffers."""
+        unpadded batch's inputs, hidden rows included, into the static buffers. ``g4`` (GLUE4
+        SGLANG_Q38_G4_MERGE): the post-verify graph's staging of the next draft, when that draft may
+        run inside this graph."""
         assert forward_batch.out_cache_loc is not None
         self.deepep_adapter.replay()
         buffers = self.buffers
@@ -1017,8 +1123,21 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         shape_key = self._make_graph_key(
             bs, attention_variant=self._resolve_attention_variant(forward_batch, bs)
         )
+        mkey = None
+        if g4 is not None and unpadded and bs == 1 and self._g4_keys:
+            from dataclasses import replace
+
+            from sglang.srt.model_executor.runner_backend import q38_ab
+
+            mkey = replace(shape_key, variant_label="g4m", ab=q38_ab._cur)
+            mkey = mkey if mkey in self._g4_keys else None
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft_extend"):
-            out = self._replay_graph(shape_key, forward_batch)
+            if mkey is None:
+                out = self._replay_graph(shape_key, forward_batch)
+            else:
+                # GLUE4: the next round's draft ran inside; draft() takes its outputs when that round is staged
+                out, draft_out = self._replay_graph(mkey, forward_batch)
+                self.eagle_worker.cuda_graph_runner.g4_stash(g4, draft_out)
 
         # This runner has no in-graph read-done marker. A later event is safe;
         # an event before replay cannot cover metadata reads inside the graph.

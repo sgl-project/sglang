@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Callable, Optional
@@ -66,6 +67,13 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker
 
 _GREEDY_VARIANT = "greedy"
+logger = logging.getLogger(__name__)
+
+
+class G4Refused(RuntimeError):
+    """GLUE4: a merged draft-extend + draft capture that cannot hold; raised in its first warmup."""
+
+
 _GRAPH_INPUTS = envs.SGLANG_PERFLL_HOST_GRAPH_INPUTS.get()
 # SGLANG_Q38_SPEC_FEWER_LAUNCHES: bitwise-safe launch removals (L70 bundle)
 import os as _os
@@ -348,6 +356,11 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.attention_variant_sizes = megakernel_variant_sizes(
             self.attention_graph_variants, self.megakernel_served
         )
+        # GLUE4 SGLANG_Q38_G4_MERGE: the bs-1 draft body the draft-extend runner captures behind its own
+        # forward, the outputs of the last such run with the staging they were drafted from, and hit counts
+        self._g4_body = None
+        self._g4_stash = None
+        self._g4_counts = [0, 0]
 
         self.backend = resolve_decode_backend(self)
 
@@ -669,6 +682,113 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
                     capture_inputs=None,
                     post_warmup_hook=post_warmup_hook,
                 )
+        if num_seqs == 1 and not served and frame is None and variants == (None,) and attention_variant is None:
+            self._g4_body = (run_once, forward_batch, post_warmup_hook)
+
+    # -----------------------------------------------------------------
+    # GLUE4 SGLANG_Q38_G4_MERGE: the next round's draft inside this round's draft-extend graph (bs 1)
+    # -----------------------------------------------------------------
+    def g4_refusal(self) -> Optional[str]:
+        if self._g4_body is None:
+            return "no plain bs-1 draft graph (rejection sampling, full frame, megakernel or attention variant)"
+        if self.megakernel is not None or self.model_runner.canary_manager is not None:
+            return "draft megakernel or KV canary"
+        if self.buffers.dsa_seed_topk is not None or self.require_gathered_buffer:
+            return "DSA seed or gathered DP buffers"
+        if self.buffers.rids_int is not None or self.buffers.bootstrap_room_ids_int is not None:
+            return "rid / bootstrap inputs"
+        if self.buffers.draft_probs is not None or self.buffers.hidden_states is None:
+            return "draft probs or no hidden input"
+        if self.deepep_adapter._captured_deepep_mode is not None or self.pp_size != 1:
+            return "DeepEP or pipeline parallel"
+        if envs.SGLANG_PERFLL_STEP2.get() < 3:
+            return "needs SGLANG_PERFLL_STEP2=3 (staged lengths, write slots and positions)"
+        if self.eagle_worker.draft_runner.runner_ids.is_translating:
+            return "translated draft KV ids"
+        if self._g4_meta_args() is None:
+            return "QSA draft metadata has no graph kernel here"
+        return None
+
+    def _g4_meta_args(self):
+        """The arguments execute's QSA draft-metadata launch uses at bs 1 (QwenSparseMultiStepDraftBackend), or None."""
+        be = self.draft_attn_backend
+        if type(be).__name__ != "QwenSparseMultiStepDraftBackend" or not be.attn_backends:
+            return None
+        from sglang.srt.layers.attention.qsa.graph_metadata import prepare_draft_graph_metadata
+
+        seq_lens = self.buffers.seq_lens[:1]
+        metadata = tuple(b._cuda_graph_metadata.get((ForwardMode.DECODE, 1)) for b in be.attn_backends)
+        first = be.attn_backends[0]
+        if any(m is None for m in metadata) or not all(
+            b.req_to_token is first.req_to_token
+            and b._can_replay_with_gpu_kernels(m, seq_lens)
+            and m.indexer_metadata.token_to_kv_pool is metadata[0].indexer_metadata.token_to_kv_pool
+            and m.sequence_lengths.numel() == 1
+            and m.indexer_metadata.graph_compressed_page_table.shape
+            == metadata[0].indexer_metadata.graph_compressed_page_table.shape
+            for b, m in zip(be.attn_backends, metadata)
+        ):
+            return None
+        return prepare_draft_graph_metadata(
+            metadata, first.req_to_token, metadata[0].indexer_metadata.token_to_kv_pool
+        )
+
+    def g4_parts(self):
+        """(meta, run, hook) for the merged capture. meta(): execute's QSA draft-metadata launch for the staged
+        bs-1 row (pv1's E2 wrote its length, the request slot is in place). run(top1, hidden): the draft forward
+        reading the draft extend's top-1 buffers and hidden rows in place of the copies execute would make."""
+        from sglang.srt.layers.attention.qsa.graph_metadata import _launch_draft_graph_metadata
+
+        run_once, fb, hook = self._g4_body
+        args = self._g4_meta_args()
+        rb = self.buffers
+        seq_lens, slots = rb.seq_lens[:1], rb.req_pool_indices[:1]
+
+        def meta():
+            _launch_draft_graph_metadata(args, seq_lens, slots, 1, 0)
+
+        def run(top1, hidden):
+            sp = fb.spec_info
+            if (
+                top1[0].shape != sp.topk_p.shape or top1[0].dtype != sp.topk_p.dtype
+                or top1[1].shape != sp.topk_index.shape or top1[1].dtype != sp.topk_index.dtype
+                or hidden.shape != sp.hidden_states.shape or hidden.dtype != sp.hidden_states.dtype
+            ):
+                raise G4Refused(
+                    f"input layout: top1 {tuple(top1[0].shape)}/{tuple(top1[1].shape)} hidden {tuple(hidden.shape)} "
+                    f"{hidden.dtype} vs {tuple(sp.topk_p.shape)}/{tuple(sp.topk_index.shape)} "
+                    f"{tuple(sp.hidden_states.shape)} {sp.hidden_states.dtype}"
+                )
+            saved = sp.topk_p, sp.topk_index, sp.hidden_states
+            sp.topk_p, sp.topk_index, sp.hidden_states = top1[0], top1[1], hidden
+            try:
+                with forward_context(ForwardContext(attn_backend=self.draft_attn_backend), forward_batch=fb):
+                    return run_once()
+            finally:
+                sp.topk_p, sp.topk_index, sp.hidden_states = saved
+
+        return meta, run, hook
+
+    def g4_stash(self, next_draft, out) -> None:
+        self._g4_stash = (next_draft, out)
+
+    def g4_take(self, staged, forward_batch: ForwardBatch):
+        """At draft(): the stashed outputs when they were drafted from this round's staging (the same object
+        count_draft handed back), else None; the stash is cleared either way."""
+        stash, self._g4_stash = self._g4_stash, None
+        if stash is None:
+            return None
+        if staged is None or stash[0] is not staged or forward_batch.batch_size != 1:
+            self._g4_counts[1] += 1
+            return None
+        if forward_batch.seq_lens_cpu is not None:
+            self.buffers.seq_lens_cpu[:1].copy_(forward_batch.seq_lens_cpu)
+        self.raw_bs = self.bs = 1
+        self._g4_counts[0] += 1
+        n = self._g4_counts[0]
+        if n == 1 or n % 2000 == 0:
+            logger.info("GLUE4_MERGE hit %d miss %d", n, self._g4_counts[1])
+        return stash[1]
 
     def _postprocess_output_to_raw_bs(self, out, raw_bs):
         parent_list, top_scores_index, draft_tokens, draft_probs = (

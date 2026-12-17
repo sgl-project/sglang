@@ -243,6 +243,8 @@ KEYS = {
     "SGLANG_Q38_G3_LLFUSE": [],
     "SGLANG_Q38_G3_SEL": [],
     "SGLANG_Q38_G3_ROOTK": [],  # read at capture (FullCudaGraphBackend._capture_one), per arm
+    # GLUE4 (q38fn-rubin-glue4): read at the draft-extend runner's capture, per arm (merged extend + next draft graph)
+    "SGLANG_Q38_G4_MERGE": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
