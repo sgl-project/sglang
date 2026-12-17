@@ -5262,10 +5262,10 @@ class TestAscendHybridLayerSplitMetadata(CustomTestCase):
             self.assertEqual(pool.get_kv_layer_ids(), [])
 
 
-class TestStateTypeSendPaths(unittest.TestCase):
+class TestStateTypeSendPaths(_MoriTestCase):
     """Each state type reaches a send path on each backend. Mooncake and Ascend
-    drop a type no branch names without a word, and NIXL fails its requests;
-    a new type is routed, or named unsupported here."""
+    silently drop unhandled types. NIXL and MORI fail the request. Explicitly
+    name unsupported types so a new type requires a decision on every backend."""
 
     def test_every_state_type_has_a_send_path(self):
         mooncake_own = {
@@ -5286,6 +5286,15 @@ class TestStateTypeSendPaths(unittest.TestCase):
         }
         # Ascend-only pages; NIXL refuses them per request.
         nixl_unsupported = {StateType.DSV4_C128}
+        mori_unsupported = {
+            StateType.DSA_TAIL,
+            StateType.DSV4_C128,
+            StateType.DRAFT_RING,
+            StateType.CORRECTOR_RING,
+            StateType.REQUEST_ROW,
+            StateType.BLOCK_SCALE,
+            StateType.BLOCK_SCALE_SWA,
+        }
         for st in StateType:
             with self.subTest(state_type=st.value):
                 self.assertTrue(
@@ -5296,6 +5305,11 @@ class TestStateTypeSendPaths(unittest.TestCase):
                     st in nixl_own
                     or st in nixl_unsupported
                     or st in nixl_conn._GENERIC_STATE_TYPES
+                )
+                self.assertTrue(
+                    st == StateType.MAMBA
+                    or st in mori_unsupported
+                    or st.value in self.mori_conn._SWA_DSA_STATE_TYPES
                 )
 
 

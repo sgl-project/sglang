@@ -81,6 +81,22 @@ from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 logger = logging.getLogger(__name__)
 
+# Wire names handled by _send_swa_dsa_state. Mamba has its own sender.
+_SWA_DSA_STATE_TYPES = frozenset(
+    {
+        "swa",
+        "dsa",
+        "qsa_pending",
+        "qsa_compressed",
+        "swa_ring",
+        "c128_state",
+        "minimax_index_k",
+        "minimax_dense_kv",
+        "kv_canary",
+        "kv_canary_swa",
+    }
+)
+
 
 def _normalize_state_indices_per_component(
     state_indices: Optional[List],
@@ -1479,7 +1495,7 @@ class MoriKVManager(CommonKVManager):
                 else []
             )
 
-            if st == "mamba":
+            if st == StateType.MAMBA:
                 if peer_info.decode_tp_size != self.state_tp_size and 0 in src_dims:
                     raise RuntimeError(
                         "Replicated Mamba PD state transfer currently requires "
@@ -1502,18 +1518,7 @@ class MoriKVManager(CommonKVManager):
                         dst_layer_ids,
                     )
                 )
-            elif st in (
-                "swa",
-                "dsa",
-                "qsa_pending",
-                "qsa_compressed",
-                "swa_ring",
-                "c128_state",
-                "minimax_index_k",
-                "minimax_dense_kv",
-                "kv_canary",
-                "kv_canary_swa",
-            ):
+            elif st in _SWA_DSA_STATE_TYPES:
                 statuses.extend(
                     self._send_swa_dsa_state(
                         peer_info,

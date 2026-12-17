@@ -166,8 +166,18 @@ _REPLICATED_STATE_TYPES = frozenset(
         *KV_CANARY_STATE_TYPES,
     }
 )
+
 # One region per entry even on an MHA backend, never split into K and V halves.
-_FLAT_STATE_TYPES = _REPLICATED_STATE_TYPES
+_FLAT_STATE_TYPES = frozenset(
+    {
+        StateType.QSA_PENDING,
+        StateType.QSA_COMPRESSED,
+        StateType.DRAFT_RING,
+        StateType.CORRECTOR_RING,
+        StateType.REQUEST_ROW,
+        *KV_CANARY_STATE_TYPES,
+    }
+)
 
 FAILED_SESSION_RECOVERIES = Counter(
     "sglang:failed_session_recoveries_total",
