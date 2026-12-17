@@ -2764,6 +2764,29 @@ class TestErgoServingBundle(CustomTestCase):
                 vals += [expected_strict, "deep_gemm", "deepep_v2", dkv or "bf16"]
                 self.assertEqual([resolution_result(sa, k) for k in ks.split()], vals)
 
+    def test_nvfp4_uses_flashinfer_with_all_reduce_ep(self):
+        hf_config = SimpleNamespace(
+            quantization_config={
+                "quant_method": "modelopt_mixed",
+                "quantized_layers": {
+                    "layers.1.feed_forward.experts": {"quant_algo": "NVFP4"},
+                    "layers.1.attention.qkv_proj": {"quant_algo": "FP8"},
+                },
+            },
+        )
+        sa = ServerArgs(model_path="dummy", ep_size=4, skip_tokenizer_init=True)
+        sa.resolve_once()
+        with override_platform(is_sm100=True):
+            decls = collect_model_override_declarations(
+                "ErgoForCausalLM", sa, hf_config
+            )
+        validate_declarations(sa, decls)
+        sa._resolved_overrides.extend(decls)
+        self.assertEqual(
+            resolution_result(sa, "moe_runner_backend"), "flashinfer_trtllm"
+        )
+        self.assertEqual(resolution_result(sa, "moe_a2a_backend"), "none")
+
 
 class TestErgoRocmGuards(CustomTestCase):
     """Unsupported Ergo configs on ROCm must fail while the arguments resolve, before any weight loads."""

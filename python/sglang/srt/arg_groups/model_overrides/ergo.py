@@ -72,7 +72,15 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         tok = get_tokenizer(cfg.tokenizer_path or cfg.model_path, **tkw)
         has_cp = getattr(tok, "control_protocol", None) is not None
         overrides["enable_strict_thinking"] = has_cp
-    quant = cfg.quantization or get_quantization_config(hf_config)
+    ckpt_quant = get_quantization_config(hf_config)
+    quant = cfg.quantization or ckpt_quant
+    nvfp4 = quant == ckpt_quant == "modelopt_mixed" and {
+        recipe.get("quant_algo", "").upper()
+        for name, recipe in hf_config.quantization_config.get(
+            "quantized_layers", {}
+        ).items()
+        if name.endswith(".feed_forward.experts")
+    } == {"NVFP4"}
     platform = get_platform()
     on_rocm = platform.is_hip
     if on_rocm:
@@ -82,7 +90,6 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             raise ValueError("Ergo on ROCm requires gfx950 (MI350X/MI355X).")
         # The checkpoint itself must be MXFP4: --quantization mxfp4 on a BF16 or FP8
         # checkpoint would build the gated online-quant MoE and fail late in the load.
-        ckpt_quant = get_quantization_config(hf_config)
         if ckpt_quant != "mxfp4" or cfg.quantization not in (None, "mxfp4"):
             raise ValueError(
                 "Ergo on ROCm supports the MXFP4 checkpoint only; got checkpoint "
@@ -97,6 +104,16 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
             )
         if cfg.moe_runner_backend == "auto":
             overrides["moe_runner_backend"] = "aiter"
+    elif nvfp4:
+        if not platform.is_sm100:
+            raise ValueError("Ergo NVFP4 requires a Blackwell GPU")
+        if cfg.moe_runner_backend not in ("auto", "flashinfer_trtllm"):
+            raise ValueError(
+                "Ergo NVFP4 requires --moe-runner-backend flashinfer_trtllm"
+            )
+        if cfg.moe_a2a_backend not in (None, "none"):
+            raise ValueError("Ergo NVFP4 requires --moe-a2a-backend none")
+        overrides.update(moe_runner_backend="flashinfer_trtllm", moe_a2a_backend="none")
     elif cfg.moe_runner_backend == "auto":
         overrides["moe_runner_backend"] = "deep_gemm"
     elif cfg.moe_runner_backend == "flashinfer_mxfp4" and _has_routed_moe_layers(
@@ -167,7 +184,7 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
         )
     if cfg.ep_size > 1 and not on_rocm:
         if a2a_backend == "none":
-            if not a2a_explicit:
+            if not a2a_explicit and not nvfp4:
                 overrides["moe_a2a_backend"] = "deepep_v2"
         elif a2a_backend not in ("deepep_v2", "megamoe"):
             raise ValueError(
