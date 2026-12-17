@@ -89,6 +89,11 @@ const CORE: &[(&str, Zero)] = &[
     ("total_backuped_tokens", Zero::Null),
     ("total_backup_dropped_tokens", Zero::Null),
     ("gpu_cache_eviction_age_s", Zero::Null),
+    ("total_prefill_steps", Zero::Int),
+    ("num_waiting_prefetch_tokens", Zero::Int),
+    ("total_prefetch_tokens", Zero::Int),
+    ("total_prefetch_busy_us", Zero::Int),
+    ("total_prefetch_reqs", Zero::Int),
     ("decode_moments", Zero::Null),
 ];
 
@@ -596,6 +601,7 @@ mod tests {
             server_args: Arc::new(server_args),
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
         if let Some(pushed) = pushed {
