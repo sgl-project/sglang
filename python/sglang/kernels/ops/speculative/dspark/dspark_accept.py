@@ -46,6 +46,70 @@ else:
     )
 
 
+def accept_sampling(
+    *,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_probs: torch.Tensor,
+    sampling_info,
+    draft_input: DFlashDraftInputV2,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    block_verification: bool = False,
+    split_group=None,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _dispatch_accept_sampling(
+        gather_bonus=_gather_two_level_bonus_torch,
+        candidates=candidates,
+        target_logits=target_logits,
+        draft_probs=draft_probs,
+        sampling_info=sampling_info,
+        draft_input=draft_input,
+        gamma=gamma,
+        verify_num_draft_tokens=verify_num_draft_tokens,
+        cutoff_verify_lens=cutoff_verify_lens,
+        block_verification=block_verification,
+        split_group=split_group,
+        uniform_samples=uniform_samples,
+        uniform_samples_final=uniform_samples_final,
+    )
+
+
+def accept_sampling_triton(
+    *,
+    candidates: torch.Tensor,
+    target_logits: torch.Tensor,
+    draft_probs: torch.Tensor,
+    sampling_info,
+    draft_input: DFlashDraftInputV2,
+    gamma: int,
+    verify_num_draft_tokens: int,
+    cutoff_verify_lens: Optional[torch.Tensor] = None,
+    block_verification: bool = False,
+    split_group=None,
+    uniform_samples: Optional[torch.Tensor] = None,
+    uniform_samples_final: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return _dispatch_accept_sampling(
+        gather_bonus=gather_two_level_bonus_triton,
+        candidates=candidates,
+        target_logits=target_logits,
+        draft_probs=draft_probs,
+        sampling_info=sampling_info,
+        draft_input=draft_input,
+        gamma=gamma,
+        verify_num_draft_tokens=verify_num_draft_tokens,
+        cutoff_verify_lens=cutoff_verify_lens,
+        block_verification=block_verification,
+        split_group=split_group,
+        uniform_samples=uniform_samples,
+        uniform_samples_final=uniform_samples_final,
+    )
+
+
 class AcceptSampling:
     @classmethod
     def execute(
@@ -55,69 +119,8 @@ class AcceptSampling:
             return cls.triton(*args, **kwargs)
         return cls.torch(*args, **kwargs)
 
-    @classmethod
-    def torch(
-        cls,
-        *,
-        candidates: torch.Tensor,
-        target_logits: torch.Tensor,
-        draft_probs: torch.Tensor,
-        sampling_info,
-        draft_input: DFlashDraftInputV2,
-        gamma: int,
-        verify_num_draft_tokens: int,
-        cutoff_verify_lens: Optional[torch.Tensor] = None,
-        block_verification: bool = False,
-        split_group=None,
-        uniform_samples: Optional[torch.Tensor] = None,
-        uniform_samples_final: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return accept_sampling(
-            candidates=candidates,
-            target_logits=target_logits,
-            draft_probs=draft_probs,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            gamma=gamma,
-            verify_num_draft_tokens=verify_num_draft_tokens,
-            cutoff_verify_lens=cutoff_verify_lens,
-            block_verification=block_verification,
-            split_group=split_group,
-            uniform_samples=uniform_samples,
-            uniform_samples_final=uniform_samples_final,
-        )
-
-    @classmethod
-    def triton(
-        cls,
-        *,
-        candidates: torch.Tensor,
-        target_logits: torch.Tensor,
-        draft_probs: torch.Tensor,
-        sampling_info,
-        draft_input: DFlashDraftInputV2,
-        gamma: int,
-        verify_num_draft_tokens: int,
-        cutoff_verify_lens: Optional[torch.Tensor] = None,
-        block_verification: bool = False,
-        split_group=None,
-        uniform_samples: Optional[torch.Tensor] = None,
-        uniform_samples_final: Optional[torch.Tensor] = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        return accept_sampling_triton(
-            candidates=candidates,
-            target_logits=target_logits,
-            draft_probs=draft_probs,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            gamma=gamma,
-            verify_num_draft_tokens=verify_num_draft_tokens,
-            cutoff_verify_lens=cutoff_verify_lens,
-            block_verification=block_verification,
-            split_group=split_group,
-            uniform_samples=uniform_samples,
-            uniform_samples_final=uniform_samples_final,
-        )
+    torch = staticmethod(accept_sampling)
+    triton = staticmethod(accept_sampling_triton)
 
 
 def _prepare_uniform_samples(
@@ -321,8 +324,9 @@ def _accept_sampling_core(
     return correct_len, cap_trim_lens, accept_index, predicts
 
 
-def accept_sampling(
+def _dispatch_accept_sampling(
     *,
+    gather_bonus,
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
@@ -330,14 +334,12 @@ def accept_sampling(
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
-    cutoff_verify_lens: Optional[torch.Tensor] = None,
-    block_verification: bool = False,
-    split_group=None,
-    uniform_samples: Optional[torch.Tensor] = None,
-    uniform_samples_final: Optional[torch.Tensor] = None,
+    cutoff_verify_lens: Optional[torch.Tensor],
+    block_verification: bool,
+    split_group,
+    uniform_samples: Optional[torch.Tensor],
+    uniform_samples_final: Optional[torch.Tensor],
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    bs = candidates.shape[0]
-    device = candidates.device
     if _split_eligible(
         group=split_group,
         sampling_info=sampling_info,
@@ -357,9 +359,10 @@ def accept_sampling(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
-            local_accept_fn=accept_sampling,
+            gather_bonus=gather_bonus,
         )
-    correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
+    return _accept_sampling_local(
+        gather_bonus=gather_bonus,
         candidates=candidates,
         target_logits=target_logits,
         draft_probs=draft_probs,
@@ -372,10 +375,27 @@ def accept_sampling(
         uniform_samples=uniform_samples,
         uniform_samples_final=uniform_samples_final,
     )
-    row_ids = torch.arange(bs, dtype=torch.long, device=device)
+
+
+def _accept_sampling_local(
+    *, gather_bonus, **kwargs
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(**kwargs)
+    bonus_tokens = gather_bonus(
+        accept_index=accept_index, predicts=predicts, correct_len=correct_len
+    )
+    return correct_len, bonus_tokens, cap_trim_lens
+
+
+def _gather_two_level_bonus_torch(
+    *,
+    accept_index: torch.Tensor,
+    predicts: torch.Tensor,
+    correct_len: torch.Tensor,
+) -> torch.Tensor:
+    row_ids = torch.arange(correct_len.shape[0], device=correct_len.device)
     accept_pos = accept_index[row_ids, correct_len.to(torch.long)].to(torch.long)
-    bonus = predicts[accept_pos].to(torch.int64)
-    return correct_len, bonus, cap_trim_lens
+    return predicts[accept_pos].to(torch.int64)
 
 
 def _split_eligible(
@@ -440,13 +460,13 @@ def _accept_sampling_rows(
     block_verification: bool,
     uniform_samples: torch.Tensor,
     uniform_samples_final: torch.Tensor,
-    local_accept_fn=None,
+    gather_bonus=_gather_two_level_bonus_torch,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     seed = sampling_info.sampling_seeds
     min_ps = sampling_info.min_ps
     top_ks = sampling_info.top_ks
-    accept_fn = accept_sampling if local_accept_fn is None else local_accept_fn
-    return accept_fn(
+    return _accept_sampling_local(
+        gather_bonus=gather_bonus,
         candidates=candidates[start:end].contiguous(),
         target_logits=target_logits[
             start * verify_num_draft_tokens : end * verify_num_draft_tokens
@@ -467,7 +487,6 @@ def _accept_sampling_rows(
             None if cutoff_verify_lens is None else cutoff_verify_lens[start:end]
         ),
         block_verification=block_verification,
-        split_group=None,
         uniform_samples=uniform_samples[start:end].contiguous(),
         uniform_samples_final=uniform_samples_final[start:end].contiguous(),
     )
@@ -485,7 +504,7 @@ def _accept_sampling_split(
     verify_num_draft_tokens: int,
     cutoff_verify_lens: Optional[torch.Tensor],
     block_verification: bool,
-    local_accept_fn=None,
+    gather_bonus=_gather_two_level_bonus_torch,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
@@ -517,7 +536,7 @@ def _accept_sampling_split(
             block_verification=block_verification,
             uniform_samples=uniform_samples,
             uniform_samples_final=uniform_samples_final,
-            local_accept_fn=local_accept_fn,
+            gather_bonus=gather_bonus,
         )
         local[: end - start, 0] = correct_len.to(torch.int64)
         local[: end - start, 1] = bonus
@@ -575,61 +594,6 @@ def gather_two_level_bonus_triton(
         accept_index, predicts, correct_len, out, cols, bs, BLOCK=BLOCK
     )
     return out
-
-
-def accept_sampling_triton(
-    *,
-    candidates: torch.Tensor,
-    target_logits: torch.Tensor,
-    draft_probs: torch.Tensor,
-    sampling_info,
-    draft_input: DFlashDraftInputV2,
-    gamma: int,
-    verify_num_draft_tokens: int,
-    cutoff_verify_lens: Optional[torch.Tensor] = None,
-    block_verification: bool = False,
-    split_group=None,
-    uniform_samples: Optional[torch.Tensor] = None,
-    uniform_samples_final: Optional[torch.Tensor] = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    if _split_eligible(
-        group=split_group,
-        sampling_info=sampling_info,
-        num_logits=target_logits.numel(),
-        has_predrawn_coins=(
-            uniform_samples is not None or uniform_samples_final is not None
-        ),
-    ):
-        return _accept_sampling_split(
-            group=split_group,
-            candidates=candidates,
-            target_logits=target_logits,
-            draft_probs=draft_probs,
-            sampling_info=sampling_info,
-            draft_input=draft_input,
-            gamma=gamma,
-            verify_num_draft_tokens=verify_num_draft_tokens,
-            cutoff_verify_lens=cutoff_verify_lens,
-            block_verification=block_verification,
-            local_accept_fn=accept_sampling_triton,
-        )
-    correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
-        candidates=candidates,
-        target_logits=target_logits,
-        draft_probs=draft_probs,
-        sampling_info=sampling_info,
-        draft_input=draft_input,
-        gamma=gamma,
-        verify_num_draft_tokens=verify_num_draft_tokens,
-        cutoff_verify_lens=cutoff_verify_lens,
-        block_verification=block_verification,
-        uniform_samples=uniform_samples,
-        uniform_samples_final=uniform_samples_final,
-    )
-    bonus = gather_two_level_bonus_triton(
-        accept_index=accept_index, predicts=predicts, correct_len=correct_len
-    )
-    return correct_len, bonus, cap_trim_lens
 
 
 try:
