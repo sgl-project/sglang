@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
@@ -30,7 +31,7 @@ from sglang.srt.mem_cache.pool_host.common import (
 )
 from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import reset_context
+from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
 from sglang.srt.utils import get_device, is_cuda, is_hip, is_xpu
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -58,6 +59,52 @@ def _make_req(rid: str, prompt_len: int, req_pool_idx: int) -> FakeReq:
     req.extend_end = prompt_len
     req.finished = lambda: req.finished_reason is not None
     return req
+
+
+def _make_dsa_backend(prefill_impl: str, coordinator) -> DeepseekSparseAttnBackend:
+    publish(
+        ServerArgs(
+            model_path="dummy",
+            dsa_prefill_backend=prefill_impl,
+            dsa_decode_backend="tilelang",
+        ),
+        role="scheduler",
+    )
+    runner = SimpleNamespace(
+        device="cpu",
+        page_size=64,
+        is_draft_worker=False,
+        runner_ids=None,
+        hisparse_coordinator=coordinator,
+        kv_cache_dtype=torch.bfloat16,
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["DeepseekV3ForCausalLM"], index_topk=2
+            ),
+            num_attention_heads=1,
+            kv_lora_rank=4,
+            qk_nope_head_dim=4,
+            qk_rope_head_dim=2,
+        ),
+        req_to_token_pool=ReqToTokenPool(
+            size=8, row_width=4, device="cpu", enable_memory_saver=False
+        ),
+        token_to_kv_pool=SimpleNamespace(
+            dtype=torch.bfloat16,
+            dsa_kv_cache_store_fp8=False,
+            kv_scale_ue8m0=False,
+            kv_cache_dim=6,
+            layer_router=SimpleNamespace(
+                read=lambda lid: SimpleNamespace(key=lambda: torch.zeros(1))
+            ),
+            translate_loc_to_hisparse_device=lambda t: t + 1000,
+        ),
+    )
+    with (
+        envs.SGLANG_DSA_FUSE_TOPK.override(True),
+        patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+    ):
+        return DeepseekSparseAttnBackend(runner)
 
 
 class TestHiSparsePrefillWarmupUnit(CustomTestCase):
@@ -138,14 +185,8 @@ class TestHiSparsePrefillWarmupUnit(CustomTestCase):
         self.assertEqual(warmup._pending, {})
 
     def test_dsa_get_indexer_metadata_forces_unfused_for_prefill_warmup(self):
-        backend = object.__new__(DeepseekSparseAttnBackend)
-        backend.use_fused_topk = True
-        backend.dsa_topk_backend = MagicMock()
-        backend.dsa_packed_extend_topk = False
-        backend.dsa_shards_index_k = False
-        backend.attn_dcp_size = 1
-        backend.dsa_kv_cache_store_fp8 = False
-        backend.dsa_prefill_impl = "flashmla_sparse"
+        coordinator = SimpleNamespace(prefill_warmup_enabled=False)
+        backend = _make_dsa_backend("flashmla_sparse", coordinator)
         backend.forward_metadata = SimpleNamespace(
             indexer_page_table=None,
             paged_mqa_schedule_metadata=None,
@@ -154,42 +195,22 @@ class TestHiSparsePrefillWarmupUnit(CustomTestCase):
         )
         fb = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
 
-        backend.hisparse_coordinator = SimpleNamespace(prefill_warmup_enabled=False)
         meta_off = backend.get_indexer_metadata(0, fb)
         self.assertFalse(meta_off.force_unfused_topk)
         self.assertEqual(meta_off.topk_transform_method, TopkTransformMethod.PAGED)
 
-        backend.hisparse_coordinator = SimpleNamespace(prefill_warmup_enabled=True)
+        coordinator.prefill_warmup_enabled = True
         meta_on = backend.get_indexer_metadata(0, fb)
         self.assertTrue(meta_on.force_unfused_topk)
 
     def test_dsa_forward_extend_records_unfused_positions_when_fused_topk_enabled(self):
-        backend = object.__new__(DeepseekSparseAttnBackend)
-        backend.use_fused_topk = True
-        backend.use_mha = False
-        backend.dsa_prefill_impl = "tilelang"
-        backend.dsa_decode_impl = "tilelang"
-        backend.dsa_kv_cache_store_fp8 = False
-        backend.dsa_shards_index_k = False
-        backend.attn_dcp_size = 1
-        backend.has_shared_kv_consumers = False
-        backend._resolve_kpool_tail_backend = lambda topk, impl: impl
-        backend._check_kpool_tail_backend = lambda topk, impl, phase: None
-        backend.token_to_kv_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(
-                read=lambda lid: SimpleNamespace(key=lambda: torch.zeros(1))
-            ),
-            translate_loc_to_hisparse_device=lambda t: t + 1000,
-        )
-        captured_forward = {}
-        backend._forward_tilelang = lambda **kw: (
-            captured_forward.update(kw) or kw["q_all"]
-        )
         recorded = {}
-        backend.hisparse_coordinator = SimpleNamespace(
+        coordinator = SimpleNamespace(
             prefill_warmup_enabled=True,
             record_prefill_tail_topk=lambda **kw: recorded.update(kw),
         )
+        backend = _make_dsa_backend("tilelang", coordinator)
+        self.assertTrue(backend.use_fused_topk)
         backend.forward_metadata = SimpleNamespace(
             dcp_gathered_prefill=False,
             dsa_extend_seq_lens_list=[2],
@@ -213,10 +234,13 @@ class TestHiSparsePrefillWarmupUnit(CustomTestCase):
         )
         q = torch.zeros((2, 1, 6))
         transformed = torch.tensor([[100, 102], [101, 103]], dtype=torch.int32)
-        with patch(
-            "sglang.srt.layers.attention.dsa_backend.transform_index_page_table_prefill",
-            return_value=transformed,
-        ) as mock_xform:
+        with (
+            patch(
+                "sglang.srt.layers.attention.dsa_backend.transform_index_page_table_prefill",
+                return_value=transformed,
+            ) as mock_xform,
+            patch.object(backend, "_forward_tilelang") as forward,
+        ):
             backend.forward_extend(
                 q=q,
                 k=None,
@@ -227,11 +251,14 @@ class TestHiSparsePrefillWarmupUnit(CustomTestCase):
                 topk_indices=raw_positions,
             )
         mock_xform.assert_called_once()
+        self.assertTrue(
+            torch.equal(mock_xform.call_args.kwargs["topk_indices"], raw_positions)
+        )
         self.assertTrue(torch.equal(recorded["topk_indices"], raw_positions))
         self.assertIs(recorded["req_pool_indices"], fb.req_pool_indices_cpu)
         self.assertEqual(recorded["layer_id"], 3)
         self.assertTrue(
-            torch.equal(captured_forward["page_table_1"], transformed + 1000)
+            torch.equal(forward.call_args.kwargs["page_table_1"], transformed + 1000)
         )
 
     def test_parse_hisparse_config_prefill_warmup_tokens(self):
