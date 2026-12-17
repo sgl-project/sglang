@@ -61,11 +61,6 @@ def _is_npu_arch(arch: int) -> bool:
 
 
 @functools.lru_cache(maxsize=1)
-def is_ascend_910b() -> bool:
-    return torch.npu.get_device_name().startswith("Ascend910B")
-
-
-@functools.lru_cache(maxsize=1)
 def is_npu_arch22() -> bool:
     """Whether the runtime is on NPU architecture 22 (Atlas A2/A3)."""
     return _is_npu_arch(2201)

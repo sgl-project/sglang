@@ -1,4 +1,5 @@
-from functools import lru_cache
+from functools import lru_cache, partial
+from importlib import import_module
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -9,7 +10,6 @@ from sglang.srt.eplb.expert_location_dispatch import (
     solve_lplb_prob,
     topk_ids_logical_to_physical,
 )
-from sglang.srt.hardware_backend.npu.utils import is_ascend_910b
 from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     _zero_topk_weights_padded_region,
@@ -30,10 +30,22 @@ if TYPE_CHECKING:
 
 @lru_cache(maxsize=1)
 def _grouped_gating_op():
-    # A2's CANN operator supports grouped softmax/sigmoid routing directly.
-    if is_ascend_910b():
-        return torch.ops.npu.npu_moe_gating_top_k
-    return moe_gating_top_k
+    from sgl_kernel_npu.operators.utils.cann import detect_cann_version
+
+    # On 9.1 the default backend needs the optional recipes binding. Keep the
+    # kernel package's dispatch whenever its preferred binding is installed.
+    if not detect_cann_version().startswith("9.1."):
+        return moe_gating_top_k
+    bridge = "sgl_kernel_npu._third_party.sgl_cann_recipes_infer"
+    try:
+        recipes = import_module(bridge)
+    except ModuleNotFoundError as exc:
+        if exc.name not in (bridge, "sgl_kernel_npu._third_party"):
+            raise
+    else:
+        if callable(getattr(recipes, "npu_moe_gating_top_k", None)):
+            return moe_gating_top_k
+    return partial(moe_gating_top_k, impl="torch_native")
 
 
 def fused_topk_npu(

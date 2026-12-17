@@ -134,12 +134,8 @@ def argmax(logits: torch.Tensor) -> torch.Tensor:
     import torch
 
     if logits.is_cuda and PlatformInfo.detect().device_type == "npu":
-        from sglang.srt.hardware_backend.npu.utils import is_ascend_910b
-
-        # The Triton row reduction exceeds the A2 vector core buffer.
         if (
-            not is_ascend_910b()
-            and logits.dim() == 2
+            logits.dim() == 2
             and logits.dtype == torch.float32
             and logits.stride(1) == 1
             and (
