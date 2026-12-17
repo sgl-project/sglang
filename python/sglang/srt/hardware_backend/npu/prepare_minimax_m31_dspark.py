@@ -1,4 +1,4 @@
-"""Prepare a local-vocabulary MiniMax-M3.1-Flash DSpark draft for a QuaRot target.
+"""Prepare a MiniMax-M3.1-Flash MXFP8 DSpark draft for a QuaRot target on arch35.
 
 Run on CPU with torch and safetensors. Pass the original model root (including
 its dspark/ subdirectory), the matching ModelSlim target and a new output path.
@@ -35,38 +35,35 @@ def tensor(folder, inventory, name):
         return handle.get_tensor(name)
 
 
-def bf16_rows(weight, scales):
+def validate_scales(weight, scales):
     n, k = weight.shape
     if k % 32 or scales.shape != (n, k // 32) or scales.dtype != torch.uint8:
         raise ValueError("Expected one E8M0 scale per 32 MXFP8 elements")
     if scales.max().item() == 255:
         raise ValueError("Reserved E8M0 exponent in draft")
-    values = weight.float().view(n, k // 32, 32)
-    result = (values * torch.exp2(scales.float() - 127).unsqueeze(-1)).view(n, k)
-    result = result.bfloat16()
-    if not torch.isfinite(result).all():
-        raise ValueError("Non-finite dequantized draft tensor")
-    return result
 
 
 def load_draft(draft):
     inventory = read_json(draft / "model.safetensors.index.json")["weight_map"]
     weights = {}
-    converted = 0
+    scale_names = {name for name in inventory if name.endswith(".weight_scale_inv")}
     for name in inventory:
-        if name.endswith(".weight_scale_inv"):
+        if name in scale_names:
             continue
         value = tensor(draft, inventory, name)
         if value.dtype == torch.float8_e4m3fn:
-            value = bf16_rows(value, tensor(draft, inventory, name + "_scale_inv"))
-            converted += 1
+            scale_name = name + "_scale_inv"
+            if scale_name not in scale_names:
+                raise ValueError(f"Missing E8M0 scale for {name}")
+            scales = tensor(draft, inventory, scale_name)
+            validate_scales(value, scales)
+            weights[scale_name] = scales
         elif value.dtype != torch.bfloat16:
             raise ValueError(f"Unexpected dtype for {name}: {value.dtype}")
         weights[name] = value
-    print(
-        f"Converted {converted} MXFP8 tensors. Kept {len(weights) - converted} BF16 tensors."
-    )
-    if converted != 35 or len(weights) != 62:
+    if weights.keys() != inventory.keys():
+        raise ValueError("Unpaired E8M0 scale in draft")
+    if len(scale_names) != 35 or len(inventory) != 97:
         raise ValueError("Unexpected MiniMax-M3.1-Flash draft layout")
     return weights
 
@@ -123,6 +120,8 @@ def prepare(original, target, output):
     cfg = read_json(draft / "config.json")
     if cfg["architectures"] != ["DSparkMiniMaxDraftModel"]:
         raise ValueError("Expected DSparkMiniMaxDraftModel")
+    if cfg.get("quantization_config", {}).get("quant_method") != "mxfp8":
+        raise ValueError("Expected an MXFP8 DSpark checkpoint")
     meta = read_json(target / "quant_model_description.json")
     qfile = meta["optional"]["quarot"]["rotation_map"]["global_rotation"]
     q = tensor(target, {"global_rotation": qfile}, "global_rotation").float()
@@ -137,7 +136,6 @@ def prepare(original, target, output):
     weights = load_draft(draft)
     weights[PREFIX + "fc.weight"] = fold_fc(weights[PREFIX + "fc.weight"], q)
     for part in (cfg, cfg["text_config"]):
-        part.pop("quantization_config", None)
         part["dspark_use_local_vocab"] = True
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
@@ -167,7 +165,7 @@ def prepare(original, target, output):
             json.dumps(cfg, indent=2) + "\n", encoding="utf-8"
         )
         stage.rename(output)
-    print(f"Prepared {output}")
+    print(f"Prepared MXFP8 draft at {output}")
 
 
 if __name__ == "__main__":

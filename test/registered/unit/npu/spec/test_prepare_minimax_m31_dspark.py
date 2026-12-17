@@ -10,10 +10,11 @@ from safetensors.torch import load_file, save_file
 
 from sglang.srt.hardware_backend.npu.prepare_minimax_m31_dspark import (
     PREFIX,
-    bf16_rows,
     fold_fc,
+    load_draft,
     member,
     prepare,
+    validate_scales,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -33,19 +34,35 @@ class TestDraftConversion(unittest.TestCase):
         with self.assertRaises(ValueError):
             fold_fc(fc[:, :-1], q)
 
-    def test_per_row_and_block_exponents(self):
-        x = torch.tensor([[1.5] * 64, [-2] * 64]).to(torch.float8_e4m3fn)
-        scales = torch.tensor([[127, 128], [126, 130]], dtype=torch.uint8)
-        out = bf16_rows(x, scales)
-        expected = torch.tensor([[1.5] * 32 + [3.0] * 32, [-1.0] * 32 + [-16.0] * 32])
-        torch.testing.assert_close(out, expected.bfloat16(), rtol=0, atol=0)
+    def test_e8m0_scale_layout(self):
+        weight = torch.ones(2, 64).to(torch.float8_e4m3fn)
+        validate_scales(weight, torch.tensor([[0, 254], [126, 127]], dtype=torch.uint8))
+        for bad in (
+            torch.tensor([[255, 127], [126, 127]], dtype=torch.uint8),
+            torch.ones(2, 2, dtype=torch.float32),
+            torch.ones(2, 1, dtype=torch.uint8),
+        ):
+            with self.subTest(scale=bad), self.assertRaises(ValueError):
+                validate_scales(weight, bad)
 
-    def test_invalid_e8m0_scale(self):
-        x = torch.ones(1, 32).to(torch.float8_e4m3fn)
-        with self.assertRaisesRegex(ValueError, "Reserved"):
-            bf16_rows(x, torch.tensor([[255]], dtype=torch.uint8))
-        with self.assertRaisesRegex(ValueError, "one E8M0"):
-            bf16_rows(x, torch.tensor([[127, 127]], dtype=torch.uint8))
+    def test_missing_and_unpaired_scales(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            draft = Path(tmp)
+            name = PREFIX + "projection.weight"
+            params = {name: torch.ones(1, 32).to(torch.float8_e4m3fn)}
+            for error in ("Missing E8M0", "Unpaired E8M0"):
+                save_file(params, str(draft / "weights.safetensors"))
+                (draft / "model.safetensors.index.json").write_text(
+                    json.dumps(
+                        {"weight_map": dict.fromkeys(params, "weights.safetensors")}
+                    )
+                )
+                with (
+                    self.subTest(error=error),
+                    self.assertRaisesRegex(ValueError, error),
+                ):
+                    load_draft(draft)
+                params = {name + "_scale_inv": torch.ones(1, 1, dtype=torch.uint8)}
 
     def test_conversion_and_missing_alignment(self):
         """Run the complete safetensors path on a tiny non-symmetric rotation."""
@@ -98,8 +115,11 @@ class TestDraftConversion(unittest.TestCase):
             )
             cfg = {
                 "architectures": ["DSparkMiniMaxDraftModel"],
-                "text_config": {"hidden_size": 32, "quantization_config": {}},
-                "quantization_config": {},
+                "text_config": {"hidden_size": 32},
+                "quantization_config": {
+                    "quant_method": "mxfp8",
+                    "ignored_layers": [PREFIX + "fc"],
+                },
             }
             (draft / "config.json").write_text(json.dumps(cfg))
             (draft / "tokenizer_config.json").write_text("{}")
@@ -110,30 +130,37 @@ class TestDraftConversion(unittest.TestCase):
             for i in range(35):
                 n = PREFIX + f"projection{i}.weight"
                 params[n] = torch.full((2, 32), 1.5).to(torch.float8_e4m3fn)
-                params[n + "_scale_inv"] = torch.full((2, 1), 128, dtype=torch.uint8)
+                params[n + "_scale_inv"] = torch.tensor(
+                    [[128], [127]], dtype=torch.uint8
+                )
             write_weights(draft, params)
-            out = root / "bf16"
+            out = root / "draft"
             prepare(original, target, out)
             actual = {}
             for f in out.glob("*.safetensors"):
                 actual.update(load_file(str(f)))
-            self.assertEqual(len(actual), 64)
-            self.assertTrue(all(v.dtype == torch.bfloat16 for v in actual.values()))
-            self.assertTrue(torch.equal(actual[PREFIX + "embed_tokens.weight"], embed))
-            self.assertTrue(torch.equal(actual[PREFIX + "lm_head.weight"], head))
-            self.assertTrue(torch.all(actual[PREFIX + "projection5.weight"] == 3.0))
-            self.assertTrue(
-                torch.equal(
-                    actual[PREFIX + "fc.weight"],
-                    fc.view(32, 5, 32).roll(5, dims=2).view_as(fc),
-                )
-            )
+            expected = {
+                **params,
+                PREFIX + "embed_tokens.weight": embed,
+                PREFIX + "lm_head.weight": head,
+                PREFIX + "fc.weight": fc.view(32, 5, 32).roll(5, dims=2).view_as(fc),
+            }
+            self.assertEqual(len(actual), 99)
+            self.assertEqual(actual.keys(), expected.keys())
+            for name, value in expected.items():
+                with self.subTest(name=name):
+                    self.assertEqual(actual[name].dtype, value.dtype)
+                    self.assertTrue(
+                        torch.equal(
+                            actual[name].view(torch.uint8), value.view(torch.uint8)
+                        )
+                    )
             new_cfg = json.loads((out / "config.json").read_text())
+            self.assertEqual(new_cfg["quantization_config"], cfg["quantization_config"])
             for body in (new_cfg, new_cfg["text_config"]):
                 self.assertIs(body["dspark_use_local_vocab"], True)
-                self.assertNotIn("quantization_config", body)
-            self.assertEqual(json.loads((draft / "config.json").read_text()), cfg)
             self.assertEqual((out / "tokenizer_config.json").read_text(), "{}")
+            self.assertEqual(json.loads((draft / "config.json").read_text()), cfg)
             quant[head_key] = (head.float() @ q).bfloat16()
             write_weights(target, quant, target_index)
             with self.assertRaisesRegex(ValueError, "original language_model.lm_head"):

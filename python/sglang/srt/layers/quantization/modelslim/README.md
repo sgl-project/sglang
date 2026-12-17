@@ -16,12 +16,16 @@ Also ModelSlim module include:
 ## MiniMax M3.1 Flash on Ascend arch35
 
 For a ModelSlim W8A8 MXFP8 target with a global QuaRot rotation, prepare a
-matching BF16 DSpark checkpoint once. The target passes rotated hidden states
-to the draft. The converter folds the rotation into each of the five input
-blocks of the draft FC, dequantizes the MXFP8 projections, and saves the
-original embedding and LM head. It sets `dspark_use_local_vocab` in the draft
-config so that both eager and graph execution use these tables. Other MiniMax
+matching DSpark checkpoint once. The target passes rotated hidden states to
+the draft. The converter folds the rotation into each of the five input
+blocks of the draft FC and saves the original embedding and LM head. It sets
+`dspark_use_local_vocab` so that both eager and graph execution use these
+tables. Start from the original model for each conversion. Other MiniMax
 drafts keep sharing the target vocabulary by default.
+
+The converter keeps the draft's original MXFP8 projections and their UE8M0
+scale bytes. SGLang reads the draft quantization from its checkpoint. The
+draft FC, vocabulary tables and KV cache stay in BF16.
 
 Run the converter from the repository root with PyTorch and safetensors on CPU.
 Use local copies of the original MiniMax-M3.1-Flash model (including `dspark/`)
@@ -32,7 +36,7 @@ space for the output.
 ```bash
 export ORIGINAL=/path/to/MiniMax-M3.1-Flash
 export TARGET=/path/to/MiniMax-M3.1-Flash-w8a8-mxfp8
-export DRAFT=/path/to/new-bf16-draft
+export DRAFT=/path/to/new-mxfp8-draft
 python python/sglang/srt/hardware_backend/npu/prepare_minimax_m31_dspark.py \
     --original "$ORIGINAL" --target "$TARGET" --output "$DRAFT"
 ```
@@ -57,7 +61,6 @@ python -m sglang.launch_server \
     --disable-prefill-cuda-graph --cuda-graph-backend-decode full \
     --cuda-graph-bs-decode 1 64 \
     --speculative-algorithm DSPARK --speculative-draft-model-path "$DRAFT" \
-    --speculative-draft-model-quantization unquant \
     --speculative-draft-attention-backend ascend --speculative-draft-kv-cache-dtype bf16 \
     --speculative-dspark-block-size 7 --speculative-num-draft-tokens 8
 ```
