@@ -269,10 +269,6 @@ def _forward_with_allreduce_fusion(
     return norm_module.forward(x, residual, post_residual_addition)
 
 
-# Same attribute GroupCoordinator.graph_capture looks for.
-_GLUON_TP_AR_STATE_ATTR = "_gluon_tp_ar_state"
-
-
 def _try_gluon_tp_ar_norm_quant(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -285,9 +281,9 @@ def _try_gluon_tp_ar_norm_quant(
     """Run the in-tree Gluon TP all-reduce+norm+quant kernel, or return None.
 
     The rendezvous state (IPC staging buffer, synchronization rows, peer pointer
-    tables) is created once per TP group and cached on the group object, the same
-    way ``ca_comm`` is. Returns the same tuple shapes as the aiter path so the
-    caller is agnostic to which backend ran.
+    tables) belongs to the TP group, which creates it once and shares the
+    verdict across ranks. Returns the same tuple shapes as the aiter path so
+    the caller is agnostic to which backend ran.
     """
     # Gate before importing: this runs on every backend that reaches the fused
     # quant path, and only gfx950 with aiter can serve it. Probing first would
@@ -298,34 +294,16 @@ def _try_gluon_tp_ar_norm_quant(
         from sglang.srt.distributed.device_communicators import (
             gluon_tp_ar_norm_quant as _gluon_ar,
         )
-    except Exception:
+    except ImportError:
         return None
 
     if not _gluon_ar.is_supported(x, residual, weight, eps, world_size, group_size):
         return None
 
-    from sglang.srt.runtime_context import get_parallel
-
-    tp_group = get_parallel().tp_group
-    state = getattr(tp_group, _GLUON_TP_AR_STATE_ATTR, None)
+    # Collective on first use and all-or-nothing: None here means every rank of
+    # the group got None, so they all take the aiter chain together.
+    state = get_parallel().tp_group.gluon_tp_ar_state(x.device)
     if state is None:
-        try:
-            state = _gluon_ar.GluonTpArNormQuantState(
-                group=tp_group.device_group,
-                device=x.device,
-                max_rows=max(_gluon_ar.SUPPORTED_M),
-            )
-        except Exception as exc:
-            # Rendezvous is collective: every rank must reach the same verdict,
-            # so a failure here permanently disables the path on all ranks
-            # rather than leaving them out of step.
-            logger.warning(
-                "Gluon TP AR+norm+quant rendezvous failed, disabling: %s", exc
-            )
-            setattr(tp_group, _GLUON_TP_AR_STATE_ATTR, False)
-            return None
-        setattr(tp_group, _GLUON_TP_AR_STATE_ATTR, state)
-    if state is False:
         return None
 
     fp8_out, scale_out, residual_out, bf16_out = (
