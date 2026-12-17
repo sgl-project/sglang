@@ -657,6 +657,62 @@ class TestCapEviction(FastFileTestBase):
         self.assertIn(pending, b._evictor._pending_writes)
         self.assertEqual(b._evictor.snapshot()["total_bytes"], 60)
 
+    def test_duplicate_adopts_untracked_page_without_overwriting(self):
+        b = self.make_backend(max_size="200")
+        original = _t(100, fill=1)
+        self.assertTrue(b.set("old", original))
+        self.assertTrue(b._evictor.forget(b._get_suffixed_key("old")))
+        with mock.patch.object(b, "_writev_exact") as write:
+            self.assertTrue(b.set("old", _t(100, fill=2)))
+            write.assert_not_called()
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 100)
+        self.assertTrue(torch.equal(b.get("old", _t(100)), original))
+
+    def test_duplicate_evicted_after_stat_is_republished(self):
+        b = self.make_backend(
+            max_size="200",
+            evict_high_watermark=0.75,
+            evict_low_watermark=0.5,
+            enable_metadata_cache=True,
+            metadata_ttl=-1,
+        )
+        payload = _t(100, fill=7)
+        self.assertTrue(b.set("old", payload))
+        self.assertTrue(b.set("new", _t(100)))
+        path = b._page_path(b._get_suffixed_key("old"))
+        getsize = os.path.getsize
+        observed = threading.Event()
+        resume = threading.Event()
+
+        def pause_after_stat(filename):
+            size = getsize(filename)
+            if filename == path and not observed.is_set():
+                observed.set()
+                self.assertTrue(resume.wait(timeout=5))
+            return size
+
+        results = []
+        with mock.patch("os.path.getsize", side_effect=pause_after_stat):
+            writer = threading.Thread(
+                target=lambda: results.append(b.set("old", payload))
+            )
+            writer.start()
+            try:
+                self.assertTrue(observed.wait(timeout=5))
+                self.assertEqual(b._evictor._preevict_batch(), 100)
+                self.assertFalse(os.path.exists(path))
+                self.assertFalse(b.exists("old"))
+            finally:
+                resume.set()
+                writer.join(timeout=5)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(results, [True])
+        self.assertTrue(b.exists("old"))
+        self.assertTrue(os.path.exists(path))
+        self.assertTrue(torch.equal(b.get("old", _t(100)), payload))
+        self.assertTrue(b.exists("new"))
+        self.assertEqual(b._evictor.snapshot()["total_bytes"], 200)
+
     def test_same_key_writes_are_serialized_and_deduplicated(self):
         b = self.make_backend(max_size="1000")
         first_in_write = threading.Event()
