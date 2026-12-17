@@ -31,7 +31,7 @@ def _w(n, k):
     from aiter.ops.shuffle import shuffle_weight
 
     wq = (torch.randn(n, k, device="cuda") * 0.5).to(torch.float8_e4m3fnuz)
-    ws = torch.rand(n // 128, k // 128, device="cuda") * 1e-2 + 1e-3
+    ws = torch.rand((n + 127) // 128, k // 128, device="cuda") * 1e-2 + 1e-3
     return shuffle_weight(wq, (16, 16)), ws
 
 
@@ -53,13 +53,22 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
         torch.manual_seed(0)
 
     def test_bit_identical_to_default(self):
-        for (n, k), (max_m, _) in B.SHAPES.items():
+        cases = [(nk, MS, lambda m, mm=mm: m <= mm) for nk, (mm, _) in B.SHAPES.items()]
+        for nk, tiles in B.SHAPES_TILED.items():
+            ms = sorted(
+                {m for e in tiles for m in (e.min_m - 1, e.min_m, e.max_m, e.max_m + 1)}
+                - {0}
+            )
+            cases.append(
+                (nk, ms, lambda m, ts=tiles: any(e.min_m <= m <= e.max_m for e in ts))
+            )
+        for (n, k), ms, covered in cases:
             wq, ws = _w(n, k)
-            for m in MS:
+            for m in ms:
                 for kind in ("randn", "range"):
                     x = _x(m, k, kind)
                     out = B.try_smallm_fp8_bs_linear(x, wq, ws)
-                    self.assertEqual(out is None, m > max_m, f"{n=} {k=} {m=}")
+                    self.assertEqual(out is None, not covered(m), f"{n=} {k=} {m=}")
                     with mock.patch.dict(os.environ, OFF):
                         ref = _linear(x, wq, ws)
                     self.assertTrue(torch.equal(_linear(x, wq, ws), ref))
