@@ -1,12 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 """A planning preview must give the same answers as a real staging directory."""
 
+import functools
 import os
+import sys
+import types
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-from sglang.srt.live_update.plan import _get_tree_index
+from sglang.srt.live_update.manager import (
+    LiveUpdateManager,
+    RankStep,
+    RankStepReply,
+    RankUpdater,
+)
+from sglang.srt.live_update.plan import Level, Plan, _get_tree_index
+from sglang.srt.live_update.recorder import ProcessRole, Stage, StageRecord
 from sglang.srt.live_update.source_tree import (
     InvalidSourcePathError,
     SourceTree,
@@ -120,6 +131,146 @@ def test_preview_path_guards_and_structural_changes(tmp_path):
     for path in ("link.py", "../a.py", "a.py"):
         with pytest.raises(InvalidSourcePathError):
             tree.stage_for_plan({path: b"x = 3"}, base_digest=base)
+
+
+def test_quiesce_revalidates_before_any_destructive_step(tmp_path):
+    tree = SourceTree(str(tmp_path))
+    tree.write({"example.py": "def step(): return 1\n", "unrelated.py": "x = 1"})
+    supervisor = Mock()
+    rec = StageRecord(
+        pid=5,
+        role=ProcessRole.RANK,
+        coverage_complete=True,
+        functions={"example.py::step": {Stage.GRAPHS: ()}},
+        loaded_files=("example.py",),
+    )
+    supervisor.expected_processes.return_value = [(rec.role, 0, 5, 0)]
+    supervisor.collect_records.return_value = [rec]
+    steps = []
+
+    def step(*, tx_id, step, **kwargs):
+        steps.append(step)
+        if step == RankStep.QUIESCE:
+            (tmp_path / "unrelated.py").write_text("x = 2")
+        return [
+            RankStepReply(
+                rank=0, pid=5, generation=0, tx_id=tx_id, step=step, record=rec
+            )
+        ]
+
+    supervisor.run_rank_step.side_effect = step
+    manager = LiveUpdateManager(
+        source_tree=tree, supervisor=supervisor, backend_certified=True
+    )
+    reply = manager.commit(
+        base_digest=tree.digest(), files={"example.py": "def step(): return 2\n"}
+    )
+    assert not reply.success and "stale base_digest" in reply.message
+    assert steps == [RankStep.QUIESCE, RankStep.ABORT]
+    supervisor.warm_restart.assert_not_called()
+    assert tree.read("example.py") == "def step(): return 1\n"
+
+
+def test_external_planner_reads_real_files(tmp_path):
+    tree = SourceTree(str(tmp_path))
+    tree.write({"a.py": "n = 1"})
+    supervisor = Mock()
+    rec = StageRecord(pid=5, role=ProcessRole.RANK, coverage_complete=True)
+    supervisor.expected_processes.return_value = [(rec.role, 0, 5, 0)]
+    supervisor.collect_records.return_value = [rec]
+    seen = []
+
+    def plan_fn(*, source_tree, **kwargs):
+        seen.append((Path(source_tree.root) / "a.py").read_bytes())
+        return Plan(level=Level.RUNTIME)
+
+    manager = LiveUpdateManager(
+        source_tree=tree, supervisor=supervisor, plan_fn=plan_fn
+    )
+    assert manager.check(files={"a.py": "n = 2"}).success
+    assert seen == [b"n = 2"]
+    assert tree.read("a.py") == "n = 1"
+
+
+def test_rank_updater_pins_lru_dict_cuda_tensors_on_runtime_and_clears_on_graph_teardown():
+    class Tensor:
+        def __init__(self, tag: str):
+            self.is_cuda = True
+            self.tag = tag
+
+    ws = Tensor("graph_ws")
+    mod_name = "sglang.srt._ut_runtime_pin_mod"
+    mod = types.ModuleType(mod_name)
+
+    @functools.cache
+    def get_workspace():
+        return {"ws": ws}
+
+    mod.get_workspace = get_workspace
+    sys.modules[mod_name] = mod
+
+    class FakeSched:
+        def is_fully_idle(self):
+            return True
+
+        def set_live_update_gate(self, closed):
+            pass
+
+        def capture_model_signature(self):
+            return b"sig"
+
+        def verify_model_signature(self, sig):
+            assert sig == b"sig"
+
+        def invalidate_cuda_graph_archive(self):
+            pass
+
+        def release_cuda_graphs(self):
+            pass
+
+        def flush_cache(self):
+            return True
+
+        def init_all_attention_backends(self):
+            pass
+
+        def init_all_cuda_graphs(self):
+            pass
+
+    try:
+        first_ws = mod.get_workspace()
+        ru = RankUpdater(rank=0, scheduler=FakeSched(), snapshot_fn=lambda: None)
+        for idx in range(3):
+            tid = f"t_rt_{idx}"
+            assert ru.handle_step(tx_id=tid, step=RankStep.QUIESCE).ok
+            assert ru.handle_step(
+                tx_id=tid,
+                step=RankStep.SWAP_AND_FLUSH,
+                old_files={},
+                files={},
+                plan=Plan(level=Level.RUNTIME),
+            ).ok
+            # Repeated RUNTIME swaps keep GPU workspace cache intact with zero reallocation or leak.
+            assert mod.get_workspace() is first_ws
+            assert ru.handle_step(
+                tx_id=tid,
+                step=RankStep.REBUILD_AND_VERIFY,
+                plan=Plan(level=Level.RUNTIME),
+            ).ok
+            assert ru.handle_step(tx_id=tid, step=RankStep.FINALIZE).ok
+
+        # A subsequent MODEL_FORWARD teardown releases graphs and clears GPU workspace caches.
+        assert ru.handle_step(tx_id="t_fwd", step=RankStep.QUIESCE).ok
+        assert ru.handle_step(
+            tx_id="t_fwd",
+            step=RankStep.SWAP_AND_FLUSH,
+            old_files={},
+            files={},
+            plan=Plan(level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,)),
+        ).ok
+        assert mod.get_workspace() is not first_ws
+    finally:
+        sys.modules.pop(mod_name, None)
 
 
 if __name__ == "__main__":

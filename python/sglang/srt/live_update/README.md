@@ -50,3 +50,6 @@ The following remaining dynamic Python / CUDA edge cases are handled by explicit
 5. **Newly Added `.py` Files**:
    - Adding a new worker `.py` file always triggers at least `WARM_RESTART` on the first commit (or `FULL_RESTART` for HTTP packages; `reload_weights=True` for weight/model-registry paths) so `pkgutil` / dynamic registries discover it cleanly.
    - Once the fresh worker executes the new functions during your test request, subsequent body edits qualify for in-process `RUNTIME` / `MODEL_FORWARD` live updates automatically.
+6. **Bounded Source History**:
+   - The parent retains the launch version, the current version, and up to 8 additional source versions (`_TREE_LIMIT = 10`, `_ROLLBACK_LIMIT = 8`), sharing immutable file `bytes` for unchanged files. Check `status.rollback_depth` and `status.retained_versions` in `/server_info`; if an older digest has been evicted, re-submit the desired files or restart on the launch digest.
+
