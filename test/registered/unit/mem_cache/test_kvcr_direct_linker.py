@@ -302,7 +302,7 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.assertEqual(slots, [0, 1, 2] * 3)
         for handle in range(1, 10):
             self.client.complete(handle)
-        eventually(lambda: self.linker.num_completed_loads() == 1)
+        eventually(lambda: not self.linker._loads)
 
     @small_window()
     def test_layer_first_window_and_no_implicit_deposit(self):
@@ -319,12 +319,11 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.client.complete(1)
         self.linker.layer_done_counter.set_consumer(index)
         self.linker.layer_done_counter.wait_until(0)
-        self.assertEqual(self.linker.num_completed_loads(), 0)
+        self.assertTrue(self.linker._loads)
         eventually(lambda: len(self.client.calls) == 6)
         for handle in [6, 4, 5, 3]:
             self.client.complete(handle)
-        eventually(lambda: self.linker.num_completed_loads() == 1)
-        self.assertEqual(self.linker.pop_completed_load(), ["a", "b"])
+        eventually(lambda: not self.linker._loads)
         # The owner, or the scheduler thread while it starts a restore.
         self.assertLessEqual(
             {call[4] for call in self.client.calls},
@@ -363,44 +362,6 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.assertNotIn(index, self.linker.layer_done_counter.futures)
         self.assertEqual(self.linker._batch_results, {})
         self.assertEqual(self.linker._loads, {})
-
-    def test_active_progress_waits_briefly_then_resumes_peer_polling(self):
-        """In-flight transfers poll at the short wait, not the idle one."""
-        from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
-            _ACTIVE_WAIT_SECONDS,
-        )
-
-        active_waits, idle_waits = [], []
-        get_command, submit = self.linker._commands.get, self.client._submit
-
-        def get(block=True, timeout=None):
-            if self.client.calls:
-                waits = (
-                    idle_waits if self.linker.num_completed_offloads() else active_waits
-                )
-                waits.append(timeout if block else 0)
-            return get_command(block=block, timeout=timeout)
-
-        def complete_immediately(kind, blocks, request_id):
-            handle = submit(kind, blocks, request_id)
-            self.client.complete(handle)
-            return handle
-
-        with (
-            patch.object(self.linker._commands, "get", side_effect=get),
-            patch.object(self.client, "_submit", side_effect=complete_immediately),
-        ):
-            for rid in ("a", "b"):
-                self.linker.load(rid, self.transfer([rid]))
-            self.linker.offload(self.transfer(["a"]))
-            self.linker.start_layer_wise_loading()
-            eventually(lambda: len(idle_waits) >= 2)
-        self.assertEqual(self.linker.pop_completed_load(), ["a", "b"])
-        self.assertTrue(self.linker.pop_completed_offload())
-        self.assertEqual(len(self.client.calls), 7)
-        self.assertTrue(active_waits)
-        self.assertEqual(set(active_waits), {_ACTIVE_WAIT_SECONDS})
-        self.assertTrue(all(wait is not None and wait > 0 for wait in idle_waits))
 
     def test_offload_snapshots_before_preparation_and_holds_physical_keys(self):
         """Pending producers must not force row reads or permit reused indices/keys."""
@@ -459,41 +420,108 @@ class TestKVCRDirectLinker(CustomTestCase):
             self.assertFalse(self.linker.pop_completed_offload())
             self.assertIsNone(self.linker._fatal)
 
-    def test_offload_yields_to_commands_and_serializes_duplicate_destinations(self):
-        """Queued commands precede offload work; repeated keys need separate deposits."""
-        polling, resume = threading.Event(), threading.Event()
-        poll = self.client.poll_completed
-
-        def gated_poll():
-            if self.linker._offloads:
-                polling.set()
-                resume.wait(5)
-            return poll()
-
-        with patch.object(self.client, "poll_completed", side_effect=gated_poll):
-            try:
-                self.linker.offload(self.transfer(["a", "a"]))
-                self.assertTrue(polling.wait(5))
-                with patch.object(self.linker, "_call", side_effect=AssertionError):
-                    self.assertEqual(self.linker.start_layer_wise_loading(), -1)
-                command = Future()
-                self.linker._commands.put((lambda: len(self.client.calls), (), command))
-                resume.set()
-                self.assertEqual(command.result(timeout=5), 0)
-                eventually(lambda: len(self.client.calls) == 1)
-                polls = self.client.polls
-                eventually(lambda: self.client.polls > polls + 2)
-                self.assertEqual(len(self.client.calls), 1)
-                self.client.complete(1)
-                eventually(lambda: len(self.client.calls) == 2)
-                refs = [next(iter(call[2].values())) for call in self.client.calls]
-                self.assertEqual([len(group) for group in refs], [3, 3])
-                self.assertEqual([group[0].element_index for group in refs], [0, 1])
-                self.client.complete(2)
-            finally:
-                resume.set()
+    def test_offload_serializes_duplicate_destinations(self):
+        """Repeated keys in one offload need separate deposits, one at a time."""
+        self.linker.offload(self.transfer(["a", "a"]))
+        eventually(lambda: len(self.client.calls) == 1)
+        polls = self.client.polls
+        eventually(lambda: self.client.polls > polls + 2)
+        self.assertEqual(len(self.client.calls), 1)
+        self.client.complete(1)
+        eventually(lambda: len(self.client.calls) == 2)
+        refs = [next(iter(call[2].values())) for call in self.client.calls]
+        self.assertEqual([len(group) for group in refs], [3, 3])
+        self.assertEqual([group[0].element_index for group in refs], [0, 1])
+        self.client.complete(2)
         eventually(lambda: self.linker.num_completed_offloads() == 1)
         self.assertTrue(self.linker.pop_completed_offload())
+
+    def test_calls_run_on_the_calling_thread(self):
+        """Lookup, confirmation and load need no round trip through another thread."""
+        threads = []
+        query = self.client.query
+
+        def record(*args, **kwargs):
+            threads.append(threading.get_ident())
+            return query(*args, **kwargs)
+
+        with patch.object(self.client, "query", side_effect=record):
+            self.linker.lookup("a", self.transfer(["a"]))
+            self.assertTrue(self.linker.load("a", self.transfer(["a"])))
+        self.assertEqual(set(threads), {threading.get_ident()})
+        self.assertNotEqual(self.linker._thread.ident, threading.get_ident())
+
+    def test_call_errors_propagate_without_failing_the_linker(self):
+        with (
+            patch.object(self.client, "query", side_effect=ValueError("bad key")),
+            self.assertRaisesRegex(ValueError, "bad key"),
+        ):
+            self.linker.lookup("a", self.transfer(["a"]))
+        self.assertIsNone(self.linker._fatal)
+        self.assertEqual(self.linker.lookup("a", self.transfer(["a"])), [])
+
+    def test_scheduler_step_collects_finished_offloads(self):
+        """A pending offload is collected by the per-step count, on that thread."""
+        threads = []
+        progress = self.linker._progress
+
+        def record(*args, **kwargs):
+            threads.append(threading.get_ident())
+            return progress(*args, **kwargs)
+
+        self.linker.offload(self.transfer(["a"]))
+        eventually(lambda: len(self.client.calls) == 1)
+        with patch.object(self.linker, "_progress", side_effect=record):
+            self.client.complete(1)
+            eventually(lambda: self.linker.num_completed_offloads() == 1)
+        self.assertIn(threading.get_ident(), threads)
+        self.assertTrue(self.linker.pop_completed_offload())
+
+    def test_poll_thread_waits_briefly_while_busy_and_backs_off_when_idle(self):
+        """Idle polls keep serving peer reads, at most _IDLE_POLL_MAX_SECONDS apart."""
+        from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
+            _ACTIVE_WAIT_SECONDS,
+            _IDLE_POLL_MAX_SECONDS,
+        )
+
+        waits = []
+        wait = self.linker._wake.wait
+
+        def record(timeout=None):
+            waits.append((timeout, bool(self.linker._offloads)))
+            return wait(timeout)
+
+        with patch.object(self.linker._wake, "wait", side_effect=record):
+            self.linker.offload(self.transfer(["a"]))
+            eventually(lambda: len(self.client.calls) == 1)
+            self.client.complete(1)
+            eventually(lambda: self.linker.num_completed_offloads() == 1)
+            polls = self.client.polls
+            eventually(lambda: sum(t == _IDLE_POLL_MAX_SECONDS for t, _ in waits) >= 2)
+        self.assertGreater(self.client.polls, polls)
+        self.assertTrue(self.linker.pop_completed_offload())
+        busy = [t for t, offloading in waits if offloading]
+        self.assertTrue(busy)
+        self.assertLessEqual(set(busy), {_ACTIVE_WAIT_SECONDS})
+        self.assertLessEqual(max(t for t, _ in waits), _IDLE_POLL_MAX_SECONDS)
+
+    def test_poll_thread_leaves_driven_and_gather_waiting_batches_alone(self):
+        def batch(**fields):
+            return SimpleNamespace(
+                **{"driven": False, "active": 0, "exhausted": True, **fields}
+            )
+
+        linker = self.linker
+        with patch.object(linker, "_offloads", deque()):
+            for batches, busy in (
+                ([], False),
+                ([batch()], False),
+                ([batch(driven=True, active=2, exhausted=False)], False),
+                ([batch(active=1)], True),
+                ([batch(exhausted=False)], True),
+            ):
+                with patch.object(linker, "_batches", deque(batches)):
+                    self.assertEqual(linker._needs_active_poll(), busy)
 
     def test_large_backup_is_bounded_and_acknowledges_only_after_all_copies(self):
         """A restored prefix must not become one deadline-sized native copy."""
@@ -643,10 +671,9 @@ class TestKVCRDirectLinker(CustomTestCase):
             self.client.complete(handle, success=False)
         self.linker.layer_done_counter.set_consumer(index)
         self.linker.layer_done_counter.wait_until(0)
-        self.assertEqual(self.linker.num_completed_loads(), 0)
+        self.assertTrue(self.linker._loads)
         self.runtime.events.append(SimpleNamespace(state="quiesced", op_handle=-9))
-        eventually(lambda: self.linker.num_completed_loads() == 1)
-        self.assertEqual(self.linker.pop_completed_load(), ["a"])
+        eventually(lambda: not self.linker._loads)
         self.assertFalse(self.linker.finish_layer_wise_loading(index))
 
     def test_owner_failure_rejects_commands_and_close_retains_resources(self):
@@ -791,9 +818,9 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.client.complete(first + 1)
         eventually(lambda: len(self.linker._operations) == 1)
         self.assertTrue(self.client.claims)
-        self.assertEqual(self.linker.num_completed_loads(), 0)
+        self.assertTrue(self.linker._loads)
         self.client.complete(first + 2)
-        eventually(lambda: self.linker.num_completed_loads() == 1)
+        eventually(lambda: not self.linker._loads)
         self.assertFalse(self.client.claims)
 
     def test_trailing_confirmation_reuses_overlap_and_discards_unused_claims(self):
@@ -927,7 +954,7 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.client.complete(1, success=False)
         self.linker.layer_done_counter.set_consumer(index)
         self.linker.layer_done_counter.wait_until(0)
-        self.assertEqual(self.linker.num_completed_loads(), 0)
+        self.assertTrue(self.linker._loads)
         for handle in [2, 3, 4]:
             self.client.complete(handle)
         eventually(lambda: self.linker.num_completed_offloads() == 1)
@@ -940,7 +967,9 @@ class TestKVCRDirectLinker(CustomTestCase):
         index = self.linker.start_layer_wise_loading()
         # Started and submitted on this thread, not by an owner round trip.
         self.assertEqual(len(self.client.calls), 3)
-        self.assertEqual({call[4] for call in self.client.calls}, {threading.get_ident()})
+        self.assertEqual(
+            {call[4] for call in self.client.calls}, {threading.get_ident()}
+        )
         polls = []
         poll = self.client.poll_completed
 
@@ -1005,17 +1034,16 @@ class TestKVCRDirectLinker(CustomTestCase):
         self.assertTrue(self.runtime.closed)
         self.assertEqual(set(self.linker.pop_storage_removals()), {"a", "b"})
         self.assertIs(self.linker.layer_done_counter, counter)
-        self.assertEqual(self.linker.num_completed_loads(), 0)
+        self.assertEqual(self.linker._loads, {})
         self.assertEqual(self.linker.start_layer_wise_loading(), -1)
         self.linker.load("b", self.transfer(["b"]))
         self.linker.start_layer_wise_loading()
         eventually(lambda: len(replacement.client.calls) == 3)
         for handle in [1, 2, 3]:
             replacement.client.complete(handle)
-        eventually(lambda: self.linker.num_completed_loads() == 1)
-        self.assertEqual(self.linker.pop_completed_load(), ["b"])
+        eventually(lambda: not self.linker._loads)
 
-    def test_request_cleanup_after_close_and_shutdown_rejects_waiting_commands(self):
+    def test_request_cleanup_after_close_and_shutdown_rejects_waiting_calls(self):
         handle = CacheRequestHandle("a", 0)
         self.linker.set_request_context(handle, hint_envelope())
         entered, release = threading.Event(), threading.Event()
@@ -1041,7 +1069,9 @@ class TestKVCRDirectLinker(CustomTestCase):
         waiter = threading.Thread(target=query)
         waiter.start()
         try:
-            eventually(lambda: not self.linker._commands.empty())
+            # The lookup waits for the state lock that close holds.
+            time.sleep(0.05)
+            self.assertTrue(waiter.is_alive())
         finally:
             release.set()
         close.join(5)
@@ -1053,39 +1083,6 @@ class TestKVCRDirectLinker(CustomTestCase):
 
         with self.assertRaisesRegex(RuntimeError, "KVCR linker is closed"):
             self.linker.start_layer_wise_loading()
-
-    def test_owner_blocks_while_landed_batches_await_their_forward(self):
-        from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import (
-            _FORWARD_WAIT_SECONDS,
-            KVCRDirectLinker,
-        )
-
-        def batch(**fields):
-            state = {
-                "gather_pending": True,
-                "gather_done": None,
-                "error": None,
-                "driven": False,
-            }
-            state.update(fields)
-            return SimpleNamespace(**state)
-
-        def timeout(*batches):
-            owner = SimpleNamespace(_batches=deque(batches))
-            return KVCRDirectLinker._idle_timeout(owner)
-
-        self.assertEqual(timeout(), 0.001)
-        self.assertEqual(timeout(batch(), batch()), _FORWARD_WAIT_SECONDS)
-        # A restore driven by its layer waits needs no owner polling either.
-        driven = batch(gather_pending=False, driven=True)
-        self.assertEqual(timeout(driven, batch()), _FORWARD_WAIT_SECONDS)
-        # Anything the owner must drain or report keeps the short poll.
-        for other in (
-            batch(gather_pending=False),
-            batch(gather_done=Event()),
-            batch(error=RuntimeError("failed")),
-        ):
-            self.assertEqual(timeout(batch(), other), 0.0005)
 
     def test_completed_producer_events_are_not_queried_again(self):
         from sglang.srt.mem_cache.storage.kvcr.kvcr_direct_linker import _is_ready
@@ -1123,12 +1120,10 @@ class TestKVCRDirectLinker(CustomTestCase):
             self.client.complete(handle)
         self.linker.layer_done_counter.set_consumer(second)
         self.linker.layer_done_counter.wait_until(2)
-        self.assertEqual(self.linker.num_completed_loads(), 0)
+        self.assertTrue(self.linker._loads)
         for handle in [3, 1, 2]:
             self.client.complete(handle)
-        eventually(lambda: self.linker.num_completed_loads() == 2)
-        self.assertEqual(self.linker.pop_completed_load(), ["a"])
-        self.assertEqual(self.linker.pop_completed_load(), ["b"])
+        eventually(lambda: not self.linker._loads)
         self.linker.layer_done_counter.set_consumer(first)
         self.linker.layer_done_counter.wait_until(2)
         polls = self.client.polls
