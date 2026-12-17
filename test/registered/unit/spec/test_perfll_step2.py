@@ -561,7 +561,8 @@ class TestPerfllRsD1(CustomTestCase):
         self.assertIsNone(no_mrope.mrope_positions)
 
     def test_the_scheduler_binds_the_future_map_only_with_the_switch(self):
-        """SGLANG_PERFLL_RS_D1: the scheduler hands the worker its FutureMap's lengths buffer once."""
+        """SGLANG_GREEDY_DRAFT_FASTPATH on Rubin TEP: the scheduler hands the worker its FutureMap's
+        lengths buffer once."""
         for switch in (False, True):
             worker = SimpleNamespace(
                 bind_perfll_publish=Mock(), take_staged_seq_lens=Mock()
@@ -570,7 +571,9 @@ class TestPerfllRsD1(CustomTestCase):
             scheduler.draft_worker = worker
             scheduler.future_map = SimpleNamespace(new_seq_lens_buf=torch.zeros(4))
             with self.subTest(switch=switch):
-                with envs.SGLANG_PERFLL_RS_D1.override(switch):
+                with envs.SGLANG_GREEDY_DRAFT_FASTPATH.override(switch), patch.object(
+                    scheduler_module, "is_sm107_tep", return_value=True
+                ):
                     scheduler.init_perfll_staged_seq_lens()
                 if switch:
                     worker.bind_perfll_publish.assert_called_once_with(

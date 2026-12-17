@@ -343,8 +343,6 @@ class Envs:
     SGLANG_Q38C_HC_CLUSTER_M4ONLY = EnvBool(False)
     # Q38C megakernel GDN target verify; its call sites still read it raw as "1".
     SGLANG_Q38C_MK_GDN = EnvBool(False)
-    # Rubin (SM107) in the TEP layout takes the GB300 TEP decode paths (is_sm103_tep); 0 keeps them SM103-only.
-    SGLANG_Q38_TEP_SM107 = EnvBool(True)
     # Experimental FN target router + input NVFP4 quantization, SM103 TP1/EP1.
     SGLANG_Q38_ROUTER_FRONT = EnvBool(False)
     SGLANG_Q38_ROUTER_HYBRID = EnvBool(False)
@@ -2015,16 +2013,17 @@ class Envs:
     # The same check, run only while this file exists (polled while the scheduler is idle), so
     # one boot can time a workload and then check it.
     SGLANG_DEBUG_PERFLL_STEP5A_SEQ_LENS_CHECK_GATE = EnvStr(None)
-    # PERF-LL remove-stages D1, with SGLANG_PST_SPEC_EXTEND_LAYOUT: the post-verify graph's
-    # commit-outputs launch also writes the draft extend runner's inputs in place (the hidden
-    # rows copied on a branch beside the accept chain) and the FutureMap's new lengths, so
-    # neither the extend's input copy nor the publish launches after the graph.
-    SGLANG_PERFLL_RS_D1 = EnvBool(False)
-    # The largest batch size SGLANG_PERFLL_RS_D1 serves (0: every size the draft extend graph
+    # Speculative-decoding fast paths that only serve greedy (top-1) drafting without rejection
+    # sampling; each falls back to the stock path when the draft must return probabilities.
+    SGLANG_GREEDY_DRAFT_FASTPATH = EnvBool(False)
+    # Qwen3.8 Rubin TEP: the MTP draft's routed FP8 MoE behind the one-launch decode front, through a FlashInfer
+    # fused-MoE module built with its DA-body finalize guards removed. Off until its accuracy check passes.
+    SGLANG_MTP_DRAFT_MOE_FRONT = EnvBool(False)
+    # The largest batch size the post-verify graph stages the draft extend inputs for (0: every size the draft extend graph
     # replays unpadded). Above it the extend starts no earlier than today: at B8 an earlier start
     # only overlaps more of the side-stream mamba commit.
     SGLANG_PERFLL_RS_D1_MAX_BS = EnvInt(0)
-    # Debug for SGLANG_PERFLL_RS_D1, run only while this file exists (polled while the scheduler
+    # Debug for the staged draft extend inputs, run only while this file exists (polled while the scheduler
     # is idle): a pass that takes the written inputs also builds them the old way and counts
     # the passes where the extend runner's inputs or the published lengths differ.
     SGLANG_DEBUG_PERFLL_RS_D1_CHECK_GATE = EnvStr(None)

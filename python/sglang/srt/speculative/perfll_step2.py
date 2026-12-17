@@ -88,7 +88,7 @@ def make_next_draft(
 
 
 class DraftExtendInputs(msgspec.Struct, frozen=True):
-    """SGLANG_PERFLL_RS_D1: views of the draft extend graph runner's static inputs for one batch
+    """Greedy draft fast path: views of the draft extend graph runner's static inputs for one batch
     size (``num_tokens`` = rows x width), which the post-verify graph writes in place, and the
     FutureMap's new-lengths buffer (int64, by request slot) it publishes to."""
 
@@ -107,7 +107,7 @@ class DraftExtendInputs(msgspec.Struct, frozen=True):
     published_seq_lens: torch.Tensor
 
 
-# the draft extend runner's inputs the post-verify graph writes (SGLANG_PERFLL_RS_D1), kept out of
+# the draft extend runner's inputs the post-verify graph writes (greedy draft fast path), kept out of
 # the shared input pool
 DRAFT_EXTEND_STAGED_INPUTS = frozenset(
     {

@@ -356,7 +356,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self.attention_variant_sizes = megakernel_variant_sizes(
             self.attention_graph_variants, self.megakernel_served
         )
-        # GLUE4 SGLANG_Q38_G4_MERGE: the bs-1 draft body the draft-extend runner captures behind its own
+        # Merged draft: the bs-1 draft body the draft-extend runner captures behind its own
         # forward, the outputs of the last such run with the staging they were drafted from, and hit counts
         self._g4_body = None
         self._g4_stash = None
@@ -632,7 +632,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             hidden_states_backup = forward_batch.spec_info.hidden_states
             dsa_topk_indices_backup = forward_batch.spec_info.dsa_topk_indices
 
-            # GLUE3 SGLANG_Q38_G3_FIN_FOLD: the last draft finalize may restore the positions itself
+            # The last draft finalize may restore the positions itself
             forward_batch._g3_restore_ok, forward_batch._g3_pos_restored = True, False
             ret = self.eagle_worker.draft_forward(forward_batch)
             restored = forward_batch._g3_pos_restored
@@ -686,7 +686,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
             self._g4_body = (run_once, forward_batch, post_warmup_hook)
 
     # -----------------------------------------------------------------
-    # GLUE4 SGLANG_Q38_G4_MERGE: the next round's draft inside this round's draft-extend graph (bs 1)
+    # Merged draft: the next round's draft inside this round's draft-extend graph (bs 1)
     # -----------------------------------------------------------------
     def g4_refusal(self) -> Optional[str]:
         if self._g4_body is None:
@@ -787,7 +787,7 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
         self._g4_counts[0] += 1
         n = self._g4_counts[0]
         if n == 1 or n % 2000 == 0:
-            logger.info("GLUE4_MERGE hit %d miss %d", n, self._g4_counts[1])
+            logger.info("Merged draft graph: hit %d miss %d", n, self._g4_counts[1])
         return stash[1]
 
     def _postprocess_output_to_raw_bs(self, out, raw_bs):

@@ -249,8 +249,6 @@ _GB300_ENV_DEFAULTS = (
         "Q38_GDN_NORM_EARLY": "1",
         "Q38_GDN_OUTPROJ_BATCHSPLIT": "1",
         "Q38_GDN_STATE_PREFETCH": "1",
-        "Q38_MTP_FULL_INPUT_FOLD": "1",
-        "Q38_MTP_POSTVERIFY_FUSED_ACCEPT": "1",
         "Q38_MTP_STEP_INPUT_FOLD": "1",
         "Q38_QSA_EARLY_INDEXER": "0",
         "Q38_QSA_PDL_INDEX": "1",
@@ -264,6 +262,7 @@ _GB300_ENV_DEFAULTS = (
         "SGLANG_ENABLE_SM107_SHARED_EXPERT_FUSED_ACT": "1",
         "SGLANG_GDN_FUSED_VERIFY_GLUE": "1",
         "SGLANG_GDN_FUSED_VERIFY_GLUE_MAX_BS": "8",
+        "SGLANG_GREEDY_DRAFT_FASTPATH": "1",
         "SGLANG_HC_FUSED_COMBINE_MAX_ROWS": "128",
         "SGLANG_MOE_FINALIZE_GATE_COLUMN_CHUNK": "1024",
         "SGLANG_PERFLL_GLUE_META_SPLIT": "1",
@@ -299,15 +298,12 @@ _GB300_ENV_DEFAULTS = (
         "SGLANG_Q35MF_MKH_N3B": "1",
         "SGLANG_Q35MF_MKH_N3C": "1",
         "SGLANG_Q35MF_SHARDED_VERIFY": "1",
-        "SGLANG_Q38C_DRAFT_BF16_TOP1": "1",
-        "SGLANG_Q38C_EXTEND_TOP1_GRAPH": "1",
         "SGLANG_Q38C_GDN_FRONT12": "1",
         "SGLANG_Q38C_GLUE_MERGE": "1",
         "SGLANG_Q38C_HC_CLUSTER_M4ONLY": "1",
         "SGLANG_Q38C_HC_DISABLE_CLUSTER": "1",
         "SGLANG_Q38C_HC_P2_M16_GATE": "1",
         "SGLANG_Q38C_HC_PARTS": "2",
-        "SGLANG_Q38C_LOOP_GLUE": "1",
         "SGLANG_Q38C_MK_GDN": "1",
         "SGLANG_Q38C_MK_GDN_WIDE": "1",
         "SGLANG_Q38C_MK_MTP": "1",
@@ -429,9 +425,23 @@ _GB300_ENV_DEFAULTS = (
 )
 
 
-# Rubin TP/EP decode: these win over the GB300 values of the same names.
+# Rubin TP/EP decode: these win over the GB300 values of the same names. The Rubin TEP decode kernels
+# that need no switch are gated in code (dp_attention.is_sm107_tep).
 _RUBIN_TP_DEFAULTS = {
     "SGLANG_BF16_GEMM_PIN_FILE": "qwen38next_bf16_vr200_gemm_pins.json.py",
+    # Greedy-draft fast paths stay off: rejection sampling needs the draft probabilities.
+    "SGLANG_GREEDY_DRAFT_FASTPATH": "0",
+    "SGLANG_SPEC_ROW_ARGMAX": "0",
+    "SGLANG_ENABLE_GDN_PREFILL_SPARSE_CHECKPOINTS": "0",
+    "SGLANG_Q38_DRAFT_EXTEND_LAST_ROW": "1",
+    "SGLANG_Q38_GATE_EARLY_PDL": "1",
+    "SGLANG_Q38_QSA_K21_DRAFT_EXTEND": "1",
+    "SGLANG_Q38_SPEC_GLUE": "1",
+    "SGLANG_Q38_SPEC_SCALAR_CACHE": "1",
+    "SGLANG_Q38_LMHEAD_WSK": "1",
+    "SGLANG_Q38_LMHEAD_WSK_LD": "1",
+    "SGLANG_Q38_CTX_ALL_GPUS": "1",
+    "SGLANG_TRTLLM_MOE_SM107_PDL_EP": "1",
     # Stock's padded PLE extend conv OOMs TEP4 B128 prefill (17 seqs to a 14656-token longest: 4.75 GiB x3);
     # the fused conv is stock's bytes and needs only the [T, C] rows.
     "SGLANG_PLE_FUSED_EXTEND_CONV": "1",

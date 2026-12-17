@@ -2,8 +2,8 @@
 
 SGLANG_GLUE5_KEEP=1 (boot) keeps the raw cudaGraph_t of the post-verify and decode-runner graphs, so this module can
 chain already-captured graphs as child-graph nodes of one parent graph (same nodes, same buffers, same order).
-SGLANG_GLUE5_COMPOSE=1 (q38_ab key, read per round) launches, for a round whose post-verify graph wrote the draft
-extend's inputs (SGLANG_PERFLL_RS_D1) and whose draft extend takes the GLUE4 merged graph: post-verify graph ->
+SGLANG_GLUE5_COMPOSE=1 (read per round) launches, for a round whose post-verify graph wrote the draft
+extend's inputs (greedy draft fast path) and whose draft extend takes the GLUE4 merged graph: post-verify graph ->
 record of the mamba-commit event -> the draft extend's QSA metadata (captured once) -> GLUE4 extend + next draft.
 Structure variants (the value of SGLANG_GLUE5_COMPOSE): 1 that chain; 2 the commit-event record as a leaf beside
 the chain; 3 the mamba-commit graph itself as a branch beside the chain (no side stream); at the draft extend instead

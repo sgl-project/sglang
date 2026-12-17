@@ -5,11 +5,12 @@ length/slot staging can be used; a changed batch loads current inputs instead.
 """
 from dataclasses import dataclass, fields, replace
 import logging
-import os
 
 import torch
 import triton
 import triton.language as tl
+
+from sglang.srt.environ import envs
 
 
 @dataclass(eq=False)
@@ -21,7 +22,7 @@ class FullInputFrame:
 
 
 def make_frame(model, buffers, steps, eligible):
-    if not eligible or os.environ.get("Q38_MTP_FULL_INPUT_FOLD", "0") != "1":
+    if not eligible or not envs.SGLANG_GREEDY_DRAFT_FASTPATH.get():
         return None
     from sglang.srt.models.qwen4_exp_mtp import Qwen4ExpForCausalLMMTP
     from sglang.srt.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod

@@ -123,7 +123,7 @@ from sglang.srt.disaggregation import l16_loopstat
 from sglang.srt.environ import envs, freeze_env_reads
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.mlx.runtime import use_mlx
-from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.dp_attention import get_dp_tp_group, is_sm107_tep
 from sglang.srt.layers.moe import initialize_moe_config
 from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
@@ -2145,7 +2145,7 @@ class Scheduler(
 
     def init_perfll_staged_seq_lens(self):
         """SGLANG_PERFLL_STEP5A_SEQ_LENS: a staged pass's lengths from the post-verify graph;
-        SGLANG_PERFLL_RS_D1: the FutureMap buffer the post-verify graph publishes them to."""
+        Greedy draft fast path: the FutureMap buffer the post-verify graph publishes them to."""
         self._perfll_staged_seq_lens = (
             getattr(self.draft_worker, "take_staged_seq_lens", None)
             if envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
@@ -2153,7 +2153,7 @@ class Scheduler(
         )
         bind_publish = (
             getattr(self.draft_worker, "bind_perfll_publish", None)
-            if envs.SGLANG_PERFLL_RS_D1.get()
+            if envs.SGLANG_GREEDY_DRAFT_FASTPATH.get() and is_sm107_tep()
             else None
         )
         if bind_publish is not None:

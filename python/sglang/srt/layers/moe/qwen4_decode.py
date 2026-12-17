@@ -24,7 +24,6 @@ from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_spec
 
 logger = logging.getLogger(__name__)
-_WIDE_LOGGED: set = set()  # rows above 16 seen in a graph capture
 
 if TYPE_CHECKING:
     from sglang.srt.models.qwen2_moe import Qwen2MoeSparseMoeBlock
@@ -80,7 +79,7 @@ def qwen4_decode_moe(
     hidden: torch.Tensor, mlp: Qwen2MoeSparseMoeBlock, comm: CustomAllReduceV2
 ) -> torch.Tensor:
     fce = q38_fce.wants(hidden, mlp)  # MOEC5: the shared expert moves into the FC engine behind the MoE front
-    # MTPENG2 D2a: the D6 draft's routed FP8 experts behind the MoE front, finalized (top-k 1 finalize below)
+    # SGLANG_MTP_DRAFT_MOE_FRONT: the draft's routed FP8 experts behind the MoE front
     mtp = mlp._q38_d6 and q38_mtp_moe.on() and q38_mtp_moe.wants(hidden, mlp)
     if mlp.alt_stream is not None and get_is_capture_mode():
         current = torch.cuda.current_stream()
@@ -107,18 +106,11 @@ def qwen4_decode_moe(
         shared = q38_fce.disarm() if fce else None
         if shared is None:
             shared = mlp._forward_shared_experts(hidden, apply_gate=False)
-    rows = hidden.shape[0]
-    if rows > 16 and rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
-        _WIDE_LOGGED.add(rows)
-        logger.info("Q38_TEP_WIDE_ENGAGED site=decode_moe rows=%d", rows)
-    if mlp._q38_d6 and -rows not in _WIDE_LOGGED and torch.cuda.is_current_stream_capturing():
-        _WIDE_LOGGED.add(-rows)  # AR1 D6: the draft's FP8 experts on the fused finalize all-reduce
-        logger.info("Q38_D6_ENGAGED rows=%d", rows)
     hcpf = sys.modules.get("sglang.srt.layers.q38_hcpf")
     if (fin := q38_fin_f.take()) is not None:  # MOEC8: the engine published into the finalize rings
         return hcpf.finalize_f(fin, deferred.expert_weights, gate)
     if hcpf is not None:  # LLHC2: the FFN write-back folded into the finalize all-reduce
-        if hcpf.wants("ffn", rows):
+        if hcpf.wants("ffn", hidden.shape[0]):
             return hcpf.finalize(deferred.gemm2_out, deferred.expanded_idx_to_permuted_idx, deferred.expert_weights,
                                  shared, gate, comm.obj)
         if not torch.cuda.is_current_stream_capturing():  # compile the folded launch outside any capture

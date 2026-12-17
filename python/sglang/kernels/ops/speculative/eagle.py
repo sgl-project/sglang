@@ -190,7 +190,7 @@ def _verify_commit_outputs_kernel(
             for axis in tl.static_range(3):
                 tl.store(mrope + axis * MROPE_STRIDE + row, position.to(tl.int64), tokens)
     if RUNNER_INPUTS:
-        # the draft extend runner's other inputs and the FutureMap entries (SGLANG_PERFLL_RS_D1)
+        # the draft extend runner's other inputs and the FutureMap entries (greedy draft fast path)
         req = tl.load(req_pool_indices + row, valid, other=0).to(tl.int64)
         tl.store(num_accept_tokens + row, accepted, valid)
         tl.store(runner_req_pool_indices + row, req, valid)
@@ -232,7 +232,7 @@ def prepare_verify_commit_outputs(
     ``extend_layout`` (SGLANG_PST_SPEC_EXTEND_LAYOUT, with ``num_draft_tokens``): the same
     launch also writes ``prepare_draft_extend_layout(seq_lens, num_draft_tokens, extend_mrope)``,
     appended to the draft-extend inputs. ``bonus_dtype``: int64 for SGLANG_PERFLL_STEP5A_BONUS_I64,
-    the dtype the relay and the next draft read. ``runner_inputs`` (SGLANG_PERFLL_RS_D1, with
+    the dtype the relay and the next draft read. ``runner_inputs`` (greedy draft fast path, with
     ``extend_layout``): a perfll_step2.DraftExtendInputs, whose views of the draft extend runner's
     static inputs the launch writes in place of fresh outputs, with the exact immutable
     ``runner_write_window`` from this iteration's KVLocPlan, and the new lengths published

@@ -1118,13 +1118,12 @@ class VerifyTrackIndices:
         # the tensors themselves: a freed tensor's id can go to a new one
         self._req_pool_indices = self._mapping = self._indices = None
         self._positions = self._versions = None
-        self._lazy_logged = False
 
     def set_from_reqs(self, batch: ScheduleBatch, track_positions=None) -> None:
         """set_mamba_track_indices_from_reqs, without its gathers and host-to-device
         copy when the request slots and the ping-pong mapping are the same tensors at
         the same versions, no track position moved and the last indices are unwritten.
-        track_positions (GLUE2 SGLANG_Q38_N3B_LAZY): the lazy spec track plan; the key then
+        track_positions (Rubin TEP): the lazy spec track plan; the key then
         also holds which requests have no next track slot (those rows are written -1).
         """
         req_pool_indices = batch.req_pool_indices
@@ -1149,9 +1148,6 @@ class VerifyTrackIndices:
                 else list(track_positions)
             )
             batch.mamba_track_indices = self._indices
-            if track_positions is not None and not self._lazy_logged:
-                self._lazy_logged = True
-                logger.info("GLUE2 N3B_LAZY engaged: verify track indices reused (bs %d)", len(batch.reqs))
             return
         set_mamba_track_indices_from_reqs(batch, track_positions)
         self._req_pool_indices, self._mapping = req_pool_indices, mapping
@@ -1167,12 +1163,16 @@ def _versions(*tensors: torch.Tensor) -> Optional[tuple[int, ...]]:
     return tuple(t._version for t in tensors)
 
 
-# GLUE2 SGLANG_Q38_N3B_LAZY (read per call; q38_ab key): N3B's reuse also under the lazy spec track plan
-_N3B_LAZY = os.environ.get("SGLANG_Q38_N3B_LAZY", "0") == "1"
 # SGLANG_Q35MF_MKH_N3B: the verify rounds of this process reuse the last indices.
 _VERIFY_TRACK_INDICES: Optional[VerifyTrackIndices] = (
     VerifyTrackIndices() if envs.SGLANG_Q35MF_MKH_N3B.get() else None
 )
+
+
+def _rubin_tep() -> bool:
+    from sglang.srt.layers.dp_attention import is_sm107_tep
+
+    return is_sm107_tep()
 
 
 def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
@@ -1208,7 +1208,8 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
         )
     if track_positions is None and _VERIFY_TRACK_INDICES is not None:
         _VERIFY_TRACK_INDICES.set_from_reqs(batch)
-    elif _N3B_LAZY and _VERIFY_TRACK_INDICES is not None:
+    elif _VERIFY_TRACK_INDICES is not None and _rubin_tep():
+        # Rubin TEP: N3B's reuse also under the lazy spec track plan
         _VERIFY_TRACK_INDICES.set_from_reqs(batch, track_positions)
     else:
         set_mamba_track_indices_from_reqs(batch, track_positions)

@@ -735,7 +735,7 @@ class FutureMap:
         *,
         written: bool = False,
     ) -> None:
-        """``written`` (SGLANG_PERFLL_RS_D1): the post-verify graph already stored the lengths
+        """``written`` (greedy draft fast path): the post-verify graph already stored the lengths
         in new_seq_lens_buf, ahead of this call on the same stream."""
         indices = future_indices
         if indices.shape[0] == 0:

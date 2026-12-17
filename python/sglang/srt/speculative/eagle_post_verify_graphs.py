@@ -7,7 +7,6 @@ reproduce; any other batch runs SGLang's eager path."""
 from __future__ import annotations
 
 import logging
-import os
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -15,6 +14,7 @@ import torch
 
 from sglang.kernels.ops.memory.small_field_copy import SmallFieldCopyPlan
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import is_sm107_tep
 from sglang.srt.speculative import perfll_step2, post_verify_late_join
 from sglang.srt.utils import host_trace
 
@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 # Eager rounds per post-verify key before its graphs are captured.
 _NUM_WARMUP = 2
-_FUSED_BS1_ACCEPT = os.environ.get("Q38_MTP_POSTVERIFY_FUSED_ACCEPT", "0") == "1"
+_FUSED_BS1_ACCEPT = envs.SGLANG_GREEDY_DRAFT_FASTPATH.get()
 # XORed into the server seed so these draws differ from other samplers'.
 _SIM_ACC_LEN_DOMAIN = 0x0F3D6B8C2A915E47
 # Arbitrary bound on post-verify graph sets (key x verify logits buffer); a batch
@@ -39,9 +39,6 @@ _SIM_PREDRAW = envs.SGLANG_PERFLL_HOST_SIM_PREDRAW.get()
 _BONUS_DTYPE = torch.int64 if envs.SGLANG_PERFLL_STEP5A_BONUS_I64.get() else torch.int32
 # SGLANG_PERFLL_STEP5A_SEQ_LENS: a batch's lengths may be a slot's new_seq_lens output
 _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
-# TOPX1 hang hunt (k3 real-verify warmup hang): log each new post-verify key state and each capture per rank
-_PV_DEBUG = os.environ.get("SGLANG_Q38_PV_DEBUG", "0") == "1"
-_S1_CHECK = os.environ.get("SGLANG_SAMP1_CHECK", "0") == "1"
 
 
 def simulated_acc_len_generator(seed: int) -> torch.Generator:
@@ -72,7 +69,7 @@ class EaglePostVerifyGraphs:
         # inputs (enable_step2); next_draft is the staging of the last round run here
         self._step2: Optional[SimpleNamespace] = None
         self.next_draft = None
-        # SGLANG_PERFLL_RS_D1 (enable_rs_d1): the graph also writes the draft extend runner's
+        # Greedy draft fast path (enable_rs_d1): the graph also writes the draft extend runner's
         # inputs, which then ride at the end of the draft-extend outputs
         self._rs_d1: Optional[SimpleNamespace] = None
         # GLUE5 (worker-set): (batch, slot, main_done) -> composed launch for this round, or None
@@ -110,7 +107,7 @@ class EaglePostVerifyGraphs:
         req_to_token: torch.Tensor,
         published_seq_lens: torch.Tensor,
     ) -> None:
-        """SGLANG_PERFLL_RS_D1: for a batch size the draft extend graph ``runner`` captured as
+        """Greedy draft fast path: for a batch size the draft extend graph ``runner`` captured as
         it is (up to SGLANG_PERFLL_RS_D1_MAX_BS), the graph also writes that runner's static
         inputs (the hidden rows on a branch beside the accept chain) and publishes the new lengths
         to ``published_seq_lens``."""
@@ -232,19 +229,12 @@ class EaglePostVerifyGraphs:
                 if logits_output.next_token_topk_ids is None
                 else logits_output.next_token_topk_ids.data_ptr()
             ),
-            # and with SGLANG_PERFLL_RS_D1 its hidden rows
+            # and with the staged draft extend inputs its hidden rows
             (
                 logits_output.hidden_states.data_ptr()
                 if self._rs_d1 is not None and logits_output.hidden_states is not None
                 else 0
             ),
-            # GLUE1 keys read inside the graph body: a q38_ab arm captures its own post-verify graphs
-            os.environ.get("SGLANG_Q38_RACE_ARGMAX", "0"),
-            os.environ.get("SGLANG_Q38_TOP20_V2", "0"),
-            os.environ.get("SGLANG_TAIL1_TOP20", "0"),
-            # GLUE5: "0" = this arm's graphs leave the draft extend inputs to its runner (stock)
-            os.environ.get("SGLANG_GLUE5_RSD1", "1"),
-            os.environ.get("SGLANG_SAMP1_FUSE", "0"),
         )
 
     def _make_slot(
@@ -297,7 +287,6 @@ class EaglePostVerifyGraphs:
                 None
                 if self._rs_d1 is None
                 or "write_window" not in staged
-                or os.environ.get("SGLANG_GLUE5_RSD1", "1") == "0"
                 else self._extend_inputs_for(
                     num_requests=len(batch.seq_lens),
                     width=verify_input.draft_token_num,
@@ -311,7 +300,7 @@ class EaglePostVerifyGraphs:
     def _extend_inputs_for(
         self, *, num_requests: int, width: int, hidden: Any, tracked: bool
     ) -> Optional[perfll_step2.DraftExtendInputs]:
-        """The draft extend runner's input views this key's graph writes (SGLANG_PERFLL_RS_D1),
+        """The draft extend runner's input views this key's graph writes (greedy draft fast path),
         or None: only for a size the runner replays unpadded, with every input it copies."""
         rs = self._rs_d1
         if (
@@ -351,14 +340,14 @@ class EaglePostVerifyGraphs:
             hidden_stream.wait_stream(main)
             with torch.cuda.stream(hidden_stream):
                 extend.hidden_states.copy_(slot.hidden)
-        # SAMP1 (SGLANG_SAMP1_FUSE): one request whose K1 ran defers chain_accept(finish) to K2, which also
-        # writes the commit outputs (with RS_D1, the extend runner's inputs too) and the next draft's window
+        # Rubin TEP: one request whose K1 ran defers chain_accept(finish) to K2, which also writes the commit
+        # outputs (with the staged draft extend inputs, the extend runner's inputs too) and the next draft's window
         pending = (
             {}
             if slot.num_requests == 1
             and slot.tokens_per_request
             and self._extend_layout
-            and os.environ.get("SGLANG_SAMP1_FUSE", "0") in ("1", "2")
+            and is_sm107_tep()
             else None
         )
         predict, accept_lens, accept_index = _sample(slot, pending)
@@ -368,8 +357,6 @@ class EaglePostVerifyGraphs:
 
             accept_lens, accept_index = race.s1_k2_outputs(pending)
             commit_launch, window_launch = [], []
-            if race.SAMP1_CHECK:
-                pre = [pending[k].clone() for k in ("predict", "accept_index", "num_correct_drafts")]
         commit = lambda p, ai, al, la: prepare_verify_commit_outputs(  # noqa: E731
             p,
             ai,
@@ -415,14 +402,6 @@ class EaglePostVerifyGraphs:
                 commit_launch[0],
                 window_launch[0] if window_launch else None,
             )
-            race._s1_log(
-                "K2 ENGAGED",
-                sim=pending["simulated_acc_len"] is not None,
-                window=bool(window_launch),
-            )
-            if race.SAMP1_CHECK:
-                self._s1_check(pending, pre, commit, stage, accept_lens, accept_index, slot,
-                               (new_seq_lens, bonus_tokens, commit_steps, draft_extend_inputs), extend)
         if extend is not None:
             main.wait_stream(hidden_stream)
             draft_extend_inputs = (*draft_extend_inputs, extend)
@@ -435,47 +414,6 @@ class EaglePostVerifyGraphs:
             draft_extend_inputs,
             commit_steps,
         )
-
-    @staticmethod
-    def _s1_check(pending, pre, commit, stage, accept_lens, accept_index, slot, got, extend) -> None:
-        """SGLANG_SAMP1_CHECK: the served chain_accept(finish) + commit + window on the pre-K2 copies, compared on
-        the device with K2's outputs (no sync). K2's outputs are snapshotted first: the window, and with RS_D1 the
-        commit outputs and the extend runner's inputs, are the same buffers the served launches rewrite."""
-        from sglang.kernels.ops.speculative.eagle import chain_accept
-        from sglang.srt.speculative import sharded_topk_race as race
-
-        p2, a2, n2 = pre
-        nd = slot.next_draft
-        wnames = ("seq_lens", "positions", "mrope", "draft_out_cache_loc", "window")
-        wsnap = [] if nd is None else [getattr(nd, k).clone() for k in wnames if getattr(nd, k) is not None]
-        rnames = ("num_accept_tokens", "req_pool_indices", "out_cache_loc", "mamba_track_indices",
-                  "published_seq_lens")
-        rnames = () if extend is None else tuple(k for k in rnames if getattr(extend, k) is not None)
-        rsnap = [getattr(extend, k).clone() for k in rnames]
-        flat = lambda o: [t for t in _flatten(o) if isinstance(t, torch.Tensor)]  # noqa: E731
-        gsnap = [t.clone() for t in flat(got)]
-        mine = [pending["predict"], pending["num_correct_drafts"], accept_lens, accept_index]
-        sim = pending["simulated_acc_len"]
-        al2, ai2 = chain_accept(
-            predict=p2, accept_index=a2, num_correct_drafts=n2, candidates=pending["candidates"],
-            retrieve_index=a2, retrieve_next_token=a2, retrieve_next_sibling=a2, target_predict=None,
-            bonus_target=pending["bonus_target"], simulated_acc_len=sim,
-            real_draft_tokens=pending["real_draft_tokens"], verify=False, finish=True,
-        )
-        ref = commit(p2, ai2, al2, None)
-        if nd is not None:
-            stage(ref[0], None)
-        bad = torch.zeros((), dtype=torch.bool, device=accept_lens.device)
-        rf = flat(ref)
-        assert len(gsnap) == len(rf)
-        for a, b in zip(mine + gsnap, [p2, n2, al2, ai2] + rf):
-            bad = bad | (a != b).any()
-        if nd is not None:
-            for a, k in zip(wsnap, [k for k in wnames if getattr(nd, k) is not None]):
-                bad = bad | (a != getattr(nd, k)).any()
-        for a, k in zip(rsnap, rnames):
-            bad = bad | (a != getattr(extend, k)).any()
-        race._s1_count("k2", bad)
 
     def _commit(self, slot: SimpleNamespace, outputs: tuple) -> None:
         from sglang.srt.speculative.spec_utils import commit_mamba_states_after_verify
@@ -599,8 +537,6 @@ class _PostVerifyGraphs:
             state = self._states[key] = SimpleNamespace(
                 warmups=0, turn=0, slots=[None, None]
             )
-            if _PV_DEBUG:
-                logger.info("Q38_PV_DEBUG new key state #%d key=%s", len(self._states), key)
         turn, state.turn = state.turn, state.turn ^ 1
         if host_trace.ENABLED:
             host_trace.mark(host_trace.PVA)
@@ -635,8 +571,6 @@ class _PostVerifyGraphs:
                 with post_verify_late_join.side_commit_tiling():
                     self._commit(slot, outputs)
                 return outputs[:6]
-            if _PV_DEBUG:
-                logger.info("Q38_PV_DEBUG capture start key=%s turn=%d", key, turn)
             self._capture(slot)
         if not getattr(slot, "replay_attested", False):
             logger.info(
@@ -655,13 +589,6 @@ class _PostVerifyGraphs:
             composed.launch()
         if host_trace.ENABLED:
             host_trace.gpu_mark(host_trace.PE)
-        if _S1_CHECK:
-            self._s1_n = getattr(self, "_s1_n", 0) + 1
-            if self._s1_n % 256 == 1:
-                from sglang.srt.speculative.sharded_topk_race import s1_check
-
-                logger.info("SAMP1_CHECK replays=%d %s", self._s1_n,
-                            " ".join(f"{k}={v.tolist()}" for k, v in s1_check.items()))
         if composed is None:
             self._main_done.record()
         elif composed.has_commit:

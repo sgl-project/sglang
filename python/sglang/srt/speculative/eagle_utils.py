@@ -650,17 +650,6 @@ def _sharded_sampling_applies(
     )
 
 
-def _race_argmax_on() -> bool:
-    # GLUE1: only the synthetic real-draft-token mode reads a bonus argmax after a race sample
-    from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN, SIMULATE_ACC_TOKEN_MODE
-
-    return (
-        os.environ.get("SGLANG_Q38_RACE_ARGMAX", "0") == "1"
-        and SIMULATE_ACC_LEN > 0
-        and SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
-    )
-
-
 def _race_sampling_on() -> bool:
     # GB300 TEP verify: sampled top_k <= 20 rows race on the vocabulary shards.
     from sglang.srt.layers.dp_attention import is_sm103_tep
@@ -767,12 +756,6 @@ def eagle_sample(
     ):
         from sglang.srt.speculative.sharded_topk_race import race_target_tokens
 
-        # GLUE1 SGLANG_Q38_RACE_ARGMAX (read per call): the synthetic-acceptance bonus argmax comes from the
-        # race's exchanged top-20 keys (written by its final kernel) instead of a second key pass and NCCL gather
-        if _race_argmax_on():
-            race_amax = torch.empty(
-                next_token_logits.shape[0], dtype=torch.int64, device=device
-            )
         from sglang.srt.speculative.sharded_topk_race import (
             race_target_tokens_s1,
             samp1_on,
@@ -1476,7 +1459,7 @@ def _verify_outputs(
 
 
 _DECODE_ALLOC = envs.SGLANG_PERFLL_HOST_DECODE_ALLOC.get()
-# SGLANG_Q38_EAGER_H2D (default off; read per call, q38_ab toggles it; EAGER1): the decode KV lengths built on the
+# SGLANG_Q38_EAGER_H2D (default off; read per call; EAGER1): the decode KV lengths built on the
 # host go to the device on a side stream that waits on nothing, instead of on the schedule stream behind the WAR
 # barrier (the previous draft extend), where they sat on the next forward's critical path.
 _EAGER_H2D = os.environ.get("SGLANG_Q38_EAGER_H2D", "0") == "1"

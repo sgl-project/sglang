@@ -403,7 +403,7 @@ def _g3_key_ll_kernel(
     BLOCK_P: tl.constexpr,
     SPIN_LIMIT: tl.constexpr,
 ):
-    # GLUE3 SGLANG_Q38_G3_LLFUSE: _shard_key_kernel (no temperature) and _ll_keys_kernel in one launch; the
+    # Mode 1: _shard_key_kernel (no temperature) and _ll_keys_kernel in one launch; the
     # program that finishes last (a gpu-scope counter, reset by it) runs the LL exchange on every row's keys
     row = tl.program_id(0).to(tl.int64)
     part = tl.program_id(1)
@@ -502,7 +502,7 @@ def _g3_key_ll1_kernel(
     BLOCK_R: tl.constexpr,
     SPIN_LIMIT: tl.constexpr,
 ):
-    # GLUE3 SGLANG_Q38_G3_LLFUSE=2: one CTA makes every row's shard key (the _shard_key_kernel math over the
+    # Mode 2: one CTA makes every row's shard key (the _shard_key_kernel math over the
     # whole shard, kept in registers: no per-part keys, no counter) and runs the _ll_keys_kernel exchange
     r = tl.arange(0, BLOCK_R)
     rmask = r < rows
@@ -586,7 +586,7 @@ def _g3_key_ll3_kernel(
     BLOCK_N: tl.constexpr,
     SPIN_LIMIT: tl.constexpr,
 ):
-    # GLUE3 SGLANG_Q38_G3_LLFUSE=3 (rows * parts <= MAXR): every program multicasts its partial key straight
+    # Mode 3 (rows * parts <= MAXR): every program multicasts its partial key straight
     # into the LL slot (word row * parts + part, epoch-tagged); program (0, 0) polls all ranks' partials and
     # takes the max per row. No per-part keys in memory, no counter, no fence.
     row = tl.program_id(0).to(tl.int64)
@@ -667,7 +667,7 @@ _G3_LL1_WARPS = int(os.environ.get("SGLANG_Q38_G3_LL1_WARPS", "16"))
 def _g3_key_ll(
     logits: torch.Tensor, shard: VocabShard, tp_group, nan_mode: int, mode: int = 1
 ) -> Optional[torch.Tensor]:
-    """GLUE3 SGLANG_Q38_G3_LLFUSE: sharded_top1_tokens' shard_keys + _ll_keys as one launch (same keys, same
+    """sharded_top1_tokens' shard_keys + _ll_keys as one launch (same keys, same
     exchange words and epoch), or None when the LL exchange is unavailable. mode 1: last program runs the exchange;
     2: one CTA, rows <= 4; 3: partial keys multicast per program, rows <= 2."""
     global _ll_state, _g3_count
@@ -678,7 +678,7 @@ def _g3_key_ll(
     buf, hdl, epoch = _ll_state
     rows = logits.shape[0]
     splits3 = key_splits(logits.shape[-1])
-    print_info_once(f"GLUE3_LLFUSE engaged mode={mode} rows={rows} parts={splits3}")
+    print_info_once(f"Sharded draft top-1 fused exchange: mode={mode} rows={rows} parts={splits3}")
     if mode == 3 and rows <= 2 and rows * splits3 <= _LL_MAX_ROWS:
         tokens = torch.empty(rows, dtype=torch.int64, device=logits.device)
         _g3_key_ll3_kernel[(rows, splits3)](
@@ -866,18 +866,16 @@ def sharded_target_tokens(
 def sharded_top1_tokens(
     logits: torch.Tensor, shard: VocabShard, tp_group, nan_mode: int
 ) -> torch.Tensor:
-    """L3 draftfix c (SGLANG_Q38_DRAFT_SHARD_TOP1): [rows] int64 greedy top-1 of an MTP draft over the whole
+    """Greedy draft fast path: [rows] int64 greedy top-1 of an MTP draft over the whole
     vocabulary from every rank's lm-head shard, equal to the argmax of the gathered FP32 logits: ties take the
     smaller token id, -0.0 ties +0.0; nan_mode 1 reads NaN as -1e30 (draft_topk1_postprocess), 2 lets the first
     NaN win (torch.argmax). Up to 64 rows exchange through the LL keys, more through an NCCL key gather."""
-    fuse = os.environ.get("SGLANG_Q38_G3_LLFUSE", "0")
     if (
-        fuse in ("1", "2", "3")
-        and 0 < logits.shape[0] <= _LL_MAX_ROWS
+        0 < logits.shape[0] <= _LL_MAX_ROWS
         and tp_group.world_size <= 16
         and logits.stride(-1) == 1
     ):
-        tokens = _g3_key_ll(logits, shard, tp_group, nan_mode, mode=int(fuse))
+        tokens = _g3_key_ll(logits, shard, tp_group, nan_mode, mode=3)
         if tokens is not None:
             return tokens
     splits = key_splits(logits.shape[-1])  # the shard width: the same part count on every rank
@@ -910,32 +908,3 @@ def gather_full_logits(
     tp_group.all_gather_into_tensor(out.view(-1), logits.contiguous().view(-1))
     full = out.movedim(0, 1).reshape(rows, -1)
     return full[:, : shard.vocab_size].float()
-
-
-def q38_preflight():
-    """ovlpre compile hook (GLUE3): compile _g3_key_ll_kernel for one draft row on this GPU without launching it."""
-    dev = torch.device("cuda", torch.cuda.current_device())
-    logits = torch.zeros((1, 62080), dtype=torch.float32, device=dev)
-    splits = key_splits(62080)
-    keys = torch.empty((1, splits), dtype=torch.int64, device=dev)
-    i32 = torch.zeros(1, dtype=torch.int32, device=dev)
-    tokens = torch.empty(1, dtype=torch.int64, device=dev)
-    for nan_mode in (0, 1, 2):
-        _g3_key_ll_kernel.warmup(
-            logits, logits.stride(0), keys, i32, 0, 62080, 248320, -(-62080 // splits), 1,
-            keys.data_ptr(), keys.data_ptr(), i32, tokens,
-            KEY_FLOOR=_KEY_FLOOR, BLOCK=_KEY_BLOCK, NAN_MODE=nan_mode, RANK=0, WORLD=4, MAXR=_LL_MAX_ROWS,
-            BLOCK_R=16, BLOCK_P=max(2, triton.next_power_of_2(splits)), SPIN_LIMIT=_LL_SPIN_LIMIT,
-            num_warps=8, grid=(1, splits),
-        )
-        for dt in (torch.float32, torch.bfloat16):
-            _g3_key_ll1_kernel.warmup(
-                logits.to(dt), logits.stride(0), 0, 62080, 248320, 1, keys.data_ptr(), keys.data_ptr(), i32, tokens,
-                KEY_FLOOR=_KEY_FLOOR, BLOCK=_G3_LL1_BLOCK, NAN_MODE=nan_mode, RANK=0, WORLD=4, MAXR=_LL_MAX_ROWS,
-                BLOCK_R=16, SPIN_LIMIT=_LL_SPIN_LIMIT, num_warps=_G3_LL1_WARPS, grid=(1,),
-            )
-        _g3_key_ll3_kernel.warmup(
-            logits, logits.stride(0), 0, 62080, 248320, -(-62080 // splits), 1, keys.data_ptr(), keys.data_ptr(),
-            i32, tokens, KEY_FLOOR=_KEY_FLOOR, BLOCK=_KEY_BLOCK, NAN_MODE=nan_mode, RANK=0, WORLD=4,
-            MAXR=_LL_MAX_ROWS, BLOCK_N=_LL_MAX_ROWS, SPIN_LIMIT=_LL_SPIN_LIMIT, num_warps=8, grid=(1, splits),
-        )

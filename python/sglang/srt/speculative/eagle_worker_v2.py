@@ -15,6 +15,7 @@ from sglang.kernels.ops.speculative.topk1 import (
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.environ import envs
+from sglang.srt.layers.dp_attention import is_sm107_tep
 from sglang.srt.hardware_backend.npu.graph_runner.eagle_draft_extend_npu_graph_runner import (
     EAGLEDraftExtendNpuGraphRunner,
 )
@@ -167,25 +168,22 @@ _is_xpu = is_xpu()
 
 
 logger = logging.getLogger(__name__)
-_G3_LOGGED: set = set()
-_Q38C_LOOP_GLUE = os.environ.get("SGLANG_Q38C_LOOP_GLUE", "0") == "1"
-_Q38C_DRAFT_BF16_TOP1 = os.environ.get("SGLANG_Q38C_DRAFT_BF16_TOP1", "0") == "1"
+_GREEDY_DRAFT = envs.SGLANG_GREEDY_DRAFT_FASTPATH.get()
+_Q38C_LOOP_GLUE = _GREEDY_DRAFT
+_Q38C_DRAFT_BF16_TOP1 = _GREEDY_DRAFT
 # SGLANG_Q38_DRAFT_BF16_TOP1_ANYBS (default off): the BF16 draft top-1 above at every batch size
 # without fold slots (draft_topk1_postprocess widens BF16 to FP32 in registers: same ids, no cast pass)
 _DRAFT_BF16_TOP1_ANYBS = os.environ.get("SGLANG_Q38_DRAFT_BF16_TOP1_ANYBS", "0") == "1"
 # SGLANG_Q38_DRAFT_GLUE: the eager post-verify mamba commit runs on a side stream and
 # joins after the draft extend (spec_utils.arm_side_mamba_commit).
 _Q38_DRAFT_GLUE = os.environ.get("SGLANG_Q38_DRAFT_GLUE", "0") == "1"
-# GLUE2 q38_ab key: "1" takes the eager extend-input copy + publish even when SGLANG_PERFLL_RS_D1 wrote them
-_RS_D1_OFF = os.environ.get("SGLANG_Q38_RS_D1_OFF", "0") == "1"
 # PERF-LB: the post-verify mamba state commit (side stream) joins the forward stream before the next verify / prefill
 # instead of right after the draft extend, so it can overlap the draft extend and the next round's draft steps.
 _PLB_LATE_JOIN = envs.SGLANG_PLB_COMMIT_LATE_JOIN.get()
-# SGLANG_Q38_EAGER_EH (default off; read per call, q38_ab toggles it; EAGER1): with the post-verify graphs off, the
+# SGLANG_Q38_EAGER_EH (default off): with the post-verify graphs off, the
 # verify hidden states go into the draft extend graph's input buffer on a side stream right after the verify forward
 # (overlapping the sampling tail), instead of a copy-engine copy on the main stream just before the extend replay.
 _EAGER_EH = os.environ.get("SGLANG_Q38_EAGER_EH", "0") == "1"
-_EH_ARMED = _EAGER_EH or "SGLANG_Q38_EAGER_EH" in os.environ.get("SGLANG_Q38_AB_ARMS", "")
 
 
 def _select_spec_graph_runner_cls(
@@ -234,7 +232,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     # 3: the staged inputs the next draft takes
     step2_check = None
     step2_staged = None
-    # GLUE4 SGLANG_Q38_G4_MERGE: the staging the next draft-extend may draft the following round from, and
+    # Merged draft: the staging the next draft-extend may draft the following round from, and
     # whether the last draft left its request slot in the draft graph runner (a bs-1 graph round)
     g4_next = None
     g4_rpi = False
@@ -984,8 +982,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Preserve the original sequential updates when the operands alias.
             mrope = None
 
-        # GLUE3 SGLANG_Q38_G3_FIN_FOLD (read per call, q38_ab key): see the draft_topk1_from_ids branch below
-        g3_fold = os.environ.get("SGLANG_Q38_G3_FIN_FOLD", "0") == "1" and not needs_draft_probs
+        # Greedy draft fast path: the last draft finalize also restores the positions (see draft_topk1_from_ids below)
+        g3_fold = _GREEDY_DRAFT and is_sm107_tep() and not needs_draft_probs
         g3_mrope = None
         g3_restore = g3_fold and getattr(forward_batch, "_g3_restore_ok", False)
         if g3_fold and mrope is None and self.draft_runner.model_config.model_is_mrope:
@@ -1094,16 +1092,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # SGLANG_Q38_HEAD_SHARD: the argmax is already reduced to ids
                     pos_delta = 1
                     if g3_fold:
-                        # GLUE3 SGLANG_Q38_G3_FIN_FOLD: the finalize also advances mrope (no add_ launch), and on
+                        # The finalize also advances mrope (no add_ launch), and on
                         # the last pass it adds 1 - (steps - 1), so the graph runner skips its positions.sub_
                         if mrope is None:
                             mrope = g3_mrope
                         if g3_restore and i == self.speculative_num_steps - 2:
                             pos_delta = 2 - self.speculative_num_steps
                             forward_batch._g3_pos_restored = True
-                        if (i, mrope is not None, g3_restore) not in _G3_LOGGED:
-                            _G3_LOGGED.add((i, mrope is not None, g3_restore))
-                            logger.info("GLUE3_FIN_FOLD engaged pass=%d mrope=%s restore=%s", i, mrope is not None, g3_restore)
                     topk_p, topk_index = draft_topk1_from_ids(
                         logits_output.next_token_logits,
                         logits_output.next_token_topk_ids,
@@ -1385,7 +1380,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         staged_inputs: Optional[DraftExtendInputs] = None,
         check: Optional[DraftExtendInputsCheck] = None,
     ):
-        """``staged_inputs`` (SGLANG_PERFLL_RS_D1): this round's inputs the post-verify graph
+        """``staged_inputs`` (greedy draft fast path): this round's inputs the post-verify graph
         wrote into the draft extend graph runner, taken when the graph lays the batch out from
         the post-verify layout; ``check`` compares them with the eager path's while active."""
         if self.megakernel is not None:
@@ -1665,7 +1660,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
     # SGLANG_PERFLL_STEP2: counts the decode passes whose draft inputs could be staged
     _step2: Optional[Step2Counter] = None
     _step2_uses_staged = False
-    # SGLANG_PERFLL_RS_D1 (bind_perfll_publish): the FutureMap buffer the post-verify graph
+    # Greedy draft fast path (bind_perfll_publish): the FutureMap buffer the post-verify graph
     # publishes the new lengths to, and the gated comparison with the eager path
     _rs_d1_published: Optional[torch.Tensor] = None
     _rs_d1_check: Optional[DraftExtendInputsCheck] = None
@@ -1812,7 +1807,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             logger.info("PERF-LL step5a: a staged draft takes the staged draft write slots")
 
     def _g4_next_draft(self, batch: ScheduleBatch, next_draft=False):
-        """GLUE4 SGLANG_Q38_G4_MERGE: the post-verify graph's staging of the next draft when this round's
+        """Greedy draft fast path: the post-verify graph's staging of the next draft when this round's
         draft-extend graph may run that draft too: one request, its next window allocated, its slot left in
         the draft graph runner. The next round takes the outputs only if count_draft hands back this staging."""
         draft = self.draft_worker
@@ -1845,7 +1840,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
             extend is None
             or slot.extend_inputs is None
             or self._rs_d1_published is None
-            or _RS_D1_OFF
             or not main_done.cuda_event
             or self._g4_next_draft(batch, slot.next_draft) is None
         ):
@@ -1860,7 +1854,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         g5_compose.STATS["hit"] += 1
         n = g5_compose.STATS["hit"]
         if n in (1, 100) or n % 4000 == 0:
-            logger.info("GLUE5_COMPOSE hit %d miss %d", n, g5_compose.STATS["miss"])
+            logger.info("Composed graphs: hit %d miss %d", n, g5_compose.STATS["miss"])
         return comp
 
     def take_staged_seq_lens(self, batch: ScheduleBatch) -> Optional[torch.Tensor]:
@@ -1873,7 +1867,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         return self._step2.take_seq_lens(batch, sched_idle=batch.perfll_sched_idle)
 
     def bind_perfll_publish(self, *, new_seq_lens_buf: torch.Tensor) -> None:
-        """SGLANG_PERFLL_RS_D1, once the scheduler's FutureMap exists: the post-verify graph
+        """Greedy draft fast path, once the scheduler's FutureMap exists: the post-verify graph
         writes the draft extend runner's inputs and publishes the new lengths to this buffer."""
         refusal = self._rs_d1_refusal()
         if refusal is not None:
@@ -1924,8 +1918,6 @@ class EAGLEWorkerV2(BaseSpecWorker):
             return None
         if ab_variants.ACTIVE and ab_variants.current() == "rsoff":
             return None
-        if _RS_D1_OFF:
-            return None
         return prepared[4]
 
     def _rs_d1_check_published(self, batch: ScheduleBatch, batch_output) -> None:
@@ -1961,7 +1953,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
 
         if g5_compose.KEEP:
             self._post_verify_graphs.g5_hook = self._g5_hook
-            logger.info("GLUE5 keep: post-verify and decode graphs keep their raw graphs for composition")
+            logger.info("Graph composition: post-verify and decode graphs keep their raw graphs")
         if post_verify_late_join.LATE_JOIN:
             refusal = post_verify_late_join.late_join_refusal()
             if refusal is None:
@@ -2648,13 +2640,12 @@ class EAGLEWorkerV2(BaseSpecWorker):
             sparse_bonus_argmax=max_top_k is not None,
             after_target_forward=(
                 self._issue_early_hidden
-                if _EH_ARMED and self._post_verify_graphs is None and self._draft_worker is not None
+                if _EAGER_EH and self._post_verify_graphs is None and self._draft_worker is not None
                 else None
             ),
         )
 
     def _issue_early_hidden(self, logits_output) -> None:
-        # _EAGER_EH is read here, after this round's q38_ab tick; an arm with it off drops any unconsumed copy
         runner = self._draft_worker.cuda_graph_runner_for_draft_extend
         if runner is None or not hasattr(runner, "issue_early_hidden"):
             return

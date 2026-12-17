@@ -49,6 +49,7 @@ from sglang.srt.layers.dp_attention import (
     get_dp_device,
     get_dp_dtype,
     get_dp_hidden_size,
+    is_sm107_tep,
 )
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
@@ -126,10 +127,6 @@ _head_shard_seen = set()
 _HEAD_SHARD_PEER = os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER", "0") == "1"
 _HEAD_SHARD_PEER_ROWS = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER_ROWS", "384"))
 _head_shard_peer = None
-# L3 draftfix c (SGLANG_Q38_DRAFT_SHARD_TOP1): under a TP lm head without attention DP, the MTP draft's greedy top-1
-# (decode steps and draft-extend) is reduced on each rank's vocabulary shard into sharded_verify keys and exchanged,
-# in place of the logits all-gather + cast + split argmax. Off by default.
-_DRAFT_SHARD_TOP1 = os.environ.get("SGLANG_Q38_DRAFT_SHARD_TOP1", "0") == "1"
 _draft_shard_top1_seen = set()
 
 
@@ -410,21 +407,15 @@ class LogitsProcessorOutput:
 
 
 
-_G3_SEL_LOGGED: set = set()
-
-
 def g3_select_rows(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
-    """x[index] for a 1-D integer index; SGLANG_Q38_G3_SEL=1 (read per call) uses index_select, one
-    small-index copy kernel instead of the generic advanced-index gather. Same rows, bitwise."""
+    """x[index] for a 1-D integer index; on Rubin TEP via index_select, one small-index copy kernel instead of the
+    generic advanced-index gather. Same rows, bitwise."""
     if (
-        os.environ.get("SGLANG_Q38_G3_SEL", "0") == "1"
+        is_sm107_tep()
         and index.dim() == 1
         and index.dtype in (torch.int32, torch.int64)
         and index.device == x.device
     ):
-        if x.shape[-1] not in _G3_SEL_LOGGED:
-            _G3_SEL_LOGGED.add(x.shape[-1])
-            logger.info("GLUE3_SEL engaged rows=%d->%d width=%d", x.shape[0], index.numel(), x.shape[-1])
         return x.index_select(0, index)
     return x[index]
 
@@ -633,8 +624,11 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping < 0
         ):
             self.final_logit_softcapping = None
+        # Greedy draft fast path: under a TP lm head without attention DP, the MTP draft's greedy top-1 (decode steps
+        # and draft extend) is reduced on each rank's vocabulary shard and exchanged, in place of the logits all-gather.
         self.draft_shard_top1 = (
-            _DRAFT_SHARD_TOP1
+            envs.SGLANG_GREEDY_DRAFT_FASTPATH.get()
+            and is_sm107_tep()
             and self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn

@@ -805,7 +805,7 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     self.assertTrue(torch.equal(a, b))
 
     def test_commit_outputs_write_the_draft_extend_runner_inputs(self):
-        """SGLANG_PERFLL_RS_D1: the commit-outputs launch writes the draft extend runner's
+        """Staged draft extend inputs: the commit-outputs launch writes the draft extend runner's
         inputs in place, every value the eager path copies, and publishes the new lengths."""
         generator = torch.Generator(device="cuda").manual_seed(3)
         req_to_token = torch.arange(
@@ -864,7 +864,7 @@ class TestPostVerifyGraphsMatchEager(CustomTestCase):
                     )
 
     def test_graphs_write_the_draft_extend_inputs_every_round(self):
-        """SGLANG_PERFLL_RS_D1 through the post-verify graphs: warm-ups, both slots' captures
+        """Staged draft extend inputs through the post-verify graphs: warm-ups, both slots' captures
         and replays write the runner's inputs and the hidden rows the verify left, and hand the
         views to the draft extend after the layout."""
         generator = torch.Generator(device="cuda").manual_seed(4)

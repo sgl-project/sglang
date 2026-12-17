@@ -7,7 +7,6 @@ defaults T 1.0 / top_k 20 / top_p 0.95). Three pieces:
                rule: drop a token when the mass before it exceeds top_p), Gumbel-max (log1p noise) over the
                survivors, then the linear chain accept of every request; one program, seed = device counter.
 A key is (order-preserving FP32 bits << 32) | (0xFFFFFFFF - token id): larger value first, smaller id on ties."""
-import os
 
 import torch
 import triton
@@ -196,7 +195,7 @@ def _shard_top20_v2_kernel(
 
 
 def shard_top20_v2(x, start, state, validx=None, span=2048, cap=64, nb=128, mcap=64, num_warps=4):
-    """shard_top20 with the same output bits (GLUE1 SGLANG_Q38_TOP20_V2): chunks of `span` loaded once, no
+    """shard_top20 with the same output bits: chunks of `span` loaded once, no
     per-chunk sort, a filtered merge."""
     rows, S = x.shape
     chunks = triton.cdiv(S, span)
@@ -234,7 +233,7 @@ def new_state(device, max_rows=0, max_chunks=64):
     }
 
 
-# TAIL1 SGLANG_TAIL1_TOP20 (read per call; q38_ab key): shard_top20's output bits in two short passes.
+# Rubin TEP: shard_top20's output bits in two short passes.
 # Pass 1 ([rows, S / SPAN] CTAs): the max key of every BK-column bucket. Pass 2 (one CTA a row): the K buckets with
 # the largest maxima (found through the K largest group maxima), keys >= the K-th bucket max, sort <= CAP of them.
 _T1_SPAN = 2048
@@ -242,7 +241,7 @@ _T1_BK = 64
 _T1_G = 8
 _T1_NBP = 1024  # bucket slots a row (S <= _T1_NBP * _T1_BK = 65536)
 _T1_CAP = 128
-_T1_W1, _T1_W2 = (int(v) for v in os.environ.get("SGLANG_TAIL1_TOP20_WARPS", "8,8").split(","))
+_T1_W1, _T1_W2 = 8, 8
 
 
 @triton.jit
@@ -539,7 +538,7 @@ def final(rows, temps, topks, topps, state, keys=None, cval=None, cid=None, G=4,
     return target
 
 
-# ---- SAMP1 (SGLANG_SAMP1_FUSE): K1 = poll + final + chain accept, K2 = accept finish + commit + draft window ----
+# ---- fused verify sampling: K1 = poll + final + chain accept, K2 = accept finish + commit + draft window ----
 from sglang.kernels.ops.speculative.cache_locs import _prepare_draft_window_kernel  # noqa: E402
 from sglang.kernels.ops.speculative.eagle import (  # noqa: E402
     _LINEAR_ACCEPT,
@@ -678,7 +677,7 @@ def _s1_k2v3_kernel(
     WRITE_DRAFT: tl.constexpr, WRITE_WINDOW: tl.constexpr,
     RUNNER_INPUTS: tl.constexpr = False, RUNNER_TRACK: tl.constexpr = False,
 ):
-    # SAMP2 v3 (SGLANG_SAMP1_FUSE=2): the values of _s1_k2_kernel's three bodies for one request, integer only. Every
+    # K2 v3: the values of _s1_k2_kernel's three bodies for one request, integer only. Every
     # input is loaded up front; accept_lens / the accept index / new_seq_lens / predict stay in registers instead of
     # being stored and re-read across barriers, so the only dependent load is the req_to_token window.
     cols = tl.arange(0, WB)
@@ -802,7 +801,7 @@ def s1_k2(pending, accept_lens, out_index, commit_launch, window_launch, v3=None
     sim = p["simulated_acc_len"]
     sim_index = out_index if sim is not None else acc
     if v3 is None:
-        v3 = os.environ.get("SGLANG_SAMP1_FUSE", "0") == "2"
+        v3 = _on_rubin_tep()
     ca, ck = commit_launch
     (c_pred, c_idx, c_lens, seq_lens, new_seq_lens, bonus, bs, psize, pstride, is0, is1, astride, sstride) = ca
     assert c_pred is p["predict"] and c_idx is out_index and c_lens is accept_lens and bs == 1
@@ -826,7 +825,7 @@ def s1_k2(pending, accept_lens, out_index, commit_launch, window_launch, v3=None
         *((x if x is not None else dummy for x in (w_out, w_pos, w_mrope, w_draft, w_win)) if w is not None
           else (dummy,) * 5),
         w_mstride if w is not None else 0, w_fill if w is not None else 0,
-        # SGLANG_PERFLL_RS_D1: the commit body also writes the draft extend runner's inputs
+        # greedy draft fast path: the commit body also writes the draft extend runner's inputs
         *(ck.get(k) if ck.get(k) is not None else dummy for k in _S1_RUNNER_ARGS),
         W=acc.shape[1], WB=triton.next_power_of_2(acc.shape[1]), SIMULATE=sim is not None,
         REAL_DRAFT_TOKENS=p["real_draft_tokens"],
@@ -849,8 +848,6 @@ def s1_k2(pending, accept_lens, out_index, commit_launch, window_launch, v3=None
 # ---- server glue ----
 MAX_ROWS = 64
 _gather = None  # KeyGather; False when unavailable
-_t1_logged: set = set()
-_t1_check = [0, 0]  # SGLANG_TAIL1_TOP20_CHECK: calls, mismatches
 _state = None
 
 
@@ -882,66 +879,27 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None)
     if _gather is False:
         return None
     keys = None
-    if os.environ.get("SGLANG_TAIL1_TOP20", "0") == "1":
+    if _on_rubin_tep():
         keys = tail1_top20(logits[:, : shard.valid], shard.start, _state)
-        if (rows, keys is not None) not in _t1_logged:
-            import logging
-
-            _t1_logged.add((rows, keys is not None))
-            logging.getLogger(__name__).info(
-                "TAIL1_TOP20 %s rows=%d S=%d", "ENGAGED" if keys is not None else "SKIP", rows, shard.valid
-            )
-        if (
-            keys is not None
-            and os.environ.get("SGLANG_TAIL1_TOP20_CHECK", "0") == "1"
-            and not torch.cuda.is_current_stream_capturing()
-        ):
-            # eager check runs only: bitwise vs shard_top20 on the served logits (host sync every call)
-            ref = shard_top20(logits[:, : shard.valid], shard.start, _state)
-            _t1_check[0] += 1
-            bad = not torch.equal(keys, ref)
-            _t1_check[1] += bad
-            if bad or _t1_check[0] % 256 == 1:
-                import logging
-
-                logging.getLogger(__name__).info(
-                    "TAIL1_TOP20_CHECK calls=%d bad=%d rows=%d start=%d", _t1_check[0], _t1_check[1], rows, shard.start
-                )
     if keys is None:
-        top20 = shard_top20_v2 if os.environ.get("SGLANG_Q38_TOP20_V2", "0") == "1" else shard_top20
-        keys = top20(logits[:, : shard.valid], shard.start, _state)
+        keys = shard_top20(logits[:, : shard.valid], shard.start, _state)
     return final(rows, sampling_info.temperatures.view(-1), sampling_info.top_ks, sampling_info.top_ps,
                  _state, keys=_gather(keys), G=tp_group.world_size, W=width, amax=amax)
 
 
+def _on_rubin_tep() -> bool:
+    from sglang.srt.layers.dp_attention import is_sm107_tep
+
+    return is_sm107_tep()
+
+
 def samp1_on():
-    return os.environ.get("SGLANG_SAMP1_FUSE", "0") in ("1", "2")  # 2: K2 v3 body
-
-
-SAMP1_CHECK = os.environ.get("SGLANG_SAMP1_CHECK", "0") == "1"
-s1_check = {}  # device counters (SGLANG_SAMP1_CHECK): k1/k2 calls and mismatching calls
-_s1_logged: set = set()
-
-
-def _s1_count(name, bad):
-    c = s1_check.get(name)
-    if c is None:
-        c = s1_check[name] = torch.zeros(2, dtype=torch.int64, device=bad.device)
-    c[0] += 1
-    c[1] += bad.to(torch.int64)
-
-
-def _s1_log(what, **kw):
-    key = (what, tuple(sorted(kw.items())))
-    if key not in _s1_logged:
-        import logging
-
-        _s1_logged.add(key)
-        logging.getLogger(__name__).info("SAMP1_FUSE %s %s", what, " ".join(f"{k}={v}" for k, v in kw.items()))
+    """Rubin TEP: the fused verify sampling chain (K1 + K2 v3 body)."""
+    return _on_rubin_tep()
 
 
 def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept, amax=None):
-    """SAMP1 (SGLANG_SAMP1_FUSE): race_target_tokens for one request whose select kernels push the keys and whose
+    """Fused verify sampling (Rubin TEP): race_target_tokens for one request whose select kernels push the keys and whose
     K1 polls them, runs final's body and chain_accept(verify) into accept = (predict, accept_index,
     num_correct_drafts, candidates, retrieve_index, retrieve_next_token, retrieve_next_sibling).
     Returns (target, True) when K1 ran, else (race_target_tokens(...), False)."""
@@ -954,18 +912,14 @@ def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept,
         or _gather is False
         or rows != width
         or rows > br
-        or os.environ.get("SGLANG_TAIL1_TOP20", "0") != "1"
+        or not _on_rubin_tep()
     ):
-        _s1_log("K1 SKIP", rows=rows)
         return race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=amax), False
     x = logits[:, : shard.valid]
     chunks = triton.cdiv(shard.valid, _T1_SPAN)
     if chunks * (_T1_SPAN // _T1_BK) > _T1_NBP or x.stride(-1) != 1:
-        _s1_log("K1 SKIP", rows=rows)
         return race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=amax), False
     pk = _gather
-    if SAMP1_CHECK:
-        seed0 = st["seed"].clone()
     tail1_top20(x, shard.start, st, push=pk)
     gk = torch.empty((rows, world * KP), dtype=torch.int64, device=logits.device)
     target = torch.empty(rows, dtype=torch.int64, device=logits.device)
@@ -978,36 +932,5 @@ def race_target_tokens_s1(logits, shard, sampling_info, width, tp_group, accept,
         WB=triton.next_power_of_2(width), BR=br, FLOOR=FLOOR, AMAX=amax is not None, LINEAR=_LINEAR_ACCEPT,
         MERGE=nk == world * KP and KP == 32, num_warps=4,
     )
-    _s1_log("K1 ENGAGED", rows=rows)
-    if SAMP1_CHECK:
-        # the served path on the same logits and seed, into its own outputs; device-side compare, no sync
-        from sglang.kernels.ops.speculative.eagle import chain_accept
-
-        seed1 = st["seed"].clone()
-        st["seed"].copy_(seed0)
-        ra = torch.empty_like(amax) if amax is not None else None
-        rt = race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=ra)
-        p2, a2, n2 = torch.empty_like(predict), torch.empty_like(accept_index), torch.empty_like(num)
-        chain_accept(
-            predict=p2, accept_index=a2, num_correct_drafts=n2, candidates=candidates, retrieve_index=ri,
-            retrieve_next_token=rnt, retrieve_next_sibling=rns, target_predict=rt.view(-1, width),
-            bonus_target=None, simulated_acc_len=None, real_draft_tokens=False, verify=True, finish=False,
-        )
-        bad = (rt != target).any() | (p2 != predict).any() | (a2 != accept_index).any() | (n2 != num).any()
-        bad = bad | (st["seed"] != seed1).any()
-        if amax is not None:
-            bad = bad | (ra != amax).any()
-        _s1_count("k1", bad)
     return target, True
 
-
-def q38_preflight():
-    """ovlpre compile hook (TAIL1): tail1_top20 compiles and equals shard_top20 bit for bit at the served shape."""
-    dev = torch.device("cuda", torch.cuda.current_device())
-    st = new_state(dev, MAX_ROWS)
-    g = torch.Generator(device=dev).manual_seed(7)
-    for rows, S, dt in ((4, 62080, torch.bfloat16), (1, 62080, torch.bfloat16), (4, 62080, torch.float32)):
-        x = torch.randn(rows, S + 64, device=dev, generator=g).to(dt)[:, :S]
-        a, b = shard_top20(x, 124160, st), tail1_top20(x, 124160, st)
-        assert b is not None and torch.equal(a, b), ("TAIL1 top20 differs from shard_top20", rows, S, dt)
-    torch.cuda.synchronize(dev)
