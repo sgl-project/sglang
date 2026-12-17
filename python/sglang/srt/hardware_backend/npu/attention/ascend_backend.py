@@ -913,9 +913,20 @@ class AscendAttnBackend(AttentionBackend):
         base_q = base_q.to(torch.int32)
         fm = self.forward_metadata
         fm.quant_indexer_cu_seqlens_q = torch.cat([base_q.new_zeros(1), base_q])
-        fm.quant_indexer_seqused_k = fm.seq_lens_cpu_int.to(
-            self.device, dtype=torch.int32
-        )
+        if fm.seq_lens_cpu_int is not None:
+            fm.quant_indexer_seqused_k = fm.seq_lens_cpu_int.to(
+                self.device, dtype=torch.int32
+            )
+        elif fm.seq_lens is not None:
+            # Mirrorless (seq_lens_cpu not published): the device lengths
+            # already carry the draft offset applied above for spec decode
+            # (the same adjustment the mirror gets) and are the same source
+            # FIA and the indexer's inline fallback consume.
+            fm.quant_indexer_seqused_k = fm.seq_lens.to(self.device, dtype=torch.int32)
+        else:
+            # No length source: leave unplanned so the indexer falls back to
+            # per-layer inline metadata planning.
+            return
         fm.quant_indexer_metadata = (
             torch.ops.cann_ops_transformer.quant_lightning_indexer_metadata(
                 self.quant_indexer_n_heads,
