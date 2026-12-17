@@ -30,7 +30,15 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
             tp_group, attn_tp_group = attn_tp_group, None
         return super().build(device_pool, tp_group, attn_tp_group)
 
-    def __init__(self, pool_group, group, src_global_rank):
+    def __init__(
+        self,
+        pool_group,
+        group,
+        src_global_rank,
+        *,
+        p2p_ce=None,
+        group_ranks=None,
+    ):
         if not pool_group.rank_replicated:
             raise ValueError("Linker broadcasts require rank-replicated pools.")
         self.pools = pool_group.entry_map
@@ -59,16 +67,23 @@ class LinkerMLADedupBroadcaster(MLAHostDedupBroadcaster):
             ),
             group,
             src_global_rank,
+            p2p_ce=p2p_ce,
+            group_ranks=group_ranks,
         )
-        self.is_src = torch.distributed.get_rank(group) == 0
+        self.is_src = (
+            p2p_ce.dedup_rank == 0
+            if p2p_ce is not None
+            else torch.distributed.get_rank(group) == 0
+        )
         # A physical page cannot be split into smaller rows by _bcast_layer.
-        max_row_bytes = max(
-            buf.shape[1]
-            for components in self.buffers.values()
-            for component in components
-            for buf in component
-        )
-        self.kv_staging.resize_(max(self.kv_staging.numel(), max_row_bytes))
+        if self.kv_staging is not None:
+            max_row_bytes = max(
+                buf.shape[1]
+                for components in self.buffers.values()
+                for component in components
+                for buf in component
+            )
+            self.kv_staging.resize_(max(self.kv_staging.numel(), max_row_bytes))
 
     def prepare_broadcast(self, indices_by_pool, load_stream):
         """Map already-translated device slots to each physical pool's rows."""

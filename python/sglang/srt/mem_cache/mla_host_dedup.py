@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 import torch
 
@@ -17,6 +17,11 @@ from sglang.srt.mem_cache.memory_pool import (
     MLATokenToKVPool,
     MLATokenToKVPoolFP4,
 )
+from sglang.srt.mem_cache.mla_host_dedup_p2p import (
+    POOL_KIND_TARGET_IDX,
+    POOL_KIND_TARGET_KV,
+    P2PCETransport,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda
 
@@ -25,6 +30,36 @@ logger = logging.getLogger(__name__)
 
 # These backends tolerate buffer-less host pools on non-source ranks.
 _DEDUP_COMPATIBLE_STORAGE = frozenset({None, "", "file"})
+
+
+def _infer_pool_device(device_pool) -> torch.device:
+    """Extract CUDA device from a native pool or hybrid pool group."""
+    dev = getattr(device_pool, "device", None)
+    if dev is not None:
+        return torch.device(dev)
+    entry_map = getattr(device_pool, "entry_map", None)
+    if entry_map:
+        first_pool = next(iter(entry_map.values()))
+        components = getattr(first_pool, "components", None)
+        if components and components[0]:
+            return torch.device(components[0][0].device)
+    return torch.device("cuda", torch.cuda.current_device())
+
+
+class _PreparedBroadcast(tuple):
+    """2-tuple ``(indices, page_idx)`` carrying an immutable ``batch_epoch``."""
+
+    batch_epoch: int
+
+    def __new__(
+        cls,
+        indices: torch.Tensor,
+        page_idx: Optional[torch.Tensor],
+        batch_epoch: int,
+    ):
+        obj = super().__new__(cls, (indices, page_idx))
+        obj.batch_epoch = batch_epoch & 0xFF
+        return obj
 
 
 def storage_supports_host_dedup(storage_backend: Optional[str]) -> bool:
@@ -53,18 +88,33 @@ def mla_host_dedup_eligible(kv_cache, storage_backend: Optional[str]) -> bool:
 
 
 class MLAHostDedupBroadcaster:
-    """Layerwise MLA/DSA broadcast over a dedicated NCCL group."""
+    """Layerwise MLA/DSA broadcast via zero-SM NVLink P2P CE or NCCL."""
 
     def __init__(
         self,
         device_pool: MLATokenToKVPool,
-        group: torch.distributed.ProcessGroup,
+        group: Optional[torch.distributed.ProcessGroup],
         src_global_rank: int,
+        *,
+        p2p_ce: Optional[P2PCETransport] = None,
+        group_ranks: Optional[Sequence[int]] = None,
     ):
         self.device_pool = device_pool
         self.group = group
         self.src_global_rank = src_global_rank
-        self.is_src = mla_dedup_rank_and_size()[0] == 0
+        self.p2p_ce = p2p_ce
+        self.use_p2p_ce = p2p_ce is not None
+        if p2p_ce is not None:
+            self.dedup_rank = p2p_ce.dedup_rank
+            self.dedup_size = p2p_ce.dedup_size
+        else:
+            self.dedup_rank, self.dedup_size = mla_dedup_rank_and_size()
+        self.is_src = self.dedup_rank == 0
+        self.group_ranks = (
+            tuple(group_ranks)
+            if group_ranks is not None
+            else tuple(range(self.dedup_size))
+        )
         self.layer_num = device_pool.layer_num
         self.device = device_pool.device
         self.chunk_tokens = envs.SGLANG_MLA_DEDUP_CHUNK_TOKENS.get()
@@ -73,25 +123,38 @@ class MLAHostDedupBroadcaster:
                 "SGLANG_MLA_DEDUP_CHUNK_TOKENS must be positive, "
                 f"got {self.chunk_tokens}."
             )
-        self.kv_staging = torch.empty(
-            self.layer_num * self.chunk_tokens * device_pool.kv_cache_dim,
-            dtype=device_pool.kv_buffer[0].dtype,
-            device=self.device,
+        self.kv_staging = (
+            None
+            if self.use_p2p_ce
+            else torch.empty(
+                self.layer_num * self.chunk_tokens * device_pool.kv_cache_dim,
+                dtype=device_pool.kv_buffer[0].dtype,
+                device=self.device,
+            )
         )
         self.idx_bufs = None
         self.idx_elem = None
         self.idx_staging = None
-        if isinstance(device_pool, DSATokenToKVPool):
+        if (
+            isinstance(device_pool, DSATokenToKVPool)
+            and device_pool.index_k_with_scale_buffer
+        ):
             self.idx_bufs = device_pool.index_k_with_scale_buffer
-            self.idx_elem = math.prod(self.idx_bufs[0].shape[1:]) or 1
-            self.idx_staging = torch.empty(
-                self.layer_num * self.chunk_tokens * self.idx_elem,
-                dtype=self.idx_bufs[0].dtype,
-                device=self.device,
+            sample_idx = next(
+                (buf for buf in self.idx_bufs if buf.shape[0] > 0),
+                self.idx_bufs[0],
             )
+            self.idx_elem = math.prod(sample_idx.shape[1:]) or 1
+            if not self.use_p2p_ce:
+                self.idx_staging = torch.empty(
+                    self.layer_num * self.chunk_tokens * self.idx_elem,
+                    dtype=sample_idx.dtype,
+                    device=self.device,
+                )
         logger.info(
-            "MLA host-dedup broadcast chunk configured: base_tokens=%d, "
+            "MLA host-dedup broadcast configured: transport=%s, base_tokens=%d, "
             "effective_layer_tokens=%d",
+            "p2p_ce" if self.use_p2p_ce else "nccl",
             self.chunk_tokens,
             self.layer_num * self.chunk_tokens,
         )
@@ -103,22 +166,67 @@ class MLAHostDedupBroadcaster:
         tp_group: torch.distributed.ProcessGroup,
         attn_tp_group: Optional[torch.distributed.ProcessGroup],
     ) -> MLAHostDedupBroadcaster:
-        """Build and initialize the NCCL group before host-pool allocation."""
+        """Build zero-SM P2P CE transport (when enabled & eligible) or NCCL group."""
         from sglang.srt.distributed.parallel_state import create_custom_parallel_group
 
         base_group = tp_group
         if is_dp_attention_enabled() and attn_tp_group is not None:
             base_group = attn_tp_group
-        group_ranks = torch.distributed.get_process_group_ranks(base_group)
+        group_ranks = list(torch.distributed.get_process_group_ranks(base_group))
+
+        if envs.SGLANG_MLA_DEDUP_P2P_CE.get():
+            dedup_size = len(group_ranks)
+            dedup_rank = torch.distributed.get_rank(base_group)
+            device = _infer_pool_device(device_pool)
+            p2p_ce: Optional[P2PCETransport] = None
+            if dedup_size > 1 and device.type == "cuda":
+                init_group = create_custom_parallel_group(
+                    group_ranks=group_ranks, backend="gloo"
+                )
+                try:
+                    p2p_ce = P2PCETransport.try_build(
+                        init_group=init_group,
+                        dedup_rank=dedup_rank,
+                        dedup_size=dedup_size,
+                        device=device,
+                    )
+                finally:
+                    try:
+                        torch.distributed.destroy_process_group(init_group)
+                    except Exception:
+                        pass
+            if p2p_ce is not None:
+                return cls(
+                    device_pool,
+                    group=None,
+                    src_global_rank=group_ranks[0],
+                    p2p_ce=p2p_ce,
+                    group_ranks=group_ranks,
+                )
+            msg = (
+                "MLA host-dedup P2P CE was requested (SGLANG_MLA_DEDUP_P2P_CE=1) "
+                "but initialization failed; falling back to NCCL broadcast."
+            )
+            if envs.SGLANG_MLA_DEDUP_P2P_CE_STRICT.get():
+                raise RuntimeError(msg)
+            logger.warning(msg)
+
         group = create_custom_parallel_group(
-            group_ranks=list(group_ranks), backend="nccl"
+            group_ranks=group_ranks, backend="nccl"
         )
-        broadcaster = cls(device_pool, group, src_global_rank=group_ranks[0])
+        broadcaster = cls(
+            device_pool,
+            group,
+            src_global_rank=group_ranks[0],
+            group_ranks=group_ranks,
+        )
         broadcaster._warmup_group()
         return broadcaster
 
     def _warmup_group(self) -> None:
         """Initialize the NCCL communicator before serving."""
+        if self.group is None or self.kv_staging is None:
+            return
         warmup = self.kv_staging[:1]
         if self.is_src:
             warmup.zero_()
@@ -131,8 +239,10 @@ class MLAHostDedupBroadcaster:
     ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Prepare reusable KV/indexer indices for one layerwise load."""
         indices = device_indices
-        if not indices.is_cuda:
+        if not indices.is_cuda and self.device.type == "cuda":
             indices = indices.to(self.device)
+        if indices.dtype != torch.int64:
+            indices = indices.to(torch.int64)
         if indices.is_cuda:
             indices.record_stream(load_stream)
 
@@ -151,23 +261,39 @@ class MLAHostDedupBroadcaster:
                 page_idx = indices
             if page_idx.is_cuda:
                 page_idx.record_stream(load_stream)
-        return indices, page_idx
+        # Cycle 1..255 so every prepared batch carries a non-zero immutable epoch
+        # bound to its returned tuple (immune to interleaved prepare_broadcast calls).
+        batch_epoch = (getattr(self, "_next_batch_epoch", 0) % 255) + 1
+        self._next_batch_epoch = batch_epoch
+        return _PreparedBroadcast(indices, page_idx, batch_epoch)
 
     def broadcast_loaded_layer(
         self,
         layer_id: int,
         prepared: tuple[torch.Tensor, Optional[torch.Tensor]],
+        *,
+        src_dedup_rank: int = 0,
+        idx_src_dedup_rank: Optional[int] = None,
     ) -> None:
         """Broadcast one loaded KV layer and its optional DSA indexer layer."""
         indices, page_idx = prepared
+        batch_epoch = getattr(prepared, "batch_epoch", 0)
         self._bcast_layer(
             self.device_pool.kv_buffer,
             self.kv_staging,
             indices,
             self.device_pool.kv_cache_dim,
             layer_id,
+            src_dedup_rank=src_dedup_rank,
+            pool_kind=POOL_KIND_TARGET_KV,
+            logical_layer_id=layer_id,
+            batch_epoch=batch_epoch,
         )
-        if self.idx_bufs is not None:
+        if (
+            self.idx_bufs is not None
+            and layer_id < len(self.idx_bufs)
+            and self.idx_bufs[layer_id].shape[0] > 0
+        ):
             assert page_idx is not None
             self._bcast_layer(
                 self.idx_bufs,
@@ -175,6 +301,14 @@ class MLAHostDedupBroadcaster:
                 page_idx,
                 self.idx_elem,
                 layer_id,
+                src_dedup_rank=(
+                    src_dedup_rank
+                    if idx_src_dedup_rank is None
+                    else idx_src_dedup_rank
+                ),
+                pool_kind=POOL_KIND_TARGET_IDX,
+                logical_layer_id=layer_id,
+                batch_epoch=batch_epoch,
             )
 
     def _bcast_layer(
@@ -184,28 +318,68 @@ class MLAHostDedupBroadcaster:
         target,
         elem,
         layer_id: int,
+        *,
+        src_dedup_rank: int = 0,
+        pool_kind: int = POOL_KIND_TARGET_KV,
+        logical_layer_id: Optional[int] = None,
+        batch_epoch: int = 0,
     ) -> None:
-        """Broadcast one layer in chunks using the shared staging buffer."""
+        """Broadcast one layer in chunks using P2P CE or NCCL fallback."""
+        p2p_ce = getattr(self, "p2p_ce", None)
+        if p2p_ce is not None:
+            p2p_ce.broadcast_layer(
+                buf_list[layer_id],
+                target,
+                elem,
+                src_dedup_rank=src_dedup_rank,
+                pool_kind=pool_kind,
+                logical_layer_id=(
+                    layer_id if logical_layer_id is None else logical_layer_id
+                ),
+                batch_epoch=batch_epoch,
+            )
+            return
+
         n = target.shape[0]
+        if n == 0:
+            return
         rows_per_chunk = staging.numel() // elem
         assert rows_per_chunk > 0
         layer_buf = buf_list[layer_id]
         row_shape = layer_buf.shape[1:]
+        if src_dedup_rank == 0 and getattr(self, "group_ranks", None) is None:
+            is_layer_src = self.is_src
+            src_global = self.src_global_rank
+        else:
+            is_layer_src = self.dedup_rank == src_dedup_rank
+            src_global = self.group_ranks[src_dedup_rank]
 
         for start in range(0, n, rows_per_chunk):
             cur = min(rows_per_chunk, n - start)
             idx = target[start : start + cur]
             chunk = staging[: cur * elem]
             chunk_rows = chunk.view(cur, *row_shape)
-            if self.is_src:
+            if is_layer_src:
                 torch.index_select(layer_buf, 0, idx, out=chunk_rows)
-            torch.distributed.broadcast(
-                chunk, src=self.src_global_rank, group=self.group
+            bcast_tensor = (
+                chunk.view(torch.uint8)
+                if chunk.dtype.is_floating_point and chunk.element_size() == 1
+                else chunk
             )
-            if not self.is_src:
+            torch.distributed.broadcast(
+                bcast_tensor, src=src_global, group=self.group
+            )
+            if not is_layer_src:
                 layer_buf.index_copy_(0, idx, chunk_rows)
 
     def destroy(self) -> None:
+        if getattr(self, "p2p_ce", None) is not None:
+            try:
+                self.p2p_ce.destroy()
+            except Exception:
+                pass
+            self.p2p_ce = None
+            self.use_p2p_ce = False
         if self.group is None:
             return
         try:
@@ -232,6 +406,10 @@ class MLAHostDedupContext:
     @property
     def is_dummy_rank(self) -> bool:
         return not self.is_src
+
+    @property
+    def uses_p2p_ce(self) -> bool:
+        return self.broadcaster.use_p2p_ce
 
     def destroy(self) -> None:
         self.broadcaster.destroy()
