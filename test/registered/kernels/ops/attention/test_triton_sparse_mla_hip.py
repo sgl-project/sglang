@@ -797,21 +797,3 @@ def test_glm53_kv_window_falls_back(monkeypatch):
     assert window(scaled=True) is None
     monkeypatch.setattr(tsm, "_KV_WINDOW_ON", False)
     assert window() is None
-
-
-@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 GLM-5.3 prefill only")
-def test_glm53_kv_window_check_rejects_uncovered_pages(monkeypatch):
-    first_page, span = 1_000_000, 4096
-    kv, q_nope, q_rope, idx = _glm53_window_case(1024, first_page, span)
-    monkeypatch.setattr(tsm, "_KV_WINDOW_CHECK", True)
-
-    def run(bounds):
-        return triton_sparse_mla_fwd(
-            q_nope, q_rope, kv, idx.unsqueeze(1), 512**-0.5, kv_page_bounds=bounds
-        )
-
-    lowest, highest = int(idx[idx >= 0].min()), int(idx.max())
-    run((lowest, highest))
-    for bounds in ((lowest + 1, highest), (lowest, highest - 1)):
-        with pytest.raises(RuntimeError, match="does not cover"):
-            run(bounds)

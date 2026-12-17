@@ -861,23 +861,6 @@ class _KVWindow:
 # top-k width 2051); the single-pass kernel takes over from the split-K plan there.
 GLM53_KV_WINDOW_MIN_ROWS = 1024
 _KV_WINDOW_ON = envs.SGLANG_ROCM_SPARSE_MLA_KV_WINDOW.get()
-_KV_WINDOW_CHECK = envs.SGLANG_ROCM_SPARSE_MLA_KV_WINDOW_CHECK.get()
-
-
-def _check_kv_window(idx: torch.Tensor, first_page: int, num_pages: int) -> None:
-    """Debug check (SGLANG_ROCM_SPARSE_MLA_KV_WINDOW_CHECK=1): scan the index list
-    for a page outside the caller's bounds, which the window would misread."""
-    last_page = first_page + num_pages - 1
-    highest = int(idx.max())
-    lowest = int(torch.where(idx < 0, highest, idx).min())
-    if highest >= 0 and (lowest < first_page or highest > last_page):
-        raise RuntimeError(
-            f"sparse MLA KV window [{first_page}, {last_page}] does not cover the "
-            f"index list's pages [{lowest}, {highest}]"
-        )
-    print_info_once(
-        "sparse MLA KV window: index lists are checked against the page bounds"
-    )
 
 
 def _glm53_kv_window(
@@ -986,11 +969,6 @@ def _triton_sparse_mla_fwd_single(
             q_nope, q_rope, kv, idx_flat, d_v, kv_scaled, kv_page_bounds
         )
     if window is not None:
-        print_info_once(
-            "sparse MLA prefill: reading the KV pool through a window below 2 GiB"
-        )
-        if _KV_WINDOW_CHECK:
-            _check_kv_window(idx_flat, window[1], window[0].shape[0])
         kv_arg = window[0]
         window_args = {"page_base": window[1], "KV_WINDOW": True}
     if H < 16:

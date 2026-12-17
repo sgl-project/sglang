@@ -1301,8 +1301,6 @@ class Envs:
     # gfx950 GLM-5.3 prefill sparse attention reads the KV pool through a window below
     # 2 GiB so Triton keeps its buffer-op lowering (kernels/ops/attention/dsa/triton_sparse_mla)
     SGLANG_ROCM_SPARSE_MLA_KV_WINDOW = EnvBool(True)
-    # Debug: verify every prefill index list against the window's page bounds (slow)
-    SGLANG_ROCM_SPARSE_MLA_KV_WINDOW_CHECK = EnvBool(False)
     # Fused Kimi-K3 KDA decode kernel: "gfx950" (SGLang HIP) or "aiter" (FlyDSL);
     # any other value keeps the unfused KDA decode.
     SGLANG_USE_HIP_K3_KDA_FUSED_BACKEND = EnvStr("gfx950")
