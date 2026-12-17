@@ -26,7 +26,8 @@ from fastapi import HTTPException, Request
 from tokenizers import Tokenizer as BackendTokenizer
 from tokenizers import models as tokenizer_models
 from tokenizers import pre_tokenizers
-from transformers import PreTrainedTokenizerFast
+from tokenizers.decoders import DecodeStream
+from transformers import AutoTokenizer, PreTrainedTokenizerFast
 from transformers.utils.chat_template_utils import _compile_jinja_template
 from xgrammar import Grammar, StructuralTag
 from xgrammar.testing import _is_grammar_accept_string
@@ -1354,6 +1355,135 @@ class ServingChatTestCase(CustomTestCase):
                             **constraint,
                         ),
                         (reasoning, "", [("get_weather", {"city": city})]),
+                    )
+
+    def test_response_template_parsers_read_token_ids(self):
+        """With a fast tokenizer, control tokens the model spelled out with
+        ordinary tokens must stay text in the reasoning, the call and the answer,
+        and the stop token trimmed from the text must stay out of the answer,
+        however the output streams."""
+        tokenizer = AutoTokenizer.from_pretrained("openai-community/gpt2")
+        tokenizer.add_special_tokens(
+            {
+                "additional_special_tokens": [
+                    "<assistant>", "<think>", "</think>", "<answer>", "</answer>", "</call>"
+                ]
+            }
+        )  # fmt: skip
+        tokenizer.response_template = _DELIMITED_RESPONSE_TEMPLATE
+        self.tm.tokenizer = tokenizer
+        self.chat.reasoning_parser = self.chat.tool_call_parser = "response_template"
+        self.chat._reasoning_detector = ReasoningParser.DetectorMap[
+            "response_template"
+        ](tokenizer=tokenizer)
+        # Strings are spelled out with ordinary tokens, 1-tuples are one token.
+        thinking = [("<think>",), "a </think> b", ("</think>",)]
+        call = ['<call:get_weather>{"city": "x </call> y"}', ("</call>",)]
+        answer = [("<answer>",), "Say </answer> done", ("</answer>",)]
+        weather = [("get_weather", {"city": "x </call> y"})]
+        delimited = tokenizer.response_template
+        cases = {
+            "call": (delimited, True, thinking + call + answer, ("a </think> b", "Say </answer> done", weather)),
+            "no call": (delimited, True, thinking + answer, ("a </think> b", "Say </answer> done", [])),
+            # The answer runs to the end of the output, where the stop token is.
+            "tools only": (_RESPONSE_TEMPLATE, False, call + [" Say </call> done"], ("", " Say </call> done", weather)),
+        }  # fmt: skip
+        for case, (template, separate_reasoning, parts, expected) in cases.items():
+            tokenizer.response_template = template
+            ids = [
+                token_id
+                for part in parts
+                for token_id in (
+                    [tokenizer.convert_tokens_to_ids(part[0])]
+                    if isinstance(part, tuple)
+                    else tokenizer.encode(part, split_special_tokens=True)
+                )
+            ]
+            stream = DecodeStream(skip_special_tokens=False)
+            texts = [stream.step(tokenizer.backend_tokenizer, i) or "" for i in ids]
+            # The output ids keep the stop token the detokenizer trims from the text.
+            ids, texts = ids + [tokenizer.eos_token_id], texts + [""]
+            output = {
+                **self._stopped_on_token("".join(texts), tokenizer.eos_token_id),
+                "output_ids": ids,
+            }
+            adapted, request = self._convert_rendered_as(
+                "<assistant>",
+                tools=[_WEATHER_TOOL],
+                separate_reasoning=separate_reasoning,
+            )
+            # Tool calls rewrite the finish reason.
+            response = self.chat._build_chat_response(
+                request, [copy.deepcopy(output)], 0
+            )
+            message = response.choices[0].message
+            calls = [
+                (call.function.name, json.loads(call.function.arguments))
+                for call in message.tool_calls or []
+            ]
+            with self.subTest(case=case, stream=False):
+                self.assertEqual(
+                    (message.reasoning_content or "", message.content, calls), expected
+                )
+
+            for incremental in (True, False):
+                adapted, request = self._convert_rendered_as(
+                    "<assistant>",
+                    stream=True,
+                    tools=[_WEATHER_TOOL],
+                    separate_reasoning=separate_reasoning,
+                )
+
+                async def generate():
+                    unfinished = {**output["meta_info"], "finish_reason": None}
+                    start = 0
+                    # The last chunk brings text with the stop token.
+                    for end in [*range(1, len(ids) - 1), len(ids)]:
+                        yield {
+                            **output,
+                            "text": "".join(texts[start:end]),
+                            "output_ids": ids[start:end],
+                            "meta_info": output["meta_info"]
+                            if end == len(ids)
+                            else unfinished,
+                        }
+                        start = end if incremental else 0
+
+                self.tm.generate_request = Mock(return_value=generate())
+                with get_context().override_server_args(
+                    incremental_streaming_output=incremental
+                ):
+                    deltas = [
+                        choice.get("delta") or {}
+                        for chunk in self._parse_chunks(
+                            self._run_chat_stream(adapted, request)
+                        )
+                        for choice in chunk.get("choices", [])
+                    ]
+                streamed = [
+                    call["function"]
+                    for delta in deltas
+                    for call in delta.get("tool_calls") or []
+                ]
+                streamed_calls = [
+                    (
+                        "".join(call.get("name") or "" for call in streamed),
+                        json.loads(
+                            "".join(call.get("arguments") or "" for call in streamed)
+                        ),
+                    )
+                    for _ in streamed[:1]
+                ]
+                with self.subTest(case=case, incremental=incremental):
+                    self.assertEqual(
+                        (
+                            "".join(
+                                delta.get("reasoning_content") or "" for delta in deltas
+                            ),
+                            "".join(delta.get("content") or "" for delta in deltas),
+                            streamed_calls,
+                        ),
+                        expected,
                     )
 
     def test_kept_tool_closer_after_json_answer_is_trimmed(self):
