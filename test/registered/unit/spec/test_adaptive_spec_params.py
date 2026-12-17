@@ -483,7 +483,9 @@ class TestAdaptiveSupportAndNgramArgs(CustomTestCase):
         self.assertIn("EAGLE/EAGLE3/NGRAM", self._run_unsupported_check(sa_dflash))
 
         sa_ngram = self._fake_server_args(speculative_algorithm="NGRAM")
-        self.assertIn("attention DP", self._run_unsupported_check(sa_ngram, attn_dp=True))
+        self.assertIn(
+            "attention DP", self._run_unsupported_check(sa_ngram, attn_dp=True)
+        )
 
         sa_tbo = self._fake_server_args(
             speculative_algorithm="NGRAM", enable_two_batch_overlap=True
@@ -517,7 +519,9 @@ class TestAdaptiveSupportAndNgramArgs(CustomTestCase):
                 speculative_eagle_topk=topk,
                 cuda_graph_config=full_prefill_cg,
             )
-            self.assertIn("prefill.backend='full'", self._run_unsupported_check(sa_full))
+            self.assertIn(
+                "prefill.backend='full'", self._run_unsupported_check(sa_full)
+            )
 
             for ok_cg in (breakable_prefill_cg, disabled_prefill_cg):
                 sa_ok = self._fake_server_args(
@@ -544,7 +548,9 @@ class TestAdaptiveSupportAndNgramArgs(CustomTestCase):
         with (
             patch.object(speculative_hook, "resolving_view", return_value=sa),
             patch.object(speculative_hook, "resolved_view", return_value=sa),
-            patch.object(speculative_hook, "declare_resolution", side_effect=_fake_declare),
+            patch.object(
+                speculative_hook, "declare_resolution", side_effect=_fake_declare
+            ),
             patch.object(speculative_hook, "attn_dp_enabled_of", return_value=False),
             patch.object(
                 speculative_hook,
@@ -626,7 +632,9 @@ class TestAdaptiveSupportAndNgramArgs(CustomTestCase):
         )
         self.assertEqual(sa_ok.speculative_num_draft_tokens, 4)
 
-        with self.assertRaisesRegex(ValueError, "speculative_ngram_external_sam_budget"):
+        with self.assertRaisesRegex(
+            ValueError, "speculative_ngram_external_sam_budget"
+        ):
             self._run_ngram_resolution(
                 self._fake_server_args(
                     speculative_ngram_external_corpus_path="/tmp/fake.jsonl",

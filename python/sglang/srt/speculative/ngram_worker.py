@@ -1,7 +1,7 @@
 import contextlib
-from dataclasses import dataclass
 import logging
 import time
+from dataclasses import dataclass
 from typing import List, Optional
 
 import numpy as np
@@ -293,9 +293,7 @@ class NGRAMWorker(BaseSpecWorker):
     @staticmethod
     def _select_target_graph_runner_cls(target_model_runner) -> Optional[type]:
         if not current_platform.is_out_of_tree():
-            getter = getattr(
-                target_model_runner, "_decode_cuda_graph_runner_cls", None
-            )
+            getter = getattr(target_model_runner, "_decode_cuda_graph_runner_cls", None)
             return getter() if getter is not None else DecodeCudaGraphRunner
         if not current_platform.capabilities.graph_capture:
             return None

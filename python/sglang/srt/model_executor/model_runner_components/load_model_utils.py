@@ -83,9 +83,7 @@ def reserve_rope_cache_for_long_sequences(model, model_config):
     # 2) Speculative decoding expansion
     spec = get_spec()
     max_draft = int(
-        max_speculative_num_draft_tokens()
-        or spec.speculative_num_draft_tokens
-        or 0
+        max_speculative_num_draft_tokens() or spec.speculative_num_draft_tokens or 0
     )
     steps = int(spec.speculative_num_steps or 0)
     if spec.speculative_adaptive and max_draft > 0:

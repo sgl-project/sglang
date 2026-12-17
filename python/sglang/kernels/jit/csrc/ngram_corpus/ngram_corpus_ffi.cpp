@@ -94,13 +94,7 @@ struct NgramCorpusObj : public tvm::ffi::Object {
           "], current value: " + std::to_string(draft_token_num));
     }
     batch_match_stateful_impl_(
-        state_ids_tv,
-        tokens_flat,
-        offsets,
-        total_lens_tv,
-        out_tokens,
-        out_mask,
-        static_cast<size_t>(draft_token_num));
+        state_ids_tv, tokens_flat, offsets, total_lens_tv, out_tokens, out_mask, static_cast<size_t>(draft_token_num));
   }
 
   void erase_match_state(const tvm::ffi::TensorView state_ids_tv) {

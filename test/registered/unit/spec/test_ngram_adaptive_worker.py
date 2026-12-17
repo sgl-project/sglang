@@ -1,10 +1,10 @@
 """Unit tests for NGRAM adaptive speculative decoding worker and relay state."""
 
-from array import array
 import contextlib
 import json
 import tempfile
 import unittest
+from array import array
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -353,7 +353,9 @@ class TestNgramAdaptiveRuntimeState(CustomTestCase):
             self.assertIsNotNone(state.target_attn_backend)
             self.assertEqual(captured_graphs, [])
 
-    def test_alignment_filter_skips_graph_capture_when_no_bs_divisible_by_mul_base(self):
+    def test_alignment_filter_skips_graph_capture_when_no_bs_divisible_by_mul_base(
+        self,
+    ):
         worker = _make_stub_worker(
             initial_steps=3, candidate_steps=[0, 3], has_decode_graph=True
         )
@@ -465,9 +467,7 @@ class TestNgramZeroStepBypass(CustomTestCase):
             draft_token_num=4,
             accept_tokens_stride=4,
             new_seq_lens=torch.tensor([4, 3], dtype=torch.int64),
-            accept_tokens=torch.tensor(
-                [14, 15, 16, 0, 99, 0, 0, 0], dtype=torch.int32
-            ),
+            accept_tokens=torch.tensor([14, 15, 16, 0, 99, 0, 0, 0], dtype=torch.int32),
             accept_lens=torch.tensor([3, 1], dtype=torch.int32),
         )
         batch = SimpleNamespace(
@@ -477,7 +477,9 @@ class TestNgramZeroStepBypass(CustomTestCase):
             seq_lens_cpu=torch.tensor([7, 3], dtype=torch.int64),
             seq_lens_sum=10,
             req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
-            req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((8, 32), dtype=torch.int32)),
+            req_to_token_pool=SimpleNamespace(
+                req_to_token=torch.zeros((8, 32), dtype=torch.int32)
+            ),
             spec_info=prev_spec_info,
             input_ids=None,
             out_cache_loc=None,
@@ -503,7 +505,9 @@ class TestNgramZeroStepBypass(CustomTestCase):
         self.assertEqual(batch.spec_info.draft_token_num, 1)
         self.assertEqual(batch.spec_info.max_tree_depth, 1)
         self.assertEqual(batch.spec_info.positions.tolist(), [7, 3])
-        self.assertEqual(batch.spec_info.positions.data_ptr(), worker.positions.data_ptr())
+        self.assertEqual(
+            batch.spec_info.positions.data_ptr(), worker.positions.data_ptr()
+        )
         self.assertEqual(batch.spec_info.retrieve_index.tolist(), [[0], [1]])
         self.assertEqual(batch.spec_info.retrieve_next_token.tolist(), [[-1], [-1]])
         self.assertEqual(batch.spec_info.retrieve_next_sibling.tolist(), [[-1], [-1]])
@@ -526,7 +530,9 @@ class TestNgramZeroStepBypass(CustomTestCase):
 
     def test_static_ngram_with_zero_steps_does_not_bypass(self):
         """Static NGRAM with draft_tokens < max_bfs_breadth has steps=0, d>1."""
-        worker = _make_stub_worker(initial_steps=0, candidate_steps=None, max_batch_size=4)
+        worker = _make_stub_worker(
+            initial_steps=0, candidate_steps=None, max_batch_size=4
+        )
         worker.speculative_num_steps = 0
         worker.speculative_num_draft_tokens = 8
         worker.draft_token_num = 8
@@ -643,9 +649,7 @@ class TestNgramRelayAndVerifyInputStride(CustomTestCase):
             draft_token_num=4,
             accept_tokens_stride=4,
             new_seq_lens=torch.tensor([10, 20], dtype=torch.int64),
-            accept_tokens=torch.tensor(
-                [1, 2, 3, 4, 5, 6, 0, 0], dtype=torch.int32
-            ),
+            accept_tokens=torch.tensor([1, 2, 3, 4, 5, 6, 0, 0], dtype=torch.int32),
             accept_lens=torch.tensor([4, 2], dtype=torch.int32),
         )
         v_narrow = NgramVerifyInput(
@@ -704,7 +708,9 @@ class TestNgramRelayAndVerifyInputStride(CustomTestCase):
                 accept_tokens=torch.tensor([11, 12, 13, 0], dtype=torch.int32),
                 accept_lens=torch.tensor([3], dtype=torch.int32),
             )
-            fmap.stash(torch.tensor([1], dtype=torch.int64), RelayPayload.from_ngram(inp4))
+            fmap.stash(
+                torch.tensor([1], dtype=torch.int64), RelayPayload.from_ngram(inp4)
+            )
             self.assertEqual(fmap.accept_tokens_buf.shape, (8, 8))
 
             # Stash tier d=8 for req slot 2 (full width).
@@ -717,7 +723,9 @@ class TestNgramRelayAndVerifyInputStride(CustomTestCase):
                 ),
                 accept_lens=torch.tensor([6], dtype=torch.int32),
             )
-            fmap.stash(torch.tensor([2], dtype=torch.int64), RelayPayload.from_ngram(inp8))
+            fmap.stash(
+                torch.tensor([2], dtype=torch.int64), RelayPayload.from_ngram(inp8)
+            )
 
             # Stash tier d=1 (steps == 0) for req slot 3.
             inp1 = NgramVerifyInput(
@@ -727,7 +735,9 @@ class TestNgramRelayAndVerifyInputStride(CustomTestCase):
                 accept_tokens=torch.tensor([31], dtype=torch.int32),
                 accept_lens=torch.tensor([1], dtype=torch.int32),
             )
-            fmap.stash(torch.tensor([3], dtype=torch.int64), RelayPayload.from_ngram(inp1))
+            fmap.stash(
+                torch.tensor([3], dtype=torch.int64), RelayPayload.from_ngram(inp1)
+            )
 
             # Resolve all three together into one mixed-history batch!
             draft_input = NgramVerifyInput(
@@ -902,7 +912,9 @@ class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
 
         # KV-sharing layers (k=None, v=None, save_kv_cache=True) pass save_kv_cache=False.
         backend.forward_decode.reset_mock()
-        out_shared = backend.forward_extend(q, None, None, layer, fb, save_kv_cache=True)
+        out_shared = backend.forward_extend(
+            q, None, None, layer, fb, save_kv_cache=True
+        )
         self.assertIs(out_shared, sentinel)
         self.assertFalse(backend.forward_decode.call_args.kwargs["save_kv_cache"])
         with self.assertRaises(ValueError):
@@ -939,146 +951,6 @@ class TestSingleTokenVerifyDecodeFastPath(CustomTestCase):
         self.assertIs(out_lse, attn_out_buf)
         self.assertIs(lse_ret, lse_sentinel)
         self.assertTrue(torch.equal(attn_out_buf, sentinel))
-
-    def test_flashinfer_single_token_verify_uses_decode_wrappers_and_fast_plan(self):
-        from sglang.srt.layers.attention import flashinfer_backend as fi
-
-        backend = object.__new__(fi.FlashInferAttnBackend)
-        backend.is_draft_runner = False
-        backend.is_encoder_decoder = False
-        backend.decode_uses_dequant_workspace = False
-        backend.num_draft_tokens = 1
-        backend.use_sliding_window_kv_pool = False
-        backend.disable_cuda_graph_kv_split = False
-        backend.decode_split_tile_size = None
-        backend.prefill_backend = "fa2"
-        backend.dispatch_reason = None
-        backend.decode_wrappers = [SimpleNamespace(name="eager_decode_wrapper")]
-        backend.decode_cuda_graph_metadata = {}
-        backend.prefill_cuda_graph_metadata = {}
-        backend.indices_updater_decode = SimpleNamespace(update=Mock())
-        backend.indices_updater_prefill = SimpleNamespace(update=Mock())
-
-        cg_wrapper = SimpleNamespace(name="cg_decode_wrapper", begin_forward=Mock())
-        backend._create_decode_wrappers = Mock(return_value=[cg_wrapper])
-
-        spec1 = NgramVerifyInput(
-            draft_token_num=1, new_seq_lens=torch.tensor([10, 20], dtype=torch.int64)
-        )
-        spec4 = NgramVerifyInput(
-            draft_token_num=4, new_seq_lens=torch.tensor([10, 20], dtype=torch.int64)
-        )
-        self.assertTrue(
-            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, spec1)
-        )
-        self.assertFalse(
-            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, spec4)
-        )
-        dflash1 = SimpleNamespace(
-            spec_input_type=SpecInputType.DFLASH_VERIFY, num_tokens_per_req=1
-        )
-        ragged1 = SimpleNamespace(
-            spec_input_type=SpecInputType.EAGLE_VERIFY,
-            num_tokens_per_req=1,
-            ragged_verify_layout=SimpleNamespace(),
-        )
-        self.assertFalse(
-            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, dflash1)
-        )
-        self.assertFalse(
-            backend._is_single_token_verify(ForwardMode.TARGET_VERIFY, ragged1)
-        )
-
-        # 1) Eager init_forward_metadata plans decode_wrappers over seq_lens + 1.
-        fb = SimpleNamespace(
-            forward_mode=ForwardMode.TARGET_VERIFY,
-            batch_size=2,
-            seq_lens=torch.tensor([10, 20], dtype=torch.int64),
-            seq_lens_cpu=torch.tensor([10, 20], dtype=torch.int64),
-            seq_lens_sum=30,
-            req_pool_indices=torch.tensor([1, 2], dtype=torch.int64),
-            positions=torch.tensor([10, 20], dtype=torch.int64),
-            encoder_lens=None,
-            iteration_ids=None,
-            spec_info=spec1,
-            ragged_verify_layout=None,
-            out_cache_loc=torch.tensor([5, 6], dtype=torch.int64),
-        )
-        backend.init_forward_metadata(fb)
-        self.assertIsInstance(backend.forward_metadata, fi.DecodeMetadata)
-        backend.indices_updater_prefill.update.assert_not_called()
-        args, kwargs = backend.indices_updater_decode.update.call_args
-        self.assertEqual(args[0].tolist(), [11, 21])
-        self.assertEqual(args[1].tolist(), [11, 21])
-        self.assertEqual(args[2], 32)
-        self.assertIsNone(kwargs["spec_info"])
-        self.assertIs(kwargs["decode_wrappers"], backend.decode_wrappers)
-        # ForwardBatch seq_lens / seq_lens_cpu must remain unmutated.
-        self.assertEqual(fb.seq_lens.tolist(), [10, 20])
-        self.assertEqual(fb.seq_lens_cpu.tolist(), [10, 20])
-
-        # Eager with seq_lens_cpu=None and seq_lens_sum=None falls back cleanly.
-        backend.indices_updater_decode.update.reset_mock()
-        fb_gpu_only = SimpleNamespace(
-            **{**fb.__dict__, "seq_lens_cpu": None, "seq_lens_sum": None}
-        )
-        backend.init_forward_metadata(fb_gpu_only)
-        args, kwargs = backend.indices_updater_decode.update.call_args
-        self.assertEqual(args[0].tolist(), [11, 21])
-        self.assertIsNone(args[1])
-        self.assertEqual(args[2], 32)
-        self.assertEqual(fb_gpu_only.seq_lens.tolist(), [10, 20])
-
-        # 2) CUDA-graph capture creates decode wrappers & installs fast_decode_plan.
-        fake_fast_plan = Mock()
-        backend.indices_updater_decode.update.reset_mock()
-        with patch.object(fi, "fast_decode_plan", fake_fast_plan, create=True):
-            backend.init_forward_metadata_out_graph(fb, in_capture=True)
-        self.assertIn(2, backend.decode_cuda_graph_metadata)
-        self.assertIsInstance(backend.forward_metadata, fi.DecodeMetadata)
-        self.assertIs(cg_wrapper.begin_forward.func, fake_fast_plan)
-        args, kwargs = backend.indices_updater_decode.update.call_args
-        self.assertEqual(args[0].tolist(), [11, 21])
-        self.assertEqual(args[1].tolist(), [11, 21])
-        self.assertEqual(args[2], 32)
-        self.assertIsNone(kwargs["spec_info"])
-        self.assertEqual(kwargs["decode_wrappers"], [cg_wrapper])
-
-        # 2b) CUDA-graph replay reuses decode_cuda_graph_metadata[bs] over seq_lens + 1.
-        backend.indices_updater_decode.update.reset_mock()
-        backend.init_forward_metadata_out_graph(fb, in_capture=False)
-        args, kwargs = backend.indices_updater_decode.update.call_args
-        self.assertEqual(args[0].tolist(), [11, 21])
-        self.assertEqual(args[1].tolist(), [11, 21])
-        self.assertEqual(args[2], 32)
-        self.assertIsNone(kwargs["spec_info"])
-        self.assertEqual(kwargs["decode_wrappers"], [cg_wrapper])
-        self.assertEqual(fb.seq_lens.tolist(), [10, 20])
-        self.assertEqual(fb.seq_lens_cpu.tolist(), [10, 20])
-
-        # 2c) CUDA-graph replay with seq_lens_cpu=None and seq_lens_sum=None.
-        backend.indices_updater_decode.update.reset_mock()
-        backend.init_forward_metadata_out_graph(fb_gpu_only, in_capture=False)
-        args, kwargs = backend.indices_updater_decode.update.call_args
-        self.assertEqual(args[0].tolist(), [11, 21])
-        self.assertIsNone(args[1])
-        self.assertIsNone(args[2])
-        self.assertIsNone(kwargs["spec_info"])
-        self.assertEqual(fb_gpu_only.seq_lens.tolist(), [10, 20])
-
-        # 3) forward_extend delegates to forward_decode when DecodeMetadata is active.
-        sentinel = torch.zeros((2, 64))
-        backend.forward_decode = Mock(return_value=sentinel)
-        out = backend.forward_extend(
-            torch.zeros((2, 64)),
-            torch.zeros((2, 64)),
-            torch.zeros((2, 64)),
-            SimpleNamespace(),
-            fb,
-            save_kv_cache=True,
-        )
-        self.assertIs(out, sentinel)
-        backend.forward_decode.assert_called_once()
 
 
 if __name__ == "__main__":

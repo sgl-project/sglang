@@ -52,13 +52,13 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.eagle_utils import draft_step_writes
+from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_buffer_width,
     draft_kv_indices_used_len,
     fill_draft_window_rail,
     resolve_draft_decode_window,
 )
-from sglang.srt.speculative.spec_info import SpecInputType
 from sglang.srt.utils import (
     get_device_core_count,
     is_cuda,
@@ -449,8 +449,7 @@ class TritonAttnBackend(AttentionBackend):
 
         self.is_encoder_decoder = model_runner.model_config.is_encoder_decoder
         assert not (
-            model_runner.sliding_window_size is not None
-            and self.is_encoder_decoder
+            model_runner.sliding_window_size is not None and self.is_encoder_decoder
         ), "Sliding window and cross attention are not supported together"
 
         # TODO(Jianan Ji): verify behavior when kv_indptr_buf is provided and sliding window is enabled
@@ -1212,11 +1211,7 @@ class TritonAttnBackend(AttentionBackend):
                 if is_single_verify
                 else forward_batch.seq_lens
             )
-            if (
-                is_single_verify
-                or spec_info is None
-                or spec_info.kv_indptr is None
-            ):
+            if is_single_verify or spec_info is None or spec_info.kv_indptr is None:
                 # kv_indptr is None for draft-extend's idle batch; build from seq_lens.
                 if self.dcp_size > 1:
                     # DCP: per-rank sharded KV indices, else each rank reads the
