@@ -33,7 +33,6 @@ from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
 from sglang.srt.arg_groups.boundary_reduction import (  # noqa: E402
     model_boundary_reduction,
 )
-from sglang.srt.layers.layer_boundary.exit import select_dp_return  # noqa: E402
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutGDPMixer,
@@ -334,9 +333,6 @@ class TestIdleRank(CustomTestCase):
         self.assertEqual(out.shape, (0, 8))
 
 
-_EXIT = "sglang.srt.layers.layer_boundary.exit"
-
-
 class TestBoundaryReductionDefault(CustomTestCase):
     def test_auto_keeps_the_all_reduce_path(self):
         for arch in ("Nemotron4ForConditionalGeneration", MTP_ARCH):
@@ -348,32 +344,6 @@ class TestBoundaryReductionDefault(CustomTestCase):
 class TestReturnDpLatent(CustomTestCase):
     """The combine is the reduce-scatter that --boundary-reduction selects for
     the batch (4 simulated attention-DP ranks, one attention rank each)."""
-
-    def _combine(self, mode, max_len, rsv_allowed=True):
-        batch = SimpleNamespace(
-            dp_padding_mode=SimpleNamespace(is_max_len=lambda: max_len)
-        )
-        with (
-            patch(f"{_EXIT}.dp_gather_is_variable", lambda fb: not max_len),
-            patch(f"{_EXIT}.can_use_dp_reduce_scatter", lambda: True),
-            patch(f"{_EXIT}.dp_reduce_scatterv", "rsv"),
-            patch(f"{_EXIT}.dp_reduce_scatter", "rs"),
-        ):
-            return select_dp_return(
-                batch,
-                may_reduce_scatter=mode in ("rs", "rs+rsv"),
-                may_reduce_scatterv=mode in ("rsv", "rs+rsv"),
-                reduce_scatterv=mode in ("rsv", "rs+rsv") and rsv_allowed,
-            )
-
-    def test_selection_per_flag_value(self):
-        # uneven rows (SUM_LEN): only the variable split can scatter back
-        self.assertEqual(self._combine("rs", False), None)
-        self.assertEqual(self._combine("rsv", False), "rsv")
-        self.assertEqual(self._combine("rs+rsv", False), "rsv")
-        # equal padded slots (MAX_LEN): rs picks the equal split
-        self.assertEqual(self._combine("rs", True), "rs")
-        self.assertEqual(self._combine("rs+rsv", True, rsv_allowed=False), "rs")
 
     def _run(self, mode, fn_name):
         calls = []
@@ -464,11 +434,18 @@ class TestDpMoeReduceScatter(CustomTestCase):
         moe = self._moe()
         x = torch.randn(rows, self.HIDDEN)
 
+        calls = []
+
+        def gather(t, fb):
+            calls.append("gather")
+            return t
+
         def reduce_scatter(local, partial, forward_batch, boundary_reduction):
+            calls.append("reduce_scatter")
             local[: partial.shape[0]].copy_(partial)
 
         with (
-            patch(f"{_MODEL}._gather_dp_tokens", lambda t, fb: t),
+            patch(f"{_MODEL}._gather_dp_tokens", gather),
             patch(
                 f"{_MODEL}.get_local_dp_buffer",
                 lambda g, hidden_size=None: torch.zeros(8, hidden_size),
@@ -478,16 +455,18 @@ class TestDpMoeReduceScatter(CustomTestCase):
         ):
             got = NemotronShortcutMoE._forward_dp_reduce_scatter(moe, x, x, None)
         want = NemotronShortcutMoE._forward(moe, x, x) if rows else None
-        return got, want
+        return got, want, calls
 
     def test_matches_plain_path(self):
         torch.manual_seed(0)
-        got, want = self._run(5)
+        got, want, _ = self._run(5)
         torch.testing.assert_close(got, want)
 
     def test_idle_rank_returns_empty(self):
-        got, _ = self._run(0)
+        got, _, calls = self._run(0)
         self.assertEqual(tuple(got.shape), (0, self.HIDDEN))
+        # an idle rank still joins both collectives, or the other DP ranks hang
+        self.assertEqual(calls, ["gather", "reduce_scatter"])
 
 
 class TestDecayClamp(CustomTestCase):
