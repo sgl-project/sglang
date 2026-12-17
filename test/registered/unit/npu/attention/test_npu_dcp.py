@@ -548,15 +548,22 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
                 self.assertEqual(state_item_lens, [64, 64, 32, 32])
                 self.assertTrue(set(ptrs).isdisjoint(state_ptrs))
 
-    def test_dsa_projects_each_head_before_dcp_merge(self):
-        out = torch.arange(512 * 2 * 4, dtype=torch.float32).view(512, 2, 4)
-        weights = torch.arange(16.0).view(2, 4, 2)
-        module = SimpleNamespace(
-            num_local_heads=1,
-            kv_lora_rank=4,
-            _dcp_v_weights=weights,
-            attn_mqa_for_dcp_decode=lambda q, *a, **kw: (q, q[..., 0]),
+    def test_dsa_gathers_v_weights_once_before_dcp_merge(self):
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+            DeepseekMLAForwardMixin,
         )
+
+        out = torch.arange(512 * 2 * 4, dtype=torch.bfloat16).view(512, 2, 4)
+        weights = torch.arange(16, dtype=torch.bfloat16).view(2, 4, 2)
+        group = _FakeGroup(2)
+        group.all_gather = MagicMock(return_value=weights)
+        module = DeepseekMLAForwardMixin()
+        module.dcp_v_preproject = True
+        module.num_local_heads = 1
+        module.kv_lora_rank = 4
+        module.v_head_dim = 2
+        module.w_vc = weights[:1]
+        module.attn_mqa_for_dcp_decode = lambda q, *a, **kw: (q, q[..., 0])
         backend = SimpleNamespace(
             use_dsa=True, dcp_size=2, uses_dcp_partial_attention=lambda _: True
         )
@@ -567,20 +574,25 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
         with (
             patch.dict("sys.modules", {"sgl_kernel_npu.operators.matmul": matmul}),
             patch.object(_dcp, "cp_lse_ag_out_rs_mla_npu", lambda x, *_: x[:, 1:]),
-            rc.get_parallel().override(dcp_group=_FakeGroup(2)),
+            patch.object(_dcp, "is_device_stream_capturing") as capturing,
+            rc.get_parallel().override(dcp_group=group),
         ):
-            for mode, rows, expected in (
-                (ForwardMode.DECODE, 511, out),
-                (ForwardMode.DECODE, 512, projected),
-                (ForwardMode.TARGET_VERIFY, 512, projected),
-                (ForwardMode.EXTEND, 512, out),
+            for mode, rows, capture, expected in (
+                (ForwardMode.DECODE, 511, False, out),
+                (ForwardMode.EXTEND, 512, False, out),
+                (ForwardMode.DECODE, 512, True, out),
+                (ForwardMode.DECODE, 512, False, projected),
+                (ForwardMode.TARGET_VERIFY, 512, True, projected),
+                (ForwardMode.DECODE, 512, False, projected),
             ):
+                capturing.return_value = capture
                 batch = SimpleNamespace(forward_mode=mode)
                 q = out[:rows]
                 result = _dcp.forward_mla_attention_npu(
                     module, backend, batch, q, q, q, q
                 )
                 torch.testing.assert_close(result, expected[:rows, 1:])
+        group.all_gather.assert_called_once_with(module.w_vc, dim=0)
 
     def test_lse_merge_world_size_one_is_identity(self):
         group = _FakeGroup(world_size=1)
