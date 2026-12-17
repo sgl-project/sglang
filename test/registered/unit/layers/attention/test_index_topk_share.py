@@ -69,9 +69,13 @@ class _AdoptingBackend(AttentionBackend):
 
 
 class _MultiStepWrapper:
-    """A draft multi-step backend: not an AttentionBackend, so it has no resolve()."""
+    """A draft multi-step backend: not an AttentionBackend, so it has no resolve().
 
-    attn_backends = ()
+    It serves no forward itself; the per-step backends it holds do.
+    """
+
+    def __init__(self, step_backends):
+        self.attn_backends = step_backends
 
 
 def test_mtp_carry_adopts_on_the_backend_serving_the_forward():
@@ -90,16 +94,30 @@ def test_mtp_carry_adopts_on_the_backend_serving_the_forward():
 def test_mtp_carry_skips_a_backend_that_serves_no_forward():
     # The outer MTP context carries the multi-step wrapper; the per-step contexts
     # inside it carry the backend that adopts.
+    step_backend = _AdoptingBackend()
     batch = _batch(reuse=True, carried="carried-topk")
 
     with (
         patch.object(index_topk_share, "has_forward_context", return_value=True),
         patch.object(
-            index_topk_share, "get_attn_backend", return_value=_MultiStepWrapper()
+            index_topk_share,
+            "get_attn_backend",
+            return_value=_MultiStepWrapper([step_backend]),
         ),
     ):
+        IndexTopKShareState.from_mtp_carry(batch)
+
+    assert step_backend.adopted is None
+
+
+def test_mtp_carry_outside_a_forward_context_reads_no_backend():
+    batch = _batch(reuse=True, carried="carried-topk")
+    backend = Mock(side_effect=AssertionError("read the backend without a context"))
+
+    with patch.object(index_topk_share, "get_attn_backend", backend):
         state = IndexTopKShareState.from_mtp_carry(batch)
 
+    backend.assert_not_called()
     assert state.topk_indices == "carried-topk"
 
 

@@ -1661,8 +1661,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             dcp_size == 1
             or forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
-            or forward_batch.forward_mode.is_draft_extend_v2()
-        ), "DSA DCP runs the paged top-k in decode, target verify and draft extend only"
+            # dcp_local_topk writes its per-row counts there, so a draft extend
+            # reaches it only where the backend asked for local rows.
+            or metadata.attn_metadata.dcp_topk_length is not None
+        ), "DSA DCP runs the paged top-k over this rank's local rows only"
         use_cute_dsl = (
             self.paged_mqa_logits_backend.is_cutedsl()
             and not forward_batch.forward_mode.is_draft_extend_v2()

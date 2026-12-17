@@ -586,15 +586,6 @@ _DSA_IMPL_T: TypeAlias = Literal[
 ]
 
 
-def _returns_dcp_partials(impl: Optional[str]) -> bool:
-    """Whether this impl's sparse-MLA extend returns (o, natural-log lse) partials
-    for the cross-rank DCP merge rather than a finished output."""
-    if impl == "flashmla_kv":
-        return True
-    # forward_triton_dcp_partial, which only the gfx950 kernels have.
-    return impl == "triton" and _IS_GFX95
-
-
 def uses_raw_fp8_dsa_kv_layout(backend: Optional[str]) -> bool:
     # The raw FP8 MLA cache layout: 576 B/token, no fp8_ds_mla tile scales.
     return backend in ("trtllm", "prims_ts")
@@ -1013,13 +1004,10 @@ class DeepseekSparseAttnBackend(
         )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
-        # A draft extend takes the decode impl. Reading this rank's index-K shard
-        # there only works on an impl that returns (o, lse) partials for the merge;
-        # on the rest the draft extend keeps the all-gathered KV.
+        # Reading this rank's index-K shard in a draft extend; the model side asks
+        # the same predicate before it unpacks the partials we would return.
         self.dsa_local_draft_extend = (
-            self.dsa_shards_index_k
-            and dsa_shards_index_k_local_draft_extend()
-            and _returns_dcp_partials(self.dsa_decode_impl)
+            self.dsa_shards_index_k and dsa_shards_index_k_local_draft_extend()
         )
         if (
             not _is_hip
