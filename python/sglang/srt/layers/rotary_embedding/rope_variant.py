@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.fused_op import BaseFusedOp
 from sglang.srt.layers.rotary_embedding.base import (
     RotaryEmbedding,
 )
@@ -46,7 +47,7 @@ if _use_aiter_rope_gfx1250:
     import aiter
 
 
-class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
+class Phi3LongRoPEScaledRotaryEmbedding(BaseFusedOp):
     """Phi3 family of models scaled rotary embedding."""
 
     def __init__(
@@ -143,26 +144,42 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
     def can_fuse_kv_store(self, head_dim: int) -> bool:
         return False
 
-    def forward(
+    def forward_cpu(
         self,
         positions: torch.Tensor,
         query: torch.Tensor,
         key: torch.Tensor,
         offsets: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        k = self.original_max_position_embeddings
-        if _is_cpu_amx_available and query.dtype == self.long_short_cos_sin_cache.dtype:
-            # The whole batch switches to the long cache once any position exceeds k.
-            idx = positions + (positions > k).any().long() * k
-            if offsets is not None:
-                idx = idx + offsets
-            return rotary_embedding_cpu(
-                idx, query, key, self.head_size, self.long_short_cos_sin_cache, True
-            )
+        # rotary_embedding_cpu only dispatches reduced floating types and needs
+        # query and the cache to share a dtype.
+        if not (
+            _is_cpu_amx_available
+            and query.dtype in (torch.bfloat16, torch.float16)
+            and query.dtype == self.long_short_cos_sin_cache.dtype
+        ):
+            return self.forward_native(positions, query, key, offsets)
 
+        k = self.original_max_position_embeddings
+        # The whole batch switches to the long cache once any position exceeds k.
+        idx = positions + (positions > k).any().long() * k
+        if offsets is not None:
+            idx = idx + offsets
+        return rotary_embedding_cpu(
+            idx, query, key, self.head_size, self.long_short_cos_sin_cache, True
+        )
+
+    def forward_native(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        offsets: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         query = query.unflatten(1, (-1, self.head_size))
         key = key.unflatten(1, (-1, self.head_size))
 
+        k = self.original_max_position_embeddings
         long_prompt_offset = (
             torch.any(positions > k).float() * torch.full_like(positions, k)
         ).long()
