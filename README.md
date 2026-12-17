@@ -27,6 +27,39 @@ SGLang is an open-source inference framework for large language, vision-language
 >
 > Go deep on inference, training, and AI hardware through technical talks, live demos, and hands-on workshops. Bring your deployment challenges and meet the engineers and researchers building the stack.
 
+## DeepSeek-V4.1-Flash H20 Optimization (`theta-dsv41-h20-opt`)
+
+This branch adds SM90 optimizations for `DeepSeek-V4.1-Flash-1214` on `NVIDIA H20-96GB`, gated behind `SGLANG_OPT_DSV41_SM90=1` (off by default, plus one unconditional bug-fix commit) on top of `lmsysorg/sglang:nightly-dev-20261210-3079fec2`.
+
+### Setup (Overlay onto Official Image)
+
+Start the base container on each node (for multi-node PD, also add `--network=host` and mount `/dev/infiniband`; keep `--shm-size 128g` for the Encoder embedding cache and IPC):
+
+```bash
+docker run -it --gpus all --shm-size 128g --ulimit memlock=-1 \
+  -v /path/to/DeepSeek-V4.1-Flash-1214:/path/to/DeepSeek-V4.1-Flash-1214 \
+  lmsysorg/sglang:nightly-dev-20261210-3079fec2 bash
+```
+
+Inside the container, overlay `python/sglang/` into the installed package directory to preserve the image's prebuilt Rust `.so` extensions (do **not** replace it with `PYTHONPATH`):
+
+```bash
+git clone --depth 1 -b theta-dsv41-h20-opt https://github.com/antgroup/sglang.git /tmp/sglang-theta
+cp -a /tmp/sglang-theta/python/sglang/. /sgl-workspace/sglang/python/sglang/
+find /sgl-workspace/sglang/python/sglang -name '__pycache__' -type d -exec rm -rf {} +
+```
+
+On hosts running NVIDIA R550 drivers (the base image ships CUDA 13.0), load the forward-compatibility library before launching:
+
+```bash
+export LD_LIBRARY_PATH=/usr/local/cuda/compat:${LD_LIBRARY_PATH:-}
+export SGLANG_OPT_DSV41_SM90=1
+```
+
+Optional controls: `SGLANG_OPT_DSV41_SM90_DISABLE=<name>` disables a subsystem by name; `SGLANG_OPT_DSV41_SM90_LOSSY=""` disables the 3 non-bitwise-identical optimizations enabled by default on PD Decode (`fp8_lm_head_target`, `dp_local_router`, `dp_swapab_split`).
+
+Full 153-point public H20 reference table (43 external sources, through 2026-12-16): [public_records_20261216.md](benchmark/deepseek_v4_1_h20/public_records_20261216.md).
+
 ## Get Started
 
 Pull the Docker image, which includes SGLang and its dependencies:
