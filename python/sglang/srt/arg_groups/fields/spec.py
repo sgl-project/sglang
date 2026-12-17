@@ -141,7 +141,7 @@ class Spec(msgspec.Struct):
         Optional[str],
         "Where --speculative-token-map-record writes the token map list "
         "(default: speculative_token_map.pt in the working directory); the counts "
-        "go to <path>.counts.pt.",
+        "go beside it, with a trailing .pt replaced by .counts.pt.",
     ] = None
     speculative_token_map_size: A[
         int,

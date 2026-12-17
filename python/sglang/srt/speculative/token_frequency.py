@@ -5,7 +5,8 @@ The profiling run adds ``--speculative-token-map-record`` (and optionally
 existing request dumps, and at graceful shutdown it counts the dumped requests'
 generated token ids and writes a token map list in the existing
 ``--speculative-token-map`` format (every special token, then the most frequent
-ids), plus the raw counts beside it (``<path>.counts.pt``). Whether and when a
+ids), plus the raw counts beside it (``<path>`` with a trailing ``.pt``
+replaced by ``.counts.pt``). Whether and when a
 later, independent server uses that list is up to the user; serving code is
 unchanged. Nothing runs per request beyond the existing request-dump path.
 
