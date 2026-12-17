@@ -12,7 +12,12 @@ import torch
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
-from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
+from sglang.srt.model_loader.loader import (
+    DefaultModelLoader,
+    LayeredModelLoader,
+    ModelOptModelLoader,
+    PreshardedModelLoader,
+)
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -769,6 +774,36 @@ class TestOverrideLoadFormatExtraConfigFiltering(CustomTestCase):
             )
         self.assertEqual(draft_cfg.model_loader_extra_config, {"num_threads": 2})
         DefaultModelLoader(draft_cfg)
+
+    def test_draft_presharded_and_layered_keep_max_inflight_bytes_from_auto_target(
+        self,
+    ):
+        from sglang.srt.model_executor.model_runner_components import (
+            load_model_utils,
+        )
+
+        fake_model = SimpleNamespace(
+            load_format="auto",
+            download_dir=None,
+            model_loader_extra_config={"max_inflight_bytes": 1024, "num_threads": 2},
+            remote_instance_weight_loader_backend=None,
+            modelopt_quant=None,
+            modelopt_checkpoint_restore_path=None,
+            modelopt_checkpoint_save_path=None,
+            modelopt_export_path=None,
+            quantize_and_serve=False,
+        )
+        with patch.object(load_model_utils, "get_model", return_value=fake_model):
+            presharded_cfg = load_model_utils.build_model_selection_load_config(
+                "presharded"
+            )
+            layered_cfg = load_model_utils.build_model_selection_load_config("layered")
+
+        expected = {"max_inflight_bytes": 1024, "num_threads": 2}
+        self.assertEqual(presharded_cfg.model_loader_extra_config, expected)
+        self.assertEqual(layered_cfg.model_loader_extra_config, expected)
+        PreshardedModelLoader(presharded_cfg)
+        LayeredModelLoader(layered_cfg)
 
     def test_unknown_keys_still_rejected_on_draft_and_target(self):
         from sglang.srt.model_executor.model_runner_components import (
