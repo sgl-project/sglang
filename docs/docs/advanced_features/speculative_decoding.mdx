@@ -1002,7 +1002,14 @@ python -m sglang.launch_server \
 
 Send a [structured output request](/docs/advanced_features/structured_outputs) with `temperature=0`.
 GaaD requires a greedy batch and an XGrammar build with `find_jump_forward_tokens()`, such as 0.2.9.
-If no row has a draft, the batch runs a regular decode step. In a batch with drafts, rows without a draft advance by one token.
+If no request has a draft, the batch runs a regular decode step. In a verification
+step, requests without drafts advance by one token.
+
+On single-GPU Triton deployments with a compatible decode CUDA graph, a batch
+that mixes constrained requests with ordinary text uses one-token decoding
+for all requests. Drafting resumes after the text requests leave and any
+pending grammar updates finish. To process new prompts alongside running
+requests, pass `--enable-mixed-chunk` with overlap scheduling enabled.
 
 `--speculative-num-draft-tokens` sets the verification width (2–64, default 8).
 One slot holds the last committed token, leaving up to seven proposals at the default width.

@@ -37,6 +37,23 @@ class TestGaaDArgs(CustomTestCase):
         self.assertEqual(resolution_result(args, "speculative_num_steps"), 7)
         self.assertIsNone(args.speculative_num_draft_tokens)
 
+    def test_mixed_chunk_is_opt_in_on_cuda_triton(self):
+        for options, expected in [
+            (dict(enable_mixed_chunk=True), True),
+            (dict(), False),
+            (dict(enable_mixed_chunk=True, tp_size=2), False),
+            (dict(enable_mixed_chunk=True, disable_overlap_schedule=True), False),
+        ]:
+            with self.subTest(options=options):
+                args = self.resolve(
+                    device="cuda", attention_backend="triton", **options
+                )
+                self.assertEqual(
+                    resolution_result(args, "enable_mixed_chunk"), expected
+                )
+        self.assertTrue(SpeculativeAlgorithm.GAAD.supports_mixed_chunk())
+        self.assertFalse(SpeculativeAlgorithm.NGRAM.supports_mixed_chunk())
+
     def test_host_verify_without_corpus(self):
         maybe_stub_sgl_kernel()
         algo = SpeculativeAlgorithm.from_string("gaad")

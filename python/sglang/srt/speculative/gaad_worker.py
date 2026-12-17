@@ -10,6 +10,18 @@ from sglang.srt.speculative.ngram_worker import NGRAMWorker
 class GaaDWorker(NGRAMWorker):
     _uses_ngram_corpus = False
 
+    def decode_only(self, batch: ScheduleBatch, *, pending_grammar: bool) -> bool:
+        # A deferred mixed step must be sampled before a host planner can read
+        # the matcher, even if the last text request has just left the batch.
+        if pending_grammar:
+            return True
+        grammars = batch.sampling_info.grammars
+        if grammars and all(g is not None for g in grammars):
+            return False
+        runner = getattr(self.model_runner, "decode_cuda_graph_runner", None)
+        has_bucket = getattr(runner, "has_decode_bucket", None)
+        return has_bucket is not None and has_bucket(len(batch.reqs)) is True
+
     def _stage_draft_tokens(self, batch, flat_tokens, dst):
         prev = batch.spec_info
         if not isinstance(prev, NgramVerifyInput) or prev.future_indices is None:
@@ -35,7 +47,7 @@ class GaaDWorker(NGRAMWorker):
             dtype=np.int64,
             count=bs,
         )
-        if not info.facts.all_greedy or not info.grammars:
+        if not info.facts.all_greedy or not info.grammars or batch.gaad_decode_only:
             return roots, None
 
         tokens = None

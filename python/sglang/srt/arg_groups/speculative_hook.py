@@ -1779,7 +1779,14 @@ def _handle_gaad(server_args: ServerArgs) -> None:
     declare_resolution(
         server_args,
         "_handle_gaad",
-        enable_mixed_chunk=False,
+        enable_mixed_chunk=(
+            cfg.enable_mixed_chunk
+            and cfg.device == "cuda"
+            and (cfg.tp_size, cfg.pp_size) == (1, 1)
+            and not cfg.disable_overlap_schedule
+            and attention_backends_of(resolved_view(server_args))
+            == ("triton", "triton")
+        ),
         speculative_eagle_topk=1,
         speculative_num_draft_tokens=width,
         speculative_num_steps=width - 1,

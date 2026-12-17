@@ -1195,6 +1195,7 @@ class Scheduler(
                 and (
                     self.spec_algorithm.is_none()
                     or self.spec_algorithm.supports_sampling_barrier()
+                    or self.spec_algorithm == SpeculativeAlgorithm.GAAD
                 )
                 else None
             ),
@@ -6242,6 +6243,16 @@ class Scheduler(
         # Run forward
         if self.is_generation:
             self._set_sampling_launch_state(batch)
+            if self.spec_algorithm == SpeculativeAlgorithm.GAAD:
+                batch.gaad_decode_only = (
+                    batch.forward_mode.is_decode()
+                    and self.model_worker.decode_only(
+                        batch,
+                        pending_grammar=any(
+                            step.batch.has_grammar for step in self.inflight_steps
+                        ),
+                    )
+                )
             if get_schedule().launches_before_result:
                 # Self-gates on batch.spec_info.future_indices; non-spec_v2
                 # no-ops (ForwardBatch.init_new lazily computes the sum).

@@ -665,6 +665,11 @@ class FutureMap:
                 self.publish_ready.synchronize()
             else:
                 self.publish_ready.wait()
+        if self.spec_algo.uses_ngram_verify():
+            # GaaD's relay stores a full row. Materialize just the last accepted
+            # token when a decode request joins a prefill, including after reorders.
+            last = self.accept_lens_buf[idx].long() - 1
+            self.stash_bonus_tokens(idx, self.accept_tokens_buf[idx, last])
         fresh = self.new_seq_lens_buf[idx]
         seq_lens = batch.seq_lens.clone()
         seq_lens[-n:] = fresh + 1
@@ -724,7 +729,8 @@ class FutureMap:
                 self.publish_ready.wait()
         batch.seq_lens = self.new_seq_lens_buf[fi]
 
-        if not self.needs_cpu_seq_lens:
+        # GaaD decode on dense Triton builds no full verify mask.
+        if not self.needs_cpu_seq_lens or batch.gaad_decode_only:
             # GPU gather above is kept (SB.seq_lens must advance each verify);
             # skip the .cpu() D2H. Downstream takes the GPU-only path.
             batch.seq_lens_cpu = None

@@ -178,6 +178,7 @@ class SpeculativeAlgorithm(Enum):
         which the mixed input resolve reads.
         """
         return self in (
+            SpeculativeAlgorithm.GAAD,
             SpeculativeAlgorithm.EAGLE,
             SpeculativeAlgorithm.EAGLE3,
             SpeculativeAlgorithm.DFLASH,
