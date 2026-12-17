@@ -2367,12 +2367,9 @@ class SchedulerDisaggregationPrefillMixin:
                 ]
                 return state_page_indices(kv_indices_full)
 
-            def _block_scale_suffix_payload():
-                # Block scales follow the KV pages they describe: send only the
-                # pages past the decode's cached prefix (decode_prefix_len,
-                # page-aligned), positionally matching decode's
-                # _block_scale_suffix_payload, as _dsa_pages_payload does. Prefix 0
-                # sends the same pages as _full_kv_pages_payload.
+            def _kv_suffix_pages_payload():
+                # Block scales and full-band labels follow the KV pages past
+                # the page-aligned prefix already cached on decode.
                 return state_page_indices(
                     self.req_to_token_pool.req_to_token[
                         req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
@@ -2462,8 +2459,10 @@ class SchedulerDisaggregationPrefillMixin:
                 StateType.CORRECTOR_RING: _corrector_ring_payload,
                 StateType.DSV4_REQUEST_STATE: _request_state_payload,
                 StateType.REQUEST_ROW: _request_row_payload,
-                StateType.BLOCK_SCALE: _block_scale_suffix_payload,
+                StateType.BLOCK_SCALE: _kv_suffix_pages_payload,
                 StateType.BLOCK_SCALE_SWA: _swa_payload,
+                StateType.KV_CANARY: _kv_suffix_pages_payload,
+                StateType.KV_CANARY_SWA: _swa_payload,
             }
             if _is_npu and isinstance(
                 self.token_to_kv_pool_allocator.get_kvcache(),

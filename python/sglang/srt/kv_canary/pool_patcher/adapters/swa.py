@@ -10,6 +10,7 @@ from sglang.srt.kv_canary.pool_patcher.buffer_alloc import (
     alloc_canary_buf,
     make_row_source,
 )
+from sglang.srt.kv_canary.pool_patcher.cpu_copy import patch_cpu_copy_methods
 
 
 def attach_swa(
@@ -50,6 +51,9 @@ def attach_swa(
         has_v_half=True,
         page_size=pool.page_size,
     )
+    # Per sub-pool: the window's copy is indexed and masked in window slots.
+    patch_cpu_copy_methods(pool.full_kv_pool, group=full_group)
+    patch_cpu_copy_methods(pool.swa_kv_pool, group=swa_group)
     return (full_group, swa_group)
 
 
