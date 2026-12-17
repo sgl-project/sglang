@@ -185,6 +185,8 @@ KEYS = {
     # reduce-scatter (2), and the interleaved exact sigmoid of the down' silu and up' gate (SGF); bitwise
     "SGLANG_Q38_HC_RS": [],
     "SGLANG_Q38_HC_SGF": [],
+    # HANG1: the QSA sparse decode FMHA PDL launch (0 = fix, launched without PDL; 1 = old PDL launch, A/B only)
+    "SGLANG_Q38_QSA_FMHA_PDL": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA_FMHA_PDL", _b())],
     # GLUE1 (q38fn-rubin-glue1): read per call through os.environ (the post-verify graph key carries both)
     "SGLANG_Q38_RACE_ARGMAX": [],
     "SGLANG_Q38_TOP20_V2": [],
