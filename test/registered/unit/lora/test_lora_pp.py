@@ -56,14 +56,14 @@ def _batch(*reqs):
 
 def _lora_manager(slots):
     pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-    pool.max_loras_per_batch = slots
+    pool.max_device_loras = slots
     pool.uid_to_buffer_id = {}
     pool.buffer_id_to_uid = [EMPTY_SLOT] * slots
     pool.eviction_policy = get_eviction_policy("lru")
     pool.load_lora_weight_to_buffer = lambda *_args: None
 
     manager = LoRAManager.__new__(LoRAManager)
-    manager.max_loras_per_batch = slots
+    manager.max_device_loras = slots
     manager.memory_pool = pool
     manager.num_pinned_loras = 0
     manager.loras = {}
@@ -135,6 +135,8 @@ class TestAllPPLoras(CustomTestCase):
         adder = SimpleNamespace(
             can_run_list=[],
             preempt_list=[],
+            counted_reqs=[],
+            chunked_req_waits=False,
             budget_state=lambda: AddReqResult.OTHER,
             memory_budget=SimpleNamespace(has_state_slots=False),
         )
@@ -144,7 +146,7 @@ class TestAllPPLoras(CustomTestCase):
             mbs=[first, second],
             running_reqs=KeyedReqList(ListKind.DECODING),
             waiting_queue=waiting_queue,
-            lora_drainer=LoRADrainer(max_loras_per_batch=2, max_wait_time_secs=3),
+            lora_drainer=LoRADrainer(max_device_loras=2, max_wait_time_secs=3),
             enable_lora=True,
             enable_lora_overlap_loading=False,
             enable_priority_preemption=False,
@@ -254,7 +256,7 @@ def _stage_pool(layers, embed_tokens=False, lm_head=False, added_tokens_size=0):
     with get_parallel().override(tp_size=1, tp_rank=0, attn_tp_size=1):
         return LoRAMemoryPool(
             base_hf_config=config,
-            max_loras_per_batch=1,
+            max_device_loras=1,
             dtype=torch.float32,
             max_lora_rank=RANK,
             target_modules={"o_proj", "embed_tokens", "lm_head"},

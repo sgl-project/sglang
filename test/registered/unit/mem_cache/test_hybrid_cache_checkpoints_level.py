@@ -151,7 +151,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                             rem_chunk_tokens=chunk_limit,
                         )
                         if continued:
-                            adder.add_chunked_req(req)
+                            adder.add_chunked_req(req, adder.chunk_budget(req))
                         else:
                             adder.add_one_req(
                                 req,
