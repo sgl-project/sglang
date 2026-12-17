@@ -997,7 +997,7 @@ class TestRealKvHash:
                 input_ids=[11, 12, 13],
                 positions=[0, 1, 2],
                 out_cache_loc=slots,
-                real_kv_sources_pair=((source,), (source,)),
+                real_kv_sources_pair=((source,), clone_real_kv_sources((source,))),
                 real_kv_hash_mode=mode,
             )
             hashes = pair[0].view(torch.int64)[slots, consts.CANARY_FIELD_REAL_KV_HASH]

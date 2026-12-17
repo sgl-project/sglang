@@ -70,12 +70,12 @@ class RealKvSource:
 
     Pass a view of the pool, never a copy: a copy would fingerprint a stale snapshot. The CUDA fold
     issues 16-byte aligned loads, so the base address, ``token_stride_bytes``, ``read_bytes_per_segment``,
-    ``segment_stride_bytes`` and the row stride are multiples of 16. There is no "skip this
+    ``segment_stride_bytes`` and the page stride are multiples of 16. There is no "skip this
     source" sentinel: callers leave the source out of ``real_kv_sources``.
 
     Fields:
         tensor: A 2-D view with one packed row per page, read as uint8.
-        page_size: Slots per row, ``>= 1``.
+        page_size: Slots per page, ``>= 1``.
         token_stride_bytes: Bytes between consecutive slots of one segment; a positive multiple of 16.
         read_bytes_per_segment: Leading bytes of each segment folded in ``ALL`` mode; a positive multiple of 16,
             ``<= token_stride_bytes``.
@@ -121,7 +121,7 @@ class RealKvSource:
         ):
             raise ValueError(
                 f"kv-canary: RealKvSource.segment_stride_bytes must be a multiple of 16 of at "
-                f"least page_size x token_stride_bytes={segment_bytes}, so a row's segments do "
+                f"least page_size x token_stride_bytes={segment_bytes}, so a page's segments do "
                 f"not overlap; got {self.segment_stride_bytes}"
             )
         if self.tensor.ndim != 2:
@@ -136,30 +136,30 @@ class RealKvSource:
             raise ValueError(
                 "kv-canary: RealKvSource.tensor base address must be 16-byte aligned"
             )
-        row_stride_bytes = int(self.tensor.stride(0)) * self.tensor.element_size()
-        if row_stride_bytes % 16 != 0:
+        page_stride_bytes = int(self.tensor.stride(0)) * self.tensor.element_size()
+        if page_stride_bytes % 16 != 0:
             raise ValueError(
-                f"kv-canary: RealKvSource.tensor row stride must be a multiple of 16 bytes, "
-                f"got {row_stride_bytes} bytes (shape={tuple(self.tensor.shape)}, "
+                f"kv-canary: RealKvSource.tensor page stride must be a multiple of 16 bytes, "
+                f"got {page_stride_bytes} bytes (shape={tuple(self.tensor.shape)}, "
                 f"strides={tuple(self.tensor.stride())}, dtype={self.tensor.dtype})"
             )
-        # The fold does not bound its reads by the row: a narrower row would fold another row's
-        # bytes, or hash fewer than asked and still report the chain clean. Check the row's width.
-        row_bytes = int(self.tensor.shape[1]) * self.tensor.element_size()
+        # Check the visible page width separately from the stride. A wider stride
+        # can include another layer's data that the fold must never read.
+        page_bytes = int(self.tensor.shape[1]) * self.tensor.element_size()
         last_segment = (self.num_segments - 1) * self.segment_stride_bytes
-        min_row_bytes = last_segment + segment_bytes
-        if row_bytes < min_row_bytes:
+        min_page_bytes = last_segment + segment_bytes
+        if page_bytes < min_page_bytes:
             raise ValueError(
-                f"kv-canary: RealKvSource.tensor row is {row_bytes} bytes wide but "
+                f"kv-canary: RealKvSource.tensor page is {page_bytes} bytes wide but "
                 f"{self.num_segments} segment(s) of page_size={self.page_size} x "
-                f"token_stride_bytes={self.token_stride_bytes} need {min_row_bytes} "
+                f"token_stride_bytes={self.token_stride_bytes} need {min_page_bytes} "
                 f"(shape={tuple(self.tensor.shape)}, dtype={self.tensor.dtype})"
             )
         # Only the occupied span matters. A view may include trailing padding.
-        if self.tensor.shape[0] > 1 and row_stride_bytes < min_row_bytes:
+        if self.tensor.shape[0] > 1 and page_stride_bytes < min_page_bytes:
             raise ValueError(
-                f"kv-canary: RealKvSource pages overlap: {row_stride_bytes}-byte "
-                f"stride for a {min_row_bytes}-byte page"
+                f"kv-canary: RealKvSource pages overlap: {page_stride_bytes}-byte "
+                f"stride for a {min_page_bytes}-byte page"
             )
 
 
