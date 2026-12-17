@@ -12,7 +12,8 @@ the routed sum to BF16 before the gated shared add in both forms.
 The stock op's runner, kwargs and tactic come from its own AutoTuner.choose_one call: every eager call first runs the
 stock routed experts once and records them (warmup and capture-warmup calls are eager), so the tuner key, PDL gate and
 tactic are the stock call's (an untuned fallback tactic [-1, -1] runs as the launcher's default tile and config).
-Captured calls whose state is missing take the stock path.
+Captured calls whose state is missing take the stock path. Under capture the front logs one line per rows
+('MTP draft MoE front in use', or a WARNING naming why a captured call took the stock path), for engagement gates.
 
 Served form (mode 2): the same body runs unfinalized through a FlashInfer fused-MoE module rebuilt from the image's
 own sources with only the two DeepSeek FP8 DA-body do_finalize guards removed, built at first use through
@@ -38,6 +39,7 @@ MAX_ROWS = 8
 _OP = "flashinfer::trtllm_fp8_block_scale_moe"
 _STATE: dict = {}  # front fns, tables, constants
 _RUN: dict = {}  # (id(experts), rows) -> (runner, runner kwargs, tactic) of the stock call
+_LOGGED: set = set()  # captured-call log lines already printed (one per rows and outcome)
 DEBUG = [None]  # check scripts set a dict: run() then keeps its last front outputs there
 _FI_NAME, _FI_SHA8 = "fused_moe_trtllm_sm107_me2", "bb52ac7c"  # fi_build.py's module name and patched-launcher sha1[:8]
 _FI_GUARD = 'TVM_FFI_ICHECK(args->do_finalize) << "DeepSeek FP8 DA bodies require finalized output.";'
@@ -208,6 +210,13 @@ def _tables(ex, rows, tile, dev):
     return _STATE[key]
 
 
+def _stock_at_capture(why: str, rows: int):
+    """A captured call that takes the stock path: one WARNING per (why, rows), so a gate can tell it from the front."""
+    if (why, rows) not in _LOGGED:
+        _LOGGED.add((why, rows))
+        logger.warning("MTP draft MoE front: captured call takes the stock path (%s, rows=%d)", why, rows)
+
+
 def run(hidden: torch.Tensor, mlp):
     """The draft's routed experts as a top-k 1 deferred triple (gemm2_out = y, idx = arange, weights = 1), or the
     stock deferred output (eager calls record the stock op and fall through to D2a; missing state -> stock)."""
@@ -223,12 +232,17 @@ def run(hidden: torch.Tensor, mlp):
             _fi_op()
     rec = _RUN.get((id(ex), rows))
     if rec is None:
-        return stock if not cap else mlp._forward_router_experts(hidden, defer_finalize=True)
+        if not cap:
+            return stock
+        _stock_at_capture("no stock record", rows)
+        return mlp._forward_router_experts(hidden, defer_finalize=True)
     runner, kw, tac = rec
     tile = tac[0] if min(tac) >= 0 else _default_tile(rows)  # untuned rows: the launcher resolves [-1, -1] itself
     fn = _front(rows, hidden.stride(0), tile)
     tabs = _tables(ex, rows, tile, hidden.device)
     if fn is None or tabs is None:
+        if cap:
+            _stock_at_capture("front or tables not built", rows)
         return mlp._forward_router_experts(hidden, defer_finalize=True)
     tab, tids, tw, stage, md, one = tabs
     logits = hidden.new_empty((rows, E))
@@ -250,6 +264,8 @@ def run(hidden: torch.Tensor, mlp):
     if m == 2:
         op = _STATE.get("fi_op")
         if op is None:
+            if cap:
+                _stock_at_capture("FlashInfer module not loaded", rows)
             return mlp._forward_router_experts(hidden, defer_finalize=True)
         key = ("r2", id(runner))
         if key not in _STATE:  # the stock runner (tuner state, kwargs) bound to the rebuilt module
@@ -263,6 +279,9 @@ def run(hidden: torch.Tensor, mlp):
     if len(r):  # DA bodies write `output` (finalized) or the prepared gemm2_output, and return []
         raise RuntimeError("MTP draft MoE: the DA body returned %d tensors" % len(r))
     e2p = md.expanded_idx_to_permuted_idx
+    if cap and (rows, m) not in _LOGGED:
+        _LOGGED.add((rows, m))
+        logger.info("MTP draft MoE front in use: rows=%d mode=%d tile=%d tactic=%s", rows, m, tile, list(tac))
     if DEBUG[0] is not None:
         DEBUG[0].update(logits=logits, xq=xq, xsf=xsf, tids=tids, tw=tw, e2p=e2p, tac=tac, ws=ws)
     if m == 2:  # FC2's permuted rows (DeepSeekFP8DABodyBuffers FFI[4]) into the unchanged top-k 10 finalize
