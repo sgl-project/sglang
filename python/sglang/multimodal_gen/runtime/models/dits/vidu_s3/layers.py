@@ -218,6 +218,7 @@ def dequantize_int8_linears(model: nn.Module, dtype: torch.dtype) -> int:
                 setattr(module, name, DequantizedLinear(child, dtype))
                 replaced += 1
         if isinstance(module, GatedMLP) and module.fc1_interleaved:
+            # Keeping FC1 interleaved traps BF16 on eager slicing instead of _swiglu.
             fc1 = module.linear_fc1
             fc1.weight = nn.Parameter(
                 fc1.weight.unflatten(0, (-1, 2, 64))
@@ -737,6 +738,7 @@ class GatedMLP(nn.Module):
             )
         else:
             out = reference()
+        # Reduce FP32 partials outside the gate so checks do not double all_reduce.
         if self.tp_group is None:
             return out
         return self.tp_group.all_reduce(out).to(x.dtype)
