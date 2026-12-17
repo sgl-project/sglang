@@ -34,6 +34,8 @@ def _fake_layer():
         w13_weight_scale=torch.zeros(1, dtype=torch.uint8),
         w2_weight_scale=torch.zeros(1, dtype=torch.uint8),
         dispatcher=SimpleNamespace(expert_mask_gpu=torch.zeros(1)),
+        # create_weights sets it; the preshuffle sets it to True.
+        w13_gu_interleaved=False,
     )
 
 
@@ -162,7 +164,7 @@ def test_deterministic_mode_preshuffles_gate_up_interleaved(
     scheme.process_weights_after_loading(layer)
 
     assert (calls == [layer]) is expected
-    assert getattr(layer, "w13_gu_interleaved", False) is expected
+    assert layer.w13_gu_interleaved is expected
 
 
 @pytest.mark.parametrize("interleaved", [False, True])
@@ -184,8 +186,7 @@ def test_apply_weights_gate_mode_follows_the_preshuffle(monkeypatch, interleaved
     store = {}
     scheme.runner = _capturing_runner(store)
     layer = _fake_layer()
-    if interleaved:
-        layer.w13_gu_interleaved = True
+    layer.w13_gu_interleaved = interleaved
 
     scheme.apply_weights(layer, dispatch_output=object())
 
