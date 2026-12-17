@@ -1595,17 +1595,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 boundary = complete * block
                 pool_restorable = list(range(block, boundary + 1, block))
             elif transfer.hit_policy == PoolHitPolicy.TRAILING_PAGES:
-                # A stop point works when the window ending there is complete,
-                # so scan every one instead of stopping at the longest.
                 trailing = max(1, len(transfer.keys) if transfer.keys else 1)
-                for prefix_len in range(kv_pages, 0, -1):
-                    if all(
-                        page_exists[i]
-                        for i in range(max(0, prefix_len - trailing), prefix_len)
-                    ):
-                        pool_restorable.append(prefix_len)
-                        if boundary == 0:
-                            boundary = prefix_len
+                # A prefix can end here if no page is missing, or the last
+                # missing page has fallen outside the trailing window.
+                last_miss = 0
+                for end_page, exists in enumerate(page_exists, 1):
+                    if not exists:
+                        last_miss = end_page
+                    elif not last_miss or end_page - last_miss >= trailing:
+                        pool_restorable.append(end_page)
+                        boundary = end_page
             else:
                 raise ValueError(f"Unsupported pool hit policy: {transfer.hit_policy}")
             if boundary:
