@@ -25,6 +25,7 @@ mod header_forwarding;
 mod inbound_h2c;
 mod kv_orchestration;
 mod messages_api;
+mod mm_prefetch;
 mod openai_generate;
 mod pd_bootstrap_injection;
 mod pd_pool_isolation;

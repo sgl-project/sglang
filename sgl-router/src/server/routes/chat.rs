@@ -198,7 +198,8 @@ pub(super) async fn serve_http(
         Some(runtime) => runtime.extract(body).map_err(ApiError::BadRequest)?,
         None => (body, None),
     };
-    let (request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
+    request.prefetch_media(&ctx).await?;
     routing
         .dispatch(&ctx, request, headers, start, kv_context)
         .await

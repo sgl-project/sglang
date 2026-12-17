@@ -16,7 +16,7 @@ pub struct Config {
 }
 
 /// Outbound request timeout and retry settings.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ProxyConfig {
     /// Timeout for upstream response headers, and for a non-streaming body.
     /// SGLang's chat endpoint sends streaming headers with the first token.
@@ -38,6 +38,40 @@ pub struct ProxyConfig {
     /// PD: send a request for at most one token to prefill alone, skipping
     /// decode, when the prefill engine reports it can answer one.
     pub one_token_on_prefill_only: bool,
+    pub mm_prefetch: MmPrefetchConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MmPrefetchConfig {
+    pub enabled: bool,
+    pub timeout_secs: u64,
+    pub retries: u32,
+    pub max_image_bytes: u64,
+    pub max_request_bytes: u64,
+    pub max_images: usize,
+    pub concurrency: usize,
+    pub global_concurrency: usize,
+    pub total_timeout_secs: u64,
+    pub cache_bytes: u64,
+    pub cache_ttl_secs: u64,
+}
+
+impl Default for MmPrefetchConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout_secs: 20,
+            retries: 3,
+            max_image_bytes: 64 << 20,
+            max_request_bytes: 64 << 20,
+            max_images: 256,
+            concurrency: 8,
+            global_concurrency: 256,
+            total_timeout_secs: 90,
+            cache_bytes: 512 << 20,
+            cache_ttl_secs: 3600,
+        }
+    }
 }
 
 impl ProxyConfig {
@@ -72,6 +106,7 @@ impl Default for ProxyConfig {
             decode_dispatch_limit: None,
             stream_after_prefill: false,
             one_token_on_prefill_only: false,
+            mm_prefetch: MmPrefetchConfig::default(),
         }
     }
 }

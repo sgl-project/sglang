@@ -2063,6 +2063,8 @@ def setup_state_kv_args(
     from sglang.srt.disaggregation.base.conn import StateType
     from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
     from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+    from sglang.srt.mem_cache.kv.decl import FP8_DS_MLA
+    from sglang.srt.mem_cache.kv.memory.views import MLAKVView
     from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
     from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 
@@ -2110,6 +2112,15 @@ def setup_state_kv_args(
         )
     if (
         StateType.DSA in kv_args.state_types
+        and isinstance(owner_view, MLAKVView)
+        and owner_view.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    ):
+        encoding = FP8_DS_MLA if owner_view.dsa_kv_cache_store_fp8 else "raw_fp8"
+        kv_args.dsa_kv_format = (
+            f"{encoding}:{owner_view.kv_lora_rank}:{owner_view.qk_rope_head_dim}"
+        )
+    if (
+        StateType.DSA in kv_args.state_types
         and isinstance(owner_view, DSATokenToKVPool)
         and owner_view.index_kpool == 1
     ):
@@ -2150,7 +2161,7 @@ def setup_state_kv_args(
     )
     kv_args.hidden_kv_layers = total_kv_layers
     if isinstance(owner_view, NPUMLATokenToKVPool):
-        kv_args.kv_buf_groups = 3 if owner_view.index_head_dim is not None else 2
+        owner_view.configure_pd_dcp(kv_args)
         kv_args.draft_kv_layers = (
             _token_kv_view(draft_token_to_kv_pool).layer_num
             if draft_token_to_kv_pool is not None
