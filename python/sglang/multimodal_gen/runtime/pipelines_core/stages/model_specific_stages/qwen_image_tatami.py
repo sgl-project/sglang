@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stages for single-step image-to-map Qwen-Image-Edit LoRAs (Comfy Tatami)."""
 
+from collections.abc import Iterable
+
 import torch
+import torch.nn as nn
 from safetensors.torch import load_file
 
+from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import (
+    VAELoader,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import DecodingStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationStage,
 )
@@ -33,17 +40,19 @@ def load_precomputed_prompt_embeds(path: str) -> torch.Tensor:
 
 
 class PrecomputedPromptEmbedsStage(PipelineStage):
-    """Condition every request on one prompt embedding loaded from a file."""
+    """Condition each request on its preset's prompt embedding, loaded from a file."""
 
-    def __init__(self, prompt_embeds_path: str, dtype: torch.dtype) -> None:
+    def __init__(self, prompt_embeds_paths: Iterable[str], dtype: torch.dtype) -> None:
         super().__init__()
-        self.prompt_embeds = load_precomputed_prompt_embeds(prompt_embeds_path).to(
-            dtype
-        )
+        self.prompt_embeds = {
+            path: load_precomputed_prompt_embeds(path).to(dtype)
+            for path in set(prompt_embeds_paths)
+        }
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
-        self.prompt_embeds = self.prompt_embeds.to(self.device)
-        batch.prompt_embeds = [self.prompt_embeds]
+        path = server_args.pipeline_config.resolve_preset(batch).prompt_embeds_path
+        embeds = self.prompt_embeds[path] = self.prompt_embeds[path].to(self.device)
+        batch.prompt_embeds = [embeds]
         return batch
 
 
@@ -56,4 +65,53 @@ class CleanImageLatentPreparationStage(LatentPreparationStage):
         # The image is the sample being transformed, not a reference next to it.
         batch.latents = batch.image_latent
         batch.image_latent = None
+        return super().forward(batch, server_args)
+
+
+def load_decoder_vaes(
+    vae: nn.Module, server_args: ServerArgs, vae_weights_paths: Iterable[str]
+) -> dict[str | None, nn.Module]:
+    """A VAE per decoder checkpoint, all sharing ``vae``'s encoder; None is ``vae``.
+
+    Each checkpoint goes through the VAE loader, so it decodes exactly as it
+    would as the server's own VAE. Whole VAEs are kept, not bare decoders:
+    the decode fast path is gated per VAE object.
+    """
+    vaes = {None: vae}
+    server_weights = server_args.component_weights_paths.get("vae")
+    if server_weights is not None:
+        vaes[server_weights] = vae
+    loader = VAELoader()
+    server_overrides = server_args.component_weights_paths
+    try:
+        for path in vae_weights_paths:
+            if path in vaes:
+                continue
+            server_args.component_weights_paths = {**server_overrides, "vae": path}
+            other, _ = loader.load(
+                server_args.model_paths["vae"],
+                server_args,
+                component_name="vae",
+                transformers_or_diffusers=loader.expected_library,
+            )
+            other.encoder, other.quant_conv = vae.encoder, vae.quant_conv
+            vaes[path] = other
+    finally:
+        server_args.component_weights_paths = server_overrides
+    return vaes
+
+
+class RoutedDecoderDecodingStage(DecodingStage):
+    """Decode each request with the VAE its preset names.
+
+    The VAEs stay on the device beside the server's own.
+    """
+
+    def __init__(self, *args, vaes: dict[str | None, nn.Module], **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.vaes = vaes
+
+    def forward(self, batch: Req, server_args: ServerArgs):
+        preset = server_args.pipeline_config.resolve_preset(batch)
+        self.vae = self.vaes[preset.vae_weights_path]
         return super().forward(batch, server_args)

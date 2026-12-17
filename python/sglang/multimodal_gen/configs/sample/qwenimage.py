@@ -41,6 +41,11 @@ class QwenImageTatamiSamplingParams(QwenImageSamplingParams):
         # material maps feed renderers; JPEG artifacts are not acceptable
         return "png"
 
+    def _adjust(self, server_args):
+        super()._adjust(server_args)
+        # reject a request that names no map before it is queued
+        server_args.pipeline_config.preset_for(self.lora)
+
 
 @dataclass
 class QwenImageLayeredSamplingParams(QwenImageSamplingParams):
