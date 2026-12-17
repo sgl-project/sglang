@@ -43,6 +43,8 @@ from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.aux_hidden_states import (
     AuxHiddenStateAccumulator,
     AuxHiddenStateList,
+    adopt_pp_aux_hidden_states,
+    relay_pp_aux_hidden_states,
 )
 from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
@@ -1317,6 +1319,7 @@ class Qwen2MoeModel(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
+        adopt_pp_aux_hidden_states(aux_hidden_states, pp_proxy_tensors)
         if forward_batch.can_run_tbo:
             hidden_states = model_forward_stages(
                 layers=self.layers,
@@ -1344,7 +1347,9 @@ class Qwen2MoeModel(nn.Module):
                     )
 
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            return relay_pp_aux_hidden_states(
+                residual_batch.to_pp(hidden_states, forward_batch), aux_hidden_states
+            )
         else:
             hidden_states = residual_batch.final_norm(
                 hidden_states, forward_batch, self.norm, skip_empty=True

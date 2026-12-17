@@ -139,7 +139,7 @@ class PPSpecRelayInput(SpecInput):
         take = torch.tensor(
             [by_rid[rid] for rid in rids], dtype=torch.long, device=self.tokens.device
         )
-        return PPSpecRelayInput(
+        return type(self)(
             rids=list(rids),
             tokens=self.tokens[take],
             parents=None if self.parents is None else self.parents[take],

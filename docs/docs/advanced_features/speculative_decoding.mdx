@@ -102,7 +102,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>DFlash draft model (linear block verification)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Yes</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>--speculative-algorithm DFLASH</code> + <code>--speculative-draft-model-path ...</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA DP attention requires <code>--enable-dp-lm-head</code> and <code>attn_cp_size == 1</code>; <code>pp_size == 1</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA DP attention requires <code>--enable-dp-lm-head</code> and <code>attn_cp_size == 1</code>; <code>pp_size &gt; 1</code> is experimental (see below)</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>STANDALONE</td>
@@ -673,14 +673,48 @@ attention DP or DCP; CP is supported only on a CP-TP group-sharing PD prefill,
 whose draft runs plain TP. Do not combine the ring with
 `--speculative-draft-window-size`, unified memory, or host KV receive.
 
+### DFlash with pipeline parallelism (experimental)
+
+Set `SGLANG_ENABLE_PP_SPEC=1` to decode with a DFlash draft under
+`--pp-size > 1` on a regular (non-disaggregated) server. The draft runs on the
+last pipeline stage. Right after it accepts a round it drafts the next round's
+block, and the pipeline relays that block to every stage, so a round is still
+one pass through the pipeline.
+
+```bash Command
+SGLANG_ENABLE_PP_SPEC=1 python3 -m sglang.launch_server \
+    --model-path meta-llama/Llama-3.1-8B-Instruct \
+    --speculative-algorithm DFLASH \
+    --speculative-draft-model-path z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat \
+    --pp-size 2 \
+    --disable-overlap-schedule
+```
+
+The target model has to relay the hidden states the draft reads from its
+earlier stages to the last one. Llama, Qwen3, Qwen3.5, Qwen3 MoE (for example
+Qwen3-Coder) and gpt-oss targets do, and the server refuses to start with a
+target that does not.
+DFlash2 candidate selectors, Domino correctors, LiLiCorr heads, DSpine drafts,
+confidence-scheduled verification, adaptive speculation, and DP attention are
+not supported in this mode.
+
+The last stage runs the draft and the accept on top of its share of the verify
+forward, so it sets the pace of the pipeline. `SGLANG_PP_LAYER_PARTITION` (for
+example `22,10` for a 32-layer target on two stages) gives it fewer target
+layers. At high concurrency a round's cost grows with the block it verifies:
+a smaller `--speculative-num-draft-tokens` trades accepted tokens per round for
+cheaper rounds, and `--max-running-requests` (48 by default with speculative
+decoding) bounds how many requests decode at once.
+
 ### DFlash and DFlash2 with DP attention
 
 On NVIDIA CUDA, you can use attention DP with plain DFlash drafts and DFlash2
 candidate-selector checkpoints. Both use `--speculative-algorithm DFLASH`.
 Set `--enable-dp-lm-head` so the target head has the same vocabulary shards as
-its local draft replica. Pipeline parallelism and DP combined with context
-parallelism are not supported. Domino transformer correctors are supported;
-Domino GRU and LiLiCorr heads are not supported with CUDA DP attention.
+its local draft replica. DP attention combined with pipeline parallelism or
+with context parallelism is not supported. Domino transformer correctors are
+supported; Domino GRU and LiLiCorr heads are not supported with CUDA DP
+attention.
 
 For example, on four NVIDIA GPUs, use TP4 with attention DP2 / TP2:
 
