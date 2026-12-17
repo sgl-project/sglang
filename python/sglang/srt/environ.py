@@ -1045,6 +1045,12 @@ class Envs:
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
+    # Spread one decode's rooms over all Mooncake transfer queues (#42163).
+    # Off by default: a dead decode then stalls only one transfer worker for
+    # one MC_TRANSFER_TIMEOUT. On: higher transfer throughput, but a single
+    # dead decode stalls every transfer worker on the prefill rank for about
+    # one timeout.
+    SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING = EnvBool(False)
     # "te" (classic mooncake.engine) or "tent" (native `tent` module).
     SGLANG_MOONCAKE_TRANSFER_ENGINE = EnvStr("te")
     # JSON object deep-merged into the generated TENT config, e.g.
@@ -2717,6 +2723,10 @@ class Envs:
     # DFlash selector candidates under TP: each rank's top-k values and global ids share one FP32 all-gather, and
     # one kernel merges them into the global top-k with the unary-logit transform.
     SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES = EnvBool(True)
+    # DFlash context projection (fc) under a sequence-parallel Muse Spark prefill: each rank projects its token rows
+    # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
+    # the projection of the gathered captures; draft context only).
+    SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
@@ -2961,6 +2971,17 @@ class Envs:
     # the request until the sink takes it, as in the Python server; "drop"
     # drops the line (counted in sglang:request_log_dropped_lines_total).
     SGLANG_RUST_REQUEST_LOG_FULL_BUFFER = EnvStr("wait")
+    # Opt-in family-consistent admission at the Rust frontend's MM queue: a
+    # high-water mark in (0, 1), as a fraction of the queue's capacity. From
+    # that depth up, the queue takes only requests whose media it admitted in
+    # the last minute (a video's sibling prompts), so its top slots go to media
+    # already in progress. New media turned away there gets a 429, counted as
+    # sglang:frontend_queue_full_total{stage="mm_family"}; a full queue still
+    # answers 503. 0 keeps per-request admission.
+    SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER = EnvFloat(0.0)
+    # Capacity of the Rust frontend's MM queue; 0 keeps the capacity every
+    # stage queue shares (8192 by default).
+    SGLANG_MM_QUEUE_CAPACITY = EnvInt(0)
 
     # ===================================================================
     # Weight Cache Daemon
