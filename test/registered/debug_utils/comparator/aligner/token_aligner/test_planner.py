@@ -26,23 +26,43 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=30, stage="weekly", runner_config="cpu")
 
 
+def _two_request_prefill() -> TokenAlignerStepAux:
+    return TokenAlignerStepAux(
+        input_ids=[10, 20, 30, 40, 50],
+        positions=[0, 1, 2, 0, 1],
+        seq_lens=[3, 2],
+        seq_ids=[SGLangSeqId(rid="A"), SGLangSeqId(rid="B")],
+    )
+
+
+def _prefill_only() -> TokenAlignerGlobalAux:
+    return TokenAlignerGlobalAux(
+        step_auxs={0: _two_request_prefill()}, framework="sglang", layout=TokenLayout.T
+    )
+
+
+def _prefill_and_decode() -> TokenAlignerGlobalAux:
+    return TokenAlignerGlobalAux(
+        step_auxs={
+            0: _two_request_prefill(),
+            1: TokenAlignerStepAux(
+                input_ids=[31, 51],
+                positions=[3, 2],
+                seq_lens=[1, 1],
+                seq_ids=[SGLangSeqId(rid="A"), SGLangSeqId(rid="B")],
+            ),
+        },
+        framework="sglang",
+        layout=TokenLayout.T,
+    )
+
+
 class TestBuildTokenIndexSGLangThd:
     """Tests for SGLang thd token index building."""
 
     def test_single_step_prefill(self):
         """Single prefill step with two sequences."""
-        side_aux = TokenAlignerGlobalAux(
-            step_auxs={
-                0: TokenAlignerStepAux(
-                    input_ids=[10, 20, 30, 40, 50],
-                    positions=[0, 1, 2, 0, 1],
-                    seq_lens=[3, 2],
-                    seq_ids=[SGLangSeqId(rid="A"), SGLangSeqId(rid="B")],
-                ),
-            },
-            framework="sglang",
-            layout=TokenLayout.T,
-        )
+        side_aux = _prefill_only()
 
         index = build_seqs_info(side_aux)
         assert len(index.sequences) == 2
@@ -60,24 +80,7 @@ class TestBuildTokenIndexSGLangThd:
 
     def test_multi_step_prefill_decode(self):
         """Prefill step followed by decode steps, sequences accumulate tokens."""
-        side_aux = TokenAlignerGlobalAux(
-            step_auxs={
-                0: TokenAlignerStepAux(
-                    input_ids=[10, 20, 30, 40, 50],
-                    positions=[0, 1, 2, 0, 1],
-                    seq_lens=[3, 2],
-                    seq_ids=[SGLangSeqId(rid="A"), SGLangSeqId(rid="B")],
-                ),
-                1: TokenAlignerStepAux(
-                    input_ids=[31, 51],
-                    positions=[3, 2],
-                    seq_lens=[1, 1],
-                    seq_ids=[SGLangSeqId(rid="A"), SGLangSeqId(rid="B")],
-                ),
-            },
-            framework="sglang",
-            layout=TokenLayout.T,
-        )
+        side_aux = _prefill_and_decode()
 
         index = build_seqs_info(side_aux)
         assert len(index.sequences) == 2
@@ -413,24 +416,7 @@ class TestComputeAlignmentPlanCrossFramework:
 
     def test_sglang_vs_megatron_thd(self):
         """SGLang multi-step thd aligned with Megatron single-step thd."""
-        side_aux_a = TokenAlignerGlobalAux(
-            step_auxs={
-                0: TokenAlignerStepAux(
-                    input_ids=[10, 20, 30, 40, 50],
-                    positions=[0, 1, 2, 0, 1],
-                    seq_lens=[3, 2],
-                    seq_ids=[SGLangSeqId(rid="A"), SGLangSeqId(rid="B")],
-                ),
-                1: TokenAlignerStepAux(
-                    input_ids=[31, 51],
-                    positions=[3, 2],
-                    seq_lens=[1, 1],
-                    seq_ids=[SGLangSeqId(rid="A"), SGLangSeqId(rid="B")],
-                ),
-            },
-            framework="sglang",
-            layout=TokenLayout.T,
-        )
+        side_aux_a = _prefill_and_decode()
         side_aux_b = TokenAlignerGlobalAux(
             step_auxs={
                 0: TokenAlignerStepAux(
@@ -462,18 +448,7 @@ class TestComputeAlignmentPlanCrossFramework:
         where PAD tokens (99) are included because BSHD treats whole padded row as one seq.
         Planner should match by prefix and align the common 5 tokens.
         """
-        side_sglang = TokenAlignerGlobalAux(
-            step_auxs={
-                0: TokenAlignerStepAux(
-                    input_ids=[10, 20, 30, 40, 50],
-                    positions=[0, 1, 2, 0, 1],
-                    seq_lens=[3, 2],
-                    seq_ids=[SGLangSeqId(rid="A"), SGLangSeqId(rid="B")],
-                ),
-            },
-            framework="sglang",
-            layout=TokenLayout.T,
-        )
+        side_sglang = _prefill_only()
 
         side_megatron_bshd = TokenAlignerGlobalAux(
             step_auxs={
