@@ -15,8 +15,9 @@ from sglang.kernels.jit.utils import is_arch_support_pdl
 
 
 @triton.jit
-def _head_offsets(row_mask, DIM: tl.constexpr, BLOCK_DIM: tl.constexpr):
+def _head_offsets(row_mask, DIM: tl.constexpr):
     # Only tl.arange needs padding. Keep the logical width for addressing K and V.
+    BLOCK_DIM: tl.constexpr = triton.next_power_of_2(DIM)
     cols = tl.arange(0, BLOCK_DIM)
     mask = row_mask[:, None]
     if DIM != BLOCK_DIM:
@@ -46,9 +47,6 @@ def _v0_kernel(
     QK_NOPE: tl.constexpr,
     QK_ROPE: tl.constexpr,
     V_HEAD: tl.constexpr,
-    BLOCK_NOPE: tl.constexpr,
-    BLOCK_ROPE: tl.constexpr,
-    BLOCK_V: tl.constexpr,
     FP8_DTYPE: tl.constexpr,
     BLOCK_S: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -57,9 +55,9 @@ def _v0_kernel(
     pid_h = tl.program_id(1)
     t_idx = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
     t_mask = t_idx < s_total
-    nope_idx, nope_mask = _head_offsets(t_mask, QK_NOPE, BLOCK_NOPE)
-    rope_idx, rope_mask = _head_offsets(t_mask, QK_ROPE, BLOCK_ROPE)
-    v_idx, v_mask = _head_offsets(t_mask, V_HEAD, BLOCK_V)
+    nope_idx, nope_mask = _head_offsets(t_mask, QK_NOPE)
+    rope_idx, rope_mask = _head_offsets(t_mask, QK_ROPE)
+    v_idx, v_mask = _head_offsets(t_mask, V_HEAD)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
     nope_off = (
@@ -111,9 +109,6 @@ def _v1_flat_kernel(
     QK_NOPE: tl.constexpr,
     QK_ROPE: tl.constexpr,
     V_HEAD: tl.constexpr,
-    BLOCK_NOPE: tl.constexpr,
-    BLOCK_ROPE: tl.constexpr,
-    BLOCK_V: tl.constexpr,
     FP8_DTYPE: tl.constexpr,
     BLOCK: tl.constexpr,
     ENABLE_PDL: tl.constexpr,
@@ -126,9 +121,9 @@ def _v1_flat_kernel(
     mask = pair_idx < total
     t_idx = pair_idx // num_heads
     h_idx = pair_idx % num_heads
-    nope_idx, nope_mask = _head_offsets(mask, QK_NOPE, BLOCK_NOPE)
-    rope_idx, rope_mask = _head_offsets(mask, QK_ROPE, BLOCK_ROPE)
-    v_idx, v_mask = _head_offsets(mask, V_HEAD, BLOCK_V)
+    nope_idx, nope_mask = _head_offsets(mask, QK_NOPE)
+    rope_idx, rope_mask = _head_offsets(mask, QK_ROPE)
+    v_idx, v_mask = _head_offsets(mask, V_HEAD)
     nope_off = (
         t_idx[:, None] * k_nope_stride_t
         + h_idx[:, None] * k_nope_stride_h
@@ -240,13 +235,7 @@ def mla_kv_pack_quantize_fp8(
 
     fp8_tl_dtype = _FP8_DTYPE_MAP[fp8_dtype]
     kernel_choice, cfg = _pick_kernel(s, num_heads)
-    extra = {
-        "BLOCK_NOPE": triton.next_power_of_2(qk_nope),
-        "BLOCK_ROPE": triton.next_power_of_2(qk_rope),
-        "BLOCK_V": triton.next_power_of_2(v_head),
-    }
-    if enable_pdl:
-        extra["launch_pdl"] = True
+    extra = {"launch_pdl": True} if enable_pdl else {}
 
     if kernel_choice == "v0":
         block_s = cfg["BLOCK_S"]
