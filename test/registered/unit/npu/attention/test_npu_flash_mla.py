@@ -151,10 +151,11 @@ def test_dcp_prefill_metadata_prepares_index_k_gather_plan(backend):
     backend.token_to_kv_pool.full_kv_pool = SimpleNamespace(
         shard_index_k=True, index_page_size=4
     )
+    # The shorter request leaves a hole between valid pages in the flat table.
     backend.req_to_token = backend.req_to_token_pool.req_to_token = torch.tensor(
-        [list(range(32, 40)) + list(range(64, 72)), list(range(16, 24)) + [0] * 8]
+        [list(range(16, 24)) + [0] * 8, list(range(32, 40)) + list(range(64, 72))]
     )
-    batch = make_batch(ForwardMode.EXTEND, [13, 5])
+    batch = make_batch(ForwardMode.EXTEND, [5, 11])
     batch.seq_lens_cpu = batch.seq_lens.clone()
     batch.extend_seq_lens_cpu = batch.seq_lens.tolist()
     batch.extend_prefix_lens_cpu = [0, 0]
@@ -164,8 +165,8 @@ def test_dcp_prefill_metadata_prepares_index_k_gather_plan(backend):
         backend.init_forward_metadata(batch)
 
     pages, block_table = backend.forward_metadata.index_k_prefill_gather_plan
-    assert pages.tolist() == [4, 8, 2]
-    assert block_table.tolist() == [[0, 1, 2, 3], [4, 5, 0, 0]]
+    assert pages.tolist() == [2, 4, 8]
+    assert block_table.tolist() == [[0, 1, 0, 0], [2, 3, 4, 0]]
 
 
 def test_graph_metadata_preserves_prefix_and_stable_addresses(backend):

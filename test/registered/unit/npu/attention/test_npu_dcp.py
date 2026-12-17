@@ -294,8 +294,8 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
             self.partial = torch.arange(rows * heads * dim, dtype=torch.float32).view(
                 rows, heads, dim
             )
-            softmax_max = torch.zeros(heads, rows, 1)
-            softmax_max[96:] = 1
+            # A distinct maximum for each (row, head) exposes a wrong LSE slice.
+            softmax_max = self.partial[:, :, :1].transpose(0, 1)
             softmax_sum = torch.full((heads, rows, 1), 2.0)
             return self.partial, softmax_max, softmax_sum
 
@@ -319,6 +319,7 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
 
     def test_decode_passes_rank_local_metadata_to_operator(self):
         q, rope, k_nope, k_rope, topk = self._inputs(heads=96)
+        rope.fill_(2)
         batch = SimpleNamespace(forward_mode=_Mode(False))
         metadata = self._metadata()
         with patch.object(_dsa_dcp, "sparse_flash_attention", self.fake_op):
@@ -341,12 +342,12 @@ class TestNpuDcpSparseAttentionContract(CustomTestCase):
         self.assertEqual(call["sparse_mode"], 0)
         self.assertEqual(call["attention_mode"], 2)
         self.assertEqual(call["layout_kv"], "PA_BSND")
-        self.assertEqual(call["query"].shape, (2, 128, 4))
-        self.assertEqual(call["query_rope"].shape, (2, 128, 4))
+        for padded, original in ((call["query"], q), (call["query_rope"], rope)):
+            self.assertEqual(padded.shape, (2, 128, 4))
+            torch.testing.assert_close(padded[:, :96], original)
+            self.assertFalse(padded[:, 96:].any())
         torch.testing.assert_close(out, self.partial[:, : q.shape[1]])
-        torch.testing.assert_close(
-            lse, torch.full(q.shape[:2], torch.tensor(2.0).log())
-        )
+        torch.testing.assert_close(lse, out[:, :, 0] + torch.tensor(2.0).log())
 
     def test_verify_replaces_query_lengths_and_uses_spec_metadata(self):
         rows = 4
@@ -577,14 +578,8 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
             patch.object(_dcp, "is_device_stream_capturing") as capturing,
             rc.get_parallel().override(dcp_group=group),
         ):
-            for mode, rows, capture, expected in (
-                (ForwardMode.DECODE, 511, False, out),
-                (ForwardMode.EXTEND, 512, False, out),
-                (ForwardMode.DECODE, 512, True, out),
-                (ForwardMode.DECODE, 512, False, projected),
-                (ForwardMode.TARGET_VERIFY, 512, True, projected),
-                (ForwardMode.DECODE, 512, False, projected),
-            ):
+
+            def check(mode, rows, expected, *, capture=False):
                 capturing.return_value = capture
                 batch = SimpleNamespace(forward_mode=mode)
                 q = out[:rows]
@@ -592,6 +587,16 @@ class TestNpuDcpBufferAndLseHelpers(CustomTestCase):
                     module, backend, batch, q, q, q, q
                 )
                 torch.testing.assert_close(result, expected[:rows, 1:])
+
+            check(ForwardMode.DECODE, 511, out)
+            check(ForwardMode.EXTEND, 512, out)
+            check(ForwardMode.DECODE, 512, out, capture=True)
+            with patch.object(module, "w_vc", module.w_vc.half()):
+                check(ForwardMode.DECODE, 512, out)
+            group.all_gather.assert_not_called()
+            check(ForwardMode.DECODE, 512, projected)
+            check(ForwardMode.TARGET_VERIFY, 512, projected, capture=True)
+            check(ForwardMode.DECODE, 512, projected)
         group.all_gather.assert_called_once_with(module.w_vc, dim=0)
 
     def test_lse_merge_world_size_one_is_identity(self):
