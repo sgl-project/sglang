@@ -36,6 +36,7 @@ import torch
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import (
     BaseContextParallelMetadata,
     ContextParallelStrategy,
@@ -460,7 +461,8 @@ class DSAInterleaveCPIndexerOverlap:
 
         attention = self.attention
         if not (
-            is_cuda()
+            envs.SGLANG_ENABLE_DSA_CP_KV_OVERLAP.get()
+            and is_cuda()
             and is_interleave_extend(self.forward_batch)
             and hasattr(attention.indexer, "topk_output_width")
         ):
