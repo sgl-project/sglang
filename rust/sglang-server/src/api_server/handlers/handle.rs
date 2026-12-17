@@ -12,7 +12,7 @@ use tokio::sync::{SetOnce, mpsc, watch};
 use crate::message::config::{DisaggregationMode, ServerArgs};
 use crate::message::finish_reason::{AbortReason, FinishKind};
 use crate::message::ids::Rid;
-use crate::message::request::{Request, RequestKind};
+use crate::message::request::{GenerateRequest, Request, RequestKind};
 use crate::message::response::{
     CachedTokensDetails, ChunkEvent, ChunkExtras, ResponseItem, ResponseSink,
 };
@@ -196,8 +196,8 @@ pub(super) struct CoreInner {
     pub(super) peer_abort_permits: tokio::sync::Semaphore,
     /// The pause flag and the model-facts cache; see `frontend_state`.
     pub(super) frontend: FrontendState,
-    /// The generation requests intake pushed to the local scheduler (see
-    /// [`CoreHandle::set_pushed_counters`]).
+    /// The generation requests this listener accepted and intake pushed to
+    /// the local scheduler (see [`CoreHandle::set_pushed_counters`]).
     pub(super) pushed: OnceLock<Arc<PushedCounters>>,
 }
 
@@ -310,13 +310,30 @@ impl CoreHandle {
     }
 
     /// Report `pushed`, intake's count of the generation requests it pushed
-    /// to the local scheduler, in `/v1/loads`; set once, at boot.
+    /// to the local scheduler, in `/v1/loads`, and count there the ones this
+    /// listener accepted and has not pushed yet; set once, at boot.
     pub(crate) fn set_pushed_counters(&self, pushed: Arc<PushedCounters>) {
         let _ = self.inner.pushed.set(pushed);
     }
 
-    /// `(requests, input tokens)` intake pushed to the local scheduler so far;
-    /// zeros when no count is wired.
+    /// Count `request`, a generation this listener accepted, with the input
+    /// ids it carries now, until intake pushes it to the local scheduler or
+    /// it is dropped before that (see
+    /// [`Unpushed`](crate::tokenizer_manager::channel::Unpushed)); nothing
+    /// when no count is wired. A token-in request's ids already hold its
+    /// media placeholders; a text request has none until it is tokenized, so
+    /// its tokens count from its push.
+    pub(super) fn count_unpushed(&self, request: &mut GenerateRequest) {
+        let input_tokens = request.input_ids.as_ref().map_or(0, |ids| ids.len() as u64);
+        request.unpushed = self
+            .inner
+            .pushed
+            .get()
+            .map(|pushed| pushed.accept(input_tokens));
+    }
+
+    /// `(requests, input tokens)` intake pushed to the local scheduler so far
+    /// plus those accepted and not pushed yet; zeros when no count is wired.
     pub(crate) fn pushed(&self) -> (u64, u64) {
         self.inner
             .pushed
@@ -460,6 +477,7 @@ pub(super) fn translate_runtime_error(error: Error) -> CoreError {
         Error::Validation(message) => CoreError::InvalidArgument(message),
         Error::Encode(error) => error.into(),
         Error::QueueFull(_) => CoreError::Overloaded("to_scheduler channel full".into()),
+        error @ Error::MmFamilyShed => CoreError::Shed(error.to_string()),
         Error::Disconnected => CoreError::Cancelled("client disconnected".into()),
         error => CoreError::Internal(error.to_string()),
     }
@@ -768,6 +786,10 @@ mod tests {
         assert!(matches!(
             translate_runtime_error(Error::QueueFull(crate::utils::error::QueueStage::Scheduler)),
             CoreError::Overloaded(message) if message == "to_scheduler channel full"
+        ));
+        assert!(matches!(
+            translate_runtime_error(Error::MmFamilyShed),
+            CoreError::Shed(message) if message.contains("high-water mark")
         ));
         assert!(matches!(
             translate_runtime_error(Error::Disconnected),
