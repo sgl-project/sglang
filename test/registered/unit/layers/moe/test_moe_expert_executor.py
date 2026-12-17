@@ -180,6 +180,9 @@ class _StandardA2ABackend:
     def is_flashinfer(self):
         return False
 
+    def is_ep_a2a(self):
+        return False
+
 
 class _DeepEPA2ABackend(_StandardA2ABackend):
     def is_deepep(self):
@@ -392,6 +395,7 @@ class TestMoeExpertExecutorResolution(CustomTestCase):
             oot = _RecordingOOTPlatform()
             cfg = SimpleNamespace(
                 model_type="gpt_oss",
+                vocab_size=32,
                 hidden_size=16,
                 intermediate_size=32,
                 num_hidden_layers=0,
@@ -423,10 +427,28 @@ class TestMoeExpertExecutorResolution(CustomTestCase):
 
             # Verify GptOssForCausalLM._load_normal_weights handles minimal executor
             # without experts.moe_tp_rank (zeros w2_weight_bias on moe_tp_rank=1).
-            dummy_model = gpt_oss.GptOssForCausalLM.__new__(gpt_oss.GptOssForCausalLM)
-            torch.nn.Module.__init__(dummy_model)
-            dummy_model.config = cfg
-            dummy_model.model = SimpleNamespace()
+            with (
+                get_parallel().override(
+                    pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=True),
+                    enable_dp_lm_head=False,
+                ),
+                mock.patch.object(
+                    gpt_oss,
+                    "GptOssModel",
+                    side_effect=lambda *a, **k: torch.nn.Module(),
+                ),
+                mock.patch.object(
+                    gpt_oss,
+                    "ParallelLMHead",
+                    side_effect=lambda *a, **k: torch.nn.Module(),
+                ),
+                mock.patch.object(
+                    gpt_oss,
+                    "LogitsProcessor",
+                    side_effect=lambda *a, **k: torch.nn.Module(),
+                ),
+            ):
+                dummy_model = gpt_oss.GptOssForCausalLM(cfg)
             dummy_experts = _FakeExecutor()
             bias_param = torch.nn.Parameter(torch.zeros(4, 16), requires_grad=False)
             seen_bias = []
