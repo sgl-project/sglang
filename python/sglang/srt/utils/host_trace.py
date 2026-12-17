@@ -103,17 +103,28 @@ def mark(code: int) -> None:
     _buf.extend((code, time.perf_counter_ns(), time.thread_time_ns()))
 
 
+# GLUE5 SGLANG_GLUE5_HT_DOUBLE=1: in every other block of 64 passes each GPU mark records a second event right
+# after its own (code + 200), so a reader can price one timing event in-server and correct the region spans.
+_DOUBLE = os.environ.get("SGLANG_GLUE5_HT_DOUBLE", "0") == "1"
+_npass = 0
+
+
 def gpu_mark(code: int) -> None:
     import torch
 
     e = _free_events.pop() if _free_events else torch.cuda.Event(enable_timing=True)
     e.record()
     _events.append((code, len(_buf) // 3, e))
+    if _DOUBLE and (_npass >> 6) & 1:
+        e2 = _free_events.pop() if _free_events else torch.cuda.Event(enable_timing=True)
+        e2.record()
+        _events.append((code + 200, len(_buf) // 3, e2))
     mark(code)
 
 
 def pass_begin() -> None:
-    global _pass_start, _main_ident
+    global _pass_start, _main_ident, _npass
+    _npass += 1
     if _main_ident is None:
         _main_ident = threading.get_ident()
         gc.callbacks.append(_gc_cb)
