@@ -8,7 +8,6 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention import flashinfer_batch_invariant as gate
 from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -62,21 +61,19 @@ class TestFlashInferBatchInvariantGate(CustomTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def use(self, cfg=None, model_config=None, *, enabled=True, sm100=True):
-        with envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.override(enabled):
-            with override_platform(is_sm100=sm100):
-                return gate.use_flashinfer_batch_invariant_attention(
-                    cfg or _cfg(), model_config or _model_config()
-                )
+    def use(self, cfg=None, model_config=None, *, sm100=True):
+        with override_platform(is_sm100=sm100):
+            return gate.use_flashinfer_batch_invariant_attention(
+                cfg or _cfg(), model_config or _model_config()
+            )
 
     def resolve(self, cfg):
-        with envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.override(True):
-            with override_platform(is_sm100=True):
-                with mock.patch(
-                    "sglang.srt.arg_groups.model_override_base.model_config_of",
-                    return_value=_model_config(),
-                ):
-                    return gate.flashinfer_batch_invariant_attention_of(cfg)
+        with override_platform(is_sm100=True):
+            with mock.patch(
+                "sglang.srt.arg_groups.model_override_base.model_config_of",
+                return_value=_model_config(),
+            ):
+                return gate.flashinfer_batch_invariant_attention_of(cfg)
 
     def test_on_for_a_covered_configuration(self):
         for head_dim in gate.SUPPORTED_HEAD_DIMS:
@@ -89,11 +86,7 @@ class TestFlashInferBatchInvariantGate(CustomTestCase):
                     )
                 )
 
-    def test_on_by_default(self):
-        self.assertTrue(envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.get())
-
-    def test_off_when_opted_out_or_not_deterministic(self):
-        self.assertFalse(self.use(enabled=False))
+    def test_off_when_not_deterministic(self):
         self.assertFalse(self.use(_cfg(enable_deterministic_inference=False)))
 
     def test_off_outside_the_covered_configurations(self):
@@ -160,14 +153,9 @@ class TestFlashInferBatchInvariantGate(CustomTestCase):
         self.assertFalse(self.resolve(_cfg(model_path="instance://model")))
 
     def test_radix_cache_kept_for_the_gate_fails_startup_on_fixed_split(self):
-        with envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.override(True):
-            with self.assertRaisesRegex(ValueError, "radix cache"):
-                gate.check_radix_cache_for_fixed_split_attention(
-                    radix_cache_enabled=True
-                )
-            gate.check_radix_cache_for_fixed_split_attention(radix_cache_enabled=False)
-        with envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.override(False):
+        with self.assertRaisesRegex(ValueError, "radix cache"):
             gate.check_radix_cache_for_fixed_split_attention(radix_cache_enabled=True)
+        gate.check_radix_cache_for_fixed_split_attention(radix_cache_enabled=False)
 
 
 class TestFlashInferCapability(CustomTestCase):

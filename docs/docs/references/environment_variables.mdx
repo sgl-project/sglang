@@ -420,7 +420,6 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_PCIE_IPC_MAX_NUMEL` | Elements the PCIe-IPC workspace is sized for; it cannot grow after construction. `0` derives it from the widest decode batch the runner captures for. Raising it hands larger reductions to the kernels, at roughly `2 * world_size * max_numel * itemsize` bytes per rank. | `0` |
 | `SGLANG_FLASHINFER_PREFILL_SPLIT_TILE_SIZE` | FlashInfer prefill split-tile size for deterministic attention. | `4096` |
 | `SGLANG_FLASHINFER_DECODE_SPLIT_TILE_SIZE` | FlashInfer decode split-tile size for deterministic attention. | `2048` |
-| `SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION` | Use FlashInfer's batch-invariant attention for deterministic inference on the flashinfer backend, instead of fixed-split FA2. Set to `0` to keep fixed-split FA2. Keeps the radix cache and unaligned prefill chunks; the split-tile settings above are not used. Requires a FlashInfer build with batch-invariant attention under CUDA graphs, a compute capability 10.x GPU, a bf16 model and KV cache, head dim 64/128/256, and plain causal attention; otherwise deterministic inference keeps the fixed-split path. With `--page-size` above 1 (a power of two up to 128), FlashInfer reads the KV pool in pages of that many tokens, which is faster than one index per token. | `true` |
 | `SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE` | Triton decode split-tile size for deterministic attention. | `256` |
 
 ## Speculative Decoding & Overlap

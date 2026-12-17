@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_flashinfer_available
 
@@ -32,9 +31,9 @@ _CUDA_GRAPH_WRAPPERS = (
 # Models that cap the attention logits when the config names no cap.
 _DEFAULT_LOGIT_CAP_ARCHITECTURES = ("Grok1ForCausalLM", "Grok1ModelForCausalLM")
 
-_OPT_OUT_HINT = (
-    "Set SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION=0 to use the fixed-split "
-    "FA2 deterministic path."
+_OTHER_BACKEND_HINT = (
+    "Use another deterministic attention backend, for example "
+    "--attention-backend triton."
 )
 
 
@@ -119,8 +118,6 @@ def use_flashinfer_batch_invariant_attention(
     """`cfg` is the resolved configuration, not the raw server arguments."""
     if not cfg.enable_deterministic_inference:
         return False
-    if not envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.get():
-        return False
     reason = _static_unsupported_reason(cfg, model_config)
     if reason is not None:
         if log:
@@ -154,13 +151,11 @@ def flashinfer_batch_invariant_attention_of(cfg: Any, *, log: bool = False) -> b
 
 def check_radix_cache_for_fixed_split_attention(*, radix_cache_enabled: bool) -> None:
     """Fixed-split FA2 is not invariant to the cached prefix."""
-    if (
-        radix_cache_enabled
-        and envs.SGLANG_ENABLE_FLASHINFER_BATCH_INVARIANT_ATTENTION.get()
-    ):
+    if radix_cache_enabled:
         raise ValueError(
             "The final server arguments rule out FlashInfer batch-invariant "
-            f"attention, but the radix cache was kept for it. {_OPT_OUT_HINT}"
+            "attention, but the radix cache was kept for it. "
+            f"{_OTHER_BACKEND_HINT}"
         )
 
 
@@ -199,7 +194,7 @@ def check_model_for_batch_invariant_attention(model_runner: ModelRunner) -> floa
     if reason is not None:
         raise ValueError(
             f"FlashInfer batch-invariant attention does not support this model: "
-            f"{reason}. {_OPT_OUT_HINT}"
+            f"{reason}. {_OTHER_BACKEND_HINT}"
         )
     return next(iter(scales))
 
