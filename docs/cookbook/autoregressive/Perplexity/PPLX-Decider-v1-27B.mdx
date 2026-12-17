@@ -5,6 +5,8 @@ modalities: [text]
 use_cases: [decision-making]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=decision-making">Decision Scoring</a></div>
+
 ## Deployment
 
 <a id="install" />
