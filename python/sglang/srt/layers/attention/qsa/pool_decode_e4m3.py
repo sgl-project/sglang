@@ -231,6 +231,7 @@ class _SplitKKernel:
         pdl,
         tail=0,
         tok_in=False,
+        q_post=False,
     ):
         assert group <= MAX_GROUP and CAP == 2 * 32 and CAP % WARPS == 0
         assert (CAP // WARPS) % 2 == 0
@@ -252,6 +253,9 @@ class _SplitKKernel:
         # tok_in: mIdx holds the expanded token selection [rows, ib * ratio + ratio - 1] (column ratio * b = block b's
         # first token or -1), read in place of the block ids block_indices_of would derive (QSA5 DEXT).
         self.tok_in = tok_in
+        # q_post: q comes from the grid ahead (QSA5 DDXF: the rope launch that also stores the new K/V), so it is
+        # read after the wait.
+        self.q_post = q_post
         assert self.smem_bytes() <= _SMEM_TWO_PER_SM, "two CTAs an SM"
 
     def smem_bytes(self) -> int:
@@ -465,6 +469,9 @@ class _SplitKKernel:
         sp_addr = cutlass.Int32(sP.iterator.toint())
         sq_addr = cutlass.Int32(sQ.iterator.toint())
 
+        if const_expr(self.pdl and self.q_post):
+            cute.arch.griddepcontrol_launch_dependents()
+            cute.arch.griddepcontrol_wait()
         # 1. Before the wait: the KV head's query heads (complete before the grid ahead of
         # this one released it) into shared memory, then the release.
         cpr: cutlass.Constexpr = dim // 8  # 16-byte pieces a row: one a lane
@@ -483,7 +490,7 @@ class _SplitKKernel:
             sQ[group + ze // dim, ze % dim] = cutlass.BFloat16(0.0)
         cute.arch.cp_async_wait_group(0)
         cute.arch.sync_threads()
-        if const_expr(self.pdl):
+        if const_expr(self.pdl and not self.q_post):
             # The merge waits before reading the partials and reads nothing before its wait
             # that the grid ahead of this one writes.
             cute.arch.griddepcontrol_launch_dependents()
@@ -796,13 +803,13 @@ def plan(rows: int, kv_heads: int, width: int) -> tuple[int, int]:
 
 @functools.lru_cache(maxsize=None)
 def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale, ib, ratio,
-                     map_shape, num_slots, k_strides, v_strides, pdl, lookup=None, tok_in=False):
+                     map_shape, num_slots, k_strides, v_strides, pdl, lookup=None, tok_in=False, q_post=False):
     """lookup: None (block indices), or (tail, idx_shape, req_dtype, lreq_dtype, cap_len, lq_dtype) for an MTP
     draft decode lookup."""
     kern = _SplitKKernel(group=group, width=width, splits=n_splits, tps=tps, scale=scale, ib=ib,
                          ratio=ratio, map_width=map_shape[1], num_slots=num_slots,
                          k_strides=k_strides, v_strides=v_strides, pdl=pdl,
-                         tail=0 if lookup is None else lookup[0], tok_in=tok_in)
+                         tail=0 if lookup is None else lookup[0], tok_in=tok_in, q_post=q_post)
     dev = "cuda"
     heads = q_shape[1]
     q = torch.empty_strided(q_shape, q_stride, dtype=torch.bfloat16, device=dev)
@@ -922,7 +929,7 @@ def supports_lookup(q, k_cache, look) -> bool:
 
 
 def sparse_decode_e4m3_lookup(q, k_cache, v_cache, req_to_token, row_requests, look, sequence_lens, loc, scale,
-                              gate=None, pdl=True):
+                              gate=None, pdl=True, q_post=False):
     """sparse_decode_e4m3 for MTP draft decode rows over a DeferredMtpSparseIndices `look` (the draft extend's
     borrowed selection + the tail drafted since), as _qsa_fused_kv_prepare(LOOKUP) + trtllm decode attend it.
     row_requests / look.requests / look.positions [rows] int32 or int64; sequence_lens [rows] int32."""
@@ -941,7 +948,8 @@ def sparse_decode_e4m3_lookup(q, k_cache, v_cache, req_to_token, row_requests, l
               look.positions.dtype)
     fn = _compiled_splitk(rows, tuple(q3.shape), tuple(q3.stride()), heads // kv_heads, width, n_splits, tps,
                           float(scale), width, 1, tuple(req_to_token.shape), k_cache.shape[0],
-                          tuple(k_cache.stride()[:2]), tuple(v_cache.stride()[:2]), bool(pdl), lookup)
+                          tuple(k_cache.stride()[:2]), tuple(v_cache.stride()[:2]), bool(pdl), lookup, False,
+                          bool(q_post))
     stream = cuda_drv.CUstream(torch.cuda.current_stream(dev).cuda_stream)
     fn(_dl(q3, 16), _ptr(k_cache, cutlass.Uint8), _ptr(v_cache, cutlass.Uint8), _dl(req_to_token),
        _dl(idx), _dl(row_requests), _dl(sequence_lens), _dl(sequence_lens), _dl(loc, 8),
