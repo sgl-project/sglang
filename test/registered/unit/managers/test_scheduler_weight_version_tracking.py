@@ -654,8 +654,8 @@ class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
                     export.side_effect = lambda model: events.append("export")
                     barrier.side_effect = lambda: events.append("barrier")
                     for module in (device, release_device):
-                        module.return_value.synchronize.side_effect = (
-                            lambda: events.append("sync")
+                        module.return_value.synchronize.side_effect = lambda: (
+                            events.append("sync")
                         )
                     result = manager.release_memory_occupation(
                         ReleaseMemoryOccupationReqInput(tags=tags)
