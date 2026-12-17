@@ -4595,9 +4595,9 @@ class Scheduler(
                     and not self.enable_priority_scheduling
                     and self.dllm_config is None
                 ):
-                    # Keep the first enqueue order across decode retractions. A local
-                    # ordinal avoids clock ties and leaves per-wait timing intact.
-                    if is_retracted and req.fcfs_order is not None:
+                    # Both decode and pause retractions keep the first enqueue
+                    # order. Only decode retractions reset storage prefetch above.
+                    if req.fcfs_order is not None:
                         at = bisect_left(
                             self.waiting_queue,
                             req.fcfs_order,

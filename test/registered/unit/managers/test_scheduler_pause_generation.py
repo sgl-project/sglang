@@ -320,6 +320,34 @@ class TestSchedulerPauseGeneration(CustomTestCase):
         scheduler.output_streamer = MagicMock()
         scheduler.update_running_batch(batch)
 
+    def test_retract_pause_preserves_plain_fcfs_order(self):
+        scheduler = self._new_scheduler()
+        scheduler.schedule_policy = "fcfs"
+        scheduler.enable_priority_scheduling = False
+        scheduler._next_fcfs_order = 0
+        scheduler.processed_tokens_counter = 0
+        scheduler._flush_linker_ingress_batch = MagicMock()
+        scheduler._uses_pp_linker_boundary = MagicMock(return_value=False)
+        scheduler._abort_on_queued_limit = MagicMock(return_value=False)
+        scheduler._prefetch_kvcache = MagicMock()
+
+        a, b = self._make_req("a"), self._make_req("b")
+        scheduler._add_request_to_queue(a)
+        original_order = a.fcfs_order
+        move([a], scheduler.running_reqs)
+        scheduler.running_batch = self._make_batch(scheduler, [a], with_tensors=True)
+        scheduler._add_request_to_queue(b)
+        a.storage_prefetch_retry_attempts = 2
+
+        scheduler.pause_generation(PauseGenerationReqInput(mode="retract"))
+        scheduler.continue_generation(
+            ContinueGenerationReqInput(torch_empty_cache=False)
+        )
+
+        self.assertEqual([req.rid for req in scheduler.waiting_queue], ["a", "b"])
+        self.assertEqual(a.fcfs_order, original_order)
+        self.assertEqual(a.storage_prefetch_retry_attempts, 2)
+
     def test_retract_takes_hisparse_staging_requests(self):
         scheduler = self._new_scheduler()
         # `older` was prefilled a step earlier and still waits for its host
