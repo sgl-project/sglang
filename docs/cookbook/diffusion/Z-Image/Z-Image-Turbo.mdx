@@ -30,6 +30,9 @@ Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installa
 
 Choose it when latency and a relatively small deployment footprint matter more than the editability or maximum capacity of larger image models. It is a generation-only checkpoint; use Qwen-Image-Edit or FLUX.2 when the request includes source images or identity-preserving edits.
 
+For the base model, use `Tongyi-MAI/Z-Image`. The eight-step recipe below
+is specific to Turbo.
+
 ## 3. Model Deployment
 
 This section provides deployment configurations optimized for different hardware platforms and use cases.

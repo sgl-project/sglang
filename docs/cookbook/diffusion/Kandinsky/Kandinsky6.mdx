@@ -56,6 +56,9 @@ the unpublished Kandinsky6 Diffusers implementation.
 | `kandinskylab/Kandinsky-6.0-Pro-distill-5s-Diffusers` | PiFlow | 10 | 1.0 |
 | `kandinskylab/Kandinsky-6.0-Pro-5s-Diffusers` | Flow-match Euler | 50 | 5.0 |
 
+The older `kandinskylab/Kandinsky-6.0-Pro-sft-5s-Diffusers` checkpoint is
+registered but not validated in this recipe.
+
 Pro-distill only accepts guidance 1.0 and does not encode a negative prompt.
 The scheduler is loaded from the checkpoint. For a local directory with an
 unrelated name, specify `--model-id Kandinsky-6.0-Pro-distill-5s-Diffusers` to
@@ -303,9 +306,8 @@ Validation uses synthetic adapters to check loading,
 strength changes, repeatability, and exact restoration of video and audio;
 it does not establish the quality of a community adapter.
 
-See the [model inventory](/docs/sglang-diffusion/compatibility_matrix) and the
-[super-resolution recipe](/cookbook/diffusion/Kandinsky/Kandinsky6-SR) for the
-separate video SR pipeline.
+For video upscaling, see the separate
+[super-resolution recipe](/cookbook/diffusion/Kandinsky/Kandinsky6-SR).
 
 ## 5. Download a completed video
 

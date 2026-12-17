@@ -34,6 +34,10 @@ The native pipeline keeps prompt rewriting and diffusion behind one OpenAI-compa
 image endpoint. Rewriting is enabled by default for stronger prompt expansion, but
 each request can disable it when lower latency matters more than the rewritten prompt.
 
+For image editing, use `meituan-longcat/LongCat-Image-Edit` or
+`meituan-longcat/LongCat-Image-Edit-Turbo` instead of the text-to-image
+checkpoint in this recipe.
+
 ## 3. Serve the model
 
 ```bash Command

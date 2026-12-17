@@ -211,9 +211,10 @@ class FunctionCallParser:
             )
 
         if isinstance(detector, Glm47MoeDetector):
-            detector.use_full_assistant_constraint = not (
-                self.tool_strict_level >= ToolStrictLevel.PARAMETER
-                or any(tool.function.strict for tool in tools)
+            detector.use_full_assistant_constraint = (
+                envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
+                and self.tool_strict_level < ToolStrictLevel.PARAMETER
+                and not any(tool.function.strict for tool in tools)
             )
         if isinstance(tool_choice, dict):
             tool_choice = ToolChoice(function={"name": tool_choice["name"]})
@@ -620,6 +621,20 @@ class FunctionCallParser:
             for tool in self.tools
         ]
 
+    def constrains_auto_tool_choice(self) -> bool:
+        """Whether automatic tool choice takes the tools' structural tag."""
+        return (
+            any(tool.function.strict for tool in self.tools)
+            or self.tool_strict_level >= ToolStrictLevel.FUNCTION
+        )
+
+    def uses_full_assistant_constraint(self) -> bool:
+        """Whether this parser generates a full-assistant EBNF constraint."""
+        return (
+            isinstance(self.detector, Glm47MoeDetector)
+            and self.detector.parses_required_natively()
+        )
+
     def get_structure_constraint(
         self,
         tool_choice: Union[ToolChoice, Literal["auto", "required"]],
@@ -640,7 +655,7 @@ class FunctionCallParser:
         """
         is_required = tool_choice == "required" or isinstance(tool_choice, ToolChoice)
         should_constrain_auto = (
-            tool_choice == "auto" and self._constrains_auto_arguments()
+            tool_choice == "auto" and self.constrains_auto_tool_choice()
         )
         structural_tag_tools = self.structural_tag_tools()
         if isinstance(self.detector, ResponseTemplateToolDetector):
@@ -656,10 +671,7 @@ class FunctionCallParser:
             should_constrain_auto = False
 
         try:
-            if (
-                isinstance(self.detector, Glm47MoeDetector)
-                and self.detector.parses_required_natively()
-            ):
+            if self.uses_full_assistant_constraint():
                 functions = (
                     [
                         tool.function
@@ -771,7 +783,7 @@ class FunctionCallParser:
         if max_whitespace_cnt is not None and max_whitespace_cnt <= 0:
             # xgrammar rejects it, as it does for the plain json path.
             return None
-        strict_arguments = self._constrains_auto_arguments()
+        strict_arguments = self.constrains_auto_tool_choice()
         try:
             structural_tag = self.detector.get_answer_structural_tag(
                 tools=self.structural_tag_tools() if strict_arguments else self.tools,
@@ -789,9 +801,3 @@ class FunctionCallParser:
         if structural_tag is None:
             return None
         return ("structural_tag", structural_tag)
-
-    def _constrains_auto_arguments(self) -> bool:
-        return (
-            any(tool.function.strict for tool in self.tools)
-            or self.tool_strict_level >= ToolStrictLevel.FUNCTION
-        )

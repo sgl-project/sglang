@@ -70,6 +70,7 @@ mint broken-links --check-anchors --check-redirects
 The static checks validate the generated tags, command configuration, and introduction.
 Mintlify validation then catches MDX, navigation, and internal-link problems.
 
-For runtime concepts and platform support, see the
-[SGLang Diffusion documentation](/docs/sglang-diffusion/index) and
-[supported model catalog](/docs/sglang-diffusion/compatibility_matrix).
+The [Diffusion overview](/cookbook/diffusion/intro) uses the generated index.
+Keep checkpoint IDs and deployment limitations in the recipe, not in a separate
+model list. For runtime concepts and platform support, see the
+[SGLang Diffusion documentation](/docs/sglang-diffusion/index).

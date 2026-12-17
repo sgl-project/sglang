@@ -28,6 +28,9 @@ import { config } from '/src/snippets/configs/tencent/hunyuan-image3.jsx';
 
 Choose it when one checkpoint must handle both generation and reference-based editing. Its 80B total parameters, despite approximately 13B active per token, make weight residency a major deployment constraint. This recipe covers the Instruct checkpoint, not the separate distilled release. Start with tensor parallelism and the default 50-step, guidance-2.5 sampling profile before testing acceleration options.
 
+The registry also recognizes `tencent/HunyuanImage-3.0`. The editing
+examples below use the Instruct checkpoint.
+
 ## 3. Reference-image editing
 
 Use the same server with the images edit endpoint. Repeat `image[]` for multiple reference images. The file paths below are local to the client.

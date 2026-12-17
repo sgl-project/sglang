@@ -816,6 +816,7 @@ class ModelConfig:
         inkling2_loop_num_passes: Optional[int] = None,
         inkling2_loop_share_cache: bool = False,
         load_format: Optional[str] = None,
+        allow_legacy_dspine: bool = False,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -859,6 +860,10 @@ class ModelConfig:
                     target_model_path=model_cfg.model_path,
                     target_revision=model_cfg.revision,
                 )
+        else:
+            config_kwargs["allow_legacy_dspine"] = is_draft_model and (
+                allow_legacy_dspine or speculative_algorithm == "DSPINE"
+            )
         self.hf_config = copy.deepcopy(
             config_reader(
                 self.model_path,
@@ -1293,6 +1298,7 @@ class ModelConfig:
             disable_hybrid_swa_memory=cfg.disable_hybrid_swa_memory,
             model_config_parser=cfg.model_config_parser,
             speculative_algorithm=cfg.speculative_algorithm,
+            allow_legacy_dspine=is_draft_model and cfg._allow_legacy_dspine,
             uocr_v2_default_context_len=UocrDocumentConfig.from_args(
                 cfg
             ).default_context_length(),
@@ -1530,6 +1536,13 @@ class ModelConfig:
         ):
             self.hf_config = self.hf_text_config
             self.hf_config.architectures = ["Step3p5MTP"]
+        if is_draft_model and self.hf_config.architectures[0] in (
+            "Step5ForCausalLM",
+            "Step5ForConditionalGeneration",
+        ):
+            self.hf_config = copy.deepcopy(self.hf_text_config)
+            self.hf_text_config = self.hf_config
+            self.hf_config.architectures = ["Step5MTP"]
         if is_draft_model and self.hf_config.architectures[0] in [
             "BailingMoeV2ForCausalLM",
             "BailingMoeForCausalLM",
@@ -2612,6 +2625,8 @@ class ModelConfig:
             "w8a8_int8": ["compressed-tensors", "compressed_tensors"],
             "w8a8_fp8": ["compressed-tensors", "compressed_tensors"],
             "auto-round-int8": ["compressed-tensors", "compressed_tensors"],
+            # AutoRound's llm_compressor export writes quant_method="compressed-tensors".
+            "auto-round": ["compressed-tensors", "compressed_tensors"],
         }
         if self.quantization is not None:
             self.quantization = self.quantization.lower()
@@ -3463,7 +3478,10 @@ def get_hybrid_layer_ids(
         full_attention_layer_ids = [
             i for i, x in enumerate(layer_types) if x == "full_attention"
         ]
-    elif "InklingForConditionalGenerationMTP" in model_architectures:
+    elif (
+        "InklingForConditionalGenerationMTP" in model_architectures
+        or "Step5MTP" in model_architectures
+    ):
         # Runner-local layer setup selects one depth from these shared lists,
         # including when every draft depth uses full attention.
         local_set = set(hf_text_config.mtp_local_layer_ids)

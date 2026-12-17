@@ -64,9 +64,10 @@ class _FakeProcess:
 class TestLaunchServerShutdown(unittest.TestCase):
     def test_pool_failure_releases_previously_started_roles(self):
         args = SimpleNamespace(
-            host="127.0.0.1",
+            host="0.0.0.0",
             enable_metrics=False,
             scheduler_port=15000,
+            scheduler_endpoint="tcp://127.0.0.1:15000",
             disagg_dispatch_policy="round_robin",
             disagg_timeout=30,
             for_disagg_role=lambda role, **overrides: SimpleNamespace(
@@ -86,7 +87,7 @@ class TestLaunchServerShutdown(unittest.TestCase):
                 patch.object(ls, "_find_available_port", side_effect=lambda port: port),
                 patch.object(ls, "_start_scheduler_processes", side_effect=starts),
                 patch.object(ls, "resolve_sampling_params_cls"),
-                patch.object(ls, "DiffusionServer", return_value=router),
+                patch.object(ls, "DiffusionServer", return_value=router) as server,
             ):
                 with self.assertRaises(RuntimeError):
                     ls.launch_pool_disagg_server(args, [[0]], [[1]], [[0]])
@@ -94,6 +95,11 @@ class TestLaunchServerShutdown(unittest.TestCase):
                     self.assertTrue(worker.terminated and worker.killed)
                 if failure == "router":
                     router.stop.assert_called_once()
+                    for role in ("encoder", "denoiser", "decoder"):
+                        endpoints = server.call_args.kwargs[f"{role}_work_endpoints"]
+                        self.assertTrue(endpoints[0].startswith("tcp://127.0.0.1:"))
+                        result = server.call_args.kwargs[f"{role}_result_endpoint"]
+                        self.assertTrue(result.startswith("tcp://127.0.0.1:"))
 
     @unittest.skipUnless(sys.platform == "linux", "uses CPU-only fork and SIGALRM")
     def test_startup_waits_for_all_ranks_and_cleans_up_failures(self):

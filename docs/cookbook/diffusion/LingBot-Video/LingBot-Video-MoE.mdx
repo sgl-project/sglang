@@ -107,7 +107,10 @@ Sequence parallelism splits the sequence, not the weights, so every rank still h
 
 `--tp-size`, `--ulysses-degree`, `--ring-degree`, and CFG parallel can be combined, and their degrees multiply out to `--num-gpus`. Left unset they are chosen for you: on two or more GPUs CFG parallel takes a degree of 2 and sequence parallelism gets the rest, so 8 GPUs run CFG parallel with `--ulysses-degree 4`. Pinning the full width to sequence parallelism, as the example above does, turns CFG parallel off. Pinning only part of it does not: `--num-gpus 8 --ulysses-degree 4` on its own is refused at startup, because the remaining factor of 2 is unaccounted for. Add `--enable-cfg-parallel` to claim it.
 
-Image conditioning does not support sequence parallelism, see 5.2, and `num_attention_heads` divided by `--tp-size` must stay divisible by `--ulysses-degree`; the server refuses the configuration at startup otherwise. The full list of supported optimizations is in the [compatibility matrix](/docs/sglang-diffusion/compatibility_matrix).
+Image conditioning does not support sequence parallelism (see 5.2).
+For text-to-video, `num_attention_heads` divided by `--tp-size` must be
+divisible by `--ulysses-degree`; the server rejects other configurations
+at startup.
 
 `torch.compile` is not enabled by default for this model, including under `--performance-mode speed`. Benchmark it on your own hardware before enabling it: whether it pays off depends on the GPU.
 

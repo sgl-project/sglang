@@ -354,10 +354,10 @@ def test_launch_server_and_usercustomize_autodetect_sglang_cpu(
             id="multinode-tp",
         ),
         pytest.param(
-            {"tp_size": 4, "dcp_size": 2},
+            {"tp_size": 4, "attn_cp_size": 2, "moe_dp_size": 2},
             NotImplementedError,
-            "--dcp-size=2",
-            id="tp4-dcp",
+            "--moe-dp-size=2",
+            id="tp4-moe-dp",
         ),
     ],
 )

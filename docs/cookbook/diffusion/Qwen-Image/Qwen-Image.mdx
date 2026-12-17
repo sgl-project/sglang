@@ -30,6 +30,9 @@ Follow the [SGLang Diffusion installation guide](/docs/sglang-diffusion/installa
 
 This page covers generation rather than editing: use Qwen-Image-Edit when an existing image, subject identity, or untouched region must be preserved. The full checkpoint is memory-heavy, while the validated ModelOpt NVFP4 release provides a supported low-precision deployment option with an expected quality tradeoff.
 
+For the pre-quantized checkpoint, use `nvidia/Qwen-Image-NVFP4` and check
+the [quantization requirements](/docs/sglang-diffusion/quantization).
+
 ## 3. Model Deployment
 
 This section provides deployment configurations optimized for different hardware platforms and use cases.
