@@ -78,6 +78,8 @@ pub(crate) fn load_chat_support(server_args: &ServerArgs) -> Option<ChatFormatte
         model_path: server_args.model_path.clone(),
         revision: server_args.revision.clone(),
         chat_template: server_args.chat_template.clone(),
+        tool_call_parser: None,
+        hf_chat_template_name: None,
     });
     if let Some(error) = error {
         tracing::warn!(%error, "OpenAI chat completions disabled");

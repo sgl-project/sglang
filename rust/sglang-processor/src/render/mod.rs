@@ -503,18 +503,18 @@ impl ChatFormatter {
     pub fn resolve_thinking(
         &self,
         args: &mut Option<HashMap<String, Value>>,
-        tools_enabled: bool,
+        _tools_enabled: bool,
         named_tool_choice: bool,
     ) -> Option<bool> {
         match self {
             ChatFormatter::HuggingFace { thinking, .. }
             | ChatFormatter::KimiK25 { thinking, .. }
             | ChatFormatter::Qwen38 { thinking, .. }
-            | ChatFormatter::Step3p5 { thinking, .. } => thinking
-                .for_request(tools_enabled)
-                .apply(args, named_tool_choice),
+            | ChatFormatter::Step3p5 { thinking, .. } => {
+                thinking.default_policy().apply(args, named_tool_choice)
+            }
             ChatFormatter::KimiK3 => ThinkingTemplates::native(true, true)
-                .for_request(tools_enabled)
+                .default_policy()
                 .apply(args, named_tool_choice),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 let enabled = deepseek_v4_thinking(

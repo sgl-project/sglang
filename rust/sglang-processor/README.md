@@ -70,6 +70,7 @@ plus the encode without them, whatever `tokenizer.json`'s post-processor adds.
 ```rust
 select_chat_formatter(&ChatFormatterOptions) -> (Option<ChatFormatter>, Option<String>)
 load_chat_formatter(tokenizer_config, model_path, model_type, chat_template) -> Result<ChatFormatter, TemplateError>
+ChatFormatter::from_tokenizer_config_with_options(config, model_type, hf_chat_template_name) -> Result<ChatFormatter, TemplateError>
 ChatFormatter::render_prompt(&dyn OAIChatLikeRequest) -> Result<RenderedPrompt, TemplateError>
 ChatFormatter::render_request(serde_json::Value, &default_kwargs) -> Result<(RenderedPrompt, String), TemplateError>  // Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8, StepFun
 ChatFormatter::render_request_with_media(serde_json::Value, &default_kwargs) -> Result<MediaPrompt, TemplateError>  // MiniMax-M3
@@ -84,9 +85,36 @@ requested_thinking(&body) -> Option<bool>
 extract_images(&messages) -> Vec<String>
 ```
 
-`select_chat_formatter` (`selection.rs`) picks a formatter from
-`config.json`. A `ChatFormatterOptions::chat_template` override skips the
-native formatters.
+`select_chat_formatter` (`selection.rs`) is the full checkpoint resolver: it picks
+a formatter from `config.json`, checkpoint template files (`chat_template.jinja`,
+`additional_chat_templates/<stem>.jinja`, and `chat_template.json`),
+`ChatFormatterOptions::tool_call_parser`, and
+`ChatFormatterOptions::hf_chat_template_name`. In contrast, `load_chat_formatter`
+(`loader.rs`) is the lower-level single-file loader over a `tokenizer_config.json`
+path without checkpoint directory discovery, `hf_chat_template_name`,
+`tool_call_parser`, or native encoder dispatch.
+
+Selection precedence mirrors Python's `TemplateManager` and
+`chat_encoding.resolve_chat_encoding_spec`:
+1. An explicit non-empty `hf_chat_template_name` miss or broken `--chat-template`
+   path fails loudly rather than falling through to native or parser overrides.
+2. A legacy `ChatFormatterOptions::chat_template` override (built-in name or
+   legacy JSON) or a model-path-inferred legacy template skips native and parser
+   overrides, whereas a valid `.jinja` or HF-JSON override preserves
+   `tool_call_parser` and native selection.
+3. `ChatFormatterOptions::tool_call_parser` selects or overrides native encoders:
+   `"deepseekv41"` and `"deepseekv4"` select DeepSeek-V4.1 / V4 and require the
+   checkpoint's fast `tokenizer.json` with DeepSeek's recipe special tokens in its
+   added vocabulary (failing startup when the fast tokenizer is missing or lacks
+   required tokens; config-selected DeepSeek-V4 / V4.1 checkpoints with a loaded
+   tokenizer validate the same recipe tokens); `"deepseekv32"` selects Dynamo's
+   native DeepSeek-V3.2 compat formatter (`ChatFormatter::HuggingFace`, declining
+   `render_request`); `"kimi_k3"` selects `ChatFormatter::KimiK3`, or downgrades
+   to `ChatFormatter::HuggingFace` (declining `render_request`) on a non-Kimi
+   checkpoint that ships its own HF Jinja template.
+4. Otherwise `config.json` identity (`DeepseekV41`, `DeepseekV4`, `KimiK3`,
+   `Inkling` / `INKLING2_ARCHS`), checkpoint Jinja templates, and template-less
+   native fallbacks (`DeepseekV3` / Dynamo native formatters) apply in order.
 
 | Model | Formatter |
 |---|---|
@@ -103,10 +131,19 @@ native formatters.
 `load_chat_formatter` (`loader.rs`) follows Python's `template_manager.py`
 order: a built-in name first; with no `--chat-template`, a legacy template
 inferred from the model path, then the tokenizer config's Jinja template; with a
-`--chat-template` file (`.jinja` or JSON), that file. On a missing template, the
-error string is returned so the host can report it per request. Legacy
-conversation templates encode whole prompts with `add_special_tokens=true` via
-`TextTokenizer::encode_chat_with_special_tokens` and
+`--chat-template` file (`.jinja` or JSON), that file. When invoked via
+`select_chat_formatter`, checkpoint template files (`chat_template.jinja` as
+`"default"` and sorted `additional_chat_templates/<stem>.jinja`, with
+`additional_chat_templates/default.jinja` overwriting root `chat_template.jinja`)
+replace `tokenizer_config.json`'s embedded `chat_template`, matching
+Transformers' single-string vs named-dict semantics for `hf_chat_template_name`
+(a lone `"default"` file acts as a single unnamed string and ignores
+`hf_chat_template_name`; non-default `additional_chat_templates/*.jinja` files
+form a named map that completely replaces any embedded dict so shadowed names
+are not exposed, failing loudly when a requested name is absent). On a missing
+template, the error string is returned so the host can report it per request.
+Legacy conversation templates encode whole prompts with `add_special_tokens=true`
+via `TextTokenizer::encode_chat_with_special_tokens` and
 `ChatFormatter::adds_special_tokens_on_encode` (prepending `restored_bos` when
 applicable).
 
@@ -174,12 +211,36 @@ SGLang's Python serving path rendered and tokenized, written by
 add a model, follow the
 [`processor-model-parity`](../../.agents/skills/processor-model-parity/SKILL.md)
 skill.
+`legacy-bos.json` includes an offline tokenizer (`tests/fixtures/tiny-chat/`)
+and full expected IDs; pinned Kimi K3 cases additionally exercise the real
+checkpoint tokenizer (`tests/scripts/cache_chat_tokenizers.sh`).
+`tests/fixtures/selection_parity.json` (generated by
+`tests/scripts/generate_selection_parity.py`, verified by
+`tests/selection_parity.rs`) records Python prompts and token IDs for checkpoint
+template discovery layouts, `--hf-chat-template-name`, and `tool_call_parser`
+overrides (`deepseekv4` and `kimi_k3`). Regenerate it from `rust/sglang-processor`
+in a SGLang Python environment with `sgl-deepseek-recipe` installed and
+`moonshotai/Kimi-K3` cached at its pinned revision:
+
+```sh
+rust/sglang-processor/tests/scripts/cache_chat_tokenizers.sh
+cd rust/sglang-processor
+PYTHONPATH="$REPO/python" HF_HUB_CACHE=<hub cache> HF_HUB_OFFLINE=1 \
+    python tests/scripts/generate_selection_parity.py
+```
+
+To reproduce the required CPU checks:
+
+```sh
+rust/sglang-processor/tests/scripts/cache_chat_tokenizers.sh
+rust/sglang-processor/tests/scripts/cache_deepseek_files.sh
+SGLANG_TEST_REQUIRE_TOKENIZERS=1 cargo test --locked --manifest-path rust/Cargo.toml -p sglang-processor --all-features --test parity --test selection_parity
+```
+
 MiniMax cases can additionally carry `chat_template` to exercise a server-side
 template override with the same checkpoint tokenizer, and `with_images` to render
 on a multimodal server through `render_request_with_media`, checking the image
-sources too. `legacy-bos.json` includes an offline tokenizer
-(`tests/fixtures/tiny-chat/`) so legacy BOS encoding runs without cached
-checkpoints.
+sources too.
 
 ## mm
 
