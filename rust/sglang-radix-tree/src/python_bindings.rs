@@ -428,7 +428,7 @@ fn device_free_to_py(py: Python<'_>, free: DeviceFree) -> PyResult<Py<PyAny>> {
 
 /// Convert per-component freed device values into a Python dict keyed by
 /// component value.
-fn device_frees_to_py(py: Python<'_>, frees: DeviceFrees) -> PyResult<Py<PyDict>> {
+pub fn device_frees_to_py(py: Python<'_>, frees: DeviceFrees) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     for (ct, values) in frees {
         let values = values
