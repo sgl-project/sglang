@@ -366,7 +366,7 @@ def _topk_tile_lists(
     prefix = num_prefix_tiles
     keep = _compute_topk(sparsity, num_video_tiles)
     video_rows = scores[:, prefix:, :]
-    # serving takes vsa_h3_topk_lists for this branch; it stays as its reference
+    # CUDA uses vsa_h3_topk_lists here. MUSA also uses this path at runtime.
     if exempt or prefix == 0:
         picked = video_rows[:, :, prefix:].topk(keep, dim=-1).indices + prefix
         picked = picked.sort(dim=-1).values
@@ -424,8 +424,14 @@ class _Workspace:
     ) -> None:
         n_tiles = int(meta.variable_block_sizes.numel())
         self.n_tiles = n_tiles
-        self.use_sm100_kernel = can_use_vsa_block_sparse_sm100(
-            device.index, dtype, head_dim
+        self.use_twin_vsa = device.type == "musa"
+        if self.use_twin_vsa and (meta.uses_regions or meta.blocks_per_tile != 1):
+            raise ValueError(
+                "TwinVSA supports single-region FastH3 with 64-token tiles"
+            )
+        self.use_sm100_kernel = (
+            not self.use_twin_vsa
+            and can_use_vsa_block_sparse_sm100(device.index, dtype, head_dim)
         )
         n_tiles_padded = n_tiles + (n_tiles % 2 if self.use_sm100_kernel else 0)
         seq_pad = n_tiles_padded * VSA_H3_TILE_ELEMS
@@ -436,11 +442,14 @@ class _Workspace:
         self.pooled = torch.empty(
             (3, heads, n_tiles, head_dim), dtype=torch.float32, device=device
         )
+        self.block_sizes = torch.zeros(n_tiles_padded, dtype=torch.int32, device=device)
+        self.block_sizes[:n_tiles] = meta.variable_block_sizes
+        if self.use_twin_vsa:
+            # MATE consumes a fresh boolean mask, without CUDA's padded index lists.
+            return
         self.out_tiled = torch.empty(
             (heads, seq_pad, head_dim), dtype=dtype, device=device
         )
-        self.block_sizes = torch.zeros(n_tiles_padded, dtype=torch.int32, device=device)
-        self.block_sizes[:n_tiles] = meta.variable_block_sizes
         all_tiles = torch.arange(n_tiles, dtype=torch.int32, device=device)
         self.dense_index = torch.zeros(
             (heads, n_tiles_padded, n_tiles), dtype=torch.int32, device=device
@@ -512,6 +521,30 @@ def _get_workspace(
         )
         meta.workspace_cache["workspace"] = workspace
     return workspace
+
+
+def _twin_vsa_forward(
+    ws: _Workspace,
+    meta: VideoSparseAttentionH3Metadata,
+    scores: torch.Tensor | None,
+    sparsity: float,
+) -> torch.Tensor:
+    """Reuse the H3 selection policy and let MATE pair the current rows."""
+    from mate.twin_vsa import twin_vsa
+
+    q, k, v = ws.tiled[:3].unbind()
+    n = ws.n_tiles
+    mask = torch.ones((q.shape[0], n, n), device=q.device, dtype=torch.bool)
+    if (
+        sparsity > 0
+        and _compute_topk(sparsity, meta.num_video_tiles) < meta.num_video_tiles
+    ):
+        prefix = meta.num_prefix_tiles
+        indices = _topk_tile_lists(
+            scores, prefix, meta.num_video_tiles, sparsity, meta.exempt
+        )
+        mask[:, prefix:].zero_().scatter_(2, indices.long(), True)
+    return twin_vsa(q, k, v, mask, ws.block_sizes)
 
 
 def _select_kv_lists(
@@ -695,17 +728,21 @@ class VideoSparseAttentionH3Impl(AttentionImpl):
                 self.head_size**-0.5
             )
 
-        q2k_index, q2k_num = _select_kv_lists(ws, meta, scores, sparsity)
-        vsa_h3_block_sparse_attn_forward(
-            ws.tiled[0:1],
-            ws.tiled[1:2],
-            ws.tiled[2:3],
-            q2k_index[None],
-            q2k_num[None],
-            ws.block_sizes,
-            out=ws.out_tiled[None],
-            use_sm100_kernel=ws.use_sm100_kernel,
-        )
+        if ws.use_twin_vsa:
+            out_tiled = _twin_vsa_forward(ws, meta, scores, sparsity)
+        else:
+            q2k_index, q2k_num = _select_kv_lists(ws, meta, scores, sparsity)
+            vsa_h3_block_sparse_attn_forward(
+                ws.tiled[0:1],
+                ws.tiled[1:2],
+                ws.tiled[2:3],
+                q2k_index[None],
+                q2k_num[None],
+                ws.block_sizes,
+                out=ws.out_tiled[None],
+                use_sm100_kernel=ws.use_sm100_kernel,
+            )
+            out_tiled = ws.out_tiled
 
         out_compress = None
         if needs_compress:
@@ -719,7 +756,7 @@ class VideoSparseAttentionH3Impl(AttentionImpl):
 
         result = torch.empty(query.shape, dtype=query.dtype, device=query.device)
         vsa_h3_untile(
-            ws.out_tiled,
+            out_tiled,
             ws.tiled[3] if has_gate else None,
             out_compress if has_gate else None,
             meta.unpack_index,

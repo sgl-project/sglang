@@ -31,7 +31,6 @@ import math
 import torch
 import triton
 import triton.language as tl
-from triton.tools.tensor_descriptor import TensorDescriptor
 
 # BLOCK_M / BLOCK_N are structural, not tunable: the kernel indexes the top-k
 # list per BLOCK_M q-tile and addresses keys as kv_idx * BLOCK_N, so both must
@@ -277,6 +276,9 @@ def vsa_h3_block_sparse_attn_forward(
             num_stages=_ATTN_NUM_STAGES_PTR,
         )
         return out
+    # The MUSA Triton distribution need not expose CUDA tensor descriptors.
+    from triton.tools.tensor_descriptor import TensorDescriptor
+
     block = [1, 1, VSA_H3_KERNEL_BLOCK, head_dim]
     desc_q, desc_k, desc_v, desc_o = (
         TensorDescriptor.from_tensor(t, block_shape=block) for t in (q, k, v, out)
