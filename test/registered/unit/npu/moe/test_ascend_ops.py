@@ -52,6 +52,35 @@ def _topk(num_tokens, hidden=_HIDDEN, dtype=torch.bfloat16):
     )
 
 
+class TestAscendOpsPhases(CustomTestCase):
+    def test_draft_overrides_only_decode(self):
+        target = AscendOpsConfig(
+            prefill="allgather", decode="fused_op", ll_dispatch_alg="custom"
+        )
+        draft = AscendOpsConfig.from_json_str('{"decode":"low_latency"}', base=target)
+        self.assertEqual(target.decode, "fused_op")
+        self.assertEqual(draft.decode, "low_latency")
+        self.assertEqual(draft.prefill, target.prefill)
+        self.assertEqual(draft.ll_dispatch_alg, target.ll_dispatch_alg)
+
+    def test_only_fixed_dspark_prefill_skips_fused_decode(self):
+        raw = '{"prefill":"fused_op","decode":"fused_op"}'
+        for algorithm, switch, expected in (
+            ("DSPARK", False, "low_latency"),
+            ("DSPARK", True, "fused_op"),
+            ("EAGLE", False, "fused_op"),
+        ):
+            with self.subTest(algorithm=algorithm, switch=switch):
+                disagg = SimpleNamespace(
+                    disaggregation_mode="prefill", enable_pd_role_switch=switch
+                )
+                config = AscendOpsConfig.for_worker(
+                    raw, algorithm=algorithm, disagg=disagg
+                )
+                self.assertEqual(config.prefill, "fused_op")
+                self.assertEqual(config.decode, expected)
+
+
 class TestEpCommName(CustomTestCase):
     def test_uses_backend_name_and_caches_it(self):
         backend = MagicMock()

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from enum import Enum, IntEnum
 from typing import NamedTuple, Optional
 
@@ -141,7 +141,7 @@ class MoeA2ABackend(Enum):
         )
 
 
-@dataclass
+@dataclass(frozen=True)
 class AscendOpsConfig:
     """Configuration for the ``ascend_ops`` MoE A2A backend.
 
@@ -200,18 +200,9 @@ class AscendOpsConfig:
             raise ValueError(
                 f"moe-ascend-ops-config must be a JSON object, got {type(data).__name__}"
             )
-        unknown = set(data) - {
-            "prefill",
-            "decode",
-            "ll_dispatch_alg",
-            "ll_combine_alg",
-        }
+        unknown = data.keys() - {field.name for field in fields(cls)}
         if unknown:
-            raise ValueError(
-                f"moe-ascend-ops-config has unknown keys {sorted(unknown)}; "
-                "only 'prefill', 'decode', 'll_dispatch_alg' and "
-                "'ll_combine_alg' are supported"
-            )
+            raise ValueError(f"Unknown AscendOps fields: {sorted(unknown)}")
         if base is None:
             return cls(**data)
         for key in ("ll_dispatch_alg", "ll_combine_alg"):
@@ -219,31 +210,36 @@ class AscendOpsConfig:
                 raise ValueError(f"{key} must be a string")
         return replace(base, **data)
 
+    @classmethod
+    def for_worker(
+        cls,
+        raw: Optional[str],
+        *,
+        algorithm: Optional[str],
+        disagg,
+        base: Optional[AscendOpsConfig] = None,
+    ) -> AscendOpsConfig:
+        """Resolve one model's phases, applying draft overrides before worker policy."""
+        try:
+            config = cls.from_json_str(raw, base=base)
+        except ValueError as exc:
+            flag = (
+                "--moe-ascend-ops-config"
+                if base is None
+                else "--speculative-moe-ascend-ops-config"
+            )
+            raise ValueError(f"Invalid {flag}: {exc}") from exc
 
-def resolve_ascend_ops_modes(
-    target_json: Optional[str],
-    draft_json: Optional[str],
-    *,
-    algorithm: Optional[str],
-    disagg,
-) -> tuple[AscendOpsConfig, AscendOpsConfig]:
-    """Resolve the same phase choices for startup validation and dispatch."""
-    target = AscendOpsConfig.from_json_str(target_json)
-    try:
-        draft = AscendOpsConfig.from_json_str(draft_json, base=target)
-    except ValueError as exc:
-        raise ValueError(f"Invalid --speculative-moe-ascend-ops-config: {exc}") from exc
-
-    # Fixed DSpark prefill workers never run Decode. An inherited fused
-    # Decode would still trigger buffer sizing and weight preparation.
-    if (
-        algorithm == "DSPARK"
-        and disagg.disaggregation_mode == "prefill"
-        and not disagg.enable_pd_role_switch
-    ):
-        target = replace(target, decode="low_latency")
-        draft = replace(draft, decode="low_latency")
-    return target, draft
+        # Only fixed DSpark prefill workers skip Decode on both models.
+        # An inherited fused Decode would still size buffers and prepare weights.
+        if (
+            config.decode == "fused_op"
+            and algorithm == "DSPARK"
+            and disagg.disaggregation_mode == "prefill"
+            and not disagg.enable_pd_role_switch
+        ):
+            return replace(config, decode="low_latency")
+        return config
 
 
 class _MoeRunnerBackendPredicates:
@@ -615,15 +611,11 @@ def initialize_moe_config():
     moe.deepep_mode = DeepEPMode(exec_moe.deepep_mode)
     moe.deepep_config = exec_moe.deepep_config or ""
     if moe.a2a_backend.is_ascend_ops():
-        spec = get_spec()
-        target, draft = resolve_ascend_ops_modes(
+        moe.moe_ascend_ops_config = AscendOpsConfig.for_worker(
             exec_moe.moe_ascend_ops_config,
-            spec.speculative_moe_ascend_ops_config,
-            algorithm=spec.speculative_algorithm,
+            algorithm=get_spec().speculative_algorithm,
             disagg=get_disagg(),
         )
-        moe.moe_ascend_ops_config = target
-        moe.speculative_ascend_ops_config = draft
     moe.tbo_enabled = overlap.enable_two_batch_overlap
     moe.sbo_enabled = overlap.enable_single_batch_overlap
     if moe.sbo_enabled and is_cuda():
@@ -655,6 +647,7 @@ class MoeBackends(msgspec.Struct, frozen=True, kw_only=True):
     speculative_context: bool = False
     boundary_reduction: Optional[str] = None
     enable_w4a4_mxfp4_megamoe: bool = False
+    ascend_ops_config: Optional[AscendOpsConfig] = None
 
 
 def moe_backends_from_flags() -> MoeBackends:
@@ -670,6 +663,9 @@ def moe_backends_from_flags() -> MoeBackends:
         runner_backend=moe.runner_backend,
         runner_backend_explicit=moe.runner_backend_explicit,
         a2a_backend=moe.a2a_backend,
+        ascend_ops_config=moe.moe_ascend_ops_config
+        if moe.a2a_backend.is_ascend_ops()
+        else None,
         disable_fp4_allgather=bool(moe.disable_fp4_allgather),
         boundary_reduction=(
             get_exec().comm.boundary_reduction if exec_published else None
@@ -735,9 +731,18 @@ def draft_build_moe_backends(base: MoeBackends) -> MoeBackends:
     MMA type is ``--speculative-enable-w4a4-mxfp4-megamoe`` when set."""
     spec = get_spec()
     draft_w4a4 = spec.speculative_enable_w4a4_mxfp4_megamoe
+    ascend_ops = base.ascend_ops_config
+    if ascend_ops is not None and spec.speculative_moe_ascend_ops_config:
+        ascend_ops = AscendOpsConfig.for_worker(
+            spec.speculative_moe_ascend_ops_config,
+            algorithm=spec.speculative_algorithm,
+            disagg=get_disagg(),
+            base=ascend_ops,
+        )
     return msgspec.structs.replace(
         base,
         is_draft=True,
+        ascend_ops_config=ascend_ops,
         boundary_reduction=spec.speculative_boundary_reduction,
         enable_w4a4_mxfp4_megamoe=(
             base.enable_w4a4_mxfp4_megamoe if draft_w4a4 is None else draft_w4a4
@@ -918,9 +923,10 @@ def get_deepep_config() -> str:
 
 def get_moe_ascend_ops_config() -> AscendOpsConfig:
     """Return the validated ``ascend_ops`` configuration for the active scope."""
+    bound = bound_moe_backends()
+    if bound is not None and bound.ascend_ops_config is not None:
+        return bound.ascend_ops_config
     moe = get_flags().moe
-    if is_draft_moe_model() and moe.speculative_ascend_ops_config is not None:
-        return moe.speculative_ascend_ops_config
     if moe.moe_ascend_ops_config is None:
         moe.moe_ascend_ops_config = AscendOpsConfig()
     return moe.moe_ascend_ops_config

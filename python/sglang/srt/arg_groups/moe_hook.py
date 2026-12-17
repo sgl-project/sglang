@@ -32,7 +32,7 @@ from sglang.srt.configs.moe_model_registry import (
 )
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
-from sglang.srt.layers.moe.utils import AscendOpsConfig, resolve_ascend_ops_modes
+from sglang.srt.layers.moe.utils import AscendOpsConfig
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
 from sglang.srt.utils.aiter import use_aiter
@@ -878,36 +878,34 @@ def resolve_ascend_ops_speculative_draft(view: Any) -> dict:
             "--speculative-moe-ascend-ops-config requires a speculative draft "
             "using the ascend_ops backend."
         )
-    if view.moe_a2a_backend == "ascend_ops":
-        target, draft = resolve_ascend_ops_modes(
-            view.moe_ascend_ops_config,
-            view.speculative_moe_ascend_ops_config,
-            algorithm=view.speculative_algorithm,
-            disagg=view,
+    if view.moe_a2a_backend != "ascend_ops":
+        assert view.speculative_moe_a2a_backend != "ascend_ops", (
+            "The speculative draft MoE backend cannot be ascend_ops when the main "
+            f"MoE backend is {view.moe_a2a_backend!r}."
         )
-        if (
-            view.speculative_algorithm == "DSPARK"
-            and target.uses_fused_op
-            and draft.uses_fused_op
-        ):
-            _validate_dspark_mega_moe_geometry(view, target, draft)
-        logger.info(
-            "Effective AscendOps modes: target=%s, draft=%s",
-            target,
-            draft if has_draft else None,
-        )
-        if view.speculative_moe_a2a_backend != "ascend_ops":
-            logger.info(
-                "The main MoE backend is ascend_ops; setting the speculative "
-                "draft MoE backend to ascend_ops."
-            )
-        return {"speculative_moe_a2a_backend": "ascend_ops"}
+        return {}
 
-    assert view.speculative_moe_a2a_backend != "ascend_ops", (
-        "The speculative draft MoE backend cannot be ascend_ops when the main "
-        f"MoE backend is {view.moe_a2a_backend!r}."
+    target = AscendOpsConfig.for_worker(
+        view.moe_ascend_ops_config, algorithm=view.speculative_algorithm, disagg=view
     )
-    return {}
+    draft = AscendOpsConfig.for_worker(
+        view.speculative_moe_ascend_ops_config,
+        algorithm=view.speculative_algorithm,
+        disagg=view,
+        base=target,
+    )
+    if (
+        view.speculative_algorithm == "DSPARK"
+        and target.uses_fused_op
+        and draft.uses_fused_op
+    ):
+        _validate_dspark_mega_moe_geometry(view, target, draft)
+    logger.info(
+        "Effective AscendOps modes: target=%s, draft=%s",
+        target,
+        draft if has_draft else None,
+    )
+    return {"speculative_moe_a2a_backend": "ascend_ops"}
 
 
 def _deepep_v2_prefill_graph_enabled(cfg: Any, hf_config: Any) -> bool:
