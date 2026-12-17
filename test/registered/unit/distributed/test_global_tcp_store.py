@@ -6,13 +6,24 @@ register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
 import multiprocessing as mp
 import os
+import socket
 import unittest
 from datetime import timedelta
+
+import psutil
 
 from sglang.srt.utils.network import get_free_port
 from sglang.test.test_utils import CustomTestCase
 
 _WORLD_SIZE = 2
+
+
+def _find_own_ipv4():
+    for addrs in psutil.net_if_addrs().values():
+        for addr in addrs:
+            if addr.family == socket.AF_INET and not addr.address.startswith("127."):
+                return addr.address
+    return None
 
 
 def _create_store(rank, init_method, store_port, dynamic_ranks, env_ranks, results):
@@ -92,26 +103,41 @@ class TestGlobalTcpStoreMasterIp(CustomTestCase):
 
     def test_dynamic_keeps_rendezvous_host_owned_by_rank0(self):
         # Dynamic launches may open the store port only on the --dist-init-addr NIC.
-        self._run(
-            dynamic_ranks={0, 1}, rendezvous_host="localhost", expected_host="localhost"
-        )
+        own_ip = _find_own_ipv4()
+        if own_ip is None:
+            self.skipTest("no non-loopback IPv4 address on this host")
+        self._run(dynamic_ranks={0, 1}, rendezvous_host=own_ip, expected_host=own_ip)
+
+    def test_dynamic_skips_loopback_rendezvous_host(self):
+        # Peers on other nodes cannot reach rank 0 through its loopback.
+        self._run(dynamic_ranks={0, 1}, rendezvous_host="localhost")
 
     def test_init_method_with_query_string(self):
         # As set through SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.
         self._run(dynamic_ranks={0, 1}, query="?use_libuv=0")
 
 
-class TestIsOwnAddress(CustomTestCase):
-    def test_loopback_is_own(self):
-        from sglang.srt.distributed.parallel_state import _is_own_address
+class TestIsOwnRoutableAddress(CustomTestCase):
+    def test_own_nic_address(self):
+        from sglang.srt.distributed.parallel_state import _is_own_routable_address
 
-        self.assertTrue(_is_own_address("127.0.0.1"))
+        own_ip = _find_own_ipv4()
+        if own_ip is None:
+            self.skipTest("no non-loopback IPv4 address on this host")
+        self.assertTrue(_is_own_routable_address(own_ip))
+
+    def test_loopback_and_wildcard_are_skipped(self):
+        from sglang.srt.distributed.parallel_state import _is_own_routable_address
+
+        for host in ("127.0.0.1", "localhost", "::1", "0.0.0.0", "::"):
+            with self.subTest(host=host):
+                self.assertFalse(_is_own_routable_address(host))
 
     def test_foreign_address_is_not_own(self):
-        from sglang.srt.distributed.parallel_state import _is_own_address
+        from sglang.srt.distributed.parallel_state import _is_own_routable_address
 
         # TEST-NET-1 (RFC 5737), never assigned to a host.
-        self.assertFalse(_is_own_address("192.0.2.1"))
+        self.assertFalse(_is_own_routable_address("192.0.2.1"))
 
 
 if __name__ == "__main__":
