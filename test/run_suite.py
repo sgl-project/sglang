@@ -30,9 +30,8 @@ HW_MAPPING = {
     "mlu": HWBackend.MLU,
 }
 
-# Per-commit test suites. On a PR, NVIDIA and AMD base suites run with `run-ci`;
-# their extra-* suites and every other hardware's suites also need that
-# hardware's `run-ci-<hw>-extra` label (scripts/ci/opt_in_ci_tiers.json).
+# NVIDIA and AMD Base use `run-ci`. Non-NVIDIA Extra suites also use
+# `run-ci-<hw>-extra` (scripts/ci/opt_in_ci_tiers.json).
 PER_COMMIT_SUITES = {
     HWBackend.CPU: [
         "base-a-test-cpu",
@@ -72,6 +71,7 @@ PER_COMMIT_SUITES = {
         "extra-a-test-2-gpu-large-amd",
         # extra-b: 4-GPU tests that CUDA runs in extra-b (4-gpu-h100/b200).
         "extra-b-test-4-gpu-amd",
+        "extra-b-test-large-8-gpu-amd-mi35x",
     ],
     HWBackend.MUSA: [],
     HWBackend.CUDA: [
@@ -99,8 +99,7 @@ PER_COMMIT_SUITES = {
         "base-c-test-2-gpu-gb300",
         "base-c-test-4-gpu-gb300",
         "base-c-test-8-gpu-b300",
-        # extra-a / extra-b: label-gated PR opt-in suites in pr-test-extra.yml
-        # (tests still tagged per-commit but skipped on default PR runs).
+        # NVIDIA Extra runs on schedule or by dispatch. Use /rerun-test on PRs.
         "extra-a-test-1-gpu-small",
         "extra-a-test-1-gpu-large",
         "extra-a-test-2-gpu-large",
@@ -187,6 +186,9 @@ NIGHTLY_SUITES = {
     ],
     HWBackend.MUSA: [
         "nightly-test-1-gpu-musa",
+    ],
+    HWBackend.MLU: [
+        "nightly-test-1-mlu",
     ],
     HWBackend.CPU: [
         "nightly-test-cpu-intel",
@@ -464,7 +466,7 @@ def main():
         "--nightly",
         action="store_true",
         help=(
-            "Include tests registered with nightly=True (AMD/NPU/XPU/MUSA). "
+            "Include tests registered with nightly=True (AMD/NPU/XPU/MUSA/MLU). "
             "CUDA/CPU scheduled suites are selected by name and take no flag."
         ),
     )
