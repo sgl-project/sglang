@@ -1241,7 +1241,29 @@ def test_partial_single_patch_reuses_rows_without_evicting_hot_entries(cached):
     assert not mm_schedule._held_video_tails
 
 
-def test_cold_short_clips_do_not_evict_hot_rows_in_a_split_dp_request():
+@pytest.fixture
+def two_rank_video_encoder(monkeypatch):
+    # Both simulated ranks return the same row counts, so MAX preserves the flag.
+    device_group = object()
+
+    def reduce_flag(flag, op, group):
+        assert op == torch.distributed.ReduceOp.MAX
+        assert group is device_group
+        assert flag.item() == 0
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce_flag)
+    with get_parallel().override(
+        tp_size=2,
+        attn_tp_size=2,
+        moe_tp_size=2,
+        attn_tp_group=SimpleNamespace(device_group=device_group),
+    ):
+        yield
+
+
+def test_cold_short_clips_do_not_evict_hot_rows_in_a_split_dp_request(
+    two_rank_video_encoder,
+):
     mm_schedule.init_mm_embedding_cache(512)
     hot = _make_video(seed=42, groups=2)
     entry = mm_schedule.EmbeddingResult(embedding=torch.zeros(8, HIDDEN))
@@ -1255,7 +1277,6 @@ def test_cold_short_clips_do_not_evict_hot_rows_in_a_split_dp_request():
         mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
         mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
         get_mm().override(mm_enable_dp_encoder=True),
-        get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
     ):
         actual = _run_video_chunk(model.get_video_feature, videos, 0, 12)
     assert model.call_items == [2]
@@ -1263,7 +1284,9 @@ def test_cold_short_clips_do_not_evict_hot_rows_in_a_split_dp_request():
     _assert_chunks_equal([actual], [_expected_request_rows(videos, 0, 12)])
 
 
-def test_complete_long_clip_keeps_both_dp_shards_beside_short_clip():
+def test_complete_long_clip_keeps_both_dp_shards_beside_short_clip(
+    two_rank_video_encoder,
+):
     mm_schedule.init_mm_embedding_cache(0)
     model = _FrameGroupModel()
     videos = [_make_video(seed=1, groups=16), _make_video(seed=2, start=96, groups=1)]
@@ -1272,7 +1295,6 @@ def test_complete_long_clip_keeps_both_dp_shards_beside_short_clip():
         mm_schedule.envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.override(False),
         mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(None),
         get_mm().override(mm_enable_dp_encoder=True),
-        get_parallel().override(tp_size=2, attn_tp_size=2, moe_tp_size=2),
     ):
         actual = _run_video_chunk(model.get_video_feature, videos, 0, 102)
     assert model.call_items == [1, 2]

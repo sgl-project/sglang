@@ -202,7 +202,7 @@ class TestHeldRowAdmission(CustomTestCase):
         req = self._pending_chunk()
         adder = _Adder()
 
-        def advance_chunk(owner, truncation_align_size):
+        def advance_chunk(owner, chunk_tokens, truncation_align_size):
             adder.can_run_list.append(owner)
             return owner
 
@@ -227,7 +227,9 @@ class TestHeldRowAdmission(CustomTestCase):
         self.assertIs(req.owner_list, scheduler.chunked_reqs)
         req.init_next_round_input.assert_called_once_with()
         adder.add_chunked_req.assert_called_once_with(
-            req, scheduler.truncation_align_size
+            req,
+            scheduler.schedule_planner.next_chunk_tokens.return_value,
+            scheduler.truncation_align_size,
         )
 
     def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
