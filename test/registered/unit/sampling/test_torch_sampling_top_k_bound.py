@@ -17,9 +17,10 @@ from sglang.srt.layers.sampler import (
     top_k_top_p_min_p_filter_sorted_probs_torch,
     top_k_top_p_min_p_sampling_from_probs_torch,
 )
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
 VOCAB_SIZE = 4096
 BATCH_SIZE = 8
@@ -290,8 +291,12 @@ class TestSamplingTokenIdGather(CustomTestCase):
 class TestSamplingMaskTopKBounds(CustomTestCase):
     def test_mixed_top_k_capture_bounds_renorm_without_mutating_request(self):
         """A finite-k peer must not send TOP_K_ALL to a capture renorm operator."""
-        sampler = Sampler.__new__(Sampler)
-        torch.nn.Module.__init__(sampler)
+        enter_scope(self, published_topology())
+        enter_scope(
+            self,
+            get_parallel().override(tp_group=SimpleNamespace(device_group=None)),
+        )
+        sampler = Sampler()
         probs = torch.tensor([[0.4, 0.3, 0.2, 0.1], [0.1, 0.2, 0.3, 0.4]])
 
         def bounded_renorm(values, top_ks):
