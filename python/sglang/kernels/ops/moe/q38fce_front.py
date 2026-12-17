@@ -27,7 +27,8 @@ from .q38fce_tep import (BAC1, BAC2, BB2, J1E, J2E, NBAR, NBLK, TS_FC2W, prefetc
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
-XOPTS = ("pl", "np")          # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe only)
+XOPTS = ("pl", "np", "ph")    # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe only);
+                              # ph: pairs on the last NPC CTAs (FC1 jobs / FC2 units fill CTAs from 0)
 
 
 class FceFront(fe.FceTep):
@@ -40,6 +41,7 @@ class FceFront(fe.FceTep):
         self.opts = frozenset(opts)
         self.pl = "pl" in self.opts
         self.np = "np" in self.opts
+        self.p0 = grid - NPC if "ph" in self.opts else 0   # first pair CTA
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -86,9 +88,9 @@ class FceFront(fe.FceTep):
         for zz in cutlass.range_constexpr(4):
             for kk in cutlass.range_constexpr(4):
                 dv[zz, kk] = Int32(0)
-        item = bidx * EPI_WARPS + warp
+        item = (bidx - self.p0) * EPI_WARPS + warp
         if warp < EPI_WARPS:
-            if bidx < NPC:
+            if bidx >= self.p0 and bidx < self.p0 + NPC:
                 for i in cutlass.range_constexpr(CPL):
                     qg = ld_global_v4(wgu + Int64(item) * (H * 2) + (lane + 32 * i) * 16, nc=True)
                     qu = ld_global_v4(wgu + Int64(NPT + item) * (H * 2) + (lane + 32 * i) * 16, nc=True)
@@ -118,7 +120,7 @@ class FceFront(fe.FceTep):
         if tidx == 0:
             misc[d3._M_TAG] = _ldg(ctrl + d3.C_TAG * 4, sem="relaxed", scope="gpu") + 1
         if cutlass.const_expr(not self.np):
-            if bidx < NPC:
+            if bidx >= self.p0 and bidx < self.p0 + NPC:
                 if tidx == 4 * 32:
                     cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
                     for m in cutlass.range_constexpr(self.M):
@@ -186,9 +188,15 @@ class FceFront(fe.FceTep):
         """Warps 0-3 of CTAs < NPC: one shared gate_up pair per warp (x from this CTA's bulk copy), then count S."""
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        if bidx < NPC:
+        if bidx >= self.p0 and bidx < self.p0 + NPC:
             self._wait(xbar, 0)
+            if cutlass.const_expr(self.ts):
+                if tidx == 0:
+                    self._tsv(tsb, TS_SLOTS + 0, fe._gtimer())     # x ready (overwrites the entry clock)
             self._pair(wv, item, base, act)
+            if cutlass.const_expr(self.ts):
+                if tidx == 0:
+                    self._tsv(tsb, TS_SLOTS + 1, fe._gtimer())     # warp 0's pair done (overwrites the wait clock)
             cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
             if tidx == 0:
                 cute.arch.atomic_add(gptr(ctrl + C_S * 4), Int32(1), sem="release", scope="gpu")
