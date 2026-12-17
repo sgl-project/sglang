@@ -355,16 +355,11 @@ def region_signature(
     return repr((len(args), layout))
 
 
-def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
-    """Freeze a static tensor region. No argument or return storage is retained."""
-    outputs = result if isinstance(result, tuple) else (result,)
-    if not args or not outputs:
-        raise ValueError("empty region boundary")
-    for t in (*args, *outputs):
+def _region_tensors(tensors: tuple) -> tuple[TensorMeta, ...]:
+    for t in tensors:
         if not (
             isinstance(t, torch.Tensor)
             and t.is_cuda
-            and t.device == args[0].device
             and t.layout == torch.strided
             and t.is_contiguous()
             and t.numel()
@@ -372,7 +367,12 @@ def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
             and not t.is_neg()
         ):
             raise ValueError("expected nonempty contiguous CUDA tensors on one device")
-    inputs, out = _freeze_value(args), _freeze_value(outputs)
+    return _freeze_value(tensors)
+
+
+def _frozen_region_site(name, nodes, inputs, out):
+    if len({t.device_index for t in (*inputs, *out)}) > 1:
+        raise ValueError("expected region tensors on one device")
     return OpSite(
         op=name,
         nodes=nodes,
@@ -380,6 +380,80 @@ def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
         kwargs={"out": out},
         region_signature=region_signature(inputs, out),
     )
+
+
+def region_site(name: str, nodes: tuple, args: tuple, result: Any) -> OpSite:
+    """Freeze a static tensor region. No argument or return storage is retained."""
+    outputs = result if isinstance(result, tuple) else (result,)
+    return _frozen_region_site(
+        name, nodes, _region_tensors(args), _region_tensors(outputs)
+    )
+
+
+@dataclass
+class _SegmentedRegion:
+    names: tuple[str, ...]
+    graph: object
+    preserve_host_callbacks: bool
+    nodes: tuple = ()
+    barriers: list[set[int]] = field(default_factory=list)
+    handoffs: list[tuple[TensorMeta, ...]] = field(default_factory=list)
+    error: str = ""
+
+    def resolve(self, raw) -> list[OpSite]:
+        if self.error:
+            raise ValueError(self.error)
+        if (
+            len(self.names) < 2
+            or len(self.barriers) != len(self.names) - 1
+            or len(self.handoffs) != len(self.names) + 1
+        ):
+            raise ValueError(
+                "expected one region barrier between each pair of segments"
+            )
+        if len(set(self.names)) != len(self.names) or not all(self.names):
+            raise ValueError("expected distinct nonempty region segment names")
+        parts = topology.region_segments(
+            raw,
+            self.nodes,
+            self.barriers,
+            preserve_host_callbacks=self.preserve_host_callbacks,
+        )
+        sites = []
+        for i, (name, nodes) in enumerate(zip(self.names, parts, strict=True)):
+            site = _frozen_region_site(
+                name, nodes, self.handoffs[i], self.handoffs[i + 1]
+            )
+            # Each part has its own canary and frozen out= buffers. No handles
+            # from a barrier are ever passed to either splicer.
+            _check_region_body(nodes, site)
+            sites.append(site)
+        return sites
+
+
+_SEGMENTS: ContextVar[Optional[_SegmentedRegion]] = ContextVar(
+    "region_segments", default=None
+)
+
+
+@contextlib.contextmanager
+def region_barrier(*handoff: torch.Tensor):
+    """Keep the enclosed synchronization/callbacks between two named segments.
+
+    The producer returns exactly these tensors and the consumer takes them
+    as positional inputs. Outside segmented recording, run the block normally.
+    """
+    capture = _SEGMENTS.get()
+    if capture is None:
+        yield
+        return
+    before = {int(n) for n in driver.nodes(capture.graph)}
+    try:
+        capture.handoffs.append(_region_tensors(handoff))
+    except (ValueError, _Unfreezable) as exc:
+        capture.error = str(exc) or "unsupported region handoff"
+    yield
+    capture.barriers.append({int(n) for n in driver.nodes(capture.graph)} - before)
 
 
 def region_copy_binding(site: OpSite, params, *, removing=False) -> tuple:
@@ -469,6 +543,12 @@ def region_nodes(
     )
     if not ordered:
         raise ValueError("empty region")
+    _check_region_body(ordered, site, cached_table=cached_table)
+    return tuple(ordered)
+
+
+def _check_region_body(ordered, site, *, cached_table=False):
+    """Validate the payload after checking the complete chain's edges once."""
     upload = site.upload if site is not None else None
     if upload is not None and not cached_table:
         if len(ordered) < 2 or driver.node_kind(ordered[0]) != "memcpy":
@@ -501,7 +581,6 @@ def region_nodes(
             name = driver.kernel_node_at(node).name
             if is_collective(name) or is_random(name):
                 raise ValueError("region contains a collective or RNG kernel")
-    return tuple(ordered)
 
 
 def schedule_trace(graph, site: OpSite) -> tuple:
@@ -596,7 +675,7 @@ class GraphRegistry:
         self._tags: list[str] = []
         self._suspended = 0
         self._hook = None
-        self._pending_sites: dict[int, list[OpSite]] = {}
+        self._pending_sites: dict[int, list[OpSite | _SegmentedRegion]] = {}
         self._pending_errors: dict[int, dict[str, str]] = {}
         self._pending_tables: dict[int, list[torch.Tensor]] = {}
 
@@ -639,7 +718,7 @@ class GraphRegistry:
 
     def record_region(
         self,
-        name: str,
+        name: str | tuple[str, ...],
         fn: Callable,
         *args,
         preserve_host_callbacks: bool = False,
@@ -649,7 +728,8 @@ class GraphRegistry:
 
         The function may allocate its outputs. Any input mutations must be declared at verification.
         No communication, RNG or hidden side effects. Inputs stay alive until all outputs are produced.
-        Opt in only for unchanged boundary callbacks with externally owned code and data.
+        A tuple names successive computations separated by explicit ``region_barrier`` blocks.
+        Opt in only for unchanged callbacks with externally owned code and data.
         """
         return self._record(
             name,
@@ -686,9 +766,18 @@ class GraphRegistry:
         if cap_graph is None:
             return fn(*args, **kwargs)
         before_ids = {int(n) for n in driver.nodes(cap_graph)}
+        segmented = None
         if region and not schedule_only:
-            with _capture_uploads() as uploads:
-                out = fn(*args, **kwargs)
+            if isinstance(op_id, tuple):
+                segmented = _SegmentedRegion(
+                    op_id, cap_graph, preserve_host_callbacks is True
+                )
+            token = _SEGMENTS.set(segmented)
+            try:
+                with _capture_uploads() as uploads:
+                    out = fn(*args, **kwargs)
+            finally:
+                _SEGMENTS.reset(token)
             if uploads:
                 self._pending_tables.setdefault(int(cap_graph), []).append(
                     uploads[0].host
@@ -697,6 +786,21 @@ class GraphRegistry:
             uploads = []
             out = fn(*args, **kwargs)
         added = [n for n in driver.nodes(cap_graph) if int(n) not in before_ids]
+        if segmented is not None:
+            segmented.nodes = tuple(added)
+            try:
+                if kwargs or uploads or region_dispatch(fn) is not None:
+                    raise ValueError(
+                        "segmented regions require plain positional tensor calls"
+                    )
+                segmented.handoffs.insert(0, _region_tensors(args))
+                segmented.handoffs.append(
+                    _region_tensors(out if isinstance(out, tuple) else (out,))
+                )
+            except (ValueError, _Unfreezable) as exc:
+                segmented.error = str(exc) or "unsupported segment tensors"
+            self._pending_sites.setdefault(int(cap_graph), []).append(segmented)
+            return out
         if region:
             try:
                 if kwargs:
@@ -746,7 +850,22 @@ class GraphRegistry:
         owners = collections.Counter(int(n) for s in pending for n in s.nodes)
         for site in pending:
             nodes = site.nodes
-            if any(owners[int(n)] != 1 for n in nodes):
+            overlaps = any(owners[int(n)] != 1 for n in nodes)
+            if isinstance(site, _SegmentedRegion):
+                try:
+                    if overlaps:
+                        raise ValueError("overlaps another recorded site")
+                    segments = site.resolve(raw)
+                except ValueError as exc:
+                    errors.update(dict.fromkeys(site.names, str(exc)))
+                    continue
+                for part in segments:
+                    part.nodes = tuple(
+                        driver.find_in_clone(n, template) for n in part.nodes
+                    )
+                sites.extend(segments)
+                continue
+            if overlaps:
                 errors[site.op] = "overlaps another recorded site"
                 if site.region_signature:
                     continue
@@ -990,8 +1109,10 @@ def recorded_op(op_id: str):
     return deco
 
 
-def recorded_region(name: str, *, preserve_host_callbacks: bool = False):
-    """Record a tensor region; optionally retain trusted callbacks at its boundaries."""
+def recorded_region(
+    name: str | tuple[str, ...], *, preserve_host_callbacks: bool = False
+):
+    """Record a region or a tuple of named segments separated by ``region_barrier``."""
 
     def deco(fn):
         @functools.wraps(fn)

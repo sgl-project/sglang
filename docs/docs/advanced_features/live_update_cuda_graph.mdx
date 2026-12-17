@@ -164,10 +164,51 @@ Callbacks may not call CUDA APIs, refer to private intermediates of the
 replaced computation or depend on its implementation. Keep them out of both
 verification functions. Only normal replay should execute these side effects.
 
-An interior callback or synchronization node, a boundary-only region, a
-branch into the body, or a change to these side effects requires recapture.
-This support does not extend to `OpSwap`, schedule edits or isolated
-whole-graph `ReplayCheck`.
+For **synchronization or callbacks inside a linear region**, name each
+computation and mark the tensors passed across each group of side effects.
+For example, `A → B → Record → Host → Wait → C → D` can become
+`AB → Record → Host → Wait → CD`, but not a single fused kernel.
+
+```python
+from sglang.srt.live_update.cuda_graph.registry import recorded_region, region_barrier
+
+@recorded_region(("produce", "consume"), preserve_host_callbacks=True)
+def pipeline(x):
+    y = produce(x)
+    with region_barrier(y):
+        done.record()     # torch.cuda.Event(external=True)
+        enqueue_notice()  # enqueue the original CUDA host callback
+        ready.wait()      # another external event
+    return consume(y)
+
+def checked(name, reference, launcher, sample):
+    spec = RegionSwap(region=name, communication=KernelCommunication.LOCAL)
+    return verify_region_swap(spec, reference, launcher, [(sample,)])
+
+swaps = [
+    checked("produce", produce, fused_produce, sample),
+    checked("consume", consume, fused_consume, produce(sample)),
+]
+# Submit both swaps together, with op_impls keyed by "produce" and "consume".
+```
+
+`registry.record_region(("produce", "consume"), pipeline_fn, x, ...)` also
+works with an undecorated function. Use distinct names and one nonempty
+`region_barrier(*tensors)` between each pair of segments. The tensors are
+the complete output tuple of one segment and positional inputs of the next.
+Keep them live, unaliased and unchanged across the barrier. Each segment
+must satisfy the ordinary region contract on its own. Verify each changed
+segment against its pure reference, including representative intermediate
+values: matching the final result alone cannot verify a producer.
+
+Only event waits/records, external semaphore waits/signals and opted-in host
+callbacks may appear inside the block. The block marks existing nodes; it
+does not issue synchronization itself. Keep their resources alive through
+undo and never include them in a canary or replacement launcher. Unmarked
+interior effects, empty segments, branches into the chain, changes to the
+barrier itself and fusion across it require recapture. Segmented recording
+does not support table uploads or dispatch templates. This support does not
+extend to `OpSwap`, schedule edits or isolated whole-graph `ReplayCheck`.
 
 `RegionSwap` can replace **one child graph as a unit**. Record only the
 child node in the region, leaving neighboring operations outside. For example,

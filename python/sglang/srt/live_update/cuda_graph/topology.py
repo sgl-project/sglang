@@ -123,6 +123,7 @@ def ordered_subgraph_nodes(
     region=False,
     preserve_boundaries=False,
     preserve_host_callbacks=False,
+    internal_barriers: frozenset[int] = frozenset(),
 ) -> list:
     """Order a single-entry, single-exit linear chain.
 
@@ -186,11 +187,49 @@ def ordered_subgraph_nodes(
         while boundaries.get(ordered_ids[end - 1]) in _SUFFIX:
             end -= 1
         ordered_ids = ordered_ids[start:end]
-        if any(n in boundaries for n in ordered_ids):
+        if any(n in boundaries and n not in internal_barriers for n in ordered_ids):
             raise ValueError(
                 "only leading waits, trailing signals and boundary callbacks are supported"
             )
     return [by_id[nid] for nid in ordered_ids]
+
+
+def region_segments(graph, nodes, barriers, *, preserve_host_callbacks=False):
+    """Partition one finished chain at explicit, nonempty groups of side effects.
+
+    Validate the full chain before separating it. Checking the bodies in
+    isolation would miss a branch into a barrier or a bypass around it.
+    """
+    marked = frozenset().union(*barriers)
+    ordered = ordered_subgraph_nodes(
+        graph,
+        nodes,
+        region=True,
+        preserve_boundaries=True,
+        preserve_host_callbacks=preserve_host_callbacks,
+        internal_barriers=marked,
+    )
+    positions = {int(n): i for i, n in enumerate(ordered)}
+    parts = []
+    start = 0
+    for group in barriers:
+        if not group or not group <= positions.keys():
+            raise ValueError("expected a nonempty interior region barrier")
+        first = min(positions[n] for n in group)
+        end = first + len(group)
+        gap = ordered[first:end]
+        if first <= start or {int(n) for n in gap} != group:
+            raise ValueError("expected disjoint ordered barriers between computations")
+        if any(driver.node_kind(n) not in BOUNDARY_KINDS for n in gap):
+            raise ValueError(
+                "region barrier may only contain synchronization or callbacks"
+            )
+        parts.append(tuple(ordered[start:first]))
+        start = end
+    if start >= len(ordered):
+        raise ValueError("missing computation after region barrier")
+    parts.append(tuple(ordered[start:]))
+    return parts
 
 
 MAX_CHILD_DEPTH = 8

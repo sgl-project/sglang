@@ -30,6 +30,7 @@ from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
     RegionDispatch,
     get_registry,
     recorded_region,
+    region_barrier,
     upload_region_table,
 )
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
@@ -1251,6 +1252,163 @@ class TestRegionSwap(unittest.TestCase):
             finally:
                 step.undo()
             check(3)
+
+    def test_internal_events_and_callbacks_survive_segment_swaps(self):
+        cu = driver.cu
+        calls, handoffs = [], []
+        ready, done = torch.cuda.Event(external=True), torch.cuda.Event(external=True)
+        producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+        ready.record(producer)
+        done.record()
+
+        @ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+        def observe(tag):
+            calls.append(tag)
+
+        address = ctypes.cast(observe, ctypes.c_void_p).value
+
+        def notify(tag):
+            stream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
+            driver.ok(cu.cuLaunchHostFunc(stream, cu.CUhostFn(address), tag))
+
+        def negative(x):
+            return x.neg().neg().neg()
+
+        def negate(x, *, out):
+            torch.neg(x, out=out[0])
+
+        names = ("first", "middle", "last")
+
+        @recorded_region(names, preserve_host_callbacks=True)
+        def pipeline(x):
+            a = negative(x)
+            with region_barrier(a):
+                done.record()
+                notify(1)
+            b = a.neg().neg().abs()
+            with region_barrier(b):
+                notify(2)
+                ready.wait()
+            handoffs.extend((a, b))
+            return negative(b)
+
+        def verify(name, ref, impl):
+            spec = RegionSwap(region=name, communication=KernelCommunication.LOCAL)
+            return verify_region_swap(spec, ref, impl, [(torch.ones_like(self.x),)])
+
+        # abs(x) would give the same final result but the wrong first handoff.
+        self.assertTrue(verify(names[0], negative, _fused).mismatches)
+        swaps = [
+            verify(names[0], negative, negate),
+            verify(names[1], _reference, _fused),
+            verify(names[2], negative, negate),
+        ]
+        impls = dict(zip(names, (negate, _fused, negate), strict=True))
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            y = pipeline(self.x)
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        self.assertFalse(entry.record_errors, entry.record_errors)
+
+        def check(count):
+            self.assertEqual(calls, [])
+            self.assertEqual(tuple(s.op for s in entry.sites), names)
+            first, middle, last = entry.sites
+            self.assertEqual([len(s.nodes) for s in entry.sites], [count] * 3)
+            hosts, events = {}, {}
+            for node in driver.nodes(entry.template):
+                kind = driver.node_kind(node)
+                if kind == "host":
+                    params = driver.ok(cu.cuGraphHostNodeGetParams(node))
+                    self.assertEqual(int(params.fn), address)
+                    hosts[int(params.userData)] = node
+                elif kind != "kernel":
+                    events[kind] = node
+            wait, record = events["event_wait"], events["event_record"]
+            self.assertEqual(
+                int(driver.ok(cu.cuGraphEventWaitNodeGetEvent(wait))), ready.cuda_event
+            )
+            self.assertEqual(
+                int(driver.ok(cu.cuGraphEventRecordNodeGetEvent(record))),
+                done.cuda_event,
+            )
+            chain = list(
+                map(
+                    int,
+                    (
+                        *first.nodes,
+                        record,
+                        hosts[1],
+                        *middle.nodes,
+                        hosts[2],
+                        wait,
+                        *last.nodes,
+                    ),
+                )
+            )
+            self.assertCountEqual(
+                [(int(a), int(b)) for a, b, _ in driver.edges(entry.template)],
+                zip(chain, chain[1:]),
+            )
+            for value in (-3.0, 7.0):
+                self.x.fill_(value)
+                ready.record(producer)
+                g.replay()
+                with torch.cuda.stream(consumer):
+                    done.wait()
+                    self.assertTrue(torch.all(handoffs[0] == -value).item())
+                torch.cuda.synchronize()
+                self.assertEqual(calls, [1, 2])
+                calls.clear()
+                self.assertTrue(torch.all(handoffs[1] == abs(value)).item())
+                self.assertTrue(torch.all(y == -abs(value)).item())
+
+        check(3)
+        for use_native in (False, True):
+            step = GraphStep(CudaGraphUpdater(native_splice=use_native))
+            plan = step.decide(plan=PLAN, swaps=swaps)
+            self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
+            receipt = step.rebuild(op_impls=impls)
+            try:
+                self.assertEqual(receipt.native_batches, int(use_native))
+                self.assertEqual(receipt.nodes, 3)
+                check(1)
+            finally:
+                step.undo()
+            check(3)
+        g.reset()
+
+    def test_segment_recording_fails_closed_for_invalid_handoffs(self):
+        event = torch.cuda.Event(external=True)
+        event.record()
+        names = ("before", "after")
+
+        def invalid(x):
+            y = x.neg()
+            with region_barrier(y):
+                event.record()
+                y.neg_()
+            return y.abs()
+
+        def alias(x):
+            x.neg_()
+            with region_barrier(x):
+                event.record()
+            return x.abs()
+
+        for fn, reason in (
+            (invalid, "barrier"),
+            (alias, "aliasing"),
+            (torch.abs, "barrier"),
+        ):
+            g = torch.cuda.CUDAGraph()
+            with self.reg.scope("decode"), torch.cuda.graph(g):
+                self.reg.record_region(names, fn, self.x)
+            entry = next(e for e in self.reg.entries() if e.graph() is g)
+            self.assertFalse(entry.sites)
+            for name in names:
+                self.assertIn(reason, entry.record_errors[name])
+            g.reset()
 
     def test_events_cannot_move_into_or_out_of_the_body(self):
         event = torch.cuda.Event(external=True)

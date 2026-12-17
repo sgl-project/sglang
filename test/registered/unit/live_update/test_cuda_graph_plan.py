@@ -531,6 +531,81 @@ class TestGraphSplice(CustomTestCase):
                 [c.args[1:3] for c in connect.call_args_list], [(10, 14), (14, 13)]
             )
 
+    def test_segmented_splice_keeps_internal_semaphore_and_callback_order(self):
+        kinds = (
+            "event_wait",
+            "kernel",
+            "kernel",
+            "semaphore_signal",
+            "host",
+            "semaphore_wait",
+            "kernel",
+            "event_record",
+            "kernel",
+            "host",
+        )
+        links = [(i, i + 1, None) for i in range(len(kinds) - 1)]
+        with (
+            patch.object(driver, "node_kind", side_effect=kinds.__getitem__),
+            patch.object(driver, "edges", return_value=links),
+            patch.object(driver, "destroy_node") as destroy,
+            patch.object(driver, "add_edge") as connect,
+            patch.object(driver, "add_kernel_node", side_effect=[11, 12, 13]),
+        ):
+            parts = topology.region_segments(
+                None,
+                reversed(range(len(kinds))),
+                [{3, 4, 5}, {7}],
+                preserve_host_callbacks=True,
+            )
+            self.assertEqual(parts, [(1, 2), (6,), (8,)])
+            spec = SimpleNamespace(kind="kernel", src_node=None, params=None)
+            topology.splice_chains(
+                None,
+                [(p, [spec]) for p in parts],
+                pdl_safe=False,
+                serialize_outputs=True,
+            )
+            self.assertEqual([c.args[0] for c in destroy.call_args_list], [1, 2, 6, 8])
+            self.assertCountEqual(
+                [c.args[1:3] for c in connect.call_args_list],
+                [(0, 11), (11, 3), (5, 12), (12, 7), (7, 13), (13, 9)],
+            )
+
+    def test_region_barriers_cannot_hide_compute_or_side_edges(self):
+        kinds = ("kernel", "event_record", "host", "kernel", "event_wait", "kernel")
+        links = [(i, i + 1, None) for i in range(len(kinds) - 1)]
+
+        def split(groups, *, callbacks=True, extra=()):
+            with (
+                patch.object(driver, "node_kind", side_effect=kinds.__getitem__),
+                patch.object(driver, "edges", return_value=links + list(extra)),
+            ):
+                return topology.region_segments(
+                    None, range(len(kinds)), groups, preserve_host_callbacks=callbacks
+                )
+
+        valid = [{1, 2}, {4}]
+        self.assertEqual(split(valid), [(0,), (3,), (5,)])
+        with self.assertRaisesRegex(ValueError, "preserve_host_callbacks"):
+            split(valid, callbacks=False)
+        for groups in (
+            [{1, 2}],
+            [{1, 2, 3, 4}],
+            [{1}, {2}, {4}],
+            [{1, 2}, set(), {4}],
+            [{1, 2, 4}],
+            [{1, 2}, {4, 5}],
+            [{1, 2}, {2, 4}],
+            [{4}, {1, 2}],
+            [{1, 2}, {4, 99}],
+        ):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                split(groups)
+        for edge in ((9, 2, None), (1, 9, None), (0, 3, None)):
+            with self.subTest(edge=edge), self.assertRaises(ValueError):
+                split(valid, extra=[edge])
+
     def test_copy_descriptor_requires_linear_device_memory(self):
         cu = SimpleNamespace(
             CUmemorytype=SimpleNamespace(CU_MEMORYTYPE_HOST=1, CU_MEMORYTYPE_DEVICE=2)
