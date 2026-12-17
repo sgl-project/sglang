@@ -42,12 +42,15 @@ class TestSigmaCFGBatching(unittest.TestCase):
     def test_attention_parity_and_prefix_isolation(self):
         torch.manual_seed(1)
         b, n, d, h = 2, 3, 4, 2
-        a = SigmaAttention.__new__(SigmaAttention)
-        nn.Module.__init__(a)
-        a.native_fusions = False
-        a.dim, a.heads, a.kv_heads = d, h, h
-        for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
-            setattr(a, name, nn.Linear(h * d, h * d, bias=False))
+        a = SigmaAttention(
+            SimpleNamespace(
+                head_dim=d,
+                num_attention_heads=h,
+                num_key_value_heads=h,
+                hidden_size=h * d,
+            ),
+            layer_id=0,
+        )
         a.block = FakePagedAttention(torch.randn(b, h, 5, d), torch.randn(b, h, 5, d))
         batch = SimpleNamespace(
             batch_size=b, length=n, forward_mode=Mock(is_dllm_extend=lambda: True)
@@ -73,15 +76,15 @@ class TestSigmaCFGBatching(unittest.TestCase):
     def test_grouped_query_attention_parity(self):
         torch.manual_seed(7)
         b, n, d = 2, 3, 4
-        a = SigmaAttention.__new__(SigmaAttention)
-        nn.Module.__init__(a)
-        a.native_fusions = False
-        a.dim, a.heads, a.kv_heads = d, 4, 2
-        a.q_proj, a.o_proj = (
-            nn.Linear(16, 16, bias=False),
-            nn.Linear(16, 16, bias=False),
+        a = SigmaAttention(
+            SimpleNamespace(
+                head_dim=d,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                hidden_size=16,
+            ),
+            layer_id=0,
         )
-        a.k_proj, a.v_proj = nn.Linear(16, 8, bias=False), nn.Linear(16, 8, bias=False)
         a.block = FakePagedAttention(torch.randn(b, 2, 5, d), torch.randn(b, 2, 5, d))
         batch = SimpleNamespace(
             batch_size=b, length=n, forward_mode=Mock(is_dllm_extend=lambda: True)

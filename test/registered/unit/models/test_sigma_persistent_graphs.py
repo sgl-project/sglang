@@ -1,5 +1,4 @@
 import unittest
-from collections import OrderedDict
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -10,10 +9,7 @@ from torch import nn
 from sglang.srt.dllm.algorithm.sigma import SigmaDiffusion
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.models.nemotron_labs_sigma import NemotronLabsSigmaModel, SigmaLayer
-from sglang.srt.models.sigma_optimizations import (
-    SigmaGraphSnapshot,
-    SigmaRMSNorm,
-)
+from sglang.srt.models.sigma_optimizations import SigmaGraphSnapshot
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -75,6 +71,30 @@ def fixture(prefix, slot, device="cpu", batch_size=1, width=32):
     return backend, batch, batch.positions
 
 
+def make_graph_model(algorithm):
+    # These tests supply their own graph callable, so no backbone layers are needed.
+    config = SimpleNamespace(
+        vocab_size=7,
+        embed_dim=2,
+        hidden_size=8,
+        num_hidden_layers=0,
+        rms_norm_eps=1e-5,
+        head_dim=4,
+        max_position_embeddings=128,
+        rope_parameters=dict(
+            original_max_position_embeddings=128,
+            rope_theta=10000.0,
+            beta_fast=32.0,
+            beta_slow=1.0,
+        ),
+    )
+    runtime = SimpleNamespace(dllm=SimpleNamespace(dllm_algorithm=algorithm))
+    with patch("sglang.srt.runtime_context.get_exec", return_value=runtime):
+        model = NemotronLabsSigmaModel(config)
+    model._sigma_cache_limit = 1
+    return model
+
+
 class TestSigmaPersistentGraphs(unittest.TestCase):
     def test_self_spec_snapshot_refreshes_fused_mask_and_slot_mapping(self):
         old, batch, positions = fixture(5, 10, batch_size=4, width=33)
@@ -109,15 +129,7 @@ class TestSigmaPersistentGraphs(unittest.TestCase):
         torch.testing.assert_close(snapshot.positions, next_positions)
 
     def test_full_self_spec_cache_keeps_existing_graph_replayable(self):
-        model = NemotronLabsSigmaModel.__new__(NemotronLabsSigmaModel)
-        nn.Module.__init__(model)
-        model._sigma_graph_cache = OrderedDict()
-        model._sigma_cache_limit = 1
-        model.sigma_self_spec_graphs = {
-            phase: {"captures": 0, "cache_hits": 0, "eager_fallbacks": 0}
-            for phase in ("draft", "verify")
-        }
-        model.sigma_graph_captures = model.sigma_graph_hits = 0
+        model = make_graph_model("SigmaSelfSpec")
         backend, batch, positions = fixture(5, 10, batch_size=4)
 
         def run(kind):
@@ -247,11 +259,20 @@ class TestSigmaPersistentGraphs(unittest.TestCase):
 
     def test_residual_stream_matches_layer_math_fp32(self):
         torch.manual_seed(7)
-        layer = SigmaLayer.__new__(SigmaLayer)
-        nn.Module.__init__(layer)
-        layer.native_fusions = True
-        layer.input_layernorm = SigmaRMSNorm(8)
-        layer.post_attention_layernorm = SigmaRMSNorm(8)
+        config = SimpleNamespace(
+            sigma_native_fusions=True,
+            hidden_size=8,
+            head_dim=4,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            intermediate_size=12,
+            rms_norm_eps=1e-6,
+        )
+        with patch(
+            "sglang.srt.layers.linear.get_parallel",
+            return_value=SimpleNamespace(tp_group=None, tp_size=1),
+        ):
+            layer = SigmaLayer(config, layer_id=0)
 
         class Attention(nn.Linear):
             def forward(self, x, *args):
@@ -304,13 +325,7 @@ class TestSigmaPersistentGraphs(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
     def test_persistent_reuse_changed_prefix_slots_and_lru(self):
-        model = NemotronLabsSigmaModel.__new__(NemotronLabsSigmaModel)
-        nn.Module.__init__(model)
-        model._sigma_graph_cache = OrderedDict()
-        model._sigma_active_graphs = {}
-        model._sigma_cache_limit = 1
-        model._sigma_step_settings = None
-        model.sigma_graph_captures = model.sigma_graph_hits = 0
+        model = make_graph_model("SigmaDiffusion")
         x = torch.ones(2, device="cuda")
         cache = torch.arange(1024, device="cuda", dtype=torch.float32)
 

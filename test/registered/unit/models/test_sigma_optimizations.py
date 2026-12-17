@@ -1,8 +1,10 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
-from torch import nn
 
 from sglang.srt.models.nemotron_labs_sigma import NemotronLabsSigmaModel
 from sglang.srt.models.sigma_optimizations import (
@@ -36,26 +38,41 @@ class TestSigmaOptimizations(unittest.TestCase):
         self.assertIsNotNone(norm.weight.grad)
 
     def test_loader_packs_original_checkpoint_and_rejects_missing_part(self):
-        model = NemotronLabsSigmaModel.__new__(NemotronLabsSigmaModel)
-        nn.Module.__init__(model)
-        model.config = SimpleNamespace(
-            sigma_native_fusions=True,
+        config = SimpleNamespace(
             vocab_size=7,
             embed_dim=2,
+            hidden_size=8,
+            num_hidden_layers=1,
             num_attention_heads=2,
             num_key_value_heads=1,
             head_dim=4,
             intermediate_size=12,
+            rms_norm_eps=1e-5,
+            max_position_embeddings=128,
+            rope_parameters=dict(
+                original_max_position_embeddings=128,
+                rope_theta=10000.0,
+                beta_fast=32.0,
+                beta_slow=1.0,
+            ),
         )
-        layer = nn.Module()
-        layer.self_attn = nn.Module()
-        layer.self_attn.qkv_proj = nn.Linear(8, 16, bias=False)
-        layer.mlp = nn.Module()
-        layer.mlp.gate_up_proj = nn.Linear(8, 24, bias=False)
-        layer.mlp.down_proj = nn.Linear(12, 8, bias=False)
-        model.layers = nn.ModuleList([layer])
-        model.diffusion_head = nn.Linear(8, 7, bias=False)
-        model.register_buffer("gamma_bounds", torch.empty(2))
+        with TemporaryDirectory() as directory:
+            options = Path(directory) / "sigma.yaml"
+            options.write_text("native_fusions: true\n")
+            runtime = SimpleNamespace(
+                dllm=SimpleNamespace(
+                    dllm_algorithm="SigmaDiffusion", dllm_algorithm_config=options
+                )
+            )
+            with (
+                patch("sglang.srt.runtime_context.get_exec", return_value=runtime),
+                patch(
+                    "sglang.srt.layers.linear.get_parallel",
+                    return_value=SimpleNamespace(tp_group=None, tp_size=1),
+                ),
+            ):
+                model = NemotronLabsSigmaModel(config)
+        layer = model.layers[0]
         state = {
             "encoder.layers.0.self_attn.q_proj.weight": torch.randn(8, 8),
             "encoder.layers.0.self_attn.k_proj.weight": torch.randn(4, 8),
@@ -67,6 +84,13 @@ class TestSigmaOptimizations(unittest.TestCase):
             "replaid_embedding_matrix.matrix": torch.randn(7, 2),
             "gamma_bounds.endpoint_values": torch.tensor([-2.0, 2.0]),
         }
+        # Supply the untouched weights required by the full one-layer model.
+        for name, parameter in model.named_parameters():
+            if name.endswith((".qkv_proj.weight", ".gate_up_proj.weight")):
+                continue
+            checkpoint_name = "encoder." + name if name.startswith("layers.") else name
+            if checkpoint_name not in state:
+                state[checkpoint_name] = torch.randn_like(parameter)
         model.load_weights(state.items())
         torch.testing.assert_close(
             layer.self_attn.qkv_proj.weight,
