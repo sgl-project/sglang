@@ -26,6 +26,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.runtime_context import get_context  # noqa: E402
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 
 _MAX_BS = 2
 
@@ -100,6 +101,37 @@ def _backend(mamba_indices):
         "_ReqToToken", (), {"get_mamba_indices": lambda self, idx: mamba_indices}
     )()
     return backend
+
+
+class TestAscendMamba2Backend(CustomTestCase):
+    @patch.object(AscendMambaAttnBackendBase, "__init__", return_value=None)
+    def test_rejects_unsupported_target_verification(self, init):
+        for algorithm in (SpeculativeAlgorithm.STANDALONE, SpeculativeAlgorithm.EAGLE):
+            runner = SimpleNamespace(is_draft_worker=False, spec_algorithm=algorithm)
+            with (
+                self.subTest(algorithm=algorithm),
+                self.assertRaisesRegex(NotImplementedError, algorithm.name),
+            ):
+                hla_mod.AscendMamba2AttnBackend(runner)
+        init.assert_not_called()
+
+    @patch.object(AscendMambaAttnBackendBase, "__init__", return_value=None)
+    def test_preserves_draft_and_other_target_paths(self, init):
+        for draft, algorithm in (
+            (True, SpeculativeAlgorithm.STANDALONE),
+            (True, SpeculativeAlgorithm.EAGLE),
+            (False, SpeculativeAlgorithm.NONE),
+            (False, SpeculativeAlgorithm.EAGLE3),
+            (False, SpeculativeAlgorithm.FROZEN_KV_MTP),
+            (False, SpeculativeAlgorithm.NGRAM),
+        ):
+            with self.subTest(draft=draft, algorithm=algorithm):
+                runner = SimpleNamespace(
+                    is_draft_worker=draft, spec_algorithm=algorithm
+                )
+                hla_mod.AscendMamba2AttnBackend(runner)
+                init.assert_called_once_with(runner)
+                init.reset_mock()
 
 
 class TestCaptureMetadata(CustomTestCase):
