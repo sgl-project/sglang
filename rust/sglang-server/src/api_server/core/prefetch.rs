@@ -20,13 +20,12 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use sglang_mm::common::fetch::{ByteBudget, MediaPolicy, fetch_with_policy};
-use sglang_mm::driver::max_request_bytes;
 use tokio::sync::Semaphore;
 
 use crate::api_server::core::metrics::observe_fetch_slot_wait;
 use crate::message::request::{GenerateRequest, MmData, ProcessorFetch};
 use crate::multi_modality::encoded::MmModality;
-use crate::multi_modality::payload::io_sources;
+use crate::multi_modality::payload::{effective_byte_limit, io_sources};
 use crate::multi_modality::worker::{MediaError, MmProcessor};
 
 /// Global bound on concurrent blocking media fetches across all in-flight
@@ -46,8 +45,9 @@ static PERMITS: LazyLock<Arc<Semaphore>> =
 /// (`TokenizerManager._validate_mm_limits`). Unset means no per-modality limit,
 /// as in Python. Python has no fixed item cap, and neither does this.
 ///
-/// [`max_request_bytes`] is enforced while fetching, here rather than in
-/// `sglang_mm::driver::process`, where every source would already be resident.
+/// The global [`sglang_mm::driver::max_request_bytes`] or a lower processor
+/// limit is enforced while fetching. In `sglang_mm::driver::process` every
+/// source would already be resident.
 /// It bounds buffered media bytes regardless of the item count. The driver
 /// keeps its own byte check as the backstop for callers without a prefetch
 /// layer.
@@ -59,8 +59,10 @@ pub async fn prefetch_all(
 ) -> Result<(), MediaError> {
     // The per-modality limits and the processor's check reject before a
     // single byte is fetched.
-    let plan = |mm: &Option<Box<MmData>>| -> Result<Vec<(String, MmModality)>, MediaError> {
-        let Some(mm) = mm.as_deref() else {
+    let plan = |mm: Option<&MmData>,
+                ids: Option<&[i64]>|
+     -> Result<Vec<(String, MmModality)>, MediaError> {
+        let Some(mm) = mm else {
             return Ok(Vec::new());
         };
         let modalities = [
@@ -85,7 +87,9 @@ pub async fn prefetch_all(
             }
         }
         if let Some(processor) = processor {
-            processor.check_media(mm).map_err(MediaError::Client)?;
+            processor
+                .check_media_with_prompt(mm, ids)
+                .map_err(MediaError::Client)?;
         }
         Ok(modalities
             .iter()
@@ -98,13 +102,13 @@ pub async fn prefetch_all(
     };
     let plans = requests
         .iter()
-        .map(|r| plan(&r.mm))
+        .map(|r| plan(r.mm.as_deref(), r.input_ids.as_deref()))
         .collect::<Result<Vec<_>, MediaError>>()?;
-    let total_bytes = max_request_bytes().map_err(MediaError::Server)?;
+    let byte_limit = effective_byte_limit(processor.and_then(|p| p.media_byte_limit()))?;
     let fetches = plans.into_iter().map(|sources| async {
         let started = Instant::now();
         let fetched =
-            fetch_ordered(sources, total_bytes, processor.cloned(), &PERMITS, policy).await?;
+            fetch_ordered(sources, byte_limit, processor.cloned(), &PERMITS, policy).await?;
         Ok::<_, MediaError>((fetched, started.elapsed()))
     });
     let fetched = futures::future::try_join_all(fetches).await?;
@@ -746,6 +750,92 @@ mod tests {
             matches!(&err, MediaError::Client(message) if message.contains("media fetch")),
             "{err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn native_audio_checks_supplied_ids_before_fetching_a_plain_ref() {
+        use crate::message::config::MmSpec;
+        use crate::multi_modality::worker::MmContext;
+
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, 64, 480_000), None).unwrap();
+        // Each fetch consumes the next response. The refused prompt must consume neither.
+        let addr = serve(vec![b"first".to_vec(), b"second".to_vec()]);
+        let request = |input_ids: Option<Vec<i64>>| GenerateRequest {
+            text: input_ids.is_none().then(|| "text prompt".into()),
+            input_ids,
+            mm: Some(Box::new(MmData {
+                audio_data: vec![MmItem::Ref {
+                    url: format!("http://{addr}/audio.wav"),
+                    hints: Default::default(),
+                }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut invalid = [request(Some(vec![7]))];
+        let error = prefetch_all(&mut invalid, &[], Some(&ctx.processor), &fixture_policy())
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MediaError::Client(message) if message.contains("placeholder")));
+
+        for (ids, expected) in [(Some(vec![1, 2, 3]), &b"first"[..]), (None, &b"second"[..])] {
+            let mut valid = [request(ids)];
+            prefetch_all(&mut valid, &[], Some(&ctx.processor), &fixture_policy())
+                .await
+                .unwrap();
+            assert_eq!(valid[0].mm.as_ref().unwrap().prefetched, [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_audio_budget_caps_unfinished_stream_without_content_length() {
+        use crate::message::config::MmSpec;
+        use crate::multi_modality::worker::MmContext;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        const CAP: usize = 64;
+        let ctx = MmContext::new(MmSpec::qwen3_asr(2, 1, 3, CAP, 480_000), None).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap() <= 2 {
+                    break;
+                }
+            }
+            let mut stream = reader.into_inner();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            stream.write_all(&[0u8; CAP + 1]).await.unwrap();
+            // The response never ends. Buffering the entire body before
+            // checking the limit would hang until the test's deadline.
+            std::future::pending::<()>().await;
+        });
+        let mut requests = [GenerateRequest {
+            mm: Some(Box::new(MmData {
+                audio_data: vec![src(format!("http://{addr}/audio.wav"))],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }];
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            prefetch_all(&mut requests, &[], Some(&ctx.processor), &fixture_policy()),
+        )
+        .await;
+        server.abort();
+        let error = result
+            .expect("prefetch waited for the whole body")
+            .unwrap_err();
+        assert!(
+            matches!(error, MediaError::Client(message) if message.contains("request media byte budget"))
+        );
+        assert!(requests[0].mm.as_ref().unwrap().prefetched.is_empty());
     }
 
     /// Sources legal alone but collectively over the limit are rejected while

@@ -39,6 +39,7 @@ class FluxPipelineConfig(ImagePipelineConfig):
     """Configuration for the FLUX pipeline."""
 
     embedded_cfg_scale: float = 3.5
+    light_decoder_arch: str | None = "taef1"
 
     task_type: ModelTaskType = ModelTaskType.T2I
 
@@ -499,6 +500,7 @@ def flux2_pack_latents(latents):
 @dataclass
 class Flux2PipelineConfig(FluxPipelineConfig):
     embedded_cfg_scale: float = 4.0
+    light_decoder_arch: str | None = "taef2"
 
     task_type: ModelTaskType = ModelTaskType.TI2I
 
