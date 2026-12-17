@@ -432,8 +432,8 @@ class TestMarkovSampleStep(CustomTestCase):
             )
 
         resolve()  # Warm both kernel variants before capture.
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        graph = torch.xpu.XPUGraph() if DEVICE.type == "xpu" else torch.cuda.CUDAGraph()
+        with torch.get_device_module(DEVICE).graph(graph):
             resolve()
 
         for fg_val in (False, True, False):

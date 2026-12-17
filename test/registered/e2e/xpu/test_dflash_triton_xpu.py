@@ -4,6 +4,8 @@ import os
 import sys
 import unittest
 
+import openai
+
 from sglang.srt.utils.device import is_xpu
 
 # Put the `test/` root on sys.path so `registered.<...>` resolves regardless of
@@ -36,6 +38,30 @@ register_xpu_ci(est_time=4300, suite="nightly-kernel-main-test-1-gpu-xpu", night
 # GPU. Variants that need extra flags must prepend these (the base does not
 # merge other_launch_args — the subclass value replaces it wholesale).
 _XPU_LAUNCH_ARGS = ["--device", "xpu", "--mem-fraction-static", "0.75"]
+
+
+def _greedy_determinism_from_a_warm_cache(self):
+    # A cold and a warm request prefill the prompt at different shapes, which can
+    # flip a near-tied greedy token; warm the cache so both compared runs match it.
+    client = openai.Client(base_url=self.base_url + "/v1", api_key="EMPTY")
+
+    def generate():
+        return (
+            client.completions.create(
+                model=self.model,
+                prompt="The capital of France is",
+                max_tokens=32,
+                temperature=0,
+            )
+            .choices[0]
+            .text
+        )
+
+    generate()
+    outputs = [generate(), generate()]
+    print(f"determinism: {outputs=}")
+    self.assertEqual(outputs[0], outputs[1])
+    assert self.process.poll() is None
 
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
@@ -91,6 +117,8 @@ class TestDFlashIntelXPUOverlap(
     attention_backend = "triton"
     other_launch_args = _XPU_LAUNCH_ARGS
 
+    test_greedy_determinism = _greedy_determinism_from_a_warm_cache
+
 
 @unittest.skipUnless(is_xpu(), "Intel XPU not available")
 class TestDFlashIntelXPUOverlapPlanStream(
@@ -103,6 +131,8 @@ class TestDFlashIntelXPUOverlapPlanStream(
     max_running_requests = 8
     attention_backend = "triton"
     other_launch_args = _XPU_LAUNCH_ARGS
+
+    test_greedy_determinism = _greedy_determinism_from_a_warm_cache
 
 
 if __name__ == "__main__":

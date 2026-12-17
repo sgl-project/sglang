@@ -10,6 +10,7 @@ from unittest.mock import patch
 import torch
 from sgl_kernel import merge_state_v2
 
+from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.hardware_backend.xpu.graph_runner.xpu_full_graph_backend import (
     FullXPUGraphBackend,
     _allocate_output_buffer,
@@ -57,7 +58,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
     PrefillCudaGraphRunner,
 )
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_xpu_ci
@@ -121,6 +122,53 @@ def _make_xpu_attention_backend(**backend_kwargs):
         ),
     ):
         return XPUAttentionBackend(model_runner, **backend_kwargs)
+
+
+def _constructed_backend(
+    test,
+    *,
+    device,
+    page_size=1,
+    speculative_algorithm=None,
+    speculative_eagle_topk=None,
+    speculative_num_draft_tokens=None,
+):
+    """XPUAttentionBackend built through its constructor from a minimal runner:
+    two request slots of 64 tokens, MHA, no SWA, graphs disabled."""
+    override = get_context().override_server_args(
+        speculative_algorithm=speculative_algorithm,
+        speculative_eagle_topk=speculative_eagle_topk,
+        speculative_num_draft_tokens=speculative_num_draft_tokens,
+        cuda_graph_config=CudaGraphConfig(decode=PhaseConfig(), prefill=PhaseConfig()),
+    )
+    override.install()
+    test.addCleanup(override.restore)
+    test.enterContext(
+        get_parallel().override(tp_size=1, attn_dcp_size=1, attn_dcp_rank=0)
+    )
+    req_to_token = torch.arange(2 * 64, dtype=torch.int32, device=device).view(2, 64)
+    model_runner = SimpleNamespace(
+        sliding_window_size=None,
+        model_config=SimpleNamespace(
+            is_encoder_decoder=False,
+            attention_arch=AttentionArch.MHA,
+            hf_text_config=SimpleNamespace(num_attention_heads=4),
+            head_dim=64,
+        ),
+        device=device,
+        req_to_token_pool=SimpleNamespace(req_to_token=req_to_token, row_width=64),
+        token_to_kv_pool=SimpleNamespace(
+            layer_router=SimpleNamespace(routes_to=lambda kind: False)
+        ),
+        runner_ids=None,
+        kv_cache_dtype=torch.bfloat16,
+        kv_cache_dtype_str="auto",
+        page_size=page_size,
+        is_hybrid_swa=False,
+        attention_chunk_size=None,
+        is_draft_worker=False,
+    )
+    return XPUAttentionBackend(model_runner)
 
 
 class TestXPUGraphMetadata(CustomTestCase):
@@ -2032,19 +2080,14 @@ class TestXPUGraphMetadata(CustomTestCase):
             self.assertEqual(mla_out.stride(), (8192, 512, 1))
             self.assertEqual(mla_out.dtype, torch.bfloat16)
 
-    @staticmethod
-    def _graph_verify_backend():
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
-        backend.device = "xpu"
-        backend.needs_cpu_seq_lens = False
-        backend.page_size = 1
-        backend.max_kv_len = 64
-        backend.max_num_pages = 64
-        backend.use_sliding_window_kv_pool = False
-        backend.is_encoder_decoder = False
-        backend.req_to_token = torch.arange(
-            2 * 64, dtype=torch.int32, device="xpu"
-        ).view(2, 64)
+    def _graph_verify_backend(self):
+        backend = _constructed_backend(
+            self,
+            device="xpu",
+            speculative_algorithm="DSPARK",
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=8,
+        )
         backend.init_cuda_graph_state(max_bs=2, max_num_tokens=16)
 
         def run(seq_lens, *, in_capture, ragged_verify_layout=None):
@@ -2120,17 +2163,12 @@ class TestXPUGraphMetadata(CustomTestCase):
                 self._check_eager_ragged_target_verify(host_lens=host_lens)
 
     def _check_eager_ragged_target_verify(self, *, host_lens):
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
-        backend._bounds_kv_span_without_host_lens = True
-        backend.dcp_size = 1
-        backend.topk = 1
-        backend.page_size = 1
-        backend.attention_chunk_size = None
-        backend.use_sliding_window_kv_pool = False
-        backend.use_mla = False
-        backend.max_kv_len = 64
-        backend.req_to_token_pool = SimpleNamespace(
-            req_to_token=torch.arange(2 * 64, dtype=torch.int32).view(2, 64)
+        backend = _constructed_backend(
+            self,
+            device="cpu",
+            speculative_algorithm="DSPARK",
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=8,
         )
         verify_lens = [3, 7]
         seq_lens = torch.tensor([32, 33], dtype=torch.int64)
@@ -2203,15 +2241,12 @@ class TestXPUGraphMetadata(CustomTestCase):
         )
 
     def _check_eager_draft_extend(self, *, host_lens):
-        backend = XPUAttentionBackend.__new__(XPUAttentionBackend)
-        backend.dcp_size = 1
-        backend.page_size = 1
-        backend.use_sliding_window_kv_pool = False
-        backend.use_mla = False
-        backend.max_kv_len = 64
-        backend.speculative_num_draft_tokens = 4
-        backend.req_to_token_pool = SimpleNamespace(
-            req_to_token=torch.arange(2 * 64, dtype=torch.int32).view(2, 64)
+        backend = _constructed_backend(
+            self,
+            device="cpu",
+            speculative_algorithm="EAGLE",
+            speculative_eagle_topk=1,
+            speculative_num_draft_tokens=4,
         )
         extend_lens = [2, 4]
         seq_lens = torch.tensor([30, 41], dtype=torch.int64)
