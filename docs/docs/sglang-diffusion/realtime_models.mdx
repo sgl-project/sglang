@@ -44,8 +44,7 @@ details:
 - [LingBot World 2.0](/cookbook/diffusion/LingBot-World/LingBot-World-2.0)
 - [SANA-WM](/cookbook/diffusion/SANA-WM/SANA-WM)
 
-For the complete model list, see
-[Supported Models](./compatibility_matrix).
+For other model families, see the [Diffusion Cookbook](/cookbook/diffusion/intro).
 
 ## Causal Cache Controls
 
