@@ -168,10 +168,26 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         return 1
 
     @staticmethod
-    def _verify_seq_lens(forward_batch: ForwardBatch) -> torch.Tensor:
+    def _verify_queries(
+        forward_batch: ForwardBatch, ndt: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         # Replay can include the whole verify block in seq_lens. Each query
         # may only attend through its own absolute position.
-        return forward_batch.positions.reshape(-1).to(torch.int32) + 1
+        lengths = forward_batch.positions.reshape(-1).to(torch.int32) + 1
+        requests = forward_batch.req_pool_indices.long().repeat_interleave(ndt)
+        return lengths, requests
+
+    def _build_verify_metadata(
+        self, forward_batch: ForwardBatch, ndt: int
+    ) -> SimpleNamespace:
+        lengths, requests = self._verify_queries(forward_batch, ndt)
+        return SimpleNamespace(
+            per_query_seq_lens=lengths,
+            per_query_req=requests,
+            native_bt=self._build_native_block_table(
+                requests, self.max_kv_len // self.page_size, requests.device
+            ),
+        )
 
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
@@ -200,35 +216,15 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         else:
             self._max_seqlen_k = int(forward_batch.seq_lens_cpu.max().item())
 
-        # ---- REPLAY-FRESH native verify block_table ----
-        if (
-            forward_batch.forward_mode.is_target_verify()
-            and self.speculative_num_draft_tokens
-        ):
-            _ndt = self.speculative_num_draft_tokens
-            _bs = forward_batch.seq_lens.shape[0]
-            _key = (_bs, int(_ndt))
-            _vmeta = self._verify_meta_cg.get(_key)
-            if _vmeta is not None:
-                _vmeta.per_query_req.copy_(
-                    forward_batch.req_pool_indices.long().repeat_interleave(int(_ndt))
-                )
-                _vmeta.per_query_seq_lens.copy_(self._verify_seq_lens(forward_batch))
-                _mb = self.max_kv_len // self.page_size
-                _bt_cols = (
-                    torch.arange(
-                        _mb, device=_vmeta.per_query_req.device, dtype=torch.long
-                    )
-                    * self.page_size
-                ).clamp(max=self.max_kv_len - 1)
-                _native_bt = (
-                    self.req_to_token[_vmeta.per_query_req][:, _bt_cols]
-                    // self.page_size
-                ).to(torch.int32)
-                # The captured native op holds this storage by address.  Keep
-                # it stable across replay instead of rebinding the Python
-                # attribute to a fresh tensor.
-                _vmeta.native_bt.copy_(_native_bt)
+        ndt = self.speculative_num_draft_tokens
+        if forward_batch.forward_mode.is_target_verify() and ndt:
+            cached = self._verify_meta_cg.get((forward_batch.seq_lens.shape[0], ndt))
+            if cached is not None:
+                # Replay reads the captured buffers by address.
+                current = self._build_verify_metadata(forward_batch, ndt)
+                cached.per_query_req.copy_(current.per_query_req)
+                cached.per_query_seq_lens.copy_(current.per_query_seq_lens)
+                cached.native_bt.copy_(current.native_bt)
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
         # Layer-invariant decode/verify metadata as captured ops (re-read at replay).
@@ -236,25 +232,9 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
         if fm.is_target_verify():
             ndt = self.speculative_num_draft_tokens
             if ndt:
-                per_query_seq_lens = self._verify_seq_lens(forward_batch)
-                per_query_req = forward_batch.req_pool_indices.long().repeat_interleave(
-                    int(ndt)
-                )
-                # Captured block_table for the native verify op (re-runs at replay).
-                _mb = self.max_kv_len // self.page_size
-                _bt_cols = (
-                    torch.arange(_mb, device=per_query_req.device, dtype=torch.long)
-                    * self.page_size
-                ).clamp(max=self.max_kv_len - 1)
-                _native_bt = (
-                    self.req_to_token[per_query_req][:, _bt_cols] // self.page_size
-                ).to(torch.int32)
-                self._verify_meta_cg[(forward_batch.seq_lens.shape[0], int(ndt))] = (
-                    SimpleNamespace(
-                        per_query_seq_lens=per_query_seq_lens,
-                        per_query_req=per_query_req,
-                        native_bt=_native_bt,
-                    )
+                key = (forward_batch.seq_lens.shape[0], ndt)
+                self._verify_meta_cg[key] = self._build_verify_metadata(
+                    forward_batch, ndt
                 )
         elif fm.is_decode_or_idle():
             self._decode_seq_lens_i32_cg[forward_batch.seq_lens.shape[0]] = (
@@ -567,10 +547,7 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
 
         vmeta = self._verify_meta_cg.get((bs, ndt))
         if vmeta is None:
-            per_query_seq_lens = self._verify_seq_lens(forward_batch)
-            per_query_req = forward_batch.req_pool_indices.long().repeat_interleave(
-                int(ndt)
-            )
+            per_query_seq_lens, per_query_req = self._verify_queries(forward_batch, ndt)
         else:
             per_query_seq_lens = vmeta.per_query_seq_lens
             per_query_req = vmeta.per_query_req
@@ -827,7 +804,9 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
 
         disable_index_value = idx_v_cache is None
 
-        from sgl_kernel_npu.operators.indexer import flash_prefill_bnsd_indexer
+        from sgl_kernel_npu.operators.indexer import (
+            flash_prefill_bnsd_indexer,
+        )
         from sgl_kernel_npu.operators.indexer import (
             flash_prefill_bnsd_with_topk_idx as _flash_prefill_score_topk,
         )

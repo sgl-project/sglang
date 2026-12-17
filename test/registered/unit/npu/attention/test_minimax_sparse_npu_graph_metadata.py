@@ -87,6 +87,9 @@ def test_verify_uses_causal_positions(seq_lens, seq_lens_cpu):
     backend.init_forward_metadata(batch)
 
     metadata = backend._verify_meta_cg[(2, 3)]
+    lengths, requests = backend._verify_queries(batch, 3)
+    torch.testing.assert_close(metadata.per_query_seq_lens, lengths)
+    torch.testing.assert_close(metadata.per_query_req, requests)
     torch.testing.assert_close(
         metadata.per_query_seq_lens,
         torch.tensor([6, 7, 8, 10, 11, 12], dtype=torch.int32),
