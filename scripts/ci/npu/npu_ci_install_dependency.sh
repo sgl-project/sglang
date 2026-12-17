@@ -77,7 +77,7 @@ ${PIP_INSTALL} "memfabric-hybrid==1.5.0.dev20261214" \
     --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/nightly/
 
 command -v mfcli
-mfcli kernel install --soc-version "${MF_SOC_VERSION}"
+TORCH_DEVICE_BACKEND_AUTOLOAD=0 mfcli kernel install --soc-version "${MF_SOC_VERSION}"
 
 ${PIP_INSTALL} "https://github.com/kvcache-ai/Mooncake/releases/download/v0.3.14/mooncake_transfer_engine_memfabric-0.3.14-cp312-cp312-manylinux_2_35_${DEVICE_ARCH}.whl" \
     --force --no-deps
