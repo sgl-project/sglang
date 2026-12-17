@@ -32,7 +32,8 @@ pub use self::pydantic_dump::continues_final_message;
 #[cfg(feature = "openai")]
 pub(crate) use self::pydantic_dump::pydantic_bool;
 pub(super) use self::pydantic_dump::{
-    split_jinja_continuation, tool_model_dump, validate_tools_only, validated_tools,
+    engine_message, normalize_tools, parse_tool_arguments, split_jinja_continuation,
+    tool_model_dump, validate_tools_only, validated_tools,
 };
 pub(super) use self::qwen38::{
     DEVELOPER_ERROR as QWEN38_DEVELOPER_ERROR, is_qwen38, render as render_qwen38,
@@ -40,7 +41,10 @@ pub(super) use self::qwen38::{
 };
 pub(super) use self::schema_types::normalize_json_schema_types;
 pub(super) use self::step3p5::{is_step3p5, render as render_step3p5};
-pub(super) use self::template_context::preserve_messages;
+pub(super) use self::template_context::{
+    PreservedRefRequest, TokenizationKwargMode, preserve_jinja_context, preserve_messages,
+    prints_unlike_python, validate_jinja_kwargs,
+};
 
 /// Model-specific effort and request-normalization hooks invoked by generic
 /// template preparation without embedding model rules in `template.rs`.
@@ -61,6 +65,18 @@ impl ModelReasoningHooks {
         }
     }
 
+    /// `serving_chat._process_messages`: GigaChat4 sorts text-only tool-result
+    /// runs by `tool_calls` order before rendering.
+    pub(super) fn canonicalize_messages(
+        self,
+        messages: Vec<serde_json::Value>,
+    ) -> Vec<serde_json::Value> {
+        if self.gigachat4 {
+            minimax_m3::canonical_tool_order(messages)
+        } else {
+            messages
+        }
+    }
     /// `serving_chat._process_messages`: GigaChat4 preserves tool-result text
     /// parts lists instead of flattening them via `normalize_tool_content`.
     pub(super) fn flattens_tool_content(self) -> bool {

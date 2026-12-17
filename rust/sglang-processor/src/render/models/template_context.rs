@@ -42,6 +42,9 @@ const CONTEXT_TOKENS: &[&str] = &["bos_token", "eos_token", "unk_token"];
 /// How `validate_jinja_kwargs` handles `TOKENIZATION_KWARGS`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::render) enum TokenizationKwargMode {
+    /// Generic HF templates cannot tell whether Python's tokenizer has a lossy
+    /// text round-trip (`apply_chat_template(tokenize=True)`), so decline them.
+    Decline,
     /// Known non-lossy Jinja checkpoints call `apply_chat_template(tokenize=False)`,
     /// which consumes these parameters without exposing them to Jinja.
     Strip,
@@ -100,6 +103,14 @@ pub(in crate::render) fn validate_jinja_kwargs(
         ));
     }
     match tokenization_kwargs {
+        TokenizationKwargMode::Decline => {
+            if let Some(key) = TOKENIZATION_KWARGS
+                .iter()
+                .find(|key| kwargs.contains_key(**key))
+            {
+                return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
+            }
+        }
         TokenizationKwargMode::Strip => {
             for key in TOKENIZATION_KWARGS {
                 kwargs.remove(*key);
@@ -224,6 +235,17 @@ pub(crate) fn preserve_messages(config: &mut Value, name: &str) -> String {
     wrap_context(config, name, |key| format!("{{% set messages = {key} %}}"))
 }
 
+/// The generic checkpoint context also replaces the three token variables
+/// that Dynamo defines even when the tokenizer does not have those tokens.
+pub(crate) fn preserve_jinja_context(config: &mut Value) -> String {
+    wrap_context(config, "__sglang_chat_context", |key| {
+        ["messages", "bos_token", "eos_token", "unk_token"]
+            .iter()
+            .map(|field| format!("{{% set {field} = {key}.{field} %}}"))
+            .collect()
+    })
+}
+
 fn wrap_context(config: &mut Value, name: &str, bindings: impl FnOnce(&str) -> String) -> String {
     let source = config["chat_template"].as_str().unwrap_or_default();
     let mut context = name.to_owned();
@@ -304,7 +326,7 @@ impl OAIChatLikeRequest for TemplateRequest {
 }
 
 /// Borrowed preserved-context request where messages travel in `args` under the
-/// [`preserve_messages`] key.
+/// [`preserve_messages`] / [`preserve_jinja_context`] key.
 pub(in crate::render) struct PreservedRefRequest<'a> {
     pub tools: Option<&'a [Value]>,
     pub args: &'a HashMap<String, Value>,

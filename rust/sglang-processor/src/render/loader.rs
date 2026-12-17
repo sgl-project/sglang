@@ -15,8 +15,8 @@ use super::legacy::{
 };
 use super::thinking::ThinkingTemplates;
 use super::{
-    ChatFormatter, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38, is_step3p5,
-    preserve_messages, prints_arguments_as_xml, takes_content_parts,
+    ChatFormatter, JinjaTemplate, TemplateError, is_beam, is_glm53, is_minimax_m3, is_qwen38,
+    is_step3p5, preserve_messages, prints_arguments_as_xml, takes_content_parts,
 };
 use crate::model_files::CheckpointChatTemplates;
 
@@ -454,8 +454,10 @@ impl ChatFormatter {
             preserve_messages(&mut render_config, "__sglang_step3p5_messages")
         } else if qwen38.is_none() && beam {
             preserve_messages(&mut render_config, "__sglang_beam_messages")
-        } else {
+        } else if qwen38.is_some() {
             String::new()
+        } else {
+            super::models::preserve_jinja_context(&mut render_config)
         };
         let template: ChatTemplate = serde_json::from_value::<ChatTemplate>(render_config)
             .map_err(|source| TemplateError::Config { source })?;
@@ -513,16 +515,13 @@ impl ChatFormatter {
             }
         } else {
             let developer_errors = DeveloperErrors::probe(config, &formatter);
-            let hooks = super::models::ModelReasoningHooks::from_model_type(model_type);
-            let content_parts = config["chat_template"]
-                .as_str()
-                .and_then(super::content_format::takes_content_parts);
             Self::HuggingFace {
                 formatter,
                 thinking,
                 developer_errors,
-                compat_content_parts: content_parts,
-                compat_flatten_tool_content: hooks.flattens_tool_content(),
+                jinja: Some(JinjaTemplate::new(config, message_context, model_type)),
+                compat_content_parts: None,
+                compat_flatten_tool_content: false,
                 compat_response_template_parser: false,
             }
         })

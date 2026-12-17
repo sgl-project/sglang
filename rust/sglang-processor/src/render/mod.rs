@@ -41,7 +41,7 @@ pub(crate) use self::models::{
 };
 pub use self::selection::{ChatFormatterOptions, select_chat_formatter};
 use self::template::ChatInput;
-pub use self::template::TemplateArgs;
+pub use self::template::{JinjaTemplate, TemplateArgs};
 use self::thinking::ThinkingPolicy;
 pub use self::thinking::ThinkingTemplates;
 pub use crate::reasoning::{requested_effort, requested_thinking};
@@ -80,14 +80,15 @@ pub enum ChatFormatter {
         /// The template's own errors for a developer turn, which Dynamo would
         /// render as a system turn instead.
         developer_errors: DeveloperErrors,
-        /// Preserved template content format for HuggingFace compatibility
-        /// rendering (e.g. non-Kimi `kimi_k3` parser downgrade).
+        jinja: Option<JinjaTemplate>,
+        /// Preserved template content format when strict Jinja rendering is
+        /// disabled (e.g. non-Kimi `kimi_k3` parser downgrade).
         compat_content_parts: Option<bool>,
-        /// Preserved `flattens_tool_content()` hook for HuggingFace compatibility
-        /// rendering so models like GigaChat4 keep tool text part lists.
+        /// Preserved `flattens_tool_content()` hook when strict Jinja rendering
+        /// is disabled so models like GigaChat4 keep tool text part lists.
         compat_flatten_tool_content: bool,
-        /// Preserved response-template parser flag for HuggingFace compatibility
-        /// rendering (e.g. non-Kimi `kimi_k3` downgrade or native fallback).
+        /// Preserved response-template parser flag when strict Jinja rendering
+        /// is disabled (e.g. non-Kimi `kimi_k3` downgrade or native fallback).
         compat_response_template_parser: bool,
     },
     KimiK25 {
@@ -241,11 +242,12 @@ impl ChatFormatter {
     /// Validates effective tool declarations, Draft 2020-12 tool `parameters`
     /// schemas (declining unverified schema regexes), and `tool_choice` before
     /// dispatching; callers that need full chat-field validation first can use
-    /// [`Self::validate_chat_input`]. Beam, DeepSeek-V4, V4.1, GLM-5.3,
-    /// Kimi K3, Legacy, MiniMax-M3, Qwen3.8 and StepFun render this way;
-    /// `HuggingFace` and Kimi K2.5 decline with
-    /// [`TemplateError::NeedsRenderFallback`] and use [`Self::render_prompt`]
-    /// or [`Self::render_template`].
+    /// [`Self::validate_chat_input`]. Generic HuggingFace Jinja templates
+    /// (`HuggingFace { jinja: Some(_), .. }`), Beam, DeepSeek-V4, V4.1,
+    /// GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8 and StepFun render this
+    /// way; downgraded/native `HuggingFace { jinja: None, .. }` and Kimi K2.5
+    /// decline with [`TemplateError::NeedsRenderFallback`] and use
+    /// [`Self::render_prompt`] or [`Self::render_template`].
     pub fn render_request(
         &self,
         request: Value,
@@ -255,7 +257,7 @@ impl ChatFormatter {
         if let Some(messages) = request["messages"].as_array()
             && !matches!(
                 self,
-                ChatFormatter::HuggingFace { .. } | ChatFormatter::KimiK25 { .. }
+                ChatFormatter::HuggingFace { jinja: None, .. } | ChatFormatter::KimiK25 { .. }
             )
         {
             self::models::validate_tools_only(&request, messages, false)?;
@@ -336,6 +338,13 @@ impl ChatFormatter {
                 ChatInput::Chat,
             )
             .map(text),
+            ChatFormatter::HuggingFace {
+                formatter,
+                jinja: Some(jinja),
+                ..
+            } => jinja
+                .render(formatter, &request, default_kwargs, ChatInput::Chat)
+                .map_err(RenderError::from),
             ChatFormatter::Legacy(_) => {
                 return self.render_legacy_request(&request, default_kwargs, ChatInput::Chat);
             }
@@ -670,6 +679,10 @@ impl ChatFormatter {
     fn has_response_template_parser(&self) -> bool {
         match self {
             Self::HuggingFace {
+                jinja: Some(jinja), ..
+            } => jinja.response_template_parser,
+            Self::HuggingFace {
+                jinja: None,
                 compat_response_template_parser,
                 ..
             } => *compat_response_template_parser,
