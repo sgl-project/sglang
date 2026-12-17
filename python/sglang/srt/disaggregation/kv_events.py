@@ -23,6 +23,8 @@ import hashlib
 import logging
 import os
 import queue
+import shutil
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -320,8 +322,45 @@ class AllBlocksCleared(KVCacheEvent):
 
 
 # The dynamo format publishes namespaced hashes as block hashes. If you change
-# this tag, all of these hashes change. unified_tree_core.rs has a Rust copy.
+# these tags, all of these hashes change. unified_tree_core.rs has Rust copies.
 _NAMESPACE_SEED_TAG = b"sglang-kv-event-namespace-v1"
+_BIDIR_NAMESPACE_SEED_TAG = b"sglang-kv-event-namespace-bidir-v1"
+# rust/sglang-radix-tree/src/node.rs has Rust copies of these prefix constants.
+_BIDIR_EXTRA_KEY_SENTINEL = "\x1fsglang_bidir"
+_BIDIR_EXTRA_KEY_PREFIX = f"{_BIDIR_EXTRA_KEY_SENTINEL}:"
+_BIDIR_EXTRA_KEY_ESCAPE = f"{_BIDIR_EXTRA_KEY_SENTINEL}-"
+
+
+def _encode_bidir_extra_key(*, state_hash: str, caller_key: Optional[str]) -> str:
+    caller = caller_key or ""
+    return f"{_BIDIR_EXTRA_KEY_PREFIX}{state_hash}|{len(caller)}|{caller}"
+
+
+def _escape_causal_extra_key(extra_key: Optional[str]) -> Optional[str]:
+    if extra_key is not None and extra_key.startswith(_BIDIR_EXTRA_KEY_SENTINEL):
+        return f"{_BIDIR_EXTRA_KEY_ESCAPE}{extra_key}"
+    return extra_key
+
+
+def _unescape_causal_extra_key(extra_key: Optional[str]) -> Optional[str]:
+    if extra_key is not None and extra_key.startswith(
+        f"{_BIDIR_EXTRA_KEY_ESCAPE}{_BIDIR_EXTRA_KEY_SENTINEL}"
+    ):
+        return extra_key[len(_BIDIR_EXTRA_KEY_ESCAPE) :]
+    return extra_key
+
+
+def _is_bidir_extra_key(extra_key: Optional[str]) -> bool:
+    return bool(extra_key and extra_key.startswith(_BIDIR_EXTRA_KEY_PREFIX))
+
+
+def _external_extra_key_namespace(
+    extra_key: Optional[str],
+) -> tuple[bool, Optional[str]]:
+    # Causal keys seed unescaped; bidir keys stay in a disjoint seed domain.
+    if _is_bidir_extra_key(extra_key):
+        return True, extra_key
+    return False, _unescape_causal_extra_key(extra_key)
 
 
 def kv_event_namespace_seed(
@@ -330,9 +369,12 @@ def kv_event_namespace_seed(
     """Return the seed for namespaced_block_hash, or None for no namespace."""
     if extra_key is None and cache_salt is None:
         return None
-    digest = hashlib.sha256(_NAMESPACE_SEED_TAG)
+    is_bidir, raw_extra_key = _external_extra_key_namespace(extra_key)
+    digest = hashlib.sha256(
+        _BIDIR_NAMESPACE_SEED_TAG if is_bidir else _NAMESPACE_SEED_TAG
+    )
     # The presence byte and the length prefix make ("a", "bc") and ("ab", "c") differ.
-    for part in (extra_key, cache_salt):
+    for part in (raw_extra_key, cache_salt):
         if part is None:
             digest.update(b"\x00")
             continue
@@ -391,6 +433,10 @@ class EventPublisher(ABC):
         """Describe a source accessible to a separate local process, if any."""
         return None
 
+    def local_relay_endpoint(self) -> Optional[str]:
+        """The private socket the embedded Rust server relays, if any."""
+        return None
+
 
 class NullEventPublisher(EventPublisher):
     """No-op implementation (default when disabled)."""
@@ -435,6 +481,9 @@ class ZmqEventPublisher(EventPublisher):
     bind:
         Whether to bind the PUB socket. When unset, preserve the endpoint-based
         heuristic: bind wildcard, IPC and inproc addresses; connect otherwise.
+    local_relay:
+        Also bind the PUB socket on a private ``ipc://`` address, which the
+        embedded Rust server serves over gRPC.
     """
 
     SHUTDOWN_TIMEOUT: float = 1.0
@@ -453,6 +502,7 @@ class ZmqEventPublisher(EventPublisher):
         max_queue_size: int = 100_000,
         topic: str = "",
         bind: Optional[bool] = None,
+        local_relay: bool = False,
     ) -> None:
         # Storage
         self._event_queue = Queue[Optional[EventBatch]](maxsize=max_queue_size)
@@ -472,6 +522,9 @@ class ZmqEventPublisher(EventPublisher):
             replay_endpoint, self._dp_rank
         )
         self._hwm = hwm
+        self._local_relay = local_relay
+        self._relay_endpoint: Optional[str] = None
+        self._relay_dir: Optional[str] = None
         self._socket_setup()
 
         # Payload
@@ -536,6 +589,9 @@ class ZmqEventPublisher(EventPublisher):
             source["replay_endpoint"] = replay_endpoint
         return source
 
+    def local_relay_endpoint(self) -> Optional[str]:
+        return self._relay_endpoint
+
     def shutdown(self) -> None:
         """Stop the publisher thread and clean up resources."""
         self._running = False
@@ -569,6 +625,8 @@ class ZmqEventPublisher(EventPublisher):
                 self._replay.close(linger=0)
         finally:
             pass  # Do not terminate context; other sockets may use it
+        if self._relay_dir is not None:
+            shutil.rmtree(self._relay_dir, ignore_errors=True)
 
     def _socket_setup(self) -> None:
         """Initialize sockets
@@ -614,6 +672,29 @@ class ZmqEventPublisher(EventPublisher):
             )
             self._replay.bind(self._replay_endpoint)
             self._local_replay_endpoint = self._bound_endpoint(self._replay)
+
+        # After the user's endpoint, whose bound address is read above.
+        if self._local_relay:
+            self._bind_relay()
+
+    def _bind_relay(self) -> None:
+        """Bind the private socket in its own 0700 directory. A failure (for example
+        a TMPDIR too long for a socket path) leaves only the gRPC stream off."""
+        try:
+            self._relay_dir = tempfile.mkdtemp(prefix="sglang-kv-events-")
+            endpoint = f"ipc://{os.path.join(self._relay_dir, 'relay')}"
+            self._pub.bind(endpoint)
+        except (OSError, zmq.ZMQError) as error:
+            logger.warning(
+                "KV events are not served on the gRPC port: "
+                "cannot bind the relay socket: %s",
+                error,
+            )
+            if self._relay_dir is not None:
+                shutil.rmtree(self._relay_dir, ignore_errors=True)
+                self._relay_dir = None
+            return
+        self._relay_endpoint = endpoint
 
     @staticmethod
     def _bound_endpoint(socket: zmq.Socket) -> str:
@@ -837,8 +918,11 @@ class EventPublisherFactory:
         cls._registry[name] = ctor
 
     @classmethod
-    def create(cls, config: Optional[str], attn_dp_rank: int = 0) -> EventPublisher:
-        """Create publisher from a config mapping."""
+    def create(
+        cls, config: Optional[str], attn_dp_rank: int = 0, local_relay: bool = False
+    ) -> EventPublisher:
+        """Create publisher from a config mapping. ``local_relay`` applies to the
+        "zmq" publisher only."""
         if not config:
             return NullEventPublisher()
         config = KVEventsConfig.from_cli(config)
@@ -849,6 +933,8 @@ class EventPublisherFactory:
         kind = config_dict.pop("publisher", "null")
         if kind == "null":
             return NullEventPublisher()
+        if kind == "zmq":
+            config_dict["local_relay"] = local_relay
         try:
             constructor = cls._registry[kind]
         except KeyError as exc:

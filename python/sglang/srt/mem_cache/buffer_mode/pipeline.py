@@ -36,6 +36,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import HICACHE_WRITE_STAGING_POOL_FRACTION
+from sglang.srt.mem_cache.allocator.page_interleave import new_chain_rotation_base
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     DecLockRefParams,
@@ -1438,8 +1439,8 @@ class BufferModePipeline:
     def _prefetch_start_owner(self, request: CacheRequestHandle) -> Optional[int]:
         """Logical-page KV sharding: the owner class of the bounce's first page.
         It continues the owner rotation of the device prefix the fetch extends
-        (UnifiedTreeNode.rotation_base); a new chain starts on the least-full
-        host class."""
+        (UnifiedTreeNode.rotation_base); a new chain starts where
+        new_chain_rotation_base puts it, else on the least-full host class."""
         host_pool = self._kv_shard_host_pool()
         if host_pool is None:
             return None
@@ -1449,6 +1450,9 @@ class BufferModePipeline:
             self.prefetch_prefix_key(request)
         )
         base = tree_core.rotation_base_of(node_id) if matched_len else None
+        info = self._cache.ongoing_prefetch.get(request)
+        if base is None and (prefix_tokens or info is not None):
+            base = new_chain_rotation_base(prefix_tokens or info.prefetch_key.token_ids)
         if base is None:
             base = host_pool.least_full_class()
         return base + len(prefix_tokens) // self._cache.page_size
@@ -1658,7 +1662,9 @@ class BufferModePipeline:
         if f is None:
             # A stopped FULL stream can report a materialized prefix without
             # a final load-back. Keep that credit across admission retries.
-            if req.storage_hit_start is not None and req.storage_hit_length > 0:
+            if req.prefix_len < req.bidir_prefix_len:
+                self._clear_storage_hit(req)
+            elif req.storage_hit_start is not None and req.storage_hit_length > 0:
                 req.host_hit_is_storage = True
             elif not (req.host_hit_is_storage and req.host_loaded_length > 0):
                 self._clear_storage_hit(req)
@@ -1667,10 +1673,14 @@ class BufferModePipeline:
         # before a failed rematch can send this request back for a refetch.
         self._clear_storage_hit(req)
         joint_len = req.prefix_len
-        if joint_len >= f.matched_len + f.num_tokens:
+        staged_end = f.matched_len + f.num_tokens
+        if joint_len >= staged_end or (
+            req.bidir_prefix_len >= 0 and staged_end < req.bidir_prefix_len
+        ):
             # The joint match already covers the staged span; a shorter FULL-only
             # prefix would strand the slots recomputed below cache_protected_len.
-            self._resolve_device_covered(req, f)
+            # A bidir state block matches only whole; drop a shorter staged prefix.
+            self._resolve_device_covered(req)
             return True
         key = RadixKey(
             f.key_tokens,
@@ -1725,7 +1735,7 @@ class BufferModePipeline:
         self._set_request_device_prefix(req, key, matched_len, node_id)
         plan = self._build_staged_prefetch_plan(f, key, matched_len)
         if plan is None:
-            self._resolve_device_covered(req, f)
+            self._resolve_device_covered(req)
             return True
         # Each window's host hit is read off the plan (`window_host_hit_lengths`).
         req.host_hit_length = plan.full_tokens
@@ -1733,7 +1743,7 @@ class BufferModePipeline:
         # A trailing sidecar can leave the joint match behind earlier FULL
         # chunks. Their acks already settled both loaded and sibling-covered
         # rows, so only the final chunk can earn new storage credit.
-        final_credited = f.matched_len + f.num_tokens - joint_len
+        final_credited = staged_end - joint_len
         if f.stream_storage_start is not None:
             final_credited = min(final_credited, f.num_tokens)
             req.storage_hit_start = f.stream_storage_start
@@ -1837,11 +1847,17 @@ class BufferModePipeline:
             },
         )
 
-    def _resolve_device_covered(self, req: Req, f: _StagedPrefetch) -> None:
+    def _resolve_device_covered(self, req: Req) -> None:
         req.host_hit_length = 0
         req.matched_window_host_hit_lengths = {}
         req.mamba_host_hit_length = 0
-        if f.stream_storage_start is not None and f.stream_loaded_tokens > 0:
+        f = self.staged_prefetches[req.cache_request_handle]
+        # Earlier chunks count only when the whole bidirectional block is usable.
+        if (
+            req.prefix_len >= req.bidir_prefix_len
+            and f.stream_storage_start is not None
+            and f.stream_loaded_tokens > 0
+        ):
             req.storage_hit_length = f.stream_loaded_tokens
             req.storage_hit_start = f.stream_storage_start
             req.host_hit_is_storage = True

@@ -33,7 +33,8 @@ def _load_native_hash_module() -> Any:
         if _cpu_supports_avx2():
             extra_cflags.append("-mavx2")
         return load_extension_with_recovery(
-            name="hicache_hash_cpp",
+            # the media-aware ABI must not load the token-only binary from a shared cache
+            name="hicache_hash_cpp_v2",
             sources=[f"{abs_path}/hash_binding.cpp"],
             extra_cflags=extra_cflags,
             extra_ldflags=["-lcrypto"],
