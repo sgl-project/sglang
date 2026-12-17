@@ -388,16 +388,13 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
     n, groups = weight_scale.shape
     group_size = k // groups
     block_k = max(32, triton.next_power_of_2(group_size))
+    w_scale_n, w_scale_g = weight_scale.stride()
+    block_m, block_n, warps = 16, 64, 4
+    stages = 2
     exact_bf16_dot = False
     use_tma = False
-    if block_k > 128:
-        block_m, block_n, warps, stages = 16, 64, 4, 2
-    elif min(m, n) < 128:
-        # Small 16x64 tiles fit <= 20 KB at 3 stages, overlapping per-group loads.
-        block_m, block_n, warps, stages = 16, 64, 4, 3
-    else:
+    if min(m, n) >= 128 and block_k <= 128:
         block_m, block_n, warps = (128, 128, 8) if m * n >= (1 << 24) else (64, 128, 4)
-        stages = 2
         if m >= 512 and group_size in (64, 128):
             sm = torch.cuda.get_device_capability(quantized.device)
             large_projection = n >= 1024 and k >= 1024
@@ -433,7 +430,10 @@ def int8_matmul(quantized, scales, weight, weight_scale, output):
                     quantized, [block_m, group_size]
                 )
                 weight = TensorDescriptor.from_tensor(weight, [block_n, group_size])
-    w_scale_n, w_scale_g = weight_scale.stride()
+    elif block_k <= 128 and groups > 1 and w_scale_n == 1 and w_scale_g > 1:
+        # Pipeline group-major fallback loads without calling by_group() (.T view);
+        # keep row-major and single-group [N, 1] (which may have stride (1, N)) at 2.
+        stages = 3
     grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         scales,
