@@ -154,6 +154,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         )
         self.extend_rows: Optional[SdsaRows] = None
         self.extend_is_sparse = False
+        self.extend_score_width = self.score_width
         self.extend_union: Optional[_UnionPlan] = None
 
     # ------------------------------------------------------------------
@@ -165,12 +166,21 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.extend_rows = None
         self.extend_is_sparse = False
         self.extend_union = None
+        self.extend_score_width = self.score_width
         if not mode.is_extend() or mode.is_target_verify():
             return
         seq_lens = forward_batch.seq_lens_cpu.tolist()
-        self.extend_is_sparse = max(seq_lens, default=0) > self.index_topk
+        max_seq_len = max(seq_lens, default=0)
+        self.extend_is_sparse = max_seq_len > self.index_topk
         if not self.extend_is_sparse:
             return
+        # Extend runs eagerly, so its scores only span the batch's longest
+        # context: narrower rows let more of them share one scoring chunk and
+        # keep the top-k launch sized to the real lengths.
+        self.extend_score_width = min(
+            self.score_width,
+            -(-max_seq_len // SDSA_INDEX_PAGE) * SDSA_INDEX_PAGE,
+        )
         self.extend_rows = self._extend_rows(forward_batch)
         # GPU-only batches carry no host lengths; they convert per row.
         extend_lens = forward_batch.extend_seq_lens_cpu
@@ -384,7 +394,12 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         out = torch.empty(
             num_rows, num_heads * head_dim, dtype=out_dtype, device=q.device
         )
-        chunk = self._score_chunk_rows(num_rows)
+        score_width = (
+            self.extend_score_width
+            if rows is self.extend_rows and not torch.cuda.is_current_stream_capturing()
+            else self.score_width
+        )
+        chunk = self._score_chunk_rows(num_rows, score_width)
         for start in range(0, num_rows, chunk):
             end = min(num_rows, start + chunk)
             chunk_rows = SdsaRows(
@@ -392,7 +407,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 context_lens=rows.context_lens[start:end],
             )
             scores = torch.empty(
-                (end - start, self.score_width), dtype=torch.float32, device=q.device
+                (end - start, score_width), dtype=torch.float32, device=q.device
             )
             indexer_scores(
                 index_q[start:end].contiguous(),
@@ -427,8 +442,8 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             out[start:end] = o.reshape(end - start, -1)
         return out
 
-    def _score_chunk_rows(self, num_rows: int) -> int:
-        return max(1, min(num_rows, _SCORE_CHUNK_BYTES // (4 * self.score_width)))
+    def _score_chunk_rows(self, num_rows: int, score_width: int) -> int:
+        return max(1, min(num_rows, _SCORE_CHUNK_BYTES // (4 * score_width)))
 
     def _union_plan(self, *, spans: list[tuple[int, int, int]]) -> _UnionPlan:
         """Groups of extend rows whose top-k unions are converted once, packed
@@ -437,7 +452,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         num_rows = sum(rows for _, rows, _ in spans)
         return _UnionPlan.build(
             spans=spans,
-            chunk_rows=self._score_chunk_rows(num_rows),
+            chunk_rows=self._score_chunk_rows(num_rows, self.extend_score_width),
             max_rows=workspace.attention_rows,
             top_k=self.index_topk,
             capacity=workspace.capacity,
