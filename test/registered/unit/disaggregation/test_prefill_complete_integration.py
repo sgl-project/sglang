@@ -137,6 +137,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.deferred_bootstrap = DeferredBootstrap(8) if ip == "prefill" else None
         mgr.enable_trace = False
         mgr.enable_staging = False
+        mgr.enable_room_queue_sharding = False
         mgr.is_dummy_cp_rank = False
         mgr._staging_outstanding = {}
         mgr._staging_lock = threading.Lock()
