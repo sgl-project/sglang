@@ -64,6 +64,12 @@ class ScoringManager(TokenizerManagerScoreMixin):
         yield results
 
 
+def _softmax_request(query, items, labels):
+    return ScoringRequest(
+        query=query, items=items, label_token_ids=labels, apply_softmax=True
+    )
+
+
 class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.addCleanup(restore_context, snapshot_context())
@@ -204,12 +210,7 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
                 for labels in ([7, token_id], [[7], [1, token_id]]):
                     with self.subTest(enable_mis=enable_mis, labels=labels):
                         manager = ScoringManager(enable_mis=enable_mis)
-                        request = ScoringRequest(
-                            query=[],
-                            items=[[4], [5]],
-                            label_token_ids=labels,
-                            apply_softmax=True,
-                        )
+                        request = _softmax_request([], [[4], [5]], labels=labels)
                         response = await OpenAIServingScore(
                             manager
                         )._handle_non_streaming_request(request, request, None)
@@ -253,23 +254,17 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
                     manager.logits = logits
                     handler = OpenAIServingScore(manager)
 
-                    single_req = ScoringRequest(
-                        query=[],
-                        items=[[1]],
-                        label_token_ids=[eos_id],
-                        apply_softmax=True,
-                    )
+                    single_req = _softmax_request([], [[1]], labels=[eos_id])
                     single_resp = await handler._handle_non_streaming_request(
                         single_req, single_req, None
                     )
                     self.assertEqual(single_resp.status_code, 200)
                     self.assertEqual(json.loads(single_resp.body)["scores"], [[1.0]])
 
-                    ragged_req = ScoringRequest(
-                        query=[],
-                        items=[[1], [2]],
-                        label_token_ids=[[eos_id, think_id], [5, model_vocab_size - 1]],
-                        apply_softmax=True,
+                    ragged_req = _softmax_request(
+                        [],
+                        [[1], [2]],
+                        labels=[[eos_id, think_id], [5, model_vocab_size - 1]],
                     )
                     ragged_resp = await handler._handle_non_streaming_request(
                         ragged_req, ragged_req, None
@@ -285,12 +280,7 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
                         )
 
                     manager.requests.clear()
-                    oob_req = ScoringRequest(
-                        query=[],
-                        items=[[1]],
-                        label_token_ids=[model_vocab_size],
-                        apply_softmax=True,
-                    )
+                    oob_req = _softmax_request([], [[1]], labels=[model_vocab_size])
                     oob_resp = await handler._handle_non_streaming_request(
                         oob_req, oob_req, None
                     )
@@ -307,17 +297,13 @@ class TestTokenScoring(unittest.IsolatedAsyncioTestCase):
         manager = ScoringManager(token_id_vocab_size=6)
         handler = OpenAIServingScore(manager)
 
-        ok_req = ScoringRequest(
-            query=[], items=[[1]], label_token_ids=[5], apply_softmax=True
-        )
+        ok_req = _softmax_request([], [[1]], labels=[5])
         ok_resp = await handler._handle_non_streaming_request(ok_req, ok_req, None)
         self.assertEqual(ok_resp.status_code, 200)
         self.assertEqual(json.loads(ok_resp.body)["scores"], [[1.0]])
 
         manager.requests.clear()
-        oob_req = ScoringRequest(
-            query=[], items=[[1]], label_token_ids=[6], apply_softmax=True
-        )
+        oob_req = _softmax_request([], [[1]], labels=[6])
         oob_resp = await handler._handle_non_streaming_request(oob_req, oob_req, None)
         self.assertEqual(oob_resp.status_code, 400)
         oob_body = json.loads(oob_resp.body)
@@ -402,18 +388,8 @@ class TestMisEmptyItemRejection(CustomTestCase):
                 self.assertEqual(manager.requests, [])
 
         for bad_request in (
-            ScoringRequest(
-                query=[4],
-                items=[[]],
-                label_token_ids=[1, 3],
-                apply_softmax=True,
-            ),
-            ScoringRequest(
-                query="Rate:",
-                items="",
-                label_token_ids=[5, 6],
-                apply_softmax=True,
-            ),
+            _softmax_request([4], [[]], labels=[1, 3]),
+            _softmax_request("Rate:", "", labels=[5, 6]),
         ):
             with self.subTest(bad_http_items=bad_request.items):
                 manager = ScoringManager(enable_mis=True)
@@ -433,12 +409,7 @@ class TestMisEmptyItemRejection(CustomTestCase):
                 self.assertEqual(manager.requests, [])
 
         manager = ScoringManager(enable_mis=True)
-        empty_batch_req = ScoringRequest(
-            query="Rate:",
-            items=[],
-            label_token_ids=[5, 6],
-            apply_softmax=True,
-        )
+        empty_batch_req = _softmax_request("Rate:", [], labels=[5, 6])
         empty_http_resp = await OpenAIServingScore(
             manager
         )._handle_non_streaming_request(
@@ -458,12 +429,7 @@ class TestMisEmptyItemRejection(CustomTestCase):
 
         default_manager = ScoringManager(enable_mis=False)
         default_manager.tokenizer = _make_word_tokenizer()
-        default_scalar_empty_req = ScoringRequest(
-            query="Rate:",
-            items="",
-            label_token_ids=[5, 6],
-            apply_softmax=True,
-        )
+        default_scalar_empty_req = _softmax_request("Rate:", "", labels=[5, 6])
         default_http_resp = await OpenAIServingScore(
             default_manager
         )._handle_non_streaming_request(
