@@ -5220,17 +5220,11 @@ pub mod kv_events_client {
             ));
             self.inner.server_streaming(req, path, codec).await
         }
-        /// The scheduler's cache state, as the stores that recreate it: applied in
-        /// order to an empty state, they give the state after every batch before
-        /// `end.next_sequence_number`. The last response is `end`; a stream that ends
-        /// without it is not a snapshot. The server keeps no state: it forwards the
-        /// snapshot of the publisher's `snapshot_endpoint` (--kv-events-config).
-        ///
-        /// To follow the cache from the snapshot, subscribe before the call and drop
+        /// The scheduler's cache state as BlockStored events, then `end`; a stream
+        /// without `end` is incomplete. To follow the cache, subscribe first and drop
         /// the batches below `end.next_sequence_number`.
         ///
-        /// FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ,
-        /// has no snapshot endpoint, or its snapshot state failed (until it restarts).
+        /// FAILED_PRECONDITION: no KV events, no snapshot_endpoint, or the snapshot failed.
         /// UNAVAILABLE: the publisher is busy or did not answer (retry), or the
         /// server is shutting down.
         pub async fn get_kv_snapshot(
@@ -5293,17 +5287,11 @@ pub mod kv_events_server {
                 Item = std::result::Result<super::GetKvSnapshotResponse, tonic::Status>,
             > + std::marker::Send
             + 'static;
-        /// The scheduler's cache state, as the stores that recreate it: applied in
-        /// order to an empty state, they give the state after every batch before
-        /// `end.next_sequence_number`. The last response is `end`; a stream that ends
-        /// without it is not a snapshot. The server keeps no state: it forwards the
-        /// snapshot of the publisher's `snapshot_endpoint` (--kv-events-config).
-        ///
-        /// To follow the cache from the snapshot, subscribe before the call and drop
+        /// The scheduler's cache state as BlockStored events, then `end`; a stream
+        /// without `end` is incomplete. To follow the cache, subscribe first and drop
         /// the batches below `end.next_sequence_number`.
         ///
-        /// FAILED_PRECONDITION: the scheduler publishes no KV cache events over ZMQ,
-        /// has no snapshot endpoint, or its snapshot state failed (until it restarts).
+        /// FAILED_PRECONDITION: no KV events, no snapshot_endpoint, or the snapshot failed.
         /// UNAVAILABLE: the publisher is busy or did not answer (retry), or the
         /// server is shutting down.
         async fn get_kv_snapshot(
