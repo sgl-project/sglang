@@ -474,6 +474,17 @@ pub(in crate::render) fn tool_model_dump(tool: &Value, input: ChatInput) -> Resu
     Ok(build_tool_dump(tool, function, tool_defer_loading))
 }
 
+/// Validate `protocol.py::Tool` (`type`, `function.description`, and `Function`
+/// fields) and dump it as `Tool.model_dump()`, dropping null `function` fields
+/// for `serving_deepseek_recipe`.
+pub(super) fn validated_tool_dump_compact(tool: &Value, input: ChatInput) -> Result<Value, String> {
+    let fields = validate_declaration(tool)?;
+    let tool_defer_loading = fields.tool_defer_loading;
+    let mut function = dump_function(tool, fields, input);
+    function.retain(|_, value| !value.is_null());
+    Ok(build_tool_dump(tool, function, tool_defer_loading))
+}
+
 fn build_tool_dump(
     tool: &Value,
     function: Map<String, Value>,
@@ -559,10 +570,6 @@ pub(in crate::render) fn parse_tool_arguments(message: &mut Value) -> Result<(),
 /// and `_validate_request`'s schema-type normalization. `Function._serialize`
 /// keeps the keys in the order the client sent them, then the rest as declared,
 /// and leaves out an unset `strict` or `defer_loading`.
-pub(crate) fn function_dump(tool: &Value, input: ChatInput) -> Result<Map<String, Value>, String> {
-    Ok(dump_function(tool, function_fields(tool)?, input))
-}
-
 fn dump_function(tool: &Value, fields: FunctionFields<'_>, input: ChatInput) -> Map<String, Value> {
     let f = &tool["function"];
     let mut parameters = f["parameters"].clone();
