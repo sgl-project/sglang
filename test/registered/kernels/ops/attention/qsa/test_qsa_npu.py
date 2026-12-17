@@ -37,7 +37,8 @@ def runtime_context():
         reset_context()
 
 
-def test_group_rope_preserves_attention_position(runtime_context):
+@pytest.mark.parametrize("group_position", [0, 4])
+def test_group_rope_preserves_attention_position(runtime_context, group_position):
     config = SimpleNamespace(
         indexer_n_heads=4,
         indexer_kv_heads=1,
@@ -50,9 +51,13 @@ def test_group_rope_preserves_attention_position(runtime_context):
     indexer = QSAIndexer(config, layer_id=0, rotary_emb=attention_rope)
     attention_rope.get_cos_sin_with_position(torch.tensor([17]))
     cos, sin = attention_rope.position_cos.clone(), attention_rope.position_sin.clone()
-    # A padded compression group reads position zero between attention layers.
-    key = torch.ones(1, 1, 64)
-    torch.testing.assert_close(indexer.apply_rope(torch.tensor([0]), key), key)
+    # NeoX rotates each (1, 0) pair to (cos, sin), including padded position zero.
+    key = torch.zeros(1, 1, 64)
+    key[..., :32] = 1
+    angles = group_position / (10000 ** (torch.arange(32) / 32))
+    expected = torch.cat((angles.cos(), angles.sin())).view_as(key)
+    actual = indexer.apply_rope(torch.tensor([group_position]), key)
+    torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(attention_rope.position_cos, cos)
     torch.testing.assert_close(attention_rope.position_sin, sin)
 
