@@ -568,6 +568,9 @@ class _PostVerifyGraphs:
             host_trace.gpu_mark(host_trace.PE)
         if composed is None:
             self._main_done.record()
+        elif composed.has_commit:
+            # GLUE5 mode 3: the commit graph ran as a branch of the composed graph
+            return slot.outputs[:6]
         self._side_stream.wait_event(self._main_done)
         with torch.cuda.stream(self._side_stream):
             slot.commit_graph.replay()
@@ -665,7 +668,7 @@ class _PostVerifyGraphs:
                     post_verify_late_join.presize_pool(presize, device=slot.device)
                 outputs = self._body(slot)
         # Captured after the main graph in the same pool and replayed after it.
-        commit_graph = torch.cuda.CUDAGraph()
+        commit_graph = torch.cuda.CUDAGraph(keep_graph=_G5_KEEP)
         self._side_stream.wait_stream(torch.cuda.current_stream())
         with (
             torch.cuda.graph(

@@ -1846,7 +1846,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             g5_compose.STATS["miss"] += 1
             return None
         mkey = extend.g5_key()
-        comp = None if mkey is None else extend.g5_composed(slot.graph, main_done, mkey)
+        comp = None if mkey is None else extend.g5_composed(slot.graph, main_done, mkey, slot.commit_graph)
         if comp is None:
             g5_compose.STATS["miss"] += 1
             return None

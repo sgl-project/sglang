@@ -770,26 +770,40 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         key = replace(self._make_graph_key(1, attention_variant=None), variant_label="g4m", ab=q38_ab._cur)
         return key if key in self._g4_keys else None
 
-    def g5_composed(self, pv_graph, main_done, mkey):
-        """GLUE5: the parent graph post-verify -> main_done record -> QSA metadata -> merged extend + draft."""
+    def g5_composed(self, pv_graph, main_done, mkey, commit_graph=None):
+        """GLUE5: one parent graph, post-verify -> QSA metadata -> merged extend + draft, with the commit event
+        record (modes 1, 2) or the commit graph itself (mode 3); at the draft extend (modes 4, 6) when pv_graph is
+        None."""
         from sglang.srt.speculative import g5_compose
 
-        ck = (id(pv_graph), mkey)
+        m = g5_compose.mode()
+        ck = (id(pv_graph), mkey, m)
         comp = self._g5_comp.get(ck, False)
         if comp is False:
+            merged = self.backend._graphs[mkey]
+            if m == "1":
+                parts = [("graph", pv_graph), ("event", main_done), ("graph", self._g5_meta), ("graph", merged)]
+            elif m == "2":
+                parts = [("graph", pv_graph), ("event", main_done, (0,)), ("graph", self._g5_meta, (0,)),
+                         ("graph", merged)]
+            elif m == "3":
+                parts = [("graph", pv_graph), ("graph", commit_graph, (0,)), ("graph", self._g5_meta, (0,)),
+                         ("graph", merged)]
+            elif m == "4":
+                parts = [("graph", self._g5_meta), ("graph", merged)]
+            else:
+                parts = [("graph", merged)]
             try:
-                comp = g5_compose.Composed(
-                    [
-                        ("graph", pv_graph),
-                        ("event", main_done),
-                        ("graph", self._g5_meta),
-                        ("graph", self.backend._graphs[mkey]),
-                    ]
+                comp = g5_compose.Composed(parts, has_commit=m == "3")
+                logger.info(
+                    "GLUE5_COMPOSE built mode=%s key=%s parts=%d pdl src=%s child=%s",
+                    m, mkey, len(parts),
+                    [g5_compose.pdl_edges(p[1].raw_cuda_graph()) for p in parts if p[0] == "graph"],
+                    g5_compose.child_pdl_edges(comp),
                 )
-                logger.info("GLUE5_COMPOSE built key=%s parts=4", mkey)
             except Exception as e:  # noqa: BLE001 - a key that cannot compose keeps the stock launches
                 comp = None
-                logger.warning("GLUE5_COMPOSE refused for key=%s: %s", mkey, e)
+                logger.warning("GLUE5_COMPOSE refused mode=%s key=%s: %s", m, mkey, e)
             self._g5_comp[ck] = comp
         return comp
 
@@ -1164,7 +1178,19 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             mamba_track_indices=track_indices(buffers.mamba_track_indices, bs),
             spec_info=forward_batch.spec_info,
         )
-        if g5 is None:
+        g5x = None
+        if g5 is None and inputs_staged and g4 is not None and unpadded and bs == 1:
+            from sglang.srt.speculative import g5_compose
+
+            # GLUE5 modes 4 / 6: this draft extend's launch as one parent graph
+            m = g5_compose.at_extend()
+            g5x = self.g5_key() if m else None
+            comp = None if g5x is None else self.g5_composed(None, None, g5x)
+            if comp is None:
+                g5x = None
+                g5_compose.STATS["miss"] += bool(m)
+            m4 = m == "4" and g5x is not None
+        if g5 is None and not (g5x is not None and m4):
             self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)
         else:
             # GLUE5: the composed launch ran this metadata; keep only the host side here
@@ -1201,14 +1227,20 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
             mkey = replace(shape_key, variant_label="g4m", ab=q38_ab._cur)
             mkey = mkey if mkey in self._g4_keys else None
-        if g5 is not None:
-            if mkey != g5:
-                raise RuntimeError(f"GLUE5: composed key {g5} but this round takes {mkey}")
+        if g5 is not None or g5x is not None:
+            if mkey != (g5 if g5 is not None else g5x):
+                raise RuntimeError(f"GLUE5: composed key {g5 or g5x} but this round takes {mkey}")
         elif mkey is not None and inputs_staged and self._g5_meta is None and not self._g5_meta_refused:
             self._g5_capture_meta(fb_view)
         with device_timer_ctx(self.model_runner.device_timer, "eagle_draft_extend"):
-            if g5 is not None:
-                # GLUE5: the composed launch ran this draft extend and the next draft
+            if g5 is not None or g5x is not None:
+                # GLUE5: the composed launch ran (or runs here) this draft extend and the next draft
+                if g5x is not None:
+                    comp.launch()
+                    g5_compose.STATS["hit"] += 1
+                    n = g5_compose.STATS["hit"]
+                    if n in (1, 100) or n % 4000 == 0:
+                        logger.info("GLUE5_COMPOSE at extend hit %d miss %d", n, g5_compose.STATS["miss"])
                 out, draft_out = self.backend._outputs[mkey]
                 self.eagle_worker.cuda_graph_runner.g4_stash(g4, draft_out)
             elif mkey is None:
