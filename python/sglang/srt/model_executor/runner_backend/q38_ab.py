@@ -189,6 +189,8 @@ KEYS = {
     "SGLANG_Q38_HC_GE": [],
     # AR1 D6: Qwen4 MTP draft FP8 block-scale experts on the fused finalize all-reduce (read per call)
     "SGLANG_Q38_DRAFT_FP8_DEFER": [],
+    # MTPENG2 D2a: the D6 draft's FP8 experts behind the MoE front (q38_mtp_moe reads it per call)
+    "SGLANG_MTPENG1_MOE": [],
     # LLK2 TP1 small-M route pack (fork a179ecd41a6): route_for reads TP1_SERVE per call, _mtp_fc reads _MTP_FC_ROUTE
     "SGLANG_Q38_TP1_LOWM_ROUTES": [("sglang.srt.layers.quantization.sm107_bf16_smallm", "TP1_SERVE", _b())],
     "SGLANG_Q38_MTP_FC_ROUTE": [("sglang.srt.models.qwen4_exp_mtp", "_MTP_FC_ROUTE", _b())],

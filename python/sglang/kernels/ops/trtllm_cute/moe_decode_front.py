@@ -514,6 +514,78 @@ def _nvfp4_block(
     return _unpack(out, 3, loc, ip)
 
 
+# MTPENG2: the served quant's 448 / amax under --use_fast_math is div.approx.ftz (d2a1 sweep: bitwise on all 32639
+# positive BF16 amax; div.full differs at amax >= 2^126, div.rn on 1086 groups). A list so a check can trace variants.
+FP8_DIV = ["div.approx.ftz.f32"]
+
+
+@dsl_user_op
+def _fp8_amax16(w0, w1, w2, w3, w4, w5, w6, w7, *, loc=None, ip=None) -> Float32:
+    """MTPENG2 FP8 mode: max |x| of one 16-element BF16 block (exact; the served quant takes it in BF16)."""
+    text = ["{", ".reg .b32 " + ", ".join(f"f{j}" for j in range(16)) + ", a, m;"]
+    for i in range(8):
+        text.append(f"shl.b32 f{2 * i}, ${1 + i}, 16;")
+        text.append(f"and.b32 f{2 * i + 1}, ${1 + i}, 0xffff0000;")
+    text.append("abs.f32 m, f0;")
+    for j in range(1, 16):
+        text += [f"abs.f32 a, f{j};", "max.f32 m, m, a;"]
+    text += ["mov.b32 $0, m;", "}"]
+    return Float32(
+        _asm(
+            T.f32(),
+            [_i32(w, loc, ip) for w in (w0, w1, w2, w3, w4, w5, w6, w7)],
+            "\n\t".join(text),
+            "=f,r,r,r,r,r,r,r,r",
+            False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _fmax(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    return Float32(_asm(T.f32(), [_f32(a, loc, ip), _f32(b, loc, ip)], "max.f32 $0, $1, $2;", "=f,f,f", False,
+                        loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _fp8_block(w0, w1, w2, w3, w4, w5, w6, w7, amax: Float32, *, loc=None, ip=None):
+    """MTPENG2 FP8 mode: E4M3 quantization of one 16-element BF16 block of a 128-group whose |x| max (over the
+    group's 8 lanes) is ``amax``. Arithmetic of the served ``per_token_group_quant`` (jit/csrc/gemm/
+    per_token_group_quant.cuh run_packed16, BF16 -> E4M3, fp32 scale, --use_fast_math): a = max(amax, 1e-10f),
+    scale = a * fl(1 / 448), q = cvt.rn.satfinite.e4m3x2(x * (448 / a)) with the fast-math division. Returns the
+    16 bytes as 4 words (byte j = element j) and the scale bits."""
+    text = ["{", ".reg .b32 " + ", ".join(f"f{j}" for j in range(16)) + ", a, s, qs, y0, y1, c, u;",
+            ".reg .b16 h;"]
+    for i in range(8):
+        text.append(f"shl.b32 f{2 * i}, ${5 + i}, 16;")
+        text.append(f"and.b32 f{2 * i + 1}, ${5 + i}, 0xffff0000;")
+    text += [
+        "max.f32 a, $13, 0f2EDBE6FF;",          # 1e-10f
+        "mul.rn.f32 s, a, 0f3B124925;",         # fl(1 / 448)
+        f"{FP8_DIV[0]} qs, 0f43E00000, a;",  # 448 / a
+    ]
+    for k in range(4):
+        for p in range(2):
+            j = 2 * k + p
+            text += [f"mul.rn.ftz.f32 y0, f{2 * j}, qs;", f"mul.rn.ftz.f32 y1, f{2 * j + 1}, qs;",
+                     "cvt.rn.satfinite.e4m3x2.f32 h, y1, y0;", "cvt.u32.u16 c, h;"]
+            text.append("mov.b32 u, c;" if p == 0 else "shl.b32 c, c, 16;\n\tor.b32 u, u, c;")
+        text.append(f"mov.b32 ${k}, u;")
+    text += ["mov.b32 $4, s;", "}"]
+    out = _asm(
+        _struct(5),
+        [_i32(w, loc, ip) for w in (w0, w1, w2, w3, w4, w5, w6, w7)] + [_f32(amax, loc, ip)],
+        "\n\t".join(text),
+        "=r,=r,=r,=r,=r,r,r,r,r,r,r,r,r,f",
+        False,
+        loc=loc,
+        ip=ip,
+    )
+    return _unpack(out, 5, loc, ip)
+
+
 @dsl_user_op
 def _min_u32(a: Int32, b: Int32, *, loc=None, ip=None) -> Int32:
     return Int32(
@@ -727,6 +799,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         tk: bool = False,
         tkc: bool = False,
         tkr: int = 1,
+        fp8: bool = False,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -786,6 +859,11 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.tkr = tkr
         if tkr > 1 and not (tk and not tkc and tkr * num_rows <= 32):
             raise ValueError("tkr needs tk (not tkc) and tkr * rows <= 32")
+        # MTPENG2 fp8: the quant CTAs write E4M3 x [M, K] and fp32 per-128 scales column-major [K / 128, M] (the
+        # served per_token_group_quant_fp8(x, 128, column_major_scales=True) .t()) instead of NVFP4; gs_ptr unused.
+        self.fp8 = fp8
+        if fp8 and (ll or k_extent % 128):
+            raise ValueError("fp8: no LL hand-off, K a multiple of 128")
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -1361,9 +1439,12 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         qcta,
         tab_ptr: Int64,
     ) -> None:
-        """NVFP4 quantization of x, one 16-element block per thread (linear scale layout)."""
+        """NVFP4 quantization of x, one 16-element block per thread (linear scale layout). fp8: E4M3 per 128-group
+        (8 lanes of one aligned octet; M * K / 16 is a multiple of 32, so whole warps take the branch)."""
         bpr: cutlass.Constexpr = self.blocks_per_row
-        gs = _ld_f32(gs_ptr)  # static (the experts' input scale): before the wait
+        gs = Float32(0.0)
+        if const_expr(not self.fp8):
+            gs = _ld_f32(gs_ptr)  # static (the experts' input scale): before the wait
         if const_expr(self.use_pdl and self.early == 2):
             _gdc_launch()
         if const_expr(self.use_pdl):
@@ -1380,9 +1461,19 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             ) * Int64(2)
             w0, w1, w2, w3 = _ld_v4(src)
             w4, w5, w6, w7 = _ld_v4(src + Int64(16))
-            lo, hi, sf = _nvfp4_block(w0, w1, w2, w3, w4, w5, w6, w7, gs)
-            _st_v2(xq_ptr + Int64(row) * Int64(self.k_extent // 2) + Int64(cb) * Int64(8), lo, hi)
-            _st_u8(xsf_ptr + Int64(row) * Int64(bpr) + Int64(cb), sf)
+            if const_expr(self.fp8):
+                m = _fp8_amax16(w0, w1, w2, w3, w4, w5, w6, w7)
+                m = _fmax(m, cute.arch.shuffle_sync_bfly(m, offset=4))
+                m = _fmax(m, cute.arch.shuffle_sync_bfly(m, offset=2))
+                m = _fmax(m, cute.arch.shuffle_sync_bfly(m, offset=1))
+                q0, q1, q2, q3, sc = _fp8_block(w0, w1, w2, w3, w4, w5, w6, w7, m)
+                _st_v4(xq_ptr + Int64(row) * Int64(self.k_extent) + Int64(cb) * Int64(16), q0, q1, q2, q3)
+                if cb % 8 == 0:
+                    _st_b32(xsf_ptr + (Int64(cb // 8) * Int64(self.num_rows) + Int64(row)) * Int64(4), sc)
+            else:
+                lo, hi, sf = _nvfp4_block(w0, w1, w2, w3, w4, w5, w6, w7, gs)
+                _st_v2(xq_ptr + Int64(row) * Int64(self.k_extent // 2) + Int64(cb) * Int64(8), lo, hi)
+                _st_u8(xsf_ptr + Int64(row) * Int64(bpr) + Int64(cb), sf)
         cute.arch.sync_threads()
         if const_expr(self.ts):
             if tidx == 0:

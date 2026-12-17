@@ -19,7 +19,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
 from sglang.srt.layers.dp_attention import is_enable_moe_cp_allgather, is_sm103_tep
-from sglang.srt.layers.moe.moe_runner import q38_fce, q38_fin_f
+from sglang.srt.layers.moe.moe_runner import q38_fce, q38_fin_f, q38_mtp_moe
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.runtime_context import get_exec, get_lora, get_parallel, get_spec
 
@@ -80,6 +80,8 @@ def qwen4_decode_moe(
     hidden: torch.Tensor, mlp: Qwen2MoeSparseMoeBlock, comm: CustomAllReduceV2
 ) -> torch.Tensor:
     fce = q38_fce.wants(hidden, mlp)  # MOEC5: the shared expert moves into the FC engine behind the MoE front
+    # MTPENG2 D2a: the D6 draft's routed FP8 experts behind the MoE front, finalized (top-k 1 finalize below)
+    mtp = mlp._q38_d6 and q38_mtp_moe.on() and q38_mtp_moe.wants(hidden, mlp)
     if mlp.alt_stream is not None and get_is_capture_mode():
         current = torch.cuda.current_stream()
         mlp.alt_stream.wait_stream(current)
@@ -91,7 +93,7 @@ def qwen4_decode_moe(
                 shared = mlp._forward_shared_experts(hidden, apply_gate=False)
         if fce:
             q38_fce.arm(mlp)
-        deferred = mlp._forward_router_experts(hidden, defer_finalize=True)
+        deferred = q38_mtp_moe.run(hidden, mlp) if mtp else mlp._forward_router_experts(hidden, defer_finalize=True)
         if fce and (shared := q38_fce.disarm()) is None:  # the engine was not taken: served shared expert
             shared = mlp._forward_shared_experts(hidden, apply_gate=False)
         current.wait_stream(mlp.alt_stream)
@@ -101,7 +103,7 @@ def qwen4_decode_moe(
         gate = shared_expert_gate(hidden, mlp.shared_expert_gate.weight)
         if fce:
             q38_fce.arm(mlp)
-        deferred = mlp._forward_router_experts(hidden, defer_finalize=True)
+        deferred = q38_mtp_moe.run(hidden, mlp) if mtp else mlp._forward_router_experts(hidden, defer_finalize=True)
         shared = q38_fce.disarm() if fce else None
         if shared is None:
             shared = mlp._forward_shared_experts(hidden, apply_gate=False)
