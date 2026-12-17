@@ -56,6 +56,43 @@ register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=12, suite="base-b-test-1-gpu-small-amd")
 
 
+class TestIncrementalWriteBack(unittest.TestCase):
+    def test_full_host_copy_pinned_during_component_allocation(self):
+        for outcome in ([], None, MemoryError()):
+            with self.subTest(outcome=outcome):
+                cache = mock.Mock(spec=UnifiedRadixCache)
+                cache.buffer_pipeline = None
+                cache.tree_core = mock.Mock()
+                full = mock.Mock()
+                full.numel.return_value = 0
+                cache.tree_core.build_backup_spec.return_value = (
+                    full,
+                    {ComponentType.SWA: [mock.Mock()]},
+                )
+                lock = cache.inc_host_lock_ref.return_value
+                receipt = lock.to_dec_params.return_value
+
+                def allocate(node_id, *args):
+                    # Shared-pool reclaim can take an unlocked Full duplicate.
+                    cache.inc_host_lock_ref.assert_called_once_with(node_id)
+                    cache.dec_host_lock_ref.assert_not_called()
+                    if isinstance(outcome, MemoryError):
+                        raise outcome
+                    return outcome
+
+                cache._execute_kv_backup.side_effect = allocate
+                backup = UnifiedRadixCache._execute_and_commit_kv_backup
+                action = BackupKV(node_ids=[7])
+                if isinstance(outcome, MemoryError):
+                    with self.assertRaises(MemoryError):
+                        backup(cache, action, write_back=True)
+                else:
+                    written = backup(cache, action, write_back=True)
+                    self.assertEqual(written, 0 if outcome is not None else None)
+                cache.dec_host_lock_ref.assert_called_once_with(7, receipt)
+                self.assertEqual(cache.tree_core.commit_backup.called, outcome == [])
+
+
 class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
     """Write-through backups queued (locked) at insert time and backed up merged
     by flush_pending_backups."""
