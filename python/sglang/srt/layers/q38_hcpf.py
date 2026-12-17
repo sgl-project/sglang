@@ -137,7 +137,7 @@ def _run_mix(yw, ss, hc, slots=K.NPIN):
                                   _inject(hc), part, npp=K.NPP, eps=hc.hc_norm.variance_epsilon, slots=slots)
     mixed = torch.empty((rows, hc.hidden_size), dtype=yw.dtype, device=yw.device)
     FK.run_splitk_dense_gate_fold(t_pad[:rows], hc._mix_up_weight_padded.T, yw, mixed, True, tu, 1.0 / hc.hc_count,
-                                  hc.hc_count, rstd)
+                                  hc.hc_count, rstd, k_real=low)
     return mixed, part
 
 
@@ -159,7 +159,7 @@ def _run_mix_ard(yw, ard, hc):
                                 eps=hc.hc_norm.variance_epsilon, slots=16)
     mixed = torch.empty((rows, hc.hidden_size), dtype=yw.dtype, device=yw.device)
     FK.run_splitk_dense_gate_fold(t_pad[:rows], hc._mix_up_weight_padded.T, yw, mixed, True, tu, 1.0 / hc.hc_count,
-                                  hc.hc_count, rstd)
+                                  hc.hc_count, rstd, k_real=low)
     return mixed, part
 
 

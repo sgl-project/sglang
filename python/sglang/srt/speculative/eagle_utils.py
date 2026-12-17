@@ -1037,7 +1037,7 @@ def eagle_sample(
                 real_draft_tokens=False,
                 finish=False,
             )
-        else:
+        elif s1_outs is None or os.environ.get("SGLANG_SAMP2_VTG_RERUN") == "1":  # K1 already wrote them; RERUN=1: old path (A/B)
             predict, accept_index, num_correct_drafts = verify_tree_greedy_func(
                 predicts=predict,
                 accept_index=accept_index,

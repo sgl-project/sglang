@@ -474,7 +474,8 @@ _TEP_PUB_READY: set = set()
 
 
 def _kaud1_tactic(ov: str, key, tactic):
-    for item in ov.split(";"):
+    # PWA1: "|" also separates items (the MB_ENV / env-file strings split on ";")
+    for item in ov.replace("|", ";").split(";"):
         shape, _, tac = item.partition("=")
         if tuple(int(v) for v in shape.split(",")) == key:
             return _splitk_tactic(*(int(v) for v in tac.split(",")))
