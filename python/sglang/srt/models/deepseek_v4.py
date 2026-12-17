@@ -5584,6 +5584,7 @@ class DeepseekV4ForCausalLM(
 
             # Pack after MegaAttention's query-row permutation. Preserve
             # graph pointers on reload.
+            packed_count = packed_bytes = 0
             for i in range(self.model.start_layer, self.model.end_layer):
                 layer = self.model.layers[i]
                 for linear in target_projections(layer):
@@ -5592,8 +5593,16 @@ class DeepseekV4ForCausalLM(
                         sm=get_platform().device_sm,
                         batch_invariant=is_batch_invariant_mode_enabled(),
                     )
+                    if linear.dsv41_mxfp4 is not None:
+                        packed_count += 1
+                        packed_bytes += sum(t.nbytes for t in linear.dsv41_mxfp4)
                 layer.self_attn.__dict__.pop("use_flashinfer_mxfp8_wo_b", None)
                 layer.self_attn.__dict__.pop("_accepts_mxfp8_swizzled_input", None)
+            log_info_on_rank0(
+                logger,
+                f"DSV4.1 target MXFP4 packed {packed_count} projections "
+                f"({packed_bytes / 2**20:.2f} MiB on this rank)",
+            )
         load_gate_basis = getattr(self.quant_config, "load_engram_gate_basis", None)
         if load_gate_basis is not None:
             load_gate_basis(self.config, self.model)

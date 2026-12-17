@@ -16,6 +16,35 @@ from sglang.test.test_utils import CustomTestCase
     "needs Rubin",
 )
 class TestDenseMXFP4OnRubin(CustomTestCase):
+    def test_block_checkpoint_before_linear_postprocessing(self):
+        # The model sees 32x32 block scales before the MXFP8 swizzle exists.
+        w = torch.randn(128, 128, device="cuda").to(torch.float8_e4m3fn)
+        method = SimpleNamespace(
+            use_mxfp8=False,
+            block_fp8_as_mxfp8=True,
+            weight_block_size=[32, 32],
+            mxfp8_dense_backend=Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL,
+        )
+        layer = SimpleNamespace(
+            weight=w,
+            weight_scale_inv=torch.ones(4, 4, device="cuda"),
+            quant_method=method,
+            bias=None,
+        )
+        refresh_side_weight(layer, sm=107, batch_invariant=False)
+        self.assertIsNotNone(layer.dsv41_mxfp4)
+        layer.weight_scale_inv.fill_(0.5)
+        refresh_side_weight(layer, sm=107, batch_invariant=False)
+        x = torch.randn(16, 128, device="cuda", dtype=torch.bfloat16)
+        y = Fp8LinearMethod.apply(method, layer, x)
+        ref = torch.nn.functional.linear(x, w.bfloat16() * 0.5)
+        self.assertGreater(
+            torch.nn.functional.cosine_similarity(
+                y.float().flatten(), ref.float().flatten(), dim=0
+            ).item(),
+            0.97,
+        )
+
     def test_projection_shapes_and_replay(self):
         torch.manual_seed(41)
         stream = torch.cuda.Stream()

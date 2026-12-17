@@ -71,14 +71,21 @@ def build_side_weight(linear, *, sm: int, batch_invariant: bool):
         return None
     if method.use_mxfp8:
         scales = linear.weight_scale_inv
-    elif method.block_fp8_as_mxfp8 and linear.block_fp8_mxfp8_ready:
+    elif method.block_fp8_as_mxfp8 and not getattr(
+        linear, "keep_plain_weight_layout", False
+    ):
+        # The model post-load hook precedes Fp8LinearMethod's per-layer
+        # postprocessing. Validate the checkpoint scales directly here.
         from sglang.srt.layers.quantization.fp8_utils import (
             block_fp8_scale_to_mxfp8_e8m0,
         )
 
-        scales = block_fp8_scale_to_mxfp8_e8m0(
-            linear.weight_scale_inv, weight.shape, method.weight_block_size
-        )
+        try:
+            scales = block_fp8_scale_to_mxfp8_e8m0(
+                linear.weight_scale_inv, weight.shape, method.weight_block_size
+            )
+        except ValueError:
+            return None
     else:
         return None
     return pack_weight(weight.detach(), scales.detach())
