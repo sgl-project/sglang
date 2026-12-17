@@ -3,9 +3,11 @@
 mod beam;
 mod deepseek_v4;
 mod glm53;
+pub(super) mod hunyuan;
 mod kimi_k25;
 mod kimi_k3;
 mod minimax_m3;
+pub(super) mod nemotron;
 mod pydantic_dump;
 mod qwen38;
 mod schema_types;
@@ -53,6 +55,7 @@ pub(super) use self::template_context::{
 /// template preparation without embedding model rules in `template.rs`.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct ModelReasoningHooks {
+    hunyuan_effort: bool,
     minimax_m3: bool,
     gpt_oss: bool,
     gigachat4: bool,
@@ -62,6 +65,7 @@ impl ModelReasoningHooks {
     pub(super) fn from_model_type(model_type: Option<&str>) -> Self {
         let is = |expected: &str| model_type.is_some_and(|t| t.eq_ignore_ascii_case(expected));
         Self {
+            hunyuan_effort: false,
             minimax_m3: is("minimax_m3_vl"),
             gpt_oss: is("gpt_oss"),
             gigachat4: is("gigachat4"),
@@ -76,10 +80,23 @@ impl ModelReasoningHooks {
         self
     }
 
+    /// Enable template-specific reasoning-parser rules (e.g. Hunyuan effort
+    /// normalization when `--reasoning-parser hunyuan` pairs with a matching
+    /// checkpoint template).
+    pub(super) fn configure_template_parser(&mut self, parser: Option<&str>, effort: ModelEffort) {
+        self.hunyuan_effort =
+            parser.is_some_and(hunyuan::is_parser) && effort == ModelEffort::Hunyuan;
+    }
+
+    /// Whether `chat_template_kwargs.reasoning_effort` moves onto the request
+    /// effort before merging server defaults (`serving_chat._convert_to_internal_request`).
+    pub(super) fn moves_kwargs_effort_to_request(self) -> bool {
+        !self.hunyuan_effort
+    }
     /// Whether supplied-`input_ids` validation must also check model-specific
     /// effort rules via `template_reasoning_args`.
     pub(super) fn needs_effort_validation(self) -> bool {
-        self.gpt_oss
+        self.hunyuan_effort || self.gpt_oss
     }
 
     /// `serving_chat._process_messages`: GigaChat4 sorts text-only tool-result
@@ -120,7 +137,7 @@ impl ModelReasoningHooks {
         Ok(())
     }
 
-    pub(super) fn normalize_kwargs(
+    pub(super) fn before_defaults(
         self,
         kwargs: &mut std::collections::HashMap<String, serde_json::Value>,
         effort: &mut Option<serde_json::Value>,
@@ -128,6 +145,45 @@ impl ModelReasoningHooks {
     ) {
         if self.minimax_m3 {
             minimax_m3::normalize(kwargs, effort, &body["thinking"]);
+        }
+    }
+
+    pub(super) fn after_defaults(
+        self,
+        kwargs: &mut std::collections::HashMap<String, serde_json::Value>,
+        effort: &mut Option<serde_json::Value>,
+        body: &serde_json::Value,
+    ) -> Result<(), String> {
+        if self.minimax_m3 {
+            minimax_m3::normalize(kwargs, effort, &body["thinking"]);
+        }
+        if self.hunyuan_effort {
+            hunyuan::apply(effort, kwargs)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ModelEffort {
+    Hunyuan,
+    Nemotron,
+    #[default]
+    Default,
+}
+
+impl ModelEffort {
+    pub(super) fn detect(source: &str) -> Self {
+        super::thinking::detect_reasoning_mode(source).effort
+    }
+
+    pub(super) fn apply(
+        self,
+        effort: Option<&serde_json::Value>,
+        kwargs: &mut std::collections::HashMap<String, serde_json::Value>,
+    ) {
+        if self == Self::Nemotron {
+            nemotron::apply(effort, kwargs);
         }
     }
 }
