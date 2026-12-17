@@ -11,18 +11,25 @@ from sglang.srt.environ import envs
 
 _DIR = os.path.dirname(__file__)
 KERNELS = {
-    (4096, 1): ("smallm_fp8_bs_gfx942_k4096.co", "m3l_fx_o16_sh", 1024),
-    (4096, 2): ("smallm_fp8_bs_gfx942_k4096_t2.co", "m3l_fx_o16_t2_sh", 1024),
-    (3072, 1): ("smallm_fp8_bs_gfx942_k3072.co", "m3l_fx_k3072_sh", 768),
-    (1536, 1): ("smallm_fp8_bs_gfx942_k1536.co", "m3l_fx_k1536_sh", 768),
+    (k, t): (
+        f"smallm_fp8_bs_gfx942_k{k}" + (f"_t{t}" if t > 1 else "") + ".co",
+        name + (f"_t{t}" if t > 1 else "") + "_sh_gy_pk",
+        block,
+    )
+    for k, name, block in (
+        (4096, "m3l_fx_o16", 1024),
+        (3072, "m3l_fx_k3072", 768),
+        (1536, "m3l_fx_k1536", 768),
+    )
+    for t in (1, 2, 4)
 }
-# (N, K) -> (max M, tiles per workgroup); bit-identical and faster on MI300X
+# (N, K) -> ((max M, tiles per workgroup), ...); bit-identical and faster on MI300X
 SHAPES = {
-    (4096, 4096): (16, 1),
-    (2048, 4096): (16, 1),
-    (4096, 1536): (16, 1),
-    (4096, 3072): (16, 1),
-    (6144, 4096): (16, 2),
+    (4096, 4096): ((16, 1), (32, 2), (64, 4)),
+    (2048, 4096): ((32, 1), (64, 2)),
+    (4096, 1536): ((16, 1), (32, 2), (64, 4)),
+    (4096, 3072): ((16, 1), (32, 2), (64, 4)),
+    (6144, 4096): ((16, 2), (48, 4)),
 }
 _fns = {}
 logger = logging.getLogger(__name__)
@@ -46,9 +53,9 @@ class Args(ctypes.Structure):
 def try_smallm_fp8_bs_linear(x, WQ, w_scale):
     """Run the fused kernel on a preshuffled weight, or return None for fallback."""
     (M, K), N = x.shape, WQ.shape[0]
-    max_m, t = SHAPES.get((N, K), (0, 1))
+    t = next((t for max_m, t in SHAPES.get((N, K), ()) if 0 < M <= max_m), 0)
     if not (
-        M <= max_m
+        t
         and _fns.get((K, t)) is not False
         and envs.SGLANG_ROCM_SMALLM_FP8_BS.get()
         and x.dtype == torch.bfloat16
@@ -93,5 +100,6 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         None,
     )
     stream = torch.cuda.current_stream().cuda_stream
-    fn.launch(N // (16 * t), args, stream, block=KERNELS[K, t][2])
+    grid = (N // (16 * t), (M + 15) // 16)
+    fn.launch(grid, args, stream, block=KERNELS[K, t][2])
     return out

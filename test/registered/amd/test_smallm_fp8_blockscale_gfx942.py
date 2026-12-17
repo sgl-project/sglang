@@ -11,7 +11,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd")
 
-MS = (1, 2, 3, 4, 7, 8, 9, 12, 15, 16, 17, 32)
+MS = (1, 2, 7, 15, 16, 17, 31, 32, 33, 40, 41, 47, 48, 49, 63, 64, 65)
 OFF = {"SGLANG_ROCM_SMALLM_FP8_BS": "0"}
 
 
@@ -53,7 +53,8 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
         torch.manual_seed(0)
 
     def test_bit_identical_to_default(self):
-        for (n, k), (max_m, _) in B.SHAPES.items():
+        for (n, k), tiles in B.SHAPES.items():
+            max_m = tiles[-1][0]
             wq, ws = _w(n, k)
             for m in MS:
                 for kind in ("randn", "range"):
