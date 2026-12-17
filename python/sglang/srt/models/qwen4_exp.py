@@ -2427,6 +2427,8 @@ class Qwen4ExpLayerExtensionMixin:
         l47 = _packed_moe.take() if _L47_PACK else None
         if (
             self._decode_moe_comm is not None
+            # AR1 D6: a draft layer takes the fused route only while its key is on (q38_ab may toggle it per arm).
+            and (not self.mlp._q38_d6 or os.environ.get("SGLANG_Q38_DRAFT_FP8_DEFER", "0") == "1")
             and (
                 hidden_states.shape[0] == 1
                 or (is_sm103_tep() and 1 <= hidden_states.shape[0] <= _TEP_DECODE_MOE_MAX_ROWS)
