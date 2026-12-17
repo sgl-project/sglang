@@ -113,7 +113,7 @@ class TestCanaryInfoDigest(CustomTestCase):
         launch_canary_write_kernel_torch_reference(
             context=VerifyOrWriteContext(
                 canary_buf=buf,
-                kernel_kind=CanaryLaunchTag.TAIL_K_FULL,
+                kernel_kind=CanaryLaunchTag.TAIL_FULL,
                 violation_ring=log.ring,
                 violation_write_index=log.write_index,
                 slot_run_counter=log.slot_run_counter,
@@ -383,12 +383,20 @@ class TestCanaryInfoHookCheck(CustomTestCase):
 
 
 class TestCanaryInfoManager(CustomTestCase):
-    def test_verify_info_excludes_dp_padding_slots(self) -> None:
-        """Only real verify rows are grouped into per-request INFO outputs."""
+    def test_verify_info_reads_the_resolved_rows_of_real_verify_slots(self) -> None:
+        """Verify info reads each accepted slot's label row as the forward's
+        plan resolved it, not the batch's raw slot, which the kernel would
+        dereference past the labels; only real verify rows are grouped into
+        per-request INFO outputs."""
         manager = CanaryManager.__new__(CanaryManager)
         manager.config = SimpleNamespace(enable_info=True)
         manager._canary_info_buf = torch.zeros(1)
+        manager._canary_info_band = 1
         manager._is_eagle_draft_decode = False
+        # The full band's resolved rows of the verify slots 4, 5, 6, 7.
+        manager._workspace = SimpleNamespace(
+            write_rows=(torch.zeros(7), torch.tensor([40, 50, 60, 70, -2, -2, -2]))
+        )
         sampling_info = SimpleNamespace(
             temperatures=torch.ones(2),
             top_ps=torch.ones(2),
@@ -416,7 +424,7 @@ class TestCanaryInfoManager(CustomTestCase):
                         num_draft_tokens=2,
                     )
                 self.assertEqual(
-                    logits.auxiliary_device_output.values.tolist(), [[4, 5], [6, 7]]
+                    logits.auxiliary_device_output.values.tolist(), [[40, 50], [60, 70]]
                 )
 
 

@@ -15,7 +15,12 @@ import numpy.typing as npt
 import torch
 from prometheus_client import Counter
 
-from sglang.srt.disaggregation.base.conn import KVArgs, KVPoll, StateType
+from sglang.srt.disaggregation.base.conn import (
+    KV_CANARY_STATE_TYPES,
+    KVArgs,
+    KVPoll,
+    StateType,
+)
 from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common import v1 as common_v1
 from sglang.srt.disaggregation.common.conn import (
@@ -143,8 +148,13 @@ _REPLICATED_STATE_TYPES = frozenset(
         StateType.DRAFT_RING,
         StateType.CORRECTOR_RING,
         StateType.REQUEST_ROW,
+        # Across attention TP sizes the decode pairs only labels every rank
+        # writes alike (`_check_prefill_canary_labels`).
+        *KV_CANARY_STATE_TYPES,
     }
 )
+# One region per entry even on an MHA backend, never split into K and V halves.
+_FLAT_STATE_TYPES = _REPLICATED_STATE_TYPES
 
 FAILED_SESSION_RECOVERIES = Counter(
     "sglang:failed_session_recoveries_total",
@@ -1235,8 +1245,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     dst_item_lens=dst_item_lens,
                     state_type=st,
                     force_flat=(
-                        st in _REPLICATED_STATE_TYPES
-                        or get_memory().enable_unified_memory
+                        st in _FLAT_STATE_TYPES or get_memory().enable_unified_memory
                     ),
                     src_layer_ids=(
                         self.kv_args.state_layer_ids[i]
@@ -2584,6 +2593,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.BLOCK_SCALE,
             StateType.BLOCK_SCALE_SWA,
             StateType.DSV4_C128,
+            *KV_CANARY_STATE_TYPES,
         )
 
     def _requires_exact_state_index_match(self, st: StateType) -> bool:
@@ -2597,6 +2607,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             StateType.DSV4_REQUEST_STATE,
             StateType.REQUEST_ROW,
             StateType.DSV4_C128,
+            # The KV canary's full-band labels ride the KV suffix pages.
+            StateType.KV_CANARY,
         )
 
     def maybe_send_extra(
@@ -2878,13 +2890,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         executor=executor,
                         state_type=st,
                         # Two independent reasons to keep the flat layout.
-                        # QSA's per-layer list must not be half-split into K/V;
-                        # neither must a unified sub-pool's single region, which
+                        # QSA's per-layer list and the canary's label rows must
+                        # not be half-split into K/V; neither must a unified
+                        # sub-pool's single region, which
                         # holds every layer's K and V per slot envelope -- the
                         # MHA branch would compute zero layers and ship nothing
                         # (same reason as in `send_kvcache`).
                         force_flat=(
-                            is_replicated_state or get_memory().enable_unified_memory
+                            st in _FLAT_STATE_TYPES
+                            or get_memory().enable_unified_memory
                         ),
                         src_layer_ids=src_state_layer_ids,
                         dst_layer_ids=dst_state_layer_ids,

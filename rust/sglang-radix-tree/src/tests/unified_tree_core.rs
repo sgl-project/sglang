@@ -7897,11 +7897,52 @@ fn sorted_canary_rows(walk: KvCanaryWalkResult) -> Vec<(i64, i64, i64)> {
     rows
 }
 
+// A walk's rows in emission order.
+fn canary_rows(walk: &KvCanaryWalkResult) -> Vec<(i64, i64, i64)> {
+    walk.slot_indices
+        .iter()
+        .zip(&walk.positions)
+        .zip(&walk.prev_slot_indices)
+        .map(|((&slot, &position), &prev)| (slot, position, prev))
+        .collect()
+}
+
+#[test]
+fn walk_for_kv_canary_chunks_add_up_to_the_whole_walk() {
+    // The sweep walks a chunk per step: chunks from consecutive start rows give
+    // the whole walk's rows in order, and only the last one reaches the end;
+    // a chunk starting inside a node or after a skipped one keeps its chain link.
+    let mut tc = core();
+    tc.insert(&insert_params(&vec![1, 2, 3], &[10, 11, 12]));
+    tc.insert(&insert_params(
+        &vec![1, 2, 3, 4, 5, 6],
+        &[10, 11, 12, 13, 14, 15],
+    ));
+    tc.insert(&insert_params(&vec![7, 8], &[20, 21]));
+    let whole = tc.walk_for_kv_canary(false, false, 0, None);
+    assert!(whole.reached_end);
+    let whole = canary_rows(&whole);
+    assert_eq!(whole.len(), 8);
+    for chunk in 1..=whole.len() {
+        let mut rows = Vec::new();
+        let mut ends = Vec::new();
+        while ends.last() != Some(&true) {
+            let walk = tc.walk_for_kv_canary(false, false, rows.len(), Some(chunk));
+            rows.extend(canary_rows(&walk));
+            ends.push(walk.reached_end);
+        }
+        assert_eq!(rows, whole, "chunk {chunk}");
+        assert_eq!(ends.len(), whole.len().div_ceil(chunk), "chunk {chunk}");
+    }
+    let past_the_end = tc.walk_for_kv_canary(false, false, whole.len(), Some(4));
+    assert!(past_the_end.reached_end && past_the_end.slot_indices.is_empty());
+}
+
 #[test]
 fn walk_for_kv_canary_on_an_empty_tree_emits_nothing() {
     let tc = core();
     assert_eq!(
-        sorted_canary_rows(tc.walk_for_kv_canary(false, false)),
+        sorted_canary_rows(tc.walk_for_kv_canary(false, false, 0, None)),
         Vec::<(i64, i64, i64)>::new()
     );
 }
@@ -7916,7 +7957,7 @@ fn walk_for_kv_canary_chains_slots_across_namespaces() {
         ..insert_params(&vec![7, 8], &[20, 21])
     });
     assert_eq!(
-        sorted_canary_rows(tc.walk_for_kv_canary(false, false)),
+        sorted_canary_rows(tc.walk_for_kv_canary(false, false, 0, None)),
         vec![
             (10, 0, -1),
             (11, 1, 10),
@@ -7934,11 +7975,11 @@ fn walk_for_kv_canary_unlocked_only_skips_locked_nodes_but_keeps_the_chain() {
     tc.inc_lock_ref(tc.arena.node(a).id, ComponentSet::EMPTY)
         .expect("live test node");
     assert_eq!(
-        sorted_canary_rows(tc.walk_for_kv_canary(true, false)),
+        sorted_canary_rows(tc.walk_for_kv_canary(true, false, 0, None)),
         vec![(12, 2, 11)]
     );
     assert_eq!(
-        sorted_canary_rows(tc.walk_for_kv_canary(false, false)),
+        sorted_canary_rows(tc.walk_for_kv_canary(false, false, 0, None)),
         vec![(10, 0, -1), (11, 1, 10), (12, 2, 11)]
     );
 }
@@ -7949,7 +7990,7 @@ fn walk_for_kv_canary_spans_device_evicted_nodes_without_emitting_them() {
     let (a, _b) = matched_chain(&mut tc);
     let _ = tc.arena.take_device_value(a, FULL);
     assert_eq!(
-        sorted_canary_rows(tc.walk_for_kv_canary(false, false)),
+        sorted_canary_rows(tc.walk_for_kv_canary(false, false, 0, None)),
         vec![(12, 2, -1)]
     );
 }
@@ -7962,7 +8003,7 @@ fn walk_for_kv_canary_swa_resident_only_skips_swa_tombstoned_nodes() {
     tc.arena
         .set_device_value(a, SWA, Tensor::from_slice(&[0i64, 1]));
     assert_eq!(
-        sorted_canary_rows(tc.walk_for_kv_canary(false, true)),
+        sorted_canary_rows(tc.walk_for_kv_canary(false, true, 0, None)),
         vec![(10, 0, -1), (11, 1, 10)]
     );
 }
@@ -7972,7 +8013,7 @@ fn walk_for_kv_canary_swa_filter_is_inert_without_the_swa_component() {
     let mut tc = core();
     let (_a, _b) = matched_chain(&mut tc);
     assert_eq!(
-        sorted_canary_rows(tc.walk_for_kv_canary(false, true)),
+        sorted_canary_rows(tc.walk_for_kv_canary(false, true, 0, None)),
         vec![(10, 0, -1), (11, 1, 10), (12, 2, 11)]
     );
 }
@@ -7987,14 +8028,14 @@ fn walk_for_kv_canary_unlocked_only_gates_on_the_swa_lock_under_the_swa_filter()
     // A node can hold Full KV for a running request while its SWA slots are unused.
     tc.arena.node_mut(a).values[FULL.idx()].lock_ref = 1;
     assert_eq!(
-        sorted_canary_rows(tc.walk_for_kv_canary(true, true)),
+        sorted_canary_rows(tc.walk_for_kv_canary(true, true, 0, None)),
         vec![(10, 0, -1), (11, 1, 10)]
     );
     // A held SWA lock excludes the node even with Full unlocked.
     tc.arena.node_mut(a).values[FULL.idx()].lock_ref = 0;
     tc.arena.node_mut(a).values[SWA.idx()].lock_ref = 1;
     assert_eq!(
-        sorted_canary_rows(tc.walk_for_kv_canary(true, true)),
+        sorted_canary_rows(tc.walk_for_kv_canary(true, true, 0, None)),
         Vec::<(i64, i64, i64)>::new()
     );
 }

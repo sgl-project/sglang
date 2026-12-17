@@ -61,5 +61,12 @@ class TestPerturbRealKvUsedSwaSwa(_PerturbRealKvUsedBase):
     )
 
 
+class TestPerturbRealKvUsedHybridLinearMla(_PerturbRealKvUsedBase):
+    """A byte flip in a latent row of a hybrid's full-attention layers."""
+
+    model_mode = "hybrid_linear_mla"
+    target_group = TargetGroupKind.FULL
+
+
 if __name__ == "__main__":
     unittest.main()

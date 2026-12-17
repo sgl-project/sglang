@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 
 from sglang.srt.environ import envs
-from sglang.srt.kv_canary.buffer_group import PoolKind
+from sglang.srt.kv_canary.storage.api import PoolKind
 
 
 class TargetGroupKind(IntEnum):
