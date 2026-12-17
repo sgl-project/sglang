@@ -18,7 +18,6 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels import step5_dsa_reference as ref
 
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-large")
-register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 pytestmark = pytest.mark.skipif(
     not is_deep_select_supported(), reason="requires a DeepSelect-capable GPU"
@@ -237,6 +236,18 @@ def test_rejected_verify_tokens_leave_compressed_keys_unchanged():
             got = verified["compressed_index_keys"].view(-1, INDEX_DIM)[address]
             want = decoded["compressed_index_keys"].view(-1, INDEX_DIM)[address]
             assert torch.equal(got, want), (request, region)
+
+    rollback = _ring_state(2, 16, num_pages)
+    one = torch.tensor([1], device="cuda")
+    for base, n in ((0, 68), (68, 4), (72, 4), (71, 4)):
+        plan = _plan(
+            slots=one,
+            bases=torch.tensor([base], device="cuda"),
+            lengths=torch.tensor([n], device="cuda"),
+            mapping=mapping,
+        )
+        _append(plan, rollback, keys[0][base : base + n], logits[0][base : base + n])
+    torch.cuda.synchronize()
 
 
 def test_region_compression_shares_one_shift_across_channels():
