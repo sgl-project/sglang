@@ -129,7 +129,7 @@ def _run_both_verify_no_rkv(
     cuda_log: FakeViolationLog,
     ref_log: FakeViolationLog,
     assert_equal: bool = True,
-    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_K_FULL,
+    kernel_kind: CanaryLaunchTag = CanaryLaunchTag.HEAD_FULL,
 ) -> None:
     """``_run_both_verify`` with empty real_kv sources / NONE mode — the most common in-place verify run."""
     _run_both_verify(
@@ -205,7 +205,7 @@ def _stamp_clean_kv_chain(
     launch_canary_write_kernel_torch_reference(
         context=VerifyOrWriteContext(
             canary_buf=cuda_buf,
-            kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+            kernel_kind=CanaryLaunchTag.HEAD_FULL,
             violation_ring=log.ring,
             violation_write_index=log.write_index,
             slot_run_counter=log.slot_run_counter,
@@ -999,6 +999,61 @@ class TestRealKvHash:
             f"expected REAL_KV_HASH bit, got {bits:#b}"
         )
 
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            pytest.param(consts.RealKvHashMode.PARTIAL, id="partial"),
+            pytest.param(consts.RealKvHashMode.ALL, id="all"),
+        ],
+    )
+    def test_a_flip_in_a_later_segment_changes_only_its_slot(
+        self, mode: consts.RealKvHashMode
+    ) -> None:
+        """Four slots per page, two 16-byte segments each (two heads): byte 80 of
+        page 1 is head 1 of slot 5. ALL mode reports slot 5 and no neighbour;
+        PARTIAL mode reads the first 16 bytes of the first segment only."""
+        buf_pair = _buf_pair()
+        (source,) = make_real_kv_sources(
+            count=1,
+            page_size=4,
+            num_slots=8,
+            num_segments=2,
+            device=_DEVICE,
+            fill_strategy="random_bytes",
+        )
+        page_slots = [4, 5, 6, 7]
+        _stamp_clean_kv_chain(
+            buf_pair=buf_pair,
+            sources_cuda=(source,),
+            input_ids=torch.tensor([11, 12, 13, 14], dtype=torch.int64, device=_DEVICE),
+            positions=torch.tensor([0, 1, 2, 3], dtype=torch.int64, device=_DEVICE),
+            out_cache_loc=torch.tensor(page_slots, dtype=torch.int64, device=_DEVICE),
+            real_kv_hash_mode=mode,
+        )
+
+        source.tensor[1, 80] ^= 0xFF
+        plan_pair = make_verify_plan_pair(
+            slot_indices=page_slots,
+            positions=[0, 1, 2, 3],
+            prev_slot_indices=[-1, 4, 5, 6],
+            device=_DEVICE,
+        )
+        cuda_log, _ = run_verify_diff(
+            buf_pair=buf_pair,
+            plan_pair=plan_pair,
+            real_kv_sources_pair=((source,), clone_real_kv_sources((source,))),
+            real_kv_hash_mode=mode,
+        )
+
+        reported = cuda_log.ring[
+            : _n_violations(cuda_log), consts.VIOLATION_FIELD_SLOT_IDX
+        ].tolist()
+        assert reported == ([5] if mode is consts.RealKvHashMode.ALL else [])
+        if reported:
+            assert_only_bits_set(
+                _fail_bits(cuda_log), consts.FailReason.VERIFY_REAL_KV_HASH_MISMATCH
+            )
+
     def test_real_kv_off_does_not_deref_real_kv_sources(self) -> None:
         buf_pair = _buf_pair(num_slots=8)
         _stamp_head(buf_pair, slot_idx=1, token=1)
@@ -1242,7 +1297,7 @@ class TestLayoutAndScheduling:
         launch_canary_verify_kernel(
             context=VerifyOrWriteContext(
                 canary_buf=canary_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=log.ring,
                 violation_write_index=log.write_index,
                 slot_run_counter=log.slot_run_counter,
@@ -1299,7 +1354,7 @@ class TestLayoutAndScheduling:
         runner(
             context=VerifyOrWriteContext(
                 canary_buf=canary_buf,
-                kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+                kernel_kind=CanaryLaunchTag.HEAD_FULL,
                 violation_ring=log.ring,
                 violation_write_index=log.write_index,
                 slot_run_counter=log.slot_run_counter,
@@ -1649,7 +1704,7 @@ class TestViolationRing:
         buf_pair = _buf_pair()
         _stamp_head(buf_pair, slot_idx=1, token=1)
 
-        for tag in (CanaryLaunchTag.HEAD_K_FULL, CanaryLaunchTag.SWEEP_V_SWA):
+        for tag in (CanaryLaunchTag.HEAD_FULL, CanaryLaunchTag.SWEEP_SWA):
             plan_pair = _plan_pair_single(slot_idx=1, position=99)
             cuda_log, _ = run_verify_diff(
                 buf_pair=buf_pair, plan_pair=plan_pair, kernel_kind=tag
@@ -1680,7 +1735,7 @@ class TestViolationRing:
         # verify kernel skips the token check (no TOKEN_MISMATCH bit) but the row's
         # expected_token field reflects the gathered sentinel value.
         # expected_aux = expected_chain_hash = splitmix64(ANCHOR) signed (same value as stored_chain_hash).
-        kernel_kind_val = int(CanaryLaunchTag.HEAD_K_FULL)
+        kernel_kind_val = int(CanaryLaunchTag.HEAD_FULL)
         slot_idx_val = 5
         position_val = 0
         stored_token_val = 33
@@ -1767,7 +1822,7 @@ class TestViolationRing:
             prev_slot_indices=[-1] * 4,
             device=_DEVICE,
         )
-        launch_tag = CanaryLaunchTag.HEAD_V_SWA
+        launch_tag = CanaryLaunchTag.HEAD_SWA
         cuda_log, _ = run_verify_diff(
             buf_pair=buf_pair, plan_pair=plan_pair, kernel_kind=launch_tag
         )

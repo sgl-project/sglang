@@ -6,13 +6,11 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, VerifyPlan
+from sglang.kernels.ops.kv_canary.verify import CanaryLaunchTag, CanaryPass, VerifyPlan
 from sglang.kernels.ops.kv_canary.write import WritePlan
-from sglang.srt.kv_canary.buffer_group import CanaryBufferGroup
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint
 from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
-from sglang.srt.kv_canary.plan_input import PlanInput
 from sglang.srt.kv_canary.req_to_expected_token_ids_manager import (
     populate_req_to_expected_token_ids,
 )
@@ -23,9 +21,11 @@ from sglang.srt.kv_canary.runner.kernel_launcher import (
 )
 from sglang.srt.kv_canary.runner.swa_divergence import SwaDivergenceReporter
 from sglang.srt.kv_canary.single_forward_manager.data import (
+    ForwardWorkspace,
     PostOpsInsideGraphOutputBuffer,
 )
 from sglang.srt.kv_canary.state import CanaryDeviceState
+from sglang.srt.kv_canary.storage.api import CanaryBand
 from sglang.srt.kv_canary.token_oracle.oracle_manager import TokenOracleManager
 from sglang.srt.utils.phase_checker import SimplePhaseChecker
 
@@ -64,13 +64,11 @@ class SingleForwardManager:
         config: CanaryConfig,
         device: torch.device,
         device_state: CanaryDeviceState,
-        buffer_groups: tuple[CanaryBufferGroup, ...],
+        bands: tuple[CanaryBand, ...],
         endpoints: tuple[CanaryEndpoint, ...],
         req_to_token_pool: ReqToTokenPool,
         swa_window_size: int,
-        per_forward_verify_capacity: int,
-        per_forward_write_req_capacity: int,
-        per_forward_write_entry_capacity: int,
+        workspace: ForwardWorkspace,
         d2h_stream: torch.Stream,
         token_oracle_manager: Optional[TokenOracleManager],
         swa_divergence_report: Optional[SwaDivergenceReporter],
@@ -79,7 +77,7 @@ class SingleForwardManager:
         self._config = config
         self._device = device
         self._device_state = device_state
-        self._buffer_groups = buffer_groups
+        self._bands = bands
         self._endpoints = endpoints
         self._req_to_token_pool = req_to_token_pool
         self._swa_window_size = swa_window_size
@@ -90,12 +88,12 @@ class SingleForwardManager:
         )
         self._is_eagle_draft_decode: bool = is_eagle_draft_decode
 
-        self._write_req_capacity = per_forward_write_req_capacity
-        self._write_entry_capacity = per_forward_write_entry_capacity
-        self._verify_capacity = per_forward_verify_capacity
+        self._workspace = workspace
+        self._write_req_capacity = int(workspace.plan_input.req_pool_indices.shape[0])
+        self._write_entry_capacity = int(workspace.expected_inputs.tokens.shape[0])
 
         self._enable_warner = CanaryEnableWarner(
-            verify_capacity=self._verify_capacity,
+            verify_capacity=int(workspace.verify_plans[0].verify_slot_indices.shape[0]),
             d2h_stream=d2h_stream,
         )
 
@@ -112,6 +110,20 @@ class SingleForwardManager:
                 else tuple(swa_divergence_report.verify_total_count_device.shape)
             ),
             device=device,
+        )
+
+    @staticmethod
+    def allocation_bytes(
+        *, num_tags: int, swa_verify_total_count_shape: tuple[int, ...] | None
+    ) -> int:
+        """The device bytes a manager allocates beside the shared workspace and
+        device state: its phase checker and its post-ops output buffer."""
+        return SimplePhaseChecker.allocation_bytes() + (
+            PostOpsInsideGraphOutputBuffer.allocation_bytes(
+                num_kernel_tags=num_tags,
+                num_slot_tags=num_tags,
+                swa_verify_total_count_shape=swa_verify_total_count_shape,
+            )
         )
 
     @property
@@ -158,24 +170,10 @@ class SingleForwardManager:
             caller_name="SingleForwardManager.pre_ops_maybe_inside_graph",
         )
 
-        verify_plans = tuple(
-            VerifyPlan.allocate(
-                verify_capacity=self._verify_capacity, device=self._device
-            )
-            for _ in self._buffer_groups
-        )
-        write_plans = tuple(
-            WritePlan.allocate(
-                write_req_capacity=self._write_req_capacity, device=self._device
-            )
-            for _ in self._buffer_groups
-        )
-        expected_inputs = ExpectedInputs.allocate(
-            capacity=self._write_entry_capacity, device=self._device
-        )
-        plan_input = PlanInput.allocate(
-            bs_capacity=self._write_req_capacity, device=self._device
-        )
+        verify_plans = self._workspace.verify_plans
+        write_plans = self._workspace.write_plans
+        expected_inputs = self._workspace.expected_inputs
+        plan_input = self._workspace.plan_input
 
         enable_write_input_assert = self._should_enable_write_input_assert_for_launch(
             forward_batch
@@ -199,7 +197,7 @@ class SingleForwardManager:
         num_tokens = int(forward_batch.positions.shape[0])
         expected_inputs_slice = expected_inputs.slice(num_tokens)
 
-        for group_idx, group in enumerate(self._buffer_groups):
+        for group_idx, group in enumerate(self._bands):
             verify_plan = verify_plans[group_idx]
             write_plan = write_plans[group_idx]
             invoke_plan(
@@ -253,7 +251,7 @@ class SingleForwardManager:
         enable_write_input_assert = self._should_enable_write_input_assert_for_launch(
             forward_batch
         )
-        for group_idx, group in enumerate(self._buffer_groups):
+        for group_idx, group in enumerate(self._bands):
             launch_endpoints_per_forward(
                 endpoints=self._endpoints,
                 group=group,
@@ -308,18 +306,8 @@ class SingleForwardManager:
 
 
 def _is_head_tag(tag: CanaryLaunchTag) -> bool:
-    return tag in (
-        CanaryLaunchTag.HEAD_K_FULL,
-        CanaryLaunchTag.HEAD_V_FULL,
-        CanaryLaunchTag.HEAD_K_SWA,
-        CanaryLaunchTag.HEAD_V_SWA,
-    )
+    return tag.canary_pass is CanaryPass.HEAD
 
 
 def _is_tail_tag(tag: CanaryLaunchTag) -> bool:
-    return tag in (
-        CanaryLaunchTag.TAIL_K_FULL,
-        CanaryLaunchTag.TAIL_V_FULL,
-        CanaryLaunchTag.TAIL_K_SWA,
-        CanaryLaunchTag.TAIL_V_SWA,
-    )
+    return tag.canary_pass is CanaryPass.TAIL
