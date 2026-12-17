@@ -128,6 +128,12 @@ class MambaAttnBackendBase(AttentionBackend):
     # forward_metadata's mamba_cache_indices, query_start_loc and track fields, and
     # its launch grids depend only on the token count.
     supports_full_prefill_cuda_graph: bool = False
+    # Whether capturing this backend's extend in a prefill graph that the
+    # model did not opt into (``supports_hybrid_prefill_graph``) is unsafe,
+    # i.e. silently corrupts outputs rather than breaking out of the graph.
+    # Only the direct Mamba2 path sets this; GDN/short-conv/KDA-style
+    # backends break out safely and must keep their default graphs.
+    prefill_graph_extend_unsafe: bool = False
     # Forward metadata for full prefill CUDA graphs, created on the first capture
     # and refilled in place before every replay.
     full_cg_prefill_metadata: Optional[ForwardMetadata] = None
@@ -1427,6 +1433,11 @@ class MambaAttnBackendBase(AttentionBackend):
 
 class Mamba2AttnBackend(MambaAttnBackendBase):
     """Attention backend wrapper for Mamba2Mixer kernels."""
+
+    # Direct Mamba2 extend reads uncaptured metadata; capturing it in a
+    # parallel hybrid (Falcon-H1) that never opted into hybrid prefill
+    # graphs silently corrupts outputs.
+    prefill_graph_extend_unsafe: bool = True
 
     supports_request_scratch: bool = True
 

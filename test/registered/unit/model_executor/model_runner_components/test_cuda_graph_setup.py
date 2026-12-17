@@ -99,10 +99,11 @@ def test_standard_gqa_gate_uses_pipeline_local_layer_range():
 
 
 def test_hybrid_linear_backend_blocks_prefill_graph():
-    def backend(supports_extend):
+    def backend(supports_extend, unsafe=True):
         return SimpleNamespace(
             linear_attn_backend=SimpleNamespace(
-                supports_prefill_graph_extend=lambda: supports_extend
+                supports_prefill_graph_extend=lambda: supports_extend,
+                prefill_graph_extend_unsafe=unsafe,
             )
         )
 
@@ -119,9 +120,17 @@ def test_hybrid_linear_backend_blocks_prefill_graph():
     assert not hybrid_linear_backend_blocks_prefill_graph(
         backend(True), supports_hybrid_graph=False
     )
-    # A linear backend that cannot declare its extend capturable fails safe.
+    # Non-Mamba2 linear backends (GDN/Qwen3.5, Inkling short-conv) break
+    # out of the graph safely: their default prefill graph must stay on
+    # even though their extend is not capturable on static tables.
+    assert not hybrid_linear_backend_blocks_prefill_graph(
+        backend(False, unsafe=False), supports_hybrid_graph=False
+    )
+    # An unsafe backend that cannot declare its extend capturable fails safe.
     assert hybrid_linear_backend_blocks_prefill_graph(
-        SimpleNamespace(linear_attn_backend=SimpleNamespace()),
+        SimpleNamespace(
+            linear_attn_backend=SimpleNamespace(prefill_graph_extend_unsafe=True)
+        ),
         supports_hybrid_graph=False,
     )
     # Pure-attention backends have no linear sidecar.

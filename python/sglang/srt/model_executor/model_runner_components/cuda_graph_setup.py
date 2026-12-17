@@ -103,21 +103,29 @@ def hybrid_linear_backend_blocks_prefill_graph(
     Sequential hybrids are already caught by the attention-layer count:
     their non-attention layers leave gaps. Parallel hybrids (e.g. Falcon-H1,
     where every layer runs attention and Mamba2 side by side) pass that
-    count, so without this check their linear extend is captured even when
-    the model never opted into hybrid prefill graphs and the linear backend
-    cannot run its extend on captured tables -- silently corrupting outputs.
-    Models that opted in (``supports_hybrid_prefill_graph``) and linear
-    backends whose extend is capturable are unaffected.
+    count, so without this check their direct-Mamba2 extend is captured even
+    when the model never opted into hybrid prefill graphs and that extend
+    cannot run on captured tables -- silently corrupting outputs.
+
+    Only the direct Mamba2 path is barred (``prefill_graph_extend_unsafe``).
+    Other linear backends (GDN/Qwen3.5, Inkling short-conv, KDA, ...) keep
+    their existing default prefill-graph behaviour even though their extend
+    is not capturable on static tables: their layers break out of the graph
+    safely, and barring them would disable default graphs and break
+    replay-count expectations. Models that opted in
+    (``supports_hybrid_prefill_graph``) are likewise unaffected.
     """
     if supports_hybrid_graph:
         return False
     linear_backend = getattr(attn_backend, "linear_attn_backend", None)
-    if linear_backend is None:
+    if linear_backend is None or not getattr(
+        linear_backend, "prefill_graph_extend_unsafe", False
+    ):
         return False
     supports_extend = getattr(linear_backend, "supports_prefill_graph_extend", None)
-    # Fail safe: a linear backend that cannot declare its extend capturable
+    # Fail safe: an unsafe backend that cannot declare its extend capturable
     # is treated as not capturable (disable the graph) instead of crashing.
-    return supports_extend is None or not supports_extend()
+    return not (callable(supports_extend) and supports_extend())
 
 
 def has_hybrid_graph_handlers(
