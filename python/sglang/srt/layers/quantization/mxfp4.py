@@ -190,8 +190,9 @@ def _aiter_situ_uses_a4w4() -> bool:
 def _aiter_situ_uses_gu_interleaved_weights() -> bool:
     """Whether AITER's SiTUv2 route reads w13 gate/up-interleaved.
 
-    Only A8W4 does, and it runs on gfx95 only. A16W4 (the default, and the only
-    route on gfx942) reads the separated layout, as does A4W4.
+    Only gfx95's A8W4 does. A16W4 (the default) and A4W4 read the separated
+    layout. gfx942's A8W4 also reads separated gate/up, but requires also a
+    relayout (shuffle_{weight,scale}_a8w4_gfx942) that SGLang doesn't apply.
     """
     return _aiter_situ_uses_a8w4()
 
