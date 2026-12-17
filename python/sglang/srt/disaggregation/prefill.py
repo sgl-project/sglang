@@ -1422,6 +1422,8 @@ class SchedulerDisaggregationPrefillMixin:
             elif poll == KVPoll.Success:  # transfer done
                 if req.return_routed_experts:
                     self.batch_result_processor._maybe_collect_routed_experts(req)
+                if (x := self.kv_weight_version_tracker) is not None:
+                    x.fill_req_prefill_weight_versions(req)
                 if not isinstance(req.finished_reason, FINISH_ABORT):
                     req.finish_outside_step(FINISH_LENGTH(length=0))
                 self.request_retirer.release(req, checkpoint=True)

@@ -513,11 +513,11 @@ def handle_cache_compatibility(server_args: Any) -> None:
                 "enable-hierarchical-cache: KV restored from the host or storage tiers carries "
                 "no weight version, so the reported prompt versions would be wrong."
             )
-        if cfg.disaggregation_mode != "null":
+        if cfg.disaggregation_decode_enable_offload_kvcache:
             raise ValueError(
-                "The argument enable-prefill-weight-versions is not supported in disaggregation "
-                f"mode {cfg.disaggregation_mode!r}: prefill workers do not report prompt weight "
-                "versions yet."
+                "The argument enable-prefill-weight-versions cannot be combined with "
+                "disaggregation-decode-enable-offload-kvcache: KV restored from offloaded tiers "
+                "carries no weight version."
             )
 
     if cfg.disaggregation_decode_enable_offload_kvcache:

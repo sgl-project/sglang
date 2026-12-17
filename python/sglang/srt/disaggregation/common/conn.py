@@ -1331,6 +1331,8 @@ class CommonKVManager(BaseKVManager):
         session = getattr(self._prefill_recompute_sessions, "session", None)
         if session is None:
             session = requests.Session()
+            if self.server_args.api_key:
+                session.headers["Authorization"] = f"Bearer {self.server_args.api_key}"
             self._prefill_recompute_sessions.session = session
         return session
 
@@ -1434,10 +1436,11 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         rid = payload.get("rid")
         try:
+            connect_timeout = min(5.0, float(self.waiting_timeout))
             response = self._get_prefill_recompute_session().post(
                 prefill_url.rstrip("/") + "/generate",
                 json=payload,
-                timeout=self.waiting_timeout,
+                timeout=(connect_timeout, self.waiting_timeout),
             )
             if response.status_code >= 400:
                 logger.error(

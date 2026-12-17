@@ -168,6 +168,7 @@ from sglang.srt.runtime_context import (
     get_disagg,
     get_memory,
     get_parallel,
+    get_serving,
     get_spec,
 )
 from sglang.srt.utils import ceil_align, is_npu, rank_consensus_checker
@@ -3557,6 +3558,29 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             ):
                 output_dsa_topk_indices = None
             decode_req.req.output_dsa_topk_indices = output_dsa_topk_indices
+
+        if (tracker := self.scheduler.kv_weight_version_tracker) is not None:
+            req = decode_req.req
+            prompt_len = len(req.origin_input_ids)
+            decode_prefix_len = (
+                decode_req.prefix_match.decode_prefix_len
+                if decode_req.prefix_match is not None
+                else 0
+            )
+            prefix_for_prompt = min(decode_prefix_len, prompt_len)
+            if prefix_for_prompt > 0 and not decode_req.is_rebootstrap:
+                tracker.fill_req_prefill_weight_versions(
+                    req, num_tokens=prefix_for_prompt
+                )
+            total_transferred = pre_alloc_fill_len(req)
+            if decode_prefix_len < total_transferred:
+                slot_indices = self.tree_cache.req_to_token_pool.req_to_token[
+                    req.kv.req_pool_idx, decode_prefix_len:total_transferred
+                ]
+                tracker.record(
+                    slot_indices=slot_indices,
+                    version=get_serving().weight_version,
+                )
 
         decode_req.kv_receiver.clear()
         decode_req.kv_receiver = None

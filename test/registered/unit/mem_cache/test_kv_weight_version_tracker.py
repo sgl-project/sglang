@@ -279,6 +279,70 @@ class TestFillReqPrefillWeightVersions(CustomTestCase):
 
         self.assertIs(req.prefill_weight_versions, spans)
 
+    def test_explicit_num_tokens_fills_decode_radix_cache_prefix(self):
+        """PD decode looks up only the locally cached prefix when splicing with transferred KV."""
+        table = _table(slots_of_req=[4, 5, 6, 7])
+        table.record(slot_indices=_slots(4, 5), version="v0")
+        req = _ReqStub(num_prompt_tokens=4, kv_committed_len=2)
+
+        table.fill_req_prefill_weight_versions(req, num_tokens=2)
+
+        self.assertEqual(
+            req.prefill_weight_versions,
+            [WeightVersionSpan(version="v0", start=0, end=2)],
+        )
+
+    def test_kv_cache_hook_allows_prefill_weight_versions_in_pd_without_hicache(self):
+        """PD disaggregation allows enable_prefill_weight_versions while still rejecting HiCache/offload."""
+        from sglang.srt.arg_groups.kv_cache_hook import handle_cache_compatibility
+
+        def _make_args(**overrides):
+            base = dict(
+                disaggregation_decode_retraction_backup="none",
+                disaggregation_mode="prefill",
+                dcp_size=1,
+                enable_priority_scheduling=False,
+                disable_priority_preemption=False,
+                radix_eviction_policy="lru",
+                radix_eviction_policy_config=None,
+                enable_hierarchical_cache=False,
+                disable_radix_cache=False,
+                enable_prefill_weight_versions=True,
+                enable_unified_memory=False,
+                enable_encoder_swa_bounded_replay=False,
+                enable_lmcache=False,
+                enable_unified_cache_external_linker=False,
+                dllm_algorithm=None,
+                speculative_algorithm="EAGLE",
+                disaggregation_decode_enable_offload_kvcache=False,
+                _swa_full_tokens_ratio_explicitly_set=True,
+                _max_running_requests_explicitly_set=True,
+                swa_full_tokens_ratio=1.0,
+                swa_prefix_tails=None,
+            )
+            base.update(overrides)
+            return SimpleNamespace(**base)
+
+        for mode in ("prefill", "decode"):
+            handle_cache_compatibility(_make_args(disaggregation_mode=mode))
+
+        with self.assertRaisesRegex(ValueError, "enable-hierarchical-cache"):
+            handle_cache_compatibility(
+                _make_args(
+                    disaggregation_mode="decode", enable_hierarchical_cache=True
+                )
+            )
+
+        with self.assertRaisesRegex(
+            ValueError, "disaggregation-decode-enable-offload-kvcache"
+        ):
+            handle_cache_compatibility(
+                _make_args(
+                    disaggregation_mode="decode",
+                    disaggregation_decode_enable_offload_kvcache=True,
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
