@@ -22,7 +22,6 @@ from sglang.srt.hardware_backend.npu.eplb.placement import PlanningSpec
 from sglang.srt.hardware_backend.npu.eplb.runtime import NpuEplbRuntime
 from sglang.srt.hardware_backend.npu.eplb.transport import (
     EplbControl,
-    _allocate_migration_warmup_buffers,
     _validate_migration_topology,
 )
 
@@ -205,9 +204,7 @@ def create_npu_async_eplb(
             if warm_tp
             else None
         )
-        warmup_buffers = (
-            _allocate_migration_warmup_buffers(world_size) if world_size > 1 else None
-        )
+        warmup_buffers = runtime.allocate_warmup_buffers() if world_size > 1 else None
         signature = {
             "layers": runtime.layer_ids,
             "expert_weight_format": runtime.weight_format_digest,

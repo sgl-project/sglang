@@ -244,6 +244,71 @@ class TestAsyncEplbPlanning(unittest.TestCase):
         self.assertEqual(search.call_args.args[-1], (0,))
 
 
+class TestAsyncEplbMemory(unittest.TestCase):
+    def test_reserve_all_redundant_slots_for_one_expert(self):
+        from sglang.srt.eplb import expert_location as el
+        from sglang.srt.hardware_backend.npu.eplb import runtime
+
+        physical = torch.tensor([[0, 1, 2, 3, 0, 1]])
+        initial = torch.tensor([[[0, 4], [1, 5], [2, -1], [3, -1]]])
+        with patch.object(el, "get_exec") as config:
+            moe = config.return_value.moe
+            moe.ep_dispatch_algorithm = "dynamic"
+            moe.eplb_async_rebalance = False
+            full = el.ExpertLocationMetadata._init_raw(2, physical, initial)
+            self.assertEqual(full.logical_to_all_physical_map.size(-1), 6)
+            moe.eplb_async_rebalance = True
+            meta = el.ExpertLocationMetadata._init_raw(2, physical, initial)
+            unique = el.ExpertLocationMetadata._init_raw(
+                2, physical[:, :4], initial[:, :, :1]
+            )
+            self.assertEqual(unique.logical_to_all_physical_map.size(-1), 1)
+            wider = torch.tensor(
+                [[[0, -1, -1, 4], [1, 5, -1, -1], [2, -1, -1, -1], [3, -1, -1, -1]]]
+            )
+            loaded = el.ExpertLocationMetadata._init_raw(2, physical, wider)
+            self.assertTrue(torch.equal(loaded.logical_to_all_physical_map, wider))
+        slots = meta.logical_to_all_physical_map
+        self.assertEqual(slots.size(-1), 3)
+        cache, counts = meta.mega_gate_maps("dynamic")
+        original = slots.data_ptr(), cache.data_ptr()
+        staging = runtime._RoutingTensors.allocate_layer(meta)
+        for layout, inverse in [
+            ([0, 1, 2, 3, 2, 2], [[0, -1, -1], [1, -1, -1], [2, 4, 5], [3, -1, -1]]),
+            ([0, 1, 2, 3, 0, 1], [[0, 4, -1], [1, 5, -1], [2, -1, -1], [3, -1, -1]]),
+        ]:
+            expected = torch.tensor(inverse)
+            staging.physical_to_logical.copy_(torch.tensor(layout))
+            staging.logical_to_physical.copy_(expected)
+            staging.replica_counts.copy_((expected >= 0).sum(-1))
+            runtime._install_routing_layer(meta, 0, staging, staging)
+            self.assertEqual((slots.data_ptr(), cache.data_ptr()), original)
+            self.assertTrue(torch.equal(slots[0], expected))
+            self.assertTrue(torch.equal(cache[0], expected))
+            self.assertTrue(torch.equal(counts[0], (expected >= 0).sum(-1)))
+
+    def test_warmup_reuses_disjoint_staging_rows(self):
+        field = torch.zeros(5, 16, dtype=torch.uint8)
+        strided = torch.zeros(5, 32, dtype=torch.uint8)[:, ::2]
+        with patch.object(transport, "_EPLB_WARMUP_BYTES_PER_PEER", 16):
+            send, recv = transport._allocate_migration_warmup_buffers(
+                4, [strided, field[1:], field[:3], field]
+            )
+        send.fill_(1)
+        for i, row in enumerate(recv):
+            row.fill_(i + 2)
+        self.assertEqual(send.shape, (16,))
+        self.assertEqual(recv.shape, (3, 16))
+        self.assertTrue(torch.equal(field[:, 0], torch.tensor([1, 2, 3, 4, 0])))
+        self.assertFalse(strided.any())
+        # No full-sized field (or synchronous startup) keeps the dedicated allocation.
+        with patch.object(
+            transport.torch, "empty", side_effect=[send, recv]
+        ) as allocate:
+            transport._allocate_migration_warmup_buffers(4, [field[:3]])
+            self.assertEqual(allocate.call_count, 2)
+
+
 class TestAsyncEplbTransport(unittest.TestCase):
     def test_only_cap_single_host_migration_buffers(self):
         from sglang.srt.hardware_backend.npu.eplb.startup import _migration_buffer_mib
@@ -774,7 +839,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
         )
 
         failure = "warmup allocation failed"
-        allocate = Mock()
+        allocate = transport.allocate_warmup_buffers
 
         def gather(peers, local, *, group):
             self.assertIs(group, control_group)
@@ -805,7 +870,6 @@ class TestAsyncEplbStartup(unittest.TestCase):
                         4, 2, None, 1, EplbAlgorithm.deepseek, "random"
                     )
                 ),
-                _allocate_migration_warmup_buffers=allocate,
                 _hccl_blocking_wait=Mock(return_value=False),
                 NpuEplbRuntime=Mock(return_value=transport),
                 get_global_expert_location_metadata=Mock(return_value=metadata),
@@ -843,7 +907,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
                         startup.create_npu_async_eplb(
                             None, model, startup_weight_load=None
                         )
-                    allocate.assert_called_once_with(2)
+                    allocate.assert_called_once_with()
                     self.assertEqual(startup.dist.new_group.call_count, 1)
                     self.assertEqual(
                         startup.dist.new_group.call_args.kwargs["backend"], "gloo"

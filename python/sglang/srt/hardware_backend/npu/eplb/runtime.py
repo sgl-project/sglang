@@ -30,6 +30,7 @@ from sglang.srt.hardware_backend.npu.eplb.plan_exchange import (
     populated_replica_width,
 )
 from sglang.srt.hardware_backend.npu.eplb.transport import (
+    _allocate_migration_warmup_buffers,
     _hccl_expert_order,
     _make_comm_rank_lookup,
     _submit_hccl_batches,
@@ -449,6 +450,9 @@ class NpuEplbRuntime:
             routing_bytes,
             len(packed.packed_indices),
         )
+
+    def allocate_warmup_buffers(self):
+        return _allocate_migration_warmup_buffers(self.world_size, self._weight_staging)
 
     def open_transport(
         self, cpu_timeout, hccl_timeout, p2p_options, tp_probe, warmup_buffers

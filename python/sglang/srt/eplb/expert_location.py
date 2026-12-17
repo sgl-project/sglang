@@ -116,7 +116,7 @@ class ExpertLocationMetadata:
 
     def __post_init__(self):
         num_layers_0, num_physical_experts_0 = self.physical_to_logical_map.shape
-        num_layers_1, num_logical_experts_0, num_physical_experts_1 = (
+        num_layers_1, num_logical_experts_0, replica_capacity = (
             self.logical_to_all_physical_map.shape
         )
         num_layers_2, num_logical_experts_1 = (
@@ -124,10 +124,12 @@ class ExpertLocationMetadata:
         )
         assert num_layers_0 == num_layers_1 == num_layers_2
         assert num_logical_experts_0 == num_logical_experts_1
-        assert num_physical_experts_1 >= num_physical_experts_0, (
-            f"fan-out {num_physical_experts_1} narrower than the live width "
-            f"{num_physical_experts_0}"
-        )
+        # Fixed async placements keep at least one slot for every other expert.
+        if replica_capacity < num_physical_experts_0:
+            assert get_exec().moe.eplb_async_rebalance
+            assert (
+                replica_capacity >= num_physical_experts_0 - num_logical_experts_0 + 1
+            )
 
     # -------------------------------- construction ------------------------------------
 
@@ -308,10 +310,21 @@ class ExpertLocationMetadata:
         if physical_capacity is None:
             physical_capacity = num_physical_experts
 
+        # Fixed async EP can give one expert at most all redundant slots plus
+        # its original slot. Keep the graph address stable across rebalances
+        # and preserve any holes already present in a loaded inverse map.
+        replica_capacity = physical_capacity
+        if (
+            get_exec().moe.eplb_async_rebalance
+            and physical_capacity == num_physical_experts
+        ):
+            redundant = num_physical_experts - logical_to_all_physical_map.size(1)
+            replica_capacity = max(redundant + 1, logical_to_all_physical_map.size(-1))
+
         # Pad the fan-out, not physical_to_logical_map: a -1 there faults the gather.
         logical_to_all_physical_map_padded = F.pad(
             logical_to_all_physical_map,
-            (0, physical_capacity - logical_to_all_physical_map.shape[-1]),
+            (0, replica_capacity - logical_to_all_physical_map.shape[-1]),
             value=-1,
         )
 

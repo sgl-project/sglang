@@ -195,8 +195,21 @@ def prewarm_eplb_communication() -> None:
 
 def _allocate_migration_warmup_buffers(
     world_size: int,
+    staging: list[torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    send = torch.empty(_EPLB_WARMUP_BYTES_PER_PEER, dtype=torch.uint8, device="npu")
+    # Warmup drains before the first migration. Borrow one dense byte field,
+    # keeping the send and every peer's receive range disjoint.
+    size = _EPLB_WARMUP_BYTES_PER_PEER
+    for field in staging or ():
+        if (
+            field.dtype == torch.uint8
+            and field.is_contiguous()
+            and field.storage_offset() == 0
+            and field.numel() >= world_size * size
+        ):
+            rows = field.view(-1)[: world_size * size].view(world_size, size)
+            return rows[0], rows[1:]
+    send = torch.empty(size, dtype=torch.uint8, device="npu")
     recv = torch.empty(
         (world_size - 1, send.numel()), dtype=send.dtype, device=send.device
     )
