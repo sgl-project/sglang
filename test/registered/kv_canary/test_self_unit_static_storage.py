@@ -572,7 +572,7 @@ def _context(
 ) -> VerifyOrWriteContext:
     return VerifyOrWriteContext(
         canary_buf=band.labels,
-        kernel_kind=CanaryLaunchTag.HEAD_K_FULL,
+        kernel_kind=CanaryLaunchTag.HEAD_FULL,
         violation_ring=log.ring,
         violation_write_index=log.write_index,
         slot_run_counter=log.slot_run_counter,

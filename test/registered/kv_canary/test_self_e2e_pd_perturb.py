@@ -73,5 +73,12 @@ class TestPDPerturbSwaSwa(_PDPerturbBase):
     target_group = TargetGroupKind.SWA
 
 
+class TestPDPerturbEagle(_PDPerturbBase):
+    """The prefill's target and draft each flip a byte in rows they sealed."""
+
+    model_mode = "eagle_mock"
+    target_group = TargetGroupKind.FULL
+
+
 if __name__ == "__main__":
     unittest.main()
