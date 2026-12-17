@@ -1725,6 +1725,8 @@ class TestPrefillAdder(CustomTestCase):
                 token_to_kv_pool_allocator=allocator,
                 page_size=4,
                 logical_page_size=4,
+                supports_mamba=lambda: False,
+                fences_loads_behind_forward=True,
             )
         )
         turn = SimpleNamespace(
