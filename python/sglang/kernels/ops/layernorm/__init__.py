@@ -21,7 +21,12 @@ for _mod, _fn in (
     register_op(f"layernorm.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
-for _fn in ("fused_dual_residual_rmsnorm", "fused_rmsnorm"):
+for _fn in (
+    "fused_dual_residual_rmsnorm",
+    "fused_rmsnorm",
+    "fused_qk_rmsnorm_from_qkv",
+    "fused_qk_rmsnorm_rope_kv_from_qkv",
+):
     register_op(f"layernorm.{_fn}", KernelBackend.TRITON, module="fused_rmsnorm")
 del _fn
 
@@ -110,3 +115,10 @@ for _fn in (
         target=f"sglang.kernels.ops.layernorm.inkling2_norm_ctrl_sm120:{_fn}",
     )
 del _fn
+
+register_op(
+    "layernorm.ergo_moe_out_norm_residual_norm",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="ergo_norm_residual",
+)
