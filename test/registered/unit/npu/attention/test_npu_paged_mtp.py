@@ -44,6 +44,7 @@ def source_method(path, cls, method, namespace):
 @pytest.fixture
 def backend():
     obj = mod.AscendAttnBackend.__new__(mod.AscendAttnBackend)
+    obj.dspark_dsa_ragged_verify = False
     obj.use_quant_flash_attn = False
     obj.use_paged_mtp = True
     obj.paged_mtp_attention_decode = Mock()
@@ -275,7 +276,6 @@ def test_draft_preserves_cpu_lengths_unless_backend_opts_out(
         draft_model_runner=runner,
         _draft_block_spec_info=object(),
         _fill_dp_moe_sync_metadata=Mock(),
-        deferred_draft_kv=None,
         _num_token_non_padded=None,
     )
     proposer.draft_block_ids_view = lambda **kwargs: draft_block_ids_view(

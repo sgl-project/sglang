@@ -3,6 +3,8 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/distributed/device_communicators/custom_all_reduce_utils.py
 
 import ctypes
+import errno
+import hashlib
 import json
 import logging
 import os
@@ -12,8 +14,8 @@ import subprocess
 import sys
 import tempfile
 from contextlib import contextmanager
-from functools import wraps
-from itertools import product
+from functools import lru_cache, wraps
+from itertools import permutations, product
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 import filelock
@@ -26,7 +28,11 @@ from sglang.srt.distributed.device_communicators.cuda_wrapper import CudaRTLibra
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs as sglang_envs
 from sglang.srt.utils import is_cuda, is_hip, is_musa
-from sglang.srt.utils.cuda_vmm_utils import _gpu_fabric_clique
+from sglang.srt.utils.cuda_vmm_utils import (
+    _gpu_fabric_clique,
+    _logical_device_index,
+    resolve_physical_device_index,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -234,21 +240,8 @@ def can_actually_p2p(
     return result
 
 
-# why do we need this cache?
-# we are testing peer-to-peer (p2p) access between GPUs, across processes.
-# if we test it every time, it will be very slow, because we need to create
-# N * N * 2 processes, where N is the world size.
-# to reduce the time, we use a cache file to store the p2p access status.
-# Cache creation is serialized across ranks, DP replicas, and concurrent
-# processes via a file lock and atomic rename so any process can safely
-# populate the cache (even when no process has local_rank == 0).
-# Note that the cache file is suffixed by CUDA_VISIBLE_DEVICES, so that we
-# can have different cache files for different CUDA_VISIBLE_DEVICES settings.
-# The device id in the cache file is a **local** device id, i.e. from 0 to
-# num_dev-1, where num_dev is the number of visible devices in the engine.
-_gpu_p2p_access_cache: Optional[Dict[str, bool]] = None
-
-
+# The probe covers every ordered pair of visible devices, including devices
+# outside this process group. Matrix indices are local CUDA ordinals.
 def _read_p2p_cache(path: str, num_dev: int) -> Optional[Dict[str, bool]]:
     try:
         with open(path) as f:
@@ -258,9 +251,9 @@ def _read_p2p_cache(path: str, num_dev: int) -> Optional[Dict[str, bool]]:
             f"Cannot read GPU P2P access cache {path}: {e}. "
             "Set SGLANG_CACHE_DIR to a writable directory."
         ) from e
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return None
-    if not isinstance(cache, dict):
+    if not isinstance(cache, dict) or len(cache) != num_dev * num_dev:
         return None
     for i in range(num_dev):
         for j in range(num_dev):
@@ -291,108 +284,90 @@ def _atomic_write_json(path: str, cache: Dict[str, bool]) -> None:
 
 @contextmanager
 def _p2p_cache_lock(lock_path: str):
-    """Acquire a cross-process file lock, or run unlocked if flock is unsupported."""
+    """Serialize writers and tell the caller whether it can publish the result."""
     lock = filelock.FileLock(lock_path, mode=0o666)
-    acquired = False
     try:
+        os.makedirs(os.path.dirname(lock_path) or ".", exist_ok=True)
         lock.acquire()
-        acquired = True
     except PermissionError as e:
         raise PermissionError(
             f"Cannot acquire GPU P2P cache lock {lock_path}: {e}. "
             "Set SGLANG_CACHE_DIR to a writable directory."
         ) from e
     except (NotImplementedError, OSError) as e:
-        logger.warning(
-            "Could not acquire file lock for %s (%r); proceeding without "
-            "cross-process lock.",
-            lock_path,
-            e,
-        )
-    try:
-        yield
-    finally:
-        if acquired:
+        if isinstance(e, OSError) and e.errno not in (
+            errno.ENOSYS,
+            errno.ENOTSUP,
+            errno.EOPNOTSUPP,
+            errno.EROFS,
+        ):
+            raise
+        logger.warning("GPU P2P cache lock unavailable at %s: %s", lock_path, e)
+        yield not (isinstance(e, OSError) and e.errno == errno.EROFS)
+    else:
+        try:
+            yield True
+        finally:
             lock.release()
 
 
-def gpu_p2p_access_check(src: int, tgt: int) -> bool:
-    """Check if GPU src can access GPU tgt."""
+def _probe_p2p(num_dev: int) -> Dict[str, bool]:
+    batch_src, batch_tgt = zip(*product(range(num_dev), repeat=2))
+    # can_actually_p2p needs spawn and a guarded __main__, which the caller
+    # may lack. Keep the probe result separate from subprocess log output.
+    with tempfile.NamedTemporaryFile() as output_file:
+        returned = subprocess.run(
+            [sys.executable, __file__],
+            input=pickle.dumps((batch_src, batch_tgt, output_file.name)),
+            capture_output=True,
+        )
+        if returned.returncode:
+            raise RuntimeError(
+                f"Error testing peer-to-peer access for {num_dev} GPUs:\n"
+                f"{returned.stderr.decode(errors='replace')}"
+            )
+        result = pickle.load(output_file)
+    if len(result) != len(batch_src) or not all(isinstance(v, bool) for v in result):
+        raise ValueError("Invalid GPU P2P probe result")
+    return {f"{i}->{j}": value for i, j, value in zip(batch_src, batch_tgt, result)}
 
-    # if the cache variable is already calculated,
-    # read from the cache instead of checking it again
-    global _gpu_p2p_access_cache
-    cached = _gpu_p2p_access_cache
-    if cached is not None:
-        return cached.get(f"{src}->{tgt}", False)
 
-    num_dev = torch.cuda.device_count()
-    if num_dev <= 0:
-        return False
-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if not cuda_visible_devices:
-        cuda_visible_devices = ",".join(str(i) for i in range(num_dev))
-
-    # VLLM_CACHE_ROOT -> SGLANG_CACHE_ROOT
-    # "~/.cache/vllm" -> envs.SGLANG_CACHE_DIR
-    SGLANG_CACHE_ROOT = os.path.expanduser(sglang_envs.SGLANG_CACHE_DIR.get())
-    path = os.path.join(
-        SGLANG_CACHE_ROOT, f"gpu_p2p_access_cache_for_{cuda_visible_devices}.json"
-    )
-    cache_dir = os.path.dirname(path)
-    os.makedirs(cache_dir, exist_ok=True)
-
+@lru_cache(maxsize=1)
+def _get_p2p_cache(path: str, num_dev: int) -> Dict[str, bool]:
     cache = _read_p2p_cache(path, num_dev)
-    if cache is None:
-        # Serialize cache creation across ranks, DP replicas, and concurrent
-        # processes on the same host (including worlds with no local_rank == 0,
-        # such as DP replica >= 1).
-        with _p2p_cache_lock(f"{path}.lock"):
-            cache = _read_p2p_cache(path, num_dev)
-            if cache is None:
-                logger.info("generating GPU P2P access cache in %s", path)
-                cache = {}
-                ids = list(range(num_dev))
-                # batch of all pairs of GPUs
-                batch_src, batch_tgt = zip(*list(product(ids, ids)))
-                # NOTE: we use `subprocess` rather than `multiprocessing` here
-                # because the caller might not have `if __name__ == "__main__":`,
-                # in that case we cannot use spawn method in multiprocessing.
-                # However, `can_actually_p2p` requires spawn method.
-                # The fix is, we use `subprocess` to call the function,
-                # where we have `if __name__ == "__main__":` in this file.
+    if cache is not None:
+        return cache
 
-                # use a temporary file to store the result
-                # we don't use the output of the subprocess directly,
-                # because the subprocess might produce logging output
-                with tempfile.NamedTemporaryFile() as output_file:
-                    input_bytes = pickle.dumps((batch_src, batch_tgt, output_file.name))
-                    returned = subprocess.run(
-                        [sys.executable, __file__],
-                        input=input_bytes,
-                        capture_output=True,
-                    )
-                    # check if the subprocess is successful
-                    try:
-                        returned.check_returncode()
-                    except Exception as e:
-                        # wrap raised exception to provide more information
-                        raise RuntimeError(
-                            f"Error happened when batch testing "
-                            f"peer-to-peer access from {batch_src} to {batch_tgt}:\n"
-                            f"{returned.stderr.decode()}"
-                        ) from e
-                    with open(output_file.name, "rb") as f:
-                        result = pickle.load(f)
-                for _i, _j, r in zip(batch_src, batch_tgt, result):
-                    cache[f"{_i}->{_j}"] = bool(r)
+    # Any rank can populate the cache, including replicas without local rank 0.
+    # Check again under the lock in case another process just published it.
+    with _p2p_cache_lock(f"{path}.lock") as writable:
+        cache = _read_p2p_cache(path, num_dev)
+        if cache is None:
+            logger.info("generating GPU P2P access cache in %s", path)
+            cache = _probe_p2p(num_dev)
+            if writable:
                 _atomic_write_json(path, cache)
-            else:
-                logger.info("reading GPU P2P access cache from %s", path)
-    else:
-        logger.info("reading GPU P2P access cache from %s", path)
-    _gpu_p2p_access_cache = cache
-    return cache.get(f"{src}->{tgt}", False)
+        return cache
+
+
+def gpu_p2p_access_check(src: int, tgt: int) -> bool:
+    """Check peer access using ordinals in this process's visible device list."""
+    num_dev = torch.cuda.device_count()
+    if not (0 <= src < num_dev and 0 <= tgt < num_dev):
+        return False
+
+    signature = os.environ.get("CUDA_VISIBLE_DEVICES") or ",".join(
+        map(str, range(num_dev))
+    )
+    # Keep short cache names compatible. Leave room for the .json.lock suffix
+    # on filesystems with NAME_MAX=255 and avoid path separators in MIG IDs.
+    if len(os.fsencode(signature)) > 128 or os.sep in signature:
+        signature = "sha256-" + hashlib.sha256(os.fsencode(signature)).hexdigest()
+    path = os.path.join(
+        os.path.expanduser(sglang_envs.SGLANG_CACHE_DIR.get()),
+        f"gpu_p2p_access_cache_for_{signature}.json",
+    )
+    return _get_p2p_cache(path, num_dev)[f"{src}->{tgt}"]
 
 
 def with_nvml_context(fn: Callable[_P, _R]) -> Callable[_P, _R]:
@@ -498,46 +473,62 @@ def can_p2p(
     world_size: int,
     device_ids: Optional[Sequence[int]] = None,
 ) -> bool:
-    skip_p2p_check = sglang_envs.SGLANG_SKIP_P2P_CHECK.get()
-    if skip_p2p_check:
+    """Check local CUDA ordinals, or rank-numbered devices for legacy callers."""
+    if not 0 <= rank < world_size:
+        return False
+    num_dev = torch.cuda.device_count()
+    if sglang_envs.SGLANG_SKIP_P2P_CHECK.get():
+        if world_size > num_dev:
+            return False
         logger.info("Skipping P2P check and trusting the driver's P2P report.")
+        check = torch.cuda.can_device_access_peer
+    else:
+        check = gpu_p2p_access_check
 
     if device_ids is None:
-        pairs = [(rank, i) for i in range(world_size) if i != rank]
-    else:
-        if len(device_ids) != world_size or len(set(device_ids)) != world_size:
-            return False
-        if any(d < 0 for d in device_ids):
-            return False
-        # Check every ordered pair in the group so all ranks agree even if
-        # peer access is asymmetric across directions.
-        pairs = [
-            (src, tgt) for src in device_ids for tgt in device_ids if src != tgt
-        ]
+        return all(check(rank, i) for i in range(world_size) if i != rank)
 
-    for src, tgt in pairs:
-        if skip_p2p_check:
-            if not torch.cuda.can_device_access_peer(src, tgt):
+    if len(device_ids) != world_size or len(set(device_ids)) != world_size:
+        return False
+    if any(not 0 <= d < num_dev for d in device_ids):
+        return False
+    # Access can be asymmetric. Check both directions of every pair.
+    return all(check(src, tgt) for src, tgt in permutations(device_ids, 2))
+
+
+def _can_p2p_in_group(
+    rank: int, device: torch.device, physical_ids: List[int], local_id: int
+) -> bool:
+    world_size = len(physical_ids)
+    if len(set(physical_ids)) != world_size:
+        return False
+    num_dev = torch.cuda.device_count()
+    if num_dev == 1:
+        # Only the default monkey_patch_p2p_access_check can opt in here.
+        # Both real checks reject out-of-range pairs before calling CUDA.
+        return can_p2p(rank, world_size)
+
+    # Only our own gathered ordinal has meaning here. Other ranks may see
+    # the same GPUs in a different order, or a different set altogether.
+    visible = {physical_ids[rank]: local_id}
+    for i in range(num_dev):
+        if i != local_id:
+            physical_id = resolve_physical_device_index(torch.device(device.type, i))
+            if physical_id in visible:
                 return False
-        elif not gpu_p2p_access_check(src, tgt):
-            return False
-    return True
+            visible[physical_id] = i
+    if any(p not in visible for p in physical_ids):
+        return False
+    return can_p2p(rank, world_size, device_ids=[visible[p] for p in physical_ids])
 
 
 def gather_device_ids(
     group: torch.distributed.ProcessGroup, device: torch.device
 ) -> Tuple[List[int], List[int]]:
     """Every rank's (physical, local) accelerator index, in one CPU collective."""
-    if device.index is None:
-        raise ValueError(f"expected an indexed accelerator device, got {device}")
     world_size = dist.get_world_size(group=group)
-    cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if cuda_visible_devices:
-        device_ids = list(map(int, cuda_visible_devices.split(",")))
-    else:
-        device_ids = list(range(torch.cuda.device_count()))
-    local_device_id = device.index
-    physical_device_id = device_ids[local_device_id]
+    local_device_id = _logical_device_index(device)
+    physical_device_id = resolve_physical_device_index(device)
     tensor = torch.tensor(
         [physical_device_id, local_device_id], dtype=torch.int, device="cpu"
     )
@@ -606,9 +597,19 @@ def can_use_custom_all_reduce_with_nvlink(
     physical_device_ids, local_device_ids = gather_device_ids(group, device)
     full_nvlink = is_full_nvlink(physical_device_ids, world_size)
 
-    # test nvlink first, this will filter out most of the cases
-    # where custom allreduce is not supported
-    # this checks hardware and driver support for NVLink
+    # XGMI-connected AMD GPUs always support P2P. Elsewhere, skip the
+    # expensive probe if the local NVLink check already rules out custom AR.
+    p2p_ok = True
+    if not _is_hip:
+        p2p_ok = (world_size <= 2 or full_nvlink) and _can_p2p_in_group(
+            rank, device, physical_device_ids, local_device_ids[rank]
+        )
+        # A peer can be invisible on just one rank. Agree on both checks
+        # before returning so every rank chooses the same communicator.
+        agreed = torch.tensor([full_nvlink, p2p_ok], dtype=torch.int32, device="cpu")
+        dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
+        full_nvlink, p2p_ok = map(bool, agreed.tolist())
+
     if world_size > 2 and not full_nvlink:
         logger.warning(
             f"{cls_name} is disabled because it's not supported on"
@@ -617,30 +618,13 @@ def can_use_custom_all_reduce_with_nvlink(
         )
         return
 
-    # test P2P capability, this checks software/cudaruntime support
-    # this is expensive to compute at the first time
-    # then we cache the result
-    # On AMD GPU, p2p is always enabled between XGMI connected GPUs
-    if not _is_hip:
-        # With single-GPU visibility per process (e.g.
-        # SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS), every rank only sees cuda:0
-        # so local_device_ids are all 0; keep the legacy rank-based call so the
-        # default monkey_patch_p2p_access_check() still allows custom AR.
-        p2p_device_ids = (
-            None
-            if (
-                sglang_envs.SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS.get()
-                or torch.cuda.device_count() == 1
-            )
-            else local_device_ids
+    if not p2p_ok:
+        logger.warning(
+            f"{cls_name} is disabled because your platform lacks "
+            "GPU P2P capability or P2P test failed. To silence this "
+            "warning, specify disable_custom_all_reduce=True explicitly."
         )
-        if not can_p2p(rank, world_size, device_ids=p2p_device_ids):
-            logger.warning(
-                f"{cls_name} is disabled because your platform lacks "
-                "GPU P2P capability or P2P test failed. To silence this "
-                "warning, specify disable_custom_all_reduce=True explicitly."
-            )
-            return
+        return
 
     return full_nvlink
 
