@@ -57,12 +57,12 @@ class XpuGDNKernel(TritonGDNKernel):
     supports_request_scratch = False
 
     supports_packed_decode = False
-    supports_strided_target_verify_qkv = False
+    supports_strided_target_verify_qkv = True
     defers_prefill_gates = True
 
     @staticmethod
     def _tokens(x: torch.Tensor) -> torch.Tensor:
-        return x.reshape(-1, x.shape[-2], x.shape[-1]).contiguous()
+        return x.reshape(-1, x.shape[-2], x.shape[-1])
 
     def decode(
         self,

@@ -429,10 +429,136 @@ class TestIntelXpuGDNDispatch(CustomTestCase):
         self.assertEqual(seeds.tolist(), [4, 0, 0])
         self.assertEqual(indices.tolist(), [4, -1, -1, -1])
 
+    def test_strided_projection_views_stay_zero_copy_through_tokens(self):
+        from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
+            qwen3_5_gdn_prefill_projection_views,
+        )
+
+        num_tokens, num_k_heads, num_v_heads = 12, 4, 8
+        head_k_dim, head_v_dim = 4, 4
+        qkv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
+        qkvz_dim = qkv_dim + num_v_heads * head_v_dim
+        projected_qkvz = torch.arange(
+            num_tokens * qkvz_dim, dtype=torch.float32
+        ).reshape(num_tokens, qkvz_dim)
+        projected_ba = torch.arange(
+            num_tokens * 2 * num_v_heads, dtype=torch.float32
+        ).reshape(num_tokens, 2 * num_v_heads)
+
+        mixed_qkv, z, b, a = qwen3_5_gdn_prefill_projection_views(
+            projected_qkvz,
+            projected_ba,
+            num_k_heads,
+            num_v_heads,
+            head_k_dim,
+            head_v_dim,
+        )
+        self.assertEqual(mixed_qkv.stride(0), qkvz_dim)
+        self.assertEqual(z.stride(-1), 1)
+        self.assertEqual(
+            z.untyped_storage().data_ptr(), projected_qkvz.untyped_storage().data_ptr()
+        )
+        q_dim = num_k_heads * head_k_dim
+        query_tokens = XpuGDNKernel._tokens(
+            mixed_qkv[:, :q_dim].view(1, num_tokens, num_k_heads, head_k_dim)
+        )
+        self.assertEqual(query_tokens.stride(0), qkvz_dim)
+        self.assertEqual(
+            query_tokens.untyped_storage().data_ptr(),
+            projected_qkvz.untyped_storage().data_ptr(),
+        )
+
+    def test_forward_decode_keeps_projection_views_between_sequential_kernels(self):
+        backend = SimpleNamespace()
+        with patch.object(gdn_backend, "is_xpu", return_value=True):
+            backend.kernel_dispatcher = GDNKernelDispatcher(
+                LinearAttnKernelBackend.INTEL_XPU,
+                LinearAttnKernelBackend.TRITON,
+                LinearAttnKernelBackend.TRITON,
+            )
+        batch_size, num_k_heads, num_v_heads = 13, 2, 4
+        head_k_dim, head_v_dim = 4, 8
+        conv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim
+        qkvz_dim = conv_dim + num_v_heads * head_v_dim
+        projected_qkvz = torch.zeros(batch_size, qkvz_dim)
+        mixed_qkv = projected_qkvz[:, :conv_dim]
+        projected_ba = torch.zeros(batch_size, 2 * num_v_heads)
+        b = projected_ba[:, :num_v_heads]
+        a = projected_ba[:, num_v_heads:]
+        conv_states = torch.zeros(20, conv_dim, 3)
+        ssm_states = torch.zeros(20, num_v_heads, head_v_dim, head_k_dim)
+        indices = torch.arange(batch_size, dtype=torch.int32)
+        backend.state_layer_cache = Mock(
+            return_value=SimpleNamespace(
+                conv=(conv_states,),
+                temporal=ssm_states,
+                replayssm_d=None,
+                replayssm_k=None,
+                replayssm_g=None,
+            )
+        )
+        track_state_decode = Mock()
+        backend._track_mamba_state_decode = track_state_decode
+        backend.track_mamba_state_decode = track_state_decode
+        backend.forward_metadata = SimpleNamespace(
+            query_start_loc=torch.arange(batch_size + 1, dtype=torch.int32),
+            mamba_cache_indices=indices,
+            replayssm_write_pos=None,
+            replayssm_force_flush=None,
+        )
+        layer = SimpleNamespace(
+            layer_id=0,
+            num_q_heads=num_k_heads,
+            num_k_heads=num_k_heads,
+            num_v_heads=num_v_heads,
+            head_q_dim=head_k_dim,
+            head_k_dim=head_k_dim,
+            head_v_dim=head_v_dim,
+            q_dim=num_k_heads * head_k_dim,
+            k_dim=num_k_heads * head_k_dim,
+            v_dim=num_v_heads * head_v_dim,
+            conv_weights=torch.zeros(conv_dim, 4),
+            bias=None,
+            activation="silu",
+            A_log=torch.zeros(num_v_heads),
+            dt_bias=torch.zeros(num_v_heads),
+        )
+
+        with (
+            patch.object(
+                gdn_backend,
+                "causal_conv1d_update",
+                side_effect=lambda x, *args, **kwargs: x,
+            ) as conv,
+            patch.object(gdn_xpu, "gated_delta_rule") as recurrent,
+        ):
+            out = GDNAttnBackend.forward_decode(
+                backend,
+                layer,
+                SimpleNamespace(batch_size=batch_size),
+                mixed_qkv,
+                a,
+                b,
+            )
+
+        conv.assert_called_once()
+        self.assertIs(conv.call_args.args[0], mixed_qkv)
+        self.assertFalse(conv.call_args.args[0].is_contiguous())
+        recurrent.assert_called_once()
+        recurrent_args = recurrent.call_args.args
+        self.assertEqual(recurrent_args[1].stride(0), qkvz_dim)
+        self.assertEqual(
+            recurrent_args[1].untyped_storage().data_ptr(),
+            projected_qkvz.untyped_storage().data_ptr(),
+        )
+        self.assertEqual(recurrent_args[4].untyped_storage().data_ptr(), b.data_ptr())
+        self.assertEqual(out.shape, (1, batch_size, num_v_heads, head_v_dim))
+        track_state_decode.assert_called_once()
+
     def test_sycl_prefill_defers_gates_and_fallback_computes_them(self):
         kernel = XpuGDNKernel()
         self.assertTrue(kernel.defers_prefill_gates)
-        self.assertFalse(kernel.supports_strided_target_verify_qkv)
+        self.assertTrue(kernel.supports_strided_target_verify_qkv)
         q = k = v = torch.zeros(1, 100, 1, 2)
         indices = torch.tensor([0], dtype=torch.int32)
         starts = torch.tensor([0, 100], dtype=torch.int32)
@@ -629,10 +755,31 @@ class TestQwen35PrefillViewIntegration(CustomTestCase):
                 False,
             ),
             (
-                "target_verify",
+                "target_verify_intel_xpu",
                 "intel_xpu",
                 "intel_xpu",
                 ForwardMode.TARGET_VERIFY,
+                True,
+            ),
+            (
+                "target_verify_triton",
+                "triton",
+                "intel_xpu",
+                ForwardMode.TARGET_VERIFY,
+                False,
+            ),
+            (
+                "decode_intel_xpu",
+                "intel_xpu",
+                "triton",
+                ForwardMode.DECODE,
+                True,
+            ),
+            (
+                "decode_triton",
+                "triton",
+                "intel_xpu",
+                ForwardMode.DECODE,
                 False,
             ),
         )
