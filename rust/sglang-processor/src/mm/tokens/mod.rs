@@ -35,15 +35,10 @@ pub enum FallbackReason {
 ///
 /// Priority order:
 /// 1. [`Self::Exact`] when model rules, image dimensions, and effective config are known.
-/// 2. [`Self::Bounded`] when deterministic lower/upper bounds are known.
-/// 3. [`Self::Heuristic`] as a last resort with an explicit [`FallbackReason`].
+/// 2. [`Self::Heuristic`] as a last resort with an explicit [`FallbackReason`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenComputation {
     Exact(usize),
-    Bounded {
-        lower: usize,
-        upper: usize,
-    },
     Heuristic {
         estimated: usize,
         reason: FallbackReason,
@@ -54,7 +49,6 @@ impl TokenComputation {
     pub const fn estimated(self) -> usize {
         match self {
             Self::Exact(n) | Self::Heuristic { estimated: n, .. } => n,
-            Self::Bounded { upper, .. } => upper,
         }
     }
 
@@ -65,7 +59,7 @@ impl TokenComputation {
     pub const fn fallback_reason(self) -> Option<FallbackReason> {
         match self {
             Self::Heuristic { reason, .. } => Some(reason),
-            Self::Exact(_) | Self::Bounded { .. } => None,
+            Self::Exact(_) => None,
         }
     }
 }

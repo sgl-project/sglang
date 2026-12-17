@@ -31,9 +31,7 @@ pub(super) async fn select_workers(
             "input and output token counts overflow".into(),
         ));
     }
-    let expected_peak_tokens = request
-        .expected_peak_sequence_tokens
-        .map(|peak| peak.estimated);
+    let expected_peak_tokens = request.expected_peak_sequence_tokens;
 
     let ttft_ms = if resolver.ttft_slo != SloPreference::Disabled {
         parse_optional_positive_u64_header(headers, &X_SGL_TTFT_SLO_MS, "TTFT SLO")?
@@ -46,9 +44,9 @@ pub(super) async fn select_workers(
         None
     };
     let buckets = resolver
-        .resolve_token_count(
-            request.sequence_token_bounds(),
-            request.expected_peak_sequence_tokens,
+        .resolve(
+            input_tokens,
+            expected_peak_tokens,
             ttft_ms,
             tokens_per_second,
         )
@@ -61,10 +59,19 @@ pub(super) async fn select_workers(
         ));
     }
     let prefix = crate::policies_reorg::cache_aware::PrefixMemo::default();
+    // Bucket Selection above uses `sequence_token_count` (excluding unconfirmed
+    // heuristic visual estimates), while cache-aware match ratio and load-based
+    // prefill prediction should see the full single-prompt work (`input_token_count`)
+    // for non-fan-out requests so Legacy and Reorg agree.
+    let routing_input_tokens = if request.fans_out {
+        input_tokens
+    } else {
+        request.input_token_count as u64
+    };
     let bucket_request = BucketRequest {
         prefix: Some(&prefix),
         model: &request.model,
-        input_tokens,
+        input_tokens: routing_input_tokens,
         total_input_tokens: request.input_token_count as u64,
         expected_peak_tokens,
         prefix_query_tokens: request.prefix_query_tokens(),

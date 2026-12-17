@@ -26,13 +26,18 @@ use std::sync::Arc;
 use crate::discovery::{ModelId, WorkerId};
 use crate::policies_reorg::{Pick, PickError, PickRequest, Policy, Stage};
 use crate::state::kv_events::CacheNamespace;
-use crate::token_count::{BucketMatch, TokenCount};
 use crate::workers::{paired_prefills, Worker, WorkerRegistry};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokenLimits {
     pub min: Option<u64>,
     pub max: Option<u64>,
+}
+
+impl TokenLimits {
+    fn fits(&self, tokens: u64) -> bool {
+        self.min.is_none_or(|min| tokens >= min) && self.max.is_none_or(|max| tokens <= max)
+    }
 }
 
 #[derive(Debug)]
@@ -132,8 +137,6 @@ pub struct BucketRequest<'a> {
     pub input_tokens: u64,
     pub total_input_tokens: u64,
     pub expected_peak_tokens: Option<u64>,
-    /// Token span actually hashed by prefix lookup when `input_tokens` also
-    /// includes unhashed heuristic visual tokens.
     pub prefix_query_tokens: Option<u64>,
     pub prefix: Option<&'a crate::policies_reorg::cache_aware::PrefixMemo>,
     pub token_ids: Option<&'a [u32]>,
@@ -333,16 +336,11 @@ impl Bucket {
             .map_err(|error| (stage, error))
     }
 
-    fn match_tokens(
-        &self,
-        input_tokens: TokenCount,
-        expected_peak_tokens: Option<TokenCount>,
-    ) -> BucketMatch {
-        let input_match = input_tokens.match_range(self.limits.min, self.limits.max);
-        let context_match = expected_peak_tokens
-            .unwrap_or(input_tokens)
-            .match_range(None, self.max_context_tokens);
-        TokenCount::combine_match(input_match, context_match)
+    fn fits(&self, input_tokens: u64, expected_peak_tokens: Option<u64>) -> bool {
+        self.limits.fits(input_tokens)
+            && self
+                .max_context_tokens
+                .is_none_or(|max| expected_peak_tokens.unwrap_or(input_tokens) <= max)
     }
 
     fn input_capacity(&self) -> u64 {
@@ -407,50 +405,7 @@ impl BucketResolver {
         ttft_ms: Option<u64>,
         tokens_per_second: Option<f64>,
     ) -> Result<Vec<&Bucket>, PickError> {
-        self.resolve_token_count(
-            TokenCount::exact(input_tokens),
-            expected_peak_tokens.map(TokenCount::exact),
-            ttft_ms,
-            tokens_per_second,
-        )
-    }
-
-    fn slo_penalty(
-        &self,
-        bucket: &Bucket,
-        ttft_ms: Option<u64>,
-        tokens_per_second: Option<f64>,
-    ) -> u8 {
-        let ttft_matches = ttft_ms.map(|target| {
-            bucket
-                .ttft_ms
-                .is_some_and(|estimate| estimate > 0 && estimate <= target)
-        });
-        let tps_matches = tokens_per_second.map(|target| {
-            bucket.tokens_per_second.is_some_and(|estimate| {
-                estimate.is_finite() && estimate > 0.0 && estimate >= target
-            })
-        });
-        self.ttft_slo.penalty(ttft_matches) + self.tps_slo.penalty(tps_matches)
-    }
-
-    /// Return all compatible buckets for a [`TokenCount`] that may carry
-    /// uncertainty (`Preferred` buckets first, then `Possible` buckets as
-    /// fallback if `Preferred` buckets have no available workers).
-    ///
-    /// Within `Preferred`, buckets keep the standard ordering (SLO penalty,
-    /// smallest fitting `input_capacity`, rank, id). Within `Possible`, buckets
-    /// keep SLO penalty first and prefer largest `input_capacity` first.
-    pub fn resolve_token_count(
-        &self,
-        input_tokens: TokenCount,
-        expected_peak_tokens: Option<TokenCount>,
-        ttft_ms: Option<u64>,
-        tokens_per_second: Option<f64>,
-    ) -> Result<Vec<&Bucket>, PickError> {
-        if expected_peak_tokens.is_some_and(|peak| {
-            peak.estimated < input_tokens.estimated || peak.lower_bound < input_tokens.lower_bound
-        }) {
+        if expected_peak_tokens.is_some_and(|tokens| tokens < input_tokens) {
             return Err(PickError::InvalidSignal(
                 "expected peak tokens are below input length".into(),
             ));
@@ -467,30 +422,26 @@ impl BucketResolver {
                 "requested tokens per second must be finite and positive".into(),
             ));
         }
-        let mut preferred = Vec::new();
-        let mut possible = Vec::new();
-        for bucket in &self.buckets {
-            match bucket.match_tokens(input_tokens, expected_peak_tokens) {
-                BucketMatch::Preferred => preferred.push(bucket),
-                BucketMatch::Possible => possible.push(bucket),
-                BucketMatch::Incompatible => {}
-            }
-        }
-        preferred.sort_by_key(|bucket| {
-            let penalty = self.slo_penalty(bucket, ttft_ms, tokens_per_second);
+        let mut buckets: Vec<_> = self
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.fits(input_tokens, expected_peak_tokens))
+            .collect();
+        buckets.sort_by_key(|bucket| {
+            let ttft_matches = ttft_ms.map(|target| {
+                bucket
+                    .ttft_ms
+                    .is_some_and(|estimate| estimate > 0 && estimate <= target)
+            });
+            let tps_matches = tokens_per_second.map(|target| {
+                bucket.tokens_per_second.is_some_and(|estimate| {
+                    estimate.is_finite() && estimate > 0.0 && estimate >= target
+                })
+            });
+            let penalty = self.ttft_slo.penalty(ttft_matches) + self.tps_slo.penalty(tps_matches);
             (penalty, bucket.input_capacity(), bucket.rank, &bucket.id)
         });
-        possible.sort_by_key(|bucket| {
-            let penalty = self.slo_penalty(bucket, ttft_ms, tokens_per_second);
-            (
-                penalty,
-                std::cmp::Reverse(bucket.input_capacity()),
-                bucket.rank,
-                &bucket.id,
-            )
-        });
-        preferred.extend(possible);
-        Ok(preferred)
+        Ok(buckets)
     }
 }
 
@@ -547,84 +498,5 @@ mod tests {
         assert!(BucketResolver::new(vec![load_only_bucket("a"), bounded])
             .unwrap()
             .needs_request_tokens());
-    }
-
-    #[test]
-    fn heuristic_estimate_steers_to_larger_bucket_without_hard_rejecting() {
-        let bucket = |id: &str, max_ctx: u64| {
-            let mut b = load_only_bucket(id);
-            b.max_context_tokens = Some(max_ctx);
-            b
-        };
-
-        let est_input = TokenCount::heuristic(3207, 24);
-        let est_peak = Some(est_input.saturating_add_exact(16));
-
-        // Single 2048 bucket: heuristic overestimate (3223) falls back to
-        // `Possible` instead of rejecting.
-        let single = BucketResolver::new(vec![bucket("medium", 2048)]).unwrap();
-        let chosen = single
-            .resolve_token_count(est_input, est_peak, None, None)
-            .unwrap();
-        assert_eq!(
-            chosen.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
-            vec!["medium"]
-        );
-
-        // 2048 + 8192 buckets: `Preferred` 8192 comes first, followed by
-        // `Possible` 2048 so an empty/unhealthy 8192 bucket falls through to
-        // healthy 2048 instead of returning 503.
-        let two = BucketResolver::new(vec![bucket("medium", 2048), bucket("large", 8192)]).unwrap();
-        let chosen = two
-            .resolve_token_count(est_input, est_peak, None, None)
-            .unwrap();
-        assert_eq!(
-            chosen.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
-            vec!["large", "medium"]
-        );
-
-        // 1024 + 2048 buckets: heuristic exceeds both, `Possible` prefers 2048 before 1024.
-        let capped =
-            BucketResolver::new(vec![bucket("small", 1024), bucket("medium", 2048)]).unwrap();
-        let chosen = capped
-            .resolve_token_count(est_input, est_peak, None, None)
-            .unwrap();
-        assert_eq!(
-            chosen.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
-            vec!["medium", "small"]
-        );
-
-        // Genuinely oversized verified text (`lower_bound = 2984`, peak = 3000 > 2048)
-        // is still `Incompatible`.
-        let oversized = TokenCount::heuristic(3207, 2984);
-        let rejected = capped
-            .resolve_token_count(
-                oversized,
-                Some(oversized.saturating_add_exact(16)),
-                None,
-                None,
-            )
-            .unwrap();
-        assert!(rejected.is_empty());
-
-        // Single bucket with `limits.min = 1024, max_context_tokens = 2048`:
-        // heuristic (4104) exceeds max and text-only (8) is below min, yet the
-        // true image request (e.g. 1450 tokens) fits -> `Possible` retains it.
-        let mut ranged = bucket("ranged", 2048);
-        ranged.limits.min = Some(1024);
-        let ranged_resolver = BucketResolver::new(vec![ranged]).unwrap();
-        let ranged_input = TokenCount::heuristic(4104, 8);
-        let chosen = ranged_resolver
-            .resolve_token_count(
-                ranged_input,
-                Some(ranged_input.saturating_add_exact(16)),
-                None,
-                None,
-            )
-            .unwrap();
-        assert_eq!(
-            chosen.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
-            vec!["ranged"]
-        );
     }
 }

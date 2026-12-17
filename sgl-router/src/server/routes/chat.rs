@@ -195,7 +195,7 @@ pub(super) async fn serve_http(
 ) -> Result<Response<Body>, ApiError> {
     let start = Instant::now();
     let (mut request, routing) = prepare(&ctx, endpoint, &headers, body).await?;
-    request.prefetch_media(&ctx).await?;
+    request.prepare_media(&ctx).await?;
     routing.dispatch(&ctx, request, headers, start).await
 }
 
@@ -640,7 +640,6 @@ fn pick_prefill_worker(
         session_id: routing.session_id,
         request_input_tokens: request.input_token_count as u64,
         request_sequence_tokens: request.sequence_token_count as u64,
-        sequence_tokens: request.sequence_token_bounds(),
         prefix_query_tokens: request.prefix_query_tokens(),
         request_tokens: request.tokens.as_ref().map(|tokens| tokens.ids.as_slice()),
         cache_namespace: &request.cache_namespace,
@@ -685,9 +684,10 @@ fn pick_decode_worker(
         prefill_url: &prefill.url,
         decode_workers: &candidates,
         request_input_tokens: request.input_token_count as u64,
+        request_sequence_tokens: request.sequence_token_count as u64,
         requested_max_output_tokens: request.output_tokens,
-        sequence_tokens: request.sequence_token_bounds(),
-        expected_peak_tokens: request.expected_peak_sequence_tokens,
+        expected_peak_sequence_tokens: request.expected_peak_sequence_tokens,
+        ttft_slo_ms: routing.ttft_slo_ms,
         tps_slo: routing.tps_slo,
         load_snapshot: routing.load_snapshot.as_ref(),
     })

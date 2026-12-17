@@ -42,7 +42,6 @@ use crate::policies::{
 use crate::server::metrics::{CacheAwareDecision, MetricsRegistry, PolicySelectionFailureReason};
 use crate::state::kv_events::CacheNamespace;
 use crate::state::load_monitor::engine_reported_load::EngineReportedLoadSnapshot;
-use crate::token_count::TokenCount;
 use crate::workers::Worker;
 
 /// Everything one prefill selection reads. Collaborators first, then the
@@ -61,11 +60,8 @@ pub(crate) struct PrefillSelectionInputs<'a> {
     /// The longest single prompt, which bucket limits bound; below
     /// `request_input_tokens` only for a batch.
     pub request_sequence_tokens: u64,
-    /// Sequence token length with explicit `[lower_bound, upper_bound]`
-    /// uncertainty bounds for bucket selection.
-    pub sequence_tokens: TokenCount,
-    /// Token span actually hashed by prefix lookup when `request_sequence_tokens`
-    /// also includes unhashed heuristic visual tokens.
+    /// Token span actually hashed by prefix lookup when `request_input_tokens`
+    /// also includes unhashed media tokens.
     pub prefix_query_tokens: Option<u64>,
     pub request_tokens: Option<&'a [u32]>,
     pub cache_namespace: &'a CacheNamespace,
@@ -280,29 +276,16 @@ impl<'a> Selector<'a> {
             let prefill_domains = || match (&idle_spill, uncached_tokens) {
                 (Some(domains), _) => domains.clone(),
                 (None, Some(extend)) => {
-                    let reusable = inputs.request_sequence_tokens.saturating_sub(extend);
-                    let extend_bounds = TokenCount {
-                        estimated: extend,
-                        lower_bound: inputs.sequence_tokens.lower_bound.saturating_sub(reusable),
-                        upper_bound: inputs
-                            .sequence_tokens
-                            .upper_bound
-                            .map(|ub| ub.saturating_sub(reusable)),
-                    };
-                    let domains = inputs.bucket_selector.prefill_domains_for_tokens(
+                    let domains = inputs.bucket_selector.prefill_domains_for_extend(
                         inputs.workers,
-                        inputs.sequence_tokens,
-                        Some(extend_bounds),
-                        inputs.ttft_slo_ms,
+                        bucket_request,
+                        extend,
                     );
                     if domains.is_empty() {
                         // No bucket admits E: fall back to input-length matching.
-                        inputs.bucket_selector.prefill_domains_for_tokens(
-                            inputs.workers,
-                            inputs.sequence_tokens,
-                            Some(inputs.sequence_tokens),
-                            inputs.ttft_slo_ms,
-                        )
+                        inputs
+                            .bucket_selector
+                            .prefill_domains(inputs.workers, bucket_request)
                     } else {
                         domains
                     }
@@ -311,28 +294,16 @@ impl<'a> Selector<'a> {
                 (None, None) if cold => {
                     let mut admitted: Vec<Arc<Worker>> = inputs
                         .bucket_selector
-                        .prefill_domains_for_tokens(
-                            inputs.workers,
-                            inputs.sequence_tokens,
-                            None,
-                            inputs.ttft_slo_ms,
-                        )
+                        .prefill_domains_for_any_extend(inputs.workers, bucket_request)
                         .into_iter()
                         .flat_map(|domain| domain.workers)
                         .collect();
                     admitted.dedup_by(|a, b| a.id == b.id);
-                    if admitted.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![CandidateDomain::global_prefill(&admitted)]
-                    }
+                    vec![CandidateDomain::global_prefill(&admitted)]
                 }
-                (None, None) => inputs.bucket_selector.prefill_domains_for_tokens(
-                    inputs.workers,
-                    inputs.sequence_tokens,
-                    Some(inputs.sequence_tokens),
-                    inputs.ttft_slo_ms,
-                ),
+                (None, None) => inputs
+                    .bucket_selector
+                    .prefill_domains(inputs.workers, bucket_request),
             };
             if inputs.policy_kind == PolicyKind::CacheAware {
                 // Cache miss or failure retries ordered domains with ordinary P2.
@@ -789,10 +760,13 @@ pub(crate) struct DecodeSelectionInputs<'a> {
     pub prefill_url: &'a str,
     pub decode_workers: &'a [Arc<Worker>],
     pub request_input_tokens: u64,
+    /// The longest single prompt, which bucket limits bound; below
+    /// `request_input_tokens` only for a batch.
+    pub request_sequence_tokens: u64,
     pub requested_max_output_tokens: Option<u64>,
-    /// Sequence and peak token counts with explicit uncertainty bounds.
-    pub sequence_tokens: TokenCount,
-    pub expected_peak_tokens: Option<TokenCount>,
+    /// Largest per-item input + output bound; unknown if any output budget is unset.
+    pub expected_peak_sequence_tokens: Option<u64>,
+    pub ttft_slo_ms: Option<u64>,
     pub tps_slo: Option<f64>,
     /// Required: every rung resolves its proposal against the snapshot, so
     /// without one the ladder reports no peer at all rather than picking one
@@ -817,11 +791,14 @@ pub(crate) fn select_decode_peer(inputs: &DecodeSelectionInputs<'_>) -> Option<A
         inputs.request_input_tokens,
         inputs.requested_max_output_tokens,
     );
-    let decode_domains = inputs.bucket_selector.decode_domains_for_tokens(
+    let decode_domains = inputs.bucket_selector.decode_domains(
         inputs.decode_workers,
-        inputs.sequence_tokens,
-        inputs.expected_peak_tokens,
-        inputs.tps_slo,
+        BucketRequest {
+            input_tokens: inputs.request_sequence_tokens,
+            expected_peak_sequence_tokens: inputs.expected_peak_sequence_tokens,
+            ttft_slo_ms: inputs.ttft_slo_ms,
+            tps_slo: inputs.tps_slo,
+        },
     );
     let decode_policy = build_decode_policy(inputs.decode_policy_kind);
     let decode_ctx = DecodeSelectionContext::new()
@@ -892,7 +869,6 @@ mod tests {
         EngineReportedLoadSnapshot, EngineReportedLoadTable, EngineReportedSchedulingLoad,
         LoadStat, NativeCacheRankLoad,
     };
-    use crate::token_count::TokenCount;
     use crate::workers::Worker;
     use std::sync::Arc;
     use std::time::Instant;
@@ -1017,7 +993,6 @@ mod tests {
             session_id: None,
             request_input_tokens,
             request_sequence_tokens: request_input_tokens,
-            sequence_tokens: TokenCount::exact(request_input_tokens),
             prefix_query_tokens: None,
             request_tokens: None,
             cache_namespace: crate::state::kv_events::CacheNamespace::NONE,
@@ -1049,9 +1024,10 @@ mod tests {
             prefill_url: "http://prefill:30000",
             decode_workers,
             request_input_tokens,
+            request_sequence_tokens: request_input_tokens,
             requested_max_output_tokens: None,
-            sequence_tokens: TokenCount::exact(request_input_tokens),
-            expected_peak_tokens: None,
+            expected_peak_sequence_tokens: None,
+            ttft_slo_ms: None,
             tps_slo: None,
             load_snapshot,
         }
