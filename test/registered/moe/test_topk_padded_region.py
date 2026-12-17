@@ -18,15 +18,18 @@ from sglang.kernels.ops.moe.fill_padded_rows import (
 from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.eplb.expert_distribution import _SelectExpertsSinglePassGatherer
+from sglang.srt.eplb.expert_location_dispatch import ExpertLocationDispatchInfo
 from sglang.srt.layers.moe import route_quant_handoff
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_moe
 from sglang.srt.layers.moe.topk import (
     TopKConfig,
+    TopKOutputFormat,
     _mask_topk_ids_padded_region,
     _post_process_topk_ids,
     _zero_topk_weights_padded_region,
     select_experts,
 )
+from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.model_executor.forward_context import (
     ForwardContext,
     forward_context,
@@ -551,19 +554,103 @@ class TestDpPadRows(CustomTestCase):
 
     @unittest.skipIf(_IS_HIP, "DP padding suppression requires CUDA routing")
     def test_glm_router_masks_in_its_launch(self):
-        # GLM-5.3-Flash's router (288 experts, top-8 plus one fused shared slot,
-        # sigmoid) takes the warp router with or without DP counts: real rows
-        # match the call without counts bit for bit, and no mask runs outside
-        # the router launch.
-        self._publish_dummy_config()
-        num_experts = 288
         counts = torch.tensor([1, 0, 3, 2], device=self.DEVICE, dtype=torch.int64)
-        num_rows = 3 * counts.numel()
+        self._check_fused_slot_mask(288, 8, 12, counts)
+
+    @unittest.skipIf(
+        _IS_HIP, "Compact verify padding suppression requires CUDA routing"
+    )
+    def test_minicpm5_ragged_verify_masks_shared_and_routed_experts(self):
+        counts = torch.tensor([15], device=self.DEVICE, dtype=torch.int32)
+        self._check_fused_slot_mask(160, 16, 16, counts)
+
+    @unittest.skipIf(
+        _IS_HIP, "Compact verify padding suppression requires CUDA routing"
+    )
+    def test_glm_ragged_verify_masks_shared_and_routed_experts(self):
+        counts = torch.tensor([11], device=self.DEVICE, dtype=torch.int32)
+        self._check_fused_slot_mask(288, 8, 16, counts)
+
+    @unittest.skipIf(
+        _IS_HIP, "Compact verify padding suppression requires CUDA routing"
+    )
+    def test_ragged_shard_masks_after_eplb_and_shared_append(self):
+        self._publish_dummy_config()
+        rows, experts = 12, 256
+        logits = torch.randn(rows, experts, device=self.DEVICE)
+        hidden = torch.randn(rows, 16, device=self.DEVICE)
+        config = TopKConfig(
+            top_k=9,
+            use_grouped_topk=True,
+            num_expert_group=8,
+            topk_group=4,
+            shared_experts=SharedExpertsConfig(num_fused_shared_experts=1),
+            correction_bias=torch.randn(experts, device=self.DEVICE),
+            scoring_func="sigmoid",
+            routed_scaling_factor=2.5,
+            output_format=TopKOutputFormat.STANDARD,
+            runner_backend=MoeRunnerBackend.DEEP_GEMM,
+            allow_routed_experts_capture=False,
+        )
+        mapping = torch.arange(experts, device=self.DEVICE).flip(0)
+        info = ExpertLocationDispatchInfo(
+            ep_dispatch_algorithm="static",
+            partial_logical_to_rank_dispatch_physical_map=mapping,
+            partial_logical_to_all_physical_map=mapping[:, None],
+            partial_logical_to_all_physical_map_num_valid=torch.ones_like(mapping),
+            num_physical_experts=experts,
+        )
+        counts = torch.tensor([9], device=self.DEVICE, dtype=torch.int32)
+
+        def route():
+            return select_experts(
+                hidden, logits, config, layer_id=0, expert_location_dispatch_info=info
+            )
+
+        with (
+            patch.object(
+                topk_mod, "has_per_rank_fused_shared_slots", return_value=True
+            ),
+            get_parallel().override(
+                tp_size=8,
+                tp_rank=3,
+                attn_tp_size=8,
+                attn_tp_rank=3,
+                moe_ep_size=8,
+                moe_ep_rank=3,
+            ),
+        ):
+            ref = route()
+            with forward_context(
+                ForwardContext(
+                    attn_backend=None,
+                    moe_dp_real_rows=lambda: counts,
+                    ragged_moe_num_tokens=rows,
+                )
+            ):
+                for live in (9, 0, rows):
+                    counts.fill_(live)
+                    out = route()
+                    self.assertTrue(
+                        torch.equal(out.topk_ids[:live], ref.topk_ids[:live])
+                    )
+                    self.assertTrue(
+                        torch.equal(out.topk_weights[:live], ref.topk_weights[:live])
+                    )
+                    self.assertTrue(torch.all(out.topk_ids[:live, -1] == 3 * 33 + 32))
+                    self.assertTrue(torch.all(out.topk_ids[live:] == -1))
+
+    def _check_fused_slot_mask(self, num_experts, top_k, num_rows, counts):
+        # Real rows match the unmasked call bit for bit. The router masks
+        # all columns, including the shared expert, without a separate launch.
+        self._publish_dummy_config()
         live = _dp_live_rows(num_rows, counts)
         x = torch.randn(num_rows, 256, device=self.DEVICE, dtype=torch.bfloat16)
         logits = torch.randn(num_rows, num_experts, device=self.DEVICE)
         config = TopKConfig(
-            top_k=8 + 1,
+            top_k=top_k + 1,
+            runner_backend=MoeRunnerBackend.TRITON,
+            output_format=TopKOutputFormat.STANDARD,
             use_grouped_topk=True,
             num_expert_group=1,
             topk_group=1,
@@ -578,7 +665,11 @@ class TestDpPadRows(CustomTestCase):
         extra_mask = AssertionError("DP mask launched outside the router")
         with (
             forward_context(
-                ForwardContext(attn_backend=None, moe_dp_real_rows=lambda: counts)
+                ForwardContext(
+                    attn_backend=None,
+                    moe_dp_real_rows=lambda: counts,
+                    ragged_moe_num_tokens=num_rows if counts.numel() == 1 else None,
+                )
             ),
             patch.object(
                 topk_mod, "_mask_topk_ids_dp_pad_rows", side_effect=extra_mask
