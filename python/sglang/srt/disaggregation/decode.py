@@ -942,7 +942,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             retracted_windows = {}
         # The decode reservation of every active request, or room for one running
         # request to finish while the others are in transfer and cannot retract.
-        budget.hold_at_least(reserved_tokens, active_windows)
+        budget.commit(KVDemand(reserved_tokens, active_windows))
         budget.hold_at_least(
             self._need_space_for_single_req(retractable_tokens), single_windows
         )
@@ -950,6 +950,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             KVDemand(self.num_reserved_decode_tokens * prebuilt_n, prebuilt_windows)
         )
         budget.commit(KVDemand(retracted_full + restore_tokens, retracted_windows))
+        # Apply the zero floor after combining all pending terms. A negative
+        # reserve must never reduce the candidate's own demand.
+        budget.hold_at_least(0, {})
         return budget
 
     def _init_kv_manager(self) -> CommonKVManager:

@@ -289,8 +289,12 @@ class TestAdmissionBudgetHoldsTheScalarReservations(CustomTestCase):
         The full offset depends only on pending work. Window growth also
         depends on held and evictable rows, so compare at the same pool state."""
         verdicts = set()
-        for seed in range(80):
+        for seed in range(100):
             q, reqs = self._state(random.Random(seed))
+            if seed >= 80:
+                # A negative reserve on a prebuilt batch used to discount the
+                # new request, admitting a take that could fail allocation.
+                q.num_reserved_decode_tokens = -1
             allocator = q.token_to_kv_pool_allocator
             page = allocator.page_size
             names = allocator.window_pool_names()
@@ -317,9 +321,12 @@ class TestAdmissionBudgetHoldsTheScalarReservations(CustomTestCase):
                         restore=restore,
                     )
                     at = f"seed {seed} extra {extra}"
-                    self.assertEqual(budget.total_offset, -full, at)
+                    # The scalar fit check clamps the final pending amounts.
+                    self.assertEqual(budget.total_offset, max(0, -full), at)
                     self.assertEqual(
-                        budget.window_offsets, {n: -b for n, b in windows.items()}, at
+                        budget.window_offsets,
+                        {n: max(0, -b) for n, b in windows.items()},
+                        at,
                     )
                     req = next(reqs)
                     verdicts.add(
