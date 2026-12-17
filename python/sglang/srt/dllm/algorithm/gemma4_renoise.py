@@ -540,7 +540,9 @@ class Gemma4Renoise(DllmAlgorithm):
         if layout is not None:
             ids = layout.replicate(ids)
             for state, row in zip(states, ids.unbind(), strict=True):
-                state["current"] = row
+                # Finished rows skipped sampling and have only zeros in ids.
+                if not state["finished"]:
+                    state["current"] = row
 
     def step(
         self,

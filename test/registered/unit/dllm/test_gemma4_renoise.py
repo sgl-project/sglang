@@ -241,6 +241,41 @@ class TestGemma4Renoise(unittest.TestCase):
                         )
             torch.testing.assert_close(sum(contributions), target)
 
+    def test_tp_sampling_preserves_finished_canvas(self):
+        alg = Gemma4Renoise(_config(block_size=2, fdfo=True))
+        alg.vocab_size = 4
+        batch = _batch(["finished", "active", "remote_finished"], 2)
+        committed = torch.tensor([3, 1])
+        for partitioned in (False, True):
+            with self.subTest(partitioned=partitioned):
+                states = alg.init_step_state(batch)
+                for done in (states[0], states[2]):
+                    done.update(
+                        finished=True, current=committed.clone(), argmax=committed
+                    )
+                rng = states[0]["generator"].get_state()
+                layout = _CanvasExchange(
+                    states, SimpleNamespace(world_size=2, rank_in_group=0)
+                )
+                n = len(layout.rows) if partitioned else len(states)
+                probs = torch.zeros(n, 2, 4)
+                probs[:, :, 2] = 1
+                # Rank 1 owns only the last, finished row and contributes zeros.
+                with patch(
+                    "sglang.srt.dllm.algorithm.gemma4_renoise.tensor_model_parallel_all_reduce",
+                    side_effect=lambda x: x,
+                ):
+                    alg._sample_canvas(
+                        states,
+                        torch.zeros(n, 2),
+                        probs,
+                        layout,
+                        partitioned=partitioned,
+                    )
+                alg._write_input_ids(batch, states)
+                torch.testing.assert_close(states[0]["generator"].get_state(), rng)
+                self.assertEqual(batch.input_ids.tolist(), [3, 1, 2, 2, 3, 1])
+
     def _initialize(self, algorithm, batch, vocab_size=4, hidden_size=3):
         weight = torch.arange(vocab_size * hidden_size, dtype=torch.float32).view(
             vocab_size, hidden_size
