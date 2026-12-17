@@ -117,6 +117,70 @@ def flatten_arrays_to_int64_tensor(
 BAR_FORMAT = "{desc}: {percentage:3.0f}% Completed | {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}]"
 
 
+_CONST_ARANGE_BUFFERS: dict[
+    tuple[int, torch.dtype, torch.device], list[torch.Tensor]
+] = {}
+
+
+def _resolve_const_arange_device(
+    device: torch.device | str | None,
+) -> torch.device:
+    if device is None:
+        resolved = torch.get_default_device()
+    elif isinstance(device, torch.device):
+        resolved = device
+    else:
+        resolved = torch.device(device)
+    if resolved.type in ("cpu", "meta") or resolved.index is not None:
+        return resolved
+    try:
+        index = torch.get_device_module(resolved).current_device()
+    except (AttributeError, RuntimeError, NotImplementedError):
+        return resolved
+    return torch.device(resolved.type, index)
+
+
+def _arange_view(buffer: torch.Tensor, length: int) -> torch.Tensor:
+    return buffer if buffer.numel() == length else buffer[:length]
+
+
+def cached_const_arange(
+    length: int,
+    *,
+    start: int = 0,
+    dtype: torch.dtype = torch.int64,
+    device: torch.device | str | None = None,
+) -> torch.Tensor:
+    """Reuse read-only constant aranges without unbounded cache growth.
+
+    Buffers grow by powers of two and older buffers stay alive because a graph
+    captured against one may still read it on replay. A buffer created during
+    stream capture is not cached: the captured arange only writes on replay, so
+    caching it would hand later callers an uninitialized tensor.
+    """
+    if length < 0:
+        raise ValueError(f"length must be non-negative, got {length}")
+    resolved_device = _resolve_const_arange_device(device)
+    if length == 0:
+        return torch.empty(0, dtype=dtype, device=resolved_device)
+    key = (start, dtype, resolved_device)
+    buffers = _CONST_ARANGE_BUFFERS.get(key)
+    if buffers is not None and buffers[-1].numel() >= length:
+        return _arange_view(buffers[-1], length)
+
+    # Local import: device.py imports symbols from this module.
+    from sglang.srt.utils.device import is_device_stream_capturing
+
+    if is_device_stream_capturing(resolved_device):
+        # The captured arange only writes on replay; keep it out of the cache
+        # and match the requested extent exactly.
+        return torch.arange(start, start + length, dtype=dtype, device=resolved_device)
+    size = 1 << max(length - 1, 0).bit_length()
+    buffer = torch.arange(start, start + size, dtype=dtype, device=resolved_device)
+    _CONST_ARANGE_BUFFERS.setdefault(key, []).append(buffer)
+    return _arange_view(buffer, length)
+
+
 def random_uuid() -> str:
     return str(uuid.uuid4().hex)
 
