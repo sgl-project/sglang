@@ -639,11 +639,11 @@ def create_daemon_transport_backend(
 ) -> WeightCacheTransportBackend:
     if name == VMM_FD_BACKEND:
         if is_npu():
-            raise RuntimeError(
-                "[weight_cache] The vmm_fd transport needs CUDA VMM and is not "
-                "available on NPU. Use --weight-cache-transport torch_ipc."
-            )
-        backend = VmmFdTransportBackend.for_export(device_id)
+            from .npu_vmm import NpuVmmTransportBackend
+
+            backend = NpuVmmTransportBackend.for_export(device_id)
+        else:
+            backend = VmmFdTransportBackend.for_export(device_id)
     elif name == TORCH_IPC_BACKEND:
         backend = TorchIpcTransportBackend()
     else:
@@ -692,5 +692,9 @@ def get_client_transport_backend(name: Optional[str]) -> WeightCacheTransportBac
     if name in (None, "", TORCH_IPC_BACKEND):
         return TorchIpcTransportBackend()
     if name == VMM_FD_BACKEND:
+        if is_npu():
+            from .npu_vmm import NpuVmmTransportBackend
+
+            return NpuVmmTransportBackend()
         return VmmFdTransportBackend()
     raise RuntimeError(f"Unknown weight cache transport backend {name!r}")
