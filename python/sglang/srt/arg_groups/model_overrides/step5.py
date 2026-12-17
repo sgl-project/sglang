@@ -78,19 +78,25 @@ def _step5_overrides(server_args: Any, hf_config: Any) -> dict:
 
 
 def _validate_mtp(cfg: Any, *, num_mtp_layers: int) -> None:
-    if cfg.speculative_eagle_topk not in (None, 1):
-        raise ValueError("Step5 MTP supports only --speculative-eagle-topk 1")
-    if cfg.speculative_num_steps is not None and not (
-        1 <= cfg.speculative_num_steps <= num_mtp_layers
+    if num_mtp_layers < 1:
+        raise ValueError("Step5 MTP requires checkpoint MTP layers")
+    if (
+        cfg.speculative_eagle_topk is None
+        or cfg.speculative_num_steps is None
+        or cfg.speculative_num_draft_tokens is None
     ):
+        raise ValueError(
+            "Step5 MTP requires --speculative-eagle-topk 1, "
+            f"--speculative-num-steps (1 to {num_mtp_layers}), and "
+            "--speculative-num-draft-tokens equal to --speculative-num-steps + 1"
+        )
+    if cfg.speculative_eagle_topk != 1:
+        raise ValueError("Step5 MTP supports only --speculative-eagle-topk 1")
+    if not (1 <= cfg.speculative_num_steps <= num_mtp_layers):
         raise ValueError(
             f"Step5 MTP supports --speculative-num-steps 1 to {num_mtp_layers}"
         )
-    if (
-        cfg.speculative_num_steps is not None
-        and cfg.speculative_num_draft_tokens is not None
-        and cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
-    ):
+    if cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1:
         raise ValueError(
             "Step5 MTP requires --speculative-num-draft-tokens equal to "
             "--speculative-num-steps + 1"

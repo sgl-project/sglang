@@ -3459,13 +3459,6 @@ def get_hybrid_layer_ids(
     elif "Step3p5MTP" in model_architectures:
         swa_attention_layer_ids = [0]
         full_attention_layer_ids = []
-    elif "Step5MTP" in model_architectures:
-        swa_attention_layer_ids = list(hf_text_config.mtp_local_layer_ids)
-        full_attention_layer_ids = [
-            depth
-            for depth in range(hf_text_config.num_nextn_predict_layers)
-            if depth not in swa_attention_layer_ids
-        ]
     elif (
         "BeamForCausalLM" in model_architectures
         or "Gemma4ForCausalLM" in model_architectures
@@ -3485,7 +3478,10 @@ def get_hybrid_layer_ids(
         full_attention_layer_ids = [
             i for i, x in enumerate(layer_types) if x == "full_attention"
         ]
-    elif "InklingForConditionalGenerationMTP" in model_architectures:
+    elif (
+        "InklingForConditionalGenerationMTP" in model_architectures
+        or "Step5MTP" in model_architectures
+    ):
         # Runner-local layer setup selects one depth from these shared lists,
         # including when every draft depth uses full attention.
         local_set = set(hf_text_config.mtp_local_layer_ids)
