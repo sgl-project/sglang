@@ -15,6 +15,7 @@ When ``WeightCacheDaemon`` (``#50943`` / ``#53081`` / ``#51486``) is attached:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import inspect
 import os
 import signal
 from typing import Any, Callable, Optional, Sequence
@@ -224,14 +225,20 @@ class WarmRestartCoordinator:
                 sched_res.all_child_pids.append(dp_pid)
 
         new_tm, new_tpl = self._handles.init_tokenizer_manager_fn(sargs, new_port_args)
+        wait_fn = sched_res.wait_for_ready
         try:
-            if deadline is not None:
-                try:
-                    sched_res.wait_for_ready(deadline=deadline)
-                except TypeError:
-                    sched_res.wait_for_ready()
+            sig = inspect.signature(wait_fn)
+            accepts_deadline = "deadline" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_deadline = False
+        try:
+            if deadline is not None and accepts_deadline:
+                wait_fn(deadline=deadline)
             else:
-                sched_res.wait_for_ready()
+                wait_fn()
         except TimeoutError:
             self._terminate_with_guard(self.collect_old_worker_pids())
             raise
