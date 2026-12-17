@@ -68,9 +68,7 @@ class RingRegionAllocator(msgspec.Struct):
 
     def __post_init__(self) -> None:
         if self.page_size <= 1:
-            raise ValueError(
-                f"ring SWA requires page_size > 1 (got {self.page_size})"
-            )
+            raise ValueError(f"ring SWA requires page_size > 1 (got {self.page_size})")
         # Page 0 is the padded decode row's write target (its out_cache_loc is
         # zeroed), matching the paged allocators, which never hand out page 0.
         if self.total_pages <= 1:

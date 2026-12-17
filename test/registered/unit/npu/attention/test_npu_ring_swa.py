@@ -116,14 +116,18 @@ class TestRingRegionAllocator(CustomTestCase):
 
     def test_clear_restores_ring_regions(self):
         regions = self._allocator(pages=8)
-        allocator = object.__new__(PureSWATokenToKVPoolAllocator)
-        allocator._uocr_ring_regions = regions
-        allocator.swa_attn_allocator = SimpleNamespace(clear=lambda: None)
-        allocator.free_group = None
+        allocator = _RingClearAllocator(regions)
         self.assertIsNotNone(regions.alloc(500))
         allocator.clear()
         self.assertEqual(regions.available_tokens(), 7 * PAGE)
         self.assertEqual(regions.free, [(1, 8)])
+
+
+class _RingClearAllocator(PureSWATokenToKVPoolAllocator):
+    def __init__(self, regions):
+        self._uocr_ring_regions = regions
+        self.swa_attn_allocator = SimpleNamespace(clear=lambda: None)
+        self.free_group = None
 
 
 class TestRingSWAConfigValidation(CustomTestCase):

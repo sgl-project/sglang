@@ -25,6 +25,20 @@ class _FakeEncoder(SimpleNamespace):
     )
 
 
+class _ProcessorStub(UnlimitedOCRProcessor):
+    def __init__(self):
+        self.ATTR_NAME_TO_MODALITY = {
+            key: Modality.IMAGE
+            for key in (
+                "pixel_values",
+                "images_crop",
+                "images_spatial_crop",
+                "has_local_crops",
+            )
+        }
+        self.FEATURE_NAMES = ["pixel_values"]
+
+
 class TestUnlimitedOCRImageInput(CustomTestCase):
     def setUp(self):
         # The per-page encoder path and the crop-metadata reshape are the
@@ -123,17 +137,7 @@ class TestUnlimitedOCRImageInput(CustomTestCase):
     def test_separated_page_offsets_split_spatial_metadata(self):
         """HF's [1,pages,2] crop metadata must split with [pages,C,H,W]."""
         first, second = self._item(1.0, 2, False), self._item(2.0, 2, True)
-        processor = UnlimitedOCRProcessor.__new__(UnlimitedOCRProcessor)
-        processor.ATTR_NAME_TO_MODALITY = {
-            key: Modality.IMAGE
-            for key in (
-                "pixel_values",
-                "images_crop",
-                "images_spatial_crop",
-                "has_local_crops",
-            )
-        }
-        processor.FEATURE_NAMES = ["pixel_values"]
+        processor = _ProcessorStub()
         bundled = processor.collect_mm_items_from_processor_output(
             {
                 "pixel_values": torch.cat((first.feature, second.feature)),

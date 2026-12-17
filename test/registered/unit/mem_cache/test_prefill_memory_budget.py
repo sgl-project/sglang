@@ -968,22 +968,25 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
                 self.assertEqual(cur_on, cur_off)
 
 
-class TestUocrRingPrefillBudget(unittest.TestCase):
-    @staticmethod
-    def _allocator(regions):
-        allocator = object.__new__(PureSWATokenToKVPoolAllocator)
-        allocator.page_size = regions.page_size
-        allocator._size_full = 0
-        allocator._size_swa = regions.total_pages * regions.page_size
-        allocator._uocr_ring_regions = regions
-        allocator.state = None
+class _RingPrefillAllocator(PureSWATokenToKVPoolAllocator):
+    def __init__(self, regions):
+        self.page_size = regions.page_size
+        self._size_full = 0
+        self._size_swa = regions.total_pages * regions.page_size
+        self._uocr_ring_regions = regions
+        self.state = None
         # Ring allocations bypass the paged allocator, so its free list stays
         # full. Admission must read the ring regions instead of this stale view.
-        allocator.swa_attn_allocator = SimpleNamespace(
+        self.swa_attn_allocator = SimpleNamespace(
             available_size=lambda: regions.total_pages * regions.page_size,
             clear=lambda: None,
         )
-        return allocator
+
+
+class TestUocrRingPrefillBudget(unittest.TestCase):
+    @staticmethod
+    def _allocator(regions):
+        return _RingPrefillAllocator(regions)
 
     def test_budget_sees_ring_regions_and_pending_region_cost(self):
         regions = RingRegionAllocator(page_size=4, window=2, total_pages=8)
