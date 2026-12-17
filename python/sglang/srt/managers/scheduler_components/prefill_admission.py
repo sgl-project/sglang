@@ -661,30 +661,31 @@ class PrefillAdder:
             raw_extend_input_len, prefix_tokens=prefix_len
         )
 
-        self.memory_budget.reserve(
-            0 if reuses_kv else extend_input_len,
-            max_new_tokens,
-            # reserve() already charges one page; add the remaining shard pages.
-            extra_tokens=(
-                request_slot_reserve
-                + self.per_req_token_overhead
-                - self.logical_page_size
-            ),
-            # Debit only working/tracking state that still awaits allocation.
-            state_slots=state_slots,
-            request_rows=request_rows,
-            chunk_limit=self.rem_chunk_tokens,
-            is_chunked_continuation=is_chunked_continuation,
-            unfinished_input_len=unfinished_input_len,
-            deferred_max_new_tokens=deferred_max_new_tokens,
-            # Committed as admission priced it: at its chosen limit, with the
-            # prefix before the chunk cached (``prefix_len`` by default).
-            admitted_chunk_limit=admitted_chunk_limit,
-            cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
-            credited_window_tokens=credited_window_tokens,
-            commit_unfinished=commit_unfinished,
-            raw_extend_input_len=0 if reuses_kv else raw_extend_input_len,
-        )
+        if not reuses_kv or self.memory_budget.prices_by_demand:
+            self.memory_budget.reserve(
+                0 if reuses_kv else extend_input_len,
+                max_new_tokens,
+                # reserve() already charges one page, add the remaining shard pages.
+                extra_tokens=(
+                    request_slot_reserve
+                    + self.per_req_token_overhead
+                    - self.logical_page_size
+                ),
+                # Debit only working/tracking state that still awaits allocation.
+                state_slots=state_slots,
+                request_rows=request_rows,
+                chunk_limit=self.rem_chunk_tokens,
+                is_chunked_continuation=is_chunked_continuation,
+                unfinished_input_len=unfinished_input_len,
+                deferred_max_new_tokens=deferred_max_new_tokens,
+                # Committed as admission priced it: at its chosen limit, with the
+                # prefix before the chunk cached (``prefix_len`` by default).
+                admitted_chunk_limit=admitted_chunk_limit,
+                cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
+                credited_window_tokens=credited_window_tokens,
+                commit_unfinished=commit_unfinished,
+                raw_extend_input_len=0 if reuses_kv else raw_extend_input_len,
+            )
         self.rem_input_tokens -= compute_charge
 
         if self.dllm_config is not None:
@@ -763,10 +764,16 @@ class PrefillAdder:
             # consumes compute, even when no fresh KV pages are available.
             if self.rem_dllm_tokens < self.dllm_block_size:
                 return 0
-            if not reuses_kv and self.rem_total_tokens < self.ceil_paged_tokens(
-                self.dllm_block_size
-            ):
-                return 0
+            if not reuses_kv:
+                need = self.ceil_paged_tokens(self.dllm_block_size)
+                if int(self.cur_rem_tokens) - self.page_size < need:
+                    return 0
+                if (
+                    self.is_hybrid_swa
+                    and int(self.memory_budget.remaining_window_tokens) - self.page_size
+                    < need
+                ):
+                    return 0
             return self.dllm_block_size
         _rem_tokens = min(self.rem_dllm_tokens, int(self.rem_total_tokens))
         if req is None or not req.is_dllm_prefill():

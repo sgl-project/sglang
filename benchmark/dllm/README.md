@@ -4,8 +4,6 @@
 
 First-done-first-out (FDFO) decoding returns to the scheduler after each denoising step. As in [AR decoding](https://www.lmsys.org/blog/2024-12-04-sglang-v0-4/), the CPU can queue N+1 before reading result N. Here the GPU carries a whole block of tokens and any per-block algorithm state.
 
-![CPU and GPU timelines for AR and FDFO. With overlap, the CPU queues B and C while the GPU finishes A and B. A separate stream copies the previous result to the CPU.](fdfo-overlap.svg)
-
 1. **Choose requests.** In `[A, B]`, A might finish. B has a mutable mask in its input to N. Even if N fills it, another forward must write KV for the new token. The CPU can queue `[B, C]` while A waits.
 2. **Assemble the next inputs.** B moves from the second row to the first. [`DllmBlock`](../../python/sglang/srt/dllm/overlap.py) keeps B’s tokens and state with its request. The forward stream runs N’s update before gathering B and initializing C in fresh buffers. The copy stream can still read N’s buffers.
 3. **Process N in its original order.** The [CPU result handler](../../python/sglang/srt/dllm/mixin/scheduler.py) waits for `copy_done` and checks each block’s identity. It ignores stale results and retains unfinished blocks’ KV reservations.
@@ -18,10 +16,7 @@ Run from the repository root with SGLang installed.
 
 ```sh
 PYTHONPATH=python python -m pytest -q test/registered/unit/dllm/test_fdfo_overlap.py
-PYTHONPATH=python:test/registered/unit/dllm python benchmark/dllm/check_dllm_dependency.py
 ```
-
-The dependency replay uses synthetic logits. It can expose extra launches when rows finish at different times.
 
 ### Benchmark overlap
 

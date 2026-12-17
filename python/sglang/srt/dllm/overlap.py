@@ -7,9 +7,9 @@ The forward stream carries their tokens and state across batch reordering.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, Optional
 
+import msgspec
 import torch
 
 if TYPE_CHECKING:
@@ -21,8 +21,7 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
 
 
-@dataclass(eq=False, slots=True)
-class DllmBlock:
+class DllmBlock(msgspec.Struct, eq=False):
     """Device views for one block. Its identity survives batch reordering."""
 
     can_lookahead: Callable[[Sequence[int], int], bool]

@@ -25,6 +25,8 @@ from sglang.test.test_utils import (
 class TestBatchingFDFO(CustomTestCase):
     """End-to-end dLLM coverage on the default First-Done-First-Out scheduler."""
 
+    process = None
+
     @classmethod
     def setUpClass(cls):
         cls.model = "inclusionAI/LLaDA2.0-mini"
@@ -59,7 +61,7 @@ class TestBatchingFDFO(CustomTestCase):
 
     @classmethod
     def tearDownClass(cls):
-        if hasattr(cls, "process") and cls.process:
+        if cls.process is not None:
             terminate_and_kill_process_tree(cls.process)
 
     def test_overlap_block_boundaries(self):

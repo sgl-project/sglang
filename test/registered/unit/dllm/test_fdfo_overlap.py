@@ -23,6 +23,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
 )
 from sglang.srt.managers.tp_worker import TpModelWorker
+from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, override_platform
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -416,30 +417,93 @@ class TestFdfoOverlap(CustomTestCase):
         self.consume(replacement)
         self.assertTrue(retract.dllm_block.may_finish)
 
+    def _make_prefill_adder(self, *, available_size, rem_input_tokens=8):
+        tree_cache = Mock(
+            disable=False, buffer_pipeline=None, logical_page_size=1, page_size=1
+        )
+        tree_cache.evictable_size.return_value = 0
+        tree_cache.full_evictable_size.return_value = 0
+        tree_cache.supports_mamba.return_value = False
+        tree_cache.supports_swa.return_value = False
+        tree_cache.supports_prefix_sharing.return_value = False
+
+        allocator = Mock(
+            page_size=1,
+            state=None,
+            pools_share_memory=False,
+            has_window_pool=False,
+            swa_req_ring=False,
+        )
+        allocator.available_size.return_value = available_size
+        allocator.request_slot_reserve.return_value = 0
+        allocator.create_prefill_budget.side_effect = lambda tc, **kwargs: (
+            PrefillBudget(allocator, tc, **kwargs)
+        )
+
+        return PrefillAdder(
+            page_size=1,
+            tree_cache=tree_cache,
+            token_to_kv_pool_allocator=allocator,
+            running_batch=ScheduleBatch(reqs=[]),
+            new_token_ratio=0.7,
+            rem_input_tokens=rem_input_tokens,
+            rem_chunk_tokens=None,
+            num_mixed_decode_tokens=0,
+            dllm_config=self.config,
+        )
+
     def test_revisit_can_run_when_a_new_block_would_be_truncated(self):
-        fresh = self.req([1])
-        retained = self.req([2])
+        fresh = self.req([1], limit=4096)
+        retained = self.req([2], limit=4096)
         self.launch([retained], one_token=True)
         retained.kv.req_pool_idx = 1
-        adder = PrefillAdder.__new__(PrefillAdder)
-        adder.dllm_config = self.config
-        adder.dllm_block_size = 4
-        adder.rem_dllm_tokens = 8
-        adder.page_size = 1
-        adder.memory_budget = Mock(
-            prices_by_demand=False, remaining_total=3, has_state_slots=False
-        )
-        adder.can_run_list = []
-        adder.counted_reqs = []
-        adder._update_prefill_budget = Mock()
+
+        adder = self._make_prefill_adder(available_size=4, rem_input_tokens=8)
         result = self.scheduler.process_dllm_staging_reqs(adder, [fresh, retained])
         self.assertEqual(result, AddReqResult.NO_TOKEN)
         self.assertEqual(adder.can_run_list, [retained])
         self.assertEqual(retained.extend_len, 4)
-        self.assertTrue(adder._update_prefill_budget.call_args.kwargs["reuses_kv"])
-        adder.memory_budget.remaining_total = 4
+        self.assertEqual(adder.memory_budget.total_offset, 0)
+        self.assertEqual(adder.memory_budget.current_offset, 0)
+
+        adder.memory_budget.allocator.available_size.return_value = 5
         self.assertEqual(adder.add_dllm_staging_req(fresh), AddReqResult.CONTINUE)
         self.assertEqual(fresh.extend_len, 4)
+
+    def test_fixed_width_staging_does_not_starve_on_max_new_tokens_budget(self):
+        retained = self.req([1], limit=4096)
+        self.launch([retained], one_token=True)
+        retained.kv.req_pool_idx = 1
+        fresh_a = self.req([2], limit=4096)
+        fresh_b = self.req([3], limit=4096)
+
+        adder = self._make_prefill_adder(available_size=32, rem_input_tokens=16)
+        result = self.scheduler.process_dllm_staging_reqs(
+            adder, [fresh_a, retained, fresh_b]
+        )
+        self.assertEqual(result, AddReqResult.CONTINUE)
+        self.assertEqual(adder.can_run_list, [retained, fresh_a, fresh_b])
+
+    def test_empty_running_batch_clears_stale_batch_is_full(self):
+        self.scheduler.enable_priority_preemption = False
+        self.scheduler.dllm_manager = self.manager
+        self.scheduler._ack_waiting_health_checks = Mock()
+        self.scheduler.schedule_planner = Mock()
+        self.scheduler.schedule_planner.calc_priority.return_value = []
+        self.scheduler.waiting_queue = Mock(
+            __bool__=lambda s: True, __len__=lambda s: 1
+        )
+        self.scheduler._create_dllm_prefill_adder = Mock(
+            return_value=Mock(can_run_list=[])
+        )
+        self.scheduler._fetch_waiting_reqs = Mock()
+        self.scheduler._process_dllm_batches = Mock()
+        self.scheduler.get_num_allocatable_reqs = Mock(return_value=4)
+
+        running_batch = ScheduleBatch(reqs=[], batch_is_full=True)
+        self.scheduler.get_new_batch_dllm(running_batch, staged=[])
+        self.assertFalse(running_batch.batch_is_full)
+        self.scheduler._process_dllm_batches.assert_called_once()
 
     def test_release_after_final_refresh_only(self):
         req = self.req([2], limit=2)

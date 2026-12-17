@@ -295,12 +295,15 @@ def main():
         return run_benchmark(a, directory)
     if not Path("python/sglang/srt/dllm/overlap.py").is_file():
         ap.error("run from the root of the patched SGLang checkout")
+    python_root = str(Path("python").resolve())
     os.environ["PYTHONPATH"] = (
-        str(Path("python").resolve()) + os.pathsep + os.environ.get("PYTHONPATH", "")
+        python_root + os.pathsep + os.environ.get("PYTHONPATH", "")
     )
-    os.environ["SGLANG_DISABLE_OVERLAP_AFTER_PREFILL"] = "0"
-    os.environ["SGLANG_FLASHINFER_USE_PAGED"] = "0"
+    if python_root not in sys.path:
+        sys.path.insert(0, python_root)
     import torch
+
+    from sglang.srt.environ import envs
 
     if not torch.cuda.is_available():
         ap.error("CUDA required for --run")
@@ -325,7 +328,11 @@ def main():
         )
     )
     print("Results:", directory, flush=True)
-    run_benchmark(a, directory)
+    with (
+        envs.SGLANG_DISABLE_OVERLAP_AFTER_PREFILL.override(False),
+        envs.SGLANG_FLASHINFER_USE_PAGED.override(False),
+    ):
+        run_benchmark(a, directory)
 
 
 if __name__ == "__main__":

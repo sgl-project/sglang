@@ -71,7 +71,7 @@ class SchedulerDllmMixin:
         self: Scheduler, running_batch: ScheduleBatch, staged: List[Req]
     ) -> Optional[ScheduleBatch]:
         """Generate a new batch for DLLM (Diffusion LLM) scheduling."""
-        if self.enable_priority_preemption:
+        if self.enable_priority_preemption or running_batch.is_empty():
             running_batch.batch_is_full = False
 
         # Early exit if batch is full or no requests available

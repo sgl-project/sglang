@@ -1,2 +1,1 @@
-block_size: 32
 vectorized_decoding: true
