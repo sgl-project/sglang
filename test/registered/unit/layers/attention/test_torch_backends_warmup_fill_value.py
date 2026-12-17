@@ -15,8 +15,7 @@ class TestTorchBackendsWarmupFillValue(CustomTestCase):
     def test_torch_backends_provide_seq_len_fill_value(self):
         for backend_cls in (TorchNativeAttnBackend, TorchFlexAttnBackend):
             with self.subTest(backend=backend_cls.__name__):
-                backend = backend_cls.__new__(backend_cls)
-                self.assertEqual(backend.get_cuda_graph_seq_len_fill_value(), 1)
+                self.assertEqual(backend_cls.get_cuda_graph_seq_len_fill_value(None), 1)
 
 
 if __name__ == "__main__":
