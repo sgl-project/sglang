@@ -23,6 +23,24 @@ pub struct MediaRef {
 }
 
 impl MediaRef {
+    /// Stable identity key for cache/affinity routing combining `source` with
+    /// any per-item preprocessing `options` (sorted canonically by key).
+    ///
+    /// When `options` is empty, returns `source` unchanged so requests without
+    /// options keep identical hashes.
+    pub fn identity_key(&self) -> String {
+        if self.options.is_empty() {
+            return self.source.clone();
+        }
+        let sorted: std::collections::BTreeMap<&str, &Value> = self
+            .options
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        let opts = serde_json::to_string(&sorted).unwrap_or_default();
+        format!("{}\0{opts}", self.source)
+    }
+
     /// Parse an OpenAI `image_url` field (`{"url": ..., ...}` or a flat URL
     /// string) into an image [`MediaRef`].
     pub(crate) fn from_image_url(value: &Value) -> Option<Self> {
@@ -151,5 +169,34 @@ mod tests {
             let messages = json!([{"role": "user", "content": [part]}]);
             assert!(extract_images(&messages).is_err(), "{messages}");
         }
+    }
+
+    #[test]
+    fn identity_key_incorporates_canonical_options() {
+        let plain = MediaRef::from_image_url(&json!({"url": "https://ex/a.png"})).unwrap();
+        assert_eq!(plain.identity_key(), "https://ex/a.png");
+
+        let opt560 = MediaRef::from_image_url(&json!({
+            "url": "https://ex/a.png",
+            "max_long_side_pixel": 560,
+            "detail": "high"
+        }))
+        .unwrap();
+        let opt560_reordered = MediaRef::from_image_url(&json!({
+            "detail": "high",
+            "max_long_side_pixel": 560,
+            "url": "https://ex/a.png"
+        }))
+        .unwrap();
+        let opt1120 = MediaRef::from_image_url(&json!({
+            "url": "https://ex/a.png",
+            "max_long_side_pixel": 1120,
+            "detail": "high"
+        }))
+        .unwrap();
+
+        assert_eq!(opt560.identity_key(), opt560_reordered.identity_key());
+        assert_ne!(opt560.identity_key(), opt1120.identity_key());
+        assert_ne!(plain.identity_key(), opt560.identity_key());
     }
 }

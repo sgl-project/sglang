@@ -673,7 +673,7 @@ impl ChatFormatter {
                     .media
                     .into_iter()
                     .filter(|item| item.kind == sglang_processor::MediaKind::Image)
-                    .map(|item| item.source)
+                    .map(|item| item.identity_key())
                     .collect();
                 (rendered.prompt, rendered.prefix, images)
             } else {
