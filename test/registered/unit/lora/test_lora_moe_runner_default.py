@@ -117,6 +117,22 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
             _resolve(**kwargs), {"moe_runner_backend": backend} if backend else {}
         )
 
+    def test_minimax_m3_null_moe_layer_freq(self):
+        config = PretrainedConfig(
+            num_hidden_layers=2, num_experts=8, moe_layer_freq=None
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            attention = _adapter(
+                directory, "attention", r"^model\.layers\.0\.self_attn\.q_proj$"
+            )
+            routed = _adapter(
+                directory, "routed", r"^model\.layers\.1\.mlp\.experts\.7\.down_proj$"
+            )
+            self.assert_runner(None, hf_text_config=config, lora_paths=[attention])
+            self.assert_runner(
+                "lora_cutedsl", hf_text_config=config, lora_paths=[routed]
+            )
+
     def test_family_default_vendor(self):
         cases = [
             (dict(quantization=None), "lora_cutedsl"),

@@ -203,7 +203,9 @@ def _adapter_paths(lora_paths: Any) -> list[str]:
 
 
 def _is_routed_moe_layer(text_config: Any, layer: int) -> bool:
-    freq = getattr(text_config, "moe_layer_freq", 1)
+    freq = getattr(text_config, "moe_layer_freq", None)
+    if freq is None:
+        freq = 1
     if isinstance(freq, list):
         return layer < len(freq) and bool(freq[layer])
     return (
