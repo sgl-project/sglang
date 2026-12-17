@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
@@ -1315,12 +1316,17 @@ class IndexerKPool(MultiPlatformOp):
         rows = slice(req_lo * next_n, req_hi * next_n)
         rows_per = split.reqs_per_rank * next_n
         reqs = slice(req_lo, req_hi) if next_n > 1 else rows
+        cols = self.index_topk + self.index_kpool - 1
+        # AITER's custom all-gather takes a rank's block only at a multiple of
+        # 16 bytes and otherwise falls back to RCCL, about twice as slow at TP4,
+        # so pad each rank's int32 rows up to that.
+        row_align = 16 // math.gcd(16, cols * 4)
+        rows_gather = -(-rows_per // row_align) * row_align
 
         # Rows past this rank's requests land past the real rows of the
         # gather, which only the first n_real rows of are read.
         if req_hi == req_lo:
-            cols = self.index_topk + self.index_kpool - 1
-            local = q_fp8.new_empty((rows_per, cols), dtype=torch.int32)
+            local = q_fp8.new_empty((rows_gather, cols), dtype=torch.int32)
         else:
             logits = aiter_paged_mqa_logits(
                 q_fp8[rows],
@@ -1342,20 +1348,26 @@ class IndexerKPool(MultiPlatformOp):
                 seq_lens=seqlens_32[rows],
                 page_table=_slice_rows(tensor=page_table_1, rows=rows),
                 topk_offsets=_slice_rows(tensor=topk_offsets, rows=rows),
-                out_rows=rows_per if rows.stop - rows.start < rows_per else None,
+                out_rows=(
+                    rows_gather if rows.stop - rows.start < rows_gather else None
+                ),
                 pad_rows_unset=True,
             )
 
         world = split.group.world_size
-        gathered = local.new_empty((world * rows_per, local.shape[1]))
+        gathered = local.new_empty((world * rows_gather, cols))
         # Aiter's custom all-gather takes float dtypes only; a gather copies bits.
         split.group.all_gather_into_tensor(
             gathered.view(torch.float32), local.contiguous().view(torch.float32)
         )
+        if rows_gather != rows_per:
+            # Drop each rank's alignment rows so the real rows come first, in order.
+            gathered = gathered.view(world, rows_gather, cols)[:, :rows_per]
+            gathered = gathered.flatten(0, 1)
         n_real = split.bounds[-1] * next_n
         if num_q_padded == n_real:
             return gathered[:n_real]
-        out = gathered.new_full((num_q_padded, local.shape[1]), -1)
+        out = gathered.new_full((num_q_padded, cols), -1)
         out[:n_real] = gathered[:n_real]
         return out
 

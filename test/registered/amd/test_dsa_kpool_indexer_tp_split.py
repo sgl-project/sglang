@@ -37,6 +37,8 @@ class _GatherGroup:
         self.blocks = blocks
 
     def all_gather_into_tensor(self, out: torch.Tensor, inp: torch.Tensor) -> None:
+        # AITER's custom all-gather falls back to RCCL below this alignment
+        assert inp.numel() * inp.element_size() % 16 == 0, inp.shape
         self.blocks[self.rank_in_group] = inp.clone()
         for r, part in enumerate(out.chunk(self.world_size)):
             if r in self.blocks:
@@ -177,11 +179,14 @@ def _split_topk(indexer, x, next_n, metadata, world):
 )
 class TestKpoolIndexerTpSplit(CustomTestCase):
     # (world, requests, next_n, padded rows): even, uneven with fewer or no
-    # requests on the last ranks, and CUDA-graph padding
+    # requests on the last ranks, CUDA-graph padding, and rank blocks padded
+    # to 16 bytes (rows per rank not a multiple of 4)
     CASES = (
         (4, 4, 1, 0),
         (4, 6, 6, 0),
         (4, 9, 1, 3),
+        (4, 4, 6, 6),
+        (4, 10, 6, 0),
         (8, 8, 1, 0),
         (8, 13, 6, 0),
         (8, 20, 1, 4),
