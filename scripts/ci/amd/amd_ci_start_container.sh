@@ -364,7 +364,7 @@ for f in -4 -6; do echo -n "runner curl $f: "; curl $f -sS -o /dev/null -w "$CUR
 echo "=== egress probe: ci_sglang container ==="
 docker exec "$CI_CONTAINER_NAME" sh -c "env | grep -i _proxy || echo 'no proxy env'; cat /etc/resolv.conf | grep -v '^#'; getent ahosts is1-ssl.mzstatic.com | head -6; ip -br addr 2>/dev/null; cat /sys/class/net/eth0/mtu 2>/dev/null" || true
 for f in -4 -6; do echo -n "container curl $f: "; docker exec "$CI_CONTAINER_NAME" curl $f -sS -o /dev/null -w "$CURL_FMT" --max-time 30 "$PROBE_URL" 2>&1 || true; done
-docker exec "$CI_CONTAINER_NAME" python3 - "$PROBE_URL" <<'PY' || true
+docker exec -i "$CI_CONTAINER_NAME" python3 - "$PROBE_URL" <<'PY' || true
 import sys, time, asyncio, httpx
 url = sys.argv[1]
 async def main():
