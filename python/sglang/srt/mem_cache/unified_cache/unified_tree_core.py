@@ -54,6 +54,7 @@ from sglang.srt.mem_cache.unified_cache.cache_action import (
     FreeDeviceKV,
     FreeDeviceKVFullOnly,
     UpdatePendingBackupOnNodeSplit,
+    device_kv_slots,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import tree_slot_ids
 from sglang.srt.mem_cache.unified_cache.components import (
@@ -474,7 +475,7 @@ class _InsertWalkState(msgspec.Struct):
     overlap_prefix_len: int = 0
     # Emitted actions awaiting the next barrier flush (or the final step).
     pending_actions: list[CacheAction | ComponentAction] = []
-    # The node the walk's last buffer-only backup ended on; later chains stop there.
+    # The node the walk's last queued backup ended on; later chains stop there.
     backup_chain_tail: Optional[NodeId] = None
 
 
@@ -671,6 +672,11 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Whether the node is the tree root."""
         return self.node_by_id(node_id) is self.root_node
 
+    def get_parent_node_id(self, node_id: NodeId) -> Optional[NodeId]:
+        """The parent node id, or None for the root."""
+        parent = self.node_by_id(node_id).parent
+        return None if parent is None else parent.id
+
     supports_rotation_base = True
     supports_joint_eviction = True
 
@@ -734,6 +740,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 extra_key=node.key.extra_key,
                 is_bigram=node.key.is_bigram,
                 cache_salt=node.key.cache_salt,
+                media_identity=node.key.media_identity,
             ),
             prefix_keys=(
                 node.get_prefix_hash_values(parent) if pass_prefix_keys else None
@@ -1555,7 +1562,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                     FreeDeviceKVFullOnly([dup[:swa_already_freed]])
                 )
             if swa_already_freed < dup.numel():
-                state.pending_actions.append(FreeDeviceKV([dup[swa_already_freed:]]))
+                # The duplicates are the request's own pages, allocated under
+                # the insert's rotation base.
+                base = state.params.rotation_base
+                start_page = (abs_start + swa_already_freed) // self.page_size
+                phase = None if base is None else base + start_page
+                state.pending_actions.append(
+                    FreeDeviceKV([device_kv_slots(dup[swa_already_freed:], phase)])
+                )
         self._finish_insert_walk_node(state, node, prefix_len)
 
     def _finish_insert_walk_node(
@@ -3005,9 +3019,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     def _insert_backup_action(
         self, state: _InsertWalkState, node: UnifiedTreeNode
     ) -> BackupKV:
-        """The walk's write-through backup for a node; buffer-only chains stop where
-        the previous one ended."""
-        if not self.is_host_memory_buffer_only:
+        """Queued backups already hold the ancestors from the previous walk step."""
+        if self.enable_external_cache_linker:
             return self._build_backup_kv_action(node)
         stop_at, state.backup_chain_tail = state.backup_chain_tail, node.id
         return self._build_backup_kv_action(node, stop_at=stop_at)

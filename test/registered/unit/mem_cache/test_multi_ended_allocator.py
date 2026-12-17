@@ -40,7 +40,7 @@ from sglang.test.unified_allocator_fixtures import (
     stand_in_views,
 )
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
@@ -127,12 +127,46 @@ class _RejectScalarIndexTensor:
         self.tensor[index] = value
 
 
+def _setup_context(test):
+    reset_context()
+    test.addCleanup(reset_context)
+    publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
+
+def _build_band_pair(n_full_slots, n_mamba_slots, **band_options):
+    full = _make_mha_spec("full", "up", layer_num=2)
+    mamba = _make_mamba_spec("mamba", "down", layer_num=2)
+    total = full.entry_bytes() * n_full_slots + mamba.entry_bytes() * n_mamba_slots
+    pool = arena_of(
+        total_bytes=total,
+        sub_pool_specs=[full, mamba],
+        device=_DEV,
+        enable_memory_saver=False,
+    )
+    full_kv = FakeKVCache(pool, "full")
+    mamba_kv = FakeKVCache(pool, "mamba")
+    full_alloc = Band(
+        arena=pool,
+        sub_pool_name="full",
+        device=_DEV,
+        is_id_owner=True,
+        **band_options,
+    )
+    mamba_alloc = Band(
+        arena=pool,
+        sub_pool_name="mamba",
+        device=_DEV,
+        is_id_owner=True,
+        **band_options,
+    )
+    full_alloc.bind_peer(mamba_alloc)
+    mamba_alloc.bind_peer(full_alloc)
+    return pool, full_alloc, mamba_alloc, full_kv, mamba_kv
+
+
 class TestUnifiedKVPoolViews(unittest.TestCase):
     def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        _setup_context(self)
 
     def test_min_slot_index_and_disjoint_bytes(self):
         full = _make_mha_spec("full", "up", layer_num=4)
@@ -205,38 +239,10 @@ class TestUnifiedKVPoolViews(unittest.TestCase):
 
 class TestBand(unittest.TestCase):
     def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        _setup_context(self)
 
     def _build_pair(self, n_full_slots=64, n_mamba_slots=16):
-        full = _make_mha_spec("full", "up", layer_num=2)
-        mamba = _make_mamba_spec("mamba", "down", layer_num=2)
-        total = full.entry_bytes() * n_full_slots + mamba.entry_bytes() * n_mamba_slots
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
-        )
-        full_kv = FakeKVCache(pool, "full")
-        mamba_kv = FakeKVCache(pool, "mamba")
-        full_alloc = Band(
-            arena=pool,
-            sub_pool_name="full",
-            device=_DEV,
-            is_id_owner=True,
-        )
-        mamba_alloc = Band(
-            arena=pool,
-            sub_pool_name="mamba",
-            device=_DEV,
-            is_id_owner=True,
-        )
-        full_alloc.bind_peer(mamba_alloc)
-        mamba_alloc.bind_peer(full_alloc)
-        return pool, full_alloc, mamba_alloc, full_kv, mamba_kv
+        return _build_band_pair(n_full_slots, n_mamba_slots)
 
     def _check_invariants(self, alloc: Band, kv: FakeKVCache):
         v2p = alloc.ids.virtual_to_physical
@@ -357,33 +363,9 @@ class TestBand(unittest.TestCase):
     def _build_lazy_full(self, n_full_slots=64, n_mamba_slots=16, move_cap=2):
         """A lazy-compaction 'full' (grow-up) allocator + its peer, with a
         small per-call move cap so every flush is partial."""
-        full = _make_mha_spec("full", "up", layer_num=2)
-        mamba = _make_mamba_spec("mamba", "down", layer_num=2)
-        total = full.entry_bytes() * n_full_slots + mamba.entry_bytes() * n_mamba_slots
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
+        pool, full_alloc, _, full_kv, _ = _build_band_pair(
+            n_full_slots, n_mamba_slots, lazy_compaction=True
         )
-        full_kv = FakeKVCache(pool, "full")
-        mamba_kv = FakeKVCache(pool, "mamba")
-        full_alloc = Band(
-            arena=pool,
-            sub_pool_name="full",
-            device=_DEV,
-            is_id_owner=True,
-            lazy_compaction=True,
-        )
-        mamba_alloc = Band(
-            arena=pool,
-            sub_pool_name="mamba",
-            device=_DEV,
-            is_id_owner=True,
-            lazy_compaction=True,
-        )
-        full_alloc.bind_peer(mamba_alloc)
-        mamba_alloc.bind_peer(full_alloc)
         full_alloc._lazy_max_moves_per_call = move_cap
         return pool, full_alloc, full_kv
 
@@ -551,10 +533,7 @@ class TestWindowChainAllocator(unittest.TestCase):
     tombstone semantics, and divergent compaction of the two sub-pools."""
 
     def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        _setup_context(self)
 
     def _build(self, **kwargs):
         return build_window_chain(**kwargs)
@@ -987,10 +966,7 @@ class TestJointLRUEviction(unittest.TestCase):
     FULL, SWA = ComponentType.FULL, ComponentType.SWA
 
     def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        _setup_context(self)
 
     def _cache(self, eviction_policy="joint_lru", window_slot=None, **params):
         # The allocator fixture reads no instance state.
@@ -1299,10 +1275,7 @@ class TestPagedBand(unittest.TestCase):
     page-granular, while the external API stays in token ids as at page_size 1."""
 
     def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        _setup_context(self)
 
     PAGE_SIZE = 8
 
@@ -1740,39 +1713,12 @@ class TestLazyCompaction(unittest.TestCase):
     allocators stay CPU-only."""
 
     def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        _setup_context(self)
 
     def _make_full(self, *, lazy: bool, n_full_slots=64, n_mamba_slots=16):
-        full = _make_mha_spec("full", "up", layer_num=2)
-        mamba = _make_mamba_spec("mamba", "down", layer_num=2)
-        total = full.entry_bytes() * n_full_slots + mamba.entry_bytes() * n_mamba_slots
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
+        pool, full_alloc, _, full_kv, _ = _build_band_pair(
+            n_full_slots, n_mamba_slots, lazy_compaction=lazy
         )
-        full_kv = FakeKVCache(pool, "full")
-        mamba_kv = FakeKVCache(pool, "mamba")
-        full_alloc = Band(
-            arena=pool,
-            sub_pool_name="full",
-            device=_DEV,
-            is_id_owner=True,
-            lazy_compaction=lazy,
-        )
-        mamba_alloc = Band(
-            arena=pool,
-            sub_pool_name="mamba",
-            device=_DEV,
-            is_id_owner=True,
-            lazy_compaction=lazy,
-        )
-        full_alloc.bind_peer(mamba_alloc)
-        mamba_alloc.bind_peer(full_alloc)
         return pool, full_alloc, full_kv
 
     def _stamp_kv(self, kv: FakeKVCache, alloc: Band, tokens) -> None:
@@ -1913,10 +1859,7 @@ class TestO3FusedAllocBind(unittest.TestCase):
     GPU-only: the fused kernel is Triton."""
 
     def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        _setup_context(self)
 
     @classmethod
     def setUpClass(cls):
@@ -2014,10 +1957,7 @@ class TestWindowChainKernelIdSurface(unittest.TestCase):
     """
 
     def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        _setup_context(self)
 
     PS = 4
     FULL_L = 4
@@ -2129,10 +2069,7 @@ class TestFloatBand(CustomTestCase):
     and the planned move `relocate_into`."""
 
     def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        _setup_context(self)
 
     def _build_tri(self, n_state=8, n_float=32, n_full=32, device=_DEV):
         state = _make_mamba_spec("state", "up", layer_num=2)
@@ -2386,10 +2323,7 @@ class TestDcpWidening(unittest.TestCase):
     the pool keeps storing one row per `dcp_size` logical ids."""
 
     def setUp(self):
-        # The code under test reads its config from the bags.
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
+        _setup_context(self)
 
     @contextlib.contextmanager
     def _dcp(self, dcp_size, dcp_rank=0):

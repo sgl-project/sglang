@@ -135,10 +135,10 @@ this table (RTX PRO 6000, GH200, future chips) goes in the model's own `config.h
 
 ## Phase 2 — Instantiate the template
 
-For a diffusion model, instantiate `templates/diffusion-page.mdx.tmpl` and keep the
-shared `DiffusionModelTags` component, plus `templates/diffusion-config.jsx.tmpl` for the
-opt-in scoped command builder. Put the compact install command and builder in §1 Quick
-start. The first two paragraphs in §2 Model capabilities are not generic filler: they must
+For a diffusion model, use `templates/diffusion-page.mdx.tmpl` and
+`templates/diffusion-config.jsx.tmpl` for the scoped command builder.
+Put the compact install command and builder in §1 Quick start.
+The first two paragraphs in §2 Model capabilities must
 state the model's capability range, strongest differentiator, when to choose it, and at
 least one real deployment or capability boundary. Put orthogonal runtime features in
 `scope: "serve"` or `scope: "request"`, not in the base recipe; use the schema from
@@ -196,17 +196,18 @@ least one real deployment or capability boundary. Put orthogonal runtime feature
   the **top** of that vendor's `pages` (root-relative, no `.mdx`:
   `cookbook/<category>/<Vendor>/<Model>`). New vendor group → insert in the section's
   local ordering.
-- **Browse tags** — set `modalities` in the page frontmatter to what the model outputs
-  (`text`, `image`, `video`, `action`, `audio`, `3d`; vocabulary in
-  `docs/scripts/gen_cookbook_model_index.mjs`), plus `use_cases: [robotics]` where it
-  applies. The By Modality / By Use Case pages list the model from these tags; the
-  `generate-cookbook-model-index` pre-commit hook rebuilds the index and rejects a page
-  without a modality.
+- **Browse tags** — declare output `modalities` in frontmatter. Add curated `use_cases`
+  where applicable and verified `capabilities` such as `moe`, `reasoning`, or `tool-calling`.
+  Declare `vlm`, `mllm`, and `dllm` as capabilities; the generator derives their use cases.
+  `dllm` identifies the model family. If the recipe serves only autoregressive decoding,
+  say so in the description. Reserve `highlights` for non-clickable details.
 - **NEW-tag hygiene** — the new page keeps `tag: NEW` (from the template). Scan the
   vendor dir for existing NEW and strip it from siblings; verify ≤1:
   `grep -rn 'tag: NEW' docs/cookbook/<category>/<Vendor>/` → at most one result. (Scan
   files; don't assume the first `docs.json` entry holds NEW.)
-- **Homepage card** — `docs/cookbook/<category>/intro.mdx`: if the org already has a
+- **Diffusion overview** — generated from the same model index as Browse. Do not add
+  a manual card. Keep checkpoint IDs and limitations in the recipe.
+- **Autoregressive homepage card** — `docs/cookbook/autoregressive/intro.mdx`: if the org already has a
   `<Card>`, update only its `href` (keep `img`). If the org is **new**, add a `<Card>`
   (title = nav-group name; keep card order aligned with `docs.json`) **and create its logo**:
   ask the user for the brand logo, then generate the conforming **icon-only 940×525 RGBA
@@ -216,7 +217,12 @@ least one real deployment or capability boundary. Put orthogonal runtime feature
 
 ## Phase 3 — Validate
 
+Generate the recipe tag row and directory index from the same frontmatter. The first
+command exits 1 if it updated files; review the changes and rerun with `--check`.
+
 ```bash
+node docs/scripts/gen_cookbook_model_index.mjs
+node docs/scripts/gen_cookbook_model_index.mjs --check
 cd docs
 mint validate        # frontmatter, missing nav entries, MDX/JSX errors
 mint broken-links
@@ -228,6 +234,9 @@ Playground inherits the Deploy selection live; each axis toggle produces the exp
 diff; Docker mode wraps in `docker run` with the right image; multi-node cells emit the
 hints + `--nnodes N`; cURL resolves the model name; the NEW badge shows on the new page
 and is gone from same-vendor siblings; the homepage card points to the new model.
+
+**Day-0:** if the model PR is not on `main` yet, add the model to `BRANCH_ONLY_CLI_MODES` in
+`test/registered/unit/cli/test_serve_backends.py`; the model PR removes it.
 
 ## Phase 4 — Interactive testing
 
@@ -250,7 +259,7 @@ parser's output shape; each runnable block gets an `**Output Example:**`).
 
 For diffusion pages, follow the category-specific Quick start and capability contract in
 `references/diffusion-authoring.md`. Run `node docs/scripts/check_cookbook_configs.mjs` to
-verify the tag widget and introduction structure before rendering the page.
+verify the command builder and introduction structure before rendering the page.
 
 ## Phase 6 — Review
 
@@ -267,7 +276,9 @@ git checkout -b add-<model>-cookbook
 git add docs/src/snippets/configs/<hf-org>/<slug>.jsx \
         docs/src/snippets/configs/<hf-org>/<slug>-benchmarks.jsx \
         docs/cookbook/<category>/<Vendor>/<Model>.mdx \
-        docs/docs.json docs/cookbook/<category>/intro.mdx
+        docs/src/snippets/cookbook/model-index.jsx \
+        docs/docs.json
+# For autoregressive recipes only, also stage the homepage card if it changed.
 git commit -m "Add <Display-Name> cookbook"
 git push -u origin add-<model>-cookbook
 gh pr create --title "[Doc] cookbook: Add <Display-Name> cookbook" --body "..."
