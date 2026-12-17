@@ -288,6 +288,9 @@ class _PendingL3Move(NamedTuple):
     node_id: NodeId
     # The reloaded span's host slots; a split may move some to another node.
     host_value: torch.Tensor
+    # ExclusiveL3Tracker.frees at the reload: a slot freed since may now hold
+    # the node's (or another node's) page in new slots.
+    frees: int
     keys: list[str]
     pool_transfers: Optional[list[PoolTransfer]]
     extra_info: HiCacheStorageExtraInfo
@@ -1629,6 +1632,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 due=time.monotonic() + self._l3_move_delay_s,
                 node_id=node_id,
                 host_value=reloaded,
+                frees=self._exclusive_l3.frees,
                 keys=list(operation.hash_value[first:last]),
                 pool_transfers=(
                     operation.pool_transfers
@@ -1643,14 +1647,20 @@ class UnifiedRadixCache(BasePrefixCache):
     def _remove_due_l3_copies(self) -> None:
         """Queue the removal of each due reload's L3 copy behind this stage's
         pending writes, unless the node left the tree (the copy is then the only
-        one) or any page of the reloaded span was written again or is being
-        written meanwhile (the removal would delete that write)."""
+        one), any slot of the reloaded span was freed (e.g. a host duplicate
+        reclaimed, then the node backed up to new slots and written again), or
+        any page of the span was written again or is being written meanwhile
+        (the removal would delete that write)."""
         pending, tracker = self._l3_pending_moves, self._exclusive_l3
         now = time.monotonic()
         while pending and pending[0].due <= now:
             move = pending.popleft()
             left_tree = not self._tree_has_node(move.node_id)
-            if left_tree or tracker.any_stored_or_writing(move.host_value):
+            if (
+                left_tree
+                or tracker.freed_since(move.host_value, move.frees)
+                or tracker.any_stored_or_writing(move.host_value)
+            ):
                 tracker.counters.move_cancelled_tokens += move.tokens
                 continue
             self.cache_controller.remove_storage_pages(
