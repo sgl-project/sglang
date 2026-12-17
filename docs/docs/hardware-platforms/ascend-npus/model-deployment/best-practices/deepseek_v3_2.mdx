@@ -112,7 +112,7 @@ do
         --disaggregation-bootstrap-port 8998 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --watchdog-timeout 9000 \
         --mem-fraction-static 0.73 \
         --disable-radix-cache \
@@ -163,7 +163,7 @@ do
         --dist-init-addr ${D_IP[0]}:5000 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --enable-dp-attention --dp-size 8 \
         --ep 32 \
         --moe-dense-tp-size 1 \
@@ -309,7 +309,7 @@ do
         --disaggregation-bootstrap-port 8998 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --watchdog-timeout 9000 \
         --mem-fraction-static 0.73 \
         --disable-radix-cache \
@@ -360,7 +360,7 @@ do
         --dist-init-addr ${D_IP[0]}:5000 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --enable-dp-attention --dp-size 8 \
         --ep 32 \
         --moe-dense-tp-size 1 \
@@ -505,7 +505,7 @@ do
         --disaggregation-bootstrap-port 8998 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --watchdog-timeout 9000 \
         --mem-fraction-static 0.73 \
         --disable-radix-cache \
@@ -556,7 +556,7 @@ do
         --dist-init-addr ${D_IP[0]}:5000 \
         --node-rank $i \
         --nnodes 2 \
-        --tp 32 \
+        --tp-size 32 \
         --enable-dp-attention --dp-size 8 \
         --ep 32 \
         --moe-dense-tp-size 1 \

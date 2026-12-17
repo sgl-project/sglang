@@ -103,7 +103,7 @@ python3 -m sglang.launch_server \
     --speculative-num-draft-tokens 5 \
     --disable-radix-cache \
     --enable-dp-lm-head \
-    --tp 16 \
+    --tp-size 16 \
     --mem-fraction-static 0.78 \
     --cuda-graph-bs-decode 1 \
     --reasoning-parser qwen3 \
@@ -207,7 +207,7 @@ python3 -m sglang.launch_server \
     --speculative-eagle-topk 1 \
     --speculative-num-draft-tokens 4 \
     --speculative-draft-model-quantization unquant \
-    --tp 16 \
+    --tp-size 16 \
     --dp-size 16 \
     --enable-dp-attention \
     --enable-dp-lm-head \
