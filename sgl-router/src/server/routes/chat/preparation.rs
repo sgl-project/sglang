@@ -408,11 +408,12 @@ impl Preprocessor {
                 .vision_profile(&model.0)
                 .with_mm_process_config(mm_process_config),
         );
-        // Parse the full body when rendering/routing needs text tokens, or when
-        // the request carries images and the model supports exact visual token
-        // computation (so inline image dimensions and options are not discarded
-        // on load-only / no-forwarding routes).
+        // Parse the full body when rendering/routing needs text tokens, when the
+        // caller supplied `input_ids` (so we read their exact length without
+        // tokenizing or adding visual tokens), or when the request carries
+        // images and the model supports exact visual token computation.
         let needs_body_parse = needs_tokens
+            || fields.has_caller_input_ids
             || (path == CHAT_PATH
                 && fields.media.images > 0
                 && vision_profile.supports_exact_computation());
@@ -425,7 +426,20 @@ impl Preprocessor {
                 request_tokens_for_worker(&self.tokenizers, &model, parsed_body, mistral_common)
             })
         } else {
-            None
+            parsed_body.as_ref().and_then(|parsed_body| {
+                has_caller_input_ids(parsed_body)
+                    .then(|| Deserialize::deserialize(&parsed_body["input_ids"]).ok())
+                    .flatten()
+                    .map(|ids: Vec<u32>| {
+                        let prompt_token_count = ids.len();
+                        RequestTokens {
+                            ids,
+                            prompt_token_count,
+                            rendered_from_chat: false,
+                            source: TokenSource::CallerInputIds,
+                        }
+                    })
+            })
         };
         // Routing tokens can replace engine tokenization only for supported chat templates.
         let forwarding = forwarding_scope
@@ -881,12 +895,12 @@ impl PreparedRequest {
                 TokenSource::RenderedChat { image_placeholders } => TokenCount::exact(
                     self.base_input_tokens.saturating_sub(image_placeholders) as u64,
                 ),
-                // Raw text fallback lacks chat template framing tokens: keep
-                // as a verified lower bound, never an exact upper bound.
-                TokenSource::ExtractedTextFallback => TokenCount::heuristic(
-                    self.base_input_tokens as u64,
-                    self.base_input_tokens as u64,
-                ),
+                // Raw text fallback may extract parts the chat template drops
+                // (e.g. `thinking` parts when explicit `reasoning_content` is
+                // set), so it is NEVER a verified lower bound.
+                TokenSource::ExtractedTextFallback => {
+                    TokenCount::heuristic(self.base_input_tokens as u64, 0)
+                }
                 TokenSource::CallerInputIds => unreachable!(),
             },
             // Untokenized request: strip raw JSON `image_url` string bytes
@@ -1114,6 +1128,8 @@ pub(super) struct RoutingFields {
     sampling: [SamplingValue; SamplingField::ALL.len()],
     // Preserve both string and list IDs without retaining their contents.
     caller_set_rid: bool,
+    /// Caller supplied a non-null `input_ids` field.
+    has_caller_input_ids: bool,
     /// A completions `prompt` listing several prompts, as strings or id lists.
     prompt_batch: bool,
     /// Media content parts of chat `messages`, counted without retaining them.
@@ -1279,6 +1295,7 @@ enum RequestKey {
     Routing(RoutingKey),
     Sampling(SamplingField),
     Rid,
+    InputIds,
     Prompt,
     Messages,
     ReturnRoutedExperts,
@@ -1304,6 +1321,7 @@ impl<'de> Deserialize<'de> for RequestKey {
                     "max_tokens" => RequestKey::Routing(RoutingKey::MaxTokens),
                     "max_completion_tokens" => RequestKey::Routing(RoutingKey::MaxCompletionTokens),
                     "rid" => RequestKey::Rid,
+                    "input_ids" => RequestKey::InputIds,
                     "prompt" => RequestKey::Prompt,
                     "messages" => RequestKey::Messages,
                     "return_routed_experts" => RequestKey::ReturnRoutedExperts,
@@ -1368,6 +1386,9 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                 }
                 RequestKey::Rid => {
                     fields.caller_set_rid = map.next_value::<Option<IgnoredAny>>()?.is_some();
+                }
+                RequestKey::InputIds => {
+                    fields.has_caller_input_ids = map.next_value::<Option<IgnoredAny>>()?.is_some();
                 }
                 RequestKey::Prompt => {
                     let prompt = map.next_value::<Value>()?;
@@ -3584,9 +3605,11 @@ mod tests {
             tokens: TokenCount::exact(48),
         });
         assert_eq!(text_only.input_token_count, 5 + 48);
+        // Raw text fallback contributes 0 to verified `lower_bound`; only the
+        // exact image tokens (48) contribute to `lower_bound`.
         assert_eq!(
             text_only.sequence_token_bounds(),
-            TokenCount::heuristic(53, 53)
+            TokenCount::heuristic(53, 48)
         );
 
         // Case 1b: caller-supplied `input_ids` skips visual token addition

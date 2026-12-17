@@ -281,6 +281,15 @@ impl TokenizerRegistry {
                     let model = ChatModel::for_formatter(processor);
                     me.chat_model.chat_encoding_spec = model.chat_encoding_spec;
                     me.chat_model.deepseek = model.deepseek;
+                    if let Some(token) = processor.media_placeholders().image {
+                        if let Some(tokenizer) = me.get(&m.id) {
+                            if let Ok(Some(id)) = tokenizer.token_to_id(token) {
+                                if !me.media_token_ids.contains(&id) {
+                                    me.media_token_ids.push(id);
+                                }
+                            }
+                        }
+                    }
                 }
                 me.formatters
                     .insert(m.id.clone(), Arc::new(ChatFormatterEntry::new(formatter)));

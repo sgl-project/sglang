@@ -665,7 +665,7 @@ impl ChatFormatter {
             }
         }
         let (prompt, prefix, images) = if let Some(formatter) = self.processor.as_ref() {
-            if !text_only_chat(request) {
+            if formatter.media_placeholders().image.is_some() && has_image_part(request) {
                 let rendered = formatter
                     .render_request_with_media(request.clone(), &self.worker_defaults)
                     .context("render chat with media")?;
@@ -728,6 +728,19 @@ fn text_only_chat(request: &JsonValue) -> bool {
     request["messages"]
         .as_array()
         .is_none_or(|messages| messages.iter().all(text_only))
+}
+
+/// Whether any message content array contains an image part (`image_url` / `image`).
+fn has_image_part(request: &JsonValue) -> bool {
+    request["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["content"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| matches!(part["type"].as_str(), Some("image_url" | "image")))
+            })
+        })
+    })
 }
 
 /// Text where two encoders of one `tokenizer.json` can split differently:

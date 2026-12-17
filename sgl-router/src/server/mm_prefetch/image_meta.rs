@@ -140,7 +140,7 @@ pub fn parse_inline_image_dimensions(url: &str) -> Option<(u32, u32)> {
             return None;
         }
         payload
-    } else if url.contains("://") || url.starts_with('/') {
+    } else if url.contains("://") {
         return None;
     } else {
         url
@@ -445,7 +445,10 @@ mod tests {
     #[test]
     fn estimates_request_images_from_data_url_and_unknown_http() {
         let b64 = base64::engine::general_purpose::STANDARD.encode(make_png(560, 280));
+        let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(make_jpeg(560, 280, None));
+        assert!(jpeg_b64.starts_with("/9j/"));
         assert_eq!(parse_inline_image_dimensions(&b64), Some((560, 280)));
+        assert_eq!(parse_inline_image_dimensions(&jpeg_b64), Some((560, 280)));
         assert_eq!(
             parse_inline_image_dimensions(&format!("data:image/png;base64,{b64}")),
             Some((560, 280))
@@ -454,6 +457,7 @@ mod tests {
             parse_inline_image_dimensions("https://example.com/a.png"),
             None
         );
+        assert_eq!(parse_inline_image_dimensions("/tmp/not_base64.png"), None);
 
         let req = json!({
             "model": "m",
