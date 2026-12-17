@@ -115,7 +115,7 @@ def fused_recurrent_kda_fwd(
     # else:
     #     stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
     fused_recurrent_gated_delta_rule_fwd_kernel[grid](
         q=q,
         k=k,
@@ -1168,6 +1168,7 @@ def chunk_kda_fwd(
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
         chunk_offsets=chunk_offsets,
+        **({"inplace_v_new": True} if not is_intel else {}),
     )
     del w, u, kg
 
