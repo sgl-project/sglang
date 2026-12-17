@@ -10,7 +10,7 @@ import ctypes
 import functools
 from dataclasses import dataclass
 
-from sglang.srt.live_update.cuda_graph.spec import Launch
+from sglang.srt.live_update.cuda_graph.spec import GraphUpdateRefused, Launch
 
 try:
     from cuda.bindings import driver as cu
@@ -102,14 +102,20 @@ class KernelNode:
 
 
 def kernel_nodes(graph) -> list[KernelNode]:
-    kernel = cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL
-    return [
-        KernelNode(
-            x, ok(cu.cuGraphKernelNodeGetParams(x), "cuGraphKernelNodeGetParams")
-        )
-        for x in nodes(graph)
-        if ok(cu.cuGraphNodeGetType(x), "cuGraphNodeGetType") == kernel
-    ]
+    """Flat scans must neither miss a child launch nor edit it via its parent."""
+    kernels = []
+    for node in nodes(graph):
+        kind = ok(cu.cuGraphNodeGetType(node), "cuGraphNodeGetType")
+        if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH:
+            raise GraphUpdateRefused("flat kernel scan cannot cover a child graph")
+        if kind == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
+            kernels.append(kernel_node_at(node))
+    return kernels
+
+
+def child_graph(node):
+    """Borrow the embedded graph. Its parent node owns it, including on a clone."""
+    return ok(cu.cuGraphChildGraphNodeGetGraph(node), "cuGraphChildGraphNodeGetGraph")
 
 
 def edges(graph) -> list[tuple[object, object, object]]:
@@ -244,11 +250,16 @@ def node_kind(node) -> str:
         return "memcpy"
     if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EMPTY:
         return "empty"
-    if t in (
-        cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_WAIT_EVENT,
-        cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EVENT_RECORD,
-    ):
-        return "sync"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_WAIT_EVENT:
+        return "event_wait"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EVENT_RECORD:
+        return "event_record"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT:
+        return "semaphore_wait"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL:
+        return "semaphore_signal"
+    if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_GRAPH:
+        return "child"
     if t == cu.CUgraphNodeType.CU_GRAPH_NODE_TYPE_HOST:
         return "host"
     return f"other ({t})"
@@ -273,11 +284,7 @@ def memcpy_params(node):
     return ok(cu.cuGraphMemcpyNodeGetParams(node), "cuGraphMemcpyNodeGetParams")
 
 
-def linear_device_copy(p) -> tuple[int, int, int]:
-    """Return candidate addresses; the caller must bind both to known GPU buffers."""
-    device = cu.CUmemorytype.CU_MEMORYTYPE_DEVICE
-    if p.srcMemoryType != device or p.dstMemoryType != device:
-        raise ValueError("region memcpy requires device-to-device memory")
+def _check_linear_copy(p) -> None:
     if (
         p.Height != 1
         or p.Depth != 1
@@ -292,6 +299,27 @@ def linear_device_copy(p) -> tuple[int, int, int]:
         or p.dstLOD
     ):
         raise ValueError("region memcpy requires a nonempty linear copy")
+
+
+def check_table_upload(p, src: int, dst: int, size: int) -> None:
+    """Only remove the exact H2D node created by the region table helper."""
+    _check_linear_copy(p)
+    if (
+        p.srcMemoryType != cu.CUmemorytype.CU_MEMORYTYPE_HOST
+        or p.dstMemoryType != cu.CUmemorytype.CU_MEMORYTYPE_DEVICE
+        or int(p.srcHost) != src
+        or int(p.dstDevice) != dst
+        or p.WidthInBytes != size
+    ):
+        raise ValueError("region table upload descriptor mismatch")
+
+
+def linear_device_copy(p) -> tuple[int, int, int]:
+    """Return candidate addresses; the caller must bind both to known GPU buffers."""
+    device = cu.CUmemorytype.CU_MEMORYTYPE_DEVICE
+    if p.srcMemoryType != device or p.dstMemoryType != device:
+        raise ValueError("region memcpy requires device-to-device memory")
+    _check_linear_copy(p)
     return int(p.srcDevice), int(p.dstDevice), int(p.WidthInBytes)
 
 

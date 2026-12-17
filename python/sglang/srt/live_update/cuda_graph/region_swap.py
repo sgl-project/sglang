@@ -19,6 +19,7 @@ from sglang.srt.live_update.cuda_graph.capture import (
 )
 from sglang.srt.live_update.cuda_graph.registry import (
     OpSite,
+    _capture_uploads,
     get_registry,
     region_copy_binding,
     region_dispatch,
@@ -95,6 +96,18 @@ def region_launch(
         digest = hashlib.sha256(repr((before, after)).encode()).hexdigest()
         return f"private:{src}:{dst}:{digest}"
     scratch = site.kwargs.get("scratch")
+    table = site.kwargs.get("table")
+    if site.child_signature and any(n.kind != "kernel" for n in chain):
+        raise GraphUpdateRefused("replace a child graph with a flat kernel chain")
+    if table is not None:
+        if any(n.kind != "kernel" for n in chain):
+            raise GraphUpdateRefused(
+                "a cached region table requires a kernel-only launcher"
+            )
+        slots[table.ptr] = len(slots)
+        if not any(n.args_buf.bindings({table.ptr: 0}) for n in chain):
+            raise GraphUpdateRefused("launcher did not bind the cached region table")
+    start = end = 0
     if scratch is not None:
         start, end = scratch.ptr, scratch.ptr + scratch.shape[0]
     launch = []
@@ -114,7 +127,7 @@ def region_launch(
                     p.blockDimZ,
                     p.sharedMemBytes,
                     node.args_buf.bindings(slots)
-                    if scratch is None
+                    if scratch is None and table is None and not site.child_signature
                     else node.args_buf.normalized(slots, scratch=(start, end)),
                     driver.pdl_signature(node.incoming_pdl)
                     if node.incoming_pdl is not None
@@ -147,6 +160,15 @@ def region_launch(
     return f"scratch:{scratch.shape[0]}:{digest}"
 
 
+def _replay_once(raw):
+    executable = driver.instantiate(raw)
+    try:
+        driver.launch(executable, torch.cuda.current_stream().cuda_stream)
+        torch.cuda.synchronize()
+    finally:
+        driver.destroy_exec(executable)
+
+
 def verify_schedule_swap(
     swap: RegionSwap, old_fn: Callable, new_fn: Callable, samples: Sequence[tuple]
 ) -> RegionSwap:
@@ -177,14 +199,6 @@ def verify_schedule_swap(
         outputs = result if isinstance(result, tuple) else (result,)
         return g, raw, outputs, schedule_trace(raw, site)
 
-    def replay(raw):
-        executable = driver.instantiate(raw)
-        try:
-            driver.launch(executable, torch.cuda.current_stream().cuda_stream)
-            torch.cuda.synchronize()
-        finally:
-            driver.destroy_exec(executable)
-
     verified, bad = {}, []
     for i, sample in enumerate(samples):
         try:
@@ -197,7 +211,7 @@ def verify_schedule_swap(
                     f"extra edges {len(waits)} -> {len(remaining)}, "
                     f"matching launches and edges={actual == target}"
                 )
-            replay(fresh)
+            _replay_once(fresh)
             if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
                 raise ValueError("new schedule modified inputs")
             for pruned in (False, True):
@@ -208,7 +222,7 @@ def verify_schedule_swap(
                     dst.reshape(-1).view(torch.uint8).copy_(
                         src.reshape(-1).view(torch.uint8).bitwise_not()
                     )
-                replay(raw)
+                _replay_once(raw)
                 if not all(_same_bytes(a, b) for a, b in zip(got, want)):
                     raise ValueError("schedule output mismatch")
                 if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
@@ -430,6 +444,8 @@ def verify_region_swap(
     This does not relax input, state, integer, private-target or template checks.
     With ``scratch_bytes``, the launcher additionally receives a private uint8 ``scratch``
     tensor. Every replay must initialize the bytes it reads, regardless of previous contents.
+    A reference using ``upload_region_table`` supplies a read-only ``table=`` to the
+    replacement. The table belongs to the graph, not an evictable operator cache.
 
     ``template_args`` or ``template_chain`` declares the ABI, not permission to
     reuse launches. Bind matching RegionDispatch annotations to both functions.
@@ -556,11 +572,27 @@ def _verify_region_launcher(
                 raise ValueError("invalid mutable input slot")
             args = tuple(t.clone() for t in sample)
             g = torch.cuda.CUDAGraph(keep_graph=True)
-            with get_registry().suspended(), torch.cuda.graph(g):
+            with (
+                get_registry().suspended(),
+                torch.cuda.graph(g),
+                _capture_uploads() as uploads,
+            ):
                 result = reference(*args)
             raw = driver.as_graph(g.raw_cuda_graph())
             site = region_site(swap.region, tuple(driver.nodes(raw)), args, result)
+            if uploads:
+                site.upload = uploads[0]
             nodes = site.nodes = region_nodes(raw, site.nodes, site=site)
+            if (uploads or site.child_signature) and (
+                swap.templated
+                or private_target is not None
+                or mutable_inputs
+                or tolerances
+                or unordered_rows
+            ):
+                raise ValueError(
+                    "region tables and child graphs require a stateless byte-exact canary"
+                )
             outputs = result if isinstance(result, tuple) else (result,)
             ref_args = tuple(
                 t.clone() if j in mutable_inputs else t for j, t in enumerate(args)
@@ -577,13 +609,29 @@ def _verify_region_launcher(
                 raise ValueError("reference changed I/O layout during capture")
             if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
                 raise ValueError("reference modified inputs")
+            if site.child_signature:
+                # A captured child can be a different implementation from eager.
+                # Prove the original binding before deleting the wrapper.
+                for dst, src in zip(outputs, want, strict=True):
+                    dst.reshape(-1).view(torch.uint8).copy_(
+                        src.reshape(-1).view(torch.uint8).bitwise_not()
+                    )
+                _replay_once(raw)
+                if not all(_same_bytes(a, b) for a, b in zip(args, sample)):
+                    raise ValueError("child graph modified inputs")
+                if not all(_same_bytes(a, b) for a, b in zip(outputs, want)):
+                    raise ValueError("child graph differs from eager reference")
             canonical = _canonical_rows(want, unordered_rows)
             scratch = None
-            if swap.scratch_bytes:
-                scratch = torch.empty(
-                    swap.scratch_bytes, dtype=torch.uint8, device=args[0].device
+            if swap.scratch_bytes or site.upload is not None:
+                workspace = torch.empty(
+                    swap.scratch_bytes + site.table_bytes,
+                    dtype=torch.uint8,
+                    device=args[0].device,
                 )
-                site = site.with_scratch(scratch)
+                site = site.bind_workspace(workspace, swap.scratch_bytes)
+                if swap.scratch_bytes:
+                    scratch = workspace[: swap.scratch_bytes]
             tmp, (chain,) = capture_op_params(
                 new_fn,
                 [site],
@@ -628,6 +676,15 @@ def _verify_region_launcher(
                         outputs[unordered_rows[0]].fill_(-2)
                     driver.launch(executable, torch.cuda.current_stream().cuda_stream)
                     torch.cuda.synchronize()
+                    if site.upload is not None:
+                        cached = workspace[
+                            swap.scratch_bytes : swap.scratch_bytes
+                            + site.upload.host.nbytes
+                        ]
+                        if not _same_bytes(cached.cpu(), site.upload.host):
+                            raise ValueError(
+                                "launcher modified the cached region table"
+                            )
                     actual = _canonical_rows(outputs, unordered_rows)
                     for j, (got, target) in enumerate(
                         zip(actual, canonical, strict=True)

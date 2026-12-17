@@ -67,6 +67,9 @@ from sglang.srt.live_update.plan import Plan
 
 logger = logging.getLogger(__name__)
 
+# Safe to skip only when counting CUfunctions, not when editing a chain.
+_NON_KERNEL_LEAVES = topology.BOUNDARY_KINDS | {"memset", "memcpy", "empty"}
+
 
 @dataclass
 class _Patched:
@@ -220,7 +223,7 @@ def _check_source_coverage(entries: Sequence[GraphEntry], gp: GraphPlan) -> None
             kind = driver.node_kind(node)
             # Events and host callbacks have no CUfunction (CUDA forbids making
             # CUDA calls from a host node). Never skip child or conditional graphs.
-            if kind in ("memset", "memcpy", "empty", "sync", "host"):
+            if kind in _NON_KERNEL_LEAVES:
                 continue
             if kind != "kernel":
                 raise GraphUpdateRefused(f"cannot check source coverage of {kind} node")
@@ -336,14 +339,14 @@ class CudaGraphUpdater:
         swaps: Optional[Sequence[GraphSwap]] = None,
         edits: Sequence[TopologyEdit] = (),
     ) -> GraphPlan:
-        inventory = self.inventory(swaps or (), edits=edits)
-        gp = plan_graph_update(
-            plan=plan,
-            inventory=inventory,
-            swaps=swaps,
-            edits=edits,
-        )
         try:
+            inventory = self.inventory(swaps or (), edits=edits)
+            gp = plan_graph_update(
+                plan=plan,
+                inventory=inventory,
+                swaps=swaps,
+                edits=edits,
+            )
             if gp.op_swaps:
                 _check_op_communication(self.registry.entries(), gp.op_swaps)
             if gp.source_modules or (gp.swaps and gp.op_swaps):
@@ -361,7 +364,8 @@ class CudaGraphUpdater:
             if entry not in workspaces:
                 workspaces[entry] = entry.scratch.copy()
             buffers = workspaces[entry]
-            if not swap.scratch_bytes:
+            row_bytes = swap.scratch_bytes + max(site.table_bytes for site in sites)
+            if not row_bytes:
                 buffers.pop(swap.region, None)
                 bound.extend(sites)
                 continue
@@ -369,13 +373,14 @@ class CudaGraphUpdater:
             if any(s.args[0].device_index != device for s in sites):
                 raise GraphUpdateRefused("region scratch requires a single device")
             slab = torch.empty(
-                (len(sites), swap.scratch_bytes),
+                (len(sites), row_bytes),
                 dtype=torch.uint8,
                 device=f"cuda:{device}",
             )
             buffers[swap.region] = slab
             bound.extend(
-                s.with_scratch(row) for s, row in zip(sites, slab, strict=True)
+                s.bind_workspace(row, swap.scratch_bytes)
+                for s, row in zip(sites, slab, strict=True)
             )
         return bound
 
@@ -490,10 +495,14 @@ class CudaGraphUpdater:
                         for i, (site, links) in enumerate(
                             zip(recorded, incident, strict=True)
                         ):
-                            if old_scratch is not None:
+                            if old_scratch is not None and site.upload is None:
                                 site = site.with_scratch(old_scratch[i])
                             region_nodes(
-                                entry.template, site.nodes, incident=links, site=site
+                                entry.template,
+                                site.nodes,
+                                incident=links,
+                                site=site,
+                                cached_table=old_scratch is not None,
                             )
                     except ValueError as exc:
                         raise GraphUpdateRefused(f"region {name}: {exc}") from exc
@@ -545,7 +554,9 @@ class CudaGraphUpdater:
                         )
                 if region and not templated:
                     launch = region_launch(bound, chain, swap.private_modules)
-                    if not swap.accepts_launch(site.region_signature, launch):
+                    if not swap.accepts_launch(
+                        site.verification_signature(templated=False), launch
+                    ):
                         # Plain out launchers can retry the original implementation
                         # against this plan. A variant miss needs another rank vote.
                         refusal = (
@@ -871,13 +882,23 @@ class CudaGraphUpdater:
         templates), torch executables shadowed by an installed one, and what undoing ``receipts`` would restore."""
         refs: collections.Counter = collections.Counter()
 
-        def count(template) -> None:
+        def count(template, depth=0) -> None:
             for node in driver.nodes(template):
                 kind = driver.node_kind(node)
                 if kind == "kernel":
                     refs[driver.kernel_node_at(node).func] += 1
-                elif kind not in ("memset", "memcpy", "empty", "sync", "host"):
-                    # A top-level kernel scan would miss nested/conditional launches.
+                elif kind == "child":
+                    if depth >= topology.MAX_CHILD_DEPTH:
+                        raise GraphUpdateRefused("child graph nesting limit exceeded")
+                    try:
+                        # Count every embedded launch, including repeated functions
+                        # in sibling branches and the original graph held for undo.
+                        count(driver.child_graph(node), depth + 1)
+                    except (RuntimeError, ValueError) as exc:
+                        raise GraphUpdateRefused(
+                            f"cannot check child graph references: {exc}"
+                        ) from exc
+                elif kind not in _NON_KERNEL_LEAVES or (depth and kind != "empty"):
                     raise GraphUpdateRefused(f"cannot check references of {kind} node")
 
         for e in self.registry.entries():

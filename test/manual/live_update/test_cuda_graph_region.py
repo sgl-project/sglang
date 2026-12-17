@@ -2,8 +2,12 @@
 
 Optional real SANA-Video case: set SGLANG_REGION_ROPE_DIR to a directory containing
 {before,after}/interleaved_rope_fp64.cuh from 952a33f671^ and 952a33f671 respectively.
+Optional Pillow RGB case: SGLANG_REGION_RESIZE_DIR/{before,after}/resize.py
+from 326799dc73^ and 326799dc73 respectively.
 """
 
+import ctypes
+import importlib.util
 import os
 import time
 import unittest
@@ -17,7 +21,7 @@ import torch  # noqa: E402
 import triton  # noqa: E402
 import triton.language as tl  # noqa: E402
 
-from sglang.srt.live_update.cuda_graph import driver, native  # noqa: E402
+from sglang.srt.live_update.cuda_graph import arguments, driver, native  # noqa: E402
 from sglang.srt.live_update.cuda_graph.probe import (  # noqa: E402
     verify_region_swap,
     verify_schedule_swap,
@@ -26,6 +30,7 @@ from sglang.srt.live_update.cuda_graph.registry import (  # noqa: E402
     RegionDispatch,
     get_registry,
     recorded_region,
+    upload_region_table,
 )
 from sglang.srt.live_update.cuda_graph.spec import (  # noqa: E402
     GraphAction,
@@ -40,6 +45,7 @@ from sglang.srt.live_update.recorder import Stage  # noqa: E402
 
 PLAN = Plan(level=Level.MODEL_FORWARD, rerun=(Stage.GRAPHS,))
 ROPE_DIR = os.getenv("SGLANG_REGION_ROPE_DIR")
+RESIZE_DIR = os.getenv("SGLANG_REGION_RESIZE_DIR")
 ABS_DISPATCH = RegionDispatch("abs", static=True)
 
 
@@ -59,6 +65,12 @@ def _split(x, *, out):
 
 
 @triton.jit
+def _add_table(src, table, dst):
+    i = tl.arange(0, 64)
+    tl.store(dst + i, tl.load(src + i) + tl.load(table + i))
+
+
+@triton.jit
 def _unary(src, dst, NEGATE: tl.constexpr):
     i = tl.arange(0, 64)
     x = tl.load(src + i)
@@ -66,6 +78,14 @@ def _unary(src, dst, NEGATE: tl.constexpr):
         tl.store(dst + i, -x)
     else:
         tl.store(dst + i, tl.abs(x))
+
+
+@triton.jit
+def _neg_and_abs(src, neg, absolute):
+    i = tl.arange(0, 64)
+    x = tl.load(src + i)
+    tl.store(neg + i, -x)
+    tl.store(absolute + i, tl.abs(x))
 
 
 @triton.jit
@@ -874,6 +894,571 @@ class TestRegionSwap(unittest.TestCase):
             GraphAction.RECAPTURE,
         )
         self.assertEqual(e.installed, 0)
+
+    def _child_fixture(self):
+        cu = driver.cu
+        dst = torch.empty_like(self.x)
+        # Preload two kernels and borrow their launch configurations. Bind
+        # fresh input/output addresses for each sample and live call.
+        seeds = {}
+        for negate in (False, True):
+            _unary[(1,)](self.x, dst, negate)
+            g = torch.cuda.CUDAGraph(keep_graph=True)
+            with self.reg.suspended(), torch.cuda.graph(g):
+                _unary[(1,)](self.x, dst, negate)
+            (kernel,) = driver.kernel_nodes(driver.as_graph(g.raw_cuda_graph()))
+            seeds[negate] = (g, kernel)
+
+        def unary(graph, deps, negate, src, out):
+            _, kernel = seeds[negate]
+            args = arguments.OwnedArgs.bind_template(
+                (0, 1, bytes(8), bytes(8)), (src.data_ptr(), out.data_ptr())
+            )
+            return driver.add_kernel_node(
+                graph, deps, arguments.node_params(kernel, args)
+            )
+
+        def embed(build):
+            stream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
+            _, _, parent, deps, _, count = driver.ok(cu.cuStreamGetCaptureInfo(stream))
+            child = driver.ok(cu.cuGraphCreate(0))
+            try:
+                build(child)
+                node = driver.ok(
+                    cu.cuGraphAddChildGraphNode(parent, deps, count, child)
+                )
+            finally:
+                driver.destroy_graph(child)
+            flags = cu.CUstreamUpdateCaptureDependencies_flags.CU_STREAM_SET_CAPTURE_DEPENDENCIES
+            driver.ok(
+                cu.cuStreamUpdateCaptureDependencies(stream, [node], None, 1, flags)
+            )
+
+        return embed, unary, seeds[True][1].func
+
+    def test_child_graph_replaced_as_one_parent_node(self):
+        embed, unary, neg_func = self._child_fixture()
+
+        def reference(x, ops=(True, False)):
+            if not torch.cuda.is_current_stream_capturing():
+                return x.abs()
+            y = torch.empty_like(x)
+
+            def build(child):
+                prev = []
+                for negate in ops:
+                    prev = [unary(child, prev, negate, y if prev else x, y)]
+
+            embed(build)
+            return y
+
+        def launch(x, *, out):
+            _unary[(1,)](x, out[0], False)
+
+        def verify(fn):
+            return verify_region_swap(
+                RegionSwap(region="child", communication=KernelCommunication.LOCAL),
+                fn,
+                launch,
+                [(torch.ones_like(self.x),)],
+            )
+
+        swap = verify(reference)
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        wrong = verify(lambda x: reference(x, (True,)))
+        self.assertIn("child graph differs from eager", str(wrong.mismatches))
+        other = verify(lambda x: reference(x, (False,)))
+        self.assertFalse(other.mismatches, other.mismatches)
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            y = self.reg.record_region("child", reference, self.x + 1)
+            z = y + 2
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        self.assertFalse(entry.record_errors, entry.record_errors)
+        self.assertIs(
+            self.step.decide(plan=PLAN, swaps=[other]).action, GraphAction.RECAPTURE
+        )
+        with self.assertRaisesRegex(GraphUpdateRefused, "flat kernel scan"):
+            driver.kernel_nodes(entry.template)
+
+        def check(kind, step):
+            (site,) = entry.sites
+            self.assertEqual([driver.node_kind(n) for n in site.nodes], [kind])
+            # The negation disappears from the active graph but undo still needs it.
+            self.assertGreater(step.references()[neg_func], 0)
+            for _ in range(2):
+                self.x.normal_()
+                g.replay()
+                self.assertTrue(torch.equal(z, (self.x + 1).abs() + 2))
+
+        check("child", self.step)
+        for use_native in (False, True):
+            step = GraphStep(CudaGraphUpdater(native_splice=use_native))
+            plan = step.decide(plan=PLAN, swaps=[swap])
+            self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
+            receipt = step.rebuild(op_impls={"child": launch})
+            try:
+                self.assertEqual(receipt.native_batches, int(use_native))
+                check("kernel", step)
+            finally:
+                step.undo()
+            check("child", step)
+
+    def test_nested_fork_join_child_replay_and_undo(self):
+        cu = driver.cu
+        embed, unary, neg_func = self._child_fixture()
+
+        def reference(x, *, serial=False, nested=True):
+            if not torch.cuda.is_current_stream_capturing():
+                return x.neg(), x.abs()
+            neg, absolute = torch.empty_like(x), torch.empty_like(x)
+
+            def left(graph, deps):
+                # All intermediates use the same declared output buffer.
+                a = unary(graph, deps, True, x, neg)
+                b = unary(graph, [a], True, neg, neg)
+                return unary(graph, [b], True, neg, neg)
+
+            def build(child):
+                root = driver.add_empty_node(child, [])
+                if nested:
+                    inner = driver.ok(cu.cuGraphCreate(0))
+                    try:
+                        left(inner, [])
+                        a = driver.ok(
+                            cu.cuGraphAddChildGraphNode(child, [root], 1, inner)
+                        )
+                    finally:
+                        driver.destroy_graph(inner)
+                else:
+                    a = left(child, [root])
+                b = unary(child, [a if serial else root], False, x, absolute)
+                driver.add_empty_node(child, [a, b])
+
+            embed(build)
+            return neg, absolute
+
+        def fused(x, *, out):
+            _neg_and_abs[(1,)](x, out[0], out[1])
+
+        fused(self.x, out=(torch.empty_like(self.x), torch.empty_like(self.x)))
+
+        def verify(fn):
+            swap = verify_region_swap(
+                RegionSwap(region="branches", communication=KernelCommunication.LOCAL),
+                fn,
+                fused,
+                [(self.x,)],
+            )
+            self.assertFalse(swap.mismatches, swap.mismatches)
+            return swap
+
+        swap = verify(reference)
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            neg, absolute = self.reg.record_region("branches", reference, self.x + 1)
+            z = neg + absolute
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        self.assertFalse(entry.record_errors, entry.record_errors)
+        # Same functions, I/O and results, but different edges or nesting.
+        for fn in (
+            lambda x: reference(x, serial=True),
+            lambda x: reference(x, nested=False),
+        ):
+            other = verify(fn)
+            self.assertIs(
+                self.step.decide(plan=PLAN, swaps=[other]).action, GraphAction.RECAPTURE
+            )
+
+        def check(step, kind):
+            (site,) = entry.sites
+            self.assertEqual([driver.node_kind(n) for n in site.nodes], [kind])
+            self.assertGreaterEqual(step.references()[neg_func], 3)
+            for _ in range(2):
+                self.x.normal_()
+                g.replay()
+                x = self.x + 1
+                self.assertTrue(torch.equal(neg, -x))
+                self.assertTrue(torch.equal(absolute, x.abs()))
+                self.assertTrue(torch.equal(z, -x + x.abs()))
+
+        check(self.step, "child")
+        for use_native in (False, True):
+            step = GraphStep(CudaGraphUpdater(native_splice=use_native))
+            plan = step.decide(plan=PLAN, swaps=[swap])
+            self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
+            receipt = step.rebuild(op_impls={"branches": fused})
+            try:
+                self.assertEqual(receipt.native_batches, int(use_native))
+                check(step, "kernel")
+            finally:
+                step.undo()
+            check(step, "child")
+
+    def test_host_callbacks_run_once_at_each_boundary_only_on_replay(self):
+        cu = driver.cu
+        calls = []
+
+        @ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+        def observe(tag):
+            # No CUDA calls on the driver's callback thread.
+            calls.append(tag)
+
+        address = ctypes.cast(observe, ctypes.c_void_p).value
+
+        def notify(tag):
+            stream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
+            driver.ok(cu.cuLaunchHostFunc(stream, cu.CUhostFn(address), tag))
+
+        def surrounded(x):
+            notify(1)
+            y = x.neg().neg().abs()
+            notify(2)
+            return y
+
+        def interior(x):
+            y = x.neg()
+            notify(3)
+            return y.abs()
+
+        def injected(x, *, out):
+            _fused(x, out=out)
+            notify(4)
+
+        swap = self._canary(_fused)
+        spec = RegionSwap(region="abs", communication=KernelCommunication.LOCAL)
+        for ref, fn in ((surrounded, _fused), (torch.abs, injected)):
+            probe = verify_region_swap(spec, ref, fn, [(self.x,)])
+            self.assertIn("host", str(probe.mismatches))
+
+        for fn, opt_in in ((surrounded, False), (interior, True)):
+            rejected = torch.cuda.CUDAGraph()
+            with self.reg.scope("decode"), torch.cuda.graph(rejected):
+                self.reg.record_region(
+                    "abs", fn, self.x, preserve_host_callbacks=opt_in
+                )
+            plan = self.step.decide(plan=PLAN, swaps=[swap])
+            self.assertIs(plan.action, GraphAction.RECAPTURE, plan.reasons)
+            rejected.reset()
+
+        recorded = recorded_region("abs", preserve_host_callbacks=True)(surrounded)
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            y = recorded(self.x)
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        self.assertFalse(entry.record_errors, entry.record_errors)
+
+        def check(count):
+            (site,) = entry.sites
+            self.assertEqual(len(site.nodes), count)
+            hosts = {}
+            for n in driver.nodes(entry.template):
+                if driver.node_kind(n) == "host":
+                    params = driver.ok(cu.cuGraphHostNodeGetParams(n))
+                    self.assertEqual(int(params.fn), address)
+                    hosts[int(params.userData)] = int(n)
+            chain = [hosts[1], *map(int, site.nodes), hosts[2]]
+            self.assertCountEqual(
+                [(int(a), int(b)) for a, b, _ in driver.edges(entry.template)],
+                zip(chain, chain[1:]),
+            )
+            self.assertEqual(calls, [])
+            for _ in range(2):
+                self.x.normal_()
+                g.replay()
+                torch.cuda.synchronize()
+                self.assertEqual(calls, [1, 2])
+                calls.clear()
+                self.assertTrue(torch.equal(y, self.x.abs()))
+
+        check(3)
+        for use_native in (False, True):
+            step = GraphStep(CudaGraphUpdater(native_splice=use_native))
+            plan = step.decide(plan=PLAN, swaps=[swap])
+            self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
+            receipt = step.rebuild(op_impls={"abs": _fused})
+            try:
+                self.assertEqual(receipt.native_batches, int(use_native))
+                check(1)
+            finally:
+                step.undo()
+            check(3)
+        g.reset()
+
+    def test_external_events_survive_body_swap_and_undo(self):
+        producer, consumer = torch.cuda.Stream(), torch.cuda.Stream()
+        ready = torch.cuda.Event(external=True)
+        done = torch.cuda.Event(external=True)
+        ready.record(producer)
+        done.record()
+
+        def surrounded(x):
+            ready.wait()
+            y = x.neg().neg().abs()
+            done.record()
+            return y
+
+        # Verify the pure body, never wait on or signal a production event
+        # from an isolated canary.
+        swap = self._canary(_fused)
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            y = self.reg.record_region("abs", surrounded, self.x)
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        self.assertFalse(entry.record_errors, entry.record_errors)
+
+        def check(count):
+            (site,) = entry.sites
+            self.assertEqual(len(site.nodes), count)
+            nodes = driver.nodes(entry.template)
+            events = {
+                driver.node_kind(n): n for n in nodes if not driver.is_kernel_node(n)
+            }
+            self.assertEqual(set(events), {"event_wait", "event_record"})
+            wait, signal = events["event_wait"], events["event_record"]
+            cu = driver.cu
+            self.assertEqual(
+                int(driver.ok(cu.cuGraphEventWaitNodeGetEvent(wait))), ready.cuda_event
+            )
+            self.assertEqual(
+                int(driver.ok(cu.cuGraphEventRecordNodeGetEvent(signal))),
+                done.cuda_event,
+            )
+            chain = [int(wait), *map(int, site.nodes), int(signal)]
+            self.assertCountEqual(
+                [(int(a), int(b)) for a, b, _ in driver.edges(entry.template)],
+                zip(chain, chain[1:]),
+            )
+            for value in (-3.0, 7.0):
+                with torch.cuda.stream(producer):
+                    self.x.fill_(value)
+                    ready.record()
+                g.replay()
+                with torch.cuda.stream(consumer):
+                    done.wait()
+                    self.assertTrue(torch.all(y == abs(value)).item())
+
+        check(3)
+        for use_native in (False, True):
+            step = GraphStep(CudaGraphUpdater(native_splice=use_native))
+            plan = step.decide(plan=PLAN, swaps=[swap])
+            self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
+            receipt = step.rebuild(op_impls={"abs": _fused})
+            try:
+                self.assertEqual(receipt.native_batches, int(use_native))
+                self.assertTrue(step.references())
+                check(1)
+            finally:
+                step.undo()
+            check(3)
+
+    def test_events_cannot_move_into_or_out_of_the_body(self):
+        event = torch.cuda.Event(external=True)
+        event.record()
+
+        def interior(x):
+            y = x.neg()
+            event.record()
+            return y.abs()
+
+        def extra_wait(x, *, out):
+            event.wait()
+            _fused(x, out=out)
+
+        def extra_record(x):
+            y = x.abs()
+            event.record()
+            return y
+
+        spec = RegionSwap(region="abs", communication=KernelCommunication.LOCAL)
+        for ref, fn, kind in (
+            (torch.abs, extra_wait, "event_wait"),
+            (extra_record, _fused, "event_record"),
+        ):
+            probe = verify_region_swap(spec, ref, fn, [(self.x,)])
+            self.assertIn(kind, str(probe.mismatches))
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            y = self.reg.record_region("abs", interior, self.x)
+        plan = self.step.decide(plan=PLAN, swaps=[self._canary(_fused)])
+        self.assertIs(plan.action, GraphAction.RECAPTURE, plan.reasons)
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        self.assertIn("leading waits", entry.record_errors["abs"])
+        g.replay()
+        self.assertTrue(torch.equal(y, self.x.abs()))
+
+    def test_table_upload_removal_keeps_snapshot_across_swaps_and_undo(self):
+        values = torch.arange(64, dtype=torch.float32, pin_memory=True)
+        expected = values.cuda()
+
+        def reference(x):
+            return x + upload_region_table(values, x.device)
+
+        def launch(x, *, out, table):
+            _add_table[(1,)](x, table, out[0])
+
+        launch(self.x, out=(torch.empty_like(self.x),), table=expected)
+        spec = RegionSwap(region="lookup", communication=KernelCommunication.LOCAL)
+        swap = verify_region_swap(spec, reference, launch, [(self.x,)])
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        values.add_(1)
+        changed = verify_region_swap(spec, reference, launch, [(self.x,)])
+        self.assertFalse(changed.mismatches, changed.mismatches)
+        values.sub_(1)
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            y = self.reg.record_region("lookup", reference, self.x)
+        values.zero_()
+        self.assertIs(
+            self.step.decide(plan=PLAN, swaps=[changed]).action, GraphAction.RECAPTURE
+        )
+
+        def check(kinds):
+            entry = next(e for e in self.reg.entries() if e.graph() is g)
+            self.assertEqual([driver.node_kind(n) for n in entry.sites[0].nodes], kinds)
+            self.x.normal_()
+            g.replay()
+            self.assertTrue(torch.equal(y, self.x + expected))
+
+        check(["memcpy", "kernel"])
+        for _ in range(2):
+            self.step.decide(plan=PLAN, swaps=[swap])
+            self.step.rebuild(op_impls={"lookup": launch})
+            check(["kernel"])
+        self.step.undo()
+        check(["kernel"])
+        self.step.undo()
+        check(["memcpy", "kernel"])
+
+    def test_unknown_host_copy_and_writable_table_are_refused(self):
+        host = torch.ones(64, pin_memory=True)
+
+        def reference(x):
+            return x + upload_region_table(host, x.device)
+
+        def mutate(x, *, out, table):
+            torch.add(x, table, out=out[0])
+            table.neg_()
+
+        def unbound(x):
+            return x + host.to(x.device, non_blocking=True)
+
+        def late(x):
+            return x.neg() + upload_region_table(host, x.device)
+
+        external = host.cuda()
+
+        def use_external(x, *, out, table):
+            torch.add(x, external, out=out[0])
+
+        def verify(fn, launcher=mutate):
+            return verify_region_swap(
+                RegionSwap(region="table", communication=KernelCommunication.LOCAL),
+                fn,
+                launcher,
+                [(self.x,)],
+            )
+
+        self.assertIn("device-to-device", str(verify(unbound).mismatches))
+        self.assertIn("leading region table", str(verify(late).mismatches))
+        self.assertIn("did not bind", str(verify(reference, use_external).mismatches))
+        self.assertIn(
+            "modified the cached region table", str(verify(reference).mismatches)
+        )
+        # Refusing the edit must not invalidate the original graph's upload.
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            y = self.reg.record_region("table", late, self.x)
+        host.zero_()
+        entry = next(e for e in self.reg.entries() if e.graph() is g)
+        self.assertIn("leading region table", entry.record_errors["table"])
+        g.replay()
+        self.assertTrue(torch.equal(y, self.x.neg() + external))
+
+    @unittest.skipUnless(RESIZE_DIR, "supply before/after resize.py")
+    def test_pillow_resize_table(self):
+        def load(side):
+            spec = importlib.util.spec_from_file_location(
+                f"resize_{side}", Path(RESIZE_DIR) / side / "resize.py"
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        old, new = load("before"), load("after")
+        xs = [
+            torch.randint(256, (n, n, 3), dtype=torch.uint8, device="cuda")
+            for n in (48, 80)
+        ]
+
+        def resize(module, x, out=None):
+            return module.resize_rgb(
+                x, 32, 32, filter="bilinear", reference="pillow", out=out
+            )
+
+        def upload(arrays, device):
+            # All four arrays for these shapes are already aligned.
+            host, offsets = new._pack(arrays)
+            assert all(start % 4 == 0 for start in offsets)
+            table = upload_region_table(host, device)
+            return [table[start : start + a.size] for start, a in zip(offsets, arrays)]
+
+        def reference(x):
+            with patch.object(old, "_upload", upload):
+                return resize(old, x)
+
+        def launch(x, *, out, table, scratch):
+            def cached(key, arrays, device):
+                offsets = [0]
+                for a in arrays[:-1]:
+                    offsets.append(offsets[-1] + a.size)
+                return table, table.view(torch.float32), offsets
+
+            # Bind the first pass to the region workspace, not an allocation
+            # in a throwaway graph. The two Triton launchers are unchanged.
+            class Workspace(torch.overrides.TorchFunctionMode):
+                def __torch_function__(self, fn, types, args=(), kwargs=None):
+                    if fn is torch.empty and args[0] == (1, x.shape[0], 32, 3):
+                        return scratch[: x.shape[0] * 32 * 3].view(args[0])
+                    return fn(*args, **(kwargs or {}))
+
+            with patch.object(new, "_device_tables", cached), Workspace():
+                resize(new, x, out[0])
+
+        for x in xs:
+            self.assertTrue(torch.equal(resize(old, x), resize(new, x)))
+        swap = verify_region_swap(
+            RegionSwap(
+                region="rgb",
+                communication=KernelCommunication.LOCAL,
+                scratch_bytes=80 * 32 * 3,
+            ),
+            reference,
+            launch,
+            [(x,) for x in xs],
+        )
+        self.assertFalse(swap.mismatches, swap.mismatches)
+        g = torch.cuda.CUDAGraph()
+        with self.reg.scope("decode"), torch.cuda.graph(g):
+            ys = [self.reg.record_region("rgb", reference, x) for x in xs]
+        plan = self.step.decide(plan=PLAN, swaps=[swap])
+        self.assertIs(plan.action, GraphAction.REINSTANTIATE, plan.reasons)
+        self.step.rebuild(op_impls={"rgb": launch})
+        for restored in (False, True):
+            if restored:
+                self.step.undo()
+            entry = next(e for e in self.reg.entries() if e.graph() is g)
+            for site in entry.sites:
+                self.assertEqual(
+                    [driver.node_kind(n) for n in site.nodes],
+                    (["memcpy"] if restored else []) + ["kernel", "kernel"],
+                )
+            for _ in range(3):
+                for x in xs:
+                    x.random_(256)
+                g.replay()
+                for x, y in zip(xs, ys):
+                    self.assertTrue(torch.equal(y, resize(old, x)))
 
     def test_device_copy_rebinds_and_survives_a_second_swap_and_undo(self):
         def copy(x, *, out):

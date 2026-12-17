@@ -19,6 +19,7 @@ import hashlib
 import logging
 import math
 import weakref
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Optional
 
@@ -28,6 +29,7 @@ from sglang.srt.environ import envs
 from sglang.srt.live_update.cuda_graph import arguments, driver, rank, topology
 from sglang.srt.live_update.cuda_graph.spec import (
     GraphInventory,
+    GraphUpdateRefused,
     is_collective,
     is_random,
 )
@@ -181,6 +183,66 @@ def region_dispatch(fn: Callable) -> Optional[RegionDispatch]:
     return dispatch if isinstance(dispatch, RegionDispatch) else None
 
 
+@dataclass(frozen=True, eq=False)
+class _TableUpload:
+    host: torch.Tensor
+    dst: int
+    device: int
+
+    @property
+    def signature(self):
+        digest = hashlib.sha256(self.host.view(torch.uint8).numpy()).hexdigest()
+        return str(self.host.dtype), self.host.numel(), digest
+
+
+_UPLOADS: ContextVar[Optional[list[_TableUpload]]] = ContextVar(
+    "region_uploads", default=None
+)
+
+
+@contextlib.contextmanager
+def _capture_uploads():
+    uploads = []
+    token = _UPLOADS.set(uploads)
+    try:
+        yield uploads
+    finally:
+        _UPLOADS.reset(token)
+
+
+def upload_region_table(host: torch.Tensor, device: torch.device) -> torch.Tensor:
+    """Upload a fixed, packed CPU lookup table in the reference region.
+
+    The returned buffer is private to this call. Do not return it, mutate it
+    or use it outside the region. Never infer constants from arbitrary H2D nodes.
+    """
+    if (
+        host.device.type != "cpu"
+        or host.layout != torch.strided
+        or host.is_quantized
+        or host.ndim != 1
+        or not host.is_contiguous()
+        or not host.numel()
+        or host.requires_grad
+        or device.type != "cuda"
+        or host.is_conj()
+        or host.is_neg()
+    ):
+        raise ValueError("expected a packed nonempty CPU table and a CUDA device")
+    uploads = _UPLOADS.get()
+    if uploads is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise ValueError("table upload must be inside a recorded region")
+        return host.to(device)
+    if uploads:
+        raise ValueError("pack region tables into a single upload")
+    # Own an immutable snapshot even if the caller supplied pinned memory.
+    snapshot = torch.empty_like(host, pin_memory=True).copy_(host)
+    buf = snapshot.to(device, non_blocking=True)
+    uploads.append(_TableUpload(snapshot, buf.data_ptr(), buf.device.index))
+    return buf
+
+
 @dataclass
 class OpSite:
     """One recorded op call bound to its ordered ``CUgraphNode`` chain in a ``GraphEntry.template``."""
@@ -193,6 +255,9 @@ class OpSite:
     region_signature: str = ""
     schedule_only: bool = False
     dispatch: Optional[RegionDispatch] = None
+    upload: Optional[_TableUpload] = field(default=None, repr=False)
+    child_signature: str = ""
+    preserve_host_callbacks: bool = False
 
     @property
     def node(self):
@@ -201,6 +266,14 @@ class OpSite:
 
     def verification_signature(self, *, templated: bool) -> str:
         """Include the frozen dispatch in the rank's vote, not just in the late apply check."""
+        if self.child_signature:
+            if templated:
+                raise ValueError("child graph replacement requires per-site capture")
+            return repr(("child", self.region_signature, self.child_signature))
+        if self.upload is not None:
+            if templated:
+                raise ValueError("region tables require per-site capture")
+            return repr((self.region_signature, self.upload.signature))
         if templated and self.dispatch is not None:
             return repr(
                 (self.dispatch.key, self.dispatch.static, self.region_signature)
@@ -210,6 +283,22 @@ class OpSite:
     def with_scratch(self, buf: torch.Tensor) -> OpSite:
         """Transient launcher arguments only. The graph generation owns the slab."""
         return replace(self, kwargs={**self.kwargs, "scratch": _freeze_value(buf)})
+
+    @property
+    def table_bytes(self) -> int:
+        return (
+            0 if self.upload is None else (self.upload.host.nbytes + 255) // 256 * 256
+        )
+
+    def bind_workspace(self, row: torch.Tensor, scratch_bytes: int) -> OpSite:
+        """Initialize the immutable tail once, outside capture, before any replay."""
+        site = self.with_scratch(row[:scratch_bytes]) if scratch_bytes else self
+        if self.upload is None:
+            return site
+        host = self.upload.host
+        table = row[scratch_bytes : scratch_bytes + host.nbytes].view(host.dtype)
+        table.copy_(host)
+        return replace(site, kwargs={**site.kwargs, "table": _freeze_value(table)})
 
 
 def stage_signature(
@@ -325,15 +414,87 @@ def region_copy_binding(site: OpSite, params, *, removing=False) -> tuple:
     return resolve(src, 0), target, size
 
 
-def region_nodes(graph, nodes: tuple, *, incident=None, site=None) -> tuple:
+def _child_signature(site: OpSite, node) -> str:
+    """Match the actual embedded launches, not just the parent's I/O layout."""
+    slots = {t.ptr: i for i, t in enumerate((*site.args, *site.kwargs["out"]))}
+    bound = set()
+
+    def describe(k):
+        if is_random(k.name) or is_collective(k.name):
+            raise ValueError("child graph contains a collective or RNG kernel")
+        args = arguments.OwnedArgs(k).flat_arguments(slots)
+        for arg in args:
+            if isinstance(arg, int):
+                bound.add(arg)
+            elif len(arg) == 8 and any(arg):
+                raise ValueError("unbound 64-bit argument in child graph")
+        return k.func, k.launch, args
+
+    digest = topology.child_fingerprint(node, describe)
+    if len(bound) != len(slots):
+        raise ValueError("child graph must bind every region input and output")
+    return digest
+
+
+def region_nodes(
+    graph,
+    nodes: tuple,
+    *,
+    incident=None,
+    site=None,
+    cached_table=False,
+    preserve_boundaries=False,
+) -> tuple:
     """Validate against the *finished* graph: later launches can add outgoing dependencies."""
+    if site is not None and len(nodes) == 1 and driver.node_kind(nodes[0]) == "child":
+        if site.upload is not None:
+            raise ValueError("a child cannot hide a region table upload")
+        try:
+            digest = _child_signature(site, nodes[0])
+        except RuntimeError as exc:
+            raise ValueError(f"cannot inspect child graph: {exc}") from exc
+        if site.child_signature and site.child_signature != digest:
+            raise ValueError("child graph changed since capture")
+        site.child_signature = digest
+        # Splice the parent node as a unit. Embedded handles belong to the
+        # borrowed child and become invalid when the parent node is deleted.
+        return tuple(nodes)
     ordered = topology.ordered_subgraph_nodes(
-        graph, nodes, incident=incident, region=site is not None
+        graph,
+        nodes,
+        incident=incident,
+        region=site is not None,
+        preserve_boundaries=preserve_boundaries,
+        preserve_host_callbacks=site is not None and site.preserve_host_callbacks,
     )
     if not ordered:
         raise ValueError("empty region")
-    for node in ordered:
+    upload = site.upload if site is not None else None
+    if upload is not None and not cached_table:
+        if len(ordered) < 2 or driver.node_kind(ordered[0]) != "memcpy":
+            raise ValueError("expected a leading region table upload")
+        if (
+            upload.device != site.args[0].device_index
+            or upload.device != torch.cuda.current_device()
+        ):
+            raise ValueError("table upload must use the region device")
+        size = upload.host.nbytes
+        for t in (*site.args, *site.kwargs["out"]):
+            if (
+                upload.dst < t.ptr + math.prod(t.shape) * t.dtype.itemsize
+                and t.ptr < upload.dst + size
+            ):
+                raise ValueError("region table aliases an input or output")
+        driver.check_table_upload(
+            driver.memcpy_params(ordered[0]), upload.host.data_ptr(), upload.dst, size
+        )
+    for i, node in enumerate(ordered):
         kind = driver.node_kind(node)
+        if upload is not None:
+            if not cached_table and i == 0:
+                continue
+            if kind != "kernel":
+                raise ValueError("expected only kernels after the region table upload")
         if kind == "memcpy":
             region_copy_binding(site, driver.memcpy_params(node), removing=True)
         elif kind == "kernel":
@@ -437,6 +598,7 @@ class GraphRegistry:
         self._hook = None
         self._pending_sites: dict[int, list[OpSite]] = {}
         self._pending_errors: dict[int, dict[str, str]] = {}
+        self._pending_tables: dict[int, list[torch.Tensor]] = {}
 
     def arm(self) -> None:
         """Start copying templates; graphs captured before this have no copy and cannot be patched."""
@@ -475,20 +637,43 @@ class GraphRegistry:
         chain of kernel/memset/empty nodes it added along with non-owning metadata of its arguments."""
         return self._record(op_id, fn, args, kwargs, region=False)
 
-    def record_region(self, name: str, fn: Callable, *args, **kwargs) -> Any:
+    def record_region(
+        self,
+        name: str,
+        fn: Callable,
+        *args,
+        preserve_host_callbacks: bool = False,
+        **kwargs,
+    ) -> Any:
         """Record a positional tensor function returning one tensor or a flat tuple.
 
         The function may allocate its outputs. Any input mutations must be declared at verification.
         No communication, RNG or hidden side effects. Inputs stay alive until all outputs are produced.
+        Opt in only for unchanged boundary callbacks with externally owned code and data.
         """
-        return self._record(name, fn, args, kwargs, region=True)
+        return self._record(
+            name,
+            fn,
+            args,
+            kwargs,
+            region=True,
+            preserve_host_callbacks=preserve_host_callbacks,
+        )
 
     def record_schedule(self, name: str, fn: Callable, *args, **kwargs) -> Any:
         """Record a local region whose only permitted edit is removing verified waits."""
         return self._record(name, fn, args, kwargs, region=True, schedule_only=True)
 
     def _record(
-        self, op_id, fn, args, kwargs, *, region: bool, schedule_only: bool = False
+        self,
+        op_id,
+        fn,
+        args,
+        kwargs,
+        *,
+        region: bool,
+        schedule_only: bool = False,
+        preserve_host_callbacks: bool = False,
     ):
         if (
             self._suspended
@@ -501,14 +686,26 @@ class GraphRegistry:
         if cap_graph is None:
             return fn(*args, **kwargs)
         before_ids = {int(n) for n in driver.nodes(cap_graph)}
-        out = fn(*args, **kwargs)
+        if region and not schedule_only:
+            with _capture_uploads() as uploads:
+                out = fn(*args, **kwargs)
+            if uploads:
+                self._pending_tables.setdefault(int(cap_graph), []).append(
+                    uploads[0].host
+                )
+        else:
+            uploads = []
+            out = fn(*args, **kwargs)
         added = [n for n in driver.nodes(cap_graph) if int(n) not in before_ids]
         if region:
             try:
                 if kwargs:
                     raise ValueError("region inputs must be positional")
                 site = region_site(op_id, tuple(added), args, out)
+                if uploads:
+                    site.upload = uploads[0]
                 site.schedule_only = schedule_only
+                site.preserve_host_callbacks = preserve_host_callbacks is True
                 site.dispatch = region_dispatch(fn)
                 self._pending_sites.setdefault(int(cap_graph), []).append(site)
             except (ValueError, _Unfreezable) as exc:
@@ -537,6 +734,11 @@ class GraphRegistry:
         raw = driver.as_graph(g.raw_cuda_graph())
         pending = self._pending_sites.pop(int(raw), ())
         errors = self._pending_errors.pop(int(raw), {})
+        # Even a rejected site is still part of the original torch graph. Its
+        # replay (including after undo) must never read recycled pinned storage.
+        tables = self._pending_tables.pop(int(raw), ())
+        if tables:
+            g._live_update_tables = tables
         if self._suspended or _GLOBAL_SUSPENDED:
             return
         template = driver.clone(raw)
@@ -553,7 +755,11 @@ class GraphRegistry:
                     if site.schedule_only:
                         nodes, _, _ = topology.ordered_schedule(raw, nodes)
                     else:
-                        nodes = region_nodes(raw, nodes, site=site)
+                        # Keep the original sync nodes and callbacks on the graph.
+                        # Only the body is ever claimed, relaunched or spliced.
+                        nodes = region_nodes(
+                            raw, nodes, site=site, preserve_boundaries=True
+                        )
                 except ValueError as exc:
                     errors[site.op] = str(exc)
                     continue
@@ -639,7 +845,7 @@ class GraphRegistry:
         for name in stages:
             try:
                 stage_signatures[name] = tuple(stage_inventory(entries, name).values())
-            except (ValueError, RuntimeError) as exc:
+            except (ValueError, RuntimeError, GraphUpdateRefused) as exc:
                 stage_errors[name] = str(exc)
         for e in entries if (names or ops or regions) else ():
             if ops and e.record_errors:
@@ -784,15 +990,21 @@ def recorded_op(op_id: str):
     return deco
 
 
-def recorded_region(name: str):
-    """Opt in a tensor function before capture; declare any mutable inputs at verification."""
+def recorded_region(name: str, *, preserve_host_callbacks: bool = False):
+    """Record a tensor region; optionally retain trusted callbacks at its boundaries."""
 
     def deco(fn):
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
             if not enabled():
                 return fn(*args, **kwargs)
-            return get_registry().record_region(name, fn, *args, **kwargs)
+            return get_registry().record_region(
+                name,
+                fn,
+                *args,
+                preserve_host_callbacks=preserve_host_callbacks,
+                **kwargs,
+            )
 
         return wrapper
 

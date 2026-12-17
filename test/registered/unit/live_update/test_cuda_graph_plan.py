@@ -292,8 +292,117 @@ class TestTemplateArgs(CustomTestCase):
 
 
 class TestGraphSplice(CustomTestCase):
+    def test_child_fingerprint_binds_branches_and_nesting_not_handles(self):
+        edge = SimpleNamespace(type=0, from_port=0, to_port=0)
+
+        def fingerprint(
+            *, offset=0, reverse=False, nested=True, serial=False, duplicate=False
+        ):
+            kinds = {
+                1: "empty",
+                2: "child" if nested else "kernel",
+                3: "kernel",
+                4: "empty",
+                5: "kernel",
+            }
+            labels = {2: "a", 3: "a" if duplicate else "b", 5: "a"}
+            outer = [(1, 2), (2 if serial else 1, 3), (2, 4), (3, 4)]
+            order = [4, 3, 1, 2] if reverse else [1, 2, 3, 4]
+            with (
+                patch.object(driver, "child_graph", side_effect=lambda n: n - offset),
+                patch.object(
+                    driver,
+                    "nodes",
+                    side_effect=lambda g: [
+                        i + offset for i in (order if g == 0 else [5])
+                    ],
+                ),
+                patch.object(
+                    driver,
+                    "edges",
+                    side_effect=lambda g: [
+                        (a + offset, b + offset, edge)
+                        for a, b in (outer if not g else [])
+                    ],
+                ),
+                patch.object(
+                    driver, "node_kind", side_effect=lambda n: kinds[n - offset]
+                ),
+                patch.object(
+                    driver, "kernel_node_at", side_effect=lambda n: labels[n - offset]
+                ),
+            ):
+                return topology.child_fingerprint(offset, lambda k: (k,))
+
+        expected = fingerprint()
+        self.assertEqual(expected, fingerprint(offset=42, reverse=True))
+        self.assertNotEqual(expected, fingerprint(nested=False))
+        self.assertNotEqual(expected, fingerprint(serial=True))
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            fingerprint(nested=False, duplicate=True)
+
+    def test_child_rejects_unsupported_nodes_and_edges(self):
+        kinds = {1: "kernel", 2: "kernel", 3: "kernel", 4: "child"}
+        edge = SimpleNamespace(type=0, from_port=0, to_port=0)
+
+        def fingerprint():
+            return topology.child_fingerprint(4, lambda k: (k,))
+
+        with (
+            patch.object(driver, "child_graph", return_value=42),
+            patch.object(driver, "nodes", return_value=[2, 3, 1]) as nodes,
+            patch.object(driver, "node_kind", side_effect=kinds.__getitem__),
+            patch.object(driver, "kernel_node_at", side_effect=lambda n: n),
+            patch.object(
+                driver, "edges", return_value=[(1, 2, edge), (2, 3, edge)]
+            ) as edges,
+        ):
+            self.assertTrue(fingerprint())
+            nodes.assert_called_once_with(42)
+            with self.assertRaisesRegex(ValueError, "child"):
+                topology.ordered_subgraph_nodes(None, [4], region=True)
+            edge.type = 1
+            with self.assertRaisesRegex(ValueError, "ordinary"):
+                fingerprint()
+            edge.type = 0
+            edge.to_port = 1
+            with self.assertRaisesRegex(ValueError, "ordinary"):
+                fingerprint()
+            edge.to_port = 0
+            edges.return_value = [(1, 2, edge), (1, 3, edge)]
+            with self.assertRaisesRegex(ValueError, "single entry and exit"):
+                fingerprint()
+            edges.return_value = [(1, 2, edge), (2, 3, edge), (1, 2, edge)]
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                fingerprint()
+            edges.return_value = [(1, 2, edge), (2, 3, edge)]
+            kinds[3] = "child"
+            with self.assertRaisesRegex(ValueError, "nesting limit"):
+                fingerprint()
+            for kind in (
+                "host",
+                "event_wait",
+                "memcpy",
+                "memset",
+                "conditional",
+            ):
+                kinds[3] = kind
+                with (
+                    self.subTest(kind=kind),
+                    self.assertRaisesRegex(ValueError, "unsupported child"),
+                ):
+                    fingerprint()
+            nodes.return_value = [1]
+            edges.return_value = []
+            kinds[1] = "empty"
+            with self.assertRaisesRegex(ValueError, "no computation"):
+                fingerprint()
+            nodes.return_value = []
+            with self.assertRaisesRegex(ValueError, "nonempty"):
+                fingerprint()
+
     def test_copy_and_empty_are_not_event_nodes(self):
-        kinds = {1: "memcpy", 2: "empty", 3: "sync", 4: "host"}
+        kinds = {1: "memcpy", 2: "empty", 3: "event_wait", 4: "host", 5: "event_record"}
         links = [(1, 2, None)]
         with patch.object(driver, "node_kind", side_effect=kinds.__getitem__):
             ordered = topology.ordered_subgraph_nodes(
@@ -302,7 +411,7 @@ class TestGraphSplice(CustomTestCase):
             self.assertEqual(ordered, [1, 2])
             with self.assertRaisesRegex(ValueError, "memcpy"):
                 topology.ordered_subgraph_nodes(None, [1])
-            for n in (3, 4):
+            for n in (3, 4, 5):
                 with self.assertRaisesRegex(ValueError, kinds[n]):
                     topology.ordered_subgraph_nodes(None, [n], region=True)
         specs = [
@@ -317,8 +426,115 @@ class TestGraphSplice(CustomTestCase):
             copy.assert_called_once_with(None, [], "copy")
             empty.assert_called_once_with(None, [10])
 
+    def test_only_recorded_region_boundaries_preserve_events(self):
+        def body(*kinds, extra=(), region=True, callbacks=False):
+            ids = list(range(len(kinds)))
+            edges = [(i, i + 1, None) for i in ids[:-1]]
+            with patch.object(driver, "node_kind", side_effect=kinds.__getitem__):
+                return topology.ordered_subgraph_nodes(
+                    None,
+                    reversed(ids),
+                    incident=edges + list(extra),
+                    region=region,
+                    preserve_boundaries=True,
+                    preserve_host_callbacks=callbacks,
+                )
+
+        wait, signal, k = "event_wait", "event_record", "kernel"
+        self.assertEqual(body(wait, wait, k, "memcpy", signal, signal), [2, 3])
+        self.assertEqual(body(wait, k), [1])
+        self.assertEqual(body(k, signal), [0])
+        sw, ss = "semaphore_wait", "semaphore_signal"
+        self.assertEqual(body(sw, k, ss), [1])
+        self.assertEqual(
+            body(sw, "host", wait, k, signal, "host", ss, callbacks=True), [3]
+        )
+        self.assertEqual(body("host", k, "host", callbacks=True), [1])
+        with self.assertRaisesRegex(ValueError, "preserve_host_callbacks"):
+            body("host", k)
+        with self.assertRaisesRegex(ValueError, "interior"):
+            body("host", k, ss, extra=[(1, 9, None)], callbacks=True)
+        for kinds in (
+            (k, "host", k),
+            ("host",),
+            (sw, "host", ss),
+            (k, sw),
+            (ss, k),
+            (k, sw, k),
+            (k, ss, k),
+        ):
+            with self.subTest(kinds=kinds), self.assertRaises(ValueError):
+                body(*kinds, callbacks=True)
+        for kind in ("host", sw, ss):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, kind):
+                body(kind, k, region=False, callbacks=True)
+            # New launchers and canaries must never drop side effects.
+            with (
+                patch.object(driver, "node_kind", return_value=kind),
+                self.assertRaisesRegex(ValueError, kind),
+            ):
+                topology.ordered_subgraph_nodes(None, [1], region=True)
+        for kinds in (
+            (wait,),
+            (signal,),
+            (wait, signal),
+            (signal, k),
+            (k, wait),
+            (k, wait, k),
+            (k, signal, k),
+            (wait, "host", signal),
+        ):
+            with self.subTest(kinds=kinds), self.assertRaises(ValueError):
+                body(*kinds)
+        with self.assertRaisesRegex(ValueError, "interior"):
+            body(wait, k, signal, extra=[(1, 9, None)])
+        with self.assertRaisesRegex(ValueError, "interior"):
+            body(wait, k, signal, extra=[(9, 1, None)])
+        with self.assertRaisesRegex(ValueError, "event_wait"):
+            body(wait, k, region=False)
+        with self.assertRaisesRegex(ValueError, "event_record"):
+            body(k, signal, region=False)
+
+    def test_external_semaphores_stay_in_parent_during_splice(self):
+        types = SimpleNamespace(
+            CU_GRAPH_NODE_TYPE_KERNEL=0,
+            CU_GRAPH_NODE_TYPE_MEMSET=2,
+            CU_GRAPH_NODE_TYPE_MEMCPY=1,
+            CU_GRAPH_NODE_TYPE_EMPTY=5,
+            CU_GRAPH_NODE_TYPE_WAIT_EVENT=6,
+            CU_GRAPH_NODE_TYPE_EVENT_RECORD=7,
+            CU_GRAPH_NODE_TYPE_EXT_SEMAS_SIGNAL=8,
+            CU_GRAPH_NODE_TYPE_EXT_SEMAS_WAIT=9,
+        )
+        # Mock the driver API, including the original semaphore handles in
+        # the parent, rather than giving the splicer new semaphore descriptors.
+        kinds = {10: 9, 11: 0, 12: 0, 13: 8}
+        cu = SimpleNamespace(
+            CUgraphNodeType=types, cuGraphNodeGetType=lambda n: (0, kinds[n])
+        )
+        links = [(10, 11, None), (11, 12, None), (12, 13, None)]
+        with (
+            patch.object(driver, "cu", cu),
+            patch.object(driver, "edges", return_value=links),
+            patch.object(driver, "destroy_node") as destroy,
+            patch.object(driver, "add_edge") as connect,
+            patch.object(driver, "add_kernel_node", return_value=14),
+        ):
+            body = topology.ordered_subgraph_nodes(
+                None, [12, 10, 13, 11], region=True, preserve_boundaries=True
+            )
+            self.assertEqual(body, [11, 12])
+            spec = SimpleNamespace(kind="kernel", src_node=None, params=None)
+            topology.splice_chain(None, body, [spec])
+            self.assertEqual([c.args[0] for c in destroy.call_args_list], body)
+            self.assertCountEqual(
+                [c.args[1:3] for c in connect.call_args_list], [(10, 14), (14, 13)]
+            )
+
     def test_copy_descriptor_requires_linear_device_memory(self):
-        cu = SimpleNamespace(CUmemorytype=SimpleNamespace(CU_MEMORYTYPE_DEVICE=2))
+        cu = SimpleNamespace(
+            CUmemorytype=SimpleNamespace(CU_MEMORYTYPE_HOST=1, CU_MEMORYTYPE_DEVICE=2)
+        )
         params = dict(
             srcDevice=100,
             dstDevice=200,
@@ -351,6 +567,21 @@ class TestGraphSplice(CustomTestCase):
             ):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     driver.linear_device_copy(SimpleNamespace(**(params | change)))
+            upload = params | dict(srcMemoryType=1, srcHost=300)
+            driver.check_table_upload(SimpleNamespace(**upload), 300, 200, 16)
+            for change in (
+                dict(srcMemoryType=2),
+                dict(dstMemoryType=1),
+                dict(srcHost=301),
+                dict(dstDevice=201),
+                dict(WidthInBytes=15),
+                dict(dstXInBytes=1),
+                dict(Height=2),
+            ):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    driver.check_table_upload(
+                        SimpleNamespace(**(upload | change)), 300, 200, 16
+                    )
 
     def test_batch_reconnects_both_ends_once(self):
         pdl = SimpleNamespace(type=1)

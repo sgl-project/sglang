@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+import hashlib
+from graphlib import TopologicalSorter
+from typing import Callable, Optional, Sequence
 
 from sglang.srt.live_update.cuda_graph import driver
 
@@ -108,23 +110,44 @@ def chain_edges(graph, chains: Sequence) -> list:
     return groups
 
 
-def ordered_subgraph_nodes(graph, subset, *, incident=None, region=False) -> list:
+_PREFIX = frozenset(("event_wait", "semaphore_wait", "host"))
+_SUFFIX = frozenset(("event_record", "semaphore_signal", "host"))
+BOUNDARY_KINDS = _PREFIX | _SUFFIX
+
+
+def ordered_subgraph_nodes(
+    graph,
+    subset,
+    *,
+    incident=None,
+    region=False,
+    preserve_boundaries=False,
+    preserve_host_callbacks=False,
+) -> list:
     """Order a single-entry, single-exit linear chain.
 
-    Only regions check memcpy bindings. Empty nodes have no side effects,
-    unlike event record/wait nodes. Never drop edges into or out of the interior.
+    Only original, recorded regions may leave waits, signals and explicitly
+    declared callbacks outside the edit. Validate the full chain first: never
+    move an interior side effect or side edge across a computation.
     """
     subset = list(subset)
     if not subset:
         return []
     by_id = {}
+    boundaries = {}
     for n in subset:
         kind = driver.node_kind(n)
-        if kind not in ("kernel", "memset", "empty") and not (
+        if region and preserve_boundaries and kind in BOUNDARY_KINDS:
+            if kind == "host" and not preserve_host_callbacks:
+                raise ValueError("host callback requires preserve_host_callbacks=True")
+            boundaries[int(n)] = kind
+        elif kind not in ("kernel", "memset", "empty") and not (
             region and kind == "memcpy"
         ):
             raise ValueError(f"unsupported node in recorded chain: {kind}")
         by_id[int(n)] = n
+    if len(boundaries) == len(by_id):
+        raise ValueError("boundary-only region has no replaceable body")
     if len(subset) == 1:
         return [subset[0]]
     nxt: dict[int, int] = {}
@@ -156,7 +179,72 @@ def ordered_subgraph_nodes(graph, subset, *, incident=None, region=False) -> lis
     entry_id, exit_id = ordered_ids[0], ordered_ids[-1]
     if ext_in - {entry_id} or ext_out - {exit_id}:
         raise ValueError("external edges connect to an interior node of the op chain")
+    if boundaries:
+        start, end = 0, len(ordered_ids)
+        while boundaries.get(ordered_ids[start]) in _PREFIX:
+            start += 1
+        while boundaries.get(ordered_ids[end - 1]) in _SUFFIX:
+            end -= 1
+        ordered_ids = ordered_ids[start:end]
+        if any(n in boundaries for n in ordered_ids):
+            raise ValueError(
+                "only leading waits, trailing signals and boundary callbacks are supported"
+            )
     return [by_id[nid] for nid in ordered_ids]
+
+
+MAX_CHILD_DEPTH = 8
+
+
+def child_fingerprint(
+    node, describe: Callable[[driver.KernelNode], tuple], *, depth: int = 1
+) -> str:
+    """Bind a whole child DAG without depending on driver handles or enumeration order."""
+    if depth > MAX_CHILD_DEPTH:
+        raise ValueError("child graph nesting limit exceeded")
+    child = driver.child_graph(node)
+    nodes = {int(n): n for n in driver.nodes(child)}
+    if not nodes:
+        raise ValueError("expected a nonempty child graph")
+    parents = {key: set() for key in nodes}
+    sinks = set(nodes)
+    for src, dst, data in driver.edges(child):
+        if driver.is_programmatic(data) or data.from_port or data.to_port:
+            raise ValueError("child graph requires ordinary dependencies")
+        a, b = int(src), int(dst)
+        if a not in nodes or b not in nodes or a in parents[b]:
+            raise ValueError("invalid or duplicate child graph edge")
+        parents[b].add(a)
+        sinks.discard(a)
+    if len(sinks) != 1 or sum(not p for p in parents.values()) != 1:
+        raise ValueError("child graph needs a single entry and exit")
+
+    # The single sink covers every ancestor. Reject indistinguishable siblings:
+    # their hashes alone would lose which branch is shared by two successors.
+    hashes = {}
+    seen = set()
+    has_compute = False
+    for key in TopologicalSorter(parents).static_order():
+        n = nodes[key]
+        kind = driver.node_kind(n)
+        if kind == "kernel":
+            value = describe(driver.kernel_node_at(n))
+        elif kind == "child":
+            value = child_fingerprint(n, describe, depth=depth + 1)
+        elif kind == "empty":
+            value = None
+        else:
+            raise ValueError(f"unsupported child graph node: {kind}")
+        has_compute |= kind != "empty"
+        deps = sorted(hashes[p] for p in parents[key])
+        digest = hashlib.sha256(repr((kind, value, deps)).encode()).hexdigest()
+        if digest in seen:
+            raise ValueError("ambiguous parallel child graph nodes")
+        seen.add(digest)
+        hashes[key] = digest
+    if not has_compute:
+        raise ValueError("child graph contains no computation")
+    return hashes[sinks.pop()]
 
 
 def splice_chain(

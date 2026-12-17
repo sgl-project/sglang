@@ -112,9 +112,91 @@ An old copy being removed may also read a local graph-pool intermediate
 after checking its CUDA context and allocation bounds. Its address never
 enters the replacement.
 
-Host transfers, events, callbacks and nested graphs inside the chain still
-require recapture. An empty node is not an event. Template-based and private
-operator launchers still require kernels only.
+For a **fixed lookup table**, a `RegionSwap` can remove one leading host-to-device
+copy followed only by kernels. Before capturing the original graph, declare the
+upload in the reference function:
+
+```python
+from sglang.srt.live_update.cuda_graph.registry import upload_region_table
+
+def reference(x):
+    table = upload_region_table(packed_cpu_table, x.device)
+    return x + table
+
+def replacement(x, *, out, table):
+    torch.add(x, table, out=out[0])
+```
+
+Use a contiguous 1-D CPU tensor that is constant across replays. The reference
+must keep the uploaded tensor private to the region. Verification checks the
+copy addresses and length and binds the table dtype, length and content hash
+to the I/O signature. Each site gets its own read-only GPU copy, separate from
+optional writable `scratch`. Undo restores the original upload from a pinned
+snapshot. Use a kernel-only launcher and byte-exact verification without mutable
+inputs, templates or private targets. An existing graph with an undeclared
+upload cannot opt in retroactively.
+
+`RegionSwap` also **preserves synchronization at the boundary** of a recorded
+linear region. Leading event or external semaphore waits and trailing event
+records or external semaphore signals stay in the parent graph. For example,
+`Wait → A → B → Record` can become `Wait → Fused → Record`. Keep the original
+events, imported semaphores and backing resources alive through replay and undo.
+Pass only the computation to `verify_region_swap`; neither the canary nor the
+replacement should wait on or signal production resources.
+
+```python
+def recorded(x):
+    ready.wait()
+    y = compute(x)
+    done.record()
+    return y
+
+# Capture with registry.record_region(name, recorded, x).
+swap = verify_region_swap(spec, compute, replacement, [(sample,)])
+```
+
+For **unchanged host callbacks** before or after the computation, explicitly
+opt in with `@recorded_region("name", preserve_host_callbacks=True)` or
+`registry.record_region(name, recorded, x, preserve_host_callbacks=True)`.
+The graph keeps the original callback and `userData` addresses. The caller
+must keep both alive until all replays and possible rollbacks have finished.
+Callbacks may not call CUDA APIs, refer to private intermediates of the
+replaced computation or depend on its implementation. Keep them out of both
+verification functions. Only normal replay should execute these side effects.
+
+An interior callback or synchronization node, a boundary-only region, a
+branch into the body, or a change to these side effects requires recapture.
+This support does not extend to `OpSwap`, schedule edits or isolated
+whole-graph `ReplayCheck`.
+
+`RegionSwap` can replace **one child graph as a unit**. Record only the
+child node in the region, leaving neighboring operations outside. For example,
+`A → Child(B → C) → D` can become `A → Fused → D`. The replacement must
+be a flat kernel chain. The original child can contain fork/join branches,
+empty dependency nodes and nested children up to eight levels deep, counting
+the recorded child as level one. Each level must have one entry and one exit,
+ordinary dependencies and at least one computation. Only local, deterministic
+kernels are allowed. The caller must ensure concurrent branches are race-free.
+
+Use flat arguments: bind all inputs and outputs directly, pass small scalar
+literals or null pointers, and do not reference hidden buffers. Unknown nonzero
+64-bit arguments are rejected, even if they are scalars. Verification binds
+each launch to its predecessors and nesting, not to CUDA node handles or
+enumeration order. Parallel nodes with identical launches and identical
+predecessors are rejected because their downstream uses cannot be distinguished.
+
+The reference must capture the child and compute the same result eagerly.
+Verification replays both the original child and the replacement against
+eager, byte for byte. A change in launches, tensor bindings, dependencies or
+nesting requires fresh verification. Templates, mutable inputs, private build switches and
+output tolerances are not supported here. Replace all children in an affected
+parent together: the install and direct kernel scans require a flat graph.
+Undo retains the original child and its kernel references.
+
+Other host transfers remain unsupported. CUDA does not allow `cuGraphClone`
+on graphs containing allocation, free or conditional nodes; these cannot use
+the clone-and-undo path. Template-based and private operator launchers require
+kernels only.
 
 ## Verify a complete graph
 
