@@ -33,12 +33,15 @@ class MegaGateRouting(NamedTuple):
 
 
 def mega_gate_supported(moe) -> bool:
+    from sglang.srt.multimodal.dsv41.vl_routing import non_bos_expert_guard_active
+
     if (
         _device_sm // 10 != 10
         or moe.config.model_type != "deepseek_v41"
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
         or get_exec().deterministic.enable_deterministic_inference
+        or non_bos_expert_guard_active(moe)
     ):
         return False
     weight = moe.gate.weight
