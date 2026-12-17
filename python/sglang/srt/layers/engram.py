@@ -113,12 +113,14 @@ def _cuda_kernels(t: torch.Tensor) -> bool:
 
 
 def _e8m0_to_float(raw: torch.Tensor) -> torch.Tensor:
-    """Decode raw Engram scale bytes to FP32 for the embedding gather."""
-    exponent = raw.to(torch.int32)
-    # Place the byte in FP32 bits 30:23 without the int64 LeftShift used on A5.
-    fp32_bits = exponent * (1 << 23)
-    # Byte zero represents 2**-127, which needs a nonzero FP32 fraction.
-    return fp32_bits.view(torch.float32).masked_fill(exponent == 0, 2.0**-127)
+    """Decode Engram's uint8 E8M0 scales directly into FP32 bit patterns."""
+    bits = raw.to(torch.int32, copy=True)
+    # Put the exponent in bits 30:23 without an int64 tensor shift on Ascend.
+    bits.mul_(1 << 23)
+    # Byte 0 encodes 2**-127 (only fraction bit 22 set). Every other byte
+    # already gives at least 1 << 23, so this only corrects byte 0.
+    bits.clamp_min_(1 << 22)
+    return bits.view(torch.float32)
 
 
 def _is_prime(n: int) -> bool:
