@@ -17,9 +17,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::super::auth::DeclaredRoute;
-use super::chat::{ChatBody, ChatRequest};
+use super::chat::ChatRequest;
 use super::template::{RenderedChat, render_chat};
-use super::{AppState, contains_media, lowered};
+use super::{AppState, contains_media};
 use crate::api_server::core::CoreError;
 use crate::message::types::{OneOrMany, TokenIds};
 
@@ -124,11 +124,6 @@ async fn tokenize(
         // Encoded as on the chat path (Python's `add_special_tokens=False`).
         (None, Some(messages)) => {
             let chat = chat_body(messages, body.rest);
-            // The ids chat would send, from the lowered path where chat takes it.
-            let bytes = serde_json::to_vec(&chat).expect("JSON values serialize");
-            if let Some(ids) = lowered::prompt_ids(&state, bytes.into()).await {
-                return Json(one(ids)).into_response();
-            }
             let rendered = match render_chat_prompt(&state, chat) {
                 Ok(rendered) => rendered,
                 Err((error_type, message)) => {
@@ -183,14 +178,12 @@ fn render_chat_prompt(
 ) -> Result<RenderedChat, (&'static str, String)> {
     const INVALID_BODY: &str = "Bad Request";
     const BAD_REQUEST: &str = "BadRequestError";
-    let ChatBody {
-        request: ChatRequest { request, .. },
-        raw: body,
-    } = ChatBody::deserialize(body).map_err(|error| (INVALID_BODY, error.to_string()))?;
+    let ChatRequest { request, .. } =
+        ChatRequest::from_fields(&body).map_err(|error| (INVALID_BODY, error.to_string()))?;
     if request.messages.is_empty() {
         return Err((BAD_REQUEST, "messages cannot be empty".into()));
     }
-    if serde_json::to_value(&request.messages).is_ok_and(|messages| contains_media(&messages)) {
+    if contains_media(&body["messages"]) {
         return Err((
             BAD_REQUEST,
             "image, audio, video, and file message content is not supported".into(),
@@ -201,9 +194,10 @@ fn render_chat_prompt(
     };
     render_chat(
         formatter,
-        body,
+        &body,
         &request,
         &state.server_args.default_chat_template_kwargs,
+        false,
     )
     .map_err(|error| (BAD_REQUEST, format!("chat template render failed: {error}")))
 }
@@ -416,6 +410,51 @@ mod tests {
         let (status, error) = call("/v1/tokenize", json!({"messages": []})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(error["type"], "BadRequestError");
+        assert_eq!(error["message"], "messages cannot be empty");
+    }
+
+    #[tokio::test]
+    async fn tokenize_accepts_mixed_case_roles_and_sglang_reasoning_effort() {
+        let messages =
+            json!([{"role": "System", "content": "Be brief."}, {"role": "user", "content": "hi"}]);
+        for effort in [json!("off"), json!("0.5")] {
+            let (status, body) = call(
+                "/v1/tokenize",
+                json!({"messages": messages, "reasoning_effort": effort}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "effort={effort}: {body}");
+            assert!(!body["tokens"].as_array().unwrap().is_empty());
+        }
+
+        let (status, error) = call(
+            "/v1/tokenize",
+            json!({"messages": messages, "reasoning_effort": "bogus"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["type"], "Bad Request");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("invalid reasoning effort: \"bogus\""),
+            "{error}"
+        );
+
+        let (status, error) = call(
+            "/v1/tokenize",
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "http://example.com/a.png"}}
+            ]}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["type"], "BadRequestError");
+        assert_eq!(
+            error["message"],
+            "image, audio, video, and file message content is not supported"
+        );
     }
 
     /// A full tokenizer pool is overload, not an internal error: the 503 the

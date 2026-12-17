@@ -22,7 +22,7 @@ use crate::tokenizer_manager::channel::Unpushed;
 use crate::utils::fsm::RequestState;
 use crate::utils::{environ::env_i64, error::Error};
 use sglang_api_types::api::v1 as api_v1;
-use sglang_processor::dynamo_renderer::RenderedPrompt;
+pub use sglang_processor::PreparedChat as RenderedChat;
 
 /// Hard cap on how many scheduler requests one `/generate` HTTP call may expand
 /// into. Every column below is allocated per item before anything is dispatched,
@@ -770,40 +770,6 @@ pub enum TokenizeInput {
     Chat(Box<RenderedChat>),
 }
 
-/// A rendered chat prompt and the `continue_final_message` text after it.
-#[derive(Debug, Clone)]
-pub struct RenderedChat {
-    pub prompt: RenderedPrompt,
-    pub continuation: String,
-    /// The ids a formatter that encodes its own prompts returned: DeepSeek-V4
-    /// and V4.1 through deepseek-recipe (`ChatFormatter::encode_request`).
-    pub ids: Option<Vec<u32>>,
-}
-
-impl RenderedChat {
-    /// Python's chat encode, through the processor's tokenizer.
-    pub fn encode(
-        &self,
-        tokenizer: &dyn sglang_processor::TextTokenizer,
-    ) -> Result<Vec<i32>, sglang_processor::ProcessorError> {
-        if let Some(ids) = &self.ids {
-            return Ok(ids.iter().map(|&id| id as i32).collect());
-        }
-        let segments = self.prompt.encode_segments().unwrap_or_else(|| {
-            vec![sglang_processor::dynamo_tokenizers::EncodeSegment::new(
-                self.prompt.as_str(),
-                true,
-            )]
-        });
-        tokenizer.encode_chat(&segments, &self.continuation)
-    }
-
-    #[cfg(test)]
-    pub fn into_text(self) -> String {
-        self.prompt.into_text() + &self.continuation
-    }
-}
-
 /// A single in-flight generation request (one item after adapter fan-out),
 /// serialized to the scheduler wire once tokenized (see `to_header_msgpack`). Not a
 /// wire type — built by the API adapters, never (de)serialized; `input_ids` is
@@ -1426,9 +1392,11 @@ fn flatten_column<T>(column: Vec<Option<Option<T>>>) -> Vec<Option<T>> {
 
 /// Reject `n` copies of one prompt (chat's `n` choices) before they are
 /// cloned: the batch cap, and the clone budget a broadcast is held to for its
-/// `ids` plus the list `fields` copied with them.
+/// `ids` (sized by `id_elem_size` bytes per element) plus the list `fields`
+/// copied with them.
 pub(crate) fn check_prompt_copies(
     ids: usize,
+    id_elem_size: usize,
     fields: &[&serde_json::Value],
     n: usize,
 ) -> Result<(), Error> {
@@ -1445,7 +1413,7 @@ pub(crate) fn check_prompt_copies(
         .map(|field| serde_json::to_vec(field).map_or(0, |json| json.len()))
         .sum();
     let per_clone = ids
-        .saturating_mul(size_of::<serde_json::Value>())
+        .saturating_mul(id_elem_size)
         .saturating_add(fields.saturating_mul(JSON_TO_HEAP_FACTOR));
     check_broadcast_budget(per_clone, n, "prompt")
 }
@@ -2365,5 +2333,35 @@ mod tests {
         assert_eq!(ps[0].bootstrap_host.as_deref(), Some("2.2.2.2"));
         assert_eq!(ps[0].bootstrap_room, Some(0));
         assert_eq!(ps[0].routed_dp_rank, Some(0));
+    }
+
+    #[test]
+    fn check_prompt_copies_scales_by_element_byte_size() {
+        let n = 128;
+        // Exact boundary for 8-byte `i64` IDs: 64 MiB / (128 * 8) = 65_536.
+        let i64_cap = MAX_BROADCAST_CLONE_BYTES / (n * size_of::<i64>());
+        assert!(check_prompt_copies(i64_cap, size_of::<i64>(), &[], n).is_ok());
+        let i64_err = check_prompt_copies(i64_cap + 1, size_of::<i64>(), &[], n).unwrap_err();
+        let expected_i64_bytes = (i64_cap + 1) * size_of::<i64>();
+        assert!(
+            i64_err
+                .to_string()
+                .contains(&format!("({expected_i64_bytes} bytes)")),
+            "{i64_err}"
+        );
+
+        // Exact boundary for 32-byte `Value` elements: 64 MiB / (128 * 32) = 16_384.
+        let value_cap = MAX_BROADCAST_CLONE_BYTES / (n * size_of::<serde_json::Value>());
+        assert!(check_prompt_copies(value_cap, size_of::<serde_json::Value>(), &[], n).is_ok());
+        let err =
+            check_prompt_copies(value_cap + 1, size_of::<serde_json::Value>(), &[], n).unwrap_err();
+        let expected_bytes = (value_cap + 1) * size_of::<serde_json::Value>();
+        assert!(
+            err.to_string()
+                .contains(&format!("({expected_bytes} bytes)")),
+            "{err}"
+        );
+        // Same count under `i64` is 4x smaller and well under budget.
+        assert!(check_prompt_copies(value_cap + 1, size_of::<i64>(), &[], n).is_ok());
     }
 }

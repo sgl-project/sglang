@@ -7,37 +7,85 @@ use serde_json::Value;
 use sglang_processor::dynamo_protocols::types::CreateChatCompletionRequest;
 
 pub use sglang_processor::ChatFormatter;
-use sglang_processor::{TemplateArgs, TemplateError};
+use sglang_processor::{ChatPrepareOptions, TemplateError, ValidatedChat};
 
 pub(super) use crate::message::request::RenderedChat;
 
 /// Extra variables for the chat template (`chat_template_kwargs`).
 pub type ChatTemplateKwargs = HashMap<String, serde_json::Value>;
 
+/// Standalone server validation options: run full Draft 2020-12 structural
+/// schema validation while allowing `pattern` / `patternProperties` regexes
+/// without a Python fallback engine.
+pub(super) const STANDALONE_PREPARE_OPTIONS: ChatPrepareOptions = ChatPrepareOptions {
+    allow_unverified_schema_regex: true,
+};
+
 /// Render a chat request for the tokenizer pool: the raw `body` through the
-/// SGLang request path, or `request` through the template when that declines it;
-/// either way the `continue_final_message` text stays apart from the prompt.
+/// SGLang request path, or `request` through the template when that declines it
+/// (or directly when `prefer_compat` is set because lowering already observed
+/// `NeedsRenderFallback`); either way the `continue_final_message` text stays
+/// apart from the prompt.
 pub(super) fn render_chat(
     formatter: &ChatFormatter,
-    body: Value,
+    body: &Value,
     request: &CreateChatCompletionRequest,
     defaults: &ChatTemplateKwargs,
+    prefer_compat: bool,
 ) -> Result<RenderedChat, TemplateError> {
-    let args = TemplateArgs::new(&body, defaults);
-    let ids = formatter
-        .encode_request(body.clone(), defaults)
-        .transpose()?;
-    let (rendered, ids) = match formatter.render_request(body, defaults) {
-        Err(TemplateError::NeedsRenderFallback { .. }) => {
-            (formatter.render_template(request, &args), None)
+    render_or_compat(
+        formatter,
+        prefer_compat,
+        || formatter.prepare_chat_with(body, defaults, STANDALONE_PREPARE_OPTIONS),
+        || formatter.prepare_chat_compat(request, body, defaults),
+        |error| error,
+    )
+}
+
+pub(super) fn render_validated_chat(
+    formatter: &ChatFormatter,
+    chat: &ValidatedChat,
+    defaults: &ChatTemplateKwargs,
+    prefer_compat: bool,
+) -> Result<RenderedChat, TemplateError> {
+    render_or_compat(
+        formatter,
+        prefer_compat,
+        || chat.prepare(formatter, defaults),
+        || prepare_validated_chat_compat(formatter, chat, defaults),
+        |error| error,
+    )
+}
+
+fn prepare_validated_chat_compat(
+    formatter: &ChatFormatter,
+    chat: &ValidatedChat,
+    defaults: &ChatTemplateKwargs,
+) -> Result<RenderedChat, TemplateError> {
+    // Re-deserialize the original history for compat rendering; Dynamo's
+    // typed developer message omits message-level `tools`.
+    let typed = super::chat::ChatRequest::from_fields(chat.body())
+        .map_err(|source| TemplateError::Config { source })?;
+    formatter.prepare_chat_compat(&typed.request, chat.body(), defaults)
+}
+
+pub(super) fn render_or_compat<E>(
+    formatter: &ChatFormatter,
+    prefer_compat: bool,
+    prepare: impl FnOnce() -> Result<RenderedChat, TemplateError>,
+    compat: impl FnOnce() -> Result<RenderedChat, E>,
+    map_err: impl FnOnce(TemplateError) -> E,
+) -> Result<RenderedChat, E> {
+    if prefer_compat && formatter.allows_compat_fallback() {
+        return compat();
+    }
+    match prepare() {
+        Ok(rendered) => Ok(rendered),
+        Err(TemplateError::NeedsRenderFallback { .. }) if formatter.allows_compat_fallback() => {
+            compat()
         }
-        rendered => (rendered, ids),
-    };
-    rendered.map(|(prompt, continuation)| RenderedChat {
-        prompt,
-        continuation,
-        ids,
-    })
+        Err(error) => Err(map_err(error)),
+    }
 }
 
 #[cfg(test)]
@@ -90,7 +138,8 @@ mod tests {
                 Err(TemplateError::NeedsRenderFallback { .. })
             ));
             let request = serde_json::from_value(body.clone()).unwrap();
-            let rendered = render_chat(&formatter, body, &request, &HashMap::new()).unwrap();
+            let rendered =
+                render_chat(&formatter, &body, &request, &HashMap::new(), false).unwrap();
             let prompt = rendered.prompt.as_str();
             assert!(prompt.contains("<|user|>Hi"), "{prompt}");
             assert!(
@@ -120,6 +169,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn legacy_prepare_chat_prompt_merges_template_and_request_stops() {
+        let formatter =
+            sglang_processor::load_chat_formatter(None, None, None, Some("llama-2")).unwrap();
+        let body = serde_json::json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "red"}],
+            "stop": "end",
+        });
+        let mut request = super::super::chat::ChatRequest::from_fields(&body)
+            .unwrap()
+            .request;
+        super::super::chat::prepare_chat_prompt(&formatter, &body, &mut request, &HashMap::new())
+            .unwrap();
+        assert_eq!(
+            request.stop.unwrap().strings().unwrap(),
+            ["[INST]", "[/INST]", "<<SYS>>", "<</SYS>>", "end"]
+        );
+    }
+
     /// Floats Qwen3.8's renderer declines (serde_json prints them unlike Python)
     /// render through the template instead of failing the request.
     #[test]
@@ -147,7 +216,7 @@ mod tests {
             ));
             let request: CreateChatCompletionRequest =
                 serde_json::from_value(body.clone()).unwrap();
-            let rendered = render_chat(&formatter, body, &request, &HashMap::new())
+            let rendered = render_chat(&formatter, &body, &request, &HashMap::new(), false)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let prompt = rendered.prompt.as_str();
             assert!(
@@ -187,10 +256,51 @@ mod tests {
             ],
         });
         let request: CreateChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
-        match render_chat(&formatter, body, &request, &HashMap::new()) {
+        match render_chat(&formatter, &body, &request, &HashMap::new(), false) {
             Err(TemplateError::Renderer { .. }) => {}
             Err(other) => panic!("expected a Renderer error, got {other:?}"),
             Ok(_) => panic!("an unpaired tool message must not render"),
+        }
+    }
+
+    #[test]
+    fn validated_chat_compat_honors_fallback_policy() {
+        let defaults: ChatTemplateKwargs = [(
+            "chat_template".into(),
+            Value::String("{% for m in messages %}{{ m.content }}{% endfor %}".into()),
+        )]
+        .into();
+        let formatter = checkpoint_formatter(
+            &serde_json::json!({"model_type": "llama"}),
+            "{{ messages[0].content }}",
+        );
+        let body = serde_json::json!({
+            "model": "model",
+            "messages": [
+                {"role": "user", "content": "red"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "ping", "arguments": {"x": 1}}}
+                ]},
+            ],
+        });
+        let chat = ValidatedChat::new(body, &defaults, STANDALONE_PREPARE_OPTIONS).unwrap();
+        let rendered = render_validated_chat(&formatter, &chat, &defaults, true).unwrap();
+        assert_eq!(rendered.prompt.as_str(), "red");
+
+        // Formatters that forbid compat fallback (Kimi-K3) must still surface
+        // the strict renderer decline rather than falling back to Dynamo.
+        let kimi_defaults: ChatTemplateKwargs = [("padding".into(), Value::Bool(true))].into();
+        let kimi_body = serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": "red"}],
+        });
+        let kimi_chat =
+            ValidatedChat::new(kimi_body, &kimi_defaults, STANDALONE_PREPARE_OPTIONS).unwrap();
+        match render_validated_chat(&ChatFormatter::KimiK3, &kimi_chat, &kimi_defaults, true) {
+            Err(TemplateError::NeedsRenderFallback { message }) => {
+                assert!(message.contains("Kimi K3 tokenizer arguments"), "{message}");
+            }
+            other => panic!("expected Kimi-K3 NeedsRenderFallback, got {other:?}"),
         }
     }
 }
