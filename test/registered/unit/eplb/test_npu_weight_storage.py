@@ -140,6 +140,30 @@ class TestNpuExpertWeightStorage(CustomTestCase):
                 self.assertTrue(torch.equal(observed.cpu()[4], reference[4]))
                 self.assertTrue(torch.equal(routes.cpu()[0, :, 0], layout.argsort()))
 
+    def test_fragmented_writeback_from_compact_staging(self):
+        from sglang.srt.hardware_backend.npu.eplb.weights import _make_weight_writeback
+
+        destinations = list(range(1, 17, 2))
+        stream = torch.npu.Stream()
+        for reused in (False, True):
+            weights = [
+                torch.zeros(18, n, dtype=torch.uint8, device="npu") for n in (256, 4096)
+            ]
+            buffers = [torch.randint_like(w[:10], high=256) for w in weights]
+            rows = list(enumerate(destinations))
+            if reused:
+                rows[-1] = (0, destinations[-1])
+            stream.wait_stream(torch.npu.current_stream())
+            with torch.npu.stream(stream):
+                commit = _make_weight_writeback(weights, buffers, rows)
+            stream.synchronize()
+            commit()
+            del commit
+            for w, b in zip(weights, buffers, strict=True):
+                expected = torch.zeros_like(w, device="cpu")
+                expected[destinations] = b.cpu()[[src for src, _ in rows]]
+                self.assertTrue(torch.equal(w.cpu(), expected))
+
     def test_packed_nz_migration_preserves_storage_and_graph(self):
         # Match ModelSlim: convert INT8 to NZ, then export an INT32 dtype view.
         # The last expert is shared, and the unaligned dimensions exercise NZ padding.

@@ -502,6 +502,37 @@ def _make_weight_writeback(weights, buffers, rows) -> WeightWriteback:
                 continue
         ranges.append((source, destination, 1))
 
+    # A compact receive prefix can be scattered directly into fragmented
+    # destinations. A replica reusing another receive row needs the copy path.
+    if (
+        len(ranges) >= 8
+        and weights[0].device.type == "npu"
+        and buffers[0].size(0) < weights[0].size(0)
+        and all(source == i for i, (source, _) in enumerate(rows))
+    ):
+        import torch_npu
+
+        from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+        if is_ascend_950() and hasattr(torch_npu, "npu_scatter_nd_update_"):
+            slots = torch.tensor(
+                [dst for _, dst in rows],
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=True,
+            )
+            indices = slots[:, None].to(weights[0].device, non_blocking=True)
+            updates = [buffer[: len(rows)] for buffer in buffers]
+
+            def scatter_writeback():
+                # The staging stream allocated indices. Their last use is on
+                # the forward stream, after this callback may have returned.
+                indices.record_stream(torch.npu.current_stream())
+                for weight, update in zip(weights, updates, strict=True):
+                    torch_npu.npu_scatter_nd_update_(weight, indices, update)
+
+            return scatter_writeback
+
     # Slice on the staging worker. The forward thread only submits the copies.
     copies = [
         (
