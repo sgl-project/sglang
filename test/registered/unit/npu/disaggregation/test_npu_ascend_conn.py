@@ -33,28 +33,11 @@ def _manager(**attrs):
 
 
 class TestInit(CustomTestCase):
-    def _build(self, layout):
+    def test_uses_common_constructor(self):
         args, server_args = object(), object()
         with patch.object(mod.MooncakeKVManager, "__init__", return_value=None) as base:
-            manager = AscendKVManager(
-                args=args,
-                disaggregation_mode="decode",
-                server_args=server_args,
-                is_mla_backend=True,
-                dcp_remote_decode_layout=layout,
-            )
-        return manager, base, args, server_args
-
-    def test_copies_remote_layout(self):
-        manager, base, args, server_args = self._build((True, False))
-
-        self.assertEqual(manager._dcp_remote_decode_layout, [True, False])
+            AscendKVManager(args, "decode", server_args, True)
         base.assert_called_once_with(args, "decode", server_args, True)
-
-    def test_missing_layout_stays_none(self):
-        manager, _, _, _ = self._build(None)
-
-        self.assertIsNone(manager._dcp_remote_decode_layout)
 
 
 class TestStateTypePredicates(CustomTestCase):
@@ -79,19 +62,20 @@ class TestStateTypePredicates(CustomTestCase):
 
 
 class TestDcpRelayout(CustomTestCase):
-    def test_page_interleaved_prefill_to_decode_shards(self):
-        manager = _manager(kv_args=SimpleNamespace(kv_buf_groups=2, gpu_id=0))
+    def test_mla_prefill_to_decode_shards(self):
+        manager = _manager(
+            is_mla_backend=True, kv_args=SimpleNamespace(kv_buf_groups=2, gpu_id=0)
+        )
 
         self.assertTrue(manager.requires_dcp_relayout(dst_dcp_size=2, dst_dcp_rank=0))
 
-    def test_page_interleaved_rejects_other_shard_moves(self):
-        manager = _manager(kv_args=SimpleNamespace(kv_buf_groups=2, gpu_id=0))
-        manager.dcp_size = 2
+    def test_rejects_other_shard_moves(self):
+        manager = _manager(is_mla_backend=True, dcp_size=2)
 
-        with self.assertRaisesRegex(RuntimeError, "prefill DCP 1 -> decode DCP N"):
+        with self.assertRaisesRegex(RuntimeError, "Unsupported PD DCP topology"):
             manager.requires_dcp_relayout(dst_dcp_size=4, dst_dcp_rank=0)
 
-    def test_hybrid_mla_counts_as_page_interleaved(self):
+    def test_hybrid_mla_prefill_to_decode_shards(self):
         manager = _manager(is_hybrid_mla_backend=True)
 
         self.assertTrue(manager.requires_dcp_relayout(dst_dcp_size=2, dst_dcp_rank=0))
@@ -112,13 +96,41 @@ class TestDcpRelayout(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "matching DCP ranks"):
             manager.requires_dcp_relayout(dst_dcp_size=2, dst_dcp_rank=1)
 
-    def test_pack_buffers_are_skipped_for_page_interleaved(self):
-        manager = _manager()
-        manager._dcp_pack_buffers = ["stale"]
+    def test_token_pack_buffers_are_initialized_once(self):
+        manager = _manager(
+            kv_args=SimpleNamespace(kv_item_lens=[256, 32], page_size=128),
+            transfer_queues=[None, None],
+            _dcp_pack_buffers=None,
+        )
+        buffers = [object(), object()]
+        with (
+            patch(
+                "sglang.srt.disaggregation.common.conn.max_prefill_buffer_tokens",
+                return_value=512,
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.conn.get_device",
+                return_value=SimpleNamespace(device="npu"),
+            ),
+            patch(
+                "sglang.srt.disaggregation.common.dcp_pack.init_dcp_pack_buffers",
+                return_value=buffers,
+            ) as init,
+        ):
+            manager._init_dcp_pack_buffers_once(dcp_size=2, include_draft=True)
+            manager._init_dcp_pack_buffers_once(dcp_size=2, include_draft=True)
 
-        manager._init_dcp_pack_buffers_once(dcp_size=2)
-
-        self.assertEqual(manager._dcp_pack_buffers, [])
+        init.assert_called_once_with(
+            manager._register_staging_memory,
+            manager.kv_args,
+            2,
+            2,
+            512,
+            device_type="npu",
+            include_draft=True,
+        )
+        self.assertIs(manager._dcp_pack_buffers, buffers)
+        self.assertEqual(manager._dcp_pack_max_tokens, 512)
 
 
 class TestInitEngine(CustomTestCase):

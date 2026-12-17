@@ -4,9 +4,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import orjson
+import meteorjson
 import pytest
-from fastapi.responses import ORJSONResponse
 from openai.types.responses import (
     ResponseOutputMessage,
     ResponseOutputText,
@@ -57,6 +56,7 @@ from sglang.srt.runtime_context import (
     reset_context,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_override
 
@@ -107,7 +107,7 @@ class InputMessageConstructionTestCase(CustomTestCase):
                     response = asyncio.run(serving.create_responses(request))
                     self.assertIsInstance(response, ORJSONResponse)
                     self.assertEqual(response.status_code, 400)
-                    error = orjson.loads(response.body)["error"]
+                    error = meteorjson.loads(response.body)["error"]
                     self.assertEqual(error["type"], "invalid_request_error")
                     self.assertEqual(error["param"], "input")
                     self.assertEqual(
@@ -835,7 +835,7 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
                     ["reasoning", "function_call"],
                 )
                 call = response["output"][1]
-                self.assertEqual(orjson.loads(call["arguments"]), {"city": "Paris"})
+                self.assertEqual(meteorjson.loads(call["arguments"]), {"city": "Paris"})
 
     def test_automatic_call_needs_a_grammar_from_the_message_start(self):
         """A single automatic call must not go unenforced when output may skip the
@@ -936,7 +936,7 @@ class ResponseTemplateRequiredToolTestCase(CustomTestCase):
         call instead of the answer stays a call."""
         reasoning = "<think>Check the forecast.</think>"
         markup = self._CALL.removeprefix(reasoning)
-        payload = orjson.dumps({"note": markup}).decode()
+        payload = meteorjson.dumps({"note": markup}).decode()
         call = self._output(self._CALL, matched=7)
         text_answer = "A call looks like " + markup.removesuffix("</call>") + "."
         for answer, response_format, reasoning_parsers in (
@@ -1316,6 +1316,42 @@ class OutputItemsTestCase(CustomTestCase):
                         "low",
                     )
 
+    def test_qwen4_thinking_and_error_store(self):
+        srv, act = self.serving, Mock(return_value="p")
+        srv.uses_qwen4_thinking_kwargs = srv.enable_response_store = True
+        srv.tool_call_parser, srv.template_manager.chat_template_name = "qwen4", None
+        srv.default_chat_template_kwargs = {"reasoning_effort": "low"}
+        tok = Mock(chat_template="t", apply_chat_template=act)
+        tok.encode, srv.tokenizer_manager.tokenizer = (lambda *_, **__: [1]), tok
+        r = ResponsesRequest(model="m", input="hi", reasoning={"summary": "auto"})
+        asyncio.run(srv._make_request(r, None, tok))
+        eff = act.call_args.kwargs["reasoning_effort"]
+        srv.uses_qwen4_thinking_kwargs, srv.default_chat_template_kwargs = False, {}
+        asyncio.run(srv._make_request(r, None, tok))
+        req, ls = self._function_tool_request(), srv.response_store
+        req.stream, req.store, rid = True, True, req.request_id
+        c = engine_chunk("<tool_call>\n<function=get_weather>\n<parameter=c>", finish=1)
+        evs = event_payloads(StreamFixture(srv, req).run([c]))
+        err = (evs[-1]["response"]["error"]["code"], ls[rid].status)
+        lv = ResponsesResponse.from_request(req, {}, "m", 1, [], "in_progress", None)
+        ls[rid] = lv
+        StreamFixture(srv, req).run([c])
+        for inp, out in (("first", "A"), ("second", "B")):
+            rr = ResponsesRequest(request_id="rep", model="m", input=inp, stream=True)
+            srv._store_history(rr, [])
+            StreamFixture(srv, rr).run([engine_chunk(out, finish=True)])
+        fup = ResponsesRequest(model="m", previous_response_id="rep", input="next")
+        h = [m["content"] for m in srv._construct_input_messages(fup)]
+        q = "<tool_call>\n<function=get_weather>\n<parameter=c>P</parameter></think>OK"
+        req._inline_reasoning_open = True
+        ns = srv._make_response_output_items(req, q, tok, require_reasoning=False)[0]
+        ch = [engine_chunk(q[:-6]), engine_chunk(q, finish=True)]
+        st = event_payloads(StreamFixture(srv, req).run(ch))[-1]["response"]
+        t1, t2 = ns.content[0].text, st["output"][0]["content"][0]["text"]
+        got = (eff, act.call_args.kwargs["enable_thinking"], *err, ls[rid], t1, t2)
+        self.assertEqual(got, ("low", True, "incomplete_tool_call", "failed", lv, q, q))
+        self.assertEqual(h, ["second", [{"type": "text", "text": "B"}], "next"])
+
 
 STORE_DISABLED_MESSAGE = (
     "Response store is disabled. Stateful Responses require "
@@ -1391,7 +1427,7 @@ async def create_response_result(serving, request):
 
 def assert_response_error(response, param, message=STORE_DISABLED_MESSAGE, status=400):
     assert response.status_code == status
-    assert orjson.loads(response.body) == {
+    assert meteorjson.loads(response.body) == {
         "error": {
             "message": message,
             "type": "invalid_request_error",

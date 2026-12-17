@@ -967,6 +967,7 @@ _EXPORTS: dict[str, str] = {
     "try_fused_qwen_qkv_epilogue": "rope.qwen_qkv_epilogue_jit",
     "can_use_fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
+    "prepare_rmsnorm_rope_rotate_half_fp32": "rope.rope_rotate_half_fp32",
     "fused_rope_rotate_half_bitexact": "rope.rope_rotate_half_bitexact",
     "can_use_flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",
     "flux3_video_qknorm_rope": "rope.flux3_video_qknorm_rope_triton",

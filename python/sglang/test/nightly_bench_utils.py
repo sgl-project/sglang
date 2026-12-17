@@ -5,10 +5,10 @@ from typing import List, Optional
 from pydantic import BaseModel
 
 # TODO:
-# There is huge redundancy between BenchmarkResult and BenchOneCaseResult, and redundancy between to_markdown_row, generate_markdown_report, get_report_summary.
+# There is huge redundancy between BenchmarkResult and ServerBatchResult, and redundancy between to_markdown_row, generate_markdown_report, get_report_summary.
 # We should refactor them to reduce the code duplication.
-# 1. Delete the BenchmarkResult use BenchOneCaseResult directly.
-# 2. Merge all related markdown rendering functions into BenchOneCaseResult
+# 1. Delete the BenchmarkResult use ServerBatchResult directly.
+# 2. Merge all related markdown rendering functions into ServerBatchResult
 
 
 class BenchmarkResult(BaseModel):

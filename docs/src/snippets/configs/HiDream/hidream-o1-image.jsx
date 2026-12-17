@@ -1,10 +1,11 @@
 export const config = {
   modelName: "HiDream-O1-Image",
-  supportedHardware: ["h200", "xeon", "a3"],
+  supportedHardware: ["h200", "xeon", "a3", "arc_b"],
   hardware: [
     { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
-  runModes: (s) => (s.hw === "xeon" ? ["python"] : ["python", "docker"]),
+  runModes: (s) => (["xeon", "arc_b"].includes(s.hw) ? ["python"] : ["python", "docker"]),
   groupHardware: false,
   matchDims: [],
   overlayDims: [
@@ -40,6 +41,7 @@ export const config = {
         { id: "h200-tp2", hw: "h200", nodes: 1, gpus_per_node: 2, tp_size: 2, ulysses_degree: 1, ring_degree: 1 },
         { id: "a3-tp1", hw: "a3", nodes: 1, gpus_per_node: 1, tp_size: 1, ulysses_degree: 1, ring_degree: 1 },
         { id: "a3-tp2", hw: "a3", nodes: 1, gpus_per_node: 2, tp_size: 2, ulysses_degree: 1, ring_degree: 1 },
+        { id: "arc_b-tp4", hw: "arc_b", nodes: 1, gpus_per_node: 4, tp_size: 4, ulysses_degree: 1, ring_degree: 1, default: true },
       ],
       autoTopology: (s) => ({ tp_size: s.hw === "xeon" ? 1 : Number(s.gpus_per_node), ulysses_degree: 1, ring_degree: 1 }),
       validateTopology: (s, topology) => {

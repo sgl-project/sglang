@@ -6,7 +6,10 @@ from sglang.multimodal_gen.configs.models.dits.hidream_o1_image import (
     HiDreamO1ImageDitConfig,
 )
 from sglang.multimodal_gen.configs.models.dits.hunyuan3d import Hunyuan3DDiTConfig
-from sglang.multimodal_gen.configs.models.dits.hunyuanvideo import HunyuanVideoConfig
+from sglang.multimodal_gen.configs.models.dits.hunyuanvideo import (
+    HunyuanVideo15Config,
+    HunyuanVideoConfig,
+)
 from sglang.multimodal_gen.configs.models.dits.ideogram import (
     Ideogram4DistilledDiTConfig,
     Ideogram4DiTConfig,
@@ -38,6 +41,7 @@ __all__ = [
     "HiDreamO1ImageDitConfig",
     "HeliosConfig",
     "HunyuanVideoConfig",
+    "HunyuanVideo15Config",
     "Ideogram4DiTConfig",
     "Ideogram4DistilledDiTConfig",
     "LingBotWorldVideoConfig",

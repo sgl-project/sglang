@@ -31,6 +31,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     KVDemand,
     WindowRetirement,
 )
+from sglang.srt.mem_cache.kv.decl import WindowLifetime
 from sglang.srt.mem_cache.prefill_budget import (
     ChainPrefillBudget,
     DecodeProjection,
@@ -130,23 +131,18 @@ def _multi_window_state_allocator(
     from sglang.srt.mem_cache.kv.sizing import KVSizingInputs, size_plan
     from sglang.srt.mem_cache.kv.state_policy import StateSlotStrategy
     from sglang.srt.mem_cache.layout.fused_draft import (
-        DenseDraftRegion,
-        DraftBand,
         FusedDraftPlacement,
     )
 
     setup_allocator_context()
     placement = FusedDraftPlacement.from_counts(
         counts={"draft_swa": [1]},
-        regions={
-            "draft_swa": DenseDraftRegion(
-                lane_num=1,
-                head_num=1,
-                head_dim=8,
-                store_dtype=torch.float16,
+        geometries={
+            "draft_swa": MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.float16
             )
         },
-        new_bands={"draft_swa": DraftBand(kind="window", window=32)},
+        lifetimes={"draft_swa": WindowLifetime(window=32)},
     )
     plan = plan_kv_storage(
         kv_layer_decls(
@@ -1087,6 +1083,59 @@ class TestFixedPoolStateSlotBudget(CustomTestCase):
         budget.reserve(8, 4, state_slots=1)
         cache.evict_for_alloc = lambda demand: None
         self.assertFalse(budget.prepare_state_slots(1))
+
+    def test_direct_linker_mamba_hit_does_not_double_count_working_slot(self):
+        """A direct external-linker Mamba load writes straight into the request's
+        working slot, so a fresh request needs 1 working slot plus tracking slots."""
+        from sglang.srt.mem_cache.kv.state_storage import StateStorage
+
+        allocator, cache, _ = self._fixture(
+            has_pinned=True, free_slots=1, evictable_mamba=0
+        )
+        allocator.state.pending_request_slots = (
+            StateStorage.pending_request_slots.__get__(allocator.state, StateStorage)
+        )
+        cache.req_to_token_pool = SimpleNamespace(
+            enable_mamba_extra_buffer=False, mamba_initial_tracking_slots=2
+        )
+        cache.linker = SimpleNamespace(
+            cache_linker=SimpleNamespace(publishes_inserted_kv=True),
+            has_hit=lambda rid: rid == "req-direct",
+        )
+        budget = PrefillBudget(allocator, cache)
+        adder = object.__new__(PrefillAdder)
+        adder.tree_cache = cache
+        adder.memory_budget = budget
+
+        fresh_direct = SimpleNamespace(
+            rid="req-direct",
+            mamba_host_hit_length=1,
+            kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
+        )
+        self.assertEqual(
+            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 1
+        )
+        cache.req_to_token_pool.enable_mamba_extra_buffer = True
+        self.assertEqual(
+            adder._state_slots_for_req(fresh_direct, include_host_hit=True), 3
+        )
+        cache.req_to_token_pool.enable_mamba_extra_buffer = False
+        held_direct = SimpleNamespace(
+            rid="req-direct",
+            mamba_host_hit_length=1,
+            kv=SimpleNamespace(holds_mamba=True, mamba_ping_pong_track_buffer=None),
+        )
+        self.assertEqual(
+            adder._state_slots_for_req(held_direct, include_host_hit=True), 1
+        )
+        fresh_hicache = SimpleNamespace(
+            rid="req-hicache",
+            mamba_host_hit_length=1,
+            kv=SimpleNamespace(holds_mamba=False, mamba_ping_pong_track_buffer=None),
+        )
+        self.assertEqual(
+            adder._state_slots_for_req(fresh_hicache, include_host_hit=True), 2
+        )
 
 
 if __name__ == "__main__":

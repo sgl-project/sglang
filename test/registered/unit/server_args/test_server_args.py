@@ -398,6 +398,10 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     tempfile.TemporaryDirectory() as folder,
                     patch.dict(os.environ),
                 ):
+                    # The hook only defaults these when unset, and either one set by
+                    # the caller's shell would turn post-capture sizing off.
+                    os.environ.pop("SGLANG_ENABLE_POST_CAPTURE_KV_SIZING", None)
+                    os.environ.pop("SGLANG_MOONCAKE_CUSTOM_MEM_POOL", None)
                     target, draft = Path(folder) / "target", Path(folder) / "draft"
                     self._write_nvfp4_checkpoint(target, standalone_quant_config)
                     draft.mkdir()
@@ -431,6 +435,12 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                             "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
                             return_value=183000,
                         ),
+                        # The CUDA default prefill graph; it probes torch, and the CPU
+                        # suite has no device.
+                        patch(
+                            "sglang.srt.model_executor.cuda_graph_config.default_prefill_backend",
+                            return_value=Backend.BREAKABLE,
+                        ),
                     ):
                         args = ServerArgs(
                             model_path=str(target),
@@ -451,9 +461,13 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                             if platform == "blackwell"
                             else "marlin",
                         )
-                        self.assertEqual(
+                        # handle_mem_fraction_static under post-capture sizing (the
+                        # hook enables it): the 1536 MiB floor plus TP4 slack, then the
+                        # fixed 8 GiB VLM reserve, on the patched 183000 MiB device.
+                        self.assertAlmostEqual(
                             resolution_result(args, "mem_fraction_static"),
-                            0.8 if platform == "blackwell" else 0.85,
+                            round((183000 - (1536 + 4 / 8 * 1024)) / 183000, 3)
+                            - 8 * 1024 / 183000,
                         )
                         self.assertEqual(
                             resolution_result(
@@ -489,6 +503,9 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 return_value=183000,
             ),
         ):
+            # Rust-server mode refuses --enable-lora before the MoE runner choice this
+            # test checks, so pin the mode against an inherited SGLANG_RUST_SERVER=1.
+            self.enterContext(envs.SGLANG_RUST_SERVER.override(False))
             self._write_nvfp4_checkpoint(Path(model))
             args = ServerArgs(
                 model_path=model,
@@ -4096,9 +4113,11 @@ class TestPrefillOnlyDisableKvCache(unittest.TestCase):
             self._validate_prefill_only_args(enable_hisparse=True)
 
     def test_rejects_fp4_kv_cache(self):
-        for kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+        for kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
             with self.subTest(kv_cache_dtype=kv_cache_dtype):
-                with self.assertRaisesRegex(ValueError, "nvfp4.*fp4_mx_block16"):
+                with self.assertRaisesRegex(
+                    ValueError, f"={kv_cache_dtype} .*FP4 pool"
+                ):
                     self._validate_prefill_only_args(kv_cache_dtype=kv_cache_dtype)
 
     def test_rejects_platform_registered_kv_cache_dtype(self):
@@ -4349,6 +4368,35 @@ class TestPrefillTokenBudget(CustomTestCase):
         decisions = len(args._resolved_overrides)
         finalize_prefill_token_budget(args)
         self.assertEqual(len(args._resolved_overrides), decisions)
+
+
+class TestMlaPrefillCudaGraphDefault(CustomTestCase):
+    def _resolve_prefill_max_bs(self, post_capture):
+        args = ServerArgs(
+            model_path="dummy",
+            mem_fraction_static=0.8,
+            chunked_prefill_size=16384,
+            cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig()),
+        )
+        with (
+            patch(
+                "sglang.srt.arg_groups.memory_hook.use_mla_backend",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=180 * 1024,
+            ),
+            envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.override(post_capture),
+        ):
+            handle_gpu_memory_settings(args)
+        return resolution_result(args, "cuda_graph_config").prefill.max_bs
+
+    def test_mla_prefill_graph_caps_at_8192(self):
+        self.assertEqual(self._resolve_prefill_max_bs(False), 8192)
+
+    def test_post_capture_sizing_graphs_the_whole_chunk(self):
+        self.assertEqual(self._resolve_prefill_max_bs(True), 16384)
 
 
 class TestDecodeCudaGraphCeilingByMemoryTier(CustomTestCase):
@@ -4697,11 +4745,11 @@ class TestDeepEPv2Args(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "instance connector"):
             handle_a2a_moe(args)
 
-    def test_direct_mode_rejected_across_nodes(self):
-        # direct is NVLink-only; multi-node must ask for hybrid up front.
+    def test_direct_mode_warns_across_nodes(self):
         args = self._args(moe_runner_backend="deep_gemm", nnodes=2)
-        with self.assertRaisesRegex(ValueError, "--deepep-v2-mode hybrid"):
+        with self.assertLogs("sglang.srt.arg_groups.moe_hook", level="WARNING") as logs:
             handle_a2a_moe(args)
+        self.assertTrue(any("one NVLink domain" in message for message in logs.output))
         handle_a2a_moe(
             self._args(
                 moe_runner_backend="deep_gemm", nnodes=2, deepep_v2_mode="hybrid"
@@ -5725,6 +5773,11 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                 args.enable_unified_memory = True
                 self.assertFalse(post_capture_kv_sizing_planned(args))
             args.disaggregation_mode = "null"
+            self.assertTrue(post_capture_kv_sizing_planned(args))
+            args.cuda_graph_config.decode.max_bs = 8
+            args.max_running_requests = 9
+            self.assertFalse(post_capture_kv_sizing_planned(args))
+            args.max_running_requests = 8
             self.assertTrue(post_capture_kv_sizing_planned(args))
 
     def test_chunk_rounding_expands_automatic_activation_headroom(self):

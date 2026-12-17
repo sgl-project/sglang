@@ -32,6 +32,33 @@ del _ep_op
 
 register_kernel(
     KernelSpec(
+        op="moe.moe_finalize_gate_add",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.moe_finalize_gate_add:moe_finalize_gate_add",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.pack_shared_routed",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ergo:pack_shared_routed",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
+        op="moe.expert_rmsnorm_weighted_sum_indexed",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.ep_moe_kernels:expert_rmsnorm_weighted_sum_indexed",
+        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="moe.shared_expert_gate",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.shared_expert_gate:shared_expert_gate",
@@ -334,6 +361,14 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.moe.dsv4:mega_moe_pre_dispatch",
         capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+    )
+)
+register_kernel(
+    KernelSpec(
+        op="moe.megamoe_route_stage_nvfp4",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.moe.megamoe_route_stage:route_and_stage_nvfp4",
+        capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(10, 0))}),
     )
 )
 register_kernel(
