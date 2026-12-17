@@ -7,7 +7,6 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.embeddings.engram_hash import engram_commit_history
-from sglang.kernels.ops.sampling import argmax as sampling_argmax
 from sglang.kernels.ops.speculative.dspark.blockwise_rejection import (
     BlockwiseRejection,
     RejectionNoise,
@@ -32,10 +31,8 @@ from sglang.kernels.ops.speculative.dspark.sharded_accept_hip import (
     accept_sampling_sharded,
 )
 from sglang.kernels.ops.speculative.dspark.simulated_bonus import (
-    simulated_bonus_partials_graph,
     simulated_bonus_sample_graph,
 )
-from sglang.kernels.ops.speculative.dspark.static_accept_tail import static_accept_tail
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -51,9 +48,6 @@ from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import build_speculative_verify_target_probs
-from sglang.srt.speculative.dspark_components.dspark_deferred_draft_kv import (
-    DeferredDraftKVStore,
-)
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
     TargetHiddenKvInjector,
@@ -569,18 +563,6 @@ class CommitInjectCtx(msgspec.Struct):
     resolve_engram_hasher: Optional[object] = None
 
 
-class StaticVerifyIO(msgspec.Struct, frozen=True):
-    """A static verify graph's input and output tensors for one captured batch size."""
-
-    candidates: torch.Tensor
-    logits: torch.Tensor
-    hidden: torch.Tensor
-    seq_lens: torch.Tensor
-    req_pool_indices: torch.Tensor
-    out_cache_loc: torch.Tensor
-    positions: torch.Tensor
-
-
 class DsparkVerifyEpilogue:
     def __init__(
         self,
@@ -592,10 +574,6 @@ class DsparkVerifyEpilogue:
         commit_ctx: Optional[CommitInjectCtx] = None,
         simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         simulate_fold: bool = False,
-        fused_accept_tail: bool = False,
-        accept_tail_min_bs: int = 1,
-        accept_tail_max_bs: int = 0,
-        deferred_draft_kv: Optional[DeferredDraftKVStore] = None,
         post_fold: bool = False,
     ) -> None:
         self.max_bs = int(max_bs)
@@ -603,9 +581,6 @@ class DsparkVerifyEpilogue:
         # and the bonus into the FutureMap's slots; built at the first warmup.
         self._post_fold = bool(post_fold)
         self.future_relay: Optional[FutureRelayBuffers] = None
-        # SGLANG_DSPARK_DEFER_CONTEXT_KV: static graphs join its forked projection and
-        # stage its stores; the next draft forward runs them.
-        self.deferred_draft_kv = deferred_draft_kv
         # SGLANG_SIMULATE_ACC_LEN with a sampled bonus inside the graph too: the bonus
         # is drawn at the simulated num_correct_drafts from these buffers, which
         # begin_sim_bonus writes before replay (<= 0 temperature: argmax).
@@ -646,19 +621,6 @@ class DsparkVerifyEpilogue:
         self.out_tokens_buf = torch.zeros(
             (self.max_bs, self.stride), dtype=torch.int64, device=device
         )
-        # The accept-site broadcast runs between the separate ops, so it keeps them.
-        self._fused_accept_tail = bool(fused_accept_tail) and not tp_sync.enabled(
-            SpecTpSyncSite.DSPARK_ACCEPT_GRAPH
-        )
-        if fused_accept_tail and not self._fused_accept_tail:
-            logger.info(
-                "DSpark fused accept tail off: the accept-site TP broadcast is selected."
-            )
-        self._accept_tail_bs = (int(accept_tail_min_bs), int(accept_tail_max_bs))
-        self._accept_tail_logged: set[int] = set()
-        self.gated_commit_lens_buf = torch.zeros(
-            (self.max_bs,), dtype=torch.int32, device=device
-        )
         self.block_accept_lens_buf = (
             torch.zeros((self.max_bs,), dtype=torch.int32, device=device)
             if envs.SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH.get()
@@ -671,8 +633,6 @@ class DsparkVerifyEpilogue:
         self._static_step_state: Optional[tuple[int, bool]] = None
         # Set when a captured static epilogue recorded the engram history commit.
         self.folds_engram_commit = False
-        # Per captured static batch size; the sampling-accept region's replays read them.
-        self.static_io: dict[int, StaticVerifyIO] = {}
 
     def capture_hook(self, runner, out, forward_batch, num_tokens) -> None:
         if (
@@ -731,114 +691,57 @@ class DsparkVerifyEpilogue:
 
     def _static_epilogue(self, out, forward_batch) -> None:
         bs = forward_batch.batch_size
-        io = StaticVerifyIO(
-            candidates=forward_batch.input_ids.view(bs, self.stride),
+        candidates = forward_batch.input_ids.view(bs, self.stride)
+        accept_lens = self._accept(
+            candidates=candidates,
             logits=out.next_token_logits,
-            hidden=out.hidden_states,
+            draft_tokens=candidates[:, 1:].contiguous(),
             seq_lens=forward_batch.seq_lens,
-            req_pool_indices=forward_batch.req_pool_indices,
-            out_cache_loc=forward_batch.out_cache_loc,
-            positions=forward_batch.positions,
         )
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-        )
-        if capturing:
-            self.static_io[bs] = io
-        committed_engram = self.run_static(
-            io, accept=self._accept_static_greedy, gate=self.inject_gate_buf
-        )
-        if committed_engram and capturing:
-            self.folds_engram_commit = True
-
-    def run_static(
-        self, io: StaticVerifyIO, *, accept, gate: torch.Tensor, kv_projected=False
-    ) -> bool:
-        """Run ``accept`` into the accept buffers, then the commits gated by ``gate``;
-        returns whether the engram history was committed."""
-        bs = io.candidates.shape[0]
-        verify_lens = self.verify_lens_buf[:bs]
-        folds = self.folds_static_commit
-        gated_commit_lens = accept(io, verify_lens=verify_lens, gate=gate, gated=folds)
-        # Both accept branches leave the ungated accept lengths in accept_lens_buf.
         committed_engram = self._commit_engram_history(
-            io.candidates,
-            io.req_pool_indices,
-            self.accept_lens_buf[:bs],
-            verify_lens,
-            gate,
+            candidates,
+            forward_batch.req_pool_indices,
+            accept_lens,
+            self.verify_lens_buf[:bs],
+            self.inject_gate_buf,
         )
+        if committed_engram and (
+            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        ):
+            self.folds_engram_commit = True
         if self._post_fold:
-            self._scatter_future_relay(io.req_pool_indices, bs)
-        if not folds:
-            return committed_engram
+            self._scatter_future_relay(forward_batch.req_pool_indices, bs)
+        if not self.folds_static_commit:
+            return
+        gated_commit_lens = (
+            torch.minimum(accept_lens, self.verify_lens_buf[:bs].to(torch.int32))
+            * self.inject_gate_buf
+        )
         if self._draft_folds_static_commit:
             with draft_model_scope():
                 self.commit_ctx.draft_model.store_verify_commit(
-                    req_pool_indices=io.req_pool_indices,
-                    verify_hidden=io.hidden,
+                    req_pool_indices=forward_batch.req_pool_indices,
+                    verify_hidden=out.hidden_states,
                     commit_lens=self.accept_lens_buf[:bs],
                     stride=self.stride,
                     valid=gated_commit_lens > 0,
                 )
-        cache_loc = io.out_cache_loc
+        cache_loc = forward_batch.out_cache_loc
         state_slot = None
         if self.commit_ctx.kv_injector.swa_ring_size is not None:
             state_slot = (
-                io.req_pool_indices.view(-1, 1)
+                forward_batch.req_pool_indices.view(-1, 1)
                 .expand(bs, self.stride)
                 .reshape(-1)
                 .contiguous()
             )
-        deferred_draft_kv = self.deferred_draft_kv
-        if deferred_draft_kv is not None and (
-            kv_projected or deferred_draft_kv.join_projection()
-        ):
-            deferred_draft_kv.stage(
-                cache_loc=cache_loc,
-                positions=io.positions,
-                commit_lens=gated_commit_lens,
-                state_slot=state_slot,
-            )
-            return committed_engram
         self.commit_ctx.kv_injector.inject_target_hidden(
-            target_hidden=io.hidden,
+            target_hidden=out.hidden_states,
             cache_loc=cache_loc,
             cache_loc_2d=cache_loc.view(bs, self.stride),
-            positions=io.positions,
+            positions=forward_batch.positions,
             commit_lens=gated_commit_lens,
             state_slot=state_slot,
-        )
-        return committed_engram
-
-    def _accept_static_greedy(
-        self, io: StaticVerifyIO, *, verify_lens, gate, gated: bool
-    ) -> Optional[torch.Tensor]:
-        bs = io.candidates.shape[0]
-        if self._serves_accept_tail(bs):
-            gated_commit_lens = self._static_accept_tail(
-                candidates=io.candidates,
-                logits=io.logits,
-                seq_lens=io.seq_lens,
-                verify_lens=verify_lens,
-                gated=gated,
-            )
-            block = self.read_block_accept_lens(bs)
-            if block is not None:
-                # The static tail never cap-trims (it writes cap_trim_lens 0).
-                block.copy_(self.accept_lens_buf[:bs])
-            return gated_commit_lens
-        accept_lens = self._accept(
-            candidates=io.candidates,
-            logits=io.logits,
-            draft_tokens=io.candidates[:, 1:].contiguous(),
-            seq_lens=io.seq_lens,
-        )
-        # Same staged locations as target verify; padded and fallback rows skip KV.
-        return (
-            torch.minimum(accept_lens, verify_lens.to(torch.int32)) * gate
-            if gated
-            else None
         )
 
     def engram_history(self) -> Optional[torch.Tensor]:
@@ -847,43 +750,6 @@ class DsparkVerifyEpilogue:
             return None
         hasher = self.commit_ctx.resolve_engram_hasher()
         return None if hasher is None else hasher.history
-
-    def _serves_accept_tail(self, bs: int) -> bool:
-        low, high = self._accept_tail_bs
-        return self._fused_accept_tail and low <= bs and (high == 0 or bs <= high)
-
-    def _static_accept_tail(
-        self, *, candidates, logits, seq_lens, verify_lens, gated: bool
-    ) -> Optional[torch.Tensor]:
-        """The greedy ``_accept`` and gated commit lengths in one launch; under
-        simulate_fold the bonus select runs in the tail."""
-        bs = candidates.shape[0]
-        # Under simulate_fold the tail does not read the argmax; it still runs as served.
-        target_predict = sampling_argmax(logits).view(-1)
-        bonus_parts = None
-        if self.simulate_fold:
-            bonus_parts = (
-                *simulated_bonus_partials_graph(**self._sim_bonus_args(logits, bs)),
-                logits.shape[1],
-            )
-        self._log_accept_tail(bs)
-        static_accept_tail(
-            candidates=candidates,
-            target_predict=target_predict,
-            seq_lens=seq_lens,
-            verify_lens=verify_lens,
-            gate=self.inject_gate_buf,
-            num_correct_drafts_out=self.num_correct_drafts_buf,
-            bonus_out=self.bonus_buf,
-            cap_trim_lens_out=self.cap_trim_lens_buf,
-            accept_lens_out=self.accept_lens_buf,
-            new_seq_lens_out=self.new_seq_lens_buf,
-            out_tokens_out=self.out_tokens_buf,
-            simulated_num_correct_drafts=self.simulated_num_correct_drafts,
-            bonus_parts=bonus_parts,
-            gated_commit_lens_out=self.gated_commit_lens_buf if gated else None,
-        )
-        return self.gated_commit_lens_buf[:bs] if gated else None
 
     def _sim_bonus_args(self, logits, bs: int) -> dict:
         return dict(
@@ -899,21 +765,6 @@ class DsparkVerifyEpilogue:
     def sim_bonus(self, logits, bs: int) -> torch.Tensor:
         """The simulated row's bonus from the buffers begin_sim_bonus staged; graph-safe."""
         return simulated_bonus_sample_graph(**self._sim_bonus_args(logits, bs))
-
-    def _log_accept_tail(self, bs: int) -> None:
-        """Once per captured batch size, from the branch that launches the kernel."""
-        if (
-            bs in self._accept_tail_logged
-            or not torch.cuda.is_available()
-            or not torch.cuda.is_current_stream_capturing()
-        ):
-            return
-        self._accept_tail_logged.add(bs)
-        logger.info(
-            "DSpark verify graph bs=%d: fused accept tail (bonus=%s)",
-            bs,
-            "sim-fold" if self.simulate_fold else "argmax",
-        )
 
     def _commit_engram_history(
         self, candidates, req_pool_indices, accept_lens, verify_lens, gate

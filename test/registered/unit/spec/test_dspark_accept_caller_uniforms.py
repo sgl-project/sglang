@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from sglang.kernels.ops.speculative.dspark import dspark_accept
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -39,7 +40,7 @@ def _fake_buffers(bs: int, draft_token_num: int, device: torch.device):
 def _sampling_info(bs: int, *, truncates: bool = False):
     return SimpleNamespace(
         temperatures=torch.ones(bs, dtype=torch.float32),
-        facts=SimpleNamespace(truncates=truncates),
+        facts=SamplingFacts(need_top_k=truncates),
     )
 
 
