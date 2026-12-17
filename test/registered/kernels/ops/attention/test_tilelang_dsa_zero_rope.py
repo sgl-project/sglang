@@ -1,5 +1,6 @@
 """DSA packed-cache and TileLang kernels must accept GLM's 256+0 geometry without changing 512+64."""
 
+import itertools
 import math
 import unittest
 from unittest import mock
@@ -216,9 +217,13 @@ class TestTileLangDSABatchInvariant(CustomTestCase):
         )
 
         torch.manual_seed(11)
-        heads, topk, d_v = 64, 2048, 256
-        for use_fp8 in (False, True):
-            with self.subTest(use_fp8=use_fp8), set_batch_invariant_mode(True):
+        heads, d_v = 64, 256
+        # 2,112 = GLM-5.3's 2,048 selected keys plus its padded tail columns: 33 blocks.
+        for topk, use_fp8 in itertools.product((2048, 2112), (False, True)):
+            with (
+                self.subTest(topk=topk, use_fp8=use_fp8),
+                set_batch_invariant_mode(True),
+            ):
                 tokens = 4096
                 q = torch.randn(tokens, heads, d_v, device="cuda", dtype=torch.bfloat16)
                 kv = torch.randn(topk, 1, d_v, device="cuda", dtype=torch.bfloat16)
@@ -226,7 +231,7 @@ class TestTileLangDSABatchInvariant(CustomTestCase):
                     kv = kv.to(FP8_DTYPE)
                 indices = torch.randperm(topk, device="cuda").to(torch.int32)
                 indices = indices.view(1, 1, topk).expand(tokens, -1, -1).clone()
-                indices[..., 1900:] = -1
+                indices[..., topk - 148 :] = -1
                 scale = 1.0 / math.sqrt(d_v)
                 full = tilelang_sparse_fwd(q, kv, indices, scale, d_v=d_v).squeeze(0)
                 for rows in (1, 3, 300):
