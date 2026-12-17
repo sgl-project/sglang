@@ -449,6 +449,14 @@ class TestGlm45Detector(CustomTestCase):
         self.assertEqual(result.normal_text, "<tool_call>tool call")
 
 
+def _continued_step5(previous_content):
+    return Step5Detector(continue_final_message=True, previous_content=previous_content)
+
+
+def _text_part(text):
+    return ChatCompletionMessageContentTextPart(type="text", text=text)
+
+
 class TestStep5Detector(CustomTestCase):
     def test_think_in_streamed_tool_arguments_stays_normal_text(self):
         detector = Step5Detector()
@@ -461,45 +469,27 @@ class TestStep5Detector(CustomTestCase):
         )
 
     def test_continued_prefix_inside_a_tool_call_is_normal_text(self):
-        detector = Step5Detector(
-            continue_final_message=True,
-            previous_content="plan<tool_call>\n<function=write>\n<parameter=code>\n",
+        detector = _continued_step5(
+            "plan<tool_call>\n<function=write>\n<parameter=code>\n"
         )
         result = detector.parse_streaming_increment("print(1)\n</parameter>")
         self.assertEqual(result.reasoning_text, "")
         self.assertEqual(result.normal_text, "print(1)\n</parameter>")
 
     def test_continued_prefix_given_as_text_parts(self):
-        detector = Step5Detector(
-            continue_final_message=True,
-            previous_content=[
-                ChatCompletionMessageContentTextPart(type="text", text="plan"),
-                ChatCompletionMessageContentTextPart(type="text", text="<tool_call>\n"),
-            ],
-        )
+        detector = _continued_step5([_text_part("plan"), _text_part("<tool_call>\n")])
         result = detector.parse_streaming_increment("<function=write>")
         self.assertEqual(result.reasoning_text, "")
         self.assertEqual(result.normal_text, "<function=write>")
 
     def test_text_parts_join_like_the_rendered_prefix(self):
-        detector = Step5Detector(
-            continue_final_message=True,
-            previous_content=[
-                ChatCompletionMessageContentTextPart(type="text", text="plan<tool_"),
-                ChatCompletionMessageContentTextPart(type="text", text="call>"),
-            ],
-        )
+        detector = _continued_step5([_text_part("plan<tool_"), _text_part("call>")])
         result = detector.parse_streaming_increment("more reasoning")
         self.assertEqual(result.reasoning_text, "more reasoning")
         self.assertEqual(result.normal_text, "")
 
     def test_closed_text_part_prefix_without_streaming(self):
-        detector = Step5Detector(
-            continue_final_message=True,
-            previous_content=[
-                ChatCompletionMessageContentTextPart(type="text", text="plan</think>")
-            ],
-        )
+        detector = _continued_step5([_text_part("plan</think>")])
         result = detector.detect_and_parse("Use <think> here.")
         self.assertEqual(result.reasoning_text, "")
         self.assertEqual(result.normal_text, "Use <think> here.")
@@ -917,6 +907,16 @@ class TestReasoningParser(CustomTestCase):
         self.assertEqual(all_normal, "<|tool_calls_section_begin|><|tool_call_begin|>")
 
 
+def _stream_chunks(parser, chunks):
+    all_reasoning = ""
+    all_normal = ""
+    for chunk in chunks:
+        reasoning, normal = parser.parse_stream_chunk(chunk)
+        all_reasoning += reasoning
+        all_normal += normal
+    return all_reasoning, all_normal
+
+
 class TestIntegrationScenarios(CustomTestCase):
     """Integration tests for realistic usage scenarios."""
 
@@ -932,12 +932,7 @@ class TestIntegrationScenarios(CustomTestCase):
             "ink▷",
             "The answer is 42.",
         ]
-        all_reasoning = ""
-        all_normal = ""
-        for chunk in chunks:
-            reasoning, normal = parser.parse_stream_chunk(chunk)
-            all_reasoning += reasoning
-            all_normal += normal
+        all_reasoning, all_normal = _stream_chunks(parser, chunks)
 
         self.assertIn("analyze", all_reasoning)
         self.assertIn("multiple factors", all_reasoning)
@@ -974,13 +969,7 @@ class TestIntegrationScenarios(CustomTestCase):
             "The final answer is 42.",
         ]
 
-        all_reasoning = ""
-        all_normal = ""
-
-        for chunk in chunks:
-            reasoning, normal = parser.parse_stream_chunk(chunk)
-            all_reasoning += reasoning
-            all_normal += normal
+        all_reasoning, all_normal = _stream_chunks(parser, chunks)
 
         self.assertIn("analyze", all_reasoning)
         self.assertIn("break it down", all_reasoning)
