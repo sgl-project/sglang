@@ -55,18 +55,17 @@ class TestDerivedWeightCache(CustomTestCase):
     def test_dspine_direct_update_rejects_before_writing_weights(self):
         from sglang.srt.models.dspine import DSpineDraftModel
 
-        model = DSpineDraftModel.__new__(DSpineDraftModel)
-        torch.nn.Module.__init__(model)
-        model.projection = torch.nn.Linear(2, 2, bias=False)
-        previous = model.projection.weight.detach().clone()
+        model = nn.Linear(2, 2, bias=False, device="cpu")
+        model._direct_weight_update_error = DSpineDraftModel._direct_weight_update_error
+        previous = model.weight.detach().clone()
         updater = _make_updater(model)
         success, reason = updater.update_weights_from_tensor(
-            [("projection.weight", torch.zeros_like(previous))],
+            [("weight", torch.zeros_like(previous))],
             load_format="direct",
         )
         self.assertFalse(success)
         self.assertIn("DSPINE direct weight updates", reason)
-        torch.testing.assert_close(model.projection.weight, previous, atol=0, rtol=0)
+        torch.testing.assert_close(model.weight, previous, atol=0, rtol=0)
 
 
 class TestNativeDSparkWeightCompatibility(CustomTestCase):

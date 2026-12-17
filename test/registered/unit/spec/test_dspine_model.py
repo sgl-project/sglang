@@ -3,26 +3,25 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from test_dspine import bridge_config, make_bridge
 from torch import nn
 
-from sglang.srt.models.dspine import (
-    DSpineDecoderLayer,
-    DSpineDraftModel,
-    DSpineSelector,
-)
+from sglang.srt.models import dflash
+from sglang.srt.models.dspine import DSpineDecoderLayer, DSpineDraftModel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class ReferenceNorm(nn.Module):
-    def __init__(self):
+    def __init__(self, hidden_size, eps):
         super().__init__()
-        self.weight = nn.Parameter(torch.ones(8))
-        self.variance_epsilon = 1e-6
+        self.weight = nn.Parameter(torch.ones(hidden_size))
+        self.variance_epsilon = eps
         self.calls = 0
 
     def forward(self, hidden, residual=None):
@@ -37,35 +36,44 @@ class ReferenceNorm(nn.Module):
 
 
 class ReferenceAttention(nn.Module):
+    def __init__(self, *, config, layer_id, quant_config, prefix):
+        super().__init__()
+
     def forward(self, *, hidden_states, **kwargs):
         return hidden_states * 0.125
 
 
+class ReferenceMLP(nn.Linear):
+    def __init__(self, *, config, quant_config, prefix):
+        super().__init__(config.hidden_size, config.hidden_size, bias=False)
+
+
 def draft():
-    # Isolate device-specific construction, not the production forward/scoring.
-    model = DSpineDraftModel.__new__(DSpineDraftModel)
-    nn.Module.__init__(model)
-    model.config = bridge_config()
-    model.block_size = 4
-    model.use_hc = False
-    model.own_lm_head = None
-    model.corrector = None
-    layers = []
-    for _ in range(3):
-        layer = DSpineDecoderLayer.__new__(DSpineDecoderLayer)
-        nn.Module.__init__(layer)
-        layer.input_layernorm = ReferenceNorm()
-        layer.post_attention_layernorm = ReferenceNorm()
-        layer.self_attn = ReferenceAttention()
-        layer.mlp = nn.Linear(8, 8, bias=False)
-        layers.append(layer)
-    model.layers = nn.ModuleList(layers)
-    model.norm = ReferenceNorm()
-    model.selected_prefix_bridge = make_bridge()
-    model.last_write_stash = None
-    model.lm_head = None
-    model._refinement_ready = False
-    model.candidate_selector = DSpineSelector(model)
+    config = bridge_config()
+    config.is_causal = True
+    with (
+        published_topology(),
+        patch.object(DSpineDecoderLayer, "attention_cls", ReferenceAttention),
+        patch.object(dflash, "RMSNorm", ReferenceNorm),
+        patch.object(dflash, "DFlashMLP", ReferenceMLP),
+    ):
+        model = DSpineDraftModel(config)
+    bridge_prefix = "selected_prefix_bridge."
+    weights = [
+        (
+            name,
+            torch.ones_like(param)
+            if param.ndim == 1
+            else torch.randn_like(param) * 0.1,
+        )
+        for name, param in model.named_parameters()
+        if not name.startswith(bridge_prefix)
+    ]
+    weights.extend(
+        (bridge_prefix + name, tensor)
+        for name, tensor in make_bridge().state_dict().items()
+    )
+    model.load_weights(weights)
     head = nn.Linear(8, 13, bias=False)
     model.prepare_refinement(head)
     return model
@@ -175,7 +183,6 @@ class TestDSpineModel(unittest.TestCase):
             (f"selected_prefix_bridge.{name}", tensor.clone())
             for name, tensor in bridge.state_dict().items()
         ]
-        model.projector_type = None
         # A complete bridge with no backbone must fail even after a valid load.
         with self.assertRaisesRegex(ValueError, "Missing or non-finite"):
             model.load_weights(weights)
@@ -185,7 +192,6 @@ class TestDSpineModel(unittest.TestCase):
 
     def test_reload_cannot_overwrite_shared_target_head(self):
         model = draft()
-        model.projector_type = None
         head = model.lm_head.weight.clone()
         with self.assertRaisesRegex(ValueError, "must not contain"):
             model.load_weights([("model.lm_head.weight", torch.zeros_like(head))])
@@ -193,7 +199,6 @@ class TestDSpineModel(unittest.TestCase):
 
     def test_complete_reload_refreshes_refinement_and_preserves_head(self):
         model = draft()
-        model.projector_type = None
         weights = [
             (name, tensor.clone())
             for name, tensor in model.state_dict().items()
@@ -236,7 +241,6 @@ class TestDSpineModel(unittest.TestCase):
 
     def test_speculators_per_layer_weights_load_into_native_bridge(self):
         model = draft()
-        model.projector_type = None
         bridge = model.selected_prefix_bridge
         native = {name: tensor.clone() for name, tensor in bridge.state_dict().items()}
         weights = {
