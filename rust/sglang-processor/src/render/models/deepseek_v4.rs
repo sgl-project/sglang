@@ -16,9 +16,11 @@ use dynamo_renderer::{RenderedPrompt, RenderedSegment};
 use serde_json::{Map, Value, json};
 use tokenizers::{AddedVocabulary, Tokenizer};
 
-use super::pydantic_dump::{continues_final_message, function_dump, pydantic_bool};
+use super::pydantic_dump::{continues_final_message, function_dump};
+use crate::chat_protocol::pydantic_bool;
 use crate::py::python_json_compact;
-use crate::render::reasoning::{EFFORT_TIERS, requested_effort, requested_thinking};
+use crate::reasoning::{normalized_request_effort, requested_thinking};
+use crate::render::template::ChatInput;
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
 const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
@@ -59,6 +61,27 @@ impl DeepSeekTokenizer {
             full: Arc::new(full),
             plain,
         })
+    }
+
+    /// Match Python `DeepSeekRecipe.from_hf_tokenizer`: verify the checkpoint
+    /// tokenizer defines DeepSeek-V4's required special tokens in its added
+    /// vocabulary so incompatible overrides do not silently encode them as UNK.
+    pub(crate) fn validate_recipe_tokens(&self) -> Result<(), String> {
+        let added = self.full.get_added_vocabulary().get_vocab();
+        for token in [
+            "<｜begin▁of▁sentence｜>",
+            "<｜User｜>",
+            ASSISTANT_TOKEN,
+            THINK_START_TOKEN,
+            THINK_END_TOKEN,
+        ] {
+            if !added.contains_key(token) {
+                return Err(format!(
+                    "special token \"{token}\" is not in the added vocabulary"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The tokenizer with its added vocabulary, which output parsing decodes with.
@@ -311,11 +334,11 @@ fn effort(
     request: &Value,
     defaults: &HashMap<String, Value>,
 ) -> Result<(Option<String>, Option<u32>), String> {
+    let request_effort = normalized_request_effort(request)?;
     let requested = Some(&request["chat_template_kwargs"]["reasoning_effort"])
         .filter(|effort| !effort.is_null())
         .map(numeric_effort)
-        // pydantic's `Literal[...] | float` coerces numeric request efforts to floats.
-        .or_else(|| requested_effort(request).map(request_effort_value))
+        .or(request_effort)
         .or_else(|| {
             defaults
                 .get("reasoning_effort")
@@ -331,19 +354,6 @@ fn effort(
             "DeepSeek-V4 reasoning_effort must be a named tier, got {effort}"
         )),
         Some(effort) => parse_effort_budget(&effort).map(|budget| (None, Some(budget))),
-    }
-}
-
-/// `protocol.py`: request efforts are a tier name or a float.
-fn request_effort_value(effort: &Value) -> Value {
-    match effort {
-        Value::String(text) => text
-            .parse::<f64>()
-            .ok()
-            .filter(|_| !EFFORT_TIERS.contains(&text.as_str()))
-            .map_or_else(|| effort.clone(), |value| json!(value)),
-        Value::Number(number) => number.as_f64().map_or_else(|| effort.clone(), |v| json!(v)),
-        _ => effort.clone(),
     }
 }
 
@@ -431,7 +441,7 @@ fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
 
 /// `Tool.model_dump()`, with the null fields `serving_deepseek_recipe` strips left out.
 fn tool_dump(tool: &Value) -> Result<Value, String> {
-    let mut function = function_dump(tool)?;
+    let mut function = function_dump(tool, ChatInput::Chat)?;
     function.retain(|_, value| !value.is_null());
     let mut dump = Map::new();
     dump.insert(

@@ -5,7 +5,7 @@ mod deepseek_v4;
 mod glm53;
 mod kimi_k25;
 mod kimi_k3;
-mod minimax_m3;
+pub(super) mod minimax_m3;
 mod pydantic_dump;
 mod qwen38;
 mod schema_types;
@@ -26,14 +26,101 @@ pub(super) use self::kimi_k3::render as render_kimi_k3;
 pub(super) use self::kimi_k25::{deep_sort, encode_tools_to_typescript};
 pub(super) use self::minimax_m3::{
     IMAGE_PLACEHOLDER as MINIMAX_M3_IMAGE_TOKEN, is_minimax_m3, prints_arguments_as_xml,
-    render as render_minimax_m3,
+    render as render_minimax_m3, validate_request as validate_minimax_m3,
 };
 pub use self::pydantic_dump::continues_final_message;
+#[cfg(feature = "openai")]
 pub(crate) use self::pydantic_dump::pydantic_bool;
-pub(super) use self::pydantic_dump::{function_dump, split_continuation};
+pub(super) use self::pydantic_dump::{
+    engine_message, normalize_tools, parse_tool_arguments, split_jinja_continuation,
+    tool_model_dump, validate_tools_only, validated_tools,
+};
 pub(super) use self::qwen38::{
     DEVELOPER_ERROR as QWEN38_DEVELOPER_ERROR, is_qwen38, render as render_qwen38,
     takes_content_parts,
 };
+pub(super) use self::schema_types::normalize_json_schema_types;
 pub(super) use self::step3p5::{is_step3p5, render as render_step3p5};
-pub(super) use self::template_context::preserve_messages;
+pub(super) use self::template_context::{
+    PreservedRefRequest, TokenizationKwargMode, preserve_jinja_context, preserve_messages,
+    prints_unlike_python, validate_jinja_kwargs,
+};
+
+/// Model-specific effort and request-normalization hooks invoked by generic
+/// template preparation without embedding model rules in `template.rs`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct ModelReasoningHooks {
+    pub(super) minimax_m3: bool,
+    gpt_oss: bool,
+    gigachat4: bool,
+}
+
+impl ModelReasoningHooks {
+    pub(super) fn from_model_type(model_type: Option<&str>) -> Self {
+        let is = |expected: &str| model_type.is_some_and(|t| t.eq_ignore_ascii_case(expected));
+        Self {
+            minimax_m3: is("minimax_m3_vl"),
+            gpt_oss: is("gpt_oss"),
+            gigachat4: is("gigachat4"),
+        }
+    }
+
+    /// `serving_chat._process_messages`: GigaChat4 sorts text-only tool-result
+    /// runs by `tool_calls` order before rendering.
+    pub(super) fn canonicalize_messages(
+        self,
+        messages: Vec<serde_json::Value>,
+    ) -> Vec<serde_json::Value> {
+        if self.gigachat4 {
+            minimax_m3::canonical_tool_order(messages)
+        } else {
+            messages
+        }
+    }
+    /// `serving_chat._process_messages`: GigaChat4 preserves tool-result text
+    /// parts lists instead of flattening them via `normalize_tool_content`.
+    pub(super) fn flattens_tool_content(self) -> bool {
+        !self.gigachat4
+    }
+
+    pub(super) fn validate_chat_request(self, body: &serde_json::Value) -> Result<(), String> {
+        if self.minimax_m3 {
+            validate_minimax_m3(body)?;
+        }
+        Ok(())
+    }
+
+    /// `serving_chat._convert_to_internal_request`: Harmony forbids
+    /// `chat_template_kwargs.reasoning_effort == "none"` on chat requests.
+    pub(super) fn validate_kwargs_effort(
+        self,
+        kwargs_effort: Option<&serde_json::Value>,
+    ) -> Result<(), String> {
+        if self.gpt_oss && kwargs_effort.and_then(serde_json::Value::as_str) == Some("none") {
+            return Err("Harmony does not support reasoning effort none".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn before_defaults(
+        self,
+        kwargs: &mut std::collections::HashMap<String, serde_json::Value>,
+        effort: &mut Option<serde_json::Value>,
+        body: &serde_json::Value,
+    ) {
+        if self.minimax_m3 {
+            minimax_m3::normalize(kwargs, effort, &body["thinking"]);
+        }
+    }
+
+    pub(super) fn after_defaults(
+        self,
+        kwargs: &mut std::collections::HashMap<String, serde_json::Value>,
+        effort: &mut Option<serde_json::Value>,
+        body: &serde_json::Value,
+    ) {
+        if self.minimax_m3 {
+            minimax_m3::normalize(kwargs, effort, &body["thinking"]);
+        }
+    }
+}
