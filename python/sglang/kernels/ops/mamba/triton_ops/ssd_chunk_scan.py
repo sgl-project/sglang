@@ -326,9 +326,7 @@ def _chunk_scan_fwd_kernel(
             # so this edge case is taken care of
             # - c_off > 0 implies a new example (pseudo chunk); a seq change
             #   exactly on a boundary is detected via seq_idx_prev
-            use_init_states = ((c_off == 0) & (seq_idx_prev != seq_idx_m)) | (
-                c_off > 0
-            )
+            use_init_states = ((c_off == 0) & (seq_idx_prev != seq_idx_m)) | (c_off > 0)
 
     offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     dA_cs_m = tl.load(

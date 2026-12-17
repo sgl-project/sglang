@@ -100,8 +100,16 @@ def mamba_v2_sharded_weight_loader(
         # - track boundary of (sharded) param, and loaded_weight, respectively
         boundary, loaded_boundary = 0, 0
 
+        # The CPU padding infers the source widths proportionally to the
+        # loaded rows. That only holds without group replication: with an int
+        # `duplicate_groups` the loaded rows of a segment are already
+        # `full_dim - extra`, so the padding must not kick in.
+        cpu_pad = is_cpu() and not any(
+            isinstance(duplicate_groups, int) and not isinstance(duplicate_groups, bool)
+            for _, _, duplicate_groups in shard_spec
+        )
         # Calculate padding size for CPU when TP odd size
-        if is_cpu():
+        if cpu_pad:
             full_dim_sum = 0
             full_dim_list = []
             weight_full_dim_list = []
@@ -155,7 +163,7 @@ def mamba_v2_sharded_weight_loader(
 
             # CPU logic of padding size for qwen3-next
             # TODO : make this common for all mamba.
-            if is_cpu() and (loaded_weight.size(0) < full_dim_sum):
+            if cpu_pad and (loaded_weight.size(0) < full_dim_sum):
                 import copy
 
                 loaded_weight_ = copy.deepcopy(loaded_weight)
@@ -484,7 +492,11 @@ class MambaMixer2(torch.nn.Module):
 
     def _get_conv_weights_view(self):
         weight = self.conv1d.weight
-        if os.environ.get("SGLANG_NPU_HOIST_MAMBA_VIEWS", "1") != "1":
+        # Inference tensors have no version counter, so they cannot be cached.
+        if (
+            os.environ.get("SGLANG_NPU_HOIST_MAMBA_VIEWS", "1") != "1"
+            or weight.is_inference()
+        ):
             return weight.view(weight.size(0), weight.size(2))
         key = (weight.data_ptr(), weight._version)
         if self._cached_conv_w_key != key:
@@ -493,7 +505,9 @@ class MambaMixer2(torch.nn.Module):
         return self._cached_conv_w
 
     def _get_decode_ssm_views(self):
-        if os.environ.get("SGLANG_NPU_HOIST_MAMBA_VIEWS", "1") != "1":
+        if os.environ.get("SGLANG_NPU_HOIST_MAMBA_VIEWS", "1") != "1" or any(
+            t.is_inference() for t in (self.A, self.dt_bias, self.D)
+        ):
             return (
                 self.A[:, None, ...][:, :, None]
                 .expand(-1, self.head_dim, self.ssm_state_size)

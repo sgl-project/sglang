@@ -178,7 +178,9 @@ class Mixer2RMSNormGated(BaseFusedOp):
                 rep_factor = self.tp_size // self.n_groups
                 group_idx = self.tp_rank // rep_factor
                 *prefix_dims, _ = x.shape
-                sq_sums = x.new_zeros((*prefix_dims, self.n_groups), dtype=torch.float32)
+                sq_sums = x.new_zeros(
+                    (*prefix_dims, self.n_groups), dtype=torch.float32
+                )
                 sq_sums[..., group_idx] = x.pow(2).sum(dim=-1)
                 if self.use_attn_tp_group:
                     sq_sums = attn_tp_all_reduce(sq_sums)
@@ -258,11 +260,7 @@ class Mixer2RMSNormGated(BaseFusedOp):
                 return self.forward_native(x, gate)
             x_2d = x.contiguous().view(M, hidden_dim)
             gate_2d = gate.contiguous().view(M, hidden_dim)
-            w = (
-                self.weight
-                if self.weight.is_contiguous()
-                else self.weight.contiguous()
-            )
+            w = self.weight if self.weight.is_contiguous() else self.weight.contiguous()
             res = layer_norm_fwd_npu_simd(
                 x_2d,
                 w,
@@ -287,11 +285,7 @@ class Mixer2RMSNormGated(BaseFusedOp):
             group_idx = self.tp_rank // rep_factor
             x_2d = x.contiguous().view(M, hidden_dim)
             gate_2d = gate.contiguous().view(M, hidden_dim)
-            w = (
-                self.weight
-                if self.weight.is_contiguous()
-                else self.weight.contiguous()
-            )
+            w = self.weight if self.weight.is_contiguous() else self.weight.contiguous()
             gated_buf = torch.empty(
                 (M, hidden_dim), dtype=torch.float32, device=x.device
             )

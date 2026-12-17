@@ -79,9 +79,7 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
         draft_token_num = max_num_tokens // max_bs
         for i in range(max_bs):
             self.state_indices_list.append(
-                torch.full(
-                    (i + 1,), 0, dtype=torch.int32, device=self.device
-                )
+                torch.full((i + 1,), 0, dtype=torch.int32, device=self.device)
             )
             self.state_indices_list_gdn.append(
                 torch.full(
@@ -243,9 +241,7 @@ class AscendMambaAttnBackendBase(MambaAttnBackendBase):
                         mamba_track_indices[:num_actual]
                     )
                     if mamba_track_mask is not None:
-                        track_mask_buf[:num_actual].copy_(
-                            mamba_track_mask[:num_actual]
-                        )
+                        track_mask_buf[:num_actual].copy_(mamba_track_mask[:num_actual])
                     zero_mask = req_pool_indices[:num_actual] == 0
                     track_indices_buf[:num_actual] = torch.where(
                         zero_mask,

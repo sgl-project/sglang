@@ -18,6 +18,7 @@ PAD_SLOT_ID = -1
 
 TRITON3 = version.parse(triton.__version__) >= version.parse("3.0.0")
 
+
 def _safe_is_npu() -> bool:
     try:
         return is_npu()
@@ -552,7 +553,11 @@ def selective_state_update(
             dt.stride(1),
             dt.stride(2),
             dt.stride(3),
-            *((dt_bias.stride(0), dt_bias.stride(1)) if dt_bias is not None else (0, 0)),
+            *(
+                (dt_bias.stride(0), dt_bias.stride(1))
+                if dt_bias is not None
+                else (0, 0)
+            ),
             A.stride(0),
             A.stride(1),
             A.stride(2),

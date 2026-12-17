@@ -9,6 +9,7 @@ from sglang.srt.utils import is_npu
 
 __all__ = ["autotune_cache_kwargs", "prune_oversized_tiles"]
 
+
 def _safe_is_npu() -> bool:
     try:
         return is_npu()
@@ -61,8 +62,7 @@ def _npu_safe_configs(configs: list[triton.Config]) -> list[triton.Config]:
         if config.num_warps <= _NPU_MAX_WARPS
         and config.num_stages <= _NPU_MAX_STAGES
         and all(
-            config.kwargs.get(block, 0) <= cap
-            for block, cap in _NPU_BLOCK_CAPS.items()
+            config.kwargs.get(block, 0) <= cap for block, cap in _NPU_BLOCK_CAPS.items()
         )
         and _npu_ub_bytes(config.kwargs, config.num_stages) <= _NPU_UB_BUDGET_BYTES
     ]

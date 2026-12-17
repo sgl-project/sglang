@@ -161,8 +161,12 @@ class TestAscendMamba2FalconH1(CustomTestCase):
             return torch.randn(*shape, generator=g).to(device=device, dtype=dtype)
 
         x = npu_randn(batch, seqlen, nheads, headdim)
-        dt = torch.rand(batch, seqlen, nheads, generator=g).to(device=device, dtype=dtype)
-        A = -torch.exp(torch.randn(nheads, generator=g)).to(device=device, dtype=torch.float32)
+        dt = torch.rand(batch, seqlen, nheads, generator=g).to(
+            device=device, dtype=dtype
+        )
+        A = -torch.exp(torch.randn(nheads, generator=g)).to(
+            device=device, dtype=torch.float32
+        )
         B = npu_randn(batch, seqlen, ngroups, dstate)
         C = npu_randn(batch, seqlen, ngroups, dstate)
         D = torch.ones(nheads, device=device, dtype=dtype)
@@ -214,7 +218,6 @@ class TestAscendMamba2FalconH1(CustomTestCase):
         torch.testing.assert_close(y.float().cpu(), y_ref.cpu(), atol=5e-2, rtol=5e-2)
 
     def test_mamba_v2_sharded_weight_loader_tp4_n_groups2(self):
-        from sglang.srt.layers.attention.mamba.mamba import mamba_v2_sharded_weight_loader
 
         orig_n_groups = 2
         tp_size = 4
@@ -281,13 +284,40 @@ class TestAscendMamba2FalconH1(CustomTestCase):
                 ]
             return [intermediate_settings, group, group]
 
-        # Falcon's 5-segment layout is not the 3-way CPU pad path.
+        # Device path first, then the same load with is_cpu() patched to True.
         with patch(
             "sglang.srt.layers.attention.mamba.mamba.is_cpu",
             return_value=False,
         ):
             in_parts = [load(in_proj_spec, in_proj, rank) for rank in range(tp_size)]
             conv_parts = [load(conv_spec, conv1d, rank) for rank in range(tp_size)]
+            replicated_ref = [
+                load(spec_with(in_proj_spec, tp_size), in_proj, rank)
+                for rank in range(tp_size)
+            ]
+            # The Qwen CPU padding infers the source widths proportionally,
+            # which does not hold for replicated groups; the loader must skip
+            # it and produce the same shards.
+            with patch(
+                "sglang.srt.layers.attention.mamba.mamba.is_cpu",
+                return_value=True,
+            ):
+                for rank in range(tp_size):
+                    self.assertTrue(
+                        torch.equal(load(in_proj_spec, in_proj, rank), in_parts[rank]),
+                        f"in_proj rank {rank}",
+                    )
+                    self.assertTrue(
+                        torch.equal(load(conv_spec, conv1d, rank), conv_parts[rank]),
+                        f"conv1d rank {rank}",
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            load(spec_with(in_proj_spec, tp_size), in_proj, rank),
+                            replicated_ref[rank],
+                        ),
+                        f"in_proj replicate-on-all rank {rank}",
+                    )
             self.assertEqual(in_parts[0].shape, (50, 12))
             self.assertEqual(conv_parts[0].shape, (40, 4))
 
@@ -350,7 +380,6 @@ class TestAscendMamba2FalconH1(CustomTestCase):
 
     def test_mixer2_rms_norm_gated_tp4_divisible_groups_equivalence(self):
         import torch.nn.functional as F
-        from unittest.mock import patch
 
         from sglang.srt.layers.attention.mamba.mixer2_rms_norm_gated import (
             Mixer2RMSNormGated,
@@ -530,9 +559,7 @@ class TestAscendMamba2FalconH1(CustomTestCase):
                 num_warps=4,
             )
         ]
-        self.assertGreater(
-            autotune_mod._npu_ub_bytes(irreducible[0].kwargs, 1), 1024
-        )
+        self.assertGreater(autotune_mod._npu_ub_bytes(irreducible[0].kwargs, 1), 1024)
         prune_mnk = autotune_mod.prune_oversized_tiles(
             {
                 "BLOCK_SIZE_M": ("m",),
@@ -760,9 +787,7 @@ class TestAscendMamba2FalconH1(CustomTestCase):
                                 global_sq_sums[:, 0] += gated.pow(2).sum(dim=-1)
                             else:
                                 group_idx = rank // (tp_size // n_groups)
-                                global_sq_sums[:, group_idx] += gated.pow(2).sum(
-                                    dim=-1
-                                )
+                                global_sq_sums[:, group_idx] += gated.pow(2).sum(dim=-1)
 
                         for rank in range(tp_size):
                             shard = slice(rank * per_rank, (rank + 1) * per_rank)
@@ -810,9 +835,7 @@ class TestAscendMamba2FalconH1(CustomTestCase):
             refreshed_conv = mixer._get_conv_weights_view()
             self.assertIsNot(refreshed_conv, conv_view)
             self.assertEqual(refreshed_conv.data_ptr(), conv_view.data_ptr())
-            torch.testing.assert_close(
-                refreshed_conv, mixer.conv1d.weight[:, 0, :]
-            )
+            torch.testing.assert_close(refreshed_conv, mixer.conv1d.weight[:, 0, :])
 
             views = mixer._get_decode_ssm_views()
             self.assertIs(mixer._get_decode_ssm_views(), views)
@@ -846,6 +869,48 @@ class TestAscendMamba2FalconH1(CustomTestCase):
             for first, second in zip(first_views, second_views):
                 self.assertIsNot(first, second)
                 torch.testing.assert_close(first, second)
+
+    def test_mamba2_view_helpers_accept_inference_tensors(self):
+        # Parameters created under torch.inference_mode() have no version
+        # counter; the helpers must fall back to the uncached path.
+        with torch.inference_mode():
+            mixer = _DummyMambaMixer2(torch.ones(4))
+            mixer.conv1d = nn.Conv1d(4, 4, 3, groups=4)
+            mixer.head_dim = 2
+            mixer.ssm_state_size = 3
+            mixer.dt_bias = nn.Parameter(torch.ones(4))
+            mixer.D = nn.Parameter(torch.ones(4))
+            mixer._cached_conv_w_key = None
+            mixer._cached_conv_w = None
+            mixer._cached_decode_ssm_key = None
+            mixer._cached_decode_ssm_views = None
+            self.assertTrue(mixer.conv1d.weight.is_inference())
+            with self.assertRaises(RuntimeError):
+                mixer.conv1d.weight._version
+
+            with patch.dict(os.environ, {"SGLANG_NPU_HOIST_MAMBA_VIEWS": "1"}):
+                conv_view = mixer._get_conv_weights_view()
+                torch.testing.assert_close(conv_view, mixer.conv1d.weight[:, 0, :])
+                views = mixer._get_decode_ssm_views()
+                self.assertEqual(
+                    views[0].shape, (4, mixer.head_dim, mixer.ssm_state_size)
+                )
+                self.assertEqual(views[0].dtype, torch.float32)
+                self.assertEqual(views[1].shape, (4, mixer.head_dim))
+                self.assertIsNone(mixer._cached_conv_w_key)
+                self.assertIsNone(mixer._cached_decode_ssm_key)
+
+                mixer.conv1d.weight.copy_(mixer.conv1d.weight + 1)
+                mixer.A.copy_(mixer.A * 2)
+                torch.testing.assert_close(
+                    mixer._get_conv_weights_view(), mixer.conv1d.weight[:, 0, :]
+                )
+                torch.testing.assert_close(
+                    mixer._get_decode_ssm_views()[0],
+                    mixer.A[:, None, None].expand(
+                        -1, mixer.head_dim, mixer.ssm_state_size
+                    ),
+                )
 
 
 if __name__ == "__main__":
