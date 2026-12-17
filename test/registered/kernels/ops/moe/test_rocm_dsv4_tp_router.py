@@ -122,6 +122,27 @@ class TestRocmDsv4TpRouter(CustomTestCase):
                 self.assertTrue(torch.equal(ids, ref_ids), "ids " + msg)
                 self.assertTrue(torch.equal(w, ref_w), "weights " + msg)
 
+    def test_gate_clamps_positive_infinity(self):
+        """A +inf logit with a bias scores FLT_MAX as in rocm_router_gate: finite weights, no NaN."""
+        from sglang.kernels.ops.moe.rocm_router_gate import rocm_router_gate
+
+        for dtype in (torch.bfloat16, torch.float32):
+            x, logits, _ = self._inputs(3, seed=11)
+            lg = logits.to(dtype)
+            lg[0] = 0.0
+            lg[0, 0] = float("inf")
+            lg[2, 5] = float("inf")
+            bias = torch.zeros(NUM_ROUTED, device=self.dev).bfloat16()
+            msg = f"dtype={dtype}"
+            with self.R.router_sort_scope(torch.nn.Identity()):
+                w, ids = self._gate(x, lg, bias)
+            ref_w, ref_ids = rocm_router_gate(
+                lg, bias, TOPK, True, ROUTED_SCALING, num_shared=1
+            )
+            self.assertTrue(bool(torch.isfinite(w).all()), "finite " + msg)
+            self.assertTrue(torch.equal(ids, ref_ids), "ids " + msg)
+            self.assertTrue(torch.equal(w, ref_w), "weights " + msg)
+
     def _check_route_lane_chain(self, x, w, ids, m, bs, msg):
         """!sort_self / !a1_self / !a1_scale_self: the routes' sort and quant equal the stock
         sort of the same routes (sglang's small sort or aiter's) and aiter's quant on it."""
@@ -157,25 +178,35 @@ class TestRocmDsv4TpRouter(CustomTestCase):
         self._assert_same_quant(a1, ref_a1, sort, m, "a1 " + msg)
 
     def test_route_lane_sort_and_quant_through_the_aiter_wrappers(self):
-        """K2 (HIP and Triton) up to 292 rows, the prefill sort above."""
+        """K2 (HIP and Triton) up to 292 rows, the prefill sort above. The HIP kernel must build
+        here and take exactly block size 32 up to 292 rows, so a broken HIP source cannot pass
+        on the Triton fallback."""
         from sglang.kernels.ops.moe.rocm_dsv4_tp_router import route_k2_hip
 
+        self.assertTrue(route_k2_hip.load(), "HIP K2 failed to build or load")
         for hip_k2 in (True, False):
             for bs in (32, 64):
-                for m in (1, 2, 7, 28, 36, 37, 140, 200, 292, 293, 1300, 4096):
+                for m in (1, 2, 7, 28, 29, 36, 37, 140, 200, 292, 293, 1300, 4096):
                     for hot in (None, 12):
                         msg = f" hip_k2={hip_k2} bs={bs} m={m} hot={hot}"
                         x, logits, bias = self._inputs(m, seed=m * 5 + bs, hot=hot)
                         with (
+                            (
+                                unittest.mock.patch.object(
+                                    route_k2_hip, "load", lambda: False
+                                )
+                                if not hip_k2
+                                else contextlib.nullcontext()
+                            ),
                             unittest.mock.patch.object(
-                                route_k2_hip, "load", lambda: False
-                            )
-                            if not hip_k2
-                            else contextlib.nullcontext()
+                                route_k2_hip, "launch", wraps=route_k2_hip.launch
+                            ) as launch,
                         ):
                             with self.R.router_sort_scope(torch.nn.Identity()):
                                 w, ids = self._gate(x, logits, bias)
                                 self._check_route_lane_chain(x, w, ids, m, bs, msg)
+                        expect_hip = hip_k2 and bs == 32 and m <= route_k2_hip.MAX_M
+                        self.assertEqual(launch.called, expect_hip, "HIP launch" + msg)
 
     def test_hash_lane(self):
         """The fused hash top-k equals sglang's hash top-k with the shared slot, and its

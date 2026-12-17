@@ -73,6 +73,49 @@ class TestRouterSortEngagement(CustomTestCase):
 
 
 @unittest.skipUnless(importlib.util.find_spec("triton"), "triton is not installed")
+class TestRouterSortRunnerGate(CustomTestCase):
+    def test_only_an_aiter_expert_runner_takes_the_router_sort(self):
+        """With the flags and aiter on, a layer whose experts resolved to another runner
+        (e.g. Triton) gets no router sort: no aiter sort patch and no HIP build."""
+        from sglang.srt.layers.moe.utils import MoeRunnerBackend
+
+        for is_hash in (False, True):
+            for backend, expected in (
+                (MoeRunnerBackend.TRITON, False),
+                (None, False),
+                (MoeRunnerBackend.AITER, True),
+            ):
+                moe = SimpleNamespace(
+                    is_hash=is_hash,
+                    gate=SimpleNamespace(weight=SimpleNamespace(shape=(384, 7168))),
+                    experts=SimpleNamespace(runner_backend=backend),
+                )
+                msg = f"is_hash={is_hash} backend={backend}"
+                with (
+                    envs.SGLANG_HIP_DSV4_TP_MOE_ROUTER_SORT.override(True),
+                    patch.object(hip_moe, "_use_aiter", True),
+                    patch.object(hip_moe, "is_gfx95_supported", lambda: True),
+                    patch.object(hip_moe, "ROUTER_HIDDEN_SIZE", 7168, create=True),
+                    patch.object(
+                        hip_moe, "_tp_router_parallel_supported", lambda: True
+                    ),
+                    patch.object(hip_moe, "_gate_router_supported", lambda m: True),
+                    patch.object(hip_moe, "_hash_router_supported", lambda m: True),
+                    patch(
+                        "sglang.kernels.ops.moe.moe_sorting_small."
+                        "apply_aiter_small_moe_sort_patch",
+                        return_value=True,
+                    ) as sort_patch,
+                    patch.object(hip_moe, "load_route_k2", create=True) as load_k2,
+                ):
+                    self.assertEqual(
+                        hip_moe.tp_router_sort_supported(moe), expected, msg
+                    )
+                self.assertEqual(sort_patch.called, expected, msg)
+                self.assertEqual(load_k2.called, expected, msg)
+
+
+@unittest.skipUnless(importlib.util.find_spec("triton"), "triton is not installed")
 class TestRouterSortHandoff(CustomTestCase):
     """The sort and quant hooks take only the routes the armed router produced, once."""
 

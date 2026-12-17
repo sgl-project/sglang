@@ -139,6 +139,13 @@ def _hash_router_supported(moe) -> bool:
     )
 
 
+def _experts_run_on_aiter(moe) -> bool:
+    """The router's sort and quant are consumed only by aiter's MoE wrappers, so the layer's
+    resolved expert runner must be AITER (the global aiter flag does not imply it)."""
+    backend = moe.experts.runner_backend
+    return backend is not None and backend.is_aiter()
+
+
 def tp_router_sort_supported(moe) -> bool:
     """Whether the DeepSeek-V4 TP router sort may serve moe (a DeepseekV2MoE): an aiter TP
     MoE over 384 routed experts plus one fused shared slot, routed by the sqrtsoftplus gate
@@ -149,6 +156,7 @@ def tp_router_sort_supported(moe) -> bool:
         and is_gfx95_supported()
         and moe.gate.weight.shape[1] == ROUTER_HIDDEN_SIZE
         and _tp_router_parallel_supported()
+        and _experts_run_on_aiter(moe)
         and (
             _hash_router_supported(moe) if moe.is_hash else _gate_router_supported(moe)
         )
