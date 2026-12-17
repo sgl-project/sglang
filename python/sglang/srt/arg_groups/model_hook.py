@@ -291,6 +291,9 @@ def handle_model_specific_adjustments(server_args: Any):
     # declared values through resolved_view, runtime readers through the
     # flags tier.
 
+    if get_platform().is_hip and model_arch in _DEEPSEEK_FAMILY_ARCHS:
+        # The Kimi-K3.1 DCP override reads SGLANG_OPT_USE_TOPK_V2.
+        _configure_hip_dsa_topk_v2(hf_config)
     model_overrides = collect_model_override_declarations(
         model_arch, server_args, hf_config
     )
@@ -513,7 +516,6 @@ def handle_model_specific_adjustments(server_args: Any):
 
         run_post_process_pass(server_args, _deepseek_moe_quant_resolution)
         if get_platform().is_hip:
-            _configure_hip_dsa_topk_v2(hf_config)
             if not attn_dp_enabled_of(resolved_view(server_args)) and cfg.nnodes == 1:
                 # TODO (Hubert): Put this back later
                 # server_args.enable_aiter_allreduce_fusion = True

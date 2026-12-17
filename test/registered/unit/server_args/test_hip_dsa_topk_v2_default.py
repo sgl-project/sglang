@@ -4,9 +4,11 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from sglang.srt.arg_groups import model_hook
 from sglang.srt.arg_groups.model_hook import _configure_hip_dsa_topk_v2
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import override_platform
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -71,6 +73,31 @@ class TestHipDsaTopkV2Default(CustomTestCase):
             self._resolve(SimpleNamespace(architectures=["LlamaForCausalLM"]))
         )
         self.assertFalse(_FLAG.is_set())
+
+    def test_model_overrides_see_the_hip_default(self):
+        """The Kimi-K3.1 DCP check passed on non-gfx950 HIP with top-k v2 then off."""
+        seen = []
+
+        def collect(*args, **kwargs):
+            seen.append(_FLAG.get())
+            raise _StopAtOverrides
+
+        args = ServerArgs(model_path="dummy")
+        args.model_path = "/local/checkpoint"
+        args._model_config = SimpleNamespace(hf_config=_KIMI_K31, decision_config=None)
+        with (
+            override_platform(is_hip=True, is_cuda=False, is_gfx95=False),
+            patch.object(
+                model_hook, "collect_model_override_declarations", side_effect=collect
+            ),
+            self.assertRaises(_StopAtOverrides),
+        ):
+            model_hook.handle_model_specific_adjustments(args)
+        self.assertEqual(seen, [False])
+
+
+class _StopAtOverrides(Exception):
+    pass
 
 
 if __name__ == "__main__":
