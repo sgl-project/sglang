@@ -552,7 +552,9 @@ class BreakableCUDAGraphCapture:
         # whose ops all ran eagerly) captures an empty graph, which replays as a
         # no-op. Torch warns about it on every such capture_end; expected here.
         with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=r"The (CUDA|MLU) Graph is empty")
+            warnings.filterwarnings(
+                "ignore", message=r"The (CUDA|XPU|MLU) Graph is empty"
+            )
             if self._segment_ctx is not None:
                 segment_ctx, self._segment_ctx = self._segment_ctx, None
                 segment_ctx.__exit__(None, None, None)
