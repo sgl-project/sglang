@@ -88,7 +88,7 @@ class ExclusiveL3Counters(msgspec.Struct):
     verdict_mismatches: int = 0
     verdict_mismatch_tokens: int = 0
     # Move on reload: tokens reloaded from L3 whose L3 copy this stage removed,
-    # those whose removal was dropped (the node left the tree or was written
+    # those whose removal was dropped (the pages left host or were written
     # again first), and stored objects the removals could not drop.
     moved_tokens: int = 0
     move_cancelled_tokens: int = 0
@@ -130,6 +130,10 @@ class ExclusiveL3Tracker:
         self._page_state = torch.full(
             (host_tokens // page_size + 1,), _UNTRACKED, dtype=torch.int64
         )
+        # Per host page, the number of host frees up to its last free; a holder
+        # of host slots compares it with ``frees`` taken when it got them.
+        self._freed_at = torch.zeros_like(self._page_state)
+        self.frees = 0
         # Host-only nodes in demote order: children before their parents, the
         # oldest first.
         self._queue: OrderedDict[NodeId, None] = OrderedDict()
@@ -198,6 +202,8 @@ class ExclusiveL3Tracker:
         state = self._page_state[pages]
         self._release_written(state)
         self._page_state[pages] = _UNTRACKED
+        self.frees += 1
+        self._freed_at[pages] = self.frees
         owned = state[state >= 0]
         if owned.numel() == 0:
             return {}
@@ -238,6 +244,11 @@ class ExclusiveL3Tracker:
 
     def is_stored(self, host_value: torch.Tensor) -> bool:
         return bool((self._page_state[self._pages(host_value)] < _UNTRACKED).all())
+
+    def freed_since(self, host_value: torch.Tensor, frees: int) -> bool:
+        """Whether any page of ``host_value`` was freed after ``frees`` host
+        frees (it may hold another node's page now)."""
+        return bool((self._freed_at[self._pages(host_value)] > frees).any())
 
     def any_stored_or_writing(self, host_value: torch.Tensor) -> bool:
         """Whether any page of ``host_value`` is believed stored or is in a

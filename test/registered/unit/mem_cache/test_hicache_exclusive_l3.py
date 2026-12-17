@@ -1560,6 +1560,41 @@ class _ExclusiveL3Suite:
         self.assertEqual(self.tracker.counters.move_cancelled_tokens, len(tokens))
         self.assertEqual(self._stored_pages(chain), 4)
 
+    def test_a_reload_moved_to_new_host_slots_keeps_its_l3_copy(self):
+        """The reload is loaded back, host eviction reclaims its host copy, and
+        a device eviction backs the node up to new host slots, which are written
+        again. The parked removal, which would delete that write, is dropped,
+        and host eviction then leaves the page in L3."""
+        chain = self._store_seq0_in_l3_only(move_on_reload=True, read_lease_s=3600.0)
+        spy = self.cc.storage_backend = _RemoveSpy(self.cc.storage_backend)
+        self._pause_writes()
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        (move,) = self.cache._l3_pending_moves
+        self._load_back_for_a_batch(_seq(0))
+        self.engine.finish_loads()
+        self.cache.loading_check()
+        self.cache.evict_host(_SEQ)
+        self.cache.evict(EvictParams(num_tokens=_DEVICE_SEQS * _SEQ))
+        # Back on host only, in slots other than the reload's.
+        match = _match(self.cache, _seq(0))
+        self.assertEqual(match.host_hit_length, _SEQ)
+        spec = self.cache.tree_core.build_storage_backup_spec(
+            match.last_host_node, False
+        )
+        self.assertFalse(bool(torch.isin(spec.host_value, move.host_value).any()))
+        self._pause_writes(False)
+        _tick_until(self.cache, lambda: self._host_pages_stored(_seq(0)))
+        self._settle_writes()
+        self._make_parked_moves_due()
+        self.assertEqual(spy.removed, [])
+        self.assertEqual(self.tracker.counters.move_cancelled_tokens, _SEQ)
+        self.assertEqual(self._stored_pages(chain), 2)
+        self.cache.evict_host(self.cc.mem_pool_host.size)
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, 0)
+        self.assertEqual(self._lost_tokens(), 0)
+        self._prefetch(self.cache.root_node_handle(), _seq(0))
+        self.assertEqual(_match(self.cache, _seq(0)).host_hit_length, _SEQ)
+
     def test_a_removal_counts_a_page_already_gone_as_removed(self):
         chain = self._store_seq0_in_l3_only(move_on_reload=True)
         backend = self.cc.storage_backend
