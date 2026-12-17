@@ -226,8 +226,12 @@ def _try_flashinfer_mhc_pre(
                 backend="specialized",
                 **kwargs,
             )
+    except torch.OutOfMemoryError:
+        # Transient, so only this call falls back. FlashInfer allocates its
+        # outputs before it launches, so nothing was written.
+        return None
     except Exception as err:
-        logger.warning("FlashInfer mHC pre failed, disabling fast path: %s", err)
+        logger.warning("FlashInfer mHC pre raised, disabling fast path: %s", err)
         _FLASHINFER_MHC_PRE_RUNTIME_DISABLED = True
         return None
 

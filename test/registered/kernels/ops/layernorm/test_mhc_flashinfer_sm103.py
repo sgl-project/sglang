@@ -137,12 +137,13 @@ def test_other_geometry_kill_switch_and_old_flashinfer_stay_on_tilelang(
     with envs.SGLANG_OPT_USE_FLASHINFER_MHC_PRE_SM103.override(False):
         assert not mhc._use_flashinfer_mhc_pre(eligible)
 
-    _fake_flashinfer(monkeypatch, with_norm_arguments=False)
-    assert mhc._flashinfer_mhc_pre_fn() is None
-    assert not mhc._use_flashinfer_mhc_pre(eligible)
-
+    # Each block below changes one condition from the routed state above.
     monkeypatch.setattr(mhc, "current_arch", lambda: _ReportedArch(False))
     mhc._flashinfer_mhc_pre_fn.cache_clear()
+    assert not mhc._use_flashinfer_mhc_pre(eligible)
+
+    _fake_flashinfer(monkeypatch, with_norm_arguments=False)
+    assert mhc._flashinfer_mhc_pre_fn() is None
     assert not mhc._use_flashinfer_mhc_pre(eligible)
 
 
@@ -157,7 +158,14 @@ def test_other_sm103_device_stays_on_tilelang(monkeypatch, single_process):
     assert not mhc._use_flashinfer_mhc_pre(eligible)
 
 
-def test_dispatch_latches_off_on_failure(monkeypatch, single_process):
+@pytest.mark.parametrize(
+    "error,latches",
+    [(ValueError("cannot serve"), True), (torch.OutOfMemoryError("oom"), False)],
+)
+def test_dispatch_latches_off_on_failure_except_oom(
+    monkeypatch, single_process, error, latches
+):
+    """Out of memory falls back for that call only; any other error latches."""
     _fake_flashinfer(monkeypatch, with_norm_arguments=True)
     monkeypatch.setattr(mhc, "is_dsa_prefill_cp_interleave", lambda: False)
     residual, fn, scale, base, norm_weight = _inputs(8)
@@ -167,15 +175,15 @@ def test_dispatch_latches_off_on_failure(monkeypatch, single_process):
     )  # fmt: skip
 
     def broken(*args, **kwargs):
-        raise ValueError("cannot serve")
+        raise error
 
     monkeypatch.setattr(mhc, "_flashinfer_mhc_pre_fn", lambda: broken)
     assert mhc._use_flashinfer_mhc_pre(residual)
     post_mix, comb_mix, layer_input, norm_fused = mhc._mhc_pre_dispatch(
         residual=residual, **kwargs
     )
-    assert mhc._FLASHINFER_MHC_PRE_RUNTIME_DISABLED
-    assert not mhc._use_flashinfer_mhc_pre(residual)
+    assert mhc._FLASHINFER_MHC_PRE_RUNTIME_DISABLED is latches
+    assert mhc._use_flashinfer_mhc_pre(residual) is not latches
     assert norm_fused and torch.isfinite(layer_input.float()).all()
 
 
@@ -192,6 +200,8 @@ def _assert_route_matches_tilelang(monkeypatch, residual_scale, num_tokens, **ep
             "requires SM103 and a FlashInfer mhc_pre with runtime norm arguments"
         )
     monkeypatch.setattr(mhc, "is_dsa_prefill_cp_interleave", lambda: False)
+    # Cleared so the assertion below is about this call, not an earlier one.
+    monkeypatch.setattr(mhc, "_FLASHINFER_MHC_PRE_MODULE_BUILT", False)
     residual, fn, scale, base, norm_weight = _inputs(
         num_tokens, residual_scale=residual_scale
     )
