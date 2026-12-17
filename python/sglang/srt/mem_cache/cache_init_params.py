@@ -24,6 +24,11 @@ class CacheInitParams:
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
     page_size: int
 
+    # Static calibration identity, computed after the model's scales are loaded.
+    kv_cache_scale_fingerprint: Optional[str] = dataclasses.field(
+        default=None, kw_only=True
+    )
+
     is_eagle: bool = False
     tp_cache_group: Optional[torch.distributed.ProcessGroup] = None
     attn_cp_cache_group: Optional[torch.distributed.ProcessGroup] = None

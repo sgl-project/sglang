@@ -28,6 +28,10 @@ from sglang.srt.debug_utils.tensor_dump_forward_hook import (
 )
 from sglang.srt.distributed.parallel_state import monkey_patch_vllm_parallel_state
 from sglang.srt.layers.radix_attention import RadixAttention
+from sglang.srt.mem_cache.cache_representation import (
+    calibration_fingerprint,
+    scalar_scale,
+)
 from sglang.srt.model_loader.loader import get_model_loader
 from sglang.srt.model_loader.remote_instance_weight_loader_utils import (
     RemoteInstanceWeightLoaderBackend,
@@ -216,6 +220,42 @@ def load_kv_cache_scales(*, model, kv_cache_dtype: str, device: str) -> None:
                 "Using FP8 KV cache but no scaling factors "
                 "provided. Defaulting to scaling factors of 1.0."
             )
+
+
+def get_kv_cache_scale_fingerprint(
+    model,
+    *,
+    kv_cache_dtype: str,
+) -> str | None:
+    # Scope: ordinary E4M3 KV with per-layer scalar calibration.
+    if kv_cache_dtype != "fp8_e4m3":
+        return None
+
+    records = []
+
+    for module_name, module in model.named_modules():
+        if not isinstance(module, RadixAttention):
+            continue
+
+        scales = []
+
+        for name in ("k_scale", "v_scale"):
+            device_value = scalar_scale(getattr(module, name, None))
+
+            host_value = getattr(module, f"{name}_float", None)
+            if host_value is None:
+                host_value = device_value
+            else:
+                host_value = scalar_scale(host_value)
+
+            # Record both representations used by the current implementation.
+            scales.append((name, device_value.hex(), host_value.hex()))
+
+        records.append(
+            {"layer_id": module.layer_id, "module": module_name, "scales": scales}
+        )
+
+    return calibration_fingerprint(records, dtype=kv_cache_dtype)
 
 
 def resolve_sliding_window_size(model, model_config: ModelConfig) -> int | None:
