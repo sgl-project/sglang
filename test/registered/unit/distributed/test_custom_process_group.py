@@ -1,5 +1,10 @@
-"""init_custom_process_group must join ranks whose own default groups are bound to a device."""
+"""init_custom_process_group must join ranks whose own default groups are bound to a
+device, and ranks that imported torch with different NCCL implementations."""
 
+import os
+import subprocess
+import sys
+import textwrap
 import unittest
 
 import torch
@@ -42,9 +47,51 @@ def _run(rank, default_port, custom_port):
     dist.destroy_process_group()
 
 
+# A trainer imports torch without TORCH_DIST_USE_NCCL2, so Torch 2.15 gives it
+# nccl2, while an sglang worker runs with TORCH_DIST_USE_NCCL2=0 (legacy NCCL).
+_MIXED_RANK = textwrap.dedent(
+    """
+    import sys
+    import torch
+    import torch.distributed as dist
+    from sglang.srt.utils import init_custom_process_group
+
+    rank, port = int(sys.argv[1]), sys.argv[2]
+    torch.cuda.set_device(rank)
+    pg = init_custom_process_group(
+        backend="nccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        world_size=2,
+        rank=rank,
+        group_name="test_mixed_nccl_implementations",
+    )
+    value = torch.full((1,), float(rank + 1), device="cuda")
+    dist.broadcast(value, src=0, group=pg)
+    assert value.item() == 1.0, f"rank {rank}: broadcast gave {value.item()}"
+    """
+)
+
+
 class TestCustomProcessGroup(CustomTestCase):
     def test_joins_ranks_across_device_bound_default_groups(self):
         mp.spawn(_run, args=(29900, 29910), nprocs=_WORLD, join=True)
+
+    def test_joins_trainer_and_worker_nccl_implementations(self):
+        env = {k: v for k, v in os.environ.items() if k != "TORCH_DIST_USE_NCCL2"}
+        trainer = subprocess.Popen(
+            [sys.executable, "-c", _MIXED_RANK, "0", "29920"], env=env
+        )
+        worker = subprocess.Popen(
+            [sys.executable, "-c", _MIXED_RANK, "1", "29920"],
+            env={**env, "TORCH_DIST_USE_NCCL2": "0"},
+        )
+        try:
+            # A mismatched pair blocks in group init instead of failing.
+            self.assertEqual(trainer.wait(timeout=120), 0)
+            self.assertEqual(worker.wait(timeout=120), 0)
+        finally:
+            for proc in (trainer, worker):
+                proc.kill()
 
 
 if __name__ == "__main__":
