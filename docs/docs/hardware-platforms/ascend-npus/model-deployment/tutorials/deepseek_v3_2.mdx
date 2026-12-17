@@ -93,7 +93,8 @@ The command requires
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
 
 {/* NOTE(agent): The image version and scripts in this file are frozen (validated best practice). Skip this file in batch image-version updates and when deprecating or renaming parameters/flags. */}
-```bash Command
+
+```shell
 # ============================================================
 # Before running, update the following variables or use default values:
 #   NAME: container name
