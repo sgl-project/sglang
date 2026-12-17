@@ -13,6 +13,7 @@ use super::{
     ChatFormatter, TemplateArgsRequest, TemplateError, requested_effort, requested_thinking,
 };
 use crate::chat_protocol::pydantic_bool;
+use crate::reasoning::normalized_request_effort;
 
 /// What SGLang's chat layer reads off a raw chat body (not re-validated) for its template.
 #[derive(Debug, Clone)]
@@ -39,7 +40,12 @@ impl TemplateArgs {
         let effort = own
             .remove("reasoning_effort")
             .filter(|effort| !effort.is_null())
-            .or_else(|| requested_effort(body).cloned());
+            .or_else(|| {
+                normalized_request_effort(body)
+                    .ok()
+                    .flatten()
+                    .or_else(|| requested_effort(body).cloned())
+            });
         kwargs.extend(own);
         if let Some(effort) = effort {
             kwargs.entry("reasoning_effort".into()).or_insert(effort);
@@ -305,5 +311,26 @@ mod tests {
                 ("other".to_owned(), json!(1)),
             ])
         );
+    }
+
+    #[test]
+    fn off_effort_reaches_template_as_none() {
+        let formatter = jinja("{{ reasoning_effort }}|{{ thinking }}|{{ enable_thinking }}");
+        let none = HashMap::new();
+        let request: CreateChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "Hi"}],
+        }))
+        .unwrap();
+        for body in [
+            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning_effort": "off"}),
+            json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": "off"}}),
+            json!({"messages": [{"role": "user", "content": "Hi"}], "thinking": {"effort": "off"}}),
+        ] {
+            let (prompt, _) = formatter
+                .render_template(&request, &TemplateArgs::new(&body, &none))
+                .unwrap();
+            assert_eq!(prompt.into_text(), "none|False|False", "{body}");
+        }
     }
 }

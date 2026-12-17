@@ -15,7 +15,6 @@ mod legacy;
 mod loader;
 mod media;
 mod models;
-mod reasoning;
 mod selection;
 mod template;
 mod thinking;
@@ -25,6 +24,7 @@ use self::loader::DeveloperErrors;
 pub use self::loader::load_chat_formatter;
 pub use self::media::{
     MediaKind, MediaPlaceholders, MediaPrompt, MediaRef, extract_images, extract_videos,
+    has_image_parts,
 };
 pub(crate) use self::models::deepseek_v4_thinking;
 pub use self::models::{DeepSeekTokenizer, continues_final_message};
@@ -39,11 +39,11 @@ pub(crate) use self::models::{
     deepseek_v4_continued_message, deepseek_v4_parse_start, deepseek_v4_special_tokens,
     deepseek_v4_task,
 };
-pub use self::reasoning::{requested_effort, requested_thinking};
 pub use self::selection::{ChatFormatterOptions, select_chat_formatter};
 pub use self::template::TemplateArgs;
 use self::thinking::ThinkingPolicy;
 pub use self::thinking::ThinkingTemplates;
+pub use crate::reasoning::{requested_effort, requested_thinking};
 
 /// A prompt encoded by its formatter, with the images its placeholders refer to.
 #[derive(Debug)]
@@ -482,6 +482,54 @@ impl ChatFormatter {
             ChatFormatter::MiniMaxM3 { .. } | ChatFormatter::Legacy(_) => None,
         }
     }
+
+    /// The tokenization endpoint's front-door coercion, before Chat validation.
+    pub fn normalize_tokenize_effort(request: &mut Value) -> Result<(), TemplateError> {
+        if let Some(effort) = request.get_mut("reasoning_effort").filter(|v| !v.is_null()) {
+            *effort = crate::reasoning::tokenize_effort(effort)
+                .map_err(|message| TemplateError::Renderer { message })?;
+        }
+        Ok(())
+    }
+
+    /// Validate the request's reasoning effort (`thinking.effort`,
+    /// `reasoning.effort` / `reasoning.reasoning_effort`, or `reasoning_effort`)
+    /// against `protocol.py`'s `ReasoningEffortType` tiers and `[0, 0.99]` range.
+    pub fn validate_chat_effort(request: &Value) -> Result<(), TemplateError> {
+        crate::reasoning::normalized_request_effort(request)
+            .map(|_| ())
+            .map_err(|message| TemplateError::Renderer { message })
+    }
+
+    /// `serving_chat.py::_validate_request`: metadata-only sampling outputs
+    /// require `return_meta_info=true`.
+    pub fn validate_metadata_flags(request: &Value) -> Result<(), TemplateError> {
+        let parse = |key: &str| {
+            request
+                .get(key)
+                .map_or(Ok(false), crate::pydantic_bool)
+                .map_err(|error| TemplateError::Renderer {
+                    message: format!("{key}: {error}"),
+                })
+        };
+        let meta = parse("return_meta_info")?;
+        let mut required_by = None;
+        for flag in [
+            "return_sampling_mask",
+            "return_flat_raw_output_top_logprobs",
+            "return_flat_raw_sampling_mask",
+        ] {
+            if parse(flag)? && !meta {
+                required_by.get_or_insert(flag);
+            }
+        }
+        if let Some(flag) = required_by {
+            return Err(TemplateError::Renderer {
+                message: format!("{flag} requires return_meta_info=true."),
+            });
+        }
+        Ok(())
+    }
 }
 
 fn has_developer_turn(request: &dyn OAIChatLikeRequest) -> bool {
@@ -670,4 +718,228 @@ pub enum TemplateError {
 
     #[error("unsupported message role `{role}` in legacy chat template")]
     UnsupportedRole { role: &'static str },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::json;
+
+    use super::{ChatFormatter, TemplateError};
+
+    fn from_template(template: &str) -> ChatFormatter {
+        ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap()
+    }
+
+    #[test]
+    fn explicit_renderers_decline_assistant_thinking_content_parts() {
+        let formatters: [(&str, ChatFormatter); 6] = [
+            (
+                "glm53",
+                from_template(
+                    "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>{{ messages }}",
+                ),
+            ),
+            (
+                "beam",
+                from_template("{# <|channel|> <rfl:parameter #}{{ messages }}"),
+            ),
+            (
+                "step3p5",
+                from_template(
+                    "{# <|im_start|>tool_response <im_patch> <function= <parameter= image #}{{ messages }}",
+                ),
+            ),
+            (
+                "qwen38_string",
+                from_template(
+                    "{# <|im_start|> <function= <parameter= preserve_thinking Reasoning effort is set to #}{{ messages }}",
+                ),
+            ),
+            (
+                "qwen38_parts",
+                from_template(
+                    "{# <|im_start|> <function= <parameter= preserve_thinking Reasoning effort is set to <|vision_start|> #}{{ messages }}",
+                ),
+            ),
+            ("kimi_k3", ChatFormatter::KimiK3),
+        ];
+        assert!(matches!(formatters[0].1, ChatFormatter::Glm53(_)));
+        assert!(matches!(formatters[1].1, ChatFormatter::Beam { .. }));
+        assert!(matches!(
+            formatters[2].1,
+            ChatFormatter::Step3p5 {
+                content_parts: Some(true),
+                ..
+            }
+        ));
+        assert!(matches!(
+            formatters[3].1,
+            ChatFormatter::Qwen38 {
+                content_parts: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            formatters[4].1,
+            ChatFormatter::Qwen38 {
+                content_parts: true,
+                ..
+            }
+        ));
+
+        let parts = [
+            (
+                "thinking",
+                json!({"type": "thinking", "thinking": "step 1"}),
+            ),
+            ("reasoning", json!({"type": "reasoning", "text": "step 2"})),
+        ];
+        for (name, formatter) in &formatters {
+            for (kind, part) in &parts {
+                let request = json!({
+                    "messages": [
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": [part, {"type": "text", "text": "Answer"}]},
+                        {"role": "user", "content": "Next"},
+                    ]
+                });
+                match formatter.render_request(request, &HashMap::new()) {
+                    Err(TemplateError::NeedsRenderFallback { message }) => {
+                        assert!(
+                            message.contains("thinking content parts"),
+                            "{name} {kind}: unexpected decline message: {message}"
+                        );
+                    }
+                    other => panic!(
+                        "{name} {kind}: expected thinking-part decline, got {:?}",
+                        other.map(|(prompt, prefix)| (prompt.into_text(), prefix))
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn validate_metadata_flags_checks_return_meta_info_unconditionally_and_requires_it_for_masks() {
+        for valid in [
+            json!({}),
+            json!({"return_meta_info": false}),
+            json!({"return_meta_info": "yes", "return_sampling_mask": 1}),
+            json!({
+                "return_meta_info": 1,
+                "return_sampling_mask": "on",
+                "return_flat_raw_output_top_logprobs": "true",
+                "return_flat_raw_sampling_mask": true,
+            }),
+            json!({
+                "return_meta_info": 0,
+                "return_sampling_mask": "off",
+                "return_flat_raw_output_top_logprobs": false,
+                "return_flat_raw_sampling_mask": 0,
+            }),
+        ] {
+            ChatFormatter::validate_metadata_flags(&valid)
+                .unwrap_or_else(|err| panic!("{valid}: unexpected error: {err}"));
+        }
+
+        // `return_meta_info` is validated even when no mask flag is enabled.
+        for bad_meta in [
+            json!({"return_meta_info": "maybe"}),
+            json!({"return_meta_info": null}),
+            json!({"return_meta_info": 2, "return_sampling_mask": false}),
+        ] {
+            match ChatFormatter::validate_metadata_flags(&bad_meta) {
+                Err(TemplateError::Renderer { message }) => {
+                    assert!(
+                        message.contains("return_meta_info")
+                            && message.contains("expected a boolean"),
+                        "{bad_meta}: {message}"
+                    );
+                }
+                other => panic!("{bad_meta}: expected Renderer error, got {other:?}"),
+            }
+        }
+
+        // Mask flags must also be valid booleans before reporting missing `return_meta_info`.
+        for (req, expected_field) in [
+            (
+                json!({"return_sampling_mask": "maybe"}),
+                "return_sampling_mask",
+            ),
+            (
+                json!({"return_sampling_mask": true, "return_flat_raw_sampling_mask": null}),
+                "return_flat_raw_sampling_mask",
+            ),
+            (
+                json!({"return_flat_raw_output_top_logprobs": 2}),
+                "return_flat_raw_output_top_logprobs",
+            ),
+        ] {
+            match ChatFormatter::validate_metadata_flags(&req) {
+                Err(TemplateError::Renderer { message }) => {
+                    assert!(
+                        message.contains(expected_field) && message.contains("expected a boolean"),
+                        "{req}: {message}"
+                    );
+                }
+                other => panic!("{req}: expected Renderer error, got {other:?}"),
+            }
+        }
+
+        for flag in [
+            "return_sampling_mask",
+            "return_flat_raw_output_top_logprobs",
+            "return_flat_raw_sampling_mask",
+        ] {
+            let req = json!({flag: true, "return_meta_info": false});
+            match ChatFormatter::validate_metadata_flags(&req) {
+                Err(TemplateError::Renderer { message }) => {
+                    assert_eq!(message, format!("{flag} requires return_meta_info=true."));
+                }
+                other => panic!("{req}: expected Renderer error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_tokenize_effort_coerces_and_reports_concrete_errors() {
+        let mut absent = json!({});
+        ChatFormatter::normalize_tokenize_effort(&mut absent).unwrap();
+        assert_eq!(absent, json!({}));
+
+        let mut null_effort = json!({"reasoning_effort": null});
+        ChatFormatter::normalize_tokenize_effort(&mut null_effort).unwrap();
+        assert_eq!(null_effort["reasoning_effort"], json!(null));
+
+        for (raw, want) in [(json!("off"), json!("none")), (json!(false), json!(0.0))] {
+            let mut body = json!({"reasoning_effort": raw});
+            ChatFormatter::normalize_tokenize_effort(&mut body).unwrap();
+            assert_eq!(body["reasoning_effort"], want);
+        }
+
+        let mut bad = json!({"reasoning_effort": true});
+        assert!(matches!(
+            ChatFormatter::normalize_tokenize_effort(&mut bad),
+            Err(TemplateError::Renderer { ref message })
+                if message.contains("must be in [0, 0.99], got 1")
+        ));
+    }
+
+    #[test]
+    fn validate_chat_effort_accepts_valid_shapes_and_reports_concrete_errors() {
+        ChatFormatter::validate_chat_effort(&json!({})).unwrap();
+        ChatFormatter::validate_chat_effort(&json!({"reasoning": {"effort": "off"}})).unwrap();
+
+        assert!(matches!(
+            ChatFormatter::validate_chat_effort(&json!({"reasoning_effort": 1.0})),
+            Err(TemplateError::Renderer { ref message }) if message.contains("must be in [0, 0.99]")
+        ));
+        assert!(matches!(
+            ChatFormatter::validate_chat_effort(&json!({"reasoning_effort": "bogus"})),
+            Err(TemplateError::Renderer { ref message })
+                if message.contains("invalid reasoning effort")
+        ));
+    }
 }

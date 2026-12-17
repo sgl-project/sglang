@@ -4302,6 +4302,7 @@ dependencies = [
  "thiserror 2.0.19",
  "tokenizers 0.23.2",
  "tracing",
+ "unicode-general-category",
  "uuid",
 ]
 
