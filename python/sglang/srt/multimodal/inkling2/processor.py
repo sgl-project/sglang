@@ -1,18 +1,52 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Optional
 
 import torch
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
-from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
+from sglang.srt.multimodal.cache import MediaSnapshot, resolve_multimodal_item_hash
 from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
+from sglang.srt.multimodal.media_artifacts import (
+    MediaArtifactCacheMixin,
+    MediaArtifactInput,
+)
 from sglang.srt.multimodal.media_io import ImageData, download_remote_media
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
+
+
+@dataclass(frozen=True)
+class Inkling2ImagePreprocessArtifact:
+    """Reusable Inkling2 image preprocessing artifact."""
+
+    content_digest: str
+    artifact_key: str
+    feature_hash: int
+    num_tokens: int
+    feature: Optional[torch.Tensor]
+    vision_grid_thw: torch.Tensor
+    vision_original_thw: torch.Tensor
+
+    @property
+    def has_feature(self) -> bool:
+        return self.feature is not None
+
+    def cache_value(self) -> Inkling2ImagePreprocessArtifact:
+        if isinstance(self.feature, torch.Tensor) and self.feature.device.type != "cpu":
+            return replace(self, feature=None)
+        return self
+
+    def cache_size_items(self) -> tuple[Any, ...]:
+        items: list[Any] = [self.vision_grid_thw, self.vision_original_thw]
+        if self.feature is not None:
+            items.append(self.feature)
+        return tuple(items)
 
 
 class Inkling2Processor:
@@ -68,16 +102,110 @@ def build_encoder_inputs(images, modality: Modality) -> EncoderPreprocessOutput:
     )
 
 
-class Inkling2MultimodalProcessor(BaseMultimodalProcessor):
+class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
+    artifact_modality = Modality.IMAGE
     gpu_image_decode = False
     prefer_tokenized_input = True
 
     def __init__(self, hf_config, server_args, processor, *args, **kwargs):
-        super().__init__(hf_config, server_args, processor, *args, **kwargs)
         if hf_config.vision_config is None:
             raise ValueError("Inkling2 image requests require vision_config")
         self.image_processor = processor.image_processor
+        super().__init__(hf_config, server_args, processor, *args, **kwargs)
         self.IMAGE_TOKEN_ID = IMAGE_TOKEN_ID
+
+    def preprocess_fingerprint_payload(self) -> dict[str, Any]:
+        payload = super().preprocess_fingerprint_payload()
+        payload.update(
+            {
+                "inkling2_image_processor": self.image_processor.name(),
+                "patch_size": getattr(self.image_processor, "patch_size", None),
+                "temporal_patch_size": getattr(
+                    self.image_processor, "temporal_patch_size", None
+                ),
+            }
+        )
+        return payload
+
+    def decode_media_snapshot(
+        self, snapshot: MediaSnapshot, modality: Modality
+    ) -> Any:
+        if modality != Modality.IMAGE:
+            raise ValueError("Inkling2 supports text and images only")
+        # Pass raw bytes or PIL.Image directly to Inkling2ImageProcessor so its
+        # RGBA checkerboard overlay, truncated-JPEG handling, and non-EXIF
+        # decoding remain identical to assemble().
+        return snapshot.data
+
+    def prepare_artifact_batch(
+        self, entries: Sequence[MediaArtifactInput]
+    ) -> list[Inkling2ImagePreprocessArtifact]:
+        if not entries:
+            return []
+        features = self.image_processor.preprocess([entry.media for entry in entries])
+        artifacts: list[Inkling2ImagePreprocessArtifact] = []
+        patch_offset = 0
+        for index, entry in enumerate(entries):
+            num_tokens = int(features["num_tokens"][index])
+            patches = (
+                features["vision_patches_bthwc"][
+                    patch_offset : patch_offset + num_tokens
+                ]
+                .clone()
+            )
+            grid = features["vision_grid_thw"][index : index + 1].clone()
+            original = features["vision_original_thw"][index : index + 1].clone()
+            patch_offset += num_tokens
+            feature_hash = resolve_multimodal_item_hash(
+                feature=[patches, grid],
+                namespace=entry.artifact_key,
+            )
+            artifacts.append(
+                Inkling2ImagePreprocessArtifact(
+                    content_digest=entry.content_digest,
+                    artifact_key=entry.artifact_key,
+                    feature_hash=feature_hash,
+                    num_tokens=num_tokens,
+                    feature=patches,
+                    vision_grid_thw=grid,
+                    vision_original_thw=original,
+                )
+            )
+        return artifacts
+
+    def compose_image_artifacts(
+        self,
+        input_ids: list[int],
+        artifacts: Sequence[Inkling2ImagePreprocessArtifact],
+    ) -> MultimodalProcessorOutput:
+        count = input_ids.count(self.IMAGE_TOKEN_ID)
+        if count != len(artifacts):
+            raise ValueError(
+                f"Image placeholder count {count} does not match image count {len(artifacts)}"
+            )
+        items: list[MultimodalDataItem] = []
+        output: list[int] = []
+        for token in input_ids:
+            if token != self.IMAGE_TOKEN_ID:
+                output.append(token)
+                continue
+            artifact = artifacts[len(items)]
+            start = len(output)
+            output.extend([self.IMAGE_TOKEN_ID] * artifact.num_tokens)
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=artifact.feature,
+                offsets=[(start, len(output) - 1)],
+                model_specific_data={
+                    "vision_grid_thw": artifact.vision_grid_thw,
+                    "vision_original_thw": artifact.vision_original_thw,
+                },
+            )
+            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+            items.append(item)
+        return MultimodalProcessorOutput(
+            input_ids=output, mm_items=items, im_token_id=self.IMAGE_TOKEN_ID
+        )
 
     def assemble(self, input_ids: list[int], image_data=None):
         images = list(image_data or [])
@@ -182,6 +310,21 @@ class Inkling2MultimodalProcessor(BaseMultimodalProcessor):
             )
         if isinstance(input_ids, torch.Tensor):
             input_ids = input_ids.flatten().tolist()
+        input_ids_list = list(input_ids)
+        cache = getattr(self, "mm_preprocess_cache", None)
+        if cache is not None and cache.enabled and image_data:
+            images = list(image_data)
+            count = input_ids_list.count(self.IMAGE_TOKEN_ID)
+            if count != len(images):
+                raise ValueError(
+                    f"Image placeholder count {count} does not match image count {len(images)}"
+                )
+            artifacts = await self.prepare_media_artifacts(
+                images,
+                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+                modality=Modality.IMAGE,
+            )
+            return self.compose_image_artifacts(input_ids_list, artifacts)
         return await asyncio.get_running_loop().run_in_executor(
-            self.io_executor, self.assemble, list(input_ids), image_data
+            self.io_executor, self.assemble, input_ids_list, image_data
         )

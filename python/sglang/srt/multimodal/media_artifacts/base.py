@@ -26,7 +26,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
 import numpy as np
@@ -58,6 +59,9 @@ from sglang.srt.multimodal.modality import Modality
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
 _MISS_CLAIM_ATTEMPTS = 3
+_REQUEST_PREPROCESS_KWARGS: ContextVar[Optional[Mapping[str, Mapping[str, Any]]]] = (
+    ContextVar("_REQUEST_PREPROCESS_KWARGS", default=None)
+)
 
 
 @runtime_checkable
@@ -105,6 +109,8 @@ class MediaArtifactInput:
     modality: Modality
     # the original media input that has been loaded and decoded (e.g., PIL.Image)
     media: Any
+    # normalized per-item request options (e.g., max_long_side_pixel)
+    preprocess_kwargs: Mapping[str, Any] = field(default_factory=dict)
 
 
 class MediaArtifactCacheMixin:
@@ -429,20 +435,30 @@ class MediaArtifactCacheMixin:
         resolved_by_key: dict[str, MediaArtifact] = {}
         pending_keys = list(first_index_by_key)
         abandoned_generation: Optional[int] = None
-        for attempt in range(_MISS_CLAIM_ATTEMPTS + 1):
-            pending_keys, abandoned_generation = await self._claim_and_resolve_misses(
-                pending_keys,
-                abandoned_generation=abandoned_generation,
-                join=attempt < _MISS_CLAIM_ATTEMPTS,
-                first_index_by_key=first_index_by_key,
-                featureless_hit_mask=featureless_hit_mask,
-                snapshots=snapshots,
-                previous_metadata=previous_metadata,
-                resolved_by_key=resolved_by_key,
-                modality=modality,
-            )
-            if not pending_keys:
-                break
+        preprocess_kwargs_by_key: dict[str, Mapping[str, Any]] = {
+            key: dict(self.artifact_preprocess_kwargs(media_data[index], modality))
+            for key, index in first_index_by_key.items()
+        }
+        kwargs_token = _REQUEST_PREPROCESS_KWARGS.set(preprocess_kwargs_by_key)
+        try:
+            for attempt in range(_MISS_CLAIM_ATTEMPTS + 1):
+                pending_keys, abandoned_generation = (
+                    await self._claim_and_resolve_misses(
+                        pending_keys,
+                        abandoned_generation=abandoned_generation,
+                        join=attempt < _MISS_CLAIM_ATTEMPTS,
+                        first_index_by_key=first_index_by_key,
+                        featureless_hit_mask=featureless_hit_mask,
+                        snapshots=snapshots,
+                        previous_metadata=previous_metadata,
+                        resolved_by_key=resolved_by_key,
+                        modality=modality,
+                    )
+                )
+                if not pending_keys:
+                    break
+        finally:
+            _REQUEST_PREPROCESS_KWARGS.reset(kwargs_token)
 
         # 6. restore the original processor-input order
         for index, artifact in enumerate(artifacts):
@@ -558,6 +574,9 @@ class MediaArtifactCacheMixin:
                     ),
                     modality=modality,
                     media=media,
+                    preprocess_kwargs=dict(
+                        self.artifact_preprocess_kwargs(source, modality)
+                    ),
                 )
             )
 
@@ -620,6 +639,7 @@ class MediaArtifactCacheMixin:
                 for snapshot in missed_snapshots
             ]
             await wait_for_all(decodes)
+            preprocess_kwargs_by_key = _REQUEST_PREPROCESS_KWARGS.get() or {}
             missed_media = []
             for missed, snapshot, future in zip(
                 misses_to_compute, missed_snapshots, decodes
@@ -632,6 +652,9 @@ class MediaArtifactCacheMixin:
                         artifact_key=missed.key,
                         modality=modality,
                         media=media,
+                        preprocess_kwargs=dict(
+                            preprocess_kwargs_by_key.get(missed.key, {})
+                        ),
                     )
                 )
 

@@ -1,18 +1,25 @@
 import asyncio
 import json
 import math
-from typing import List, Tuple, Union
+from copy import deepcopy
+from dataclasses import dataclass, replace
+from typing import Any, List, Optional, Tuple, Union
 
 import numpy as np
 import torch
 from transformers import ProcessorMixin
 
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
-from sglang.srt.managers.req_types import MultimodalProcessorOutput
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.glm4v import Glm4vForConditionalGeneration
 from sglang.srt.models.glm4v_moe import Glm4vMoeForConditionalGeneration
+from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
+)
+from sglang.srt.multimodal.media_artifacts import (
+    MediaArtifactCacheMixin,
+    MediaArtifactInput,
 )
 from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
 from sglang.srt.multimodal.modality import Modality
@@ -520,11 +527,42 @@ def _glm4v_uses_mrope(hf_config) -> bool:
     return isinstance(rope_cfg, dict) and "mrope_section" in rope_cfg
 
 
-class Glm4vImageProcessor(SGLangBaseProcessor):
+@dataclass(frozen=True)
+class Glm4vImagePreprocessArtifact:
+    """Reusable, prompt-independent image preprocessing output for GLM-4V / GLM-5.3-Flash."""
+
+    content_digest: str
+    artifact_key: str
+    feature_hash: int
+    feature: Optional[torch.Tensor]
+    model_specific_data: dict[str, Any]
+
+    @property
+    def has_feature(self) -> bool:
+        return self.feature is not None
+
+    def cache_value(self) -> "Glm4vImagePreprocessArtifact":
+        """Keep CPU processor outputs but never retain a CUDA tensor."""
+        if self.feature is None or self.feature.device.type == "cpu":
+            return self
+        return replace(self, feature=None)
+
+    def cache_size_items(self) -> tuple:
+        return (
+            self.content_digest,
+            self.artifact_key,
+            self.feature_hash,
+            self.feature,
+            self.model_specific_data,
+        )
+
+
+class Glm4vImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
     pixel_values_in_model_dtype = True
     smart_rgb_conversion = True
     generates_input_ids_from_raw_prompt = True
     video_preprocessing_device = "cpu"
+    artifact_modality = Modality.IMAGE
     models = [
         m
         for m in [
@@ -623,6 +661,155 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         )
         return mrope_positions.squeeze(1), mrope_position_delta
 
+    def preprocess_fingerprint_payload(self) -> dict[str, Any]:
+        return {
+            "image_config": dict(self.image_config or {}),
+            "disable_fast_image_processor": self.disable_fast_image_processor,
+        }
+
+    @staticmethod
+    def _is_preprocessed_input(item: Any) -> bool:
+        return isinstance(item, dict) and item.get("modality") is not None
+
+    def _image_merge_size(self, processor=None) -> int:
+        proc = processor or getattr(self, "_processor", None)
+        ip = getattr(proc, "image_processor", None)
+        merge_size = getattr(ip, "merge_size", None)
+        if merge_size is not None:
+            return int(merge_size)
+        vision_cfg = getattr(self.hf_config, "vision_config", None)
+        return int(getattr(vision_cfg, "spatial_merge_size", 2))
+
+    def prepare_artifact_batch(
+        self,
+        entries: list[MediaArtifactInput],
+        *,
+        processor=None,
+    ) -> list[Glm4vImagePreprocessArtifact]:
+        """Preprocess image cache misses without retaining prompt-specific state."""
+        if not entries:
+            return []
+        processor, _ = self._resolve_processor(processor)
+        result = processor.image_processor(
+            images=[entry.media for entry in entries],
+            return_tensors="pt",
+            **(self.image_config or {}),
+        )
+        features = result["pixel_values"]
+        image_grid_thw = torch.as_tensor(result["image_grid_thw"], dtype=torch.long)
+        if image_grid_thw.ndim == 1:
+            image_grid_thw = image_grid_thw.unsqueeze(0)
+        feature_lengths = image_grid_thw.prod(dim=1).tolist()
+        if sum(feature_lengths) != features.shape[0]:
+            raise ValueError(
+                "GLM-4V image processor feature count does not match image grids: "
+                f"{features.shape[0]} != {sum(feature_lengths)}"
+            )
+        split_features = [part.contiguous() for part in features.split(feature_lengths)]
+
+        artifacts = []
+        for entry, feature, grid in zip(entries, split_features, image_grid_thw):
+            feature_hash = resolve_multimodal_item_hash(
+                feature=(feature, grid), namespace=entry.artifact_key
+            )
+            artifacts.append(
+                Glm4vImagePreprocessArtifact(
+                    content_digest=entry.content_digest,
+                    artifact_key=entry.artifact_key,
+                    feature_hash=feature_hash,
+                    feature=feature,
+                    model_specific_data={"image_grid_thw": grid.unsqueeze(0)},
+                )
+            )
+        return artifacts
+
+    def compose_image_artifacts(
+        self,
+        input_text: str | list[int],
+        artifacts: list[Glm4vImagePreprocessArtifact],
+    ) -> Optional[MultimodalProcessorOutput]:
+        ids = (
+            list(input_text)
+            if isinstance(input_text, list)
+            else self._tokenizer.encode(input_text, add_special_tokens=False)
+        )
+        placeholder_count = sum(1 for token_id in ids if token_id == self.IM_TOKEN_ID)
+        if placeholder_count == 0:
+            raise ValueError(
+                f"Received {len(artifacts)} image(s), but the prompt has no "
+                f"{self.IMAGE_TOKEN} placeholder. Check the chat template or "
+                "input token IDs."
+            )
+        if placeholder_count != len(artifacts):
+            return None
+
+        merge_size = self._image_merge_size()
+        merge_area = merge_size * merge_size
+        grids = [
+            artifact.model_specific_data["image_grid_thw"].reshape(-1)
+            for artifact in artifacts
+        ]
+        token_counts = [int(grid[0] * grid[1] * grid[2]) // merge_area for grid in grids]
+
+        expanded_ids: list[int] = []
+        offsets: list[tuple[int, int]] = []
+        image_index = 0
+        for token_id in ids:
+            if token_id != self.IM_TOKEN_ID:
+                expanded_ids.append(int(token_id))
+                continue
+            count = token_counts[image_index]
+            start = len(expanded_ids)
+            expanded_ids.extend([self.IM_TOKEN_ID] * count)
+            offsets.append((start, start + count - 1))
+            image_index += 1
+
+        mm_items = []
+        for artifact, offset in zip(artifacts, offsets):
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=artifact.feature,
+                offsets=[offset],
+                model_specific_data=deepcopy(artifact.model_specific_data),
+            )
+            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+            mm_items.append(item)
+
+        image_grid_thw = torch.cat(
+            [artifact.model_specific_data["image_grid_thw"] for artifact in artifacts],
+            dim=0,
+        )
+        if _glm4v_uses_mrope(self.hf_config):
+            input_ids_tensor = torch.tensor(expanded_ids, dtype=torch.long).unsqueeze(0)
+            attention_mask = torch.ones_like(input_ids_tensor)
+            mrope_positions, mrope_position_delta = (
+                MRotaryEmbedding.get_rope_index_glm4v(
+                    input_ids=input_ids_tensor,
+                    hf_config=self.hf_config,
+                    image_grid_thw=image_grid_thw,
+                    video_grid_thw=None,
+                    attention_mask=attention_mask,
+                )
+            )
+            mrope_positions = mrope_positions.squeeze(1)
+        else:
+            mrope_positions = None
+            mrope_position_delta = None
+
+        padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
+            expanded_ids, mm_items
+        )
+        mm_items = self._prepare_mm_items_for_transport(mm_items)
+        return MultimodalProcessorOutput(
+            input_ids=expanded_ids,
+            padded_input_ids=padded_input_ids,
+            mm_items=mm_items,
+            im_token_id=self.mm_tokens.image_token_id,
+            video_token_id=self.mm_tokens.video_token_id,
+            mrope_positions=mrope_positions,
+            mrope_position_delta=mrope_position_delta,
+        )
+
     async def process_mm_data_async(
         self,
         image_data: List[Union[str, bytes]],
@@ -631,6 +818,22 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         *args,
         **kwargs,
     ):
+        cache = getattr(self, "mm_preprocess_cache", None)
+        if (
+            cache is not None
+            and cache.enabled
+            and image_data
+            and not getattr(request_obj, "video_data", None)
+            and not getattr(request_obj, "audio_data", None)
+            and not any(self._is_preprocessed_input(item) for item in image_data)
+        ):
+            artifacts = await self.prepare_media_artifacts(
+                image_data,
+                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+            )
+            composed = self.compose_image_artifacts(input_text, artifacts)
+            if composed is not None:
+                return composed
         # Bare base64 video must use SGLang's decoder because HF treats it as a path-like string.
         video_urls, video_configs = split_glm_video_items(request_obj.video_data)
         video_processor = getattr(self._processor, "video_processor", None)

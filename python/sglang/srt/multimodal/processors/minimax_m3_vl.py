@@ -4,6 +4,8 @@
 
 import itertools
 import math
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,6 +18,11 @@ from torchvision.transforms import InterpolationMode
 from sglang.srt.arg_groups.model_override_base import model_config_of
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.minimax_m3_vl import MiniMaxM3SparseForConditionalGeneration
+from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
+from sglang.srt.multimodal.media_artifacts import (
+    MediaArtifactCacheMixin,
+    MediaArtifactInput,
+)
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
@@ -471,9 +478,40 @@ def _media_token_runs(input_ids: List[int], token_id: int) -> List[Tuple[int, in
     return runs
 
 
-class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
+@dataclass(frozen=True)
+class MiniMaxM3ImagePreprocessArtifact:
+    """Reusable, prompt-independent image preprocessing output for MiniMax-M3 / M3.1."""
+
+    content_digest: str
+    artifact_key: str
+    feature_hash: int
+    feature: Optional[torch.Tensor]
+    model_specific_data: dict[str, Any]
+
+    @property
+    def has_feature(self) -> bool:
+        return self.feature is not None
+
+    def cache_value(self) -> "MiniMaxM3ImagePreprocessArtifact":
+        """Keep CPU processor outputs but never retain a CUDA tensor."""
+        if self.feature is None or self.feature.device.type == "cpu":
+            return self
+        return replace(self, feature=None)
+
+    def cache_size_items(self) -> tuple:
+        return (
+            self.content_digest,
+            self.artifact_key,
+            self.feature_hash,
+            self.feature,
+            self.model_specific_data,
+        )
+
+
+class MiniMaxM3VLProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
     pixel_values_in_model_dtype = True
     models = [MiniMaxM3SparseForConditionalGeneration]
+    artifact_modality = Modality.IMAGE
 
     gpu_image_decode = False
     # The tokenizer process shares GPU 0 with the scheduler; long videos
@@ -535,6 +573,122 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
     @cached_property
     def feature_dtype(self) -> torch.dtype:
         return model_config_of(self.server_args).dtype
+
+    def preprocess_fingerprint_payload(self) -> dict[str, Any]:
+        return {
+            "image_config": dict(self.image_config or {}),
+            "feature_dtype": str(self.feature_dtype),
+        }
+
+    @staticmethod
+    def _is_preprocessed_input(item: Any) -> bool:
+        return isinstance(item, dict) and item.get("modality") is not None
+
+    def prepare_artifact_batch(
+        self,
+        entries: list[MediaArtifactInput],
+        *,
+        processor=None,
+    ) -> list[MiniMaxM3ImagePreprocessArtifact]:
+        """Preprocess image cache misses without retaining prompt-specific state."""
+        if not entries:
+            return []
+        processor, _ = self._resolve_processor(processor)
+        resized = self._resize_images_for_request(
+            [entry.media for entry in entries],
+            [entry.preprocess_kwargs for entry in entries],
+        )
+        result = processor.image_processor(
+            images=resized,
+            return_tensors="pt",
+            **{**self.image_config, "do_resize": False},
+        )
+        features = result["pixel_values"]
+        image_grid_thw = torch.as_tensor(result["image_grid_thw"], dtype=torch.long)
+        if image_grid_thw.ndim == 1:
+            image_grid_thw = image_grid_thw.unsqueeze(0)
+        feature_lengths = image_grid_thw.prod(dim=1).tolist()
+        if sum(feature_lengths) != features.shape[0]:
+            raise ValueError(
+                "MiniMax-M3 image processor feature count does not match image grids: "
+                f"{features.shape[0]} != {sum(feature_lengths)}"
+            )
+        split_features = []
+        for part in features.split(feature_lengths):
+            part = part.contiguous()
+            if part.is_floating_point():
+                part = part.to(self.feature_dtype)
+            split_features.append(part)
+
+        artifacts = []
+        for entry, feature, grid in zip(entries, split_features, image_grid_thw):
+            feature_hash = resolve_multimodal_item_hash(
+                feature=(feature, grid), namespace=entry.artifact_key
+            )
+            artifacts.append(
+                MiniMaxM3ImagePreprocessArtifact(
+                    content_digest=entry.content_digest,
+                    artifact_key=entry.artifact_key,
+                    feature_hash=feature_hash,
+                    feature=feature,
+                    model_specific_data={"image_grid_thw": grid.unsqueeze(0)},
+                )
+            )
+        return artifacts
+
+    def compose_image_artifacts(
+        self,
+        input_text: str | list[int],
+        artifacts: list[MiniMaxM3ImagePreprocessArtifact],
+    ) -> MultimodalProcessorOutput:
+        ids = (
+            list(input_text)
+            if isinstance(input_text, list)
+            else self._tokenizer.encode(input_text, add_special_tokens=False)
+        )
+        grids = [
+            artifact.model_specific_data["image_grid_thw"].reshape(-1)
+            for artifact in artifacts
+        ]
+        replacements = {
+            self.IM_TOKEN_ID: [
+                self._encode_media_text(self._image_placeholder_text(grid))
+                for grid in grids
+            ]
+        }
+        expanded_ids = expand_media_tokens(
+            ids, replacements, im_start_id=self.IM_START_TOKEN_ID
+        )
+        offsets = _media_token_runs(expanded_ids, self.IM_TOKEN_ID)
+        if len(offsets) != len(artifacts):
+            raise ValueError(
+                f"Expected {len(artifacts)} image token span(s), found {len(offsets)}"
+            )
+
+        mm_items = []
+        for artifact, offset in zip(artifacts, offsets):
+            item = MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=artifact.feature,
+                offsets=[offset],
+                model_specific_data=deepcopy(artifact.model_specific_data),
+            )
+            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+            mm_items.append(item)
+
+        padded_input_ids = MultimodalProcessorOutput.build_padded_input_ids(
+            expanded_ids, mm_items
+        )
+        mm_items = self._prepare_mm_items_for_transport(mm_items)
+        return MultimodalProcessorOutput(
+            input_ids=expanded_ids,
+            padded_input_ids=padded_input_ids,
+            mm_items=mm_items,
+            im_start_id=self.IM_START_TOKEN_ID,
+            im_end_id=self.IM_END_TOKEN_ID,
+            im_token_id=self.IM_TOKEN_ID,
+            video_token_id=self.VIDEO_TOKEN_ID,
+        )
 
     def _postprocess_mm_items_before_transport(
         self,
@@ -644,6 +798,32 @@ class MiniMaxM3VLProcessor(BaseMultimodalProcessor):
         return result
 
     async def process_mm_data_async(
+        self,
+        image_data: Optional[list],
+        audio_data: Optional[list],
+        input_text: str | list[int],
+        request_obj,
+        **kwargs,
+    ) -> dict:
+        cache = getattr(self, "mm_preprocess_cache", None)
+        if (
+            cache is not None
+            and cache.enabled
+            and image_data
+            and not request_obj.video_data
+            and not audio_data
+            and not any(self._is_preprocessed_input(item) for item in image_data)
+        ):
+            artifacts = await self.prepare_media_artifacts(
+                image_data,
+                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+            )
+            return self.compose_image_artifacts(input_text, artifacts)
+        return await self._process_mm_data_uncached(
+            image_data, audio_data, input_text, request_obj, **kwargs
+        )
+
+    async def _process_mm_data_uncached(
         self,
         image_data: Optional[list],
         audio_data: Optional[list],
