@@ -93,11 +93,8 @@ class AFDConfig:
             or not 1 <= self.submit_batch_size <= 64
         ):
             raise ValueError("submit_batch_size must be an integer in [1, 64]")
-        if self.submit_batch_size > 1 and (
-            self.executor != "layered" or not self.graph
-        ):
-            # Mega checks the device status before allowing another transaction.
-            raise ValueError("Batched submission needs a layered FFN graph")
+        if self.submit_batch_size > 1 and not self.graph:
+            raise ValueError("Batched submission needs an Async CAM FFN graph")
         if self.elastic_dir and (
             not self.model_id or not Path(self.elastic_dir).is_absolute()
         ):

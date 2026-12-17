@@ -20,6 +20,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1", help="CAM rank 0 address")
     parser.add_argument("--port", type=int, default=29660)
     parser.add_argument("--graph", action="store_true")
+    parser.add_argument("--submit-batch-size", type=int, default=1)
     parser.add_argument("--camp2p", action="store_true")
     parser.add_argument("--expert-quant", choices=("w8a8", "w4a8"), default="w4a8")
     args = parser.parse_args()
@@ -36,6 +37,7 @@ def main():
         expert_quant=args.expert_quant,
         w8a8_unclipped=not args.camp2p and args.expert_quant == "w8a8",
         graph=args.graph,
+        submit_batch_size=args.submit_batch_size,
     )
     count = 8 if args.expert_quant == "w4a8" else 32
     shape = replace(checkpoint_shape(args.model_path, cfg), layers=2, experts=count)

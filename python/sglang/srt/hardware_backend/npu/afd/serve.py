@@ -65,6 +65,8 @@ def serve_cam(cfg, shape, shard, bank, steps, status=None):
                     status.completed_batches += int(total > step)
                 break
             if cfg.executor == "mega":
+                # Pull::Select skips work after the first failure. Its sticky
+                # status covers the whole group of same-stream replays.
                 cam.check_status()
             step += count
             if status is not None:

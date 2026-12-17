@@ -337,20 +337,18 @@ class TestAFD(unittest.TestCase):
                 replace(graph, submit_batch_size=size)
         elastic = replace(graph, elastic_dir=str(Path.cwd() / "ctrl"), model_id="test")
         self.assertEqual(elastic.submit_batch_size, 8)
-        for options in (
-            {"graph": False},
-            {"executor": "mega", "expert_quant": "w4a8"},
-        ):
+        mega = replace(graph, executor="mega", expert_quant="w4a8")
+        self.assertEqual(mega.submit_batch_size, 8)
+        for cfg in (graph, mega):
             with self.assertRaisesRegex(ValueError, "Batched submission"):
-                replace(graph, **options)
+                replace(cfg, graph=False)
 
     def test_unclipped_w8a8(self):
         cfg = replace(self.cfg, executor="layered", graph=True)
         native = replace(cfg, w8a8_unclipped=True)
         self.assertNotEqual(cfg.signature(self.shape), native.signature(self.shape))
-        self.assertEqual(
-            Shape.from_model(self.model, replace(native, executor="mega")), self.shape
-        )
+        mega = replace(native, executor="mega", submit_batch_size=8)
+        self.assertEqual(Shape.from_model(self.model, mega), self.shape)
         for options in (
             {"expert_quant": "w4a8"},
             {"transport": "camp2p"},

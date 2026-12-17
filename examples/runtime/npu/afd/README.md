@@ -116,7 +116,7 @@ example limits. Append FFN arguments to the `f-mixed` or `f-pd` command.
 | `AFD_V4_ROUTE_ON_FFN` | 0 | Move V4 hash and learned routing to each CAMP2P FFN shard. Requires non-speculative V4. |
 | `AFD_EXECUTOR` | layered | Use `grouped` for eager W8A8 or `mega` for the experimental Pull path. |
 | `AFD_FFN_GRAPH` | 1 async, 0 CAMP2P | Replay FFN graphs. CAMP2P uses the ordered sequences sent by attention graphs. |
-| `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require layered Async CAM graphs. |
+| `AFD_SUBMIT_BATCH_SIZE` | 1 | Submit up to 64 FFN graph replays before each stream wait. Values above 1 require layered or Mega Async CAM graphs. |
 | `AFD_FUSED_ACTIVATION` | 0 | Opt in to the A3 Triton clipped SwiGLU and per-token requantization for W8A8. |
 | `AFD_W8A8_UNCLIPPED` | 0 | Use the native unclipped Async CAM W8A8 FFN. Changes model math. Requires `AFD_FUSED_ACTIVATION=0`. |
 | `AFD_DECODE_GRAPH` | 0 | Set to 1 for mixed/decode attention graphs, including DSpark. |
@@ -178,7 +178,14 @@ respect the checkpoint clamp. To reproduce the AFD plugin's native W8A8
 math, set `AFD_W8A8_UNCLIPPED=1 AFD_FUSED_ACTIVATION=0` on both roles
 with Async CAM and either `layered` or `mega`. This fuses the first
 projection, SwiGLU and requantization without clipping. Recheck accuracy
-before using this mode. Mega requires `AFD_SUBMIT_BATCH_SIZE=1`.
+before using this mode.
+
+With a static Mega pool, try `AFD_SUBMIT_BATCH_SIZE=8` on the FFN
+service. Replays share one stream and workspace. The Pull kernel retains
+the first device failure and skips further work on that session. The
+host checks this status after the stream wait and before reporting any
+completed transactions in the group. Larger groups delay status updates
+when only part of a group has arrived.
 
 ### Synchronous CAMP2P
 
@@ -368,22 +375,33 @@ number of shards, `AFD_FFN_NODES` to the number of FFN hosts and
 must reach source 0 at `AFD_CAM_ADDR`. The example defaults to loopback
 HTTP and local SDMA for P/D. Separate P/D hosts require reachable
 `AFD_SERVER_HOST`, MemFabric settings and a routable bootstrap host on a
-trusted network. This launcher does not configure the fabric or qualify
-multi-host traffic.
+trusted network. The CAM group carries expert traffic independently of
+the MemFabric KV transfer between P and D.
+
+For mixed serving with one A on the first host and all eight F ranks
+on the second, set `AFD_CAM_ADDR="${A_HOST}:29454"` on both hosts.
+Run `mixed` on A and `f-mixed` on F with `AFD_FFN_NODES=1`. Leave
+`AFD_MASTER_ADDR` unset or point it to the F host. Only F ranks join
+this torchrun group. Setting the master to the remote A host leaves
+the group waiting for a store that never starts.
 
 For example, split eight FFN ranks evenly across P and D hosts. On both
 hosts set `P_HOST` and `D_HOST` to the same two reachable addresses. Set
 `HCCL_IF_IP` and `GLOO_SOCKET_IFNAME` to the local address and interface.
-Use the same model and operator build on both. The commands below assume
-a working device RDMA fabric and MemFabric support for `device_rdma`.
-They describe the launch layout and have not been validated across hosts.
+Use the same model and operator build on both. This layout was tested with
+V4 Flash W8A8 on two A3 hosts in one HCCS SuperPod using MemFabric SDMA.
+Check the SuperPod and server indices with `npu-smi info -t spod-info -i 0 -c 0`.
+For a device RDMA fabric, select `device_rdma` on both hosts only after
+checking that the device NICs have addresses and live links. An IP on the
+host interface alone does not enable device RDMA.
 
 ```bash
 # Every role, with each host's copy of the checkpoint
 export AFD_FFN=8 AFD_FFN_NODES=2 AFD_MASTER_ADDR="$P_HOST"
 export AFD_CAM_ADDR="${P_HOST}:29454" AFD_SERVER_HOST="$HCCL_IF_IP"
+export SGLANG_HOST_IP="$HCCL_IF_IP" HCCL_SOCKET_IFNAME="$GLOO_SOCKET_IFNAME"
 export ASCEND_MF_STORE_URL="tcp://${P_HOST}:32626"
-export ASCEND_MF_TRANSFER_PROTOCOL=device_rdma
+export ASCEND_MF_TRANSFER_PROTOCOL=sdma
 # P host, two shells
 AFD_NODE_RANK=0 ASCEND_RT_VISIBLE_DEVICES=1,2,3,4 bash examples/runtime/npu/afd/launch.sh f-pd
 ASCEND_RT_VISIBLE_DEVICES=0 bash examples/runtime/npu/afd/launch.sh prefill
