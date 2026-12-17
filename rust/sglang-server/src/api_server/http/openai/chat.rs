@@ -2737,7 +2737,13 @@ mod tests {
                 "model": "model", "messages": [{"role":role,"content":"red"}],
                 "input_ids": ids, "n": 2, "stop": ["end"]
             });
-            let response = post_json(app, "/v1/chat/completions", body.clone()).await;
+            let response = post_json(app.clone(), "/v1/tokenize", body.clone()).await;
+            assert_eq!(response.status(), StatusCode::OK, "{body}");
+            assert_eq!(
+                body_json(response).await["tokens"],
+                serde_json::json!([2, 3])
+            );
+            let response = post_json(app.clone(), "/v1/chat/completions", body.clone()).await;
             assert_eq!(response.status(), StatusCode::OK, "{body}");
             assert_eq!(
                 body_json(response).await["choices"]
