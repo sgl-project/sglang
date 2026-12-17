@@ -717,16 +717,20 @@ def get_pickaxe_commits(
     if not first_sha or not last_sha or not identifiers:
         return {}
     # Ends at first_sha: a commit that landed after the first failure cannot have caused it.
-    spec = _range_specs(first_sha, first_sha, last_pass_sha)[0]
+    specs = _range_specs(first_sha, first_sha, last_pass_sha)
     hits: Dict[str, List[str]] = {}
     for ident in identifiers:
-        try:
-            result = _git(["log", "--oneline", f"-S{ident}", spec], timeout=120)
-        except subprocess.TimeoutExpired:
-            continue
-        lines = [l for l in result.stdout.strip().split("\n") if l]
-        if result.returncode == 0 and lines:
-            hits[ident] = lines[:5]
+        for spec in specs:
+            try:
+                result = _git(["log", "--oneline", f"-S{ident}", spec], timeout=120)
+            except subprocess.TimeoutExpired:
+                break
+            if result.returncode != 0:
+                continue
+            lines = [line for line in result.stdout.strip().split("\n") if line]
+            if lines:
+                hits[ident] = lines[:5]
+            break
     return hits
 
 
@@ -1674,15 +1678,17 @@ def run_bisection_analysis(
             time.sleep(1)
 
     # A job that failed before its tests ran (e.g. infra) says nothing about its
-    # earlier test failures: keep their records for the next run.
+    # earlier test failures: keep their records for the next run if on the same streak.
     # Likewise for failures past --max-failures, which were not analyzed this run.
-    untested_jobs = {t.job_name for t in targets if t.test_file == "<job-level>"}
+    untested_jobs = {t.job_name: t for t in all_targets if t.test_file == "<job-level>"}
     unanalyzed = {(t.job_name, t.test_label): t for t in all_targets[len(targets) :]}
     for key, record in previous_memory.items():
         job, _, rest = key.partition("|")
+        untested = untested_jobs.get(job)
         skipped = unanalyzed.get((job, rest.rpartition("|")[0]))
         if key not in memory and (
-            job in untested_jobs or (skipped and same_streak(record, skipped))
+            (untested and same_streak(record, untested))
+            or (skipped and same_streak(record, skipped))
         ):
             memory[key] = record
 
