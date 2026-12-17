@@ -112,7 +112,7 @@ pub fn compute_request_image_tokens(
                     .and_then(|p| p.metadata_for(u))
                     .map(|m| m.size())
                     .or_else(|| {
-                        parse_data_url_dimensions(u)
+                        parse_inline_image_dimensions(u)
                             .map(|(width, height)| ImageSize { width, height })
                     })
             });
@@ -127,16 +127,24 @@ pub fn compute_request_image_tokens(
     }
 }
 
-/// Decode a `data:...;base64,...` image URL and parse its post-EXIF `(width, height)`.
-pub fn parse_data_url_dimensions(url: &str) -> Option<(u32, u32)> {
-    let rest = url.strip_prefix("data:")?;
-    let (meta, payload) = rest.split_once(',')?;
-    if !meta
-        .split(';')
-        .any(|tok| tok.eq_ignore_ascii_case("base64"))
-    {
+/// Decode an inline image payload — either a `data:...;base64,...` URL or a
+/// bare Base64 string (matching Python's `media_io.get_image_bytes`) — and
+/// parse its post-EXIF `(width, height)`.
+pub fn parse_inline_image_dimensions(url: &str) -> Option<(u32, u32)> {
+    let payload = if let Some(rest) = url.strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(',')?;
+        if !meta
+            .split(';')
+            .any(|tok| tok.eq_ignore_ascii_case("base64"))
+        {
+            return None;
+        }
+        payload
+    } else if url.contains("://") || url.starts_with('/') {
         return None;
-    }
+    } else {
+        url
+    };
     let decoded = if payload.bytes().any(|b| b.is_ascii_whitespace()) {
         let clean: Vec<u8> = payload
             .bytes()
@@ -437,22 +445,33 @@ mod tests {
     #[test]
     fn estimates_request_images_from_data_url_and_unknown_http() {
         let b64 = base64::engine::general_purpose::STANDARD.encode(make_png(560, 280));
+        assert_eq!(parse_inline_image_dimensions(&b64), Some((560, 280)));
+        assert_eq!(
+            parse_inline_image_dimensions(&format!("data:image/png;base64,{b64}")),
+            Some((560, 280))
+        );
+        assert_eq!(
+            parse_inline_image_dimensions("https://example.com/a.png"),
+            None
+        );
+
         let req = json!({
             "model": "m",
             "messages": [{
                 "role": "user",
                 "content": [
                     {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{b64}")}},
+                    {"type": "image_url", "image_url": {"url": b64}},
                     {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
                     {"type": "text", "text": "describe"}
                 ]
             }]
         });
         let est = compute_request_image_tokens(&req, None, &VisionProfile::Generic);
-        assert_eq!(est.image_count, 2);
+        assert_eq!(est.image_count, 3);
         assert_eq!(
             est.tokens,
-            TokenCount::heuristic((200 + sglang_processor::UNKNOWN_IMAGE_TOKENS) as u64, 0)
+            TokenCount::heuristic((400 + sglang_processor::UNKNOWN_IMAGE_TOKENS) as u64, 0)
         );
     }
 

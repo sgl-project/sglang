@@ -415,17 +415,30 @@ impl TokenizerRegistry {
         routing: bool,
         mistral_common: bool,
     ) -> Option<Vec<u32>> {
+        self.encode_chat_for_worker_with_media(model_id, request, routing, mistral_common)
+            .map(|encoded| encoded.ids)
+    }
+
+    pub(crate) fn encode_chat_for_worker_with_media(
+        &self,
+        model_id: &str,
+        request: &serde_json::Value,
+        routing: bool,
+        mistral_common: bool,
+    ) -> Option<chat_formatter::EncodedChat> {
         crate::off_worker::run(|| {
             // Clone the Arc and drop the DashMap guard before the CPU-bound
             // render+encode (mirrors `get`), so no shard read-lock is held across it.
             let entry = Arc::clone(&*self.formatters.get(model_id)?);
             let tokenizer = self.get(model_id)?;
-            let ids =
-                entry
-                    .formatter
-                    .encode_for_worker(&tokenizer, request, routing, mistral_common);
-            match ids {
-                Ok(ids) if !ids.is_empty() => Some(ids),
+            let encoded = entry.formatter.encode_for_worker_with_media(
+                &tokenizer,
+                request,
+                routing,
+                mistral_common,
+            );
+            match encoded {
+                Ok(encoded) if !encoded.ids.is_empty() => Some(encoded),
                 Ok(_) => {
                     entry.log_fallback(model_id, "rendered prompt tokenized to zero tokens");
                     None

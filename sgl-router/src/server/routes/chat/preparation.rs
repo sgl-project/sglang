@@ -22,7 +22,7 @@ use crate::state::kv_events::CacheNamespace;
 use crate::token_count::TokenCount;
 use crate::tokenizer::chat_formatter::ChatTemplateKwargs;
 use crate::tokenizer::prompt::{
-    has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens,
+    has_caller_input_ids, request_tokens_for, request_tokens_for_worker, RequestTokens, TokenSource,
 };
 use crate::tokenizer::{ForwardingScope, TokenizerRegistry};
 use crate::workers::{MediaUrlPolicy, Worker};
@@ -654,9 +654,14 @@ impl Preprocessor {
         let tokens = prompts
             .filter(|_| !batch)
             .and_then(|prompts| prompts.into_iter().next())
-            .map(|ids| RequestTokens {
-                ids,
-                rendered_from_chat: false,
+            .map(|ids| {
+                let prompt_token_count = ids.len();
+                RequestTokens {
+                    ids,
+                    prompt_token_count,
+                    rendered_from_chat: false,
+                    source: TokenSource::ExtractedTextFallback,
+                }
             });
         Ok(PreparedRequest {
             tokens,
@@ -714,9 +719,14 @@ impl Preprocessor {
         };
         let estimate = || estimate_prefill_tokens(view.text.map_or(0, str::len));
         let input = tokens.as_ref().map_or_else(estimate, Vec::len).max(1);
-        let tokens = tokens.map(|ids| RequestTokens {
-            ids,
-            rendered_from_chat: false,
+        let tokens = tokens.map(|ids| {
+            let prompt_token_count = ids.len();
+            RequestTokens {
+                ids,
+                prompt_token_count,
+                rendered_from_chat: false,
+                source: TokenSource::ExtractedTextFallback,
+            }
         });
         let caller_set_rid = view.rid.is_some();
         let fields = RoutingFields::typed(view);
@@ -839,10 +849,12 @@ impl PreparedRequest {
         self.sequence_tokens
     }
 
-    /// Token span actually hashed by prefix lookup (`tokens.ids.len()`),
+    /// Token span actually hashed by prefix lookup (`prompt_token_count`),
     /// independent of whether `sequence_tokens` is exact or multiplied by `n`.
     pub(super) fn prefix_query_tokens(&self) -> Option<u64> {
-        self.tokens.as_ref().map(|tokens| tokens.ids.len() as u64)
+        self.tokens
+            .as_ref()
+            .map(|tokens| tokens.prompt_token_count as u64)
     }
 
     /// Update routing/bucket token counts from a visual-token estimate.
@@ -859,13 +871,24 @@ impl PreparedRequest {
                 .saturating_sub(self.sequence_tokens.estimated)
         });
         let text_count = match &self.tokens {
-            // Rendered chat prompt includes one image placeholder token per image.
-            Some(tokens) if tokens.rendered_from_chat => {
-                TokenCount::exact(self.base_input_tokens.saturating_sub(est.image_count) as u64)
-            }
-            // Text-only fallback tokenization (or caller `input_ids`) does not
-            // contain router-rendered image placeholders; do not subtract them.
-            Some(_) => TokenCount::exact(self.base_input_tokens as u64),
+            // Caller supplied `input_ids` directly: the engine skips chat
+            // rendering and does not extract images from `messages`.
+            Some(tokens) if tokens.source == TokenSource::CallerInputIds => return,
+            // Full chat template rendered with `image_placeholders` media
+            // placeholder tokens: subtract the exact placeholder count so
+            // `text_count + est.tokens` matches Python Engine token-for-token.
+            Some(tokens) => match tokens.source {
+                TokenSource::RenderedChat { image_placeholders } => TokenCount::exact(
+                    self.base_input_tokens.saturating_sub(image_placeholders) as u64,
+                ),
+                // Raw text fallback lacks chat template framing tokens: keep
+                // as a verified lower bound, never an exact upper bound.
+                TokenSource::ExtractedTextFallback => TokenCount::heuristic(
+                    self.base_input_tokens as u64,
+                    self.base_input_tokens as u64,
+                ),
+                TokenSource::CallerInputIds => unreachable!(),
+            },
             // Untokenized request: strip raw JSON `image_url` string bytes
             // (including any JSON escapes like `\/` or `\u002b`) before
             // estimating text tokens from `body.len()`. Raw JSON byte length is
@@ -1454,7 +1477,7 @@ fn sample_count(fields: &RoutingFields, sampling_defaults: &[(SamplingField, Num
 /// Keep load accounting available even when tokenization is unavailable.
 fn input_token_count(tokens: Option<&RequestTokens>, body: &Bytes) -> usize {
     tokens
-        .map(|tokens| tokens.ids.len().max(1))
+        .map(|tokens| tokens.prompt_token_count.max(1))
         .unwrap_or_else(|| estimate_prefill_tokens(body.len()))
 }
 
@@ -2791,7 +2814,15 @@ mod tests {
         ] {
             let tokens = rendered.map(|rendered_from_chat| RequestTokens {
                 ids: vec![1, 2, 3],
+                prompt_token_count: 3,
                 rendered_from_chat,
+                source: if rendered_from_chat {
+                    TokenSource::RenderedChat {
+                        image_placeholders: 0,
+                    }
+                } else {
+                    TokenSource::ExtractedTextFallback
+                },
             });
             assert_eq!(
                 input_ids_forwarding(scope, value, tokens.as_ref()),
@@ -3497,7 +3528,11 @@ mod tests {
         req.expected_peak_sequence_tokens = Some(TokenCount::exact(120));
         req.tokens = Some(RequestTokens {
             ids: vec![1; 20],
-            rendered_from_chat: true,
+            prompt_token_count: 20,
+            rendered_from_chat: false,
+            source: TokenSource::RenderedChat {
+                image_placeholders: 2,
+            },
         });
 
         // Initial estimate before prefetch (2 images, unknown dimensions -> 2 * 1024).
@@ -3534,23 +3569,42 @@ mod tests {
 
     #[test]
     fn image_token_estimate_distinguishes_text_only_and_untokenized_base64() {
-        // Case 1: text-only fallback tokenization (`rendered_from_chat == false`)
-        // must not subtract `image_count` from real text tokens.
+        // Case 1: text-only fallback tokenization (`ExtractedTextFallback`)
+        // must not subtract `image_count` and must NOT claim `Exact`.
         let mut text_only =
             PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[5]);
         text_only.tokens = Some(RequestTokens {
             ids: vec![1; 5],
+            prompt_token_count: 5,
             rendered_from_chat: false,
+            source: TokenSource::ExtractedTextFallback,
         });
         text_only.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 3,
-            tokens: TokenCount::heuristic(48, 0),
+            tokens: TokenCount::exact(48),
         });
         assert_eq!(text_only.input_token_count, 5 + 48);
         assert_eq!(
             text_only.sequence_token_bounds(),
-            TokenCount::heuristic(53, 5)
+            TokenCount::heuristic(53, 53)
         );
+
+        // Case 1b: caller-supplied `input_ids` skips visual token addition
+        // (engine skips template & image extraction when `input_ids` is present).
+        let mut caller =
+            PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[3]);
+        caller.tokens = Some(RequestTokens {
+            ids: vec![1, 2, 3],
+            prompt_token_count: 3,
+            rendered_from_chat: false,
+            source: TokenSource::CallerInputIds,
+        });
+        caller.apply_image_token_estimate(RequestImageTokenEstimate {
+            image_count: 1,
+            tokens: TokenCount::exact(202),
+        });
+        assert_eq!(caller.input_token_count, 3);
+        assert_eq!(caller.sequence_token_bounds(), TokenCount::exact(3));
 
         // Case 2: untokenized (`tokens == None`) strips raw JSON `image_url`
         // bytes (including JSON escapes like `\/` and `\u002b`) AND never
