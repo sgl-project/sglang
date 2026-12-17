@@ -582,10 +582,22 @@ _PRIMS_TS_SHARD_Q_MIN_ROWS = 2048
 # makes the [BLOCK_H, 512] fp32 accumulator spill or miss SM120's smem budget.
 _TRITON_SPARSE_MLA_MAX_HEADS = 32
 
-# Below this many query rows x heads, TileLang beats aiter's sparse prefill on
-# MI355X: the CSR conversion and the OPUS kernel cost a near-fixed 0.15-0.3 ms
-# there, while TileLang's time grows with rows x heads.
-_AITER_SPARSE_PREFILL_MIN_ROW_HEADS = 4096
+
+def _aiter_sparse_prefill(
+    q_nope: torch.Tensor,
+    kv_cache: torch.Tensor,
+    page_table_1: torch.Tensor,
+    kv_lora_rank: int,
+    sm_scale: float,
+) -> torch.Tensor:
+    """Every query row attends the pool slots in its row of page_table_1;
+    -1 entries, wherever they sit, are skipped."""
+    num_tokens = q_nope.shape[0]
+    width = page_table_1.shape[1]
+    kv = kv_cache.view(-1, kv_lora_rank)
+    lens = torch.full((num_tokens,), width, dtype=torch.int32, device=kv.device)
+    csr = combined_to_csr(page_table_1, lens, 0, kv.shape[0])
+    return opus_sparse_prefill(q_nope, kv, csr, None, sm_scale)
 
 
 def _validate_triton_sparse_mla_backend(
@@ -3409,8 +3421,8 @@ class DeepseekSparseAttnBackend(
             )
         elif dsa_impl == "aiter":
             if self.aiter_sparse_prefill and phase == "prefill" and not layer.logit_cap:
-                return self._forward_aiter_sparse_prefill(
-                    q_nope, kv_cache, page_table_1, layer
+                return _aiter_sparse_prefill(
+                    q_nope, kv_cache, page_table_1, self.kv_lora_rank, layer.scaling
                 )
             if q_rope is not None:
                 q_all = torch.cat([q_nope, q_rope], dim=-1)
@@ -4918,32 +4930,6 @@ class DeepseekSparseAttnBackend(
             o = o_kernel[:, :: self.head_repeat_factor, :]
 
         return o
-
-    def _forward_aiter_sparse_prefill(
-        self,
-        q_nope: torch.Tensor,
-        kv_cache: torch.Tensor,
-        page_table_1: torch.Tensor,
-        layer: RadixAttention,
-    ) -> torch.Tensor:
-        """Every query row attends the pool slots in its row of page_table_1;
-        -1 entries, wherever they sit, are skipped. Calls with few rows run
-        TileLang, which is faster there."""
-        num_tokens, num_heads, _ = q_nope.shape
-        if num_tokens * num_heads < _AITER_SPARSE_PREFILL_MIN_ROW_HEADS:
-            # TileLang reads q token-major; q_nope can be head-major.
-            return self._forward_tilelang(
-                q_all=q_nope.contiguous(),
-                kv_cache=kv_cache,
-                v_head_dim=layer.v_head_dim,
-                page_table_1=page_table_1,
-                sm_scale=layer.scaling,
-            )
-        width = page_table_1.shape[1]
-        kv = kv_cache.view(-1, self.kv_lora_rank)
-        lens = torch.full((num_tokens,), width, dtype=torch.int32, device=kv.device)
-        csr = combined_to_csr(page_table_1, lens, 0, kv.shape[0])
-        return opus_sparse_prefill(q_nope, kv, csr, None, layer.scaling)
 
     def _forward_aiter_extend(
         self,
