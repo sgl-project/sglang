@@ -521,7 +521,6 @@ def _make_weight_writeback(weights, buffers, rows) -> WeightWriteback:
     if (
         len(ranges) >= 8
         and weights[0].device.type == "npu"
-        and buffers[0].size(0) < weights[0].size(0)
         and all(source == i for i, (source, _) in enumerate(rows))
     ):
         import torch_npu

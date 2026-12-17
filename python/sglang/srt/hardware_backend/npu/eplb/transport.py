@@ -98,6 +98,14 @@ def _make_comm_rank_lookup(old_layout, new_layout, local_experts):
     return transfers
 
 
+def _use_layer_batches(world_size: int, ranks_per_node: int) -> bool:
+    if world_size != 8 or ranks_per_node != world_size:
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+    return is_ascend_950() and not envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.is_set()
+
+
 def _hccl_batch_size(
     world_size: int, ranks_per_node: int, physical_experts: int
 ) -> int:
@@ -109,11 +117,8 @@ def _hccl_batch_size(
         return size
 
     # On Ascend 950 EP8, avoid serial HCCL submissions when the layer fits.
-    if world_size == ranks_per_node == 8:
-        from sglang.srt.hardware_backend.npu.utils import is_ascend_950
-
-        if is_ascend_950():
-            return physical_experts
+    if _use_layer_batches(world_size, ranks_per_node):
+        return physical_experts
     return chunk.get()
 
 

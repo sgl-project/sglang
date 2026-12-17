@@ -27,6 +27,9 @@ from sglang.srt.hardware_backend.npu.eplb.transport import (
 
 logger = logging.getLogger(__name__)
 
+# HcclCommConfig uses its own numbering, distinct from HcclOpExpansionMode.
+_HCCL_COMM_CCU_MS = 5
+
 
 def _migration_buffer_mib(nnodes: int) -> int:
     size = int(os.environ.get("HCCL_BUFFSIZE") or 64)
@@ -171,7 +174,6 @@ def create_npu_async_eplb(
         )
         p2p_buffer_mib = _migration_buffer_mib(parallel.nnodes)
         p2p_options = torch_npu._C._distributed_c10d.ProcessGroupHCCL.Options()
-        p2p_options.hccl_config = {"hccl_buffer_size": p2p_buffer_mib}
         blocking_wait = _hccl_blocking_wait()
         use_prefill_admission = (
             serving_mode == "null"
@@ -195,6 +197,12 @@ def create_npu_async_eplb(
             and serving_mode in ("decode", "null"),
             use_prefill_admission=use_prefill_admission,
         )
+        hccl_config = {"hccl_buffer_size": p2p_buffer_mib}
+        if runtime.use_all_to_all:
+            # Keep migration off the vector cores used by concurrent
+            # foreground collectives. Only override the dedicated group.
+            hccl_config["hccl_op_expansion_mode"] = _HCCL_COMM_CCU_MS
+        p2p_options.hccl_config = hccl_config
         initial_layout = metadata.physical_to_logical_map_cpu.contiguous()
         # Vote on local allocations before any rank posts a device collective.
         # Per-forward metrics can overlap migration and must stay on TP.
@@ -211,6 +219,7 @@ def create_npu_async_eplb(
             "serving_mode": serving_mode,
             "prefill_admission": runtime.use_prefill_admission,
             "p2p_batch_size": runtime.p2p_batch_size,
+            "use_all_to_all": runtime.use_all_to_all,
             "staging_rows": runtime.staging_rows,
             "HCCL_BUFFSIZE": p2p_buffer_mib,
             "warm_tp": warm_tp,
@@ -252,12 +261,14 @@ def create_npu_async_eplb(
     weight_bytes, routing_bytes, packed_fields = runtime.staging_memory()
     logger.info(
         "Async NPU EPLB ready: weight_staging_bytes=%d routing_staging_bytes=%d "
-        "hccl_buffer_mib=%d hccl_blocking_wait=%s layers_per_chunk=1 packed_fields=%d staging_rows=%d",
+        "hccl_buffer_mib=%d hccl_blocking_wait=%s layers_per_chunk=1 packed_fields=%d "
+        "staging_rows=%d use_all_to_all=%s",
         weight_bytes,
         routing_bytes,
         p2p_buffer_mib,
         blocking_wait,
         packed_fields,
         runtime.staging_rows,
+        runtime.use_all_to_all,
     )
     return AsyncEplbCoordinator(control, runtime)

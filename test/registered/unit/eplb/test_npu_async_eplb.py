@@ -429,6 +429,66 @@ class TestBoundedEplbStaging(unittest.TestCase):
 
 
 class TestAsyncEplbTransport(unittest.TestCase):
+    def test_exchange_reuses_only_unfilled_rows(self):
+        from sglang.srt.hardware_backend.npu.eplb.exchange import _plan_exchange
+
+        # Replay the wire order independently of the planner. Include idle
+        # peers, replicated sources and destinations, and a full rotation.
+        rng = torch.Generator().manual_seed(42)
+        world, local = 8, 12
+        old = [i % 80 for i in range(world * local)]
+        for capacity in (2, 5, local):
+            for trial in range(16):
+                new = old.copy()
+                if trial == 0 and capacity == local:
+                    new = old[local:] + old[:local]
+                else:
+                    slots = [
+                        r * local + j
+                        for r in range(world - trial % 4)
+                        for j in torch.randperm(local, generator=rng)[
+                            :capacity
+                        ].tolist()
+                    ]
+                    for slot, i in zip(
+                        slots,
+                        torch.randperm(len(slots), generator=rng).tolist(),
+                        strict=True,
+                    ):
+                        new[slot] = old[slots[i]]
+                    if new.count(new[slots[-1]]) > 1:
+                        new[slots[-1]] = new[slots[0]]
+                peers = transport._make_comm_rank_lookup(old, new, local)
+                rank_rows = [slice(r * local, (r + 1) * local) for r in range(world)]
+                plans = [
+                    _plan_exchange(old[s], new[s], peers, r, world, capacity)
+                    for r, s in enumerate(rank_rows)
+                ]
+                staged = [[] for _ in plans]
+                for steps in zip(*(plan[0] for plan in plans), strict=True):
+                    for src, step in enumerate(steps):
+                        send = plans[src][1][step.send_rows]
+                        if len(send) > 1:
+                            self.assertLessEqual(
+                                step.recv_rows.stop + len(send), capacity
+                            )
+                        self.assertEqual(sum(step.send_splits), len(send))
+                        offset = 0
+                        for dst, count in enumerate(step.send_splits):
+                            self.assertEqual(count, steps[dst].recv_splits[src])
+                            staged[dst].extend(
+                                old[src * local + i]
+                                for i in send[offset : offset + count]
+                            )
+                            offset += count
+                for r, (_, indices, start, rows) in enumerate(plans):
+                    live = old[rank_rows[r]]
+                    staged[r].extend(live[i] for i in indices[start:])
+                    self.assertLessEqual(len(staged[r]), capacity)
+                    for src, dst in rows:
+                        live[dst] = staged[r][src]
+                    self.assertEqual(live, new[rank_rows[r]])
+
     def test_only_index_experts_gaining_remote_owners(self):
         # Expert 0 leaves rank 0, stays on rank 2, and gains ranks 1 and 3.
         # Duplicate slots on rank 1 must share a single receive.
@@ -454,6 +514,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
             self.assertEqual(transport._hccl_batch_size(8, 8, 912), 912)
             self.assertEqual(transport._hccl_batch_size(4, 4, 200), 32)
             with chunk.override(32):
+                self.assertFalse(transport._use_layer_batches(8, 8))
                 self.assertEqual(transport._hccl_batch_size(8, 8, 400), 32)
             with chunk.override(0), self.assertRaisesRegex(ValueError, "positive"):
                 transport._hccl_batch_size(8, 8, 400)
@@ -509,6 +570,9 @@ class TestAsyncEplbTransport(unittest.TestCase):
         send = torch.empty(64, dtype=torch.uint8)
         for probe in (None, torch.zeros(1, dtype=torch.int32)):
             worker = object.__new__(runtime.NpuEplbRuntime)
+            worker.use_all_to_all = probe is not None
+            worker.world_size = 8
+            recv = torch.empty(7, 64, dtype=torch.uint8)
             worker.spec = SimpleNamespace(source_groups=8)
             with (
                 self.subTest(warm_tp=probe is not None),
@@ -518,10 +582,21 @@ class TestAsyncEplbTransport(unittest.TestCase):
                 patch.object(runtime, "get_eplb_group", return_value=tp),
                 patch.object(runtime.dist, "all_reduce") as reduce,
                 patch.object(runtime.dist, "reduce") as to_root,
+                patch.object(runtime.dist, "all_to_all_single") as exchange,
                 patch.object(runtime, "_warm_migration_group") as warm,
             ):
-                worker.open_transport(None, None, None, probe, (send, 2))
-                warm.assert_called_once_with(migration, send, 2)
+                worker.open_transport(None, None, None, probe, (send, recv))
+                warm.assert_called_once_with(migration, send, recv)
+                if worker.use_all_to_all:
+                    exchange.assert_called_once()
+                    out, src, rx, tx = exchange.call_args.args
+                    self.assertEqual(out.data_ptr(), recv.data_ptr())
+                    self.assertIs(src, send)
+                    self.assertEqual(rx, [8] * 8)
+                    self.assertEqual(rx, tx)
+                    self.assertIs(exchange.call_args.kwargs["group"], migration)
+                else:
+                    exchange.assert_not_called()
                 to_root.assert_called_once()
                 payload = to_root.call_args.args[0]
                 self.assertEqual(payload.dtype, torch.int64)
@@ -537,7 +612,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
                     self.assertIs(worker.snapshot_group, tp)
                 worker.spec.source_groups = 0
                 to_root.reset_mock()
-                worker.open_transport(None, None, None, probe, (send, 2))
+                worker.open_transport(None, None, None, probe, (send, recv))
                 to_root.assert_not_called()
 
 
@@ -1019,6 +1094,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
             weight_format_digest=b"test",
             use_prefill_admission=False,
             p2p_batch_size=1,
+            use_all_to_all=False,
             narrowed_replica_layers=set(),
             staging=(torch.zeros(2),),
             device="cpu",
@@ -1050,7 +1126,7 @@ class TestAsyncEplbStartup(unittest.TestCase):
                 local_settings, _ = local
                 peer_settings = {
                     **local_settings,
-                    "placement.collect_active_sources": True,
+                    mismatch: True,
                 }
                 peers[:] = [local, (peer_settings, [])]
 
@@ -1083,8 +1159,13 @@ class TestAsyncEplbStartup(unittest.TestCase):
             ),
         ):
             model = SimpleNamespace(routed_experts_weights_of_layer={})
-            for failed_rank in (0, 1, None):
-                with self.subTest(failed_rank=failed_rank):
+            for failed_rank, mismatch in (
+                (0, None),
+                (1, None),
+                (None, "placement.collect_active_sources"),
+                (None, "use_all_to_all"),
+            ):
+                with self.subTest(failed_rank=failed_rank, mismatch=mismatch):
                     allocate.reset_mock()
                     allocate.side_effect = (
                         RuntimeError(failure) if failed_rank == 0 else None
@@ -1095,9 +1176,9 @@ class TestAsyncEplbStartup(unittest.TestCase):
                     expected = (
                         (
                             ValueError,
-                            r"rank 1 differs from rank 0 in placement\.collect_active_sources",
+                            f"rank 1 differs from rank 0 in {mismatch}",
                         )
-                        if failed_rank is None
+                        if mismatch is not None
                         else (RuntimeError, f"rank {failed_rank}:.*{failure}")
                     )
                     with self.assertRaisesRegex(*expected):

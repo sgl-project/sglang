@@ -19,6 +19,7 @@ from sglang.srt.eplb.expert_location import (
 from sglang.srt.eplb.expert_location_updater import update_expert_weights_single_layer
 from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
 from sglang.srt.hardware_backend.npu.eplb.coordinator import WeightWriteback
+from sglang.srt.hardware_backend.npu.eplb.exchange import stage_all_to_all
 from sglang.srt.hardware_backend.npu.eplb.placement import (
     PlanningSpec,
     RecordedWindow,
@@ -36,6 +37,7 @@ from sglang.srt.hardware_backend.npu.eplb.transport import (
     _hccl_batch_size,
     _make_comm_rank_lookup,
     _submit_hccl_batches,
+    _use_layer_batches,
     _warm_migration_group,
 )
 from sglang.srt.hardware_backend.npu.eplb.weights import (
@@ -182,6 +184,14 @@ class NpuEplbRuntime:
             )
             if pack_small_fields
             else None
+        )
+        # Ordered decode waits for submission. Keep it on the P2P path, as
+        # well as packed fields whose staging views are not dense rows.
+        self.use_all_to_all = (
+            not order_submissions
+            and not self.log_metrics
+            and self._packed_fields is None
+            and _use_layer_batches(world_size, ranks_per_node)
         )
         # Reserve one layer before KV sizing. The owner event fences its reuse
         # after writes from the preceding layer have been enqueued.
@@ -389,6 +399,23 @@ class NpuEplbRuntime:
             old_layout, new_layout, self.spec.local_experts
         )
         weights, staging = self.weights[layer], self._weight_staging
+        # Decide globally, including ranks with no sends or receives. For
+        # isolated moves avoid involving all peers in a collective per field.
+        if self.use_all_to_all and len(comm_ranks) >= self.world_size:
+            first = self.rank * self.spec.local_experts
+            slots = slice(first, first + self.spec.local_experts)
+            rows = stage_all_to_all(
+                weights,
+                staging,
+                old_layout[slots],
+                new_layout[slots],
+                comm_ranks,
+                self.rank,
+                self.world_size,
+                self.p2p_group,
+            )
+            return _make_weight_writeback(weights, staging, rows)
+
         send_fields, receive_buffers = weights, staging
         packed = self._packed_fields
         packed_for_local_copy = False
@@ -509,6 +536,12 @@ class NpuEplbRuntime:
                     warmup_buffers[0].view(torch.int64),
                     dst=0,
                     group=self.snapshot_group,
+                )
+            if self.use_all_to_all:
+                send, recv = warmup_buffers
+                splits = [send.numel() // self.world_size] * self.world_size
+                dist.all_to_all_single(
+                    recv[0], send, splits, splits, group=self.p2p_group
                 )
             _warm_migration_group(self.p2p_group, *warmup_buffers)
 
