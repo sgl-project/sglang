@@ -13,15 +13,22 @@ export const LLaDA21Deployment = () => {
         { id: 'mi300x', label: 'MI300X', default: false },
         { id: 'mi325x', label: 'MI325X', default: false },
         { id: 'mi355x', label: 'MI355X', default: false },
-        { id: 'xeon', label: 'XEON', default: false }
+        { id: 'xeon', label: 'XEON', default: false },
+        { id: 'arc_b', label: 'BMG', default: false }
       ]
     },
     modelsize: {
       name: 'modelsize',
       title: 'Model Size',
-      items: [
+      getDynamicItems: (values) => [
         { id: 'mini', label: 'Mini (16B)', subtitle: 'MoE', default: true },
-        { id: 'flash', label: 'Flash (100B)', subtitle: 'MoE', default: false }
+        {
+          id: 'flash',
+          label: 'Flash (100B)',
+          subtitle: 'MoE',
+          default: false,
+          disabled: values.hardware === 'arc_b'
+        }
       ]
     }
   };
@@ -35,6 +42,8 @@ export const LLaDA21Deployment = () => {
     let tpSize;
     if (hardware === 'xeon') {
       tpSize = 6;
+    } else if (hardware === 'arc_b') {
+      tpSize = 2;
     } else if (modelsize === 'mini') {
       tpSize = 1;
     } else {
@@ -50,6 +59,9 @@ export const LLaDA21Deployment = () => {
     if (hardware === 'xeon') {
       args.push(`--device cpu`);
       args.push(`--disable-overlap-schedule`);
+    } else if (hardware === 'arc_b') {
+      args.push(`--device xpu`);
+      args.push(`--attention-backend intel_xpu`);
     }
     args.push(`--dllm-algorithm JointThreshold`);
     args.push(`--tp ${tpSize}`);
@@ -124,7 +136,13 @@ export const LLaDA21Deployment = () => {
   }, []);
 
   const handleRadioChange = (optionName, value) => {
-    setValues((prev) => ({ ...prev, [optionName]: value }));
+    setValues((prev) => {
+      const next = { ...prev, [optionName]: value };
+      if (optionName === 'hardware' && value === 'arc_b') {
+        next.modelsize = 'mini';
+      }
+      return next;
+    });
   };
 
   const handleCheckboxChange = (optionName, itemId, isChecked) => {
