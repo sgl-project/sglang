@@ -112,7 +112,8 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
         host = f"window_{window}"
         self.assertEqual(placement.hosts(), ("full", host) if full_layer else (host,))
         self.assertEqual(
-            host in placement.new_bands, window != target_window, placement.new_bands
+            placement.parts[host].lifetime.window != target_window,
+            window != target_window,
         )
         # The target: a full layer and, when it has one, a window layer.
         decls = kv_layer_decls(
@@ -880,7 +881,7 @@ class TestFusedDraftWindowMetadata(CustomTestCase):
                 head_dim=8,
                 store_dtype=torch.bfloat16,
                 grow_direction=direction,
-                draft_region=placement.region(name),
+                draft_part=placement.parts.get(name),
             )
             for name, direction in (("full", "up"), ("swa", "down"))
         ]

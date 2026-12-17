@@ -456,7 +456,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     # ABORT handler defers the ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
     enable_unified_memory: bool = False
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = nixl_v1.BODIES
 
     def __init__(
@@ -1076,7 +1076,6 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
         peer_name="" = src side; agent name = dst side. num_slots overrides the local
         slot count — pass decode's count for the dst dlist (may differ from prefill).
-        Uses prefill's kv_item_lens as stride; requires equal per-slot byte size (equal-TP or MLA).
         Source dlists use prefill geometry; destination dlists must use decode
         stride geometry but source transfer lengths, because HiSparse can transfer
         directly into a host pool whose slot stride differs from prefill.
@@ -1372,8 +1371,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
 
     def _prepare_payload_xfer(self, peer_info: KVArgsRegisterInfo):
-        if peer_info.unified_layout_error:
-            raise ValueError(peer_info.unified_layout_error)
+        if peer_info.layout_error:
+            raise ValueError(peer_info.layout_error)
         # If prefill does not run speculative decoding (the usual case),
         # decode with speculative decoding will have more kv items.
         # Prefill having more kv items is impossible.
@@ -1600,8 +1599,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     self.validate_aux_buffers(
                         dst_info.dst_aux_ptrs, dst_info.dst_aux_item_lens
                     )
-                    if dst_info.unified_layout_error:
-                        raise ValueError(dst_info.unified_layout_error)
+                    if dst_info.layout_error:
+                        raise ValueError(dst_info.layout_error)
                     decode_tp_size = dst_info.decode_tp_size
                     if self.kv_shard_state_peer_only:
                         # Every prefill rank checks, not only the state peer:
@@ -2015,43 +2014,89 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
 
     def _add_remote_peer(self, decode_kv_args: KVArgsRegisterInfo):
         agent_name = decode_kv_args.agent_name
-        if agent_name in self.decode_kv_args_table:
+        # Once prepared, buffers may still be in use even if a later
+        # REGISTER was malformed.
+        if agent_name in self._peers:
             logger.info(f"Peer {agent_name} was already registered, ignoring.")
             return
         decode_kv_args.requires_dcp_relayout = self.requires_dcp_relayout(
             decode_kv_args.dst_dcp_size, decode_kv_args.dst_dcp_rank
         )
-        if decode_kv_args.requires_dcp_relayout:
-            self._init_dcp_pack_buffers_once(decode_kv_args.dst_dcp_size)
-        decode_kv_args.unified_layout_error = None
+        decode_kv_args.layout_error = None
         try:
             self._validate_unified_peer(decode_kv_args)
-        except ValueError as exc:
-            decode_kv_args.unified_layout_error = str(exc)
-        # Publish the validation result with the peer, including rejected peers
-        # whose requests must fail before any KV, state, or aux writes.
-        self.decode_kv_args_table[agent_name] = decode_kv_args
-        if decode_kv_args.unified_layout_error:
+            src_format = self.kv_args.dsa_kv_format
+            dst_format = decode_kv_args.dst_dsa_kv_format
+            if src_format and dst_format and src_format != dst_format:
+                raise ValueError(
+                    f"NIXL DSA KV format mismatch: prefill={src_format}, decode={dst_format}"
+                )
+            if not decode_kv_args.requires_dcp_relayout and (
+                self.is_mla_backend
+                or self.is_hybrid_mla_backend
+                or self.attn_tp_size == decode_kv_args.decode_tp_size
+            ):
+                src = self.kv_args.kv_item_lens
+                indices = self._build_transfer_dst_indices(
+                    peer_info=decode_kv_args,
+                    n_src=len(src),
+                    n_dst=len(decode_kv_args.dst_kv_item_lens),
+                )
+                dst = [decode_kv_args.dst_kv_item_lens[i] for i in indices]
+                # Native host dlists use the source byte count and destination
+                # stride separately. With an unmarked DSA peer we cannot tell
+                # a wider encoded row from page padding; keep exact strides.
+                if any(
+                    size > stride
+                    or (
+                        size < stride
+                        and (
+                            decode_kv_args.dst_kv_mem_kinds[j] != "DRAM"
+                            or src_format != dst_format
+                        )
+                    )
+                    for size, stride, j in zip(src, dst, indices, strict=True)
+                ):
+                    raise ValueError(
+                        f"NIXL KV layout mismatch: prefill item strides {src}, "
+                        f"decode item strides {dst}. Configure compatible DSA "
+                        "backends and KV layouts on both peers."
+                    )
+        except (ValueError, RuntimeError, NotImplementedError) as exc:
+            decode_kv_args.layout_error = str(exc)
+        # Retain rejected metadata only to report the error to later requests;
+        # it must never produce KV, state, or aux writes.
+        if decode_kv_args.layout_error:
+            self.decode_kv_args_table[agent_name] = decode_kv_args
             logger.error(
                 "Rejected NIXL peer %s: %s",
                 agent_name,
-                decode_kv_args.unified_layout_error,
+                decode_kv_args.layout_error,
             )
             return
+        if decode_kv_args.requires_dcp_relayout:
+            self._init_dcp_pack_buffers_once(decode_kv_args.dst_dcp_size)
         self._peers[agent_name] = self._import_peer(decode_kv_args)
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            self.check_peer_aux_buffer_count(
-                agent_name, len(decode_kv_args.dst_aux_ptrs)
-            )
-            self._prepare_payload_xfer(decode_kv_args)
-            self._prepare_state_xfer(decode_kv_args)
+            try:
+                self.check_peer_aux_buffer_count(
+                    agent_name, len(decode_kv_args.dst_aux_ptrs)
+                )
+                self._prepare_payload_xfer(decode_kv_args)
+                self._prepare_state_xfer(decode_kv_args)
+            except Exception:
+                # No transfer can use this new peer yet. Allow REGISTER to retry.
+                peer = self._peers.pop(agent_name)
+                self.transport.discard_registration(peer.remote)
+                raise
+        self.decode_kv_args_table[agent_name] = decode_kv_args
 
     def _reload_invalidated_peers(self, room_transfer_infos: Dict[str, Any]) -> None:
         # NIXL drops a peer's metadata after a remote-disconnect error and never
         # restores it; reload it from the registration we already hold.
         for agent_name in list(room_transfer_infos):
             peer = self._peers.get(agent_name)
-            # A rejected unified-memory peer is never imported.
+            # A peer with an incompatible layout is never imported.
             if peer is None:
                 continue
             remote = peer.remote
@@ -2223,10 +2268,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_kv_indices: npt.NDArray[np.int32],
     ) -> List[Handle]:
         remote = self._peers[peer_name].remote
+        info = self.decode_kv_args_table[peer_name]
         if self.transport.is_prepared(
             remote=None, layout=_KV_LAYOUT
         ) and self.transport.is_prepared(remote=remote, layout=_KV_LAYOUT):
-            info = self.decode_kv_args_table[peer_name]
             num_slots_dst = (
                 info.dst_num_slots
                 if info.dst_num_slots is not None
@@ -2249,6 +2294,42 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 ),
                 create_msg="KVSender failed to create prepped transfer",
                 post_msg="KVSender failed to post prepped transfer",
+            )
+        if (
+            info.dst_homogeneous_mem_kind == "DRAM"
+            and self.kv_args.kv_item_lens != info.dst_kv_item_lens
+        ):
+            # The flat fallback coalesces adjacent pages. Padding breaks
+            # contiguity on the destination, so address each page separately.
+            indices = self._build_transfer_dst_indices(
+                peer_info=info,
+                n_src=len(self._local_keys.kv),
+                n_dst=len(info.dst_kv_ptrs),
+            )
+            src_pages = np.asarray(prefill_kv_indices, dtype=np.uint64)
+            dst_pages = np.asarray(dst_kv_indices, dtype=np.uint64)
+            copies = []
+            for src_index, dst_index in enumerate(indices):
+                length = self.kv_args.kv_item_lens[src_index]
+                stride = info.dst_kv_item_lens[dst_index]
+                ranges = np.column_stack(
+                    (
+                        src_pages * length,
+                        dst_pages * stride,
+                        np.full_like(src_pages, length),
+                    )
+                )
+                copies.append(
+                    Copy(
+                        src=self._local_keys.kv[src_index],
+                        dst=self._peers[peer_name].keys.kv[dst_index],
+                        ranges=ranges,
+                    )
+                )
+            return _require_posted(
+                self._transfer_copies(peer_name, copies),
+                create_msg="KVSender failed to create transfer",
+                post_msg="KVSender failed to post transfer",
             )
         return self._send_kvcache_generic(
             peer_name=peer_name,
@@ -3540,8 +3621,8 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
             self._prefetch_staging_reqs(room, upto_tokens=upto_tokens)
 
-        # Shard by destination (mirror mooncake): same dst endpoint(s) -> same
-        # worker, keeping a room's chunks on one private staging buffer.
+        # Shard by destination: same dst endpoint(s) -> same worker, keeping
+        # a room's chunks on one private staging buffer.
         session_port_sum = sum(
             info.dst_port for info in self.transfer_infos[room].values()
         )
@@ -3598,8 +3679,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         """A message to this prefill rank, as the handlers take it; None or
         ValueError when it is to be dropped. Notes the version the sending
         decode rank speaks, which replies to it use."""
-        if not has_wire_header(msg[0]):
-            body = nixl_legacy.parse_to_prefill(msg, accept_staging=self.enable_staging)
+        if not msg or not has_wire_header(msg[0]):
+            try:
+                body = nixl_legacy.parse_to_prefill(
+                    msg, accept_staging=self.enable_staging
+                )
+            except ValueError as exc:
+                agent_name = nixl_legacy.register_agent_name(msg)
+                if agent_name is not None:
+                    self._invalidate_peer_registration(agent_name, exc)
+                raise
             self._note_sender_wire_version(body, LEGACY_WIRE)
             return body
         inbound = self.wire_codec.decode(msg)
@@ -3623,8 +3712,15 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         it; a decode rank's address stands in for its agent name."""
         body = inbound.body
         if isinstance(body, WireRegister):
-            info = nixl_v1.parse_register(inbound)
-            self._peer_agents[(body.host, body.port)] = info.agent_name
+            endpoint = (body.host, body.port)
+            try:
+                info = nixl_v1.parse_register(inbound)
+            except ValueError as exc:
+                agent_name = self._peer_agents.pop(endpoint, None)
+                if agent_name is not None:
+                    self._invalidate_peer_registration(agent_name, exc)
+                raise
+            self._peer_agents[endpoint] = info.agent_name
             return info
         if isinstance(body, (WireTransfer, WireWatermark, WireStagingRsp)):
             agent_name = self._peer_agents.get((body.host, body.port))
@@ -3635,6 +3731,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 return nixl_v1.parse_transfer(inbound, agent_name=agent_name)
             return common_v1.staging_to_prefill(body, peer_key=agent_name)
         return body
+
+    def _invalidate_peer_registration(self, agent_name: str, exc: Exception) -> None:
+        # A failed REGISTER must not leave stale or partially prepared buffers
+        # eligible for subsequent transfers.
+        peer_info = self.decode_kv_args_table.get(agent_name)
+        if peer_info is not None:
+            peer_info.layout_error = f"NIXL peer registration failed: {exc}"
 
     def _on_prefill_inbound(self, body: nixl_legacy.PrefillInbound) -> None:
         if isinstance(body, Watermark):
@@ -3648,8 +3751,12 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         elif isinstance(body, AbortNotification):
             self._on_abort_notification(body)
         elif isinstance(body, KVArgsRegisterInfo):
-            self._add_remote_peer(body)
-            logger.debug(f"Register KVArgs from {body.agent_name} successfully")
+            try:
+                self._add_remote_peer(body)
+            except Exception as exc:
+                body.layout_error = f"NIXL peer registration failed: {exc}"
+                self.decode_kv_args_table[body.agent_name] = body
+                logger.exception("Failed NIXL registration from %s", body.agent_name)
         elif isinstance(body, TransferInfo):
             self._on_transfer(body)
         else:
@@ -3763,6 +3870,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             staging_total_size=staging_total_size,
             dst_state_data_lens=[list(lens) for lens in kv_args.state_data_lens or []],
             dst_unified_layout=self._unified_wire_layout(),
+            dst_dsa_kv_format=kv_args.dsa_kv_format,
         )
 
     def build_receiver_registration_message(self) -> List[bytes]:
@@ -3773,7 +3881,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
             return self.build_receiver_registration_message()
-        body, blobs = nixl_v1.encode_register(self._registration())
+        body, blobs = nixl_v1.encode_register(
+            self._registration(), version.transport_ver
+        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(

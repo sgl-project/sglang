@@ -358,7 +358,8 @@ def launch_pool_disagg_server(
         num_decoders,
     )
 
-    host = server_args.host or "127.0.0.1"
+    # All role processes run on this machine, regardless of the HTTP host.
+    host = "127.0.0.1"
 
     def find_port(start):
         return _find_available_port(start)
@@ -453,7 +454,7 @@ def launch_pool_disagg_server(
         logger.info("All pool role instances ready")
 
         # Start DiffusionServer
-        frontend_endpoint = f"tcp://{host}:{server_args.scheduler_port}"
+        frontend_endpoint = server_args.scheduler_endpoint
 
         diffusion_server = DiffusionServer(
             sampling_params_cls=resolve_sampling_params_cls(server_args),
@@ -650,7 +651,7 @@ def launch_disagg_role(server_args: ServerArgs):
     """Launch a standalone disaggregated role instance (--disagg-role encoder/denoising/decoder).
 
     The instance:
-    1. Binds its work PULL socket on tcp://0.0.0.0:{scheduler_port}
+    1. Binds its work PULL socket on the configured P2P address and scheduler port
     2. Connects its result PUSH socket to the DiffusionServer head node
        (derived from --disagg-server-addr + role offset)
     3. Spawns GPU worker processes for the assigned role.

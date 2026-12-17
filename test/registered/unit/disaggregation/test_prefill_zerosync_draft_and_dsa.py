@@ -13,7 +13,11 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
-from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.managers.utils import (
+    GenerationBatchResult,
+    PrefillDraftHostRows,
+    copy_pp_prefill_result_to_host,
+)
 from sglang.srt.mem_cache.kv.alloc.id_space import UnitIds
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_info import EagleDraftInput
@@ -27,17 +31,22 @@ _DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
-    def test_copy_disagg_to_cpu_and_gating(self):
+    def test_prefill_draft_host_copy_and_gating(self):
         t = torch.ones((1, 4), device=_DEV)
         d = EagleDraftInput(hidden_states=t, topk_p=t, topk_index=t.long())
         d.dsa_topk_indices = t.int()
-        d.copy_disagg_to_cpu()
+        host_rows = PrefillDraftHostRows.from_draft_input(d)
+        pp_res = GenerationBatchResult(
+            next_token_ids=torch.tensor([11], device=_DEV), next_draft_input=d
+        )
+        copy_pp_prefill_result_to_host(pp_res)
         if _DEV.type == "cuda":
             torch.cuda.synchronize()
-        for k in ("hidden_states", "topk_p", "topk_index", "dsa_topk_indices"):
-            self.assertTrue(torch.equal(getattr(d.disagg_cpu, k), getattr(d, k).cpu()))
+        for rows in (host_rows, pp_res.prefill_draft_host):
+            for k in ("hidden_states", "topk_p", "topk_index", "dsa_topk_indices"):
+                self.assertTrue(torch.equal(getattr(rows, k), getattr(d, k).cpu()))
         ew = "sglang.srt.speculative.eagle_worker_v2"
-        self.assertFalse(object.__new__(EAGLEWorkerV2)._async_copy_disagg_draft_to_cpu)
+        self.assertFalse(EAGLEWorkerV2._async_copy_disagg_draft_to_cpu)
         r1, r2 = object(), object()
         for mode, spec, pp_size, pinned, pool, is_npu, reqs, chunked, want in (
             ("prefill", SA.EAGLE, 1, True, None, False, [r1], None, 1),
@@ -51,8 +60,11 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             ("prefill", SA.EAGLE, 1, True, None, False, [r1, r2], r2, 1),
         ):
             w, stub = Mock(speculative_algorithm=spec, device=_DEV), Mock()
+            batch_output = GenerationBatchResult(logits_output=Mock())
+            w.target_worker.forward_batch_generation.return_value = batch_output
             w._draft_worker = w.draft_worker
             w.draft_worker._draft_extend_for_prefill.return_value = stub
+            sentinel = object()
             with (
                 envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override(pool),
                 patch(f"{ew}._is_npu", is_npu),
@@ -61,14 +73,18 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 patch(f"{ew}.is_pin_memory_available", return_value=pinned),
                 patch(f"{ew}.draft_tp_context"),
                 patch(f"{ew}.spec_stage_span"),
+                patch.object(
+                    PrefillDraftHostRows, "from_draft_input", return_value=sentinel
+                ) as copy_mock,
             ):
                 w._async_copy_disagg_draft_to_cpu = (
                     EAGLEWorkerV2._should_async_copy_disagg_draft_to_cpu(w)
                 )
-                EAGLEWorkerV2._forward_prefill_batch(
+                out = EAGLEWorkerV2._forward_prefill_batch(
                     w, NS(seq_lens=None, reqs=reqs, chunked_req=chunked)
                 )
-            self.assertEqual(stub.copy_disagg_to_cpu.call_count, want)
+            self.assertEqual(copy_mock.call_count, want)
+            self.assertIs(out.prefill_draft_host, sentinel if want else None)
 
     def test_process_batch_result_skips_chunked_only_and_keeps_device_metadata(self):
         def _make_scheduler(metadata_device: str):
@@ -124,7 +140,6 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             topk_p=no_d2h,
             topk_index=no_d2h,
             dsa_topk_indices=no_d2h,
-            disagg_cpu=None,
         )
         batch = NS(
             reqs=[chunked_req],
@@ -154,7 +169,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             topk_index=torch.empty((1, 2), dtype=torch.int64, device=dev),
             dsa_topk_indices=torch.empty((1, 3), dtype=torch.int32, device=dev),
         )
-        dev_draft.disagg_cpu = EagleDraftInput(
+        host_mirror = PrefillDraftHostRows(
             hidden_states=torch.zeros((1, 4)),
             topk_p=torch.zeros((1, 2)),
             topk_index=torch.zeros((1, 2), dtype=torch.int64),
@@ -169,7 +184,9 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             is_prefill_only=False,
         )
         result = GenerationBatchResult(
-            next_token_ids=torch.tensor([11]), next_draft_input=dev_draft
+            next_token_ids=torch.tensor([11]),
+            next_draft_input=dev_draft,
+            prefill_draft_host=host_mirror,
         )
         with (
             get_context().override_server_args(),
@@ -184,7 +201,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
         ):
             self.assertEqual(getattr(req, attr).device.type, dev)
 
-        # 3. Host metadata buffers: prefer disagg_cpu mirror on CPU without re-scanning batch.reqs.
+        # 3. Host metadata buffers: prefer prefill_draft_host on CPU without re-scanning batch.reqs.
         class _CountingReqs(list):
             def __init__(self, items):
                 super().__init__(items)
@@ -202,7 +219,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             topk_index=torch.zeros((1, 2), dtype=torch.int64),
             dsa_topk_indices=torch.zeros((1, 3), dtype=torch.int32),
         )
-        cpu_draft.disagg_cpu = EagleDraftInput(
+        host_rows = PrefillDraftHostRows(
             hidden_states=torch.ones((1, 4)),
             topk_p=torch.full((1, 2), 0.5),
             topk_index=torch.full((1, 2), 7, dtype=torch.int64),
@@ -218,7 +235,9 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             is_prefill_only=False,
         )
         result = GenerationBatchResult(
-            next_token_ids=torch.tensor([11]), next_draft_input=cpu_draft
+            next_token_ids=torch.tensor([11]),
+            next_draft_input=cpu_draft,
+            prefill_draft_host=host_rows,
         )
         with (
             get_context().override_server_args(),
@@ -280,7 +299,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
         unit_ids.virtual_to_physical[7] = 107
         slot_space = unit_ids.slot_space("mamba")
         for stype, host in ((st.DSA, True), (st.MAMBA, True), (st.MAMBA, False)):
-            s = Mock(enable_staging=False)
+            s = Mock(enable_staging=False, kv_checksum_computer=None)
             if _DEV.type == "cuda":
                 s.device_module = torch.cuda
             a = s.token_to_kv_pool_allocator
