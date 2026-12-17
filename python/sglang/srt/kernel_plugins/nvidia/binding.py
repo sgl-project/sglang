@@ -8,8 +8,10 @@ attention metadata of the running forward, the DSA (sparse MLA) backend's layout
 buffers and the Engram tables. A spec's build gets a ``MegakernelBinding`` as
 ``BuildContext.binding``; a covered forward gets the running forward's
 ``ForwardView`` as ``Step.view`` (a draft entry asks ``binding.forward_view()``).
-Everything else a megakernel touches is the model it replaces, SGLang's kernel ops,
-and the reads listed below.
+A covered step may also fill slots in SGLang's own forward: its ``Step.slots``
+(``MegakernelSlots``) are active while it runs, and SGLang's code calls them at named
+points. Everything else a megakernel touches is the model it replaces, SGLang's kernel
+ops, and the reads listed below.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import functools
 import importlib
 import logging
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 from types import MappingProxyType
@@ -71,6 +74,7 @@ from sglang.srt.runtime_context import (
     get_device,
     get_disagg,
     get_exec,
+    get_forward,
     get_memory,
     get_model,
     get_parallel,
@@ -1771,29 +1775,31 @@ class _Dispatch:
                     input_ids, positions, forward_batch, *args, **kwargs
                 )
             if entry is not None:
-                return entry.forward(
-                    self.built,
-                    step,
+                with _slots_active(step):
+                    return entry.forward(
+                        self.built,
+                        step,
+                        input_ids,
+                        positions,
+                        forward_batch,
+                        *args,
+                        **kwargs,
+                    )
+            view = (
+                self.binding.prefill_view()
+                if step.mode == "prefill"
+                else self.binding.forward_view(forward_batch)
+            )
+            with _slots_active(step):
+                out = self.built.forward(
+                    msgspec.structs.replace(step, view=view),
+                    self.original,
                     input_ids,
                     positions,
                     forward_batch,
                     *args,
                     **kwargs,
                 )
-            view = (
-                self.binding.prefill_view()
-                if step.mode == "prefill"
-                else self.binding.forward_view(forward_batch)
-            )
-            out = self.built.forward(
-                msgspec.structs.replace(step, view=view),
-                self.original,
-                input_ids,
-                positions,
-                forward_batch,
-                *args,
-                **kwargs,
-            )
             if step.mode == "decode" and isinstance(self.binding, MegakernelBinding):
                 self.binding.finish_step(forward_batch)
             return out
@@ -1807,17 +1813,25 @@ class _Dispatch:
             step = self.built.plan_body(input_ids, forward_batch, *args, **kwargs)
             if step is None:
                 return original(input_ids, positions, forward_batch, *args, **kwargs)
-            return self.built.forward_body(
-                msgspec.structs.replace(step, view=self.binding.prefill_view()),
-                original,
-                input_ids,
-                positions,
-                forward_batch,
-                *args,
-                **kwargs,
-            )
+            with _slots_active(step):
+                return self.built.forward_body(
+                    msgspec.structs.replace(step, view=self.binding.prefill_view()),
+                    original,
+                    input_ids,
+                    positions,
+                    forward_batch,
+                    *args,
+                    **kwargs,
+                )
 
         return forward
+
+
+def _slots_active(step: Step) -> Any:
+    """The scope of a covered step's run: its slots active for SGLang's slot sites."""
+    if step.slots is None:
+        return nullcontext()
+    return get_forward().scoped(megakernel_slots=step.slots)
 
 
 def _install_prefill_body(

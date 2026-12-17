@@ -159,6 +159,18 @@ def test_fused_add_rmsnorm(
     _assert_close_16(x, ref)
 
 
+@pytest.mark.parametrize("batch_size,hidden_size", [(5, 6144), (300, 6144), (7, 7168)])
+def test_fused_add_rmsnorm_pdl_trigger_at_start(
+    batch_size: int, hidden_size: int
+) -> None:
+    """Moving the PDL trigger to the kernel's start changes scheduling only."""
+    x, w, res = _inputs(batch_size, hidden_size, torch.bfloat16, residual=True)
+    x_early, res_early = x.clone(), res.clone()
+    jit_norm.fused_add_rmsnorm(x, res, w, EPS)
+    jit_norm.fused_add_rmsnorm(x_early, res_early, w, EPS, pdl_trigger_at_start=True)
+    assert torch.equal(x_early, x) and torch.equal(res_early, res)
+
+
 @pytest.mark.parametrize("batch_size,hidden_size", CASES)
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_rmsnorm_hf(batch_size: int, hidden_size: int, dtype: torch.dtype) -> None:

@@ -129,6 +129,8 @@ class EntryStep(NamedTuple):
     input_move: Optional[Callable] = None
     # input_move gathers over attention TP with the stage's own gather.
     input_gather_declared: bool = False
+    # input_move gathers over attention TP, with the boundary's or the stage's gather.
+    input_gathers_attn_tp: bool = False
     # input_move returns storage of its own on every path it takes, which a
     # capture may keep without copying: the boundary's gather does; a stage's
     # own gather may return a buffer it reuses.
@@ -358,6 +360,7 @@ def _bind_entry_path(
         input_rows=input_rows(edge),
         input_move=entry.input_move,
         input_gather_declared=entry.input_gather_declared,
+        input_gathers_attn_tp=entry.input_gathers_attn_tp,
         input_retainable=entry.input_retainable,
         attn_input_adapter=attn_input_adapter,
         capture_move=capture_move,
@@ -605,6 +608,7 @@ def _select_entry_step(
                 else partial(attn_tp_gather_input, gather=attn_tp_gather)
             ),
             input_gather_declared=attn_tp_gather is not None,
+            input_gathers_attn_tp=True,
             input_retainable=attn_tp_gather is None,
         )
     if (

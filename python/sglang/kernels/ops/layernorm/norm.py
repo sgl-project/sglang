@@ -138,6 +138,7 @@ def _jit_rmsnorm_module(
     mode: RMSNormMode,
     cast_x_before_out_mul: bool,
     schedule: RMSNormSchedule,
+    pdl_trigger_at_start: bool = False,
 ) -> Module:
     args = make_cpp_args(
         dtype,
@@ -148,6 +149,8 @@ def _jit_rmsnorm_module(
         schedule.vec_bytes,
         schedule.threads_per_row,
         schedule.rows_per_cta,
+        # Only when set: the default instantiation keeps its module name.
+        *((True,) if pdl_trigger_at_start else ()),
     )
     return load_jit(
         "rmsnorm",
@@ -175,13 +178,21 @@ def precompile_rmsnorm(
     dtype: torch.dtype,
     mode: RMSNormMode,
     cast_x_before_out_mul: bool,
+    pdl_trigger_at_start: bool = False,
 ) -> RMSNormDispatch:
     """Build both schedules of a signature at once, so a token count seen for the first time
-    (e.g. inside a CUDA graph capture) never compiles."""
+    (e.g. inside a CUDA graph capture) never compiles. ``pdl_trigger_at_start`` lets the
+    kernel launched next with PDL start when the norm starts rather than when it ends."""
     decode, prefill, threshold = _schedule_rmsnorm(dim, dtype.itemsize, mode.fused_add)
     modules = parallel_compile(
         functools.partial(
-            _jit_rmsnorm_module, dim, dtype, mode, cast_x_before_out_mul, s
+            _jit_rmsnorm_module,
+            dim,
+            dtype,
+            mode,
+            cast_x_before_out_mul,
+            s,
+            pdl_trigger_at_start,
         )
         for s in dict.fromkeys((decode, prefill))
     )
@@ -242,10 +253,17 @@ def fused_add_rmsnorm(
     eps: float = 1e-6,
     *,
     cast_x_before_out_mul: bool = False,
+    pdl_trigger_at_start: bool = False,
 ) -> None:
-    """In place: residual = T(input + residual); input = rmsnorm(residual) * weight."""
+    """In place: residual = T(input + residual); input = rmsnorm(residual) * weight.
+    ``pdl_trigger_at_start``: the kernel launched next with PDL may start when this one
+    starts; it must not read input or residual before its griddepcontrol.wait."""
     dispatch = precompile_rmsnorm(
-        input.size(-1), input.dtype, RMSNormMode.FUSED_ADD, cast_x_before_out_mul
+        input.size(-1),
+        input.dtype,
+        RMSNormMode.FUSED_ADD,
+        cast_x_before_out_mul,
+        pdl_trigger_at_start,
     )
     dispatch(input.size(0)).rmsnorm(input, weight, None, residual, None, eps)
 

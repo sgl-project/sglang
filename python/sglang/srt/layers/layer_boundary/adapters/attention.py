@@ -49,6 +49,7 @@ class AttentionInputs:
         qkv_latent_func: Callable,
         *,
         is_pre_gathered: bool = False,
+        on_attn_tp_slices: bool = False,
     ):
         self.hidden_states_local = hidden_states
         self.forward_batch = forward_batch
@@ -57,10 +58,16 @@ class AttentionInputs:
         # When True, hidden_states_local is already attn_tp-gathered upstream
         # (e.g. by the input-scattered attention input step for DSA). fetch_* must NOT gather again.
         self.is_pre_gathered = is_pre_gathered
+        # A covered megakernel step left the input on this rank's attention-TP slice.
+        self.on_attn_tp_slices = on_attn_tp_slices
 
     def fetch_qkv_latent(self):
         if self.qkv_latent_ is not None:
             return self.qkv_latent_
+        if self.on_attn_tp_slices:
+            raise RuntimeError(
+                _ON_SLICES_ERROR.format(reader="the QKV latent projection")
+            )
         assert self.qkv_latent_func is not None
         self.qkv_latent_ = self.qkv_latent_func(
             self.hidden_states_local, self.forward_batch
@@ -68,6 +75,12 @@ class AttentionInputs:
         if get_attn_tp_context().input_scattered and not self.is_pre_gathered:
             self.qkv_latent_ = tp_gather(self.qkv_latent_, self.forward_batch)
         return self.qkv_latent_
+
+
+_ON_SLICES_ERROR = (
+    "The attention input is on this rank's attention-TP slice "
+    "(MegakernelSlots.attn_input_on_slices); {reader} needs the gathered rows."
+)
 
 
 class AttnTpContext:
@@ -111,6 +124,18 @@ class AttnTpContext:
     @property
     def input_scattered(self):
         return get_forward().attn_input_scattered
+
+    @property
+    def attn_input_on_slices(self) -> bool:
+        """Whether the running attention's input is on this rank's attention-TP
+        slice, as a covered megakernel step's attn_input_on_slices leaves it."""
+        attn_inputs = get_forward().attn_inputs
+        return attn_inputs is not None and attn_inputs.on_attn_tp_slices
+
+    def require_gathered_input(self, reader: str) -> None:
+        """Raise when ``reader`` would read an attention input left on the slice."""
+        if get_forward().megakernel_slots is not None and self.attn_input_on_slices:
+            raise RuntimeError(_ON_SLICES_ERROR.format(reader=reader))
 
     def set_attn_inputs(self, attn_inputs: AttentionInputs):
         get_forward().set("attn_inputs", attn_inputs)
@@ -158,8 +183,16 @@ def attn_tp_gather(tensor: torch.Tensor, *, owned: bool = False) -> torch.Tensor
         gathered = get_local_dp_buffer(
             parallel.attn_tp_group, hidden_size=tensor.shape[-1]
         )
-    attn_tp_all_gather_into_tensor(gathered, tensor)
+    collectives = megakernel_attn_tp_collectives()
+    if collectives is None or collectives.all_gather(gathered, tensor) is None:
+        attn_tp_all_gather_into_tensor(gathered, tensor)
     return gathered
+
+
+def megakernel_attn_tp_collectives():
+    """A covered megakernel step's attention-TP collectives, or None."""
+    slots = get_forward().megakernel_slots
+    return None if slots is None else slots.attn_tp_collectives
 
 
 def tp_gather(hidden_states: torch.Tensor, forward_batch: ForwardBatch) -> torch.Tensor:
