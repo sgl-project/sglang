@@ -226,6 +226,9 @@ KEYS = {
     "SGLANG_Q38_RS_D1_OFF": [("sglang.srt.speculative.eagle_worker_v2", "_RS_D1_OFF", _b())],
     # GLUE2: N3B's verify track-index reuse under the lazy spec track plan (prepare_mamba_track_for_verify, per call)
     "SGLANG_Q38_N3B_LAZY": [("sglang.srt.speculative.spec_utils", "_N3B_LAZY", _b())],
+    # GLUE3 (q38fn-rubin-glue3): read per call through os.environ inside the captured draft / draft-extend forwards
+    "SGLANG_Q38_G3_FIN_FOLD": [],
+    "SGLANG_Q38_G3_LLFUSE": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
