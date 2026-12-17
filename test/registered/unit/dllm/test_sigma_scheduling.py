@@ -12,11 +12,11 @@ from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
-from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
@@ -39,7 +39,9 @@ class SchedulerHarness(SchedulerDllmMixin):
         self._sigma_pending_cohort = None
         self.waiting_queue = []
         self.active = []
-        self.running = self.running_batch = SimpleNamespace(reqs=[], batch_is_full=False)
+        self.running = self.running_batch = SimpleNamespace(
+            reqs=[], batch_is_full=False
+        )
         self.max_running_requests = size
         self.req_to_token_pool = SimpleNamespace(available_size=Mock(return_value=size))
         self.beam_coordinator = Mock()
@@ -73,24 +75,34 @@ class TestStaticAdmission(unittest.TestCase):
         self.scheduler.dllm_config = DllmConfig(
             "SigmaDiffusion", {}, 32, -1, 8, requires_separate_context_encoding=True
         )
-        self.allocator = TokenToKVPoolAllocator(1024, torch.bfloat16, "cpu", None, False)
-        self.scheduler.tree_cache = RadixCache.create_simulated(mock_allocator=self.allocator)
+        self.allocator = TokenToKVPoolAllocator(
+            1024, torch.bfloat16, "cpu", None, False
+        )
+        self.scheduler.tree_cache = RadixCache.create_simulated(
+            mock_allocator=self.allocator
+        )
         self.cohort = [
             Req(
-                f"static-aa-8-{i}", "", array("q", [i + 1] * 8),
-                SamplingParams(max_new_tokens=8), dllm_config=self.scheduler.dllm_config,
+                f"static-aa-8-{i}",
+                "",
+                array("q", [i + 1] * 8),
+                SamplingParams(max_new_tokens=8),
+                dllm_config=self.scheduler.dllm_config,
             )
             for i in range(8)
         ]
         self.scheduler.waiting_queue.extend(self.cohort)
         self.scheduler._ack_waiting_health_checks = Mock()
-        self.scheduler._create_dllm_prefill_adder = Mock(side_effect=lambda *_, **__: self.adder())
+        self.scheduler._create_dllm_prefill_adder = Mock(
+            side_effect=lambda *_, **__: self.adder()
+        )
         self.scheduler._update_state_for_batch = Mock()
         self.scheduler._create_dllm_batch = Mock()
 
     def schedule(self, cap):
         with get_context().override_server_args(
-            pp_max_micro_batch_size=8, max_running_requests_cap=cap,
+            pp_max_micro_batch_size=8,
+            max_running_requests_cap=cap,
         ):
             return self.scheduler.get_new_batch_dllm(self.scheduler.running, [])
 
@@ -102,14 +114,21 @@ class TestStaticAdmission(unittest.TestCase):
 
     def adder(self, prefill_limit=None):
         return PrefillAdder(
-            1, self.scheduler.tree_cache, self.allocator, self.scheduler.running,
-            1.0, 1024, None, prefill_max_requests=prefill_limit,
+            1,
+            self.scheduler.tree_cache,
+            self.allocator,
+            self.scheduler.running,
+            1.0,
+            1024,
+            None,
+            prefill_max_requests=prefill_limit,
             dllm_config=self.scheduler.dllm_config,
         )
 
     def admit(self, cohort, *, prefill_limit=None):
         with get_context().override_server_args(
-            pp_max_micro_batch_size=8, max_running_requests_cap=8,
+            pp_max_micro_batch_size=8,
+            max_running_requests_cap=8,
         ):
             adder = self.adder(prefill_limit)
             verdict = self.scheduler._admit_initial_static_cohort(
@@ -124,11 +143,13 @@ class TestStaticAdmission(unittest.TestCase):
         self.assertIsNone(self.schedule(4))
         self.scheduler._create_dllm_batch.assert_not_called()
         self.assertIs(self.schedule(8), self.scheduler._create_dllm_batch.return_value)
-        self.assertEqual(self.scheduler._create_dllm_batch.call_args.args[0], self.cohort)
+        self.assertEqual(
+            self.scheduler._create_dllm_batch.call_args.args[0], self.cohort
+        )
 
     def test_scheduler_never_launches_partial_adder_batch(self):
-        self.scheduler._create_dllm_prefill_adder.side_effect = (
-            lambda *_, **__: self.adder(prefill_limit=4)
+        self.scheduler._create_dllm_prefill_adder.side_effect = lambda *_, **__: (
+            self.adder(prefill_limit=4)
         )
         self.assertIsNone(self.schedule(8))
         self.scheduler._create_dllm_batch.assert_not_called()
@@ -164,11 +185,15 @@ class TestStaticAdmission(unittest.TestCase):
         self.assertEqual(self.scheduler.waiting_queue, [])
         self.assertEqual(self.scheduler.request_retirer.abort.call_count, 8)
         for retired in self.scheduler.request_retirer.abort.call_args_list:
-            self.assertEqual(retired.kwargs["finished_reason"]["message"],
-                             "Insufficient resources for full static cohort")
+            self.assertEqual(
+                retired.kwargs["finished_reason"]["message"],
+                "Insufficient resources for full static cohort",
+            )
 
     def test_cancel_and_timeout_while_deferred(self):
-        with patch("sglang.srt.dllm.mixin.scheduler.time.monotonic", side_effect=[0, 1, 6]):
+        with patch(
+            "sglang.srt.dllm.mixin.scheduler.time.monotonic", side_effect=[0, 1, 6]
+        ):
             self.assertIsNone(self.select(4))
             self.scheduler.request_retirer.abort(self.cohort[0])
             self.assertIsNone(self.select(8))
@@ -178,7 +203,9 @@ class TestStaticAdmission(unittest.TestCase):
         self.assertEqual(self.scheduler.active, [])
 
     def test_complete_cohort_times_out_under_live_cap(self):
-        with patch("sglang.srt.dllm.mixin.scheduler.time.monotonic", side_effect=[0, 6]):
+        with patch(
+            "sglang.srt.dllm.mixin.scheduler.time.monotonic", side_effect=[0, 6]
+        ):
             self.assertIsNone(self.select(4))
             self.assertIsNone(self.select(4))
         self.assertEqual(self.scheduler.request_retirer.abort.call_count, 8)
@@ -186,7 +213,8 @@ class TestStaticAdmission(unittest.TestCase):
     def test_dynamic_admission_still_uses_live_cap(self):
         self.scheduler._sigma_static_batching = False
         with get_context().override_server_args(
-            pp_max_micro_batch_size=8, max_running_requests_cap=4,
+            pp_max_micro_batch_size=8,
+            max_running_requests_cap=4,
         ):
             self.scheduler.step()
             adder = self.adder()

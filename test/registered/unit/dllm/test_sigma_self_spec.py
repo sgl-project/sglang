@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+
 from sglang.srt.dllm.algorithm import get_algorithm_cls
 from sglang.srt.dllm.algorithm.sigma_self_spec import SigmaSelfSpec, accept_sigma_drafts
 from sglang.srt.dllm.config import DllmConfig

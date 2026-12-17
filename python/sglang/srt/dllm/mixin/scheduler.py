@@ -112,7 +112,9 @@ class SchedulerDllmMixin:
             and not staged
             and self.dllm_manager.is_empty()
         )
-        if not static_waiting and self._should_skip_prefill(running_batch=running_batch):
+        if not static_waiting and self._should_skip_prefill(
+            running_batch=running_batch
+        ):
             if not self.waiting_queue:
                 self._sigma_idle_started_at = None
                 self._sigma_pending_cohort = None
@@ -139,7 +141,9 @@ class SchedulerDllmMixin:
                 return None
             forward_mode = ForwardMode.EXTEND
         else:
-            forward_mode = self._process_dllm_batches(adder, running_batch=running_batch)
+            forward_mode = self._process_dllm_batches(
+                adder, running_batch=running_batch
+            )
 
         can_run_list = adder.can_run_list
         if not can_run_list:

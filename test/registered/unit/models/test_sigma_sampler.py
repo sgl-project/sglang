@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
+
 from sglang.srt.dllm.algorithm.sigma import SigmaDiffusion
 from sglang.srt.dllm.config import DllmConfig
 from sglang.test.ci.ci_register import register_cpu_ci
