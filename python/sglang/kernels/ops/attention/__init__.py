@@ -45,6 +45,7 @@ _TRITON_KERNELS = [
     ("pad", "seqlens_expand_triton"),
     ("position", "compute_position_triton"),
     ("table_qk_norm_rope", "table_qk_norm_rope_"),
+    ("table_qk_norm_rope", "table_qk_norm_rope_fp8_kv"),
     ("dsv4.attn_metadata_kernels", "expand_prefill_causally"),
     ("dsv4.attn_metadata_kernels", "build_page_table_positions"),
     ("dsv4.attn_metadata_kernels", "build_causal_swa_page_indices"),
@@ -590,13 +591,8 @@ for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
     )
 del _name
 
-register_kernel(
-    KernelSpec(
-        op="attention.sparse_gqa_prefill_sm120",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.attention.sparse_gqa_prefill_sm120:sparse_gqa_prefill_sm120",
-        capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}
-        ),
-    )
+register_op(
+    "attention.sparse_gqa_prefill_sm120",
+    KernelBackend.JIT,
+    frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
 )

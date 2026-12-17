@@ -41,6 +41,18 @@ register_op(
     "moe.bf16_mega_gate", KernelBackend.DEEPGEMM, spec.CUDA_SM10X, module="mega_gate"
 )
 
+for _fn in (
+    "prims_ts_token_routes",
+    "expert_rmsnorm_permuted_routes",
+):
+    register_op(
+        f"moe.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        module="prims_ts_routes",
+    )
+del _fn
+
 register_op(
     "moe.moe_align_block_size",
     KernelBackend.AOT,
@@ -297,11 +309,5 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         target=f"sglang.kernels.ops.moe.vidu_s3_moe:{_name}",
     )
 del _name
-register_kernel(
-    KernelSpec(
-        op="moe.routed_bf16_sm120",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.moe.routed_bf16_sm120:routed_bf16_sm120",
-        capabilities=_SM120,
-    )
-)
+
+register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
