@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch, sentinel
 
 import torch
 
+from sglang.srt.layers.attention import hybrid_linear_attn_backend as hybrid
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.layers.attention.linear import gdn_backend
 from sglang.srt.layers.attention.linear.gdn_backend import (
@@ -100,7 +101,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         backend.device = "cpu"
         backend.mis_metadata = None
         # Nine blocks for the long request, one for each short one.
-        long_len = 8 * gdn_backend.CAUSAL_CONV1D_FWD_BLOCK_M + 1
+        long_len = 8 * hybrid.CAUSAL_CONV1D_FWD_BLOCK_M + 1
         seq_lens = [long_len, 1, 0, 1, 1, 1, 1, 1]
         backend.forward_metadata = ForwardMetadata(
             query_start_loc=torch.tensor([0] + seq_lens).cumsum(0),
@@ -112,8 +113,8 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
             extend_seq_lens_cpu=seq_lens,
         )
         with (
-            patch.object(gdn_backend, "is_cuda", return_value=True),
-            patch.object(gdn_backend, "is_pin_memory_available", return_value=False),
+            patch.object(hybrid, "is_cuda", return_value=True),
+            patch.object(hybrid, "is_pin_memory_available", return_value=False),
         ):
             backend._init_prefill_conv_block_table(batch)
         torch.testing.assert_close(
@@ -153,7 +154,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
                 )
                 fields.update(batch_fields)
                 with patch.object(
-                    gdn_backend, "is_cuda", return_value=options.get("cuda", True)
+                    hybrid, "is_cuda", return_value=options.get("cuda", True)
                 ):
                     backend._init_prefill_conv_block_table(SimpleNamespace(**fields))
                 self.assertIsNone(backend.forward_metadata.conv_block_table)
