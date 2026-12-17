@@ -32,7 +32,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
     build_a3_candidate_page_plan,
     is_short_a3_extend,
     score_a3_candidate_pages,
-    score_a3_hot_extend,
+    score_a3_short_extend,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
@@ -1725,7 +1725,7 @@ class LowRatioCompressAscendBackendMixin:
         seq_lens = self._dsv41_a3_kv_lengths(forward_batch)
         return dict(
             cu_seqlens_q=self.forward_metadata.actual_seq_lengths_q_pa,
-            seqused_k=seq_lens // ratio,
+            seqused_k=seq_lens.contiguous() if ratio == 1 else seq_lens // ratio,
             cmp_residual_k=seq_lens % ratio if ratio > 1 else None,
             block_table=getattr(self.forward_metadata, f"c{ratio}_index_page_table").to(
                 torch.int32
@@ -1737,16 +1737,17 @@ class LowRatioCompressAscendBackendMixin:
         )
 
     def _dsv41_a3_candidate_plan(self, forward_batch, indexer, k, kwargs):
-        """Reuse a plan only within one publication and K-pool capacity."""
+        """Gate paged scoring on the forward mode and the BF16 indexer layout."""
         fm = self.forward_metadata
         blocks, candidate_lengths = fm.dsv41_candidate_blocks
-        rows = blocks.shape[0]
         mode = forward_batch.forward_mode
+        rows = blocks.shape[0]
         if mode != ForwardMode.EXTEND and not mode.is_target_verify():
             return None
-        # LI V3 publishes -1 padded block IDs, with no per-row length array.
+        # LI V3 pads unused candidate slots with -1 and reserves the lengths output.
         if (
             not rows
+            or getattr(forward_batch, "attn_cp_metadata", None) is not None
             or self._dsv4_index_topk != 512
             or indexer.candidate_block_size != A3_CANDIDATE_BLOCK_SIZE
             or blocks.shape != (rows, 1, 2048)
@@ -1757,44 +1758,31 @@ class LowRatioCompressAscendBackendMixin:
             or not k.shape[0]
             or k.dtype != torch.bfloat16
             or not k.is_contiguous()
-            or getattr(forward_batch, "attn_cp_metadata", None) is not None
         ):
             return None
 
+        lengths = kwargs["seqused_k"]
         if mode == ForwardMode.EXTEND:
-            # Compact sparse fallback uses nonzero(), which cannot run in a graph.
             tails = forward_batch.extend_seq_lens_cpu
             if (
                 not is_short_a3_extend(
                     forward_batch.extend_prefix_lens_cpu, tails, rows
                 )
-                or len(tails) != kwargs["seqused_k"].numel()
+                or len(tails) != lengths.numel()
                 or self._dsv41_a3_query_tokens(forward_batch) != rows
                 or torch.npu.is_current_stream_capturing()
             ):
                 return None
 
-        offsets = kwargs["cu_seqlens_q"]
-        lengths = kwargs["seqused_k"]
-        table = kwargs["block_table"]
-        requests = lengths.numel()
-        if (
-            not requests
-            or lengths.ndim != 1
-            or offsets is None
-            or offsets.shape != (requests + 1,)
-            or table.ndim != 2
-            or table.shape[0] != requests
-            or not table.shape[1]
-        ):
-            return None
-
-        plan = fm.dsv41_a3_candidate_page_plan
-        if plan is None or plan.num_key_pages != k.shape[0]:
-            plan = build_a3_candidate_page_plan(
-                blocks, offsets, lengths, table, k.shape[0]
-            )
-            fm.dsv41_a3_candidate_page_plan = plan
+        plan = build_a3_candidate_page_plan(
+            blocks,
+            kwargs["cu_seqlens_q"],
+            lengths,
+            kwargs["block_table"],
+            k.shape[0],
+            cached=fm.dsv41_a3_candidate_page_plan,
+        )
+        fm.dsv41_a3_candidate_page_plan = plan
         return plan
 
     def _dsv41_index_qsli_topk(self, layer, x, q_lora, pos, forward_batch):
@@ -1836,7 +1824,7 @@ class LowRatioCompressAscendBackendMixin:
                 )
                 return indices.view(t, -1)
             if forward_batch.forward_mode == ForwardMode.EXTEND:
-                return score_a3_hot_extend(
+                return score_a3_short_extend(
                     ops.indexer,
                     ops.sparse_indexer,
                     q_packed,

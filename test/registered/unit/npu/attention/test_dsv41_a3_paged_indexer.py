@@ -8,7 +8,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv41_a3_paged_indexer import (
     build_a3_candidate_page_plan,
     is_short_a3_extend,
     score_a3_candidate_pages,
-    score_a3_hot_extend,
+    score_a3_short_extend,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -37,17 +37,23 @@ class TestCandidatePages(unittest.TestCase):
         self.assertEqual(plan.physical_pages[0, :3].tolist(), [16, 0, 1])
         self.assertEqual(plan.physical_pages[2, 0].item(), 8)
 
-    def test_strided_page_table(self):
+    def test_plan_reuse_and_pool_resize(self):
         # A sliced table can have a larger storage stride than its logical width.
         table = torch.tensor([[1, 0, -1], [3, 2, -1]], dtype=torch.int32)[:, :2]
-        plan = build_a3_candidate_page_plan(
-            torch.tensor([[[0, 8]], [[8, 0]]], dtype=torch.int32),
-            torch.tensor([0, 1, 2], dtype=torch.int32),
-            torch.tensor([128, 128], dtype=torch.int32),
-            table,
-            num_key_pages=4,
-        )
+        blocks = torch.tensor([[[0, 8]], [[8, 0]]], dtype=torch.int32)
+        offsets = torch.tensor([0, 1, 2], dtype=torch.int32)
+        lengths = torch.tensor([128, 128], dtype=torch.int32)
+        args = blocks, offsets, lengths, table
+        plan = build_a3_candidate_page_plan(*args, 4)
         self.assertEqual(plan.physical_pages.tolist(), [[8, 0], [16, 24]])
+        self.assertIs(build_a3_candidate_page_plan(*args, 4, cached=plan), plan)
+        smaller = build_a3_candidate_page_plan(*args, 3, cached=plan)
+        self.assertEqual(smaller.used_key_rows.tolist(), [32, 16])
+        self.assertIsNone(
+            build_a3_candidate_page_plan(
+                blocks, offsets, lengths, table[:1], 4, cached=plan
+            )
+        )
 
     def test_unpaired_keys_at_topk_cutoff(self):
         plan = build_a3_candidate_page_plan(
@@ -155,7 +161,7 @@ class TestCandidatePages(unittest.TestCase):
             return torch.full((len(q), 1, topk), 7, dtype=torch.int32), None
 
         for full_batch in (False, True):
-            result = score_a3_hot_extend(
+            result = score_a3_short_extend(
                 paged, sparse, q, k, torch.ones(8, 1), blocks, plan, 2, kwargs
             )
             expected = torch.tensor([0, 1], dtype=torch.int32).repeat(8, 1)

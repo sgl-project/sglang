@@ -46,13 +46,28 @@ def is_short_a3_extend(
 
 def build_a3_candidate_page_plan(
     candidate_blocks: torch.Tensor,
-    query_offsets: torch.Tensor,
+    query_offsets: torch.Tensor | None,
     final_kv_lengths: torch.Tensor,
     block_table: torch.Tensor,
     num_key_pages: int,
-) -> A3CandidatePagePlan:
-    """Compact each query's candidates into virtual pages in duplicated key units."""
+    *,
+    cached: A3CandidatePagePlan | None = None,
+) -> A3CandidatePagePlan | None:
+    """Reuse a plan only within one candidate publication and K-pool capacity."""
     requests = final_kv_lengths.numel()
+    if (
+        not requests
+        or final_kv_lengths.ndim != 1
+        or query_offsets is None
+        or query_offsets.shape != (requests + 1,)
+        or block_table.ndim != 2
+        or block_table.shape[0] != requests
+        or not block_table.shape[1]
+    ):
+        return None
+    if cached is not None and cached.num_key_pages == num_key_pages:
+        return cached
+
     rows, _, width = candidate_blocks.shape
     one_query_offsets = torch.arange(
         rows + 1, dtype=torch.int32, device=candidate_blocks.device
@@ -60,8 +75,9 @@ def build_a3_candidate_page_plan(
     query_rows = one_query_offsets[:-1]
     request = (query_rows[:, None] >= query_offsets[None, 1:]).sum(dim=1)
     owner = request.clamp(max=requests - 1)
-    # Right-aligned causality uses the individual query's visible prefix.
-    visible = final_kv_lengths[owner] - query_offsets[owner + 1] + query_rows + 1
+    # The last query of each request sees its final KV length.
+    base = final_kv_lengths - query_offsets[1:]
+    visible = base.index_select(0, owner) + one_query_offsets[1:]
     visible = visible.masked_fill(request >= requests, 0).clamp_min(0)
 
     blocks = candidate_blocks.squeeze(1)
@@ -91,10 +107,10 @@ def build_a3_candidate_page_plan(
     physical_pages = torch.zeros_like(logical_blocks)
     logical_blocks.scatter_(1, destinations, safe_blocks)
     physical_pages.scatter_(1, destinations, physical)
-    partial_rows = (
-        (visible[:, None] - start).masked_fill(~(valid & ~full), 0).amax(dim=1)
-    )
-    used_key_rows = num_full * _PAGED_BLOCK_SIZE + partial_rows * _KEY_COPIES
+    # Only the boundary block can be partial, and it may be absent.
+    has_tail = (valid & ~full).any(dim=1)
+    tail = (visible % A3_CANDIDATE_BLOCK_SIZE).masked_fill(~has_tail, 0)
+    used_key_rows = num_full * _PAGED_BLOCK_SIZE + tail * _KEY_COPIES
     return A3CandidatePagePlan(
         num_key_pages,
         logical_blocks[:, :width].contiguous(),
@@ -125,6 +141,15 @@ def _first_copy_mask(selected: torch.Tensor, capacity: int) -> torch.Tensor:
     return (selected != capacity) & (rank < twin_rank)
 
 
+def _as_paged_keys(k: torch.Tensor) -> torch.Tensor:
+    """Expand the singleton KV head to place each key next to its copy."""
+    return (
+        k.expand(-1, -1, _KEY_COPIES, -1)
+        .contiguous()
+        .view(-1, _PAGED_BLOCK_SIZE, 1, k.shape[-1])
+    )
+
+
 def score_a3_candidate_pages(
     indexer: Callable,
     q: torch.Tensor,
@@ -136,16 +161,10 @@ def score_a3_candidate_pages(
     return_scores: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Score the compacted pages and map Top-K back to logical token IDs."""
-    # Expand the singleton KV head so each key is adjacent to its copy.
-    # Materialize once in paged layout instead of repeating along the token axis.
-    virtual_keys = (
-        k.expand(-1, -1, _KEY_COPIES, -1)
-        .contiguous()
-        .view(-1, _PAGED_BLOCK_SIZE, 1, k.shape[-1])
-    )
+    # Let the packed K buffer go before allocating the rank table.
     selected, scores = indexer(
         q,
-        virtual_keys,
+        _as_paged_keys(k),
         weights,
         _KEY_COPIES * topk,
         cu_seqlens_q=plan.query_offsets,
@@ -184,7 +203,7 @@ def score_a3_candidate_pages(
     return result[:, :topk], distinct_scores[:, :topk]
 
 
-def score_a3_hot_extend(
+def score_a3_short_extend(
     paged_indexer: Callable,
     sparse_indexer: Callable,
     q: torch.Tensor,
@@ -216,22 +235,25 @@ def score_a3_hot_extend(
         )
         return indices.view(q.shape[0], topk)
     result = tokens[:, :topk].contiguous()
-    if count:
-        owners = plan.request_ids.index_select(0, rows)
-        # Each compacted query is a one-row request. Use its own visible KV
-        # length so right-aligned masking still excludes future tokens.
-        indices, _ = sparse_indexer(
-            q.index_select(0, rows),
-            k,
-            weights.index_select(0, rows),
-            topk,
-            candidate_blocks.index_select(0, rows),
-            **{
-                **sparse_kwargs,
-                "cu_seqlens_q": plan.query_offsets[: count + 1],
-                "seqused_k": plan.visible_kv_lengths.index_select(0, rows),
-                "block_table": sparse_kwargs["block_table"].index_select(0, owners),
-            },
-        )
-        result.index_copy_(0, rows, indices.view(count, topk))
+    if not count:
+        return result
+
+    owners = plan.request_ids.index_select(0, rows)
+    # Each compacted query is a one-row request. Use its own visible KV
+    # length so right-aligned masking still excludes future tokens.
+    retry_kwargs = dict(
+        sparse_kwargs,
+        cu_seqlens_q=plan.query_offsets[: count + 1],
+        seqused_k=plan.visible_kv_lengths.index_select(0, rows),
+        block_table=sparse_kwargs["block_table"].index_select(0, owners),
+    )
+    indices, _ = sparse_indexer(
+        q.index_select(0, rows),
+        k,
+        weights.index_select(0, rows),
+        topk,
+        candidate_blocks.index_select(0, rows),
+        **retry_kwargs,
+    )
+    result.index_copy_(0, rows, indices.view(count, topk))
     return result
