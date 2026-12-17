@@ -15,19 +15,24 @@ tactic are the stock call's (an untuned fallback tactic [-1, -1] runs as the lau
 Captured calls whose state is missing take the stock path (MTPENG1_MOE_FALLBACK line).
 
 SGLANG_MTPENG1_MOE=2 (form ii): the same body runs unfinalized through a FlashInfer fused-MoE module rebuilt from the
-image's own sources with only the two DeepSeek FP8 DA-body do_finalize guards removed (SGLANG_MTPENG2_FI_SO, built by
-mtpeng2/bench/fi_build.py). FC2's permuted rows (the prepared gemm2_output), the front's e2p and weights then go to the
-unchanged top-k 10 D6 finalize, as on the target's NVFP4 front path.
+image's own sources with only the two DeepSeek FP8 DA-body do_finalize guards removed: SGLANG_MTPENG2_FI_SO (a .so
+built by mtpeng2/bench/fi_build.py) if set, else the same build made at first use through FlashInfer's JIT (_fi_build).
+FC2's permuted rows (the prepared gemm2_output), the front's e2p and weights then go to the unchanged top-k 10 D6
+finalize, as on the target's NVFP4 front path.
 """
 from __future__ import annotations
 
 import copy
+import logging
 import os
+import time
 import types
 
 import torch
 
 from sglang.kernels.ops import q38_engaged as _q38e
+
+logger = logging.getLogger(__name__)
 
 E, TOP_K, H, K_WARPS, NL = 512, 10, 2560, 20, 128
 MAX_ROWS = 8
@@ -35,6 +40,8 @@ _OP = "flashinfer::trtllm_fp8_block_scale_moe"
 _STATE: dict = {}  # front fns, tables, constants
 _RUN: dict = {}  # (id(experts), rows) -> (runner, runner kwargs, tactic) of the stock call
 DEBUG = [None]  # check scripts set a dict: run() then keeps its last front outputs there
+_FI_NAME, _FI_SHA8 = "fused_moe_trtllm_sm107_me2", "bb52ac7c"  # fi_build.py's module name and patched-launcher sha1[:8]
+_FI_GUARD = 'TVM_FFI_ICHECK(args->do_finalize) << "DeepSeek FP8 DA bodies require finalized output.";'
 
 
 def mode() -> int:
@@ -47,20 +54,61 @@ def on() -> bool:
     return mode() > 0
 
 
+def _fi_build() -> str:
+    """fi_build.py's module from the image's own FlashInfer sources (same JitSpec, name, patched text and flags), kept
+    in FlashInfer's JIT cache: the first process on a node compiles it, later ones find ninja up to date."""
+    import dataclasses
+    import hashlib
+    from pathlib import Path
+
+    from filelock import FileLock
+    from flashinfer.jit import env as jit_env
+    from flashinfer.jit.cpp_ext import host_compiler_is_gcc
+    from flashinfer.jit.fused_moe import gen_trtllm_gen_fused_moe_sm100_module
+
+    spec = gen_trtllm_gen_fused_moe_sm100_module(enable_rubin=torch.cuda.get_device_capability() == (10, 7))
+    src = jit_env.FLASHINFER_CSRC_DIR / "trtllm_fused_moe_kernel_launcher.cu"
+    txt = src.read_text()
+    assert txt.count(_FI_GUARD) == 2, f"MTPENG2: expected 2 DeepSeek FP8 DA do_finalize guards in {src}"
+    new = txt.replace(_FI_GUARD, "/* MTPENG2: DeepSeek FP8 DA bodies may run unfinalized (FC2 -> gemm2_output) */")
+    sha = hashlib.sha1(new.encode()).hexdigest()[:8]
+    assert sha == _FI_SHA8, f"MTPENG2: patched launcher sha1[:8] {sha} != {_FI_SHA8} (not the gated FlashInfer source)"
+    dst = jit_env.FLASHINFER_GEN_SRC_DIR / _FI_NAME / src.name
+    srcs = [dst if Path(s) == src else s for s in spec.sources]
+    assert srcs.count(dst) == 1, "MTPENG2: launcher source not found in the fused-MoE JitSpec"
+    # The copy loads beside the stock module: no STB_GNU_UNIQUE merge of its template / inline statics (LLQSA1).
+    gu = ["-fno-gnu-unique"] if host_compiler_is_gcc() else []
+    spec2 = dataclasses.replace(
+        spec, name=_FI_NAME, sources=srcs,
+        extra_include_dirs=list(spec.extra_include_dirs or []) + [jit_env.FLASHINFER_CSRC_DIR],
+        extra_cflags=list(spec.extra_cflags or []) + gu,
+        extra_cuda_cflags=list(spec.extra_cuda_cflags or []) + [f"-Xcompiler={f}" for f in gu])
+    with FileLock(spec2.lock_path, thread_local=False):
+        if not dst.exists() or dst.read_text() != new:  # rewriting an equal file would make ninja rebuild
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(new)
+        spec2.build()
+    return str(spec2.jit_library_path)
+
+
 def _fi_op():
-    """The rebuilt FlashInfer fused-MoE module (SGLANG_MTPENG2_FI_SO), loaded once outside capture; None if unset."""
+    """The form (ii) FlashInfer fused-MoE module, loaded once outside capture: SGLANG_MTPENG2_FI_SO if set, else
+    _fi_build() (scored images mount no Lustre path)."""
     if "fi_op" not in _STATE:
         if torch.cuda.is_current_stream_capturing():
             return None
-        path = os.environ.get("SGLANG_MTPENG2_FI_SO", "")
-        op = None
-        if path:
-            import tvm_ffi
-            from flashinfer.jit.cubin_loader import setup_cubin_loader
+        import tvm_ffi
+        from flashinfer.jit.cubin_loader import setup_cubin_loader
 
-            op = tvm_ffi.load_module(path)
-            setup_cubin_loader(path)
-        _STATE["fi_op"] = op
+        t0 = time.time()
+        path = os.environ.get("SGLANG_MTPENG2_FI_SO", "")
+        how = "env" if path else "build"
+        path = path or _fi_build()
+        op = tvm_ffi.load_module(path)
+        setup_cubin_loader(path)
+        _STATE["fi_op"], _STATE["fi_path"] = op, path
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        logger.info("MTPENG2_FI_MODULE rank=%d src=%s path=%s (%.1f s)", rank, how, path, time.time() - t0)
     return _STATE["fi_op"]
 
 
