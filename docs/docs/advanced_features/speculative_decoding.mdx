@@ -1169,7 +1169,7 @@ When the draft model has MoE layers, `--speculative-moe-runner-backend` and `--s
 | EAGLE, EAGLE3 (including MTP checkpoints run with `EAGLE`), FROZEN_KV_MTP, STANDALONE | `--speculative-moe-runner-backend` | `--speculative-moe-a2a-backend` |
 | Multi-layer EAGLE (`--enable-multi-layer-eagle`, enabled automatically for some models such as MiMo-V2 and Step-3.5) | `--speculative-moe-runner-backend` | the target's `--moe-a2a-backend`; `--speculative-moe-a2a-backend` does not apply |
 | DFLASH, DSPARK (including Inkling2 MTP drafts) | the target's | the target's |
-| NGRAM, UNO, DFLY | no draft model | no draft model |
+| NGRAM, UNO, DFLY, CLOVER | no draft model | no draft model |
 
 For the entries above that use a `--speculative-moe-*` flag, an unset flag gives the draft the target's resolved value, with these exceptions: a `flashinfer_megamoe` target runner gives the draft `flashinfer_trtllm` (draft layers are usually unquantized), a `lora_*` target runner gives the draft `auto` (the draft carries no adapters), and a `flashinfer_megamoe` target all-to-all gives the draft `none`. Entries that use the target's backend keep the target's choice unchanged, with none of these exceptions. Some model defaults set the draft's backends themselves, and DSpark with DP attention requires the draft all-to-all to equal the target's.
 
@@ -1203,7 +1203,7 @@ Below is a comprehensive list of all speculative decoding parameters available i
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-algorithm</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Algorithm to use: <code>UNO</code>, <code>DFLASH</code>, <code>EAGLE</code>, <code>EAGLE3</code>, <code>STANDALONE</code>, <code>NGRAM</code>, <code>NEXTN</code> (alias of <code>EAGLE</code>)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Algorithm to use: <code>UNO</code>, <code>DFLASH</code>, <code>CLOVER</code>, <code>EAGLE</code>, <code>EAGLE3</code>, <code>STANDALONE</code>, <code>NGRAM</code>, <code>NEXTN</code> (alias of <code>EAGLE</code>)</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-draft-model-path</code></td>

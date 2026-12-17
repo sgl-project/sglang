@@ -5,7 +5,7 @@ import torch
 
 
 def clover_correct_drafts(
-    logits, candidates, accept_ratio=0.9, accept_delta=0.6, accept_rule="threshold"
+    logits, candidates, accept_ratio=1.0, accept_delta=0.6, accept_rule="threshold"
 ):
     """Return counts excluding bonus; logits[j] verifies candidates[j + 1].
 
