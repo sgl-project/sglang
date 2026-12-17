@@ -215,6 +215,28 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
             gemv_mod._smem_per_sm.cache_clear()
             gemv_mod._max_smem_per_block_optin.cache_clear()
 
+    def test_sm89_split_k_heuristic_avoids_small_k_overhead(self):
+        from sglang.kernels.ops.gemm.fp8_kernel import _select_sm89_triton_config
+
+        for sm_count in (128, 142):  # RTX 4090 and L40S
+            # K <= 6144 must skip Split-K to avoid the reduce launch overhead.
+            for m, n, k in [
+                (16, 4096, 6144),
+                (32, 4096, 4096),
+                (64, 4096, 4096),
+            ]:
+                cfg = _select_sm89_triton_config(m, n, k, 128, sm_count)
+                self.assertEqual(cfg.get("SPLIT_K", 1), 1)
+            # Large-K narrow-M shapes enable consistent Split-K on both 4090 & L40S.
+            for m, n, k, expected in [
+                (1, 4096, 12288, 4),
+                (16, 4096, 12288, 4),
+                (1, 4096, 16384, 4),
+                (1, 2048, 12288, 8),
+            ]:
+                cfg = _select_sm89_triton_config(m, n, k, 128, sm_count)
+                self.assertEqual(cfg.get("SPLIT_K", 1), expected)
+
     def test_batch_invariant_mode_skips_block_gemv(self):
         x, _, _, wq, ws = self._make_inputs(4, 4096, 4096, seed=500)
         with (
