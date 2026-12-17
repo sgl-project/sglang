@@ -203,3 +203,159 @@ def gather_fp4_index_k(
             num_warps=4,
         )
     return payload.view(torch.int8), scales
+
+
+@triton.jit
+def _gather_dequant_fp4_index_k_kernel(
+    cache,
+    cache_stride,
+    slots,
+    slots_stride,
+    out,
+    n,
+    page_size: tl.constexpr,
+    HAS_SLOTS: tl.constexpr,
+    WORD_LOAD: tl.constexpr,
+    BLOCK_ROWS: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_ROWS + tl.arange(0, BLOCK_ROWS).to(
+        tl.int64
+    )
+    valid = rows < n
+    if HAS_SLOTS:
+        slot = tl.load(
+            slots + rows * slots_stride,
+            mask=valid,
+            other=0,
+        ).to(tl.int64)
+    else:
+        slot = rows
+
+    page = slot // page_size
+    offset = slot - page * page_size
+    page_base = cache + page * cache_stride.to(tl.int64)
+    w = tl.arange(0, 16)
+
+    if WORD_LOAD:
+        pay_w = tl.load(
+            page_base[:, None] + offset[:, None] * 16 + w[None, :],
+            mask=valid[:, None],
+            other=0,
+        ).to(tl.uint32, bitcast=True)
+        sf_w = tl.load(
+            page_base + page_size * 16 + offset,
+            mask=valid,
+            other=0,
+        ).to(tl.uint32, bitcast=True)
+    else:
+        pay_byte_base = page_base[:, None] + offset[:, None] * 64 + w[None, :] * 4
+        b0 = tl.load(pay_byte_base + 0, mask=valid[:, None], other=0).to(tl.uint32)
+        b1 = tl.load(pay_byte_base + 1, mask=valid[:, None], other=0).to(tl.uint32)
+        b2 = tl.load(pay_byte_base + 2, mask=valid[:, None], other=0).to(tl.uint32)
+        b3 = tl.load(pay_byte_base + 3, mask=valid[:, None], other=0).to(tl.uint32)
+        pay_w = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+        sf_byte_base = page_base + page_size * 64 + offset * 4
+        sb0 = tl.load(sf_byte_base + 0, mask=valid, other=0).to(tl.uint32)
+        sb1 = tl.load(sf_byte_base + 1, mask=valid, other=0).to(tl.uint32)
+        sb2 = tl.load(sf_byte_base + 2, mask=valid, other=0).to(tl.uint32)
+        sb3 = tl.load(sf_byte_base + 3, mask=valid, other=0).to(tl.uint32)
+        sf_w = sb0 | (sb1 << 8) | (sb2 << 16) | (sb3 << 24)
+
+    sf_shift = ((w // 4) * 8).to(tl.uint32)
+    exp = ((sf_w[:, None] >> sf_shift[None, :]) & 0xFF).to(tl.uint32)
+    subnorm_scale = tl.full([], 0x00400000, tl.uint32)
+    scale_bits = tl.where(exp == 0, subnorm_scale, (exp << 23).to(tl.uint32))
+    scale = scale_bits.to(tl.float32, bitcast=True)
+
+    nib_shift = (tl.arange(0, 8) * 4).to(tl.uint32)
+    code = ((pay_w[:, :, None] >> nib_shift[None, None, :]) & 0xF).to(tl.uint32)
+    mag = (code & 7).to(tl.uint32)
+    sign = ((code & 8) << 28).to(tl.uint32)
+    half_bits = tl.full([], 0x3F000000, tl.uint32)
+    zero_bits = tl.full([], 0, tl.uint32)
+    mag_bits = tl.where(
+        mag == 0,
+        zero_bits,
+        tl.where(
+            mag == 1,
+            half_bits,
+            (half_bits + (mag << 22)).to(tl.uint32),
+        ),
+    )
+    val = (sign | mag_bits).to(tl.float32, bitcast=True)
+
+    out_vals = (val * scale[:, :, None]).to(tl.bfloat16)
+    out_2d = tl.reshape(out_vals, (BLOCK_ROWS, 128))
+    cols = tl.arange(0, 128).to(tl.int64)
+    tl.store(out + rows[:, None] * 128 + cols[None, :], out_2d, mask=valid[:, None])
+
+
+def gather_dequant_fp4_index_k(
+    cache: torch.Tensor,
+    slots: torch.Tensor | None,
+    *,
+    page_size: int,
+    pool_size: int | None = None,
+) -> torch.Tensor:
+    """Gather and dequantize FP4 index-K cache entries to ``bfloat16`` ``[n, 128]``."""
+    assert cache.is_cuda, f"expected CUDA cache tensor, got {cache.device}"
+    assert cache.ndim == 2 and cache.dtype == torch.uint8, (
+        f"expected 2D uint8 cache, got shape={cache.shape} dtype={cache.dtype}"
+    )
+    assert cache.shape[1] == page_size * INDEX_K_SLOT_BYTES and cache.stride(1) == 1, (
+        f"unexpected cache layout shape={cache.shape} stride={cache.stride()} "
+        f"for page_size={page_size}"
+    )
+
+    if slots is None:
+        assert pool_size is not None, "pool_size is required when slots is None"
+        n = int(pool_size)
+        has_slots = False
+        slots_arg = cache
+        slots_stride = 0
+    else:
+        assert slots.ndim == 1, f"expected 1D slots tensor, got shape={slots.shape}"
+        assert slots.device == cache.device, (
+            f"device mismatch: slots={slots.device} cache={cache.device}"
+        )
+        assert slots.dtype in (
+            torch.int32,
+            torch.int64,
+        ), f"unsupported slots dtype={slots.dtype}"
+        n = int(slots.shape[0])
+        has_slots = True
+        slots_arg = slots
+        slots_stride = int(slots.stride(0))
+
+    out = torch.empty((n, 128), dtype=torch.bfloat16, device=cache.device)
+    if n == 0:
+        return out
+
+    word_load = (
+        cache.data_ptr() % 4 == 0
+        and cache.storage_offset() % 4 == 0
+        and cache.stride(0) % 4 == 0
+    )
+    if word_load:
+        cache_arg = cache.view(torch.int32)
+        cache_stride = int(cache_arg.stride(0))
+    else:
+        cache_arg = cache
+        cache_stride = int(cache.stride(0))
+
+    block_rows = 32
+    _gather_dequant_fp4_index_k_kernel[(triton.cdiv(n, block_rows),)](
+        cache_arg,
+        cache_stride,
+        slots_arg,
+        slots_stride,
+        out,
+        n,
+        page_size=page_size,
+        HAS_SLOTS=has_slots,
+        WORD_LOAD=word_load,
+        BLOCK_ROWS=block_rows,
+        num_warps=4,
+    )
+    return out

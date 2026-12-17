@@ -42,6 +42,27 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestDSV4CompressedPools(CustomTestCase):
+    def test_get_index_k_dequant_cpu_fallback(self):
+        pool = DeepSeekV4IndexerPool(
+            size=8,
+            page_size=4,
+            dtype=torch.bfloat16,
+            index_head_dim=128,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+            use_fp4_indexer=True,
+        )
+        pool.index_k_with_scale_buffer[0].random_(0, 256)
+        empty = pool.get_index_k_dequant(0, torch.empty((0,), dtype=torch.int32))
+        self.assertEqual((tuple(empty.shape), empty.dtype), ((0, 128), torch.bfloat16))
+        full = pool.get_index_k_dequant(0)
+        self.assertEqual((tuple(full.shape), full.dtype), ((8, 128), torch.bfloat16))
+        rows = pool.get_index_k_dequant(0, torch.tensor([5, 1], dtype=torch.int32))
+        self.assertTrue(
+            torch.equal(rows.view(torch.uint16), full[[5, 1]].view(torch.uint16))
+        )
+
     def test_checkpoint_pages_alias_complete_rings_and_exclude_trailing_rows(self):
         for dtype in (torch.float16, torch.bfloat16, torch.float32):
             with self.subTest(dtype=dtype):

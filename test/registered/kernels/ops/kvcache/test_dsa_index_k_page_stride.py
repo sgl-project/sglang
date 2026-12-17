@@ -13,6 +13,7 @@ the kernels widen them, including when the page table or locations are int32.
 from __future__ import annotations
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -23,9 +24,12 @@ from sglang.kernels.ops.kvcache.dsa_fused_store_index_cache import (
 )
 from sglang.kernels.ops.kvcache.dsa_index_k_cache import _get_k_and_s_triton
 from sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache import (
+    gather_dequant_fp4_index_k,
     gather_fp4_index_k,
     store_fp4_index_k_cache,
 )
+from sglang.srt.layers.quantization.fp8 import DSV4_DEQUANT_FP4_TABLE
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4IndexerPool
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -457,6 +461,118 @@ def test_cutedsl_paged_mqa_logits_reads_strided_view():
 
     assert torch.equal(logits[1], logits[0])
     _assert_outside_untouched(entries, offset, FP8_PAGE_BYTES)
+
+
+def test_gather_dequant_fp4_index_k_cases():
+    _skip_if_unavailable()
+
+    def ref_dequant(buf: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+        s = slots.to(torch.int64)
+        page, off = (s // PAGE_SIZE)[:, None], (s % PAGE_SIZE)[:, None]
+        u = buf[page, off * 64 + torch.arange(64, device=buf.device)].view(torch.uint8)
+        codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)
+        vals = DSV4_DEQUANT_FP4_TABLE.to(buf.device)[codes.long()].flatten(1)
+        exps = (
+            buf[page, PAGE_SIZE * 64 + off * 4 + torch.arange(4, device=buf.device)].to(
+                torch.int32
+            )
+            & 0xFF
+        )
+        return (
+            vals * torch.exp2(exps.float() - 127.0).repeat_interleave(32, dim=-1)
+        ).to(torch.bfloat16)
+
+    def check_eq(got: torch.Tensor, ref: torch.Tensor):
+        assert torch.equal(got.view(torch.uint16), ref.view(torch.uint16))
+
+    # Each row pairs one UE8M0 exponent with all 16 E2M1 codes.
+    t_slots = 256
+    pool = DeepSeekV4IndexerPool(
+        size=t_slots,
+        page_size=PAGE_SIZE,
+        dtype=torch.bfloat16,
+        index_head_dim=HEAD_DIM,
+        layer_num=1,
+        device="cuda",
+        enable_memory_saver=False,
+        use_fp4_indexer=True,
+    )
+    t_buf = pool.index_k_with_scale_buffer[0]
+    ids = torch.arange(t_slots, device="cuda")
+    lo = torch.arange(0, 16, 2, dtype=torch.uint8, device="cuda")
+    pages = t_buf[: t_slots // PAGE_SIZE]
+    pages[:, : PAGE_SIZE * 64] = (lo | ((lo + 1) << 4)).repeat(PAGE_SIZE * 8)
+    pages[:, PAGE_SIZE * 64 :] = (
+        ids.to(torch.uint8).repeat_interleave(4).view(-1, PAGE_SIZE * 4)
+    )
+    ref = ref_dequant(t_buf, ids)
+    with patch(
+        "sglang.kernels.ops.kvcache.dsv4_fp4_index_k_cache.gather_dequant_fp4_index_k",
+        wraps=gather_dequant_fp4_index_k,
+    ) as fused:
+        check_eq(pool.get_index_k_dequant(0, ids), ref)
+        fused.assert_called_once_with(
+            t_buf, ids, page_size=PAGE_SIZE, pool_size=t_slots
+        )
+        fused.reset_mock()
+        pool.index_k_page8 = True
+        check_eq(pool.get_index_k_dequant(0, ids), ref)
+        fused.assert_not_called()
+
+    # >2 GiB strided view, int32/strided/None/empty slots, and unaligned byte view.
+    packed, entries, strided, offset = _boundary_pages(FP4_PAGE_BYTES, 29)
+    loc64, loc32 = _boundary_loc(torch.int64), _boundary_loc(torch.int32)
+    ref_b = ref_dequant(packed, loc64)
+    check_eq(gather_dequant_fp4_index_k(strided, loc64, page_size=PAGE_SIZE), ref_b)
+    check_eq(gather_dequant_fp4_index_k(strided, loc32, page_size=PAGE_SIZE), ref_b)
+    check_eq(
+        gather_dequant_fp4_index_k(strided, loc64[::3], page_size=PAGE_SIZE),
+        ref_dequant(packed, loc64[::3]),
+    )
+    _assert_outside_untouched(entries, offset, FP4_PAGE_BYTES)
+
+    empty = gather_dequant_fp4_index_k(
+        packed, torch.empty((0,), dtype=torch.int32, device="cuda"), page_size=PAGE_SIZE
+    )
+    assert (empty.shape, empty.dtype) == ((0, HEAD_DIM), torch.bfloat16)
+    small = packed[:4].contiguous()
+    check_eq(
+        gather_dequant_fp4_index_k(small, None, page_size=PAGE_SIZE, pool_size=t_slots),
+        ref_dequant(small, ids),
+    )
+
+    unaligned = torch.full(
+        (4, FP4_PAGE_BYTES + 16), SENTINEL, dtype=torch.uint8, device="cuda"
+    )[:, 1 : 1 + FP4_PAGE_BYTES]
+    unaligned.copy_(small)
+    sub = loc32[:8] % t_slots
+    assert unaligned.storage_offset() % 4 == 1
+    check_eq(
+        gather_dequant_fp4_index_k(unaligned, sub, page_size=PAGE_SIZE),
+        ref_dequant(small, sub.long()),
+    )
+
+    # CUDA Graph capture/replay + exact transient HBM allocation.
+    n = 16384
+    b_buf = torch.randint(
+        0, 256, (n // PAGE_SIZE, FP4_PAGE_BYTES), dtype=torch.uint8, device="cuda"
+    )
+    b_slots = torch.randperm(n, dtype=torch.int64, device="cuda")
+    gather_dequant_fp4_index_k(b_buf, b_slots, page_size=PAGE_SIZE)
+    torch.cuda.synchronize()
+    cg = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(cg):
+        cg_out = gather_dequant_fp4_index_k(b_buf, b_slots, page_size=PAGE_SIZE)
+    cg.replay()
+    torch.cuda.synchronize()
+    check_eq(cg_out, ref_dequant(b_buf, b_slots))
+
+    torch.cuda.reset_peak_memory_stats()
+    base = torch.cuda.memory_allocated()
+    out = gather_dequant_fp4_index_k(b_buf, b_slots, page_size=PAGE_SIZE)
+    torch.cuda.synchronize()
+    assert torch.cuda.max_memory_allocated() - base == n * 256
+    del out
 
 
 if __name__ == "__main__":
