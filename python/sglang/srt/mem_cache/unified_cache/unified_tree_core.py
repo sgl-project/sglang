@@ -508,12 +508,14 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.mamba_path_cap_counts_host = False
         self.has_swa_host_pool = False
         self.enable_session_radix_cache = params.enable_session_radix_cache
+        eviction_policy = params.eviction_policy.lower()
         self.eviction_strategy = get_eviction_strategy(
-            params.eviction_policy.lower(), params.eviction_policy_config
+            eviction_policy, params.eviction_policy_config
         )
+        self.eviction_uses_hit_count = eviction_policy in ("lfu", "slru")
         # The node _tlru_* lens are read only by TLRUStrategy.get_priority;
         # every other policy skips the per-insert bookkeeping entirely.
-        self.tlru_bookkeeping = params.eviction_policy.lower() == "tlru"
+        self.tlru_bookkeeping = eviction_policy == "tlru"
 
         # ``device`` is derived from the construction-time allocator; the
         # allocator/pool themselves are owned by the cache, not the tree.
@@ -1283,6 +1285,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _inc_hit_count_and_check(self, node: UnifiedTreeNode) -> bool:
         """Increment hit count; check whether a write backup should be fired."""
+        if self.is_write_back and not self.eviction_uses_hit_count:
+            return False
         if node.evicted:
             return False
         node.hit_count += 1
@@ -1625,6 +1629,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def _should_backup_after_insert(self, state: _InsertWalkState) -> bool:
         """Check whether the insert target needs a Host backup."""
+        if self.is_write_back and not self.eviction_uses_hit_count:
+            return False
         if state.is_new_leaf:
             # Under write-back this only counts the hit and returns False.
             leaf_end = state.total_prefix_length + len(state.target_node.key)

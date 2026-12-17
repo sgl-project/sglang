@@ -1447,10 +1447,22 @@ class TestHiCacheChunkBoundaryBackup(UnifiedRadixCacheHiCacheFixtures, CustomTes
 
 
 class TestHiCacheWriteBackHitCount(UnifiedRadixCacheHiCacheFixtures, CustomTestCase):
-    """Under write-back, inserts still count hits, so lfu/slru rank a reused
-    prefix above a newer one-shot prefix; the count fires no insert backup."""
+    """Write-back counts hits only for eviction and never backs up on insert."""
 
     cfg = CacheConfig()
+
+    def test_lru_skips_hit_count_under_write_back(self):
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        self._init_hicache(cache, write_policy="write_back")
+        seq = self._make_seq(1, 4)
+        self._insert(cache, allocator, req_to_token_pool, seq)
+        node = match_prefix(cache, seq).last_device_node
+        self.assertEqual(cache.tree_core.get_node_hit_count(node), 0)
+
+        self._insert(cache, allocator, req_to_token_pool, seq)
+        self.assertEqual(cache.tree_core.get_node_hit_count(node), 0)
+        self.assertFalse(cache.tree_core.is_backuped(node))
+        cache.sanity_check()
 
     def _evict_one_shot_before_reused(self, eviction_policy):
         cfg = replace(self.cfg, eviction_policy=eviction_policy)
