@@ -2807,5 +2807,61 @@ class TestErgoRocmGuards(CustomTestCase):
             self._declare(gfx95=False)
 
 
+class TestJinaOCRDtypeGuard(CustomTestCase):
+    """Configs Jina-OCR cannot serve must fail while the arguments resolve.
+
+    The inherited DeepSeek-OCR encoder casts local crops to bfloat16, so any other
+    dtype fails on the first page that needs crops, after the server is already up.
+    """
+
+    @staticmethod
+    def _declare(text_dtype="bfloat16", top_dtype=None, **server_args):
+        from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
+
+        # The runtime dtype comes from the text config, so the check must too.
+        kwargs = {"dtype": top_dtype} if top_dtype else {}
+        hf_config = DeepseekVLV2Config(
+            architectures=["JinaOCRForCausalLM"],
+            language_config={"torch_dtype": text_dtype},
+            **kwargs,
+        )
+        sa = ServerArgs(model_path="dummy", **server_args)
+        sa.resolve_once()
+        return collect_model_override_declarations("JinaOCRForCausalLM", sa, hf_config)
+
+    def test_bfloat16_is_accepted(self):
+        for dtype in ("auto", "bfloat16"):
+            with self.subTest(dtype=dtype):
+                self._declare(dtype=dtype)
+
+    def test_a_checkpoint_declaring_dtype_only_in_its_text_config_is_accepted(self):
+        # No top-level dtype would resolve --dtype auto to float16 if read from there.
+        self._declare(text_dtype="bfloat16", top_dtype=None, dtype="auto")
+
+    def test_other_dtypes_are_rejected(self):
+        # --dtype float16/float32, and --dtype auto on a float16 checkpoint.
+        for kw in (
+            {"dtype": "float16"},
+            {"dtype": "float32"},
+            {"text_dtype": "float16"},
+        ):
+            with self.subTest(**kw), self.assertRaisesRegex(ValueError, "bfloat16"):
+                self._declare(**kw)
+
+    def test_the_text_config_dtype_wins_over_the_top_level_one(self):
+        with self.assertRaisesRegex(ValueError, "bfloat16"):
+            self._declare(text_dtype="float16", top_dtype="bfloat16", dtype="auto")
+
+    def test_dp_attention_is_rejected(self):
+        # The target and draft embeddings reduce across the whole TP group, but
+        # DP-attention ranks serve different tokens.
+        with self.assertRaisesRegex(ValueError, "DP attention"):
+            self._declare(tp_size=2, attn_dp_size=2)
+
+    def test_tensor_parallelism_and_dp_replicas_are_accepted(self):
+        self._declare(tp_size=2)
+        self._declare(tp_size=2, dp_size=2)
+
+
 if __name__ == "__main__":
     unittest.main()

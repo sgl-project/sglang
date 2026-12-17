@@ -44,6 +44,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek import DeepseekDecoderLayer
 from sglang.srt.models.deepseek_ocr import DeepseekOCRForCausalLM
+from sglang.srt.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +167,17 @@ class JinaOCRForCausalLMNextN(nn.Module):
     ]
     _shared_param_names = {"model.embed_tokens.weight", "lm_head.weight"}
 
+    # The draft resolves the same shared-expert layout as the target it drafts for.
+    @staticmethod
+    def shared_experts_fusion_disable_reason(hf_config, quant_config):
+        return JinaOCRForCausalLM.shared_experts_fusion_disable_reason(
+            hf_config, quant_config
+        )
+
+    @staticmethod
+    def num_fusable_shared_experts(hf_config) -> int:
+        return JinaOCRForCausalLM.num_fusable_shared_experts(hf_config)
+
     def __init__(
         self,
         *,
@@ -220,8 +232,8 @@ class JinaOCRForCausalLMNextN(nn.Module):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @staticmethod
     def _map_weight_name(name: str) -> Optional[str]:

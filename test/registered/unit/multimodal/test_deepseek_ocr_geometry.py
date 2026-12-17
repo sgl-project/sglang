@@ -1,5 +1,5 @@
 """A large square page must get Jina-OCR's 3x3 local crop grid, while DeepSeek-OCR
-stays capped at 6 crops.
+stays capped at 6 crops. Jina-OCR takes one page per prompt.
 """
 
 import unittest
@@ -12,6 +12,7 @@ from transformers import ProcessorMixin
 from sglang.srt.configs.deepseek_ocr import DeepseekOCRProcessor
 from sglang.srt.configs.jina_ocr import JinaOCRHFProcessor
 from sglang.srt.multimodal.processors.deepseek_ocr import apply_ocr_geometry
+from sglang.srt.multimodal.processors.jina_ocr import require_single_image
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -57,6 +58,15 @@ class TestDeepseekOcrGeometry(CustomTestCase):
 
             self.assertEqual(spatial_crop.tolist(), [expected_grid])
             self.assertEqual(images_crop.shape[1], expected_grid[0] * expected_grid[1])
+
+    def test_jina_rejects_more_than_one_page(self):
+        # Two pages would otherwise reach the model with every page's crops and
+        # crash its crop reshape, after the request was already scheduled.
+        with self.assertRaisesRegex(ValueError, "one image per request"):
+            require_single_image(image_data=["a.png", "b.png"])
+
+        for accepted in (None, [], ["a.png"]):
+            require_single_image(image_data=accepted)
 
 
 if __name__ == "__main__":
