@@ -29,9 +29,9 @@ import torch
 
 from sglang.srt.configs.cosmos3 import Cosmos3Config
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.loader import DefaultModelLoader
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_model
 
 
