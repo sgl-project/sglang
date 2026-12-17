@@ -1,11 +1,14 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp4Config
-from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
+from sglang.srt.models.glm5_next import (
+    Glm5NextForConditionalGeneration,
+    _stage_expert_weights,
+)
 from sglang.srt.models.glm5_next_nextn import Glm5NextForConditionalGenerationNextN
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -35,6 +38,22 @@ RADIXARK_EXCLUDE_MODULES = [
 
 
 class TestGlm5NextModelOpt(CustomTestCase):
+    def test_pin_oom_keeps_checkpoint_order_and_stops_staging(self):
+        weight = torch.empty(512 * 1024, dtype=torch.uint8)
+        names = [f"model.layers.0.mlp.experts.{i}.up_proj.weight" for i in range(40)]
+        with (
+            patch.object(torch.cuda, "current_device", return_value=0),
+            patch.object(torch.cuda, "set_device"),
+            patch.object(
+                torch.Tensor, "pin_memory", side_effect=torch.OutOfMemoryError
+            ) as pin,
+        ):
+            loaded = list(_stage_expert_weights((name, weight) for name in names))
+        self.assertEqual([name for name, _ in loaded], names)
+        self.assertTrue(all(tensor is weight for _, tensor in loaded))
+        self.assertGreater(pin.call_count, 0)
+        self.assertLess(pin.call_count, len(names))
+
     def _config(self, exclude_modules):
         config = ModelOptFp4Config(
             is_checkpoint_nvfp4_serialized=True,

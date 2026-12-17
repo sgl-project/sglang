@@ -2,6 +2,8 @@ import functools
 import logging
 import math
 from array import array
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from typing import Iterable, List, Optional, Tuple, Union
 
@@ -144,9 +146,11 @@ from sglang.srt.multimodal.mm_utils import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_forward,
     get_lora,
+    get_memory,
     get_mm,
     get_model,
     get_parallel,
@@ -1672,6 +1676,46 @@ class Glm5NextModel(nn.Module):
         return hidden_states, aux_hidden_states
 
 
+def _stage_expert_weights(weights):
+    pending = deque()
+    stage = True
+
+    def ready():
+        nonlocal stage
+        name, weight, task = pending.popleft()
+        if task is None:
+            return name, weight
+        try:
+            return name, task.result()
+        except torch.OutOfMemoryError:
+            if stage:
+                logger.warning("Insufficient pinned memory to stage expert weights")
+                stage = False
+            return name, weight
+
+    with ThreadPoolExecutor(
+        max_workers=4,
+        initializer=torch.cuda.set_device,
+        initargs=(torch.cuda.current_device(),),
+    ) as pool:
+        for name, weight in weights:
+            task = None
+            if (
+                stage
+                and ".mlp.experts." in name
+                and weight.device.type == "cpu"
+                and 512 * 1024 <= weight.nbytes <= 4 * 1024 * 1024
+                and not weight.is_pinned()
+            ):
+                task = pool.submit(weight.pin_memory)
+            pending.append((name, weight, task))
+            # Limit queued pinned copies to 16 x 4 MiB and drain in checkpoint order.
+            if len(pending) == 16:
+                yield ready()
+        while pending:
+            yield ready()
+
+
 class Glm5NextForConditionalGeneration(nn.Module):
     supports_pd_decode_metadata_only_mm_inputs = True
 
@@ -2219,6 +2263,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
         fuse_qkv_a_proj = getattr(self, "fuse_qkv_a_proj", False)
         cached_a_proj: dict[str, torch.Tensor] = {} if fuse_qkv_a_proj else None
         qc = self.quant_config
+        if (
+            _is_cuda
+            and not is_nextn
+            and qc is not None
+            and qc.get_name() == "modelopt_fp4"
+            and get_model().load_format in ("auto", "safetensors")
+            and get_spec().speculative_algorithm is None
+            and get_memory().enable_hisparse
+            and get_disagg().disaggregation_mode == "decode"
+            and not get_disagg().enable_pd_role_switch
+            and get_parallel().tp_size == 1
+        ):
+            weights = _stage_expert_weights(weights)
         if qc is not None and qc.get_name() in {"awq", "awq_marlin", "moe_wna16"}:
             fused_cat_dim = 1
         else:
