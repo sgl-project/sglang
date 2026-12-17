@@ -1,18 +1,20 @@
-"""Where the canary's labels sit: one row per token slot, in a paged view.
+"""One fixed label schema, with placement described by the pool's strides.
 
-Slot ``s`` is row ``[s // page_size, s % page_size]`` of a
-``[pages, page_size, label_bytes]`` uint8 view, with padding allowed between
-rows and pages. A flat buffer, a label column inside larger token entries and a label
-region of each (page, layer)-major page are all such views.
+Slot s is [s // page_size, s % page_size] of a [pages, page_size, bytes] view.
+A dedicated label region stores consecutive labels one label width apart. In
+token-major storage the token stride spans the entire entry, including KV.
+The page stride can include other regions in either layout.
 """
 
 from __future__ import annotations
+
+from typing import Final
 
 import torch
 
 from sglang.kernels.ops.kv_canary import consts
 
-_LABEL_BYTES = consts.CANARY_FIELDS_PER_SLOT * 8
+LABEL_BYTES: Final[int] = consts.CANARY_FIELDS_PER_SLOT * torch.int64.itemsize
 
 
 def as_label_rows(canary_buf: torch.Tensor) -> torch.Tensor:
@@ -33,23 +35,23 @@ def as_label_rows(canary_buf: torch.Tensor) -> torch.Tensor:
             f"kv-canary: the bytes of a label row must be packed, got strides {rows.stride()}"
         )
     pages, page_size, width = rows.shape
-    if width < _LABEL_BYTES:
+    if width < LABEL_BYTES:
         raise ValueError(
-            f"kv-canary: a label row needs {_LABEL_BYTES} bytes, got {width}"
+            f"kv-canary: a label row needs {LABEL_BYTES} bytes, got {width}"
         )
     if page_size == 0:
         raise ValueError("kv-canary: label page size must be positive")
     # Only the label bytes belong to us. The last row needs no trailing padding.
-    page_stride, row_stride, _ = rows.stride()
-    page_span = (page_size - 1) * row_stride + _LABEL_BYTES
-    if (page_size > 1 and row_stride < _LABEL_BYTES) or (
+    page_stride, token_stride, _ = rows.stride()
+    page_span = (page_size - 1) * token_stride + LABEL_BYTES
+    if (page_size > 1 and token_stride < LABEL_BYTES) or (
         pages > 1 and page_stride < page_span
     ):
         raise ValueError(
             f"kv-canary: label rows or pages overlap for shape {rows.shape} "
             f"and strides {rows.stride()}"
         )
-    return rows if width == _LABEL_BYTES else rows[..., :_LABEL_BYTES]
+    return rows if width == LABEL_BYTES else rows[..., :LABEL_BYTES]
 
 
 def num_label_rows(canary_buf: torch.Tensor) -> int:
@@ -65,7 +67,7 @@ def needs_page_addressing(rows: torch.Tensor) -> bool:
 
 
 def label_rows_on_host(canary_buf: torch.Tensor) -> torch.Tensor:
-    """A host copy of the four int64 fields per slot, excluding padding."""
+    """A host copy of each slot's int64 fields, excluding padding."""
     rows = as_label_rows(canary_buf)
     # A copy even on the host, so a reference may update it before storing it back.
     flat = rows.detach().to("cpu", copy=True).reshape(-1, rows.shape[2]).contiguous()

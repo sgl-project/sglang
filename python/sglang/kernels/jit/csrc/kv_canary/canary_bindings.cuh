@@ -29,13 +29,13 @@ inline LabelRows match_label_rows(tvm::ffi::TensorView view, host::SymbolicDevic
   const int64_t page_size = view.size(1);
   const int64_t page_stride_bytes = view.stride(0);
   // A one-row page steps its rows by pages.
-  const int64_t row_stride_bytes = page_size == 1 ? page_stride_bytes : view.stride(1);
-  CHECK_HOST(view.size(2) >= static_cast<int64_t>(kCanaryFieldsPerSlot * sizeof(int64_t)))
-      << "canary: a label row needs " << kCanaryFieldsPerSlot * sizeof(int64_t) << " bytes, got " << view.size(2);
-  const bool packed = page_size == 1 || page_stride_bytes == page_size * row_stride_bytes;
+  const int64_t token_stride_bytes = page_size == 1 ? page_stride_bytes : view.stride(1);
+  constexpr int64_t kLabelBytes = kCanaryFieldsPerSlot * sizeof(int64_t);
+  CHECK_HOST(view.size(2) == kLabelBytes) << "canary: expected " << kLabelBytes << " label bytes, got " << view.size(2);
+  const bool packed = page_size == 1 || page_stride_bytes == page_size * token_stride_bytes;
   CHECK_HOST(PAGED != packed) << "canary: PAGED=" << PAGED << " for a label view with page_size=" << page_size
-                              << ", page stride " << page_stride_bytes << ", row stride " << row_stride_bytes;
-  return LabelRows{static_cast<uint8_t*>(view.data_ptr()), page_size, page_stride_bytes, row_stride_bytes};
+                              << ", page stride " << page_stride_bytes << ", token stride " << token_stride_bytes;
+  return LabelRows{static_cast<uint8_t*>(view.data_ptr()), page_size, page_stride_bytes, token_stride_bytes};
 }
 
 // The Python wrapper passes four device views and a small CPU parameter table.
@@ -64,7 +64,7 @@ inline void match_real_kv_sources(
     const auto* row = fields + i * kRealKvSourceFieldsPerEntry;
     auto& src = sources[i];
     src.tensor = static_cast<const uint8_t*>(buffer.data_ptr());
-    src.row_stride_bytes = buffer.stride(0);
+    src.page_stride_bytes = buffer.stride(0);
     src.page_size = row[kRealKvSourceFieldPageSize];
     src.token_stride_bytes = row[kRealKvSourceFieldTokenStrideBytes];
     src.read_bytes_per_segment = row[kRealKvSourceFieldReadBytesPerSegment];

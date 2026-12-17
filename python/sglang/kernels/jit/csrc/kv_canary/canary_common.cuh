@@ -11,9 +11,10 @@ namespace canary {
 
 // Device-side handle for one real-KV source; RealKvSource in kv_canary/verify.py states the layout.
 struct RealKvSourceHandle {
-  const uint8_t* tensor;         // raw uint8 byte pointer to the source tensor
-  int64_t row_stride_bytes;      // tensor.stride(0) in bytes: one row per page
-  int64_t segment_stride_bytes;  // between a slot's segments within its row
+  const uint8_t* tensor;      // raw uint8 byte pointer to the source tensor
+  int64_t page_stride_bytes;  // tensor.stride(0) in bytes: one row per page
+  // The five source parameters arrive as int32. Widen before multiplying offsets.
+  int32_t segment_stride_bytes;  // between a slot's segments within its row
   int32_t page_size;
   int32_t token_stride_bytes;  // between consecutive slots of one segment
   int32_t read_bytes_per_segment;
@@ -40,11 +41,11 @@ SGL_DEVICE uint64_t real_kv_fold_one_source(const RealKvSourceHandle& src, int64
   const bool partial = mode == RealKvHashMode::kPartial;
   const int32_t num_segments = partial ? 1 : src.num_segments;
   const int64_t read_bytes = partial ? static_cast<int64_t>(16) : src.read_bytes_per_segment;
-  const uint8_t* slot_bytes = src.tensor + (slot_idx / src.page_size) * src.row_stride_bytes +
+  const uint8_t* slot_bytes = src.tensor + (slot_idx / src.page_size) * src.page_stride_bytes +
                               (slot_idx % src.page_size) * static_cast<int64_t>(src.token_stride_bytes);
   uint64_t acc = 0ULL;
   for (int32_t segment = 0; segment < num_segments; ++segment) {
-    const uint8_t* segment_bytes = slot_bytes + segment * src.segment_stride_bytes;
+    const uint8_t* segment_bytes = slot_bytes + static_cast<int64_t>(segment) * src.segment_stride_bytes;
     for (int64_t byte_offset = 0; byte_offset < read_bytes; byte_offset += 16) {
       const uint4 vec = *reinterpret_cast<const uint4*>(segment_bytes + byte_offset);
       acc = splitmix64(acc ^ (static_cast<uint64_t>(vec.x) | (static_cast<uint64_t>(vec.y) << 32)));
@@ -104,24 +105,23 @@ SGL_DEVICE void record_violation(const ViolationSink& sink, const ViolationRow& 
   }
 }
 
-// The label row of slot s sits at base + (s / page_size) * page_stride_bytes
-// + (s % page_size) * row_stride_bytes. A packed view (one row per page, or
-// page_stride_bytes == page_size * row_stride_bytes) is addressed flat, as
-// base + s * row_stride_bytes, with no division.
+// Each label has the same fields. In token-major storage the stride includes
+// the rest of the token entry. Packed pages use a single stride across slots.
 struct LabelRows {
   uint8_t* base;
   int64_t page_size;
   int64_t page_stride_bytes;
-  int64_t row_stride_bytes;
+  int64_t token_stride_bytes;
 };
 
 template <bool PAGED>
 SGL_DEVICE int64_t* label_row(const LabelRows& rows, int64_t slot_idx) {
   int64_t offset;
   if constexpr (PAGED) {
-    offset = (slot_idx / rows.page_size) * rows.page_stride_bytes + (slot_idx % rows.page_size) * rows.row_stride_bytes;
+    offset =
+        (slot_idx / rows.page_size) * rows.page_stride_bytes + (slot_idx % rows.page_size) * rows.token_stride_bytes;
   } else {
-    offset = slot_idx * rows.row_stride_bytes;
+    offset = slot_idx * rows.token_stride_bytes;
   }
   return reinterpret_cast<int64_t*>(rows.base + offset);
 }

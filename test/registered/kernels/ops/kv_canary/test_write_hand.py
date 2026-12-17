@@ -956,6 +956,53 @@ class TestRealKvHash:
         assert slot7[3] == to_signed_int64(_hand_fold_all(pattern_slot7))
         assert slot3[3] != slot7[3]
 
+    @pytest.mark.parametrize(
+        "mode, fold",
+        [
+            (consts.RealKvHashMode.ALL, _hand_fold_all),
+            (consts.RealKvHashMode.PARTIAL, _hand_fold_partial),
+        ],
+    )
+    def test_fingerprint_is_independent_of_layout(self, mode, fold) -> None:
+        """The same token bytes in NHD, HND and vectorized K must hash identically."""
+        # Two pages, four slots per page, three heads of two 16-byte chunks.
+        nhd = (
+            (torch.arange(2 * 4 * 3 * 32, device=_DEVICE) % 251)
+            .byte()
+            .view(2, 4, 3, 32)
+        )
+        hnd = nhd.transpose(1, 2).contiguous()
+        vectorized = hnd.view(2, 3, 4, 2, 16).transpose(2, 3).contiguous()
+        slots = [3, 4, 6]
+        expected = [
+            to_signed_int64(fold(bytes(nhd.view(8, 96)[slot].tolist())))
+            for slot in slots
+        ]
+        for layout, segments, stride in [
+            (nhd, 1, 96),
+            (hnd, 3, 32),
+            (vectorized, 6, 16),
+        ]:
+            source = RealKvSource(
+                tensor=layout.view(2, -1),
+                page_size=4,
+                token_stride_bytes=stride,
+                read_bytes_per_segment=stride,
+                num_segments=segments,
+                segment_stride_bytes=4 * stride,
+            )
+            pair = _make_default_buf_pair()
+            _run_write(
+                buf_pair=pair,
+                input_ids=[11, 12, 13],
+                positions=[0, 1, 2],
+                out_cache_loc=slots,
+                real_kv_sources_pair=((source,), (source,)),
+                real_kv_hash_mode=mode,
+            )
+            hashes = pair[0].view(torch.int64)[slots, consts.CANARY_FIELD_REAL_KV_HASH]
+            assert hashes.tolist() == expected, layout.shape
+
     def test_a_slot_folds_its_bytes_of_each_segment_in_order(self) -> None:
         """With 4 slots, 2 heads and 16 bytes per head,
         token 1 of a page sits at bytes [16, 32) and [80, 96) of it. Its
@@ -1243,11 +1290,12 @@ class TestPseudoMode:
 # byte 48, a 320-byte (page, layer)-major page keeps its label rows from byte 192.
 _PLACEMENT_PAGE_SIZE = 4
 _PLACEMENT_NUM_PAGES = 6
-_PLACEMENTS = ("flat", "token_major", "layer_major")
+_PLACEMENTS = ("flat", "token_major", "paged_token_major", "layer_major")
 # Byte offsets in each arena of the labels of slots 3, 4 and 6.
 _LABEL_OFFSETS = {
     "flat": (96, 128, 192),
     "token_major": (336, 432, 624),
+    "paged_token_major": (336, 448, 640),
     "layer_major": (288, 512, 576),
 }
 
@@ -1257,6 +1305,7 @@ def _arena(placement: str) -> torch.Tensor:
     shape = {
         "flat": (num_slots, CANARY_SLOT_BYTES),
         "token_major": (num_slots, 96),
+        "paged_token_major": (_PLACEMENT_NUM_PAGES, 400),
         "layer_major": (_PLACEMENT_NUM_PAGES, 320),
     }[placement]
     return torch.zeros(shape, dtype=torch.uint8, device=_DEVICE)
@@ -1268,6 +1317,10 @@ def _label_view(placement: str, arena: torch.Tensor) -> torch.Tensor:
     if placement == "token_major":
         # Four trailing bytes belong to the entry. Only the label is int64 data.
         return arena[:, 48:84]
+    if placement == "paged_token_major":
+        # Each 400-byte page holds four 96-byte entries and 16 trailing bytes.
+        entries = arena[:, :384].view(_PLACEMENT_NUM_PAGES, _PLACEMENT_PAGE_SIZE, 96)
+        return entries[:, :, 48 : 48 + CANARY_SLOT_BYTES]
     return arena[:, 192:320].view(
         _PLACEMENT_NUM_PAGES, _PLACEMENT_PAGE_SIZE, CANARY_SLOT_BYTES
     )
