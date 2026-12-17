@@ -22,7 +22,6 @@ from sglang.srt.kv_canary.storage.api import (
     IdTranslation,
     PoolKind,
 )
-from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
@@ -302,6 +301,10 @@ def _index_key_source(
     pool: DSATokenToKVPool, *, read_bytes: int
 ) -> tuple[RealKvSource, ...]:
     """Read one index key per slot, excluding the scales at the end of each page."""
+    from sglang.srt.layers.attention.dsa.utils import (
+        aiter_can_use_preshuffle_paged_mqa,
+    )
+
     # Pooled keys span tokens. Replicated DCP packs several [keys][scales]
     # pages into a single buffer row, so a token stride would cross scales.
     if pool.index_page_size != pool.page_size:
