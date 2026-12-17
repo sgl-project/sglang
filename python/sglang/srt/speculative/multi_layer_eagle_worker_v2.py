@@ -1270,7 +1270,9 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                         batch_output.logits_output.hidden_states,
                         batch_output.next_token_ids,
                         iteration_ids=iteration_ids,
-                        mm_input_embeds=batch_output.logits_output.mm_input_embeds,
+                        mm_input_embeds=getattr(
+                            batch_output.logits_output, "mm_input_embeds", None
+                        ),
                     )
                 )
             return batch_output
