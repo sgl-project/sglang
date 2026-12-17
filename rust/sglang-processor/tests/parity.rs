@@ -212,9 +212,8 @@ fn check_case(
             // recorded as an error), while the parity renderer declines media
             // so multimodal hosts can route to their MM pipeline.
             Err(TemplateError::NeedsRenderFallback { message })
-                if (text_only_media_error
-                    && (message.contains("media") || message.contains("non-text")))
-                    || message.starts_with("Kimi K3") =>
+                if text_only_media_error
+                    && (message.contains("media") || message.contains("non-text")) =>
             {
                 Ok(())
             }

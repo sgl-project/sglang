@@ -641,7 +641,7 @@ impl ChatFormatter {
         let (flatten_text_parts, flatten_tool_text_parts) = self.text_part_flattening();
         let (messages, continuation) = match self {
             // SGLang's K3 encoder splits a trailing assistant turn off only to continue it.
-            ChatFormatter::KimiK3 if !continuing => None,
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 if !continuing => None,
             _ => prepare_typed_messages(
                 request,
                 continuing,

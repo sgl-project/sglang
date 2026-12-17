@@ -91,7 +91,22 @@ fn kimi_tokens_match_sglang_on(backend: TokenizerBackend) {
                 .repeat(repeat as usize)
                 .into();
         }
-        let ids = formatter.encode(&tokenizer, &request).unwrap();
+        let result = formatter.encode(&tokenizer, &request);
+        if let Some(error) = case["error"].as_str() {
+            let err = result.expect_err(&format!(
+                "{}: Python rejected request: {error}",
+                case["name"]
+            ));
+            let expected = error.trim_end_matches('.');
+            let actual = format!("{err:#}");
+            assert!(
+                actual.contains(expected),
+                "{}: expected error containing {expected:?}, got {actual}",
+                case["name"]
+            );
+            continue;
+        }
+        let ids = result.unwrap_or_else(|error| panic!("{}: {error}", case["name"]));
         let mut hash = Sha256::new();
         for id in &ids {
             hash.update(id.to_le_bytes());
@@ -105,12 +120,51 @@ fn kimi_tokens_match_sglang_on(backend: TokenizerBackend) {
         );
     }
     let request = json!({"messages":[{"role":"user","content":"hi"}], "chat_template_kwargs":{"thinking_effort":null}});
-    assert!(formatter.encode(&tokenizer, &request).is_err());
+    let err = formatter.encode(&tokenizer, &request).unwrap_err();
+    assert!(format!("{err:#}").contains("thinking_effort"), "{err:#}");
     // SGLang's `_validate_request` rejects a required tool_choice without tools.
     let request = json!({"messages":[{"role":"user","content":"hi"}], "tool_choice":"required"});
-    assert!(formatter.encode(&tokenizer, &request).is_err());
+    let err = formatter.encode(&tokenizer, &request).unwrap_err();
+    assert!(format!("{err:#}").contains("tool choice"), "{err:#}");
     // Media renders on the engine; the router never forwards ids for it.
     let image = json!({"type":"image_url","image_url":{"url":"https://example.com/a.png"}});
     let request = json!({"messages":[{"role":"user","content":[image]}]});
-    assert!(formatter.encode(&tokenizer, &request).is_err());
+    let err = formatter.encode(&tokenizer, &request).unwrap_err();
+    assert!(format!("{err:#}").contains("media"), "{err:#}");
+}
+
+#[test]
+fn kimi_k31_router_formatter_routes_k31_effort_semantics() {
+    let fixture = fixture::tokenizer();
+    std::fs::write(
+        fixture.path().join("config.json"),
+        r#"{"model_type":"kimi_k31"}"#,
+    )
+    .unwrap();
+    let path = fixture.path().join("tiktoken.model");
+    let path = path.to_str().unwrap();
+    let tokenizer = adapter::load(path).unwrap();
+    let formatter = ChatFormatter::load("served-alias", path).unwrap().unwrap();
+
+    // Kimi-K3.1 encodes supported efforts through `ProcessorFormatter::KimiK31`.
+    let low_req = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "low"
+    });
+    let ids = formatter.encode(&tokenizer, &low_req).unwrap();
+    assert!(!ids.is_empty());
+
+    // Unlike Kimi-K3 (which maps "medium" to "high"), Kimi-K3.1 preserves "medium"
+    // and declines it cleanly to the engine until Dynamo supports it.
+    let medium_req = json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "medium"
+    });
+    let err = formatter.encode(&tokenizer, &medium_req).unwrap_err();
+    assert!(format!("{err:#}").contains("medium"), "{err:#}");
+
+    // Without config.json, display-name fallback must still select K3.1.
+    let no_config = ChatFormatter::kimi_native(None, "moonshotai/Kimi-K3.1").unwrap();
+    let err = no_config.encode(&tokenizer, &medium_req).unwrap_err();
+    assert!(format!("{err:#}").contains("medium"), "{err:#}");
 }

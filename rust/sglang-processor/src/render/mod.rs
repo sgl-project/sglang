@@ -121,6 +121,8 @@ pub enum ChatFormatter {
     /// Dynamo's K3 formatter: [`Self::render_prompt`] keeps Dynamo's request
     /// semantics, while [`Self::render_request`] follows SGLang's.
     KimiK3,
+    /// Kimi-K3.1 (`model_type == "kimi_k31"`), which adds `"medium"` effort.
+    KimiK31,
     /// MiniMax-M3's and M3.1's Jinja template, which `render_request` renders as SGLang does.
     MiniMaxM3 {
         formatter: PromptFormatter,
@@ -164,6 +166,7 @@ pub struct PreparedChat {
     pub(crate) chunking: PromptChunking,
     #[cfg_attr(not(feature = "tokenizer"), allow(dead_code))]
     pub(crate) add_special_tokens: bool,
+    pub(crate) truncate_prompt_to: Option<i64>,
 }
 
 impl PreparedChat {
@@ -174,11 +177,25 @@ impl PreparedChat {
             ids: None,
             chunking: PromptChunking::None,
             add_special_tokens: false,
+            truncate_prompt_to: None,
         }
     }
 
     pub fn into_text(self) -> String {
         self.prompt.into_text() + &self.continuation
+    }
+
+    /// Apply the prepared prompt's token limit before appending the continuation.
+    #[cfg(any(feature = "tokenizer", test))]
+    pub(crate) fn truncate_prompt_ids(&self, ids: &mut Vec<i32>) {
+        if let Some(length) = self.truncate_prompt_to {
+            let limit = usize::try_from(length.unsigned_abs()).unwrap_or(usize::MAX);
+            ids.truncate(if length < 0 {
+                ids.len().saturating_sub(limit)
+            } else {
+                limit
+            });
+        }
     }
 }
 
@@ -326,6 +343,11 @@ impl ChatFormatter {
                         message: error.to_string(),
                     })
             }
+            ChatFormatter::KimiK31 => KimiK3Formatter::new_k31(true)
+                .render_prompt(request)
+                .map_err(|error| TemplateError::Renderer {
+                    message: error.to_string(),
+                }),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
                 // Typed messages serialize straight to JSON, skipping minijinja.
                 let messages = match request.typed_messages() {
@@ -357,8 +379,8 @@ impl ChatFormatter {
     /// dispatching; callers that need full chat-field validation first can use
     /// [`Self::prepare_chat`] or [`Self::validate_chat_input`]. Generic
     /// HuggingFace Jinja templates (`HuggingFace { jinja: Some(_), .. }`),
-    /// Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Legacy, MiniMax-M3, Qwen3.8
-    /// and StepFun render this way; downgraded/native
+    /// Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Kimi K3.1, Legacy,
+    /// MiniMax-M3, Qwen3.8 and StepFun render this way; downgraded/native
     /// `HuggingFace { jinja: None, .. }` and Kimi K2.5 decline with
     /// [`TemplateError::NeedsRenderFallback`] and use [`Self::render_prompt`]
     /// or [`Self::prepare_chat_compat`].
@@ -378,6 +400,11 @@ impl ChatFormatter {
         }
         let prepared =
             self.render_chat_request(&request, default_kwargs, ChatInput::Chat, false)?;
+        if prepared.truncate_prompt_to.is_some() {
+            return Err(TemplateError::NeedsRenderFallback {
+                message: "token-level truncation requires encoding the prompt".into(),
+            });
+        }
         Ok((prepared.prompt, prepared.continuation))
     }
 
@@ -422,8 +449,10 @@ impl ChatFormatter {
             ChatFormatter::Glm53(formatter, _, _) => {
                 render_glm53(formatter, request, default_kwargs, input).map(text)
             }
-            ChatFormatter::KimiK3 => {
-                return render_kimi_k3(request, default_kwargs, input).map_err(TemplateError::from);
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => {
+                let is_k31 = matches!(self, ChatFormatter::KimiK31);
+                return render_kimi_k3(is_k31, request, default_kwargs, input)
+                    .map_err(TemplateError::from);
             }
             ChatFormatter::MiniMaxM3 {
                 formatter,
@@ -656,7 +685,11 @@ impl ChatFormatter {
         // templates and native `chat_encoding_spec` encoders reject explicit
         // `add_generation_prompt` with 400.
         let needs_compat = match self {
-            Self::Legacy(_) | Self::KimiK3 | Self::DeepSeekV4(_) | Self::DeepSeekV41(_) => {
+            Self::Legacy(_)
+            | Self::KimiK3
+            | Self::KimiK31
+            | Self::DeepSeekV4(_)
+            | Self::DeepSeekV41(_) => {
                 return Err(TemplateError::Renderer {
                     message: "add_generation_prompt is supported only with a Jinja chat template."
                         .into(),
@@ -713,7 +746,7 @@ impl ChatFormatter {
     }
 
     fn validate_model_request(&self, request: &Value) -> Result<(), TemplateError> {
-        if matches!(self, Self::KimiK3) {
+        if matches!(self, Self::KimiK3 | Self::KimiK31) {
             models::validate_kimi_request(request).map_err(RenderError::Failed)?;
         }
         Ok(())
@@ -726,7 +759,7 @@ impl ChatFormatter {
     /// Whether a host may fall back to typed compatibility rendering when
     /// `prepare_chat` declines a request.
     pub fn allows_compat_fallback(&self) -> bool {
-        !matches!(self, Self::KimiK3)
+        !matches!(self, Self::KimiK3 | Self::KimiK31)
     }
 
     /// Whether this formatter can serve OpenAI requests through `/generate`
@@ -758,6 +791,28 @@ impl ChatFormatter {
         self.prepare_chat_with(request, defaults, options)?
             .encode(tokenizer)
             .map_err(TemplateError::Tokenize)
+    }
+
+    /// Select `KimiK31` vs `KimiK3` matching `dynamo_renderer::kimi_k3_formatter_for`:
+    /// `model_type` is authoritative; fall back to display name only when absent.
+    pub fn kimi_k3_for(model_type: Option<&str>, display_name: &str) -> Self {
+        let is_k31 = match model_type {
+            Some(model_type) => model_type.eq_ignore_ascii_case("kimi_k31"),
+            None => {
+                let lower = display_name.to_ascii_lowercase();
+                [
+                    "kimi-k3.1",
+                    "kimi_k3.1",
+                    "kimik3.1",
+                    "kimi-k31",
+                    "kimi_k31",
+                    "kimik31",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle))
+            }
+        };
+        if is_k31 { Self::KimiK31 } else { Self::KimiK3 }
     }
 
     /// DeepSeek-V4 or V4.1 through deepseek-recipe; `tokenizer_json`, the
@@ -842,6 +897,7 @@ impl ChatFormatter {
             | ChatFormatter::DeepSeekV41(_)
             | ChatFormatter::Glm53(..)
             | ChatFormatter::KimiK3
+            | ChatFormatter::KimiK31
             | ChatFormatter::MiniMaxM3 { .. }
             | ChatFormatter::Qwen38 { .. }
             | ChatFormatter::Step3p5 { .. } => None,
@@ -897,7 +953,7 @@ impl ChatFormatter {
             | ChatFormatter::Step3p5 { thinking, .. } => {
                 thinking.default_policy().apply(args, named_tool_choice)
             }
-            ChatFormatter::KimiK3 => ThinkingTemplates::native(true, true)
+            ChatFormatter::KimiK3 | ChatFormatter::KimiK31 => ThinkingTemplates::native(true, true)
                 .default_policy()
                 .apply(args, named_tool_choice),
             ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_) => {
@@ -1268,9 +1324,10 @@ pub enum TemplateError {
 mod tests {
     use std::collections::HashMap;
 
+    use dynamo_renderer::RenderedPrompt;
     use serde_json::json;
 
-    use super::{ChatFormatter, ChatPrepareOptions, TemplateError};
+    use super::{ChatFormatter, ChatPrepareOptions, PreparedChat, TemplateError};
 
     fn from_template(template: &str) -> ChatFormatter {
         ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap()
@@ -1278,7 +1335,7 @@ mod tests {
 
     #[test]
     fn explicit_renderers_decline_assistant_thinking_content_parts() {
-        let formatters: [(&str, ChatFormatter); 6] = [
+        let formatters: [(&str, ChatFormatter); 7] = [
             (
                 "glm53",
                 from_template(
@@ -1308,6 +1365,7 @@ mod tests {
                 ),
             ),
             ("kimi_k3", ChatFormatter::KimiK3),
+            ("kimi_k31", ChatFormatter::KimiK31),
         ];
         assert!(matches!(formatters[0].1, ChatFormatter::Glm53(..)));
         assert!(matches!(formatters[1].1, ChatFormatter::Beam { .. }));
@@ -1759,6 +1817,27 @@ mod tests {
                 );
             }
             other => panic!("expected Renderer validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prepared_chat_truncate_prompt_ids_handles_positive_negative_and_bounds() {
+        let cases: &[(Option<i64>, &[i32])] = &[
+            (None, &[10, 20, 30, 40, 50]),
+            (Some(3), &[10, 20, 30]),
+            (Some(0), &[]),
+            (Some(10), &[10, 20, 30, 40, 50]),
+            (Some(-2), &[10, 20, 30]),
+            (Some(-5), &[]),
+            (Some(-99), &[]),
+        ];
+        for &(limit, expected) in cases {
+            let mut prepared =
+                PreparedChat::new(RenderedPrompt::text(String::new()), String::new());
+            prepared.truncate_prompt_to = limit;
+            let mut ids = vec![10, 20, 30, 40, 50];
+            prepared.truncate_prompt_ids(&mut ids);
+            assert_eq!(ids, expected, "limit={limit:?}");
         }
     }
 }
