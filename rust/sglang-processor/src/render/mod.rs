@@ -246,8 +246,9 @@ impl ChatFormatter {
     /// `chat_template_kwargs`, returning the prompt and the
     /// `continue_final_message` prefix SGLang tokenizes separately.
     /// The body must be one SGLang's `ChatCompletionRequest` accepts; it is not
-    /// re-validated. Only Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, MiniMax-M3,
-    /// Qwen3.8 and StepFun render this way; others use [`Self::render_prompt`].
+    /// re-validated. Beam, DeepSeek-V4, V4.1, GLM-5.3, Kimi K3, Legacy,
+    /// MiniMax-M3, Qwen3.8 and StepFun render this way; others use
+    /// [`Self::render_prompt`].
     pub fn render_request(
         &self,
         request: Value,
@@ -310,9 +311,23 @@ impl ChatFormatter {
                 default_kwargs,
             )
             .map(text),
+            ChatFormatter::Legacy(legacy) => {
+                let continuing = continues_final_message(&request)
+                    .map_err(|message| TemplateError::Renderer { message })?;
+                return legacy
+                    .render_raw_with_continuation(&request, default_kwargs, continuing)
+                    .map(|prompt| (RenderedPrompt::text(prompt), String::new()));
+            }
             _ => Err(RenderError::Declined("this formatter's requests".into())),
         }
         .map_err(template_error)
+    }
+
+    /// Whether prompts from this formatter encode with tokenizer special tokens
+    /// (`add_special_tokens=true` for legacy conversation templates, `false` for
+    /// Jinja and native templates).
+    pub fn adds_special_tokens_on_encode(&self) -> bool {
+        matches!(self, ChatFormatter::Legacy(_))
     }
 
     /// Placeholder tokens this formatter emits in

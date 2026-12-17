@@ -6,8 +6,8 @@ use dynamo_renderer::deepseek::v32::DeepSeekV32Formatter;
 use dynamo_renderer::{PromptFormatter, kimi_k3_formatter_for, native_formatter_for};
 
 use super::legacy::infer_legacy_template_from_model_path;
-use super::loader::DeveloperErrors;
-use super::{ChatFormatter, TemplateError, ThinkingTemplates, load_chat_formatter};
+use super::loader::{DeveloperErrors, LoadChatFormatterOptions, load_chat_formatter_with_options};
+use super::{ChatFormatter, TemplateError, ThinkingTemplates};
 use crate::model_files::{resolve_chat_template_file, resolve_model_file, resolve_tokenizer_file};
 
 /// Model and template sources used to select a chat formatter.
@@ -22,6 +22,7 @@ pub struct ChatFormatterOptions {
 #[derive(Debug, Default)]
 struct ModelIdentity {
     model_type: Option<String>,
+    version: Option<String>,
     architectures: Vec<String>,
 }
 
@@ -88,6 +89,7 @@ pub fn select_chat_formatter(
             && infer_legacy_template_from_model_path(
                 &config.model_path,
                 identity.model_type.as_deref(),
+                identity.version.as_deref(),
             )
             .is_some()
     };
@@ -98,12 +100,13 @@ pub fn select_chat_formatter(
         .chat_template
         .as_deref()
         .or(discovered_template.as_deref());
-    let loaded = load_chat_formatter(
-        tokenizer_config_file.as_deref(),
-        (!config.model_path.is_empty()).then_some(config.model_path.as_str()),
-        identity.model_type.as_deref(),
-        template_source,
-    );
+    let loaded = load_chat_formatter_with_options(&LoadChatFormatterOptions {
+        config_file: tokenizer_config_file.as_deref(),
+        model_path: (!config.model_path.is_empty()).then_some(config.model_path.as_str()),
+        model_type: identity.model_type.as_deref(),
+        model_version: identity.version.as_deref(),
+        chat_template_arg: template_source,
+    });
     // Python's `resolve_chat_encoding_spec`: a model's own encoder only when it
     // ships no template.
     if matches!(
@@ -211,6 +214,11 @@ fn load_model_identity(config_file: &str) -> ModelIdentity {
         .get("model_type")
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned);
+    let version = config.get("version").and_then(|value| match value {
+        serde_json::Value::String(text) => Some(text.clone()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    });
     let architectures = config
         .get("architectures")
         .and_then(serde_json::Value::as_array)
@@ -224,14 +232,28 @@ fn load_model_identity(config_file: &str) -> ModelIdentity {
         .unwrap_or_default();
     ModelIdentity {
         model_type,
+        version,
         architectures,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use serde_json::json;
+
     use super::{ChatFormatterOptions, select_chat_formatter};
-    use crate::OneOrMany;
+    use crate::{OneOrMany, TemplateError};
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn built_in_chatml_preserves_stop_strings() {
@@ -245,5 +267,87 @@ mod tests {
             panic!("chatml declares multiple stop strings");
         };
         assert_eq!(stops, ["<|endoftext|>", "<|im_end|>"]);
+    }
+
+    /// `select_chat_formatter` reads `config.json["version"]` as either a string
+    /// or number to distinguish `minicpmv-4.5` from `minicpmv` when the path itself
+    /// carries no model name.
+    #[test]
+    fn minicpmv_4_5_selected_from_config_json_version() {
+        let no_defaults = HashMap::new();
+        let plain_body = json!({
+            "model": "opaque",
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        let thinking_body = json!({
+            "model": "opaque",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": true},
+        });
+
+        for (label, config_json, is_v45) in [
+            (
+                "str-45",
+                r#"{"model_type":"minicpmv","version":"4.5"}"#,
+                true,
+            ),
+            ("num-45", r#"{"model_type":"minicpmv","version":4.5}"#, true),
+            (
+                "str-40",
+                r#"{"model_type":"minicpmv","version":"4.0"}"#,
+                false,
+            ),
+        ] {
+            let dir = TempDir(std::env::temp_dir().join(format!(
+                "sglang-config-version-{label}-{}",
+                std::process::id()
+            )));
+            std::fs::create_dir_all(&dir.0).unwrap();
+            std::fs::write(dir.0.join("config.json"), config_json).unwrap();
+            std::fs::write(dir.0.join("chat_template.jinja"), "HF {{ messages }}").unwrap();
+            let path = dir.0.to_str().unwrap().to_owned();
+
+            let (formatter, error) = select_chat_formatter(&ChatFormatterOptions {
+                tokenizer_path: path.clone(),
+                model_path: path,
+                ..Default::default()
+            });
+            assert!(error.is_none(), "{label}: {error:?}");
+            let formatter = formatter.unwrap();
+            assert!(formatter.adds_special_tokens_on_encode(), "{label}");
+
+            let (prompt, continuation) = formatter
+                .render_request(plain_body.clone(), &no_defaults)
+                .unwrap();
+            assert_eq!(continuation, "", "{label}");
+            if is_v45 {
+                assert_eq!(
+                    prompt.as_str(),
+                    "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+                    "{label}"
+                );
+                match formatter.render_request(thinking_body.clone(), &no_defaults) {
+                    Err(TemplateError::NeedsRenderFallback { ref message })
+                        if message.contains("legacy reasoning prefix") => {}
+                    other => panic!("{label}: expected legacy reasoning fallback, got {other:?}"),
+                }
+            } else {
+                assert_eq!(
+                    prompt.as_str(),
+                    "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n\
+                     <|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+                    "{label}"
+                );
+                assert_eq!(
+                    formatter
+                        .render_request(thinking_body.clone(), &no_defaults)
+                        .unwrap()
+                        .0
+                        .as_str(),
+                    prompt.as_str(),
+                    "{label}"
+                );
+            }
+        }
     }
 }

@@ -19,16 +19,37 @@ use super::{
     preserve_messages, prints_arguments_as_xml, takes_content_parts,
 };
 
+#[derive(Default)]
+pub(super) struct LoadChatFormatterOptions<'a> {
+    pub(super) config_file: Option<&'a str>,
+    pub(super) model_path: Option<&'a str>,
+    pub(super) model_type: Option<&'a str>,
+    pub(super) model_version: Option<&'a str>,
+    pub(super) chat_template_arg: Option<&'a str>,
+}
+
 pub fn load_chat_formatter(
     config_file: Option<&str>,
     model_path: Option<&str>,
     model_type: Option<&str>,
     chat_template_arg: Option<&str>,
 ) -> Result<ChatFormatter, TemplateError> {
+    load_chat_formatter_with_options(&LoadChatFormatterOptions {
+        config_file,
+        model_path,
+        model_type,
+        chat_template_arg,
+        ..Default::default()
+    })
+}
+
+pub(super) fn load_chat_formatter_with_options(
+    options: &LoadChatFormatterOptions<'_>,
+) -> Result<ChatFormatter, TemplateError> {
     // Python resolves registry names before looking at the filesystem — and
     // before touching the tokenizer config, so a built-in name works even when
     // `tokenizer_config.json` is absent.
-    if let Some(argument) = chat_template_arg
+    if let Some(argument) = options.chat_template_arg
         && let Some(spec) = builtin_template(argument)
     {
         return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })));
@@ -37,9 +58,13 @@ pub fn load_chat_formatter(
     // Python `load_chat_template` (no `--chat-template`): infer a legacy
     // template from the model path before falling back to the HF template, so
     // a legacy model whose config has no `chat_template` still gets one.
-    if chat_template_arg.is_none()
-        && let Some(model_path) = model_path
-        && let Some(spec) = infer_legacy_template_from_model_path(model_path, model_type)
+    if options.chat_template_arg.is_none()
+        && let Some(model_path) = options.model_path
+        && let Some(spec) = infer_legacy_template_from_model_path(
+            model_path,
+            options.model_type,
+            options.model_version,
+        )
     {
         tracing::info!(%model_path, "inferred legacy chat template from model path");
         return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })));
@@ -47,7 +72,7 @@ pub fn load_chat_formatter(
 
     // Every remaining source builds the HF renderer around the tokenizer
     // config (the template itself, or the argument injected into it).
-    let Some(config_file) = config_file else {
+    let Some(config_file) = options.config_file else {
         return Err(TemplateError::MissingConfig);
     };
 
@@ -55,8 +80,8 @@ pub fn load_chat_formatter(
     let config_text = read_to_string(config_path, "tokenizer config")?;
     let mut config = parse_json(&config_text, config_path, "tokenizer config")?;
 
-    let Some(argument) = chat_template_arg else {
-        return ChatFormatter::from_tokenizer_config_with_type(&config, model_type);
+    let Some(argument) = options.chat_template_arg else {
+        return ChatFormatter::from_tokenizer_config_with_type(&config, options.model_type);
     };
 
     let path = Path::new(argument);
@@ -77,7 +102,7 @@ pub fn load_chat_formatter(
             &mut config,
             Value::String(template.trim_matches('\n').replace("\\n", "\n")),
         )?;
-        return ChatFormatter::from_tokenizer_config_with_type(&config, model_type);
+        return ChatFormatter::from_tokenizer_config_with_type(&config, options.model_type);
     }
 
     let template_text = read_to_string(path, "chat template")?;
@@ -87,10 +112,10 @@ pub fn load_chat_formatter(
     // files carry Conversation fields and are translated below.
     if template.is_string() {
         set_chat_template(&mut config, template)?;
-        ChatFormatter::from_tokenizer_config_with_type(&config, model_type)
+        ChatFormatter::from_tokenizer_config_with_type(&config, options.model_type)
     } else if let Some(chat_template) = template.get("chat_template") {
         set_chat_template(&mut config, chat_template.clone())?;
-        ChatFormatter::from_tokenizer_config_with_type(&config, model_type)
+        ChatFormatter::from_tokenizer_config_with_type(&config, options.model_type)
     } else {
         Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter {
             spec: parse_legacy_template(&template, path)?,
