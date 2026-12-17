@@ -94,8 +94,15 @@ def launch_canary_write_kernel(
     enable_write_input_assert: bool,
     expected_input_tokens: torch.Tensor | None,
     expected_input_positions: torch.Tensor | None,
+    seal: bool = False,
 ) -> None:
     """Write canary fingerprints into one canary buffer per a WritePlan.
+
+    ``seal`` selects the pass (see :class:`~sglang.kernels.ops.kv_canary.verify.CanaryPass`). The head
+    writes each row as below, with no sources, so ``real_kv_hash = 0``; the tail seals it instead: it
+    records a violation for a row whose stored (token, position, prev_hash) is not the one the chain
+    step below computes, then stores only ``real_kv_hash``. A seal skips the write-time input
+    asserts, which the head ran on the same inputs.
 
     Grid: one CUDA block per active write req, single thread per block (chain is intrinsically serial).
     Block r walks entries ``[plan.write_offsets[r], plan.write_offsets[r+1])``. Per chain step ``i``:
@@ -218,6 +225,7 @@ def launch_canary_write_kernel(
             enable_write_input_assert=enable_write_input_assert,
             expected_input_tokens=expected_input_tokens,
             expected_input_positions=expected_input_positions,
+            seal=seal,
         )
         return
 
@@ -252,7 +260,7 @@ def launch_canary_write_kernel(
         real_kv_sources=real_kv_sources, device=canary_buf.device
     )
 
-    module = _jit_canary_write_module(is_paged(label_rows))
+    module = _jit_canary_write_module(is_paged(label_rows), seal)
     module.canary_write_step_cuda(
         label_rows,
         plan.write_offsets,
@@ -281,8 +289,8 @@ def launch_canary_write_kernel(
 
 
 @cache_once
-def _jit_canary_write_module(paged: bool) -> Module:
-    args = make_cpp_args(paged)
+def _jit_canary_write_module(paged: bool, seal: bool) -> Module:
+    args = make_cpp_args(paged, seal)
     return load_jit(
         "kv_canary_write",
         *args,

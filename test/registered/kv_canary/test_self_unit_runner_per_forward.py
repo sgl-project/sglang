@@ -13,7 +13,7 @@ from sglang.srt.kv_canary.expected_inputs import ExpectedInputs
 from sglang.srt.kv_canary.runner import kernel_launcher as kernel_launcher_module
 from sglang.srt.kv_canary.state import ViolationLog
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
-from sglang.test.kv_canary.fixtures import make_buffer_group, make_forward_batch
+from sglang.test.kv_canary.fixtures import make_band, make_forward_batch
 from sglang.test.kv_canary.runner_test_base import (
     CanaryManagerTestCase,
     RecordingEndpoint,
@@ -79,8 +79,8 @@ class TestManagerPerForward(CanaryManagerTestCase):
 class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
     def test_launch_endpoints_per_forward_keeps_padded_token_tensors(self) -> None:
         """Verify endpoint launch preserves contiguous int64 tensor shapes/values through the canonicalizer."""
-        group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        group = make_band(device=self.device)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [101, 0, 0], dtype=torch.int64, device=self.device
@@ -132,8 +132,8 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
         self,
     ) -> None:
         """Verify int32 boundary tensors are promoted to int64 at the launch boundary."""
-        group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        group = make_band(device=self.device)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [101], dtype=torch.int32, device=self.device
@@ -170,8 +170,8 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
         self,
     ) -> None:
         """Verify enable_verify_token_assert=True is plumbed through to the endpoint kwargs."""
-        group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        group = make_band(device=self.device)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [101, 0, 0], dtype=torch.int64, device=self.device
@@ -206,8 +206,8 @@ class TestLaunchEndpointsPerForward(CanaryManagerTestCase):
         self,
     ) -> None:
         """Verify non-contiguous boundary views are materialized contiguous at launch."""
-        group = make_buffer_group(device=self.device)
-        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_K_FULL)
+        group = make_band(device=self.device)
+        endpoint = RecordingEndpoint(kernel_kind=CanaryLaunchTag.HEAD_FULL)
         forward_batch = make_forward_batch(self.device, bs=1, seq_lens_list=(1,))
         forward_batch.input_ids = torch.tensor(
             [[101, 102]], dtype=torch.int64, device=self.device
