@@ -449,6 +449,10 @@ def _bf16_splitk_gemm_out(
         ov = os.environ.get("SGLANG_GDN3_OUT_TACTIC") if (n, k) == (2560, 1536) and m <= 8 else None
         if ov:
             tactic = _splitk_tactic(*(int(v) for v in ov.split(",")))
+        # KAUD1 (read per call, q38_ab key): split-K tactic overrides "m,n,k=mma_m,mma_n,split_k,stages;..."
+        ov = os.environ.get("SGLANG_KAUD1_SK_TACTIC")
+        if ov:
+            tactic = _kaud1_tactic(ov, (m, n, k), tactic)
         views = _tep_pub_peers(x_2d, weight, bias, out, tactic, (m, n, k))
         if views is not None:
             from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_pub import run_splitk_dense_pub
@@ -467,6 +471,14 @@ def _bf16_splitk_gemm_out(
 
 
 _TEP_PUB_READY: set = set()
+
+
+def _kaud1_tactic(ov: str, key, tactic):
+    for item in ov.split(";"):
+        shape, _, tac = item.partition("=")
+        if tuple(int(v) for v in shape.split(",")) == key:
+            return _splitk_tactic(*(int(v) for v in tac.split(",")))
+    return tactic
 
 
 def _tep_rank() -> int:

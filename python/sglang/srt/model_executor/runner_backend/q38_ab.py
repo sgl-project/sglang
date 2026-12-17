@@ -72,6 +72,7 @@ _PDL_MODS = _PDL_EARLY_MODS + [
                      "speculative.q38_mk_mtp.metadata", "activation.softcap")] + ["sglang.srt.models.qwen4_exp"]
 
 KEYS = {
+    "SGLANG_KAUD1_SK_TACTIC": [],  # KAUD1: split-K tactic overrides "m,n,k=tactic;..." (unquant dispatch, per call)
     _EPI: [(_PX, "GDN_VERIFY_CONV_EPILOGUE", _b()), ("sglang.srt.models.qwen3_5", "_GDN_VERIFY_CONV_EPILOGUE", _b()),
            ("sglang.srt.layers.attention.hybrid_linear_attn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b()),
            ("sglang.srt.layers.attention.linear.gdn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b())],
