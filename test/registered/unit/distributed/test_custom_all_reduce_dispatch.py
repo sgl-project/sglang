@@ -76,6 +76,25 @@ class TestRocmCustomAllReduceDispatch(CustomTestCase):
         with patch("sglang.srt.runtime_context.get_context", return_value=Context()):
             self.assertTrue(car._uses_aiter_only_collectives())
 
+    def test_allreduce_fusion_keeps_v2_default(self):
+        class Context:
+            def is_config_namespace_published(self, name):
+                return True
+
+        fusion = SimpleNamespace(
+            comm=SimpleNamespace(enable_aiter_allreduce_fusion=True)
+        )
+        for attn_dp in (False, True):
+            with (
+                patch("sglang.srt.runtime_context.get_context", return_value=Context()),
+                patch("sglang.srt.runtime_context.get_exec", return_value=fusion),
+                patch(
+                    "sglang.srt.runtime_context.get_parallel",
+                    return_value=SimpleNamespace(attn_dp_enabled=attn_dp),
+                ),
+            ):
+                self.assertIs(car._uses_aiter_only_collectives(), attn_dp)
+
     def test_cuda_follows_env_only(self):
         with patch.multiple(car, _is_cuda=True, _is_hip=False):
             self.assertTrue(car._use_custom_all_reduce_v2(None, None))

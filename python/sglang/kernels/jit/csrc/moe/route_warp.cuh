@@ -114,6 +114,215 @@ inline constexpr uint32_t kVecSize = [] {
   return v;
 }();
 
+// One token's routing on one warp. Lane k < K + num_shared gets slot k: the
+// routed experts in ranking order, then the fused shared slots. `s_val` and
+// `s_key` are this warp's 32 * smem_pitch(E / 32) words of shared scratch.
+struct RouteSlot {
+  uint32_t expert;
+  float w;
+};
+
+template <
+    uint32_t E,
+    uint32_t K,
+    uint32_t G,
+    uint32_t TG,
+    Scoring kScoring,
+    typename T,
+    typename TB,
+    bool kBias,
+    bool kMuseSpark>
+SGL_DEVICE RouteSlot route_warp_token_with_bias(
+    const Params& p,
+    const device::AlignedVector<TB, kVecSize<TB, E / 32>> (&bv)[(E / 32) / kVecSize<TB, E / 32>],
+    const uint32_t token,
+    const uint32_t lane_id,
+    float* s_val,
+    uint32_t* s_key) {
+  using namespace device;
+  constexpr bool kSoftmax = kScoring == Scoring::SOFTMAX;
+  constexpr uint32_t L = E / 32;          // experts per lane
+  constexpr uint32_t M = std::min(L, K);  // pops one lane can take
+  constexpr uint32_t V = kVecSize<T, L>;
+  constexpr uint32_t VB = kVecSize<TB, L>;
+  static_assert(E % 32 == 0 && L <= 16 && K >= 1 && K <= 32);
+  static_assert(!kMuseSpark || kScoring == Scoring::SIGMOID);
+  static_assert(kBias || kSoftmax);
+  constexpr uint32_t kPitch = smem_pitch(L);
+  const uint32_t base = lane_id * L;
+
+  // ---- load and score ----
+  const auto row =
+      assume_global(static_cast<const T*>(p.logits) + static_cast<int64_t>(token) * p.logits_stride + base);
+  AlignedVector<T, V> xv[L / V];
+#pragma unroll
+  for (uint32_t i = 0; i < L / V; ++i) {
+    xv[i].load(row, i);
+  }
+
+  float val[L];
+  float biased[L];
+  uint32_t key[L];
+#pragma unroll
+  for (uint32_t j = 0; j < L; ++j) {
+    auto x = cast<float>(xv[j / V][j % V]);
+    if constexpr (kMuseSpark) x *= p.logit_scale;
+    if constexpr (kSoftmax) {
+      // Softmax ranks and weighs the biased logit.
+      val[j] = kBias ? x + cast<float>(bv[j / VB][j % VB]) : x;
+      biased[j] = val[j];
+    } else {
+      val[j] = kScoring == Scoring::SIGMOID ? activation::sigmoid(x) : activation::sqrt_softplus(x);
+      biased[j] = val[j] + cast<float>(bv[j / VB][j % VB]);
+    }
+    // NaN ranks last (as DeepGEMM's mega-gate); + 0 turns -0 into +0.
+    biased[j] = (biased[j] == biased[j]) ? biased[j] + 0.0f : -1e30f;
+    key[j] = order_key(biased[j]);
+    s_val[lane_id * kPitch + j] = val[j];
+  }
+
+  // ---- group selection (noaux_tc): keep TG groups by the sum of their top two ----
+  if constexpr (G > 1) {
+    constexpr uint32_t kLanesPerGroup = 32 / G;
+    static_assert(32 % G == 0 && E / G == kLanesPerGroup * L, "a group must span whole lanes");
+    float t1 = -INFINITY, t2 = -INFINITY;
+#pragma unroll
+    for (uint32_t j = 0; j < L; ++j) {
+      t2 = fmaxf(t2, fminf(t1, biased[j]));
+      t1 = fmaxf(t1, biased[j]);
+    }
+#pragma unroll
+    for (uint32_t off = 1; off < kLanesPerGroup; off *= 2) {
+      const auto o1 = __shfl_xor_sync(0xffffffffu, t1, off);
+      const auto o2 = __shfl_xor_sync(0xffffffffu, t2, off);
+      t2 = fmaxf(fminf(t1, o1), fmaxf(t2, o2));
+      t1 = fmaxf(t1, o1);
+    }
+    const auto score = t1 + t2;
+    const uint32_t group = lane_id / kLanesPerGroup;
+    uint32_t rank = 0;
+#pragma unroll
+    for (uint32_t g = 0; g < G; ++g) {
+      const auto s = __shfl_sync(0xffffffffu, score, g * kLanesPerGroup);
+      rank += (s > score || (s == score && g < group)) ? 1u : 0u;
+    }
+    if (rank >= TG) {
+#pragma unroll
+      for (uint32_t j = 0; j < L; ++j) {
+        key[j] = kKeyDropped;
+      }
+    }
+  }
+
+  // ---- top-K over the lane heads ----
+  // Lane k records round k's (key, lane, earlier pops of the same key from that
+  // lane) and looks the expert id up after the loop.
+#pragma unroll
+  for (uint32_t j = 0; j < L; ++j) {
+    s_key[lane_id * kPitch + j] = key[j];
+  }
+  merge_sort(key);
+  uint32_t my_key = 0, my_lane = 0, my_run = 0;
+  uint32_t top_key = 0, prev_key = 0, prev_lane = 32, run = 0;
+#pragma unroll
+  for (uint32_t k = 0; k < K; ++k) {
+    const auto m = warp::reduce_max(key[0]);
+    const auto winner = warp::reduce_min(key[0] == m ? lane_id : 32u);
+    const bool pop = lane_id == winner;
+#pragma unroll
+    for (uint32_t i = 0; i + 1 < M; ++i) {
+      key[i] = pop ? key[i + 1] : key[i];
+    }
+    key[M - 1] = pop ? kKeyTaken : key[M - 1];
+    run = (m == prev_key && winner == prev_lane) ? run + 1 : 0;
+    prev_key = m;
+    prev_lane = winner;
+    my_key = (lane_id == k) ? m : my_key;
+    my_lane = (lane_id == k) ? winner : my_lane;
+    my_run = (lane_id == k) ? run : my_run;
+    if (k == 0) top_key = m;
+  }
+
+  __syncwarp();
+  uint32_t expert = 0;
+  float w = 0.0f;
+  if (lane_id < K) {
+    uint32_t hits = 0;
+#pragma unroll
+    for (uint32_t j = 0; j < L; ++j) {
+      hits |= (s_key[my_lane * kPitch + j] == my_key ? 1u : 0u) << j;
+    }
+    // Equal keys of one lane pop in id order.
+    for (uint32_t r = 0; r < my_run; ++r) {
+      hits &= hits - 1;
+    }
+    const uint32_t j = __ffs(hits) - 1;
+    expert = my_lane * L + j;
+    w = s_val[my_lane * kPitch + j];
+  }
+
+  // ---- weights ----
+  if constexpr (kMuseSpark) {
+    // MuseSpark: weights summed in selection order, `scale / (sum + eps)` applied once.
+    float sum = __shfl_sync(0xffffffffu, w, 0);
+#pragma unroll
+    for (uint32_t k = 1; k < K; ++k) {
+      sum += __shfl_sync(0xffffffffu, w, k);
+    }
+    w *= ptx::div_full(p.scale, sum + p.renorm_eps);
+    if (lane_id < K && p.expert_map != nullptr) expert = static_cast<uint32_t>(p.expert_map[expert]);
+  } else if constexpr (kSoftmax) {
+    const auto mx = key_to_float(top_key);
+    if (lane_id < K) w = softmax_exp(w, mx);
+    if (!p.renormalize) {
+      float part = 0.0f;
+#pragma unroll
+      for (uint32_t j = 0; j < L; ++j) {
+        part += softmax_exp(val[j], mx);
+      }
+      w = ptx::div_full(w, warp::reduce_sum(part));
+    }
+  }
+  if (!kMuseSpark && p.renormalize) {
+    const auto sum = warp::reduce_sum<1, std::bit_ceil(K)>(w);
+    const auto norm = p.renorm_eps > 0.0f ? sum + p.renorm_eps : (sum > 0.0f ? sum : 1.0f);
+    w = ptx::div_full(w, norm);
+  }
+  if (!kMuseSpark && p.apply_scale) w *= p.scale;
+  if (lane_id >= K) {
+    expert = E + (lane_id - K);
+    w = p.shared_weight;
+  }
+  return {expert, w};
+}
+
+template <
+    uint32_t E,
+    uint32_t K,
+    uint32_t G,
+    uint32_t TG,
+    Scoring kScoring,
+    typename T,
+    typename TB,
+    bool kBias,
+    bool kMuseSpark>
+SGL_DEVICE RouteSlot route_warp_token(
+    const Params& p, const TB* bias, const uint32_t token, const uint32_t lane_id, float* s_val, uint32_t* s_key) {
+  using namespace device;
+  constexpr uint32_t L = E / 32;
+  constexpr uint32_t VB = kVecSize<TB, L>;
+  const uint32_t base = lane_id * L;
+  AlignedVector<TB, VB> bv[L / VB];
+  if constexpr (kBias) {
+#pragma unroll
+    for (uint32_t i = 0; i < L / VB; ++i) {
+      bv[i].load(assume_global(bias + base), i);
+    }
+  }
+  return route_warp_token_with_bias<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(
+      p, bv, token, lane_id, s_val, s_key);
+}
+
 template <
     uint32_t E,
     uint32_t K,
@@ -129,17 +338,11 @@ template <
     uint32_t kNumWarps>
 __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid_constant__ Params p) {
   using namespace device;
-  constexpr bool kSoftmax = kScoring == Scoring::SOFTMAX;
-  constexpr uint32_t L = E / 32;          // experts per lane
-  constexpr uint32_t M = std::min(L, K);  // pops one lane can take
-  constexpr uint32_t V = kVecSize<T, L>;
-  constexpr uint32_t VB = kVecSize<TB, L>;
-  static_assert(E % 32 == 0 && L <= 16 && K >= 1 && K <= 32);
-  static_assert(!kMuseSpark || kScoring == Scoring::SIGMOID);
-  static_assert(kBias || kSoftmax);
   static_assert(!kTokenBias || (kBias && !kMuseSpark));
 
   // Lane rows padded so 128-bit accesses stay conflict-free.
+  constexpr uint32_t L = E / 32;
+  constexpr uint32_t VB = kVecSize<TB, L>;
   constexpr uint32_t kPitch = smem_pitch(L);
   __shared__ float s_val[kNumWarps][32 * kPitch];     // weights (sigmoid) or logits (softmax)
   __shared__ uint32_t s_key[kNumWarps][32 * kPitch];  // unsorted keys, for the id lookup
@@ -192,148 +395,8 @@ __global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid
     return;
   }
 
-  // ---- load and score ----
-  const auto row =
-      assume_global(static_cast<const T*>(p.logits) + static_cast<int64_t>(token) * p.logits_stride + base);
-  AlignedVector<T, V> xv[L / V];
-#pragma unroll
-  for (uint32_t i = 0; i < L / V; ++i) {
-    xv[i].load(row, i);
-  }
-
-  float val[L];
-  float biased[L];
-  uint32_t key[L];
-#pragma unroll
-  for (uint32_t j = 0; j < L; ++j) {
-    auto x = cast<float>(xv[j / V][j % V]);
-    if constexpr (kMuseSpark) x *= p.logit_scale;
-    if constexpr (kSoftmax) {
-      // Softmax ranks and weighs the biased logit.
-      val[j] = kBias ? x + cast<float>(bv[j / VB][j % VB]) : x;
-      biased[j] = val[j];
-    } else {
-      val[j] = kScoring == Scoring::SIGMOID ? activation::sigmoid(x) : activation::sqrt_softplus(x);
-      biased[j] = val[j] + cast<float>(bv[j / VB][j % VB]);
-    }
-    // NaN ranks last (as DeepGEMM's mega-gate); + 0 turns -0 into +0.
-    biased[j] = (biased[j] == biased[j]) ? biased[j] + 0.0f : -1e30f;
-    key[j] = order_key(biased[j]);
-    s_val[warp_id][lane_id * kPitch + j] = val[j];
-  }
-
-  // ---- group selection (noaux_tc): keep TG groups by the sum of their top two ----
-  if constexpr (G > 1) {
-    constexpr uint32_t kLanesPerGroup = 32 / G;
-    static_assert(32 % G == 0 && E / G == kLanesPerGroup * L, "a group must span whole lanes");
-    float t1 = -INFINITY, t2 = -INFINITY;
-#pragma unroll
-    for (uint32_t j = 0; j < L; ++j) {
-      t2 = fmaxf(t2, fminf(t1, biased[j]));
-      t1 = fmaxf(t1, biased[j]);
-    }
-#pragma unroll
-    for (uint32_t off = 1; off < kLanesPerGroup; off *= 2) {
-      const auto o1 = __shfl_xor_sync(0xffffffffu, t1, off);
-      const auto o2 = __shfl_xor_sync(0xffffffffu, t2, off);
-      t2 = fmaxf(fminf(t1, o1), fmaxf(t2, o2));
-      t1 = fmaxf(t1, o1);
-    }
-    const auto score = t1 + t2;
-    const uint32_t group = lane_id / kLanesPerGroup;
-    uint32_t rank = 0;
-#pragma unroll
-    for (uint32_t g = 0; g < G; ++g) {
-      const auto s = __shfl_sync(0xffffffffu, score, g * kLanesPerGroup);
-      rank += (s > score || (s == score && g < group)) ? 1u : 0u;
-    }
-    if (rank >= TG) {
-#pragma unroll
-      for (uint32_t j = 0; j < L; ++j) {
-        key[j] = kKeyDropped;
-      }
-    }
-  }
-
-  // ---- top-K over the lane heads ----
-  // Lane k records round k's (key, lane, earlier pops of the same key from that
-  // lane) and looks the expert id up after the loop.
-#pragma unroll
-  for (uint32_t j = 0; j < L; ++j) {
-    s_key[warp_id][lane_id * kPitch + j] = key[j];
-  }
-  merge_sort(key);
-  uint32_t my_key = 0, my_lane = 0, my_run = 0;
-  uint32_t top_key = 0, prev_key = 0, prev_lane = 32, run = 0;
-#pragma unroll
-  for (uint32_t k = 0; k < K; ++k) {
-    const auto m = warp::reduce_max(key[0]);
-    const auto winner = warp::reduce_min(key[0] == m ? lane_id : 32u);
-    const bool pop = lane_id == winner;
-#pragma unroll
-    for (uint32_t i = 0; i + 1 < M; ++i) {
-      key[i] = pop ? key[i + 1] : key[i];
-    }
-    key[M - 1] = pop ? kKeyTaken : key[M - 1];
-    run = (m == prev_key && winner == prev_lane) ? run + 1 : 0;
-    prev_key = m;
-    prev_lane = winner;
-    my_key = (lane_id == k) ? m : my_key;
-    my_lane = (lane_id == k) ? winner : my_lane;
-    my_run = (lane_id == k) ? run : my_run;
-    if (k == 0) top_key = m;
-  }
-
-  __syncwarp();
-  uint32_t expert = 0;
-  float w = 0.0f;
-  if (lane_id < K) {
-    uint32_t hits = 0;
-#pragma unroll
-    for (uint32_t j = 0; j < L; ++j) {
-      hits |= (s_key[warp_id][my_lane * kPitch + j] == my_key ? 1u : 0u) << j;
-    }
-    // Equal keys of one lane pop in id order.
-    for (uint32_t r = 0; r < my_run; ++r) {
-      hits &= hits - 1;
-    }
-    const uint32_t j = __ffs(hits) - 1;
-    expert = my_lane * L + j;
-    w = s_val[warp_id][my_lane * kPitch + j];
-  }
-
-  // ---- weights ----
-  if constexpr (kMuseSpark) {
-    // MuseSpark: weights summed in selection order, `scale / (sum + eps)` applied once.
-    float sum = __shfl_sync(0xffffffffu, w, 0);
-#pragma unroll
-    for (uint32_t k = 1; k < K; ++k) {
-      sum += __shfl_sync(0xffffffffu, w, k);
-    }
-    w *= ptx::div_full(p.scale, sum + p.renorm_eps);
-    if (lane_id < K && p.expert_map != nullptr) expert = static_cast<uint32_t>(p.expert_map[expert]);
-  } else if constexpr (kSoftmax) {
-    const auto mx = key_to_float(top_key);
-    if (lane_id < K) w = softmax_exp(w, mx);
-    if (!p.renormalize) {
-      float part = 0.0f;
-#pragma unroll
-      for (uint32_t j = 0; j < L; ++j) {
-        part += softmax_exp(val[j], mx);
-      }
-      w = ptx::div_full(w, warp::reduce_sum(part));
-    }
-  }
-  if (!kMuseSpark && p.renormalize) {
-    const auto sum = warp::reduce_sum<1, std::bit_ceil(K)>(w);
-    const auto norm = p.renorm_eps > 0.0f ? sum + p.renorm_eps : (sum > 0.0f ? sum : 1.0f);
-    w = ptx::div_full(w, norm);
-  }
-  if (!kMuseSpark && p.apply_scale) w *= p.scale;
-  if (lane_id >= K) {
-    expert = E + (lane_id - K);
-    w = p.shared_weight;
-  }
+  const auto [expert, w] = route_warp_token_with_bias<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(
+      p, bv, token, lane_id, s_val[warp_id], s_key[warp_id]);
   if (lane_id < k_total) {
     out_w[lane_id] = w;
     out_i[lane_id] = static_cast<int32_t>(expert);
