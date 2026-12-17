@@ -133,6 +133,8 @@ class GenerationBatchResult:
     dllm_block_done: Optional[torch.Tensor] = None
     # The canvas decision can precede sampling and self-conditioning.
     dllm_output_ready: Optional[torch.cuda.Event] = None
+    # Host stop bits are sufficient for scheduling a continuing canvas.
+    dllm_decision_ready: Optional[torch.cuda.Event] = None
     can_run_cuda_graph: bool = False
 
     # PP skip output comm: True when output send/recv was skipped and
@@ -276,9 +278,12 @@ class GenerationBatchResult:
             self.logits_output.hidden_states = _async_d2h(
                 self.logits_output.hidden_states
             )
-        self.next_token_ids = _async_d2h(self.next_token_ids)
         if self.dllm_block_done is not None:
             self.dllm_block_done = _async_d2h(self.dllm_block_done)
+            if self.dllm_output_ready is not None:
+                self.dllm_decision_ready = torch.cuda.Event()
+                self.dllm_decision_ready.record()
+        self.next_token_ids = _async_d2h(self.next_token_ids)
 
         if self.accept_lens is not None:
             self.accept_lens = _async_d2h(self.accept_lens)

@@ -177,11 +177,12 @@ class TestGemma4Renoise(unittest.TestCase):
             dict(stability_threshold=0, confidence_threshold=1.0),
         ):
             alg = Gemma4Renoise(_config(fdfo=True, **kwargs))
-            _, _, possible, done, _, _ = alg.run_canvas(
-                _FakeRunner(), _batch(["a"], 3), [None]
+            req = SimpleNamespace(dllm_block=None, get_extend_ids=lambda: [0] * 3)
+            result = alg.run_overlap(
+                _FakeRunner(), _batch(["a"], 3), SimpleNamespace(reqs=[req])
             )
-            self.assertEqual(possible, [True])
-            self.assertEqual(done.tolist(), [True])
+            self.assertTrue(req.dllm_block.may_finish)
+            self.assertEqual(result.dllm_block_done.tolist(), [True])
 
     def test_sampling_matches_multinomial_and_advances_request_rng(self):
         probabilities = torch.randn(64, 128).softmax(dim=-1)

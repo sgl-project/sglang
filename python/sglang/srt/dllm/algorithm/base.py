@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, List, NamedTuple, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple, Union
 
 import torch
 
@@ -9,7 +9,7 @@ from sglang.srt.dllm.algorithm import get_algorithm
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.model_runner import ModelRunner, ModelRunnerOutput
+from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import is_npu
@@ -192,35 +192,6 @@ def while_masked(tokens: Sequence[int], mask_id: int) -> bool:
 
 
 DeviceState = dict[str, torch.Tensor]
-
-
-class CanvasStepOutput(NamedTuple):
-    forward: ModelRunnerOutput
-    states: list[dict[str, Any]]
-    may_finish: list[bool]
-    done: torch.Tensor
-    commit_ids: torch.Tensor
-    output_ready: Optional[torch.cuda.Event]
-
-
-class CanvasStepAlgorithm(DllmAlgorithm):
-    """FDFO with causal context passes and a device-resident denoising canvas."""
-
-    requires_separate_context_encoding = True
-
-    def run_canvas(
-        self,
-        model_runner: ModelRunner,
-        forward_batch: ForwardBatch,
-        carried: list[Optional[dict[str, Any]]],
-    ) -> CanvasStepOutput:
-        """Prepare each input from its carried state and launch one device step.
-
-        may_finish[i] can be false only if another step is guaranteed.
-        output_ready, when supplied, fences all CPU-visible outputs. The next
-        forward consumes the remaining state in forward-stream order.
-        """
-        raise NotImplementedError
 
 
 class DeviceStepAlgorithm(DllmAlgorithm):

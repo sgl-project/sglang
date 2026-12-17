@@ -62,9 +62,9 @@ For masked blocks, implement [`DeviceStepAlgorithm`](../../python/sglang/srt/dll
 - `init_device_state` optionally returns tensors with a leading batch dimension. [LowConfidence](../../python/sglang/srt/dllm/algorithm/low_confidence.py) needs only token IDs. [JointThreshold](../../python/sglang/srt/dllm/algorithm/joint_threshold.py) also keeps the original prompt mask, edit count and completion flag.
 - `can_lookahead` defaults to false. Use `while_masked` only when a mutable mask guarantees another forward.
 
-For a separate causal context pass, implement [`CanvasStepAlgorithm.run_canvas`](../../python/sglang/srt/dllm/algorithm/base.py). Restore each row’s device state before the forward. Return per-row state, CPU `may_finish` bounds, GPU stop bits and the IDs to commit. If a row might finish, the scheduler reads the decision before the next admission to avoid splitting the batch.
+Algorithms that encode context separately can opt in by implementing [`run_overlap(model_runner, forward_batch, batch)`](../../python/sglang/srt/dllm/algorithm/gemma4_renoise.py). Gemma4Renoise keeps the noisy canvas, sampling generator and history with each request. Only fresh rows initialize new state.
 
-Gemma4Renoise queues the next step while the stability history is too short to stop, or when adaptive stopping is disabled and the step budget allows it. On other steps the copy stream can read the stop bits and argmax IDs as soon as `output_ready` fires. The forward stream independently samples the next noisy canvas and prepares self-conditioning. Only completed rows emit argmax IDs. The next causal pass encodes those IDs into context KV.
+Gemma4Renoise can queue the next step immediately if the step budget permits it and the current history is too short to stop. Otherwise, the copy stream publishes stop bits before copying the argmax IDs. If no row stops, the scheduler can admit the next step while the forward stream prepares the noisy canvas and self-conditioning. If any row stops, the scheduler processes the batch in its original order before admitting more work. Only completed rows commit argmax IDs. The next causal pass encodes those IDs into context KV.
 
 ## DiffusionGemma serving measurements
 

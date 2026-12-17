@@ -15,7 +15,12 @@ from sglang.srt.dllm.algorithm.joint_threshold import JointThreshold
 from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
-from sglang.srt.dllm.overlap import needs_batch_result, resolve_dllm_inputs
+from sglang.srt.dllm.overlap import (
+    DllmBlock,
+    admit_continuing_batch,
+    needs_batch_result,
+    resolve_dllm_inputs,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -24,6 +29,7 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     PrefillAdder,
 )
 from sglang.srt.managers.tp_worker import TpModelWorker
+from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.prefill_budget import PrefillBudget
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, override_platform
@@ -140,6 +146,59 @@ class TestFdfoOverlap(CustomTestCase):
         req.prefix_len = req.extend_end
         req.init_next_round_input()
 
+    def test_stop_event_precedes_id_copy_only_for_early_readback(self):
+        for early in (False, True):
+            with self.subTest(early=early):
+                order = []
+                done = torch.tensor([False])
+                ids = torch.tensor([[2, 5]])
+                result = GenerationBatchResult(
+                    next_token_ids=ids,
+                    dllm_block_done=done,
+                    dllm_output_ready=Mock() if early else None,
+                    copy_done=Mock(),
+                )
+                result.copy_done.record.side_effect = lambda: order.append("complete")
+
+                def copy(tensor):
+                    order.append("stop" if tensor is done else "ids")
+                    return tensor
+
+                with (
+                    patch("sglang.srt.managers.utils._async_d2h", side_effect=copy),
+                    patch("torch.cuda.Event") as event,
+                ):
+                    event.return_value.record.side_effect = lambda: order.append(
+                        "ready"
+                    )
+                    result.copy_to_cpu(False, False)
+                self.assertIs(
+                    result.dllm_decision_ready, event.return_value if early else None
+                )
+                self.assertEqual(
+                    order,
+                    ["stop", "ready", "ids", "complete"]
+                    if early
+                    else ["stop", "ids", "complete"],
+                )
+
+    def test_canvas_admission_reads_only_stop_bits(self):
+        blocks = (DllmBlock(), DllmBlock())
+        status = torch.tensor([False, True])
+        result = SimpleNamespace(
+            dllm_blocks=blocks, dllm_decision_ready=None, dllm_block_done=status
+        )
+        self.assertFalse(admit_continuing_batch(result))
+        result.dllm_decision_ready = Mock()
+        self.assertFalse(admit_continuing_batch(result))
+        self.assertTrue(all(b.may_finish for b in blocks))
+        # The copy becomes visible only at the stop event. No token IDs
+        # or final copy event should be needed in this path.
+        result.dllm_decision_ready.synchronize.side_effect = status.zero_
+        self.assertTrue(admit_continuing_batch(result))
+        self.assertTrue(all(not b.may_finish for b in blocks))
+        self.assertEqual(result.dllm_decision_ready.synchronize.call_count, 2)
+
     def test_canvas_handoff_and_late_stop_copy(self):
         self.config.algorithm = "Gemma4Renoise"
         self.config.requires_separate_context_encoding = True
@@ -207,6 +266,7 @@ class TestFdfoOverlap(CustomTestCase):
             self.assertEqual(resolve(disable_overlap_schedule=True), {})
             for changed in (
                 dict(dllm_algorithm="JointThresholdInDel"),
+                dict(dllm_algorithm="NemotronFastDiffuser"),
                 dict(dllm_fdfo=False),
                 dict(device="cpu"),
                 dict(attn_dp_size=2, tp_size=2),

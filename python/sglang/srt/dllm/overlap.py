@@ -7,16 +7,15 @@ The forward stream carries their tokens and state across batch reordering.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import msgspec
 import torch
 
 if TYPE_CHECKING:
     from sglang.srt.dllm.algorithm.base import (
-        CanvasStepAlgorithm,
         DeviceState,
-        DeviceStepAlgorithm,
+        DllmAlgorithm,
     )
     from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -31,7 +30,6 @@ class DllmBlock(msgspec.Struct, eq=False):
     can_lookahead: Optional[Callable[[Sequence[int], int], bool]] = None
     tokens: Optional[torch.Tensor] = None
     state: Optional[DeviceState] = None
-    canvas: Optional[dict[str, Any]] = None
     may_finish: bool = True
     done: bool = False
 
@@ -58,7 +56,6 @@ class DllmBlock(msgspec.Struct, eq=False):
                 "dLLM step finished despite guaranteeing another forward"
             )
         self.done = True
-        self.canvas = None
         self.tokens = None
         self.state = None
         return True
@@ -74,6 +71,22 @@ def needs_batch_result(batch: ScheduleBatch) -> bool:
         if block is not None and not block.done and block.may_finish:
             return True
     return False
+
+
+def admit_continuing_batch(result: GenerationBatchResult) -> bool:
+    """Admit a continuing batch after just the stop bits arrive.
+
+    If any row stops, keep the ordinary commit/refill path for the entire
+    batch. Only this launch's blocks can be unblocked by its decision.
+    """
+    if result.dllm_decision_ready is None:
+        return False
+    result.dllm_decision_ready.synchronize()
+    if any(result.dllm_block_done.tolist()):
+        return False
+    for block in result.dllm_blocks:
+        block.may_finish = False
+    return True
 
 
 def resolve_dllm_inputs(batch: ScheduleBatch) -> None:
@@ -112,7 +125,7 @@ def resolve_dllm_inputs(batch: ScheduleBatch) -> None:
 
 
 def run_overlap(
-    algorithm: CanvasStepAlgorithm | DeviceStepAlgorithm,
+    algorithm: DllmAlgorithm,
     model_runner: ModelRunner,
     forward_batch: ForwardBatch,
     batch: ScheduleBatch,
@@ -121,7 +134,7 @@ def run_overlap(
     from sglang.srt.managers.utils import GenerationBatchResult
 
     if algorithm.requires_separate_context_encoding:
-        return _run_canvas(algorithm, model_runner, forward_batch, batch)
+        return algorithm.run_overlap(model_runner, forward_batch, batch)
 
     state = algorithm.gather_device_state(
         forward_batch,
@@ -156,48 +169,4 @@ def run_overlap(
         dllm_blocks=tuple(blocks),
         dllm_block_done=done,
         can_run_cuda_graph=out.can_run_graph,
-    )
-
-
-def _run_canvas(
-    algorithm: CanvasStepAlgorithm,
-    model_runner: ModelRunner,
-    forward_batch: ForwardBatch,
-    batch: ScheduleBatch,
-) -> GenerationBatchResult:
-    from sglang.srt.managers.utils import GenerationBatchResult
-
-    if not forward_batch.forward_mode.is_dllm_extend():
-        # A variable-length causal pass has no denoising result. Its KV can
-        # feed the next forward on the same stream without a token handoff.
-        out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
-        for req in batch.reqs:
-            req.dllm_block = DllmBlock(done=True)
-        return GenerationBatchResult(
-            logits_output=out.logits_output,
-            next_token_ids=forward_batch.input_ids.new_empty(0),
-            dllm_blocks=(),
-            can_run_cuda_graph=out.can_run_graph,
-        )
-
-    carried = [req.dllm_block.canvas if req.dllm_block else None for req in batch.reqs]
-    step = algorithm.run_canvas(model_runner, forward_batch, carried)
-    blocks = []
-    for req, state, possible in zip(
-        batch.reqs, step.states, step.may_finish, strict=True
-    ):
-        block = req.dllm_block
-        if block is None:
-            req.dllm_block = block = DllmBlock()
-            req.dllm_incomplete_ids = req.get_extend_ids()
-        block.canvas = state
-        block.may_finish = possible
-        blocks.append(block)
-    return GenerationBatchResult(
-        logits_output=step.forward.logits_output,
-        next_token_ids=step.commit_ids,
-        dllm_blocks=tuple(blocks),
-        dllm_block_done=step.done,
-        dllm_output_ready=step.output_ready,
-        can_run_cuda_graph=step.forward.can_run_graph,
     )
