@@ -83,7 +83,8 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     USE_EXP2: tl.constexpr,
     TRACK_STATE: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # Sequence-heads on grid axis 0: axis 1 stops at 65535.
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_h = i_nh // H, i_nh % H
     if IS_VARLEN:
         bos, eos = (
@@ -339,6 +340,7 @@ def chunk_gated_delta_rule_fwd_h(
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
     chunk_offsets: Optional[torch.Tensor] = None,
+    inplace_v_new: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert not (use_exp2 and g is not None), (
         "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
@@ -371,10 +373,17 @@ def chunk_gated_delta_rule_fwd_h(
 
     h = k.new_empty(B, NT, H, V, K)
 
-    v_new = torch.empty_like(u) if save_new_value else None
+    if save_new_value:
+        # Safe in-place reuse relies on disjoint CTA/chunk RAW access and single-config autotune.
+        if inplace_v_new and u.is_contiguous() and not u.requires_grad:
+            v_new = u
+        else:
+            v_new = torch.empty_like(u)
+    else:
+        v_new = None
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * H)
+        return (N * H, triton.cdiv(V, meta["BV"]))
 
     chunk_gated_delta_rule_fwd_kernel_h_blockdim64[grid](
         k=k,

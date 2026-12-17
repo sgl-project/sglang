@@ -203,6 +203,7 @@ def _admit_row(
     tags,
     enabled,
     success,
+    REGION: tl.constexpr,
     CAPACITY: tl.constexpr,
 ):
     live = tl.load(active + row) != 0
@@ -210,7 +211,7 @@ def _admit_row(
     if live & (tl.load(admitted + row) != 0) & (tl.load(count_valid) != 0):
         slot = tl.load(slots + row).to(tl.int64)
         base = tl.load(bases + row)
-        pos = base // CAPACITY * CAPACITY + tl.arange(0, CAPACITY)
+        pos = base // REGION * REGION + tl.arange(0, REGION)
         actual = tl.load(tags + slot * CAPACITY + pos % CAPACITY)
         history_ok = tl.sum(((pos < base) & (actual != pos)).to(tl.int32), 0) == 0
         ok = history_ok
@@ -231,6 +232,7 @@ def _admit_kernel(
     tags,
     enabled,
     success,
+    REGION: tl.constexpr,
     CAPACITY: tl.constexpr,
 ):
     _admit_row(
@@ -243,6 +245,7 @@ def _admit_kernel(
         tags,
         enabled,
         success,
+        REGION,
         CAPACITY,
     )
 
@@ -266,6 +269,7 @@ def _compress_kernel(
     tags,
     success,
     ADMIT: tl.constexpr,
+    REGION: tl.constexpr,
     CAPACITY: tl.constexpr,
     ROWS: tl.constexpr,
     Z_ROW: tl.constexpr,
@@ -285,6 +289,7 @@ def _compress_kernel(
             tags,
             enabled,
             success,
+            REGION,
             CAPACITY,
         )
     else:
@@ -292,12 +297,12 @@ def _compress_kernel(
     if ok:
         base = tl.load(bases + row)
         end = base + tl.load(lengths + row)
-        first = base // CAPACITY * CAPACITY
-        block_idx = first + block_offset * CAPACITY
-        if block_idx + CAPACITY <= end:
+        first = base // REGION * REGION
+        block_idx = first + block_offset * REGION
+        if block_idx + REGION <= end:
             slot = tl.load(slots + row).to(tl.int64)
             source = tl.load(sources + row).to(tl.int64)
-            pos = block_idx + tl.arange(0, CAPACITY)
+            pos = block_idx + tl.arange(0, REGION)
             ch = tl.arange(0, D)
             history = pos < base
             ring_offset = (slot * CAPACITY + pos % CAPACITY)[:, None] * D + ch[None, :]
@@ -327,7 +332,7 @@ def _compress_kernel(
             packed = _compressed_index_key_bytes(
                 tl.where(history[:, None], rk, ik),
                 tl.where(history[:, None], rz, iz),
-                CAPACITY,
+                REGION,
                 D,
             )
             dest = tl.load(physical + block_offset * ROWS + row).to(tl.int64)
@@ -346,6 +351,7 @@ def _write_ring_kernel(
     index_key_ring,
     compression_logits_ring,
     tags,
+    REGION: tl.constexpr,
     CAPACITY: tl.constexpr,
     BLOCK: tl.constexpr,
     Z_ROW: tl.constexpr,
@@ -383,7 +389,7 @@ def _write_ring_kernel(
         previous = tl.load(tags + slot * CAPACITY + cell, cell < CAPACITY, -1)
         # At a compression boundary no earlier input can be needed again.
         # Invalidate unwritten cells, including stale tags from a reused slot.
-        tag = tl.where(write, pos, tl.where(base % CAPACITY == 0, -1, previous))
+        tag = tl.where(write, pos, tl.where(base % REGION == 0, -1, previous))
         tl.store(tags + slot * CAPACITY + cell, tag, cell < CAPACITY)
 
 
@@ -405,6 +411,7 @@ def step5_dsa_append_ring(
     compression_logits_ring: torch.Tensor,
     ring_positions: torch.Tensor,
     compressed_index_keys: torch.Tensor,
+    region_size: int | None = None,
 ) -> None:
     """Compress completed regions into the FP8 index-key pages, then keep
     each request's newest K/Z inputs in its ring for the next forward."""
@@ -412,6 +419,8 @@ def step5_dsa_append_ring(
     rows = slots.numel()
     max_blocks = physical_blocks.shape[0]
     capacity = index_key_ring.shape[1]
+    region_size = capacity if region_size is None else region_size
+    assert capacity % region_size == 0
     # _compress_kernel reads the ring before _write_ring_kernel overwrites it.
     if max_blocks != 1:
         _admit_kernel[(rows,)](
@@ -423,6 +432,7 @@ def step5_dsa_append_ring(
             ring_positions,
             enabled,
             success,
+            region_size,
             capacity,
             debug=True,
         )
@@ -445,6 +455,7 @@ def step5_dsa_append_ring(
             ring_positions,
             success,
             max_blocks == 1,
+            region_size,
             capacity,
             rows,
             compression_logits.stride(0),
@@ -464,6 +475,7 @@ def step5_dsa_append_ring(
         index_key_ring,
         compression_logits_ring,
         ring_positions,
+        region_size,
         capacity,
         triton.next_power_of_2(capacity),
         compression_logits.stride(0),
