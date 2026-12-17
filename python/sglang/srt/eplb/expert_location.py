@@ -375,6 +375,36 @@ class ExpertLocationMetadata:
 
         self._refresh_mega_gate_maps()
 
+    def install_slot_swaps(self, layer_ids, plan) -> None:
+        """Swap singleton experts in place, retaining local replica preferences."""
+        # Each slot occurs at most once per layer. Read all sources before
+        # writing any destinations, including when CPU and device maps alias.
+        layers, slots, sources = torch.tensor(
+            [
+                (layer, dst, src)
+                for layer in layer_ids
+                for a, b in plan[layer]
+                for dst, src in ((a, b), (b, a))
+            ],
+            dtype=torch.long,
+            device="cpu",
+        ).T
+        logical = self.physical_to_logical_map_cpu[layers, sources]
+        self.physical_to_logical_map_cpu[layers, slots] = logical
+        inverse = self.logical_to_all_physical_map_cpu
+        inverse[layers, logical, 0] = slots.to(inverse.dtype)
+
+        forward = self.physical_to_logical_map
+        layers, slots, logical = torch.stack((layers, slots, logical)).to(
+            forward.device, non_blocking=True
+        )
+        forward[layers, slots] = logical.to(forward.dtype)
+        inverse = self.logical_to_all_physical_map
+        inverse[layers, logical, 0] = slots.to(inverse.dtype)
+        dispatch = self.logical_to_rank_dispatch_physical_map
+        dispatch[layers, logical] = slots.to(dispatch.dtype)
+        self._refresh_mega_gate_maps()
+
     def _refresh_mega_gate_maps(self) -> None:
         for algorithm, (to_physical_map, logical_count) in self._mega_gate_maps.items():
             if algorithm == "static":

@@ -248,7 +248,9 @@ class DecoderReplayTail:
             tail_in_graph
             or get_is_capture_mode()
             or is_unified_kv_triton()
-            or get_global_expert_distribution_recorder().recording
+            or get_global_expert_distribution_recorder().recording_for_batch(
+                forward_batch
+            )
             or not self.runner.warm
             or (tail is not None and tail.cp_metadata is not None)
             or not self._can_capture_moe_bound(forward_batch)

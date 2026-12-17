@@ -1671,6 +1671,12 @@ class Envs:
     # Chunk size for the rebalance expert-weight P2P exchange; set
     # >= num_physical_experts to submit a single batch_isend_irecv.
     SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE = EnvInt(32)
+    SGLANG_EPLB_COV_BLOCK_M = EnvInt(128)
+    SGLANG_EPLB_COV_PAYBACK = EnvInt(1500)
+    # default, batched or peer. Checked across ranks during plan exchange.
+    SGLANG_EPLB_COV_TRANSFER = EnvStr("default")
+    # Extra routed-token cost per moved expert crossing a node boundary.
+    SGLANG_EPLB_COV_CROSS_NODE_COST = EnvInt(0)
     # Reshuffle experts in the elastic scale finalizer, not the next EPLB tick.
     SGLANG_ENABLE_ELASTIC_SCALE_REBALANCE = EnvBool(True)
 
