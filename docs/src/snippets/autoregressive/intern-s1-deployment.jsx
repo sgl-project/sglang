@@ -52,7 +52,7 @@ export const InternS1Deployment = () => {
       h200: { bf16: { tp: 8 }, fp8: { tp: 8, ep: 2 } },
       b200: { bf16: { tp: 8 }, fp8: { tp: 8, ep: 2 } },
       b300: { bf16: { tp: 8 }, fp8: { tp: 8, ep: 2 } },
-      xeon: { bf16: { tp: 6 }, fp8: { tp: 6 } },
+      xeon: { bf16: { tp: 4 }, fp8: { tp: 4 } },
     },
     'S1-mini': {
       baseName: 'S1-mini',
