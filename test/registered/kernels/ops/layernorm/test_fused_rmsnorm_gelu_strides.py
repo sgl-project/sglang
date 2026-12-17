@@ -91,6 +91,19 @@ def test_fused_rmsnorm_strided_views(layout, hidden_dim, dtype):
     torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
 
 
+def test_fused_rmsnorm_post_add_strided_weight():
+    """Post-add reads the matching contiguous row even on the strided weight path."""
+    torch.manual_seed(2)
+    x = torch.randn(7, 513, device="cuda", dtype=torch.bfloat16)
+    residual = torch.randn_like(x)
+    weight = torch.randn(1026, device="cuda", dtype=x.dtype)[::2]
+    expected = (_ref_rmsnorm(x, weight, EPS).float() + residual.float()).to(x.dtype)
+    out = fused_rmsnorm(x, weight, EPS, inplace=True, post_add=residual)
+    assert out.data_ptr() == x.data_ptr()
+    atol, rtol = _tols(x.dtype)
+    torch.testing.assert_close(out, expected, atol=atol, rtol=rtol)
+
+
 @pytest.mark.parametrize(
     "layout", ["contiguous", "row_slice", "row_step", "transposed"]
 )

@@ -154,6 +154,7 @@ def fused_rmsnorm_kernel(
     hidden_dim: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
     UNIT_COL_STRIDE: tl.constexpr,
+    post_add_ptr=None,
 ):
     pid = tl.program_id(axis=0).to(tl.int64)
 
@@ -176,6 +177,10 @@ def fused_rmsnorm_kernel(
     w1 = w1_.to(tl.float32)
 
     a_rms = a / rms * w1
+    if post_add_ptr is not None:
+        r = tl.load(post_add_ptr + pid * hidden_dim + offsets, mask=mask, other=0.0)
+        # Match a separate RMSNorm store followed by an FP32 sum.
+        a_rms = r.to(tl.float32) + a_rms.to(a_.dtype).to(tl.float32)
 
     if UNIT_COL_STRIDE:
         tl.store(
@@ -191,12 +196,16 @@ def fused_rmsnorm_kernel(
         )
 
 
-def fused_rmsnorm(x, weight, eps, inplace=False):
+def fused_rmsnorm(x, weight, eps, inplace=False, *, post_add=None):
     assert x.ndim == 2, f"Expected 2D input, got {x.shape=}"
     bs, hidden_dim = x.shape
     assert weight.ndim == 1 and weight.shape[0] == hidden_dim, (
         f"Expected weight of shape ({hidden_dim},), got {weight.shape}"
     )
+    if post_add is not None:
+        assert post_add.shape == x.shape and post_add.dtype == x.dtype
+        assert post_add.device == x.device and post_add.is_contiguous()
+        assert x.is_contiguous()
     if inplace:
         if (bs > 1 and x.stride(0) == 0) or (hidden_dim > 1 and x.stride(1) == 0):
             raise ValueError(
@@ -232,6 +241,7 @@ def fused_rmsnorm(x, weight, eps, inplace=False):
         eps=eps,
         hidden_dim=hidden_dim,
         UNIT_COL_STRIDE=unit_col_stride,
+        post_add_ptr=post_add,
         **config,
     )
     return output
