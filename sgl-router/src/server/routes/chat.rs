@@ -639,6 +639,9 @@ fn pick_prefill_worker(
         session_id: routing.session_id,
         request_input_tokens: request.input_token_count as u64,
         request_sequence_tokens: request.sequence_token_count as u64,
+        hard_sequence_tokens: request
+            .has_heuristic_image_estimate()
+            .then(|| request.hard_sequence_token_count() as u64),
         request_tokens: request.tokens.as_ref().map(|tokens| tokens.ids.as_slice()),
         cache_namespace: &request.cache_namespace,
         external_prefix: routing.prefix_matches.as_ref(),
@@ -685,6 +688,13 @@ fn pick_decode_worker(
         request_sequence_tokens: request.sequence_token_count as u64,
         requested_max_output_tokens: request.output_tokens,
         expected_peak_sequence_tokens: request.expected_peak_sequence_tokens,
+        hard_sequence_tokens: request
+            .has_heuristic_image_estimate()
+            .then(|| request.hard_sequence_token_count() as u64),
+        hard_expected_peak_sequence_tokens: request
+            .has_heuristic_image_estimate()
+            .then(|| request.hard_expected_peak_sequence_tokens())
+            .flatten(),
         ttft_slo_ms: routing.ttft_slo_ms,
         tps_slo: routing.tps_slo,
         load_snapshot: routing.load_snapshot.as_ref(),

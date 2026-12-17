@@ -111,6 +111,61 @@ impl BucketSelector {
         .collect()
     }
 
+    /// Fallback prefill domains when a heuristic visual-token estimate matched
+    /// no bucket: checks only upper bounds (`max_extend_tokens` and
+    /// `max_context_tokens`) against the non-heuristic text-only count, so an
+    /// overestimate never hard-rejects a valid request (including buckets with
+    /// `min_extend_tokens` configured).
+    pub fn prefill_domains_upper_bound_fallback(
+        &self,
+        workers: &[Arc<Worker>],
+        hard_input_tokens: u64,
+        ttft_slo_ms: Option<u64>,
+    ) -> Vec<CandidateDomain> {
+        let Some(config) = &self.config else {
+            return vec![CandidateDomain::global_prefill(workers)];
+        };
+        let mut specs = self.ordered_specs(
+            BucketStage::Prefill,
+            config.ttft_slo_policy,
+            |spec| {
+                spec.max_extend_tokens
+                    .is_none_or(|max| hard_input_tokens <= max)
+                    && spec
+                        .max_context_tokens
+                        .is_none_or(|max| hard_input_tokens <= max)
+            },
+            |spec| ttft_eligible(spec, ttft_slo_ms),
+        );
+        // Prefer larger upper bounds when falling back from a heuristic overestimate.
+        specs.sort_by_key(|spec| {
+            let cap = spec
+                .max_extend_tokens
+                .unwrap_or(u64::MAX)
+                .min(spec.max_context_tokens.unwrap_or(u64::MAX));
+            (
+                config.ttft_slo_policy != SloBucketPolicy::Disabled
+                    && !ttft_eligible(spec, ttft_slo_ms),
+                std::cmp::Reverse(cap),
+                spec.rank,
+                spec.id.as_str(),
+            )
+        });
+        specs
+            .into_iter()
+            .filter_map(|spec| {
+                let members = self.members(workers, spec);
+                (!members.is_empty()).then(|| {
+                    CandidateDomain::bucket_prefill(
+                        spec.id.clone(),
+                        members,
+                        spec.max_pending_prefill_tokens,
+                    )
+                })
+            })
+            .collect()
+    }
+
     pub fn decode_domains(
         &self,
         workers: &[Arc<Worker>],
@@ -145,6 +200,61 @@ impl BucketSelector {
             (!members.is_empty()).then(|| CandidateDomain::bucket_decode(spec.id.clone(), members))
         })
         .collect()
+    }
+
+    /// Fallback decode domains when a heuristic visual-token estimate matched
+    /// no bucket: checks only upper bounds (`max_sequence_tokens` and
+    /// `max_context_tokens`) against the non-heuristic text-only count.
+    pub fn decode_domains_upper_bound_fallback(
+        &self,
+        workers: &[Arc<Worker>],
+        hard_input_tokens: u64,
+        hard_peak_tokens: Option<u64>,
+        tps_slo: Option<f64>,
+    ) -> Vec<CandidateDomain> {
+        let Some(config) = &self.config else {
+            return vec![CandidateDomain::global_decode(workers)];
+        };
+        if !config
+            .buckets
+            .iter()
+            .any(|spec| spec.stage == BucketStage::Decode)
+        {
+            return vec![CandidateDomain::global_decode(workers)];
+        }
+        let check_tokens = hard_peak_tokens.unwrap_or(hard_input_tokens);
+        let mut specs = self.ordered_specs(
+            BucketStage::Decode,
+            config.tps_slo_policy,
+            |spec| {
+                spec.max_sequence_tokens
+                    .is_none_or(|max| check_tokens <= max)
+                    && spec
+                        .max_context_tokens
+                        .is_none_or(|max| check_tokens <= max)
+            },
+            |spec| tps_eligible(spec, tps_slo),
+        );
+        specs.sort_by_key(|spec| {
+            let cap = spec
+                .max_sequence_tokens
+                .unwrap_or(u64::MAX)
+                .min(spec.max_context_tokens.unwrap_or(u64::MAX));
+            (
+                config.tps_slo_policy != SloBucketPolicy::Disabled && !tps_eligible(spec, tps_slo),
+                std::cmp::Reverse(cap),
+                spec.rank,
+                spec.id.as_str(),
+            )
+        });
+        specs
+            .into_iter()
+            .filter_map(|spec| {
+                let members = self.members(workers, spec);
+                (!members.is_empty())
+                    .then(|| CandidateDomain::bucket_decode(spec.id.clone(), members))
+            })
+            .collect()
     }
 
     /// Finds the prefill bucket containing a global session primary.

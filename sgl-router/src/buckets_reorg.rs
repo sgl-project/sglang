@@ -341,6 +341,17 @@ impl Bucket {
                 .is_none_or(|max| expected_peak_tokens.unwrap_or(input_tokens) <= max)
     }
 
+    /// Check only upper bounds (`limits.max` and `max_context_tokens`).
+    /// Used when falling back from a heuristic visual-token estimate: adding
+    /// images can only increase tokens above `hard_input_tokens`, so a
+    /// `limits.min` floor cannot be proven violated by the text-only count.
+    fn fits_upper_bounds(&self, hard_input_tokens: u64, hard_peak_tokens: Option<u64>) -> bool {
+        self.limits.max.is_none_or(|max| hard_input_tokens <= max)
+            && self
+                .max_context_tokens
+                .is_none_or(|max| hard_peak_tokens.unwrap_or(hard_input_tokens) <= max)
+    }
+
     fn input_capacity(&self) -> u64 {
         self.limits
             .max
@@ -452,9 +463,11 @@ impl BucketResolver {
     }
 
     /// Resolve buckets using a heuristic token count (`estimated_input_tokens`,
-    /// `estimated_peak_tokens`) for preference, falling back to non-heuristic
-    /// (`hard_input_tokens`, `hard_peak_tokens`) bounds if no bucket fits the
-    /// heuristic so an overestimate never hard-rejects a valid request.
+    /// `estimated_peak_tokens`) for preference, falling back to upper-bound-only
+    /// filtering against the non-heuristic (`hard_input_tokens`,
+    /// `hard_peak_tokens`) bounds if no bucket fits the heuristic so an
+    /// overestimate never hard-rejects a valid request (including buckets with
+    /// `limits.min` configured).
     ///
     /// When falling back, buckets are ordered by SLO preference, then largest
     /// `input_capacity()` first (since the request is expected to be larger
@@ -478,12 +491,16 @@ impl BucketResolver {
         if !buckets.is_empty() {
             return Ok(buckets);
         }
-        let mut fallback = self.resolve(
-            hard_input_tokens,
-            hard_peak_tokens,
-            ttft_ms,
-            tokens_per_second,
-        )?;
+        if hard_peak_tokens.is_some_and(|tokens| tokens < hard_input_tokens) {
+            return Err(PickError::InvalidSignal(
+                "expected peak tokens are below input length".into(),
+            ));
+        }
+        let mut fallback: Vec<_> = self
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.fits_upper_bounds(hard_input_tokens, hard_peak_tokens))
+            .collect();
         fallback.sort_by_key(|bucket| {
             let penalty = self.slo_penalty(bucket, ttft_ms, tokens_per_second);
             (
@@ -597,5 +614,20 @@ mod tests {
             .resolve_with_heuristic(3207, Some(3223), 2984, Some(3000), None, None)
             .unwrap();
         assert!(rejected.is_empty());
+
+        // Single bucket with `limits.min = 1024, max_context_tokens = 2048`:
+        // heuristic (4104) exceeds max and text-only (8) is below min, yet the
+        // true image request (e.g. 1450 tokens) fits. Fallback checks upper
+        // bounds only so the bucket is retained instead of returning 400.
+        let mut ranged = bucket("ranged", 2048);
+        ranged.limits.min = Some(1024);
+        let ranged_resolver = BucketResolver::new(vec![ranged]).unwrap();
+        let chosen = ranged_resolver
+            .resolve_with_heuristic(4104, Some(4120), 8, Some(24), None, None)
+            .unwrap();
+        assert_eq!(
+            chosen.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(),
+            vec!["ranged"]
+        );
     }
 }

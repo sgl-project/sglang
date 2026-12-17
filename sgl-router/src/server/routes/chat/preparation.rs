@@ -13,7 +13,7 @@ use crate::proxy::grpc::{sampling_value, RoutingView};
 use crate::server::error::ApiError;
 use crate::server::metrics::{InputIdsForwarding, MediaCounts, MetricsRegistry};
 use crate::server::mm_prefetch::image_meta::{
-    estimate_request_image_tokens, RequestImageTokenEstimate, UNKNOWN_IMAGE_TOKENS,
+    estimate_request_image_tokens, RequestImageTokenEstimate, TokenEstimate, UNKNOWN_IMAGE_TOKENS,
 };
 use crate::server::mm_prefetch::{may_carry_http_image, shared_media_url_policy, PrefetchedMedia};
 use crate::state::kv_events::CacheNamespace;
@@ -455,8 +455,9 @@ impl Preprocessor {
             } else {
                 RequestImageTokenEstimate {
                     image_count: prepared.media.images as usize,
-                    estimated_tokens: (prepared.media.images as usize)
-                        .saturating_mul(UNKNOWN_IMAGE_TOKENS),
+                    estimate: TokenEstimate::Heuristic(
+                        (prepared.media.images as usize).saturating_mul(UNKNOWN_IMAGE_TOKENS),
+                    ),
                     image_url_bytes: None,
                 }
             };
@@ -815,19 +816,17 @@ impl PreparedRequest {
         if est.image_count == 0 {
             return;
         }
+        let visual_tokens = est.estimated_tokens();
         let updated = match &self.tokens {
             // Rendered chat prompt includes one image placeholder token per image.
             Some(tokens) if tokens.rendered_from_chat => self
                 .base_input_tokens
                 .saturating_sub(est.image_count)
-                .saturating_add(est.estimated_tokens)
+                .saturating_add(visual_tokens)
                 .max(1),
             // Text-only fallback tokenization (or caller `input_ids`) does not
             // contain router-rendered image placeholders; do not subtract them.
-            Some(_) => self
-                .base_input_tokens
-                .saturating_add(est.estimated_tokens)
-                .max(1),
+            Some(_) => self.base_input_tokens.saturating_add(visual_tokens).max(1),
             // Untokenized request: strip image URL payload bytes (e.g. inline
             // Base64) before estimating text tokens from body length so image
             // compression ratio does not distort routing.
@@ -836,12 +835,12 @@ impl PreparedRequest {
                     let text_bytes = self.body.len().saturating_sub(url_bytes);
                     let text_tokens = text_bytes / BYTES_PER_TOKEN_ESTIMATE;
                     self.base_input_tokens = text_tokens.max(1);
-                    text_tokens.saturating_add(est.estimated_tokens).max(1)
+                    text_tokens.saturating_add(visual_tokens).max(1)
                 }
-                None => self.base_input_tokens.max(est.estimated_tokens),
+                None => self.base_input_tokens.max(visual_tokens),
             },
         };
-        self.has_heuristic_image_estimate = true;
+        self.has_heuristic_image_estimate = est.estimate.is_heuristic();
         self.input_token_count = updated;
         self.sequence_token_count = updated;
         self.expected_peak_sequence_tokens = self
@@ -3382,7 +3381,7 @@ mod tests {
         // Initial estimate before prefetch (2 images, unknown dimensions -> 2 * 1024).
         req.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 2,
-            estimated_tokens: 2 * UNKNOWN_IMAGE_TOKENS,
+            estimate: TokenEstimate::Heuristic(2 * UNKNOWN_IMAGE_TOKENS),
             image_url_bytes: Some(40),
         });
         assert!(req.has_heuristic_image_estimate());
@@ -3398,7 +3397,7 @@ mod tests {
         // Refined estimate after prefetch resolves exact dimensions (200 + 800 = 1000).
         req.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 2,
-            estimated_tokens: 1000,
+            estimate: TokenEstimate::Heuristic(1000),
             image_url_bytes: Some(40),
         });
         assert_eq!(req.input_token_count, 20 - 2 + 1000);
@@ -3418,7 +3417,7 @@ mod tests {
         });
         text_only.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 3,
-            estimated_tokens: 48,
+            estimate: TokenEstimate::Heuristic(48),
             image_url_bytes: Some(90),
         });
         assert_eq!(text_only.input_token_count, 5 + 48);
@@ -3445,12 +3444,12 @@ mod tests {
         );
         req_small.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 1,
-            estimated_tokens: 16,
+            estimate: TokenEstimate::Heuristic(16),
             image_url_bytes: Some(small_url.len()),
         });
         req_large.apply_image_token_estimate(RequestImageTokenEstimate {
             image_count: 1,
-            estimated_tokens: 16,
+            estimate: TokenEstimate::Heuristic(16),
             image_url_bytes: Some(large_url.len()),
         });
         assert_eq!(req_small.input_token_count, req_large.input_token_count);
