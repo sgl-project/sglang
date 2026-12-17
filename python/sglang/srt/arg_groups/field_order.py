@@ -611,6 +611,7 @@ POSITIONAL_FIELD_ORDER = (
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
     "mm_preprocessing_device",
+    "_allow_legacy_dspine",
     "speculative_token_map_size",
     "speculative_token_map_record",
     "speculative_token_map_record_path",
