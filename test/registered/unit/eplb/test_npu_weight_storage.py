@@ -114,6 +114,9 @@ class TestNpuExpertWeightStorage(CustomTestCase):
                 world_size=1,
                 ranks_per_node=1,
             )
+        # No transport is opened for a local permutation. The updater accepts
+        # the default group and must not submit a send or receive.
+        worker.p2p_group = None
         self.assertEqual(worker.staging_memory()[0], 2 * reference.size(1))
         observed = torch.empty_like(reference, device=full.device)
         routes = torch.empty_like(metadata.logical_to_all_physical_map)
