@@ -98,10 +98,12 @@ from sglang.srt.speculative.dflash_sparse_verify import (
     SparseSupport,
 )
 from sglang.srt.speculative.dflash_utils import (
+    DFlashVerifyHeads,
     _get_or_create_chain_verify_buffers,
     apply_dflash_simulated_acceptance,
     block_accept_tokens,
     can_dflash_use_fused_qkv_proj,
+    check_dflash_sampling_verify_support,
     compute_dflash_sampling_correct_drafts_and_bonus,
     get_dflash_attention_sliding_window_size,
     is_dense_head_weight,
@@ -641,7 +643,6 @@ class DFlashWorkerV2(BaseSpecWorker):
                 transfer_backend=disagg.disaggregation_transfer_backend,
             )
 
-        self._warned_sampling_fallback = False
         self._warned_lilicorr_eager = False
         self._draft_probs_buf = None
         self._full_embed_gpu: Optional[torch.Tensor] = None
@@ -775,11 +776,16 @@ class DFlashWorkerV2(BaseSpecWorker):
             < self.domino_candidate_pool_size
             < int(self.model_runner.model_config.vocab_size)
         )
-        if get_exec().features.enable_watermark and not (
-            (self.selector is not None and self._selector_sampling_enabled)
-            or self._corrector_sampling_enabled
-            or self._lilicorr_sampling_enabled
-            or is_dflash_sampling_verify_available()
+        verify_heads = DFlashVerifyHeads(
+            is_domino=self._is_domino,
+            has_selector=self.selector is not None,
+            selector_sampling=self._selector_sampling_enabled,
+            corrector_sampling=self._corrector_sampling_enabled,
+            lilicorr_sampling=self._lilicorr_sampling_enabled,
+        )
+        if (
+            get_exec().features.enable_watermark
+            and not verify_heads.has_sampled_verify_path()
         ):
             raise ValueError("DFLASH watermarking requires sampled target verification")
         if self._is_domino:
@@ -817,6 +823,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                     prefix_gru=prefix_gru,
                     embed_proj=embed_proj,
                 )
+        check_dflash_sampling_verify_support(verify_heads)
         self._block_verification = get_spec().speculative_use_block_verification
         if (
             self._block_verification
@@ -3413,47 +3420,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             new_seq_lens=new_seq_lens,
         )
 
-    def _validate_phase1_sampling_support(self, batch: ScheduleBatch) -> None:
-        sampling_info = batch.sampling_info
-        if sampling_info.facts.all_greedy:
-            return
-
-        if self.selector is not None:
-            if self._selector_sampling_enabled:
-                return
-            if not self._warned_sampling_fallback and get_parallel().tp_rank == 0:
-                logger.warning(
-                    "DFLASH non-greedy verification is unavailable on this "
-                    "build/device; falling back to greedy argmax verification. "
-                    "The requested sampling distribution will not be preserved; "
-                    "use temperature=0 and top_k=1 for lossless greedy decoding."
-                )
-                self._warned_sampling_fallback = True
-            return
-
-        # The sampled head hands verify the q it drew from, so no fallback is needed.
-        if (
-            self.lilicorr is not None and self._lilicorr_sampling_enabled
-        ) or self._corrector_sampling_enabled:
-            return
-
-        if self.corrector is not None and not is_dflash_sampling_verify_available():
-            raise ValueError(
-                "Non-greedy decoding with a DFLASH transformer corrector requires "
-                "the target-only sampling verification kernel."
-            )
-
-        if (
-            not is_dflash_sampling_verify_available()
-            and not self._warned_sampling_fallback
-            and get_parallel().tp_rank == 0
-        ):
-            logger.warning(
-                "DFLASH non-greedy verification is unavailable on this build/device; "
-                "falling back to greedy argmax verification."
-            )
-            self._warned_sampling_fallback = True
-
     def _make_next_draft_input_prefill(
         self,
         *,
@@ -3486,7 +3452,6 @@ class DFlashWorkerV2(BaseSpecWorker):
             if on_publish is not None:
                 on_publish(batch_output.new_seq_lens)
             return batch_output
-        self._validate_phase1_sampling_support(batch)
         if (
             batch.forward_mode.is_extend()
             or batch.is_extend_in_batch

@@ -7,6 +7,7 @@ from functools import lru_cache
 from numbers import Integral
 from typing import Any, List, Optional, Tuple
 
+import msgspec
 import torch
 import torch.nn.functional as F
 
@@ -29,7 +30,9 @@ from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
 from sglang.srt.runtime_context import (
     get_context,
+    get_disagg,
     get_model,
+    get_parallel,
     get_resources,
     get_schedule,
     get_spec,
@@ -96,6 +99,61 @@ _DFLASH_SAMPLING_VERIFY_AVAILABLE = (
 
 def is_dflash_sampling_verify_available() -> bool:
     return _DFLASH_SAMPLING_VERIFY_AVAILABLE
+
+
+class DFlashVerifyHeads(msgspec.Struct, frozen=True, kw_only=True):
+    """Which draft heads hand target verification the q they sampled from."""
+
+    is_domino: bool
+    has_selector: bool
+    # On wherever the device allows it, selector or not.
+    selector_sampling: bool
+    corrector_sampling: bool
+    lilicorr_sampling: bool
+
+    def has_sampled_verify_path(self) -> bool:
+        # A sampled head hands verify the q it drew from; otherwise only the kernel
+        # samples. Counts every sampled head, even one the proposal never runs.
+        return (
+            (self.has_selector and self.selector_sampling)
+            or self.corrector_sampling
+            or self.lilicorr_sampling
+            or is_dflash_sampling_verify_available()
+        )
+
+    def supports_sampling_verify(self) -> bool:
+        """True when the worker's _accept_block verifies non-greedy rows by sampling."""
+        if self.is_domino:
+            # Domino proposes through its corrector or GRU rollout; selector and
+            # LiLiCorr heads sit unused.
+            return self.corrector_sampling or is_dflash_sampling_verify_available()
+        if self.has_selector:
+            # The selector proposes ahead of a LiLiCorr head.
+            return self.selector_sampling or is_dflash_sampling_verify_available()
+        return self.has_sampled_verify_path()
+
+
+def check_dflash_sampling_verify_support(verify_heads: DFlashVerifyHeads) -> None:
+    # A PD prefill server never verifies.
+    if (
+        get_disagg().disaggregation_mode == "prefill"
+        or verify_heads.supports_sampling_verify()
+    ):
+        return
+    if not get_spec().speculative_dflash_allow_greedy_verification:
+        raise ValueError(
+            "DFLASH cannot verify non-greedy requests by sampling on this "
+            "device with this draft. Pass "
+            "--speculative-dflash-allow-greedy-verification to verify them "
+            "greedily instead, which does not preserve their sampling "
+            "distribution."
+        )
+    if get_parallel().tp_rank == 0:
+        logger.warning(
+            "DFLASH verifies non-greedy requests greedily on this device with "
+            "this draft (--speculative-dflash-allow-greedy-verification); "
+            "their sampling distribution is not preserved."
+        )
 
 
 def _dflash_npu_top_k_top_p_renorm_prob(

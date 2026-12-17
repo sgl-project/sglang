@@ -146,6 +146,8 @@ do
         export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
+        # DFLASH verifies non-greedy requests greedily on NPU, so it starts only with
+        # --speculative-dflash-allow-greedy-verification
         python3 -m sglang.launch_server \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
@@ -165,6 +167,7 @@ do
         --speculative-algorithm DFLASH \
         --speculative-draft-model-path $DRAFT_MODEL_PATH \
         --speculative-num-draft-tokens 8 \
+        --speculative-dflash-allow-greedy-verification \
         --enable-metrics \
         --disable-radix-cache
         break
@@ -325,6 +328,8 @@ do
         export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
+        # DFLASH verifies non-greedy requests greedily on NPU, so it starts only with
+        # --speculative-dflash-allow-greedy-verification
         python3 -m sglang.launch_server \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
@@ -344,6 +349,7 @@ do
         --speculative-algorithm DFLASH \
         --speculative-draft-model-path $DRAFT_MODEL_PATH \
         --speculative-num-draft-tokens 8 \
+        --speculative-dflash-allow-greedy-verification \
         --enable-metrics \
         --disable-radix-cache
         break
@@ -504,6 +510,8 @@ do
         export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
+        # DFLASH verifies non-greedy requests greedily on NPU, so it starts only with
+        # --speculative-dflash-allow-greedy-verification
         python3 -m sglang.launch_server \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
@@ -523,6 +531,7 @@ do
         --speculative-algorithm DFLASH \
         --speculative-draft-model-path $DRAFT_MODEL_PATH \
         --speculative-num-draft-tokens 8 \
+        --speculative-dflash-allow-greedy-verification \
         --enable-metrics \
         --disable-radix-cache
         break
@@ -683,6 +692,8 @@ do
         export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1
         export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 
+        # DFLASH verifies non-greedy requests greedily on NPU, so it starts only with
+        # --speculative-dflash-allow-greedy-verification
         python3 -m sglang.launch_server \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
@@ -702,6 +713,7 @@ do
         --speculative-algorithm DFLASH \
         --speculative-draft-model-path $DRAFT_MODEL_PATH \
         --speculative-num-draft-tokens 8 \
+        --speculative-dflash-allow-greedy-verification \
         --enable-metrics \
         --disable-radix-cache
         break
