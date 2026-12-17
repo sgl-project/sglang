@@ -181,6 +181,138 @@ class TestXGrammarXmlStringLengthSanitize(CustomTestCase):
             minimax_fmt["json_schema"]["properties"]["nested"]["properties"]["leaf"],
         )
 
+    def test_sanitize_handles_recursive_object_and_combinator_refs_without_recursion_error(
+        self,
+    ) -> None:
+        # 1. Recursive object under minimax_m3_xml (recursive_xml=True), including
+        #    direct self-recursion (Node -> Node) and mutual recursion (Left <-> Right),
+        #    plus sibling non-cyclic refs sharing the same $defs target.
+        minimax_recursive = {
+            "type": "json_schema",
+            "style": "minimax_m3_xml",
+            "json_schema": {
+                "$defs": {
+                    "SharedText": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "ChainA": {"$ref": "#/$defs/ChainB"},
+                    "ChainB": {"$ref": "#/$defs/SharedText"},
+                    "Node": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string", "maxLength": 100},
+                            "shared_a": {"$ref": "#/$defs/SharedText"},
+                            "shared_b": {"$ref": "#/$defs/ChainA"},
+                            "next": {
+                                "anyOf": [
+                                    {"$ref": "#/$defs/Node"},
+                                    {"type": "null"},
+                                ]
+                            },
+                            "direct_self": {"$ref": "#/$defs/Node"},
+                        },
+                    },
+                    "Left": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "maxLength": 50},
+                            "right": {"$ref": "#/$defs/Right"},
+                        },
+                    },
+                    "Right": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "minLength": 3},
+                            "left": {"$ref": "#/$defs/Left"},
+                        },
+                    },
+                },
+                "type": "object",
+                "properties": {
+                    "root": {"$ref": "#/$defs/Node"},
+                    "sibling_root": {"$ref": "#/$defs/Node"},
+                    "mutual": {"$ref": "#/$defs/Left"},
+                },
+            },
+        }
+        XGrammarGrammarBackend._sanitize_structural_format(minimax_recursive)
+        mm_props = minimax_recursive["json_schema"]["properties"]
+        for key in ("root", "sibling_root"):
+            node_props = mm_props[key]["properties"]
+            self.assertNotIn("maxLength", node_props["label"])
+            self.assertNotIn("minLength", node_props["shared_a"])
+            self.assertNotIn("maxLength", node_props["shared_a"])
+            self.assertNotIn("minLength", node_props["shared_b"])
+            self.assertNotIn("maxLength", node_props["shared_b"])
+            self.assertEqual(node_props["next"]["anyOf"][0], {"$ref": "#/$defs/Node"})
+            self.assertEqual(node_props["direct_self"], {"$ref": "#/$defs/Node"})
+        self.assertNotIn("maxLength", mm_props["mutual"]["properties"]["name"])
+        self.assertNotIn(
+            "minLength",
+            mm_props["mutual"]["properties"]["right"]["properties"]["title"],
+        )
+        self.assertEqual(
+            mm_props["mutual"]["properties"]["right"]["properties"]["left"],
+            {"$ref": "#/$defs/Left"},
+        )
+
+        # 2. Recursive anyOf / oneOf / allOf under non-json XML styles
+        #    (deepseek_v4_1_xml and qwen_xml_parameter).
+        deepseek_recursive_comb = {
+            "type": "json_schema",
+            "style": "deepseek_v4_1_xml",
+            "json_schema": {
+                "$defs": {
+                    "Expr": {
+                        "anyOf": [
+                            {"type": "string", "minLength": 2, "maxLength": 120},
+                            {"$ref": "#/$defs/ExprWrap"},
+                        ]
+                    },
+                    "ExprWrap": {
+                        "oneOf": [
+                            {"$ref": "#/$defs/Expr"},
+                            {"type": "integer"},
+                        ]
+                    },
+                },
+                "type": "object",
+                "properties": {
+                    "first_expr": {"$ref": "#/$defs/Expr"},
+                    "second_expr": {"$ref": "#/$defs/Expr"},
+                },
+            },
+        }
+        XGrammarGrammarBackend._sanitize_structural_format(deepseek_recursive_comb)
+        ds_props = deepseek_recursive_comb["json_schema"]["properties"]
+        for key in ("first_expr", "second_expr"):
+            str_branch = ds_props[key]["anyOf"][0]
+            self.assertNotIn("minLength", str_branch)
+            self.assertNotIn("maxLength", str_branch)
+            self.assertEqual(
+                ds_props[key]["anyOf"][1]["oneOf"][0], {"$ref": "#/$defs/Expr"}
+            )
+
+        qwen_recursive_comb = {
+            "type": "qwen_xml_parameter",
+            "json_schema": {
+                "definitions": {
+                    "Rec": {
+                        "allOf": [
+                            {"type": "string", "maxLength": 75},
+                            {"$ref": "#/definitions/Rec"},
+                        ]
+                    }
+                },
+                "$ref": "#/definitions/Rec",
+            },
+        }
+        XGrammarGrammarBackend._sanitize_structural_format(qwen_recursive_comb)
+        self.assertNotIn("maxLength", qwen_recursive_comb["json_schema"]["allOf"][0])
+        self.assertEqual(
+            qwen_recursive_comb["json_schema"]["allOf"][1],
+            {"$ref": "#/definitions/Rec"},
+        )
+        self.assertIn("Rec", qwen_recursive_comb["json_schema"]["definitions"])
+
     @unittest.skipUnless(_HAS_REAL_XGRAMMAR, "xgrammar not installed")
     def test_xgrammar_deepseek_v41_xml_bridged_close_tag_does_not_dead_end(
         self,

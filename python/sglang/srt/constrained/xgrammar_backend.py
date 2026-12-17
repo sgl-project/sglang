@@ -500,6 +500,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         recursive_xml: bool = False,
         at_xml_value: bool = False,
         visited: Optional[set[int]] = None,
+        active_refs: frozenset[str] = frozenset(),
     ) -> None:
         """Strip minLength/maxLength on unquoted XML parameter string schemas.
 
@@ -527,9 +528,11 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 if isinstance(raw_defs, dict):
                     defs.update(raw_defs)
 
-        def _resolve_local_ref(node: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        def _resolve_local_ref(
+            node: Dict[str, Any], cur_active_refs: frozenset[str]
+        ) -> Optional[tuple[str, Dict[str, Any]]]:
             ref = node.get("$ref")
-            if not isinstance(ref, str):
+            if not isinstance(ref, str) or ref in cur_active_refs:
                 return None
             for prefix in ("#/$defs/", "#/definitions/"):
                 if ref.startswith(prefix):
@@ -539,42 +542,59 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                         for key, val in node.items():
                             if key != "$ref":
                                 inlined[key] = copy.deepcopy(val)
-                        return inlined
+                        return ref, inlined
             return None
+
+        while True:
+            resolved = _resolve_local_ref(schema, active_refs)
+            if resolved is None:
+                break
+            ref, inlined = resolved
+            schema.clear()
+            schema.update(inlined)
+            active_refs = active_refs | {ref}
 
         if not at_xml_value:
             props = schema.get("properties")
             if isinstance(props, dict):
                 for prop_name, prop_schema in list(props.items()):
+                    prop_active_refs = active_refs
                     if isinstance(prop_schema, dict):
-                        inlined = _resolve_local_ref(prop_schema)
-                        if inlined is not None:
+                        resolved = _resolve_local_ref(prop_schema, prop_active_refs)
+                        if resolved is not None:
+                            ref, inlined = resolved
                             props[prop_name] = inlined
                             prop_schema = inlined
+                            prop_active_refs = prop_active_refs | {ref}
                     XGrammarGrammarBackend._sanitize_xml_unquoted_string_schema(
                         prop_schema,
                         defs=defs,
                         recursive_xml=recursive_xml,
                         at_xml_value=True,
                         visited=visited,
+                        active_refs=prop_active_refs,
                     )
             for comb in ("anyOf", "oneOf", "allOf"):
                 branches = schema.get(comb)
                 if isinstance(branches, list):
-                    for branch in branches:
+                    for idx, branch in enumerate(branches):
+                        branch_active_refs = active_refs
+                        if isinstance(branch, dict):
+                            resolved = _resolve_local_ref(branch, branch_active_refs)
+                            if resolved is not None:
+                                ref, inlined = resolved
+                                branches[idx] = inlined
+                                branch = inlined
+                                branch_active_refs = branch_active_refs | {ref}
                         XGrammarGrammarBackend._sanitize_xml_unquoted_string_schema(
                             branch,
                             defs=defs,
                             recursive_xml=recursive_xml,
                             at_xml_value=False,
                             visited=visited,
+                            active_refs=branch_active_refs,
                         )
             return
-
-        inlined = _resolve_local_ref(schema)
-        if inlined is not None:
-            schema.clear()
-            schema.update(inlined)
 
         typ = schema.get("type")
         allows_string = typ == "string" or (isinstance(typ, list) and "string" in typ)
@@ -587,13 +607,22 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
         for comb in ("anyOf", "oneOf", "allOf"):
             branches = schema.get(comb)
             if isinstance(branches, list):
-                for branch in branches:
+                for idx, branch in enumerate(branches):
+                    branch_active_refs = active_refs
+                    if isinstance(branch, dict):
+                        resolved = _resolve_local_ref(branch, branch_active_refs)
+                        if resolved is not None:
+                            ref, inlined = resolved
+                            branches[idx] = inlined
+                            branch = inlined
+                            branch_active_refs = branch_active_refs | {ref}
                     XGrammarGrammarBackend._sanitize_xml_unquoted_string_schema(
                         branch,
                         defs=defs,
                         recursive_xml=recursive_xml,
                         at_xml_value=True,
                         visited=visited,
+                        active_refs=branch_active_refs,
                     )
 
         if recursive_xml and isinstance(schema.get("properties"), dict):
@@ -603,6 +632,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
                 recursive_xml=recursive_xml,
                 at_xml_value=False,
                 visited=visited - {schema_id},
+                active_refs=active_refs,
             )
 
     @staticmethod
