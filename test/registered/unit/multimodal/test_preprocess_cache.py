@@ -15,6 +15,9 @@ from sglang.srt.multimodal.cache import (
     build_artifact_key,
     build_processor_fingerprint,
     estimate_cache_size_bytes,
+)
+from sglang.srt.multimodal.cache import preprocess_cache as cache_module
+from sglang.srt.multimodal.cache import (
     resolve_multimodal_item_hash,
     snapshot_media,
 )
@@ -455,6 +458,39 @@ class TestMultimodalPreprocessCache(unittest.TestCase):
             self.assertEqual(cache.get("key"), b"new")
 
         asyncio.run(run())
+
+    def test_clear_and_eviction_trim_host_heap(self):
+        cache = MultimodalPreprocessCache[str, bytes](
+            max_size_bytes=512 * 1024 * 1024, max_entries=8
+        )
+        with patch.object(cache_module, "_trim_host_heap") as mock_trim:
+            cache.clear()
+            mock_trim.assert_not_called()
+
+            # inserting past the trim threshold triggers a non-blocking trim
+            chunk = 160 * 1024 * 1024
+            self.assertTrue(cache.put("a", b"x", size_bytes=chunk))
+            mock_trim.assert_not_called()
+            self.assertTrue(cache.put("b", b"y", size_bytes=chunk))
+            mock_trim.assert_called_once_with(blocking=False)
+
+            mock_trim.reset_mock()
+            cache.clear()
+            mock_trim.assert_called_once_with(blocking=True)
+            self.assertEqual(cache.current_size_bytes, 0)
+
+    def test_lookup_or_claim_many_returns_rejected_entry_atomically(self):
+        cache = MultimodalPreprocessCache[str, str](max_size_bytes=1024)
+        self.assertTrue(cache.put("k", "featureless"))
+        (miss,) = cache.lookup_or_claim_many(
+            ["k"], predicate=lambda _k, val: val == "full"
+        )
+        self.assertIsInstance(miss, CacheMiss)
+        self.assertTrue(miss.should_compute)
+        self.assertEqual(miss.evicted, "featureless")
+        self.assertNotIn("k", cache)
+        cache.complete_miss(miss, "full")
+        self.assertEqual(cache.get("k"), "full")
 
 
 if __name__ == "__main__":

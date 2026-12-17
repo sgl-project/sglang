@@ -20,6 +20,30 @@ IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
 
 GPU_PLAN_KEY = "dsv41_gpu_plan"
+PACKED_PATCHES_KEY = "dsv41_packed_patches"
+
+# exact 256-entry bf16 table matching patchify_image and the Rust LUT so GPU
+# unpacking stays bit-identical across CUDA and CPU
+_PACKED_PATCH_LUT_CPU = (
+    torch.arange(256, dtype=torch.float32)
+    .div_(255)
+    .sub_(0.5)
+    .div_(0.5)
+    .to(torch.bfloat16)
+)
+_PACKED_PATCH_LUT_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def unpack_patches(
+    packed: torch.Tensor, dtype: torch.dtype = torch.bfloat16
+) -> torch.Tensor:
+    """restore uint8-packed patches to normalized values using the exact 256-entry table"""
+    key = (packed.device, dtype)
+    lut = _PACKED_PATCH_LUT_CACHE.get(key)
+    if lut is None:
+        lut = _PACKED_PATCH_LUT_CPU.to(device=packed.device, dtype=dtype)
+        _PACKED_PATCH_LUT_CACHE[key] = lut
+    return lut[packed.int()]
 
 
 def num_image_tokens(n_llm_h: int, n_llm_w: int) -> int:

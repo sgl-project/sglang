@@ -842,6 +842,73 @@ class TestMediaArtifactProcessor(CustomTestCase):
         finally:
             processor.close()
 
+    def test_concurrent_populate_before_probe_lookup_is_a_hit_not_evicted(self):
+        """probe lookup must not pop a key outside the atomic lookup-or-claim
+        lock, so a concurrent insert is served as a hit rather than evicted"""
+        processor = _Processor()
+        digest = snapshot_media(b"concurrent").content_digest
+        key = processor._artifact_key(digest, b"concurrent")
+        cached = _Artifact(digest, key, 42, b"concurrent")
+        pop_calls = []
+        orig_pop = processor.mm_preprocess_cache.pop
+        orig_snapshot = processor.snapshot_media_source
+
+        def tracked_pop(k):
+            pop_calls.append(k)
+            return orig_pop(k)
+
+        def snapshot_and_populate(source, modality):
+            snap = orig_snapshot(source, modality)
+            processor.mm_preprocess_cache.put(key, cached)
+            return snap
+
+        processor.mm_preprocess_cache.pop = tracked_pop
+        processor.snapshot_media_source = snapshot_and_populate
+        try:
+            artifacts = asyncio.run(processor.prepare_media_artifacts([b"concurrent"]))
+            self.assertEqual(artifacts, [cached])
+            self.assertEqual(processor.batches, [])
+            self.assertIn(key, processor.mm_preprocess_cache)
+
+            # cold miss also goes through atomic lookup_or_claim_many without pop()
+            processor.snapshot_media_source = orig_snapshot
+            asyncio.run(processor.prepare_media_artifacts([b"cold-no-pop"]))
+            self.assertEqual(pop_calls, [])
+        finally:
+            processor.close()
+
+    def test_featureless_entry_eviction_verifies_hash_and_keeps_reuse_admission(self):
+        """replacing a featureless entry with a full artifact verifies the
+        feature hash and retains the recomputed entry under reuse admission"""
+        processor = _Processor()
+        processor.mm_preprocess_cache = MultimodalPreprocessCache(1024 * 1024)
+        digest = snapshot_media(b"img").content_digest
+        key = processor._artifact_key(digest, b"img")
+        expected_hash = int(digest[-16:], 16)
+        featureless = _Artifact(digest, key, expected_hash, None)
+        processor.mm_preprocess_cache.put(key, featureless)
+        try:
+            artifacts = asyncio.run(
+                processor.prepare_media_artifacts(
+                    [b"img"], featureless_hit_mask=[False]
+                )
+            )
+            self.assertEqual(artifacts[0].feature, b"img")
+            # retained even on first request because the featureless entry was seen
+            self.assertIs(processor.mm_preprocess_cache.get(key), artifacts[0])
+
+            # mismatched feature hash against a cached featureless entry raises
+            bad = _Artifact(digest, key, expected_hash + 1, None)
+            processor.mm_preprocess_cache.put(key, bad)
+            with self.assertRaisesRegex(RuntimeError, "feature hash changed"):
+                asyncio.run(
+                    processor.prepare_media_artifacts(
+                        [b"img"], featureless_hit_mask=[False]
+                    )
+                )
+        finally:
+            processor.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,11 +14,13 @@ from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
+    PACKED_PATCHES_KEY,
     image_token_types,
     num_image_tokens,
     patchify_image,
     patchify_image_rust,
     prepare_image_gpu,
+    unpack_patches,
 )
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
@@ -36,16 +38,13 @@ from sglang.srt.rust_extensions import load_rust_extension
 logger = logging.getLogger(__name__)
 
 
-def _unpack_patches(packed: torch.Tensor) -> torch.Tensor:
-    # The same float32 steps as patchify_image and the Rust table.
-    return packed.float().div_(255).sub_(0.5).div_(0.5).to(torch.bfloat16)
-
-
 def _pack_patches(patches: torch.Tensor) -> Optional[torch.Tensor]:
     """Patches normalized from uint8 take one of 256 bf16 values, so the uint8
     is a lossless copy at half the bytes; None if any value is not one of them."""
+    if patches.dtype != torch.bfloat16:
+        return None
     packed = patches.float().add_(1).mul_(127.5).round_().to(torch.uint8)
-    if not torch.equal(_unpack_patches(packed), patches):
+    if not torch.equal(unpack_patches(packed, patches.dtype), patches):
         return None
     return packed
 
@@ -53,9 +52,9 @@ def _pack_patches(patches: torch.Tensor) -> Optional[torch.Tensor]:
 class DeepseekV41ImageArtifact(msgspec.Struct, frozen=True):
     """One image's prompt-independent preprocessing output.
 
-    ``feature`` is the bf16 ``[n_vit_h * n_vit_w, 3, p, p]`` patch tensor, or with
-    the GPU backend the uint8 CHW source pixels that ``plan`` resizes on the GPU.
-    A cached value holds patches packed into uint8 (``packed``).
+    ``feature`` is the bf16 ``[n_vit_h * n_vit_w, 3, p, p]`` patch tensor, a
+    uint8 packed patch tensor unpacked on the GPU (``packed``), or with the GPU
+    backend the uint8 CHW source pixels that ``plan`` resizes on the GPU.
     """
 
     content_digest: str
@@ -69,8 +68,7 @@ class DeepseekV41ImageArtifact(msgspec.Struct, frozen=True):
     n_llm_h: int
     n_llm_w: int
     plan: Optional[dict] = None
-    # The host tensor to cache in place of feature: packed patches, or the
-    # host copy of a device-kept feature. Set only for retained inputs.
+    # host copy of a device-kept feature, set only for retained inputs
     cache_feature: Optional[torch.Tensor] = None
 
     @property
@@ -233,17 +231,24 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
     def prepare_artifact_batch(
         self, entries: list[MediaArtifactInput]
     ) -> list[DeepseekV41ImageArtifact]:
-        device = torch.device("cuda", self.server_args.base_gpu_id)
+        device = (
+            torch.device("cuda", self.server_args.base_gpu_id)
+            if self.keep_mm_features_on_device
+            else None
+        )
         artifacts = []
         for entry in entries:
             feature, plan, h, w, lh, lw = self._patchify(entry.media)
             cache_feature = None
-            if entry.retain:
-                if plan is None:
-                    cache_feature = _pack_patches(feature)
-                if cache_feature is None and self.keep_mm_features_on_device:
+            if entry.retain and plan is None:
+                packed = _pack_patches(feature)
+                if packed is not None:
+                    # packed uint8 travels directly to the model and is unpacked
+                    # on the GPU, avoiding per-hit host allocations and halving SHM
+                    feature = packed
+            if device is not None:
+                if entry.retain:
                     cache_feature = feature
-            if self.keep_mm_features_on_device:
                 feature = feature.to(device)
             artifacts.append(
                 DeepseekV41ImageArtifact(
@@ -274,19 +279,6 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
             and all(isinstance(item, (str, bytes, ImageData)) for item in image_data)
         )
 
-    def _request_features(self, artifacts) -> list[torch.Tensor]:
-        """Send cache hits like freshly made features: unpacked, on the device."""
-        device = None
-        if self.keep_mm_features_on_device:
-            device = torch.device("cuda", self.server_args.base_gpu_id)
-        features = []
-        for artifact in artifacts:
-            feature = artifact.feature
-            if artifact.packed:
-                feature = _unpack_patches(feature)
-            features.append(feature if device is None else feature.to(device))
-        return features
-
     async def _process_cached_images(self, ids, image_data, request_obj):
         self.validate_mm_data(image_data)
         artifacts = await self.prepare_media_artifacts(
@@ -295,25 +287,24 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
                 None if request_obj is None else request_obj.mm_content_hashes
             ),
         )
-        features = [artifact.feature for artifact in artifacts]
-        if self.keep_mm_features_on_device or any(a.packed for a in artifacts):
-            features = await asyncio.to_thread(self._request_features, artifacts)
-        artifacts = iter(zip(artifacts, features))
+        artifact_iter = iter(artifacts)
         tokens, items = [], []
         for token in ids:
             if token != self.image_token_id:
                 tokens.append(token)
                 continue
-            artifact, feature = next(artifacts)
+            artifact = next(artifact_iter)
             metadata = {"n_vit_h": artifact.n_vit_h, "n_vit_w": artifact.n_vit_w}
             if artifact.plan is not None:
                 metadata[GPU_PLAN_KEY] = dict(artifact.plan)
+            elif artifact.packed:
+                metadata[PACKED_PATCHES_KEY] = True
             count = num_image_tokens(artifact.n_llm_h, artifact.n_llm_w)
             start = len(tokens)
             tokens.extend([self.image_token_id] * count)
             item = MultimodalDataItem(
                 modality=Modality.IMAGE,
-                feature=feature,
+                feature=artifact.feature,
                 offsets=[(start, start + count - 1)],
                 model_specific_data=metadata,
             )

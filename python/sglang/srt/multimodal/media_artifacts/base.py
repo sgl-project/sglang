@@ -361,8 +361,8 @@ class MediaArtifactCacheMixin:
             (
                 _with_feature(artifact, artifact.feature.clone())
                 if entry.retain
-                and artifact.cache_value() is artifact
                 and self._shares_larger_storage(artifact.feature)
+                and artifact.cache_value() is artifact
                 else artifact
             )
             for entry, artifact in zip(entries, artifacts)
@@ -627,33 +627,50 @@ class MediaArtifactCacheMixin:
             index=index, source=source, modality=modality, caller_hash=caller_hash
         )
         key = self._artifact_key(snapshot.content_digest, source, modality=modality)
-        cached = self._get_cached_artifact(
-            key,
-            snapshot.content_digest,
-            modality,
-            allow_featureless=allow_featureless,
-        )
-        if cached is not None:
-            return _MediaProbe(
-                snapshot=snapshot, key=key, result=CacheLookup(cached, hit=True)
+
+        def _matches_identity(value: Any) -> bool:
+            return (
+                isinstance(value, MediaArtifact)
+                and value.artifact_key == key
+                and value.content_digest == snapshot.content_digest
             )
+
+        # look up, validate usability, evict an unusable entry, and claim a miss
+        # under one lock so a concurrent insert cannot be dropped by a stale pop
         cache = self.mm_preprocess_cache
-        previous = cache.pop(key)
-        # A featureless entry was admitted before, so its full form stays too.
-        seen_before = cache.note_seen(key) or previous is not None
         (result,) = cache.lookup_or_claim_many(
             [key],
-            predicate=lambda _, artifact: self.artifact_usable(
-                artifact, allow_featureless=allow_featureless
+            predicate=lambda _, artifact: (
+                _matches_identity(artifact)
+                and self.artifact_usable(artifact, allow_featureless=allow_featureless)
             ),
         )
+        if isinstance(result, CacheLookup):
+            self.validate_artifact(
+                result.value,
+                MediaArtifactInput(snapshot.content_digest, key, modality, None),
+            )
+            return _MediaProbe(snapshot=snapshot, key=key, result=result)
+
+        claimed = isinstance(result, CacheMiss) and result.should_compute
+        registered = claimed and claims.add(result)
+        previous = (
+            result.evicted
+            if result.evicted is not None and _matches_identity(result.evicted)
+            else None
+        )
+        # a featureless entry was admitted before, so its full form stays too
+        seen_before = cache.note_seen(key) or previous is not None
         media = None
-        if (
-            isinstance(result, CacheMiss)
-            and result.should_compute
-            and claims.add(result)
-        ):
+        if registered:
             try:
+                if previous is not None:
+                    self.validate_artifact(
+                        previous,
+                        MediaArtifactInput(
+                            snapshot.content_digest, key, modality, None
+                        ),
+                    )
                 media = self.decode_media_snapshot(snapshot, modality)
             except BaseException as error:
                 claims.fail(result, error)
