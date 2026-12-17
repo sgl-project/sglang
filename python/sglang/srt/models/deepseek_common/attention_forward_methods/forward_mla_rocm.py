@@ -1478,7 +1478,6 @@ class DeepseekMLARocmForwardMixin:
         # The platform term goes first: other platforms never look up the KV pool.
         return (
             _use_gfx1250_fused_mla_rope
-            and self.save_kv_cache
             and forward_batch.forward_mode.is_decode()
             and self.current_attention_backend in _GFX1250_FUSED_ROPE_BACKENDS
             and not self.use_dsa

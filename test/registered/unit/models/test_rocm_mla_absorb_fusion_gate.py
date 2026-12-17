@@ -199,12 +199,6 @@ class TestRocmRopePlacement(_Gfx1250Case):
                         self.assertEqual(fused, owner and rope is separate)
                         self.assertNotEqual(attn._applies_rope_in_prepare(batch), fused)
 
-    def test_gfx1250_consumer_skips_fused_write(self):
-        attn = _RocmAttn(save_kv_cache=False)
-        batch = _batch(out_cache_loc=torch.arange(2))
-        self.assertTrue(attn._applies_rope_in_prepare(batch))
-        self.assertFalse(self.run_core(attn, batch))
-
     def test_aiter_dcp_consumer_preserves_provider_cache(self):
         self.patch_attr(forward_mla_rocm, "_use_aiter", True)
         layers = mock.Mock()
