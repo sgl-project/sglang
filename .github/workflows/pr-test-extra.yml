@@ -3,8 +3,8 @@ name: PR Test Extra
 # its author may approve), and the run-ci-nv-extra label. pr-gate.yml reads them from the API,
 # because an event payload does not refresh on rerun.
 #
-# Stages: extra-a (CPU and 1-/2-gpu) and extra-b (4-/8-gpu) reuse the
-# CPU and GPU stage workflows and change detection from pr-test.yml.
+# Stages: extra-a (1-/2-gpu) and extra-b (4-/8-gpu) caller stubs reuse
+# `_pr-test-stage.yml` and `_pr-test-check-changes.yml` from pr-test.yml.
 
 on:
   pull_request_target:
@@ -43,11 +43,6 @@ on:
         required: false
         type: boolean
         default: false
-      # Base and Extra share a run ID and CPU cache keys on full runs.
-      skip_cache_save:
-        description: "Leave CPU cache updates to the Base workflow"
-        type: boolean
-        default: true
 
 concurrency:
   # Keys on the PR number: two forks can share a head_ref and would cancel each other.
@@ -160,10 +155,7 @@ jobs:
 
   simulator-test-cpu:
     needs: [check-changes, call-gate, rust-ext-build, sgl-router-build]
-    if: &test-gate >-
-      ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' &&
-      (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') &&
-      needs.call-gate.outputs.opted-in != 'false' }}
+    if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
     uses: ./.github/workflows/_pr-test-simulator-cpu.yml
     with:
       check_changes: ${{ toJson(needs.check-changes.outputs) }}
@@ -174,7 +166,7 @@ jobs:
 
   simulator-test-gpu:
     needs: [check-changes, call-gate, sgl-kernel-build-wheels, rust-ext-build]
-    if: *test-gate
+    if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
     uses: ./.github/workflows/_pr-test-simulator-gpu.yml
     with:
       check_changes: ${{ toJson(needs.check-changes.outputs) }}
@@ -184,14 +176,21 @@ jobs:
   # =============================================== extra-a / extra-b ===============================================
   extra-a-test-cpu:
     needs: [check-changes, call-gate, rust-ext-build]
-    if: *test-gate
+    if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
     uses: ./.github/workflows/_pr-test-stage-cpu.yml
     with:
       self_name: extra-a-test-cpu
-      # The shared stage also skips PR revisions with no Extra CPU partition.
       gate: main_package
       check_changes: ${{ toJson(needs.check-changes.outputs) }}
-      caller_inputs: ${{ toJson(inputs) }}
+      # Base and Extra share CPU cache keys on full runs. Only Base should save them.
+      caller_inputs: >-
+        {
+          "git_ref": ${{ toJson(inputs.git_ref || '') }},
+          "run_all_tests": ${{ inputs.run_all_tests || false }},
+          "test_parallel_dispatch": ${{ inputs.test_parallel_dispatch || false }},
+          "skip_pr_test_health_check": ${{ inputs.skip_pr_test_health_check || false }},
+          "skip_cache_save": true
+        }
       partitions: ${{ needs.check-changes.outputs.partitions }}
       run_timeout_minutes: '15'
       rust_ext_artifact: ${{ needs.rust-ext-build.outputs.artifact_name }}
@@ -200,7 +199,7 @@ jobs:
   extra-test:
     name: ${{ matrix.stage }}-test-${{ matrix.runner_config }}
     needs: [check-changes, call-gate, sgl-kernel-build-wheels, rust-ext-build, sgl-router-build, sgl-router-build-aarch64]
-    if: *test-gate
+    if: ${{ !failure() && !cancelled() && needs.check-changes.result == 'success' && (needs.call-gate.result == 'success' || needs.call-gate.result == 'skipped') && needs.call-gate.outputs.opted-in != 'false' }}
     strategy:
       fail-fast: false
       matrix:

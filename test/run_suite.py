@@ -36,7 +36,7 @@ HW_MAPPING = {
 PER_COMMIT_SUITES = {
     HWBackend.CPU: [
         "base-a-test-cpu",
-        "extra-a-test-cpu",  # Hosted CPU stage in pr-test-extra.yml (run-ci-nv-extra).
+        "extra-a-test-cpu",
         "extra-test-cpu-intel",
         "extra-tp-test-cpu-intel",
         "extra-test-cpu-arm64",
