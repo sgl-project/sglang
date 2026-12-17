@@ -316,7 +316,7 @@ class TestDSV41NonBosExpertGuard(CustomTestCase):
                 forward_mode=SimpleNamespace(is_extend=lambda: True),
                 contains_image_inputs=lambda: True,
                 contains_video_inputs=lambda: False,
-                moe_dp_real_rows=dp_real_rows,
+                moe_dp_real_rows=lambda: dp_real_rows,
             )
             moe.topk.topk_config.runner_backend = SimpleNamespace(
                 is_flashinfer_mxfp4=lambda: True

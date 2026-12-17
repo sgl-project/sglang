@@ -277,8 +277,13 @@ def vision_topk(
                     sqrtsoftplus_log1p=True,
                 )
                 fb = get_forward().forward_batch
-                dp_real_rows = (
+                get_dp_real_rows = (
                     getattr(fb, "moe_dp_real_rows", None) if fb is not None else None
+                )
+                dp_real_rows = (
+                    get_dp_real_rows()
+                    if callable(get_dp_real_rows)
+                    else get_dp_real_rows
                 )
                 bos_idx = _live_bos_row_indices(
                     input_ids, bos_token_id, num_token_non_padded, dp_real_rows
