@@ -14,10 +14,16 @@ import triton.language as tl
 from sglang.kernels.jit.utils import is_arch_support_pdl
 
 
+# SGLang replaces triton.next_power_of_2 with a Python function at import time.
+@triton.constexpr_function
+def _padded_width(dim):
+    return 1 << (dim - 1).bit_length() if dim > 0 else 1
+
+
 @triton.jit
 def _head_offsets(row_mask, DIM: tl.constexpr):
     # Only tl.arange needs padding. Keep the logical width for addressing K and V.
-    BLOCK_DIM: tl.constexpr = triton.next_power_of_2(DIM)
+    BLOCK_DIM: tl.constexpr = _padded_width(DIM)
     cols = tl.arange(0, BLOCK_DIM)
     mask = row_mask[:, None]
     if DIM != BLOCK_DIM:
