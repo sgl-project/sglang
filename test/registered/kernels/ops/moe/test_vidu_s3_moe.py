@@ -10,6 +10,8 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+# Exercise the SM90-specific grouped W4A8 tile size and pipeline stages.
+register_cuda_ci(est_time=5, stage="nightly", runner_config="1-gpu-large")
 
 
 class TestViduS3MoE(CustomTestCase):
