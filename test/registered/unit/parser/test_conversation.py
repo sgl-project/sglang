@@ -542,6 +542,31 @@ class TestTemplateRegistry(CustomTestCase):
         result = get_conv_template_by_model_path("PaddleOCR/PaddleOCR-2.9")
         self.assertEqual(result, "paddle-ocr")
 
+    def test_get_conv_template_by_model_path_paddle_ocr_v1_8(self):
+        """PaddleOCR-VL 1.5+ defers to the checkpoint's own chat template."""
+        for model_path in (
+            "PaddlePaddle/PaddleOCR-VL-1.5",
+            "PaddlePaddle/PaddleOCR-VL-1.6",
+            "PaddlePaddle/PaddleOCR-VL-1.8",
+            "PaddlePaddle/PaddleOCR-VL-2.0",
+        ):
+            self.assertIsNone(get_conv_template_by_model_path(model_path))
+        self.assertEqual(
+            get_conv_template_by_model_path("PaddlePaddle/PaddleOCR-VL"),
+            "paddle-ocr",
+        )
+
+    def test_get_conv_template_by_model_path_paddle_ocr_checkpoint_template(self):
+        """A local PaddleOCR-VL checkpoint with chat_template.jinja uses it."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with open(os.path.join(tmpdir, "config.json"), "w") as f:
+                json.dump({"model_type": "paddleocr_vl"}, f)
+            with open(os.path.join(tmpdir, "chat_template.jinja"), "w") as f:
+                f.write("{{- 'Assistant:\\n' -}}")
+            self.assertIsNone(get_conv_template_by_model_path(tmpdir))
+            os.remove(os.path.join(tmpdir, "chat_template.jinja"))
+            self.assertEqual(get_conv_template_by_model_path(tmpdir), "paddle-ocr")
+
     def test_get_conv_template_by_model_path_deepseek_ocr(self):
         """Test that deepseek-ocr model path is matched correctly."""
         result = get_conv_template_by_model_path("deepseek-ai/deepseek-ocr-base")
