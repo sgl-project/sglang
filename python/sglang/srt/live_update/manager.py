@@ -1688,6 +1688,18 @@ class LiveUpdateManager:
         if b_err is not None:
             return b_err
 
+        # Refresh committed entry's `loaded_kernels` with post-activation manifest tokens
+        # (e.g. replaced CUDA JIT manifests) so subsequent rollback matches cleanly.
+        if self._history and prep.kernel_builds:
+            post_recs = self._supervisor.collect_records()
+            post_specs = tuple(
+                sorted({k for r in post_recs for k in r.loaded_kernels})
+            )
+            if post_specs:
+                self._history[-1] = msgspec.structs.replace(
+                    self._history[-1], loaded_kernels=post_specs
+                )
+
         st = self._publish_state(EngineState.SERVING, last_error="")
         timings["commit"] = budget.elapsed()
         return LiveUpdateReply(

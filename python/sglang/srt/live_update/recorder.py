@@ -258,7 +258,8 @@ class _RecorderState:
         self.code_as_data: set[str] = set()
         self.loaded_files: set[str] = set()
         self.loaded_kernels: set[str] = set()
-        self.triton_launches: set[tuple[int, Stage, tuple[Stage, ...]]] = set()
+        self.triton_launches: set[tuple[int, int, Stage, tuple[Stage, ...]]] = set()
+        self.cuda_jit_calls: set[tuple[str, Stage, tuple[Stage, ...]]] = set()
         self.stages_opened: set[Stage] = set()
         self.weight_manifest_version = ""
         self.graph_archive_digest = ""
@@ -436,6 +437,54 @@ def _record_symbol_stage(
             if stage in (Stage.WEIGHTS, Stage.GRAPHS, Stage.BACKENDS):
                 stages.setdefault(stage, ())
     return cur_stage
+
+
+def get_out_dir() -> Optional[str]:
+    """Return the active recorder output directory, or None if not armed."""
+    state = _STATE
+    return state.out_dir if state is not None else None
+
+
+def record_cuda_jit_spec(sid: str, token: str) -> None:
+    """Record (or replace) a loaded CUDA JIT specialization manifest token and current stage."""
+    replace_cuda_jit_spec(sid, token)
+    record_cuda_jit_call(sid)
+
+
+def replace_cuda_jit_spec(sid: str, token: str) -> None:
+    """Atomically replace any prior manifest token for ``sid`` in `loaded_kernels`."""
+    state = _STATE
+    if state is None:
+        return
+    pfx = f"cuda_jit:v1:{sid}:"
+    with state.lock:
+        stale = [k for k in state.loaded_kernels if k.startswith(pfx)]
+        for k in stale:
+            state.loaded_kernels.discard(k)
+        state.loaded_kernels.add(token)
+
+
+def record_cuda_jit_call(sid: str) -> None:
+    """Record execution of a CUDA JIT specialization under the active stage stack."""
+    state = _STATE
+    if state is None:
+        return
+    cap_stage = _CAPTURE_STAGE_VAR.get() if state.active_captures else None
+    if not state.general_armed and cap_stage is None:
+        return
+    stack = state.thread_stack()
+    enclosing = (
+        ()
+        if cap_stage is not None
+        else tuple(
+            s for s in stack[:-1] if s in (Stage.WEIGHTS, Stage.GRAPHS, Stage.BACKENDS)
+        )
+    )
+    key = (sid, state.current_stage(stack, cap_stage), enclosing)
+    if key in state.cuda_jit_calls:
+        return
+    state.cuda_jit_calls.add(key)
+    _record_symbol_stage(state, f"cuda_jit:{sid}", stack, cap_stage)
 
 
 def clear_code_lookups() -> None:
@@ -729,6 +778,16 @@ def arm(out_dir: str) -> None:
     state.coverage_complete = False
     _install_monitoring(state)
     _STATE = state
+    try:
+        from sglang.srt.live_update.cuda_jit_adapter import (
+            CUDA_JIT_INVENTORY_TOKEN,
+            install_cuda_jit_provenance_hook,
+        )
+
+        if install_cuda_jit_provenance_hook():
+            state.loaded_kernels.add(CUDA_JIT_INVENTORY_TOKEN)
+    except Exception:
+        pass
     atexit.register(state.flush_to_disk)
 
 

@@ -414,10 +414,17 @@ def wire_http_server(
         and graph.prefill.backend in (Backend.BREAKABLE, Backend.DISABLED)
         and not bool(get_observability().forward_hooks)
     )
+    from sglang.srt.live_update.cuda_jit_adapter import CudaJitKernelAdapter
+
     manager = LiveUpdateManager(
         source_tree=tree,
         supervisor=supervisor,
-        kernels=(TritonKernelAdapter(),),
+        kernels=(
+            TritonKernelAdapter(),
+            CudaJitKernelAdapter(
+                artifact_root=Path(tree.root).parent / "cuda_jit_artifacts"
+            ),
+        ),
         allow_live_runtime=True,
         backend_certified=can_rebuild,
     )

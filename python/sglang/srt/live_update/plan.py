@@ -1158,12 +1158,14 @@ def plan(
 
         # Non-Python package files (.cuh, .cu, .json, .so, etc.)
         if not p.endswith(".py"):
+            fams = _matching_kernel_families(p, kernels)
+            is_cuda_jit_owned = "cuda_jit" in fams and not p.startswith("kernels/aot/")
             if p.startswith(("kernels/", "jit_kernel/", "srt/")) and not p.startswith(
                 _PARENT_HTTP_PREFIXES + _DETOK_PREFIXES
             ):
                 invalidate_archive = True
                 native_weight_dep = has_unattested_ipc_rank
-                if not native_weight_dep:
+                if not native_weight_dep and not is_cuda_jit_owned:
                     hdr_name = Path(p).name
                     hdr_stem = Path(p).stem
                     # 1) Direct Stage.WEIGHTS key matching stem (e.g. wrapper function named after header)
@@ -1204,8 +1206,156 @@ def plan(
                 if native_weight_dep:
                     reload_weights = True
                     level = _max_level(level, Level.WEIGHT)
-            fams = _matching_kernel_families(p, kernels)
-            if (
+            if is_cuda_jit_owned:
+                # Provenance-driven fail-closed CUDA JIT admission across ALL process roles.
+                from sglang.srt.live_update.cuda_jit_adapter import (
+                    load_manifest as _load_cuda_manifest,
+                    parse_manifest_tokens as _parse_cuda_tokens,
+                )
+
+                cuda_reason = ""
+                affected_sids: set[str] = set()
+                http_hit = False
+                wd_hit = False
+                detok_hit = False
+
+                # ALWAYS inspect non-rank roles (even on file add/delete!) and fail
+                # closed if any non-rank role lacks a complete CUDA JIT inventory!
+                for role_name, rlist in (
+                    ("http", http_recs),
+                    ("wd", wd_recs),
+                    ("detok", detok_recs),
+                ):
+                    for r in rlist:
+                        inv_ok, tmap = _parse_cuda_tokens(r.loaded_kernels)
+                        if not inv_ok:
+                            if role_name == "http":
+                                http_hit = True
+                            elif role_name == "wd":
+                                wd_hit = True
+                            else:
+                                detok_hit = True
+                            continue
+                        for sid, mpath in sorted(tmap.items()):
+                            mf = _load_cuda_manifest(mpath)
+                            if mf is None:
+                                if role_name == "http":
+                                    http_hit = True
+                                elif role_name == "wd":
+                                    wd_hit = True
+                                else:
+                                    detok_hit = True
+                                continue
+                            hits_p = any(dep_rel == p for dep_rel, _ in mf.deps)
+                            untrackable_ref = bool(mf.refusal and not mf.deps)
+                            if hits_p or untrackable_ref:
+                                if role_name == "http":
+                                    http_hit = True
+                                elif role_name == "wd":
+                                    wd_hit = True
+                                else:
+                                    detok_hit = True
+
+                if ch.old is None or ch.new is None:
+                    cuda_reason = "cuda_jit_file_added_or_deleted"
+                elif any(c.path.endswith(".py") for c in changes):
+                    cuda_reason = "cuda_jit_mixed_python_and_native_edit"
+                elif not rank_recs or t_idx is None:
+                    cuda_reason = "cuda_jit_missing_rank_or_tree"
+                else:
+                    rank_sid_digests: list[dict[str, str]] = []
+                    for r in rank_recs:
+                        inv_ok, tmap = _parse_cuda_tokens(r.loaded_kernels)
+                        if not inv_ok:
+                            cuda_reason = "cuda_jit_incomplete_inventory"
+                            break
+                        cur_digests: dict[str, str] = {}
+                        for sid, mpath in sorted(tmap.items()):
+                            mf = _load_cuda_manifest(mpath)
+                            if mf is None:
+                                cuda_reason = f"cuda_jit_corrupt_manifest:{sid}"
+                                break
+                            hits_p = any(dep_rel == p for dep_rel, _ in mf.deps)
+                            untrackable_ref = bool(mf.refusal and not mf.deps)
+                            if hits_p or untrackable_ref:
+                                if mf.refusal:
+                                    cuda_reason = f"cuda_jit_ineligible:{sid}:{mf.refusal}"
+                                    break
+                                affected_sids.add(sid)
+                                cur_digests[sid] = mf.digest
+                        if cuda_reason:
+                            break
+                        rank_sid_digests.append(cur_digests)
+
+                    if not cuda_reason and not (http_hit or wd_hit or detok_hit):
+                        if not affected_sids:
+                            cuda_reason = "cuda_jit_unobserved_source"
+                        elif any(d != rank_sid_digests[0] for d in rank_sid_digests[1:]):
+                            cuda_reason = "cuda_jit_divergent_rank_bindings"
+
+                # Preserve independent weight-reload obligations even alongside HTTP FULL_RESTART!
+                all_rank_stages: set[Stage] = set()
+                missing_rank_stage = False
+                for sid in sorted(affected_sids):
+                    ckey = f"cuda_jit:{sid}"
+                    if any(ckey in r.functions for r in http_recs):
+                        http_hit = True
+                    if any(ckey in r.functions for r in wd_recs):
+                        wd_hit = True
+                    if any(ckey in r.functions for r in detok_recs):
+                        detok_hit = True
+                    for r in rank_recs:
+                        st_obs = r.functions.get(ckey, {})
+                        if not st_obs:
+                            missing_rank_stage = True
+                        all_rank_stages.update(st_obs.keys())
+
+                if wd_hit or Stage.WEIGHTS in all_rank_stages:
+                    reload_weights = True
+                    invalidate_archive = True
+                    refused_reasons.append(f"{p}: cuda_jit_weight_consumer")
+                    level = _max_level(level, Level.WEIGHT)
+                if http_hit:
+                    refused_reasons.append(f"{p}: cuda_jit_http_consumer")
+                    level = _max_level(level, Level.FULL_RESTART)
+                elif cuda_reason:
+                    refused_reasons.append(f"{p}: {cuda_reason}")
+                    level = _max_level(level, Level.WARM_RESTART)
+                elif wd_hit or Stage.WEIGHTS in all_rank_stages:
+                    pass
+                elif (
+                    detok_hit
+                    or missing_rank_stage
+                    or (
+                        all_rank_stages
+                        & {
+                            Stage.BOOT,
+                            Stage.LOAD_OTHER,
+                            Stage.CONSTRUCT,
+                            Stage.POOLS,
+                            Stage.POST_CAPTURE,
+                            Stage.SCHED_INIT,
+                        }
+                    )
+                ):
+                    refused_reasons.append(
+                        f"{p}: cuda_jit_startup_detok_or_incomplete_rank_stage"
+                    )
+                    level = _max_level(level, Level.WARM_RESTART)
+                elif all_rank_stages & {Stage.BACKENDS, Stage.GRAPHS, Stage.FWD, Stage.SERVE}:
+                    kernel_paths_set.add(p)
+                    kernel_families_set.add((p, "cuda_jit"))
+                    invalidate_archive = True
+                    if Stage.BACKENDS in all_rank_stages:
+                        rerun_set.add(Stage.BACKENDS)
+                    rerun_set.add(Stage.GRAPHS)
+                    if Stage.SERVE in all_rank_stages:
+                        reenter_loop = True
+                    level = _max_level(level, Level.MODEL_FORWARD)
+                else:
+                    refused_reasons.append(f"{p}: cuda_jit_no_stage_observation")
+                    level = _max_level(level, Level.WARM_RESTART)
+            elif (
                 fams
                 and not p.startswith("kernels/aot/")
                 and t_idx is not None

@@ -112,13 +112,15 @@ class SchedulerAdapter:
 
 
 def init_rank(scheduler: Scheduler, rank: int) -> tuple[SchedulerAdapter, RankUpdater]:
+    from sglang.srt.live_update.cuda_jit_adapter import CudaJitKernelAdapter
+
     recorder.bind_process(recorder.ProcessRole.RANK, rank)
     adapter = SchedulerAdapter(scheduler)
     updater = RankUpdater(
         rank=rank,
         generation=recorder.generation(),
         scheduler=adapter,
-        kernels=(TritonKernelAdapter(),),
+        kernels=(TritonKernelAdapter(), CudaJitKernelAdapter()),
         snapshot_fn=recorder.serving_snapshot,
     )
     return adapter, updater
