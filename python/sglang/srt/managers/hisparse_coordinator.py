@@ -840,6 +840,13 @@ class HiSparseCoordinator:
                 "The HiSparse SSD tier does not support shared-index prefetch yet."
             )
         assert self.is_m3_hisparse and self.compress_ratio == 1
+        rank = 0
+        if torch.distributed.is_initialized():
+            rank = torch.distributed.get_rank()
+            parallel = get_parallel()
+            # Replica DP gives every replica its own world, so world ranks repeat.
+            if parallel.dp_size > 1 and not parallel.attn_dp_enabled:
+                rank += parallel.dp_rank * torch.distributed.get_world_size()
         host_layers = self.mem_pool_host.k_buffer.shape[0]
         tier = build_hisparse_ssd_tier(
             spec=ssd_spec,
@@ -849,11 +856,7 @@ class HiSparseCoordinator:
             max_context_len=max_context_len,
             swap_in_block_size=self.swap_in_block_size,
             device=torch.device(self.device),
-            rank=(
-                torch.distributed.get_rank()
-                if torch.distributed.is_initialized()
-                else 0
-            ),
+            rank=rank,
         )
         logger.info(
             "HiSparse: SSD tier on %s with %d cached frames per layer.",

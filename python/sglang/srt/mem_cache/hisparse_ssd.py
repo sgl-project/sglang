@@ -61,7 +61,7 @@ class HiSparseSSDConfig(
     """The ``ssd`` entry of ``--hisparse-config``."""
 
     # One file per path, blocks striped over them; each must contain "{rank}",
-    # which expands to the global rank.
+    # which expands to a rank unique within the server, replica DP included.
     paths: list[str]
     # Cached host frames per layer, on top of the 2 * max_reqs open-block frames.
     frames_per_layer: int

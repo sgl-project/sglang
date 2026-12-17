@@ -11,12 +11,16 @@ blocks that are not resident, and rewrites ``miss_src`` to host slots so that
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 import triton
 import triton.language as tl
-import tvm_ffi
 
 from sglang.kernels.jit.utils import cache_once, load_jit
+
+if TYPE_CHECKING:
+    import tvm_ffi
 
 # miss_src values at or below this encode a token position as SSD_POS_BASE - pos;
 # -1 stays free for the host table's "unallocated" sentinel.
@@ -45,6 +49,10 @@ SSD_IO_ERRORS = {
 
 @cache_once
 def _ssd_io_engine_cls() -> type:
+    # Not at module scope: every HiSparse server imports this module, XPU ones
+    # included, and those may not have tvm_ffi.
+    import tvm_ffi
+
     load_jit(
         "ssd_io", cuda_files=["kvcacheio/ssd_io.cu"], header_only=False
     ).register_once()
