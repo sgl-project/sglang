@@ -62,9 +62,15 @@ renders the model:
   `ChatFormatter::from_tokenizer_config` from the template text (as
   `parser/template_detection.py` picks it, where it has a detector), and build the
   template context that `_process_messages` and `_apply_jinja_template` build, like
-  GLM-5.3 (`models/glm53.rs`) and Qwen3.8 (`models/qwen38.rs`). Dynamo's formatter
-  rewrites shapes its load-time probes find the template rejects (a later system
-  turn, for one); SGLang raises on them, so check those before rendering.
+  GLM-5.3 (`models/glm53.rs`) and Qwen3.8 (`models/qwen38.rs`). Reuse the shared
+  Jinja helpers in `src/render/models/template_context.rs`
+  (`prepare_model_jinja_args`, `template_tools`, `render_model_jinja`,
+  `join_text_parts`, `has_negative_zero`, `prints_unlike_python`,
+  `preserve_messages`) and `src/chat_protocol.rs` (`is_media_part_type`,
+  `pydantic_bool`) instead of duplicating kwargs validation or formatter tail code.
+  Dynamo's formatter rewrites shapes its load-time probes find the template rejects
+  (a later system turn, for one); SGLang raises on them, so check those before
+  rendering.
 
 ## Method
 

@@ -4,50 +4,27 @@
 use std::collections::HashMap;
 
 use dynamo_renderer::PromptFormatter;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use super::glm53::valid_documents;
 use super::pydantic_dump::{
     continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+    tool_arguments,
 };
-use super::qwen38::{prints_unlike_python, template_tools};
-use super::template_context::PreservedRequest;
+use super::template_context::{
+    DEFAULT_FALSE_KWARGS, RESERVED_KWARGS, prepare_model_jinja_args_with_normalizer,
+    prints_unlike_python, render_model_jinja, template_tools,
+};
+use crate::chat_protocol::is_media_part_type;
 use crate::py::{py_truthy, python_float, python_json_compact};
 use crate::render::RenderError;
 use crate::render::media::MediaRef;
-use crate::render::reasoning::{requested_effort, requested_thinking};
-
-/// `apply_chat_template` arguments SGLang passes itself: as kwargs they fail the
-/// render, or `chat_template` renders another template.
-const RESERVED_KWARGS: &[&str] = &[
-    "add_generation_prompt",
-    "chat_template",
-    "continue_final_message",
-    "conversation",
-    "messages",
-    "return_assistant_tokens_mask",
-    "return_dict",
-    "tokenize",
-    "tools",
-];
-
-/// `apply_chat_template` flags that default to `False`: falsy, a kwarg is that
-/// default, and the template never sees it.
-const DEFAULT_FALSE_KWARGS: &[&str] = &["continue_final_message", "return_assistant_tokens_mask"];
+use crate::render::reasoning::requested_effort;
 
 /// `serving_chat._M3_THINKING_TYPES`.
 const THINKING_TYPES: &[&str] = &["adaptive", "enabled", "disabled"];
 
 /// `serving_chat._M3_REASONING_EFFORTS`.
 const REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
-
-const MEDIA_PARTS: &[&str] = &[
-    "image_url",
-    "input_image",
-    "video_url",
-    "audio_url",
-    "input_audio",
-];
 
 pub(crate) const IMAGE_PLACEHOLDER: &str = "]<]image[>[";
 
@@ -84,8 +61,28 @@ pub(crate) fn render(
         .map(engine_message)
         .collect();
     validate(&request, &messages).map_err(RenderError::Failed)?;
-    let mut args = template_args(&request, defaults)?;
-    let tools = template_tools(&request)?;
+    let args = prepare_model_jinja_args_with_normalizer(
+        &request,
+        defaults,
+        |kwargs, effort| normalize(kwargs, effort, &request["thinking"]),
+        |kwargs| {
+            for key in DEFAULT_FALSE_KWARGS {
+                if kwargs.get(*key).is_some_and(|value| !py_truthy(value)) {
+                    kwargs.remove(*key);
+                }
+            }
+            if let Some(key) = RESERVED_KWARGS
+                .iter()
+                .find(|key| kwargs.contains_key(**key))
+            {
+                // Python's `apply_chat_template` rejects these rather than rendering a
+                // different template, so this is a request error (400), not a decline.
+                return Err(RenderError::Failed(format!("chat_template_kwargs.{key}")));
+            }
+            Ok(())
+        },
+    )?;
+    let tools = template_tools(&request, true)?;
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -153,11 +150,7 @@ pub(crate) fn render(
             "text that spells the image placeholder".into(),
         ));
     }
-    let PromptFormatter::OAI(formatter) = formatter;
-    args.insert(message_context.into(), Value::Array(messages));
-    let prompt = formatter
-        .render(&PreservedRequest { tools, args })
-        .map_err(|error| format!("{error:#}"))?;
+    let prompt = render_model_jinja(formatter, Some(message_context), messages, tools, args)?;
     if media.is_some() && prompt.matches(IMAGE_PLACEHOLDER).count() != rendered_images {
         return Err(RenderError::Declined(
             "image placeholders that do not match the images".into(),
@@ -262,78 +255,15 @@ fn tool_call_pairing(messages: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
-/// The kwargs SGLang renders with: `_normalize_minimax_m3_request` on the
-/// request's own kwargs, then again once the server's defaults fill them in.
-fn template_args(
-    request: &Value,
-    defaults: &HashMap<String, Value>,
-) -> Result<HashMap<String, Value>, RenderError> {
-    let mut kwargs: Map<String, Value> = match &request["chat_template_kwargs"] {
-        Value::Null => Map::new(),
-        Value::Object(kwargs) => kwargs.clone(),
-        _ => return Err("chat_template_kwargs must be an object".into()),
-    };
-    // `normalize_reasoning_inputs`.
-    if let Some(thinking) = requested_thinking(request) {
-        kwargs.entry("thinking").or_insert(thinking.into());
-        kwargs.entry("enable_thinking").or_insert(thinking.into());
-    }
-    // `_convert_to_internal_request`: the kwargs effort replaces the request's.
-    let mut effort = kwargs
-        .remove("reasoning_effort")
-        .filter(|effort| !effort.is_null())
-        .or_else(|| requested_effort(request).cloned());
-    let thinking = &request["thinking"];
-    normalize(&mut kwargs, &mut effort, thinking);
-    if !defaults.is_empty() {
-        // `_process_messages`: the defaults fill in the kwargs, and a default effort
-        // stands in for a missing one.
-        for (key, value) in defaults {
-            kwargs.entry(key.clone()).or_insert_with(|| value.clone());
-        }
-        if effort.is_none() {
-            effort = kwargs
-                .get("reasoning_effort")
-                .filter(|e| !e.is_null())
-                .cloned();
-        }
-        normalize(&mut kwargs, &mut effort, thinking);
-    }
-    for key in DEFAULT_FALSE_KWARGS {
-        if kwargs.get(*key).is_some_and(|value| !py_truthy(value)) {
-            kwargs.remove(*key);
-        }
-    }
-    if let Some(key) = RESERVED_KWARGS
-        .iter()
-        .find(|key| kwargs.contains_key(**key))
-    {
-        // Python's `apply_chat_template` rejects these rather than rendering a
-        // different template, so this is a request error (400), not a decline.
-        return Err(RenderError::Failed(format!("chat_template_kwargs.{key}")));
-    }
-    // `render_jinja_template` raises unless `documents` iterates as dicts.
-    if !valid_documents(kwargs.get("documents").unwrap_or(&Value::Null)) {
-        return Err("chat_template_kwargs.documents must iterate as objects".into());
-    }
-    // `_apply_jinja_template`: the effort, under the kwargs.
-    let mut args: HashMap<String, Value> = effort
-        .map(|effort| ("reasoning_effort".to_owned(), effort))
-        .into_iter()
-        .collect();
-    args.extend(kwargs);
-    Ok(args)
-}
-
 /// `_normalize_minimax_m3_request`: the thinking config mapped onto the template's
 /// `thinking_mode`, and the effort kept only while it is in the enum and thinking
 /// is on. An effort never changes the thinking mode.
-fn normalize(kwargs: &mut Map<String, Value>, effort: &mut Option<Value>, thinking: &Value) {
+fn normalize(kwargs: &mut HashMap<String, Value>, effort: &mut Option<Value>, thinking: &Value) {
     let kwargs_effort = kwargs.remove("reasoning_effort").filter(|e| !e.is_null());
     let mut current = effort.take().or(kwargs_effort);
     if !thinking.is_null() {
         kwargs
-            .entry("thinking_mode")
+            .entry("thinking_mode".into())
             .or_insert_with(|| thinking["type"].clone());
     }
     if kwargs
@@ -344,18 +274,6 @@ fn normalize(kwargs: &mut Map<String, Value>, effort: &mut Option<Value>, thinki
         current = None;
     }
     *effort = current.filter(|e| e.as_str().is_some_and(|e| REASONING_EFFORTS.contains(&e)));
-}
-
-/// Each assistant tool call's parsed `function.arguments`.
-fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut Value> {
-    let is_assistant = message["role"] == "assistant";
-    message
-        .get_mut("tool_calls")
-        .filter(|_| is_assistant)
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
 }
 
 /// The template prints argument scalars with `{{ val }}`, so floats (orjson reads
@@ -479,7 +397,7 @@ fn template_message(
                 }
                 kept.push(json!({"type": "image"}));
             }
-            Some(kind) if MEDIA_PARTS.contains(&kind) => {
+            Some(kind) if is_media_part_type(kind) => {
                 return Err(RenderError::Declined("MiniMax-M3 media".into()));
             }
             Some("thinking" | "reasoning") => {
