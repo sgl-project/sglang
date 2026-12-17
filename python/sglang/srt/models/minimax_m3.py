@@ -114,7 +114,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.context_manager import (
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.model_loader.auto_loader import WeightsMapper
+from sglang.srt.model_loader.auto_loader import LLAMA_STACKED_MAPPING, WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -2418,6 +2418,38 @@ class MiniMaxM3Model(nn.Module):
         return hidden_states, aux_hidden_states
 
 
+def minimax_m3_stacked_params_mapping(text_config) -> list:
+    # Leading dots keep projection names distinct from sparse index projections.
+    mapping = list(LLAMA_STACKED_MAPPING.mappings)
+    if getattr(text_config, "sparse_attention_config", None) is not None:
+        mapping += [
+            (".index_qkv_proj", ".index_q_proj", "q"),
+            (".index_qkv_proj", ".index_k_proj", "k"),
+            (".index_qkv_proj", ".index_v_proj", "v"),
+        ]
+    return mapping
+
+
+def minimax_m3_expert_quantization_disable_reason(text_config, quant_config):
+    if not getattr(text_config, "n_shared_experts", None):
+        return "No shared experts are defined in the config."
+    if quant_config is not None and quant_config.get_name() in (
+        "modelopt_mixed",
+        "minimax_m3_nvfp4",
+    ):
+        return (
+            "Shared and routed experts may use different quantization formats "
+            "in mixed-precision checkpoints."
+        )
+    if quant_config is not None and not quant_config.can_fuse_shared_expert():
+        return (
+            "Quantization keeps shared experts at a higher precision than the "
+            "routed experts, so they cannot be fused into the quantized "
+            "routed-expert path."
+        )
+    return None
+
+
 class MiniMaxM3SparseForCausalLM(nn.Module):
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={".block_sparse_moe.": ".mlp."}
@@ -2471,22 +2503,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
     def shared_experts_fusion_disable_reason(cls, hf_config, quant_config):
         """Why this checkpoint cannot fuse its shared expert, or None. Asked by
         the loader before any layer is built."""
-        if not getattr(hf_config, "n_shared_experts", None):
-            return "No shared experts are defined in the config."
-        if quant_config is not None and quant_config.get_name() in (
-            "modelopt_mixed",
-            "minimax_m3_nvfp4",
-        ):
-            return (
-                "Shared and routed experts may use different quantization formats "
-                "in mixed-precision checkpoints."
-            )
-        if quant_config is not None and not quant_config.can_fuse_shared_expert():
-            return (
-                "Quantization keeps shared experts at a higher precision than the "
-                "routed experts, so they cannot be fused into the quantized "
-                "routed-expert path."
-            )
+        reason = minimax_m3_expert_quantization_disable_reason(hf_config, quant_config)
+        if reason is not None:
+            return reason
         if not (_is_cuda or _is_hip):
             return "Shared experts fusion currently requires CUDA or ROCm devices."
         if _is_cuda and (_device_sm is not None) and (_device_sm < 80):
@@ -2575,23 +2594,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         """Load model weights with proper mapping for MiniMax architecture."""
 
-        stacked_params_mapping = [
-            # Leading "." on ".qkv_proj" prevents it from falsely matching the sparse
-            # index_q/k/v_proj weights (remapped separately below).
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            (".gate_up_proj", ".gate_proj", 0),
-            (".gate_up_proj", ".up_proj", 1),
-        ]
-
-        # Value-disabled layers have no ".index_v_proj" weight, so that entry never matches.
-        if getattr(self.config, "sparse_attention_config", None) is not None:
-            stacked_params_mapping += [
-                (".index_qkv_proj", ".index_q_proj", "q"),
-                (".index_qkv_proj", ".index_k_proj", "k"),
-                (".index_qkv_proj", ".index_v_proj", "v"),
-            ]
+        stacked_params_mapping = minimax_m3_stacked_params_mapping(self.config)
 
         expert_params_mapping = FusedMoE.make_expert_params_mapping(
             ckpt_gate_proj_name="w1",
