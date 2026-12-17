@@ -313,9 +313,12 @@ def run_pytest(
     # processes (/rerun-test). Actions clears RUNNER_TEMP between jobs
     max_retries = _MAX_JOB_RETRIES
     retry_file = None
-    runner_temp = os.environ.get("RUNNER_TEMP")
-    if runner_temp and os.environ.get("GITHUB_ACTIONS") == "true":
-        retry_file = Path(runner_temp) / "diffusion-retries-left"
+    # docker exec uses the job container's private temp directory
+    retry_dir = os.environ.get("DIFFUSION_RETRY_DIR")
+    if not retry_dir and os.environ.get("GITHUB_ACTIONS") == "true":
+        retry_dir = os.environ.get("RUNNER_TEMP")
+    if retry_dir:
+        retry_file = Path(retry_dir) / "diffusion-retries-left"
         if retry_file.exists():
             max_retries = int(retry_file.read_text())
     retry_deadline = os.environ.get("SGLANG_DIFFUSION_RETRY_DEADLINE")

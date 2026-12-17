@@ -282,8 +282,15 @@ def test_failure_reasons_follow_successful_standalone_output(log_partition, capf
     assert output.count("Retry budget exhausted") == 1
 
 
-def test_final_reasons_exclude_recovered_cases(log_partition, monkeypatch, capfd):
+@pytest.mark.parametrize("in_container", [False, True])
+def test_final_reasons_exclude_recovered_cases(
+    log_partition, monkeypatch, capfd, in_container, tmp_path
+):
     """Recovered retries must not reappear as failures beside a later failing file."""
+    if in_container:
+        monkeypatch.delenv("GITHUB_ACTIONS")
+        monkeypatch.delenv("RUNNER_TEMP")
+        monkeypatch.setenv("DIFFUSION_RETRY_DIR", str(tmp_path))
     monkeypatch.setenv("SGLANG_DIFFUSION_RETRY_DEADLINE", str(time.time() + 600))
     code = log_partition(
         """
