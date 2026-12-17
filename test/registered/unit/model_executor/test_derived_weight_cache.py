@@ -17,6 +17,20 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
+def _make_updater(model):
+    return WeightUpdater(
+        tp_rank=0,
+        device="cpu",
+        gpu_id=0,
+        model_config=None,
+        custom_weight_loaders={},
+        get_model=lambda: model,
+        update_model_fields=lambda *args, **kwargs: None,
+        recapture_cuda_graph=lambda: None,
+        get_model_runner=lambda: None,
+    )
+
+
 class TestDerivedWeightCache(CustomTestCase):
     def test_nested_model_cache_rejects_updates(self):
         model = torch.nn.Sequential(
@@ -25,17 +39,7 @@ class TestDerivedWeightCache(CustomTestCase):
         )
         model[1][0]._derived_weight_cache_error = "derived scales require restart"
         original = model[0].weight.detach().clone()
-        updater = WeightUpdater(
-            tp_rank=0,
-            device="cpu",
-            gpu_id=0,
-            model_config=None,
-            custom_weight_loaders={},
-            get_model=lambda: model,
-            update_model_fields=lambda *args, **kwargs: None,
-            recapture_cuda_graph=lambda: None,
-            get_model_runner=lambda: None,
-        )
+        updater = _make_updater(model)
         with patch(
             "sglang.srt.weight_cache.utils.get_model",
             return_value=SimpleNamespace(weight_cache_mode="off"),
@@ -47,6 +51,21 @@ class TestDerivedWeightCache(CustomTestCase):
                 (False, "derived scales require restart"),
             )
         self.assertTrue(torch.equal(model[0].weight, original))
+
+    def test_dspine_direct_update_rejects_before_writing_weights(self):
+        from sglang.srt.models.dspine import DSpineDraftModel
+
+        model = nn.Linear(2, 2, bias=False, device="cpu")
+        model._direct_weight_update_error = DSpineDraftModel._direct_weight_update_error
+        previous = model.weight.detach().clone()
+        updater = _make_updater(model)
+        success, reason = updater.update_weights_from_tensor(
+            [("weight", torch.zeros_like(previous))],
+            load_format="direct",
+        )
+        self.assertFalse(success)
+        self.assertIn("DSPINE direct weight updates", reason)
+        torch.testing.assert_close(model.weight, previous, atol=0, rtol=0)
 
 
 class TestNativeDSparkWeightCompatibility(CustomTestCase):

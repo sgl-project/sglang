@@ -565,6 +565,9 @@ jobs:
           - name: test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake
             test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_qwen3_5_397b_w4a8_1p1d_16p_mooncake.py
             test_type: 'perf'
+          - name: test_npu_glm_5_3_1p1d_16p_dcp_mooncake_dummy
+            test_case: test/registered/npu/basic_function/HiCache/mooncake/test_npu_glm_5_3_1p1d_16p_dcp_mooncake_dummy.py
+            test_type: 'perf'
     uses: ./.github/workflows/nightly-test-npu-e2e-multi-node.yml
     with:
       ref: ${{ inputs.ref || '' }}
