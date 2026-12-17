@@ -337,6 +337,8 @@ def _sqrt_cr(x):
 
 @triton.jit
 def _score_cr(lg):
+    # aiter compute_score<SQRTSOFTPLUS> clamps +inf to FLT_MAX (rocm_router_gate._score)
+    lg = tl.where(lg > 3.4028234663852886e38, 3.4028234663852886e38, lg)
     sp = tl.where(
         lg > 20.0,
         lg,
