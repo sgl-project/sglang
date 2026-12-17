@@ -51,9 +51,17 @@ def backend(monkeypatch):
         executors.append(executor)
         return executor
 
+    def make_laser(**config):
+        executor = SimpleNamespace(config=config)
+        executor.forward = Mock(
+            side_effect=lambda q, k, v, metadata, **kwargs: _reference(q, k, v)
+        )
+        executors.append(executor)
+        return executor
+
     factory = Mock(side_effect=make_dense)
     monkeypatch.setattr(module.AscendFABackend, "get_impl_cls", lambda: factory)
-    laser_factory = Mock(side_effect=make_dense)
+    laser_factory = Mock(side_effect=make_laser)
     laser_backend = SimpleNamespace(
         __name__="LaserAttentionBackend",
         get_impl_cls=lambda: laser_factory,
@@ -310,6 +318,8 @@ def test_dense_executor_uses_local_configuration_and_is_reused(backend):
         _metadata(backend, video_spans=[], dense_kwargs={"precision": "bf16"}),
     )
     assert backend.dense.call_count == 2
+    metadata = backend.executors[1].forward.call_args.args[3]
+    assert metadata == AscendFAMetadata(precision="bf16")
     backend.sparse.assert_not_called()
 
 
