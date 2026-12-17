@@ -698,6 +698,10 @@ class Resources(_FlagGroupBase):
     # from, as its target runner decided: a root, or False for the per-rank JSON
     # cache (owning accessor in model_executor.runner.flashinfer_autotune).
     flashinfer_autotune_root: Any = None
+    # With autotune cache reuse off, the run that names this process's fresh
+    # managed store, drawn once so every lookup in the process finds the same
+    # store (owning accessor in model_executor.runner.flashinfer_autotune).
+    flashinfer_autotune_run_id: str | None = None
     # Trace verbosity; the accessor seeds it lazily from SGLANG_TRACE_LEVEL.
     trace_level: Any = None
     # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
@@ -1946,6 +1950,7 @@ _PLATFORM_PROBES: Dict[str, str] = {
     "is_blackwell": "is_blackwell_supported",
     "is_integrated_gpu": "is_integrated_gpu",
     "is_gfx95": "is_gfx95_supported",
+    "is_gfx942": "is_gfx942_supported",
     "is_hopper_with_cuda_12_3": "is_hopper_with_cuda_12_3",
     "has_amx": "cpu_has_amx_support",
     "has_flashinfer": "is_flashinfer_available",
