@@ -2263,14 +2263,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         that prefill writes past total_prefix_len, up to seq_len. The KV
         checksum digests the same rows."""
 
-        def _dev_suffix(page_size: int):
-            return (
-                self.req_to_token_pool.req_to_token[
-                    req.kv.req_pool_idx, total_prefix_len:seq_len
-                ][::page_size]
-                // page_size
-            )
-
         def _mamba_payload():
             state_ids = self.token_to_kv_pool_allocator.state_ids(
                 self.req_to_token_pool.state_sub_pool
@@ -2302,56 +2294,42 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             ]
             # Indexer lives on device pool; always use device page_size
             device_page_size = self.token_to_kv_pool.page_size
-            if on_device:
-                return kv_indices_full[::device_page_size] // device_page_size
-            return kv_to_page_indices(kv_indices_full, device_page_size)
+            return kv_to_page_indices(
+                kv_indices_full, device_page_size, on_device=on_device
+            )
 
         def _block_scale_suffix_payload():
             # Mirror of prefill's _block_scale_suffix_payload: the cached prefix
             # keeps the block scales of its own pages; only the pages past
             # decode_prefix_len receive scales.
-            if on_device:
-                return _dev_suffix(self.token_to_kv_pool.page_size)
             return suffix_page_indices(
                 self.req_to_token_pool.req_to_token,
                 req.kv.req_pool_idx,
                 total_prefix_len,
                 seq_len,
                 self.token_to_kv_pool.page_size,
+                on_device=on_device,
             )
 
         def _minimax_payload():
-            if on_device:
-                page_size = self.token_to_kv_pool.page_size
-                if (
-                    page_size <= 0
-                    or not 0 <= total_prefix_len <= seq_len
-                    or total_prefix_len % page_size
-                ):
-                    raise ValueError(
-                        "MiniMax transfer prefix must be in range and page-aligned"
-                    )
-                return _dev_suffix(page_size)
             return minimax_index_transfer_pages(
                 self.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
                 page_size=self.token_to_kv_pool.page_size,
                 prefix_len=total_prefix_len,
+                on_device=on_device,
             )
 
         def _dsa_pages_payload():
             # Mirror of prefill _dsa_pages_payload: the cached prefix keeps
             # its own indexer rows, and rows still being restored by
             # HiCache are not written until the restore commits.
-            if on_device:
-                return _dev_suffix(
-                    dsa_index_k_page_tokens(self.token_to_kv_pool.page_size)
-                )
             return suffix_page_indices(
                 self.req_to_token_pool.req_to_token,
                 req.kv.req_pool_idx,
                 total_prefix_len,
                 seq_len,
                 dsa_index_k_page_tokens(self.token_to_kv_pool.page_size),
+                on_device=on_device,
             )
 
         def _dsa_tail_payload():
@@ -2643,6 +2621,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
         assert decode_req.metadata_buffer_index is not None
         to_device = metadata_kwargs.get("destination") != KVTransferDestination.HOST
+        if non_blocking:
+            assert to_device and receive_rows is not None and refresh is not None
         wait_for_forward = (
             get_schedule().launches_before_result
             and not self._defer_publish
@@ -2655,11 +2635,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             self._reset_before_send(reset_state, held=wait_for_forward)
         readback_ready = None
         if non_blocking:
-            # The receive is recorded by the device ids: the host copies are
-            # read only once the readback is done.
-            device_pages = (kv_indices[::page_size] // page_size).int()
-            device_state_indices = state_indices
-            page_indices = _stage_payload_to_host(device_pages)
+            # Hold the rows until readback finishes, then record them by host ids.
+            device_pages = kv_to_page_indices(kv_indices, page_size, on_device=True)
+            page_indices = _stage_payload_to_host(device_pages.int())
             state_indices = _stage_payload_to_host(state_indices)
             # Fence both the D2H and the prior forward before exposing reused pages.
             if wait_for_forward:
@@ -2672,7 +2650,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             page_indices = self._transfer_page_indices(
                 decode_req, kv_indices, page_size
             )
-            device_pages, device_state_indices = page_indices, state_indices
             if (
                 reset_state is not None
                 and not held
@@ -2704,9 +2681,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 move_epoch=storage.move_epoch(), page_size=page_size, refresh=refresh
             )
         elif to_device:
-            self._record_receive(
-                decode_req, device_pages, page_size, device_state_indices
-            )
+            self._record_receive(decode_req, page_indices, page_size, state_indices)
         if (
             metadata_kwargs.get("destination") != KVTransferDestination.HOST
             and self.transfer_queue.enable_staging

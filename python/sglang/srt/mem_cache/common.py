@@ -64,8 +64,11 @@ class RetractionBackup(NamedTuple):
     draft_cpu_tensors: tuple[Any, ...] = ()
 
 
-def kv_to_page_indices(kv_indices: torch.Tensor, page_size: int) -> np.ndarray:
-    return (kv_indices[::page_size] // page_size).cpu().numpy()
+def kv_to_page_indices(
+    kv_indices: torch.Tensor, page_size: int, *, on_device: bool = False
+) -> np.ndarray | torch.Tensor:
+    pages = kv_indices[::page_size] // page_size
+    return pages if on_device else pages.cpu().numpy()
 
 
 def suffix_page_indices(
@@ -74,14 +77,18 @@ def suffix_page_indices(
     prefix_len: int,
     seq_len: int,
     page_size: int,
-) -> np.ndarray:
+    *,
+    on_device: bool = False,
+) -> np.ndarray | torch.Tensor:
     """Pages of a request's tokens [prefix_len, seq_len).
 
     PD prefill and decode both call this with the same page-aligned prefix
     (decode_prefix_len), so their lists pair up page by page even though their
     rows point at different physical pages.
     """
-    return kv_to_page_indices(req_to_token[req_pool_idx, prefix_len:seq_len], page_size)
+    return kv_to_page_indices(
+        req_to_token[req_pool_idx, prefix_len:seq_len], page_size, on_device=on_device
+    )
 
 
 def kv_to_page_num(num_kv_indices: int, page_size: int):

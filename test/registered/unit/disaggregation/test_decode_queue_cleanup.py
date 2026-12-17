@@ -493,6 +493,16 @@ def _decode_req(receiver):
     return DecodeRequest(req=req, kv_receiver=receiver, waiting_for_input=True)
 
 
+def _metadata_transfer_queue(queue):
+    transfer = DecodeTransferQueue.__new__(DecodeTransferQueue)
+    transfer.queue = queue.transfer_queue.queue
+    transfer.gloo_group = queue.gloo_group
+    transfer.scheduler = queue.scheduler
+    transfer.enable_staging = queue.transfer_queue.enable_staging
+    queue.scheduler.disagg_decode_prealloc_queue = queue
+    return transfer
+
+
 class TestDeferredDestinationPublish(CustomTestCase):
     def setUp(self):
         _patch_decode_queue_env(self)
@@ -706,10 +716,7 @@ class TestDeferredDestinationPublish(CustomTestCase):
 
         moved = queue.token_to_kv_pool_allocator
         moved.translate_kv_indices_for_transfer = lambda indices: indices + 100
-        transfer = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        transfer.queue = queue.transfer_queue.queue
-        transfer.gloo_group = object()
-        transfer.scheduler = queue.scheduler
+        transfer = _metadata_transfer_queue(queue)
         with patch(
             "sglang.srt.disaggregation.decode.all_reduce_flags",
             side_effect=_local_reduce,
@@ -777,6 +784,53 @@ class TestDeferredDestinationPublish(CustomTestCase):
             queue.publish_pending_destinations()
         self.assertEqual(self.storage.holds, {})
         self.assertEqual(self.storage.ended, ["deferred"])
+
+    def test_deferred_publish_holds_rows_through_nonblocking_readback(self):
+        receiver = _PollingReceiver()
+        entry = _decode_req(receiver)
+        entry.req.bootstrap_room, entry.req.bootstrap_host = 17, "127.0.0.1"
+        queue = _deferring_queue([entry])
+        transfer = _metadata_transfer_queue(queue)
+        queue.move_preallocated(transfer.queue)
+
+        readback_done = MagicMock()
+        readback_done.query.return_value = False
+        empty = torch.empty
+        with (
+            envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(True),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(torch.cuda, "Event", return_value=readback_done),
+            patch.object(
+                torch,
+                "empty",
+                side_effect=lambda shape, *, dtype, pin_memory: empty(
+                    shape, dtype=dtype
+                ),
+            ),
+            patch(
+                "sglang.srt.disaggregation.decode.all_reduce_flags",
+                side_effect=_local_reduce,
+            ),
+        ):
+            queue.publish_pending_destinations()
+            self.assertEqual(self.storage.holds[entry.req.rid], (0, 5, readback_done))
+            transfer.publish_pending_metadata()
+            receiver.send_metadata.assert_not_called()
+            self.assertIn(entry.req.rid, self.storage.holds)
+            self.assertEqual(self.storage.recorded, [])
+
+            readback_done.query.return_value = True
+            transfer.publish_pending_metadata()
+            transfer.publish_pending_metadata()
+
+        self.assertEqual(self.storage.holds, {})
+        self.assertEqual(
+            self.storage.recorded, [(entry.req.rid, "full", [8, 9, 10, 11, 12])]
+        )
+        receiver.send_metadata.assert_called_once()
+        self.assertEqual(
+            receiver.send_metadata.call_args.args[0].tolist(), [8, 9, 10, 11, 12]
+        )
 
     def test_released_receiver_keeps_the_publish_reduction_aligned(self):
         """A pending request the transfer queue released keeps its slot in the
