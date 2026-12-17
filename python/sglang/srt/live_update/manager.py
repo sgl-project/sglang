@@ -551,6 +551,7 @@ class _CommittedEntry(msgspec.Struct, frozen=True, kw_only=True):
     previous_kernels: tuple[KernelBuild, ...] = ()
     activated_names: tuple[str, ...] = ()
     loaded_kernels: tuple[str, ...] = ()
+    worker_generation: Optional[int] = None
 
 
 class LiveUpdateManager:
@@ -1664,6 +1665,7 @@ class LiveUpdateManager:
                     previous_kernels=prev_kernels,
                     activated_names=tuple(kb.name for kb in prep.kernel_builds),
                     loaded_kernels=prep.loaded_kernels,
+                    worker_generation=expected_ranks[0][2] if expected_ranks else None,
                 )
             )
             self._remember_tree(new_d, prep.base_digest, bundle.raw_patch)
@@ -1788,7 +1790,19 @@ class LiveUpdateManager:
             return self._fail(
                 f"rollback requires {rb_plan.level.value}; {hint}", plan=rb_plan
             )
+        expected_ranks = self._expected_ranks(roster)
         if rb_plan.kernel_paths:
+            cur_gen = expected_ranks[0][2] if expected_ranks else None
+            if (
+                entry.worker_generation is not None
+                and cur_gen is not None
+                and entry.worker_generation != cur_gen
+            ):
+                return self._fail(
+                    f"worker generation changed since kernel commit ({entry.worker_generation} -> {cur_gen}); "
+                    f"invoke restart with target_digest={entry.prev_digest!r}",
+                    plan=rb_plan,
+                )
             if not entry.previous_kernels:
                 return self._fail(
                     f"rollback kernel snapshot missing; invoke restart with target_digest={entry.prev_digest!r}",
@@ -1801,7 +1815,6 @@ class LiveUpdateManager:
                     plan=rb_plan,
                 )
 
-        expected_ranks = self._expected_ranks(roster)
         rb_tx = uuid.uuid4().hex[:12]
         timings: dict[str, float] = {}
         self._publish_state(EngineState.UPDATING)
