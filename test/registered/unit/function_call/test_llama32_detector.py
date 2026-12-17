@@ -101,7 +101,7 @@ class TestLlama32Detector(CustomTestCase):
         self.assertEqual(result.calls[1].name, "search")
 
     def test_trailing_text_without_separator_preserves_first_character(self):
-        """A JSON prefix in trailing text must not swallow text or lose the call."""
+        """Keep trailing text even when it starts with JSON or names a tool."""
         json_call = '{"name":"search","arguments":{"query":"x"}}'
         tagged_call = "<|python_tag|>" + json_call
         python_call = "{'name': 'search', 'arguments': {'query': 'x'}}"
@@ -111,6 +111,15 @@ class TestLlama32Detector(CustomTestCase):
             (tagged_call, '{"count":1}'),
             (tagged_call, "{'count': 1}"),
             (json_call, "Done"),
+            (json_call, '\n\n{"available":true,"name":"search"}'),
+            (json_call, '\n\n{"available":true,"name":"search","arguments":null}'),
+            (
+                json_call,
+                '\n\n{"available":true,"name":"search","parameters":["query"]}',
+            ),
+            (json_call, "{'available': True, 'name': 'search'}"),
+            (json_call, "{'available': True, 'name': 'search', 'arguments': None}"),
+            (json_call, '{"available":true,"name":""};{"name":"search"}'),
             (python_call, "1 result found"),
         ):
             with self.subTest(call=call, suffix=suffix):
@@ -118,7 +127,66 @@ class TestLlama32Detector(CustomTestCase):
                 self.assertEqual(len(result.calls), 1)
                 self.assertEqual(result.calls[0].name, "search")
                 self.assertEqual(json.loads(result.calls[0].parameters), {"query": "x"})
-                self.assertEqual(result.normal_text, suffix)
+                self.assertEqual(result.normal_text, suffix.strip())
+
+    def test_recover_after_invalid_tool_name(self):
+        """An invalid name must not hide a call after a separator or whitespace."""
+        invalid = '{"name":"","arguments":{}}'
+        call = '{"name":"search","arguments":{"query":"x"}}'
+        for text, expected in (
+            (invalid + ";" + call, ["search"]),
+            (invalid + "<|python_tag|>" + call, ["search"]),
+            (invalid + "\n" + call, ["search"]),
+            (
+                '{"name":"get_weather"};{"name":null,"arguments":{}};' + call,
+                ["get_weather", "search"],
+            ),
+            (
+                '{"name":"get_weather"};{"name":"","arguments":{}}\t'
+                "{'name': 'search', 'parameters': {'query': 'x'}}",
+                ["get_weather", "search"],
+            ),
+        ):
+            with self.subTest(text=text):
+                result = self.detector.detect_and_parse(
+                    "<|python_tag|>" + text, self.tools
+                )
+                self.assertEqual([c.name for c in result.calls], expected)
+                self.assertEqual(
+                    json.loads(result.calls[-1].parameters), {"query": "x"}
+                )
+                self.assertEqual(result.normal_text, "")
+
+    def test_invalid_name_before_trailing_text(self):
+        """Keep the invalid object and suffix if no call immediately follows."""
+        for suffix in (
+            '{"available":true,"name":"search"}',
+            'Example: {"name":"search","arguments":{}}',
+            '{status} Example: {"name":"search","arguments":{}}',
+        ):
+            with self.subTest(suffix=suffix):
+                text = '{"name":"","arguments":{}}\n' + suffix
+                result = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(result.calls, [])
+                self.assertEqual(result.normal_text, text)
+
+    def test_parameterless_tool_calls(self):
+        """Empty argument objects and explicitly separated calls are valid."""
+        first = '{"name":"get_weather"}'
+        for second in (
+            '{"name":"search","arguments":{}}',
+            "\n{'name': 'search', 'parameters': {}}",
+            ';{"name":"search"}',
+            '<|python_tag|>{"name":"search"}',
+        ):
+            with self.subTest(second=second):
+                result = self.detector.detect_and_parse(
+                    "<|python_tag|>" + first + second, self.tools
+                )
+                self.assertEqual(
+                    [call.name for call in result.calls], ["get_weather", "search"]
+                )
+                self.assertEqual(result.normal_text, "")
 
     def test_space_before_trailing_json_with_nested_call(self):
         """A nested example in whitespace-separated JSON must stay normal text."""

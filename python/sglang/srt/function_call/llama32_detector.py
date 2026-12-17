@@ -63,10 +63,12 @@ class Llama32Detector(BaseFormatDetector):
 
         decoder = json.JSONDecoder()
         idx = 0
+        last_call_end = None
         safe_idx = idx  # End of the last tool call and its optional separator.
         all_actions = []
         action_text_len = len(action_text)
         while idx < action_text_len:
+            unseparated = idx == last_call_end
             idx = WHITESPACE.match(action_text, idx).end()
             if idx == action_text_len:
                 break
@@ -97,18 +99,43 @@ class Llama32Detector(BaseFormatDetector):
                     pass
 
                 if obj is None:
+                    # After an invalid name, only try the immediately following object.
+                    if unseparated and last_call_end != safe_idx:
+                        break
                     idx = action_text.find('{"name":', idx + 1)
                     if idx == -1:
                         break
                     continue
 
             # Trailing text can start with a JSON value, e.g. "1 result found".
-            name = obj.get("name") if isinstance(obj, dict) else None
-            if not isinstance(name, str) or not name:
+            if not isinstance(obj, dict):
                 break
+            name = obj.get("name")
+            if not isinstance(name, str) or not name:
+                if unseparated:
+                    break
+                # Keep the invalid object as text unless a later call succeeds.
+                idx = WHITESPACE.match(action_text, end).end()
+                if action_text.startswith(self.tool_call_separator, idx):
+                    idx += len(self.tool_call_separator)
+                elif action_text.startswith(self.bot_token, idx):
+                    idx += len(self.bot_token)
+                elif idx > end and action_text.startswith("{", idx):
+                    idx = last_call_end = end
+                else:
+                    break
+                continue
+
+            if unseparated:
+                # Follow parse_base_json's precedence but require an explicit object.
+                args = obj.get("parameters")
+                if not args and "arguments" in obj:
+                    args = obj["arguments"]
+                if not isinstance(args, dict):
+                    break
 
             all_actions.append(obj)
-            idx = end
+            idx = last_call_end = end
             if action_text.startswith(self.tool_call_separator, idx):
                 idx += len(self.tool_call_separator)
             safe_idx = idx
