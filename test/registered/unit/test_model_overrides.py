@@ -2974,6 +2974,10 @@ class TestMxfp8TrtllmDeviceConstraint(CustomTestCase):
             ("deepseek spelling", {"n_routed_experts": 256}, True),
             ("mixtral spelling", {"num_local_experts": 8}, True),
             ("step3.5 spelling", {"moe_num_experts": 48}, True),
+            # ERNIE 4.5 VL spells the same field as a per-tower list, so a probe
+            # that only accepts an int reads it as a dense config.
+            ("ernie45 vl list spelling", {"moe_num_experts": [64, 8]}, True),
+            ("all-zero expert list", {"moe_num_experts": [0, 0]}, False),
             ("gemma4 without the moe block", {"model_type": "gemma4"}, False),
             (
                 "gemma4 with the moe block",

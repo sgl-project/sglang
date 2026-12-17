@@ -230,6 +230,11 @@ def has_routed_experts(model_config: Any) -> bool:
             value = getattr(config, field, None)
             if isinstance(value, int) and value > 0:
                 return True
+            # ERNIE 4.5 VL carries a per-tower count, not one number, and builds
+            # both halves from it (models/ernie45_vl.py takes max(), [0] and [1]).
+            if isinstance(value, (list, tuple)):
+                if any(isinstance(v, int) and v > 0 for v in value):
+                    return True
     return False
 
 
