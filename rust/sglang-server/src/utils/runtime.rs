@@ -427,9 +427,12 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
     let (tokenizer_tx, tokenizer_rx) =
         flume::bounded::<crate::message::request::Request>(cfg.rust_server_args.stage_channel_cap);
     // Encoding → MM worker pool. Bounded like the other stage edges so a slow
-    // pool back-pressures instead of buffering unboundedly.
-    let (mm_worker_tx, mm_worker_rx) =
-        flume::bounded::<crate::message::request::Request>(cfg.rust_server_args.stage_channel_cap);
+    // pool back-pressures instead of buffering unboundedly; its own bound
+    // when `SGLANG_MM_QUEUE_CAPACITY` sets one.
+    let (mm_worker_tx, mm_worker_rx) = flume::bounded::<crate::message::request::Request>(
+        cfg.server_args
+            .mm_queue_capacity_or(cfg.rust_server_args.stage_channel_cap),
+    );
     let detokenizer_worker_num = cfg.server_args.detokenizer_worker_num;
     let mut detokenizer_tx = Vec::with_capacity(detokenizer_worker_num);
     let mut detokenizer_rx = Vec::with_capacity(detokenizer_worker_num);
@@ -471,6 +474,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
         // `skip_tokenizer_init`.
         (!cfg.server_args.tokenizer_path.is_empty()).then_some(&*cfg.server_args.tokenizer_path),
         cfg.server_args.revision.as_deref(),
+        &cfg.server_args.tokenizer_backend,
         skip_tokenizer_init,
     )?
     .map(Arc::new);
@@ -589,6 +593,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
             enabled: local_mm,
             tx: mm_worker_tx,
         };
+        let family_high_water = cfg.server_args.mm_family_admission_high_water;
         let mut parts = Some((tok_manager_rx, to_scheduler_tx)); // moved into the single worker
         let shutdown_rx = shutdown_rx.clone();
         spawn_pool("to-scheduler", cpus, 1, &panics, &mut threads, |_| {
@@ -602,6 +607,7 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                 mm.clone(),
                 shutdown_rx.clone(),
             )
+            .with_family_admission(family_high_water)
         });
     }
 
@@ -685,15 +691,30 @@ pub fn start(cfg: RuntimeConfig, http_layer: Option<HttpLayer>) -> Result<Runtim
                         cfg.rust_server_args.metrics_listener,
                         http_layer,
                         cfg.generate_hook.clone(),
+                        cfg.generate_body_hook.clone(),
                         shutdown_rx.clone(),
                         fatal_failure_tx,
                         hicache_manager,
                         tokenizer.clone(),
                     );
                     if let Some((listener, service)) = grpc_server {
+                        let kv_event_relay = cfg
+                            .server_args
+                            .deployment_info
+                            .kv_event_relay
+                            .as_ref()
+                            .map(|relay| {
+                                api_server::grpc::kv_events::KvEventRelay::start(&relay.endpoint)
+                            });
                         tokio::join!(
                             http,
-                            api_server::grpc::app::serve(listener, service, core, shutdown_rx)
+                            api_server::grpc::app::serve(
+                                listener,
+                                service,
+                                kv_event_relay,
+                                core,
+                                shutdown_rx
+                            )
                         );
                     } else {
                         http.await;
@@ -787,6 +808,7 @@ mod tests {
             },
             server_args: Arc::new(test_server_args()),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -1306,6 +1328,62 @@ mod tests {
         rt.request_shutdown();
     }
 
+    /// A graceful drain ends the open `SubscribeKvEvents` streams, which never
+    /// end by themselves, instead of waiting out the graceful-close timeout.
+    #[test]
+    fn grpc_drain_ends_kv_event_streams() {
+        use sglang_api_types::api::v1::kv_events_client::KvEventsClient;
+        use std::time::Duration;
+
+        use crate::message::config::{DeploymentInfo, KvEventRelaySource};
+
+        let (http_addr, grpc_addr) = free_loopback_addrs();
+        let mut cfg = test_config(http_addr, Some(grpc_addr));
+        cfg.server_args = Arc::new(ServerArgs {
+            deployment_info: DeploymentInfo {
+                // No publisher binds it: the stream stays open and idle.
+                kv_event_relay: Some(KvEventRelaySource {
+                    endpoint: format!("ipc:///tmp/sglang-test-{}", uuid::Uuid::new_v4()),
+                    block_size: 1,
+                }),
+                ..Default::default()
+            },
+            ..test_server_args()
+        });
+        let rt = start(cfg, None).expect("start runtime");
+        take_startup_freeze_gc(&rt);
+        // Multi-threaded, as in `grpc_drains_with_http`.
+        let client_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut stream = client_runtime.block_on(async {
+            let channel = tonic::transport::Endpoint::from_shared(format!("http://{grpc_addr}"))
+                .unwrap()
+                .connect()
+                .await
+                .expect("connect gRPC client");
+            KvEventsClient::new(channel)
+                .subscribe_kv_events(proto::SubscribeKvEventsRequest {})
+                .await
+                .expect("SubscribeKvEvents RPC")
+                .into_inner()
+        });
+
+        rt.begin_drain(false);
+        let status = client_runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), stream.message()).await
+            })
+            .expect("the drain left the KV event stream open")
+            .expect_err("the stream must end with a status");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+        wait_drain_complete(&rt);
+        drop(stream);
+        rt.request_shutdown();
+    }
+
     /// Regression: `request_shutdown` must actually stop the API server — it joins
     /// the api thread once the listener closes, so the port stops accepting.
     /// (Previously it set an unread flag and the port kept accepting.)
@@ -1326,6 +1404,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -1477,6 +1556,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -1555,6 +1635,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
@@ -2141,6 +2222,7 @@ mod tests {
             },
             server_args: Arc::new(server_args),
             generate_hook: None,
+            generate_body_hook: None,
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),

@@ -3,7 +3,10 @@ title: Amazon Ergo
 description: "Deploy Amazon Ergo (1.1T / 55B active MoE, 1M context) with SGLang on NVIDIA GB300, Vera Rubin, B300, GB200, B200, and 2× DGX Station using MXFP4, MXFP8, BF16, and DSpark speculative decoding, and on AWS Trainium3 (trn3.48xlarge) with MXFP4 and prefill/decode disaggregation over EFA."
 tag: NEW
 modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 
@@ -63,7 +66,7 @@ A **Verified** badge means that exact platform and command passed serving, quali
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config } from "/src/snippets/configs/amazon/ergo.jsx";
 
-<Deployment config={config} />
+<Deployment config={config} agenticLink="agentic-long-context-deployment" />
 
 ## Playground
 
@@ -78,6 +81,19 @@ Use the Playground to explore additional controls on top of the active Deploymen
 import { Playground } from "/src/snippets/_playground.jsx";
 
 <Playground config={config} />
+
+## Agentic Long-Context Deployment
+
+Agentic workloads, such as coding agents and other multi-turn, tool-using assistants, send long prompts whose prefixes grow and repeat from turn to turn. Serving them well depends on reusing the KV cache across turns, offloading it beyond GPU memory, and keeping each session on the workers that already hold its prefix. This section gives complete launch commands for such deployments, each benchmarked in [SemiAnalysis InferenceX](https://inferencex.semianalysis.com/) and linked to the run that measured it. Pick a hardware platform, checkpoint, deployment shape, concurrency, KV cache offloading mechanism and router to get every process of the deployment as a raw command, one tab per process in launch order.
+
+- **Router.** Each configuration was submitted behind one front door: Dynamo (`dynamo.frontend` with `dynamo.sglang` workers) or SGLang (`sglang.launch_server`, behind a router when there are several workers or DP-attention ranks).
+- **KV offload.** Choose among these KV cache offloading mechanisms: none (GPU KV only), HiCache (host DRAM), or a Mooncake store attached through the external linker. The Mooncake option needs an image whose SGLang build includes `--enable-unified-cache-external-linker`.
+- **Container image.** Run the commands inside the image listed for each configuration. Several are SGLang nightly images, so flag names follow that image.
+
+import { AgentX } from "/src/snippets/_agentx.jsx";
+import { agentx } from "/src/snippets/agentx/Amazon-FMR/ergo.jsx";
+
+<AgentX data={agentx} />
 
 ## 1. Model introduction
 
@@ -244,7 +260,7 @@ Only the 256 routed experts are quantized in MXFP4 and MXFP8 checkpoints; attent
 </table>
 
 - **Equal TP and EP.** `ErgoMoEFeedForward` normalizes each expert output before summing routes across experts, so `--ep-size` must equal `--tp-size`.
-- **Shared-expert sharding (`--enable-shared-experts-attn-tp`).** Shards the 15.75 GiB BF16 shared expert across the attention-TP group (freeing ~13.8 GiB/GPU at TP8 and ~8 GiB/GPU at TP2) and fuses the shared-expert reduction with the routed all-reduce during decode.
+- **Shared-expert sharding (`--shared-experts-tp-size <attention TP size>`).** Shards the 15.75 GiB BF16 shared expert across the attention-TP group (freeing ~13.8 GiB/GPU at TP8 and ~8 GiB/GPU at TP2) and fuses the shared-expert reduction with the routed all-reduce during decode.
 - **FP32 LM head (`--enable-fp32-lm-head`).** Computes output logits in FP32 across the 262,144-token vocabulary.
 - **Quantizing from BF16.** If you start from [`Amazon-FMR/Ergo-bf16`](https://huggingface.co/Amazon-FMR/Ergo-bf16) or a custom BF16 fine-tune, you can quantize routed experts to MXFP8 on load with `--quantization mxfp8`, or convert offline once for faster startup:
 
