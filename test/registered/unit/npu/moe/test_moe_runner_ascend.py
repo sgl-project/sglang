@@ -34,16 +34,19 @@ def _ns(**attrs: Any) -> Any:
 class TestReshapeReceivedScale(CustomTestCase):
     def test_3d_passthrough(self):
         scale = torch.zeros(2, 3, 2)
-        self.assertIs(ma._reshape_received_scale(scale), scale)
+        self.assertIs(ma.reshape_mx_scale(scale), scale)
 
     def test_2d_reshaped(self):
         scale = torch.zeros(2, 6)
-        out = ma._reshape_received_scale(scale)
+        out = ma.reshape_mx_scale(scale)
         self.assertEqual(out.shape, (2, 3, 2))
+
+    def test_empty_receive(self):
+        self.assertEqual(ma.reshape_mx_scale(torch.empty(0, 6)).shape, (0, 3, 2))
 
     def test_invalid_raises(self):
         with self.assertRaises(RuntimeError):
-            ma._reshape_received_scale(torch.zeros(2, 3))
+            ma.reshape_mx_scale(torch.zeros(2, 3))
 
 
 class TestRunnerIO(CustomTestCase):
@@ -189,7 +192,7 @@ class TestPrePermuteAllToAllV(CustomTestCase):
             expanded_row_idx="eri",
             scale="s",
         )
-        # quant_mode=3 (MXFP8) exercises both _reshape_received_scale and quant_mode_dtype.
+        # quant_mode=3 (MXFP8) exercises both reshape_mx_scale and quant_mode_dtype.
         dispatch = self._dispatch(
             torch.tensor([[2, 2]]), quant_mode=3, scale=torch.ones(4, 4)
         )

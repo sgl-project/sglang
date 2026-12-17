@@ -4,9 +4,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from sglang.srt.distributed.communication_op import (
-    tensor_model_parallel_all_gather,
-)
+from sglang.srt.distributed.communication_op import tensor_model_parallel_all_gather
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils.device import is_npu
 
@@ -18,6 +16,21 @@ if is_npu():
 # Abstract base for all activation variants
 # =============================================================================
 class BaseActivation(ABC):
+    requires_group_list = False
+
+    def apply(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        group_list: torch.Tensor,
+        group_list_type: int,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if self.requires_group_list:
+            return self._apply_activation(
+                hidden_states, group_list=group_list, group_list_type=group_list_type
+            )
+        return self._apply_activation(hidden_states)
+
     @abstractmethod
     def _apply_activation(
         self, *args, **kwargs
@@ -51,6 +64,16 @@ class NPUSwigluWithLimit(BaseActivation):
         )
 
 
+def _expert_counts(group_list: torch.Tensor, group_list_type: int) -> torch.Tensor:
+    if group_list_type == 1:
+        return group_list
+    if group_list_type == 0:
+        return torch.diff(group_list, prepend=group_list.new_zeros(1))
+    raise ValueError(
+        f"group_list_type must be cumulative (0) or counts (1), got {group_list_type}"
+    )
+
+
 def _clipped_swiglu_quant(
     hidden_states: torch.Tensor,
     limit: float,
@@ -59,11 +82,7 @@ def _clipped_swiglu_quant(
 ):
     """A3 DSV4 W8A8: clip before SiLU, then quantize each row for GMM2."""
     if group_list is not None:
-        if group_list_type not in (0, 1):
-            raise ValueError("group_list_type must be cumulative (0) or counts (1)")
-        counts = group_list
-        if group_list_type == 0:
-            counts = torch.diff(group_list, prepend=group_list.new_zeros(1))
+        counts = _expert_counts(group_list, group_list_type)
         if hidden_states.ndim == 3:
             # Expert-major fixed-capacity buffers used by low-latency dispatch.
             rows = torch.arange(hidden_states.shape[1], device=hidden_states.device)
@@ -102,6 +121,8 @@ class NPUSwigluDeepEPKernel(BaseActivation):
     SwiGLU-OAI variant (``swiglu_oai_quant``: ``gate*sigmoid(gate*alpha)*(up+1)`` w/ clamping)
     based on whether ``alpha``/``limit`` are given. The runner must forward
     ``gemm1_alpha``/``gemm1_clamp_limit`` here or experts fall back to wrong SwiGLU."""
+
+    requires_group_list = True
 
     def __init__(
         self,
@@ -192,6 +213,8 @@ class NPUSwigluDeepEPKernel(BaseActivation):
 class NPUSitu(BaseActivation):
     """SiTU activation and optional INT8 requantization for grouped rows."""
 
+    requires_group_list = True
+
     def __init__(
         self,
         *,
@@ -224,6 +247,8 @@ class NPUSitu(BaseActivation):
 
 class NPUSituMXFP8Quant(BaseActivation):
     """Ascend 950 AscendC grouped SiTU with valid-row MXFP8 quantization."""
+
+    requires_group_list = True
 
     def __init__(self, *, beta: float = 4.0, linear_beta: float = 25.0):
         from sgl_kernel_npu.operators.activation import situ_mxfp8_quant
@@ -305,6 +330,8 @@ class NPUSwigluStepAndMul(BaseActivation):
 class NPUSwigluMxfp8Quant(BaseActivation):
     """DeepSeek-V4 grouped SwiGLU with MXFP8 requantization for GMM2."""
 
+    requires_group_list = True
+
     def __init__(self, limit: float):
         self._limit = float(limit)
 
@@ -346,6 +373,7 @@ class AllGatherActivationWrapper(BaseActivation):
 
     def __init__(self, inner: BaseActivation, dim: int = -1):
         self.inner = inner
+        self.requires_group_list = inner.requires_group_list
         self.dim = dim
 
     def _apply_activation(self, *args, **kwargs):
