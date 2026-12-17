@@ -150,6 +150,7 @@ class FceFront(fe.FceTep):
             self.L.pubt = d3._round_up(self.L.kw + NLOC * 4, 8)
             self.L.smem = d3._round_up(self.L.pubt + 5 * 8, 16)
             assert self.L.smem <= 232448, self.L.smem
+        self.kw_off = self.L.kw if self.pub else self.L.vinfo  # _front_tables_ll's kws tensor (unused without pub)
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -233,8 +234,9 @@ class FceFront(fe.FceTep):
                 prefetch_tmap(tmap13)
                 prefetch_tmap(tmap2)
         if cutlass.const_expr(self.pub):
+            pts = _smem(base + L.pubt, 5, Int64, 8)  # a tensor (not a call) as the store target in the runtime if
             if tidx < 5:  # host-written at setup: safe before any wait
-                _smem(base + L.pubt, 5, Int64, 8)[tidx] = cute.arch.load(gptr(g2 + Int64(tidx) * 8, Int64, 8), Int64)
+                pts[tidx] = cute.arch.load(gptr(g2 + Int64(tidx) * 8, Int64, 8), Int64)
         _fence_before()
         cute.arch.barrier()
         _fence_after()
@@ -331,6 +333,7 @@ class FceFront(fe.FceTep):
         if warp == STG_WARP:
             mask = _smem(base + L.mask, E)
             vinfo = _smem(base + L.vinfo, NLOC)
+            kws = _smem(base + self.kw_off, NLOC)  # pub: LL tile words; stored only under const_expr(self.pub)
             misc = self._misc(base)
             # tile words y = 2 l - 2, 2 l - 1 (lanes 1-30) are needed only below the header's count; the header / tag
             # (lane 0) and the quant flags (lane 31; the second one only with two quant CTAs) always
@@ -351,12 +354,12 @@ class FceFront(fe.FceTep):
                     vinfo[y0] = w0 & Int32(0x7F)
                     mask[w0 & Int32(0x7F)] = self._ll_mask(w0)
                     if cutlass.const_expr(self.pub):
-                        _smem(base + L.kw, NLOC)[y0] = w0
+                        kws[y0] = w0
                 if y0 + 1 < nv:
                     vinfo[y0 + 1] = w1 & Int32(0x7F)
                     mask[w1 & Int32(0x7F)] = self._ll_mask(w1)
                     if cutlass.const_expr(self.pub):
-                        _smem(base + L.kw, NLOC)[y0 + 1] = w1
+                        kws[y0 + 1] = w1
             if lane == 0:
                 misc[d3._M_NV] = nv
                 misc[d3._M_TAG] = w1 & Int32(0x7FFFFFFF)
