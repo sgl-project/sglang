@@ -1862,7 +1862,11 @@ def _use_fp8_block_gemv(
         and weight_scale.shape
         == ((weight.shape[0] + 127) // 128, weight.shape[1] // 128)
         and use_hopper_fp8_block_gemv(
-            input_2d.shape[0], weight.shape[0], weight.shape[1], block_size
+            input_2d.shape[0],
+            weight.shape[0],
+            weight.shape[1],
+            block_size,
+            device=input_2d.device,
         )
     )
 
@@ -1915,7 +1919,7 @@ def can_use_fused_kda_output_quant(
     ):
         return False
     return _fp8_block_gemv_enabled() and use_hopper_fp8_block_gemv(
-        m, n, k, quant_method.weight_block_size
+        m, n, k, quant_method.weight_block_size, device=weight.device
     )
 
 
@@ -2509,6 +2513,7 @@ def triton_w8a8_block_fp8_linear(
             weight.shape[1],
             block_size,
             allow_all_n_for_m16=True,
+            device=q_input.device,
         )
     ):
         output = hopper_fp8_block_gemv(q_input, x_scale, weight, weight_scale)

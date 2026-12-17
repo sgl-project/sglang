@@ -28,24 +28,31 @@ _MIN_KB_PER_WARP = 4
 _MIN_WARPS = 4
 
 
-@functools.lru_cache(maxsize=1)
-def _sm_count() -> int:
-    return torch.cuda.get_device_properties(
-        torch.cuda.current_device()
-    ).multi_processor_count
+def _resolve_device_index(device: Optional[torch.device | int] = None) -> int:
+    if device is None:
+        return torch.cuda.current_device()
+    if isinstance(device, int):
+        return device
+    idx = torch.device(device).index
+    return idx if idx is not None else torch.cuda.current_device()
 
 
-@functools.lru_cache(maxsize=1)
-def _smem_per_sm() -> int:
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+@functools.lru_cache(maxsize=None)
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+@functools.lru_cache(maxsize=None)
+def _smem_per_sm(device_index: int) -> int:
+    props = torch.cuda.get_device_properties(device_index)
     # Keep the H20-measured cap on SM90+; use the actual hardware limit on SM89 (100 KB).
     return min(_SMEM_PER_SM, props.shared_memory_per_multiprocessor)
 
 
-@functools.lru_cache(maxsize=1)
-def _max_smem_per_block_optin() -> int:
+@functools.lru_cache(maxsize=None)
+def _max_smem_per_block_optin(device_index: int) -> int:
     return torch.cuda.get_device_properties(
-        torch.cuda.current_device()
+        device_index
     ).shared_memory_per_block_optin
 
 
@@ -55,17 +62,30 @@ def _smem_bytes(max_m: int, row_tiles: int, k_split: int, k: int, nkb: int) -> i
     )
 
 
-def _resident_blocks(max_m: int, row_tiles: int, k_split: int, k: int, nkb: int) -> int:
+def _resident_blocks(
+    max_m: int,
+    row_tiles: int,
+    k_split: int,
+    k: int,
+    nkb: int,
+    device_index: int,
+) -> int:
     """How many blocks of this shape the whole GPU holds at once."""
     warps = row_tiles * k_split
     smem = _smem_bytes(max_m, row_tiles, k_split, k, nkb)
     per_sm = min(
-        _REGS_PER_SM // (32 * warps * _REGS_PER_THREAD), _smem_per_sm() // smem
+        _REGS_PER_SM // (32 * warps * _REGS_PER_THREAD),
+        _smem_per_sm(device_index) // smem,
     )
-    return _sm_count() * max(1, per_sm)
+    return _sm_count(device_index) * max(1, per_sm)
 
 
-def _config(m: int, n: int, k: int) -> tuple[int, int, int, int]:
+def _config(
+    m: int,
+    n: int,
+    k: int,
+    device: Optional[torch.device | int] = None,
+) -> tuple[int, int, int, int]:
     """(max_m, row_tiles_per_block, k_split_warps, k_unroll)."""
     max_m = 8 if m <= 8 else 16
     tiles = (n + 15) // 16
@@ -82,8 +102,9 @@ def _config(m: int, n: int, k: int) -> tuple[int, int, int, int]:
     # a tail wave (5120x4096 on H20: 12.80 -> 11.99 us).
     if k_split > 1 and row_tiles * (k_split // 2) >= _MIN_WARPS:
         blocks = (n + 16 * row_tiles - 1) // (16 * row_tiles)
-        wide = _resident_blocks(max_m, row_tiles, k_split, k, nkb)
-        narrow = _resident_blocks(max_m, row_tiles, k_split // 2, k, nkb)
+        device_index = _resolve_device_index(device)
+        wide = _resident_blocks(max_m, row_tiles, k_split, k, nkb, device_index)
+        narrow = _resident_blocks(max_m, row_tiles, k_split // 2, k, nkb, device_index)
         if nkb // k_split < _MIN_KB_PER_WARP or (blocks > wide and blocks <= narrow):
             k_split //= 2
     unroll = 2 if (nkb // k_split) % 2 == 0 else 1
@@ -114,6 +135,7 @@ def use_hopper_fp8_block_gemv(
     block_size: Sequence[int],
     *,
     allow_all_n_for_m16: bool = False,
+    device: Optional[torch.device | int] = None,
 ) -> bool:
     if not (
         1 <= m <= _MAX_M
@@ -134,11 +156,11 @@ def use_hopper_fp8_block_gemv(
         return False
     if not torch.cuda.is_available():
         return True
-    max_m, row_tiles, k_split, _ = _config(m, n, k)
-    return (
-        _smem_bytes(max_m, row_tiles, k_split, k, k // 128)
-        <= _max_smem_per_block_optin()
-    )
+    device_index = _resolve_device_index(device)
+    max_m, row_tiles, k_split, _ = _config(m, n, k, device=device_index)
+    return _smem_bytes(
+        max_m, row_tiles, k_split, k, k // 128
+    ) <= _max_smem_per_block_optin(device_index)
 
 
 def use_hopper_fp8_block_gemv_side(side_w: torch.Tensor, k: int) -> bool:
@@ -173,7 +195,7 @@ def hopper_fp8_block_gemv(
     n = wq.shape[0]
     if out is None:
         out = torch.empty((m, n), dtype=torch.bfloat16, device=xq.device)
-    module = _jit_hopper_fp8_block_gemv_module(*_config(m, n, k))
+    module = _jit_hopper_fp8_block_gemv_module(*_config(m, n, k, device=xq.device))
     if side_w is None:
         module.run(xq, xs, wq, ws, out)
         return out

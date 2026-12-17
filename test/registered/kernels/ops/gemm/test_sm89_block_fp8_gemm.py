@@ -155,6 +155,66 @@ class TestSm89BlockFp8Gemm(CustomTestCase):
             )
         )
 
+    def test_smem_limits_cached_per_device(self):
+        from types import SimpleNamespace
+
+        import sglang.kernels.ops.gemm.hopper_fp8_block_gemv as gemv_mod
+
+        fake_props = {
+            0: SimpleNamespace(
+                multi_processor_count=128,
+                shared_memory_per_multiprocessor=100 * 1024,
+                shared_memory_per_block_optin=64 * 1024,
+            ),
+            1: SimpleNamespace(
+                multi_processor_count=132,
+                shared_memory_per_multiprocessor=228 * 1024,
+                shared_memory_per_block_optin=227 * 1024,
+            ),
+        }
+        gemv_mod._sm_count.cache_clear()
+        gemv_mod._smem_per_sm.cache_clear()
+        gemv_mod._max_smem_per_block_optin.cache_clear()
+        try:
+            with (
+                mock.patch("torch.cuda.is_available", return_value=True),
+                mock.patch(
+                    "torch.cuda.get_device_properties",
+                    side_effect=lambda idx: fake_props[idx],
+                ),
+            ):
+                self.assertEqual(gemv_mod._sm_count(0), 128)
+                self.assertEqual(gemv_mod._sm_count(1), 132)
+                self.assertEqual(gemv_mod._smem_per_sm(0), 100 * 1024)
+                self.assertEqual(gemv_mod._smem_per_sm(1), 135 * 1024)
+                self.assertEqual(gemv_mod._max_smem_per_block_optin(0), 64 * 1024)
+                self.assertEqual(gemv_mod._max_smem_per_block_optin(1), 227 * 1024)
+                # M=16, K=4096 needs 76032 B smem (> 64 KB on dev 0, <= 227 KB on dev 1)
+                self.assertFalse(
+                    use_hopper_fp8_block_gemv(
+                        16,
+                        4096,
+                        4096,
+                        BLOCK,
+                        allow_all_n_for_m16=True,
+                        device=torch.device("cuda:0"),
+                    )
+                )
+                self.assertTrue(
+                    use_hopper_fp8_block_gemv(
+                        16,
+                        4096,
+                        4096,
+                        BLOCK,
+                        allow_all_n_for_m16=True,
+                        device=torch.device("cuda:1"),
+                    )
+                )
+        finally:
+            gemv_mod._sm_count.cache_clear()
+            gemv_mod._smem_per_sm.cache_clear()
+            gemv_mod._max_smem_per_block_optin.cache_clear()
+
     def test_batch_invariant_mode_skips_block_gemv(self):
         x, _, _, wq, ws = self._make_inputs(4, 4096, 4096, seed=500)
         with (

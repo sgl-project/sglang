@@ -669,7 +669,12 @@ def w8a8_block_fp8_matmul_triton(
         ):
             bm = 16 if M <= 16 else (32 if M <= 32 else 64)
             bn = 64 if N <= 8192 else 128
-            sm_count = _get_sm_count(A.device.index or 0)
+            dev_idx = (
+                A.device.index
+                if A.device.index is not None
+                else torch.cuda.current_device()
+            )
+            sm_count = _get_sm_count(dev_idx)
             base_blocks = triton.cdiv(M, bm) * triton.cdiv(N, bn)
             k_tiles = K // block_k
             split_k = 1
