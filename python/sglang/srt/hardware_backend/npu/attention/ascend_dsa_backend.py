@@ -25,6 +25,7 @@ from sglang.srt.layers.attention.dsa.kpool_plan import (
 )
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.interleave import (
+    _AsyncH2DRingBuffer,
     interleave_contiguous_runs,
     interleave_rows_per_request,
     is_interleave_extend,
@@ -456,13 +457,16 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             )
             num_local = local_idx.numel()
             if runs and sum(length for _, length in runs) == num_local:
-                run_lens = torch.tensor(
-                    [length for _, length in runs], dtype=torch.int64, device=device
-                )
-                run_q_ends = run_lens.cumsum(0)
-                run_req_ids = torch.tensor(
-                    [req_idx for req_idx, _ in runs], dtype=torch.long, device=device
-                )
+                n_runs = len(runs)
+                run_q_ends_cpu = list(accumulate(length for _, length in runs))
+                packed_cpu = [*run_q_ends_cpu, *(req_idx for req_idx, _ in runs)]
+                buf = getattr(self, "_cp_h2d_buf", None)
+                if buf is None:
+                    buf = _AsyncH2DRingBuffer()
+                    self._cp_h2d_buf = buf
+                packed = buf.copy_to(packed_cpu, device=device, dtype=torch.int64)
+                run_q_ends = packed[:n_runs]
+                run_req_ids = packed[n_runs:]
                 run_end_causal = causal_lens.index_select(0, run_q_ends - 1)
                 metadata.cp_read_metadata = AscendDSACPReadMetadata(
                     pool_query_ends=run_q_ends,
@@ -517,10 +521,14 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             strategy.cp_size,
             block_size=cp_block_size,
         )
-        batch_ids = torch.tensor(
+        buf = getattr(self, "_cp_h2d_buf", None)
+        if buf is None:
+            buf = _AsyncH2DRingBuffer()
+            self._cp_h2d_buf = buf
+        batch_ids = buf.copy_to(
             [req_idx for req_idx, count in enumerate(counts) for _ in range(count)],
-            dtype=torch.long,
             device=device,
+            dtype=torch.long,
         )
         metadata.cp_read_metadata = AscendDSACPReadMetadata(
             pool_query_ends=torch.arange(

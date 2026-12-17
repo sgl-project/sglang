@@ -4,10 +4,13 @@ import torch
 
 from sglang.srt.layers.cp.base import get_cp_strategy
 from sglang.srt.layers.cp.interleave import (
+    _AsyncH2DRingBuffer,
     interleave_rows_per_request,
     is_interleave_extend,
 )
 from sglang.srt.runtime_context import get_parallel
+
+_INDICES_H2D_BUF = _AsyncH2DRingBuffer()
 
 
 def local_query_inputs(forward_batch, metadata):
@@ -22,10 +25,10 @@ def local_query_inputs(forward_batch, metadata):
         parallel.attn_cp_size,
         block_size=block_size,
     )
-    indices = torch.tensor(
+    indices = _INDICES_H2D_BUF.copy_to(
         [i for i, count in enumerate(counts) if count],
-        dtype=torch.long,
         device=forward_batch.req_pool_indices.device,
+        dtype=torch.long,
     )
     return dict(
         local_real_page_table=metadata.real_page_table,
