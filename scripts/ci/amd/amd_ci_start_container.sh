@@ -338,3 +338,18 @@ docker exec "$CI_CONTAINER_NAME" mkdir -p \
 # root.  Git >= 2.35.2 rejects cross-user repos; mark the mount as safe so
 # setuptools-scm / vcs_versioning can resolve the package version.
 docker exec "$CI_CONTAINER_NAME" git config --global --add safe.directory /sglang-checkout
+
+# [test-only] MI325 PVC probe: does the Docker daemon bind the same volume the runner sees, and does it persist across jobs?
+if [[ -n "$CACHE_VOLUME" ]]; then
+  PROBE=".ci-probe/${GITHUB_RUN_ID:-x}-${GITHUB_JOB:-x}-$(hostname)"
+  echo "=== cache probe: runner side ==="
+  grep " ${CACHE_HOST} " /proc/mounts || echo "runner: ${CACHE_HOST} is not a mountpoint"
+  df -h "$CACHE_HOST" || true
+  echo "=== cache probe: container side ==="
+  docker exec "$CI_CONTAINER_NAME" sh -c "grep ' /sgl-data ' /proc/mounts; df -h /sgl-data; ls -la /sgl-data/.ci-probe 2>/dev/null; ls /sgl-data/hf-cache/hub 2>/dev/null | head -40; mkdir -p /sgl-data/.ci-probe && touch /sgl-data/$PROBE" || true
+  if [[ -e "${CACHE_HOST}/${PROBE}" ]]; then
+    echo "CACHE PROBE: SHARED (runner sees the file the container wrote)"
+  else
+    echo "CACHE PROBE: NOT SHARED (docker bound a different ${CACHE_HOST})"
+  fi
+fi
