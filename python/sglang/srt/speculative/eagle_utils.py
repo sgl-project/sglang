@@ -1253,6 +1253,78 @@ def _tree_accept(
     # name no longer flips semantics mid-function (naming doc C2).
     if accept_lens is None:
         accept_lens = num_correct_drafts + 1
+    if any(
+        getattr(req, "forced_output_token_ids", None) is not None
+        for req in batch.reqs
+    ):
+        predict, accept_lens, accept_index = _apply_eagle_tree_teacher_forcing(
+            batch=batch,
+            verify_input=verify_input,
+            candidates=candidates,
+            predict=predict,
+            accept_lens=accept_lens,
+            accept_index=accept_index,
+        )
+    return predict, accept_lens, accept_index
+
+
+def _apply_eagle_tree_teacher_forcing(
+    *,
+    batch: ScheduleBatch,
+    verify_input: EagleVerifyInput,
+    candidates: torch.Tensor,
+    predict: torch.Tensor,
+    accept_lens: torch.Tensor,
+    accept_index: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """KV-exact SpecDec-aware teacher forcing for EAGLE / EAGLE3 / MTP / NGRAM verify.
+
+    Walks the proposed draft tree (supports both topk=1 linear chains and branching
+    trees) matching real draft candidates against recorded tokens ``y[offset + d]``
+    where ``offset = seq_lens[i] - len(origin_input_ids) + 1``. Every accepted draft
+    node already equals ``y``, keeping verify KV writes bit-exact while preserving
+    real draft-model acceptance lengths.
+    """
+    device = predict.device
+    max_depth = int(verify_input.max_tree_depth)
+    seq_lens = batch.seq_lens
+    ret_idx = verify_input.retrieve_index
+    ret_next = verify_input.retrieve_next_token
+    ret_sib = verify_input.retrieve_next_sibling
+
+    for i, req in enumerate(batch.reqs):
+        forced = getattr(req, "forced_output_token_ids", None)
+        if forced is None:
+            continue
+        total_len = len(forced)
+        offset = int(seq_lens[i].item()) - len(req.origin_input_ids) + 1
+        max_drafts = min(max_depth - 1, max(0, total_len - offset - 1))
+
+        node = 0
+        accepted = 0
+        row_accept = [int(ret_idx[i, 0].item())]
+        while accepted < max_drafts:
+            target_tok = forced[min(max(offset + accepted, 0), total_len - 1)]
+            child = int(ret_next[i, node].item())
+            matched_child = -1
+            while child >= 0:
+                if int(candidates[i, child].item()) == target_tok:
+                    matched_child = child
+                    break
+                child = int(ret_sib[i, child].item())
+            if matched_child < 0:
+                break
+            node = matched_child
+            accepted += 1
+            row_accept.append(int(ret_idx[i, node].item()))
+
+        bonus_tok = forced[min(max(offset + accepted, 0), total_len - 1)]
+        last_flat_idx = row_accept[-1]
+        predict[last_flat_idx] = bonus_tok
+        for d in range(max_depth):
+            accept_index[i, d] = row_accept[d] if d < len(row_accept) else -1
+        accept_lens[i] = len(row_accept)
+
     return predict, accept_lens, accept_index
 
 
