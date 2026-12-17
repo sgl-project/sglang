@@ -637,7 +637,7 @@ pub struct InsertParamsBinding {
 #[pymethods]
 impl InsertParamsBinding {
     #[new]
-    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, refresh_existing_mamba = false, request_cache_salt = None, has_request_cache_salt = false, media_boundaries = Vec::new()))]
+    #[pyo3(signature = (key, value, extra_key = None, cache_salt = None, session_id = None, prev_prefix_len = 0, swa_evicted_seqlen = 0, swa_branching_seqlen = None, inserted_len = 0, priority = 0, mamba_value = None, track_adopted_ranges = false, rotation_base = None, mamba_host_value = None, allow_missing_mamba = false, request_cache_salt = None, has_request_cache_salt = false, media_boundaries = Vec::new(), refresh_existing_mamba = false))]
     fn new(
         py: Python<'_>,
         key: &Bound<'_, PyAny>,
@@ -655,10 +655,10 @@ impl InsertParamsBinding {
         rotation_base: Option<i64>,
         mamba_host_value: Option<Py<PyAny>>,
         allow_missing_mamba: bool,
-        refresh_existing_mamba: bool,
         request_cache_salt: Option<String>,
         has_request_cache_salt: bool,
         media_boundaries: Vec<(usize, [u8; 32])>,
+        refresh_existing_mamba: bool,
     ) -> PyResult<Self> {
         let key = py_array_to_vec_i64(py, key)?;
         validate_media_boundaries(&media_boundaries, key.len())?;

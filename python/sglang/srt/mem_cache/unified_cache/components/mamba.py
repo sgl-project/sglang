@@ -1109,6 +1109,13 @@ class MambaComponent(TreeComponent):
                 replay_lag = storage.settle_replay(
                     sub_pool=sub_pool, slot=req.kv.mamba_pool_idx
                 )
+                # A stripped key ends at the prompt, but the live state includes
+                # decode tokens. Keep the prompt checkpoint from prefill.
+                if (
+                    req.kv.kv_committed_len > token_ids_len
+                    and get_serving().strip_thinking_cache
+                ):
+                    return 0
                 cache_len -= replay_lag
             # ReplaySSM advances conv on decode; lag leaves conv ahead of temporal.
             if req.bidir_prefix_len >= 0 and (

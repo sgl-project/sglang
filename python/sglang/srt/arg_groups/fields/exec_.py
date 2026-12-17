@@ -633,10 +633,9 @@ class ExecMamba(msgspec.Struct):
     enable_hybrid_cache_prompt_end_checkpoint: A[
         bool,
         "At --hybrid-cache-checkpoints-level 2, also checkpoint each request's "
-        "recurrent state once its prompt is complete. A chat's next turn usually "
-        "diverges just before that point, so it resumes there instead of "
-        "recomputing from an earlier checkpoint. A PD prefill worker always does "
-        "this.",
+        "recurrent state once its prompt is complete. A later request that shares "
+        "the prefix through this checkpoint can resume there. A PD prefill "
+        "worker always keeps this checkpoint.",
     ] = False
     enable_mamba_cache_stochastic_rounding: A[
         bool,

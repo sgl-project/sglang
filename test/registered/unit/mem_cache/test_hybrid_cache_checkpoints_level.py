@@ -274,6 +274,27 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     self.assertEqual(req.kv.mamba_last_track_seqlen, len(PROMPT))
                 cache.sanity_check()
 
+    def test_strip_thinking_finish_preserves_prompt_with_replay_lag(self):
+        """A stripped finish must not subtract decode lag from the protected prompt."""
+        cache, allocator, pool = _build(
+            2, page_size=1, enable_mamba_extra_buffer=False, strip_thinking_cache=True
+        )
+        req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+        cache.checkpoint(req, up_to=len(PROMPT))
+        self.assertEqual(req.kv.cache_protected_len, len(PROMPT))
+
+        req.kv.kv_committed_len += 1
+        req.reasoning_tokens = 1
+        req.finished_reason = FINISH_LENGTH(length=1)
+        with (
+            get_context().override_server_args(strip_thinking_cache=True),
+            patch.object(type(cache.kv_storage()), "settle_replay", return_value=1),
+        ):
+            cache.checkpoint(req, up_to=req.owned_kv_len())
+        self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
     def test_strip_thinking_publishes_the_prompt_end_on_a_unified_server(self):
         """Under --strip-thinking-cache a finish keeps only the prompt, so a unified
         server publishes the prompt end while it runs; a PD decode worker does not."""
