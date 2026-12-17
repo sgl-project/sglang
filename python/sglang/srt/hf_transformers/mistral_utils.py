@@ -804,9 +804,7 @@ def load_mistral_config(
     return loaded_config
 
 
-def build_pixtral_image_processor(
-    config, backend: str = "auto", *, spatial_merge_size: Optional[int] = None
-):
+def build_pixtral_image_processor(config, backend: str, *, spatial_merge_size: int):
     """Build a Pixtral image processor from vision_config; "pil" selects the PIL one."""
     if backend == "pil":
         from transformers.models.pixtral.image_processing_pil_pixtral import (
@@ -820,9 +818,6 @@ def build_pixtral_image_processor(
     vision_config = config.vision_config
     patch_size = vision_config.patch_size
     image_size = vision_config.image_size
-    if spatial_merge_size is None:
-        spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
-
     effective_patch = patch_size * spatial_merge_size
     return image_processor_cls(
         do_resize=True,

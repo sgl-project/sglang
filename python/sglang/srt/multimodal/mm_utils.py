@@ -587,13 +587,7 @@ def gather_dp_encoder_embeddings(
     dtype: torch.dtype,
     device: torch.device,
 ) -> torch.Tensor:
-    """Every attention-TP rank's embeddings of its items, in original item order.
-
-    ``item_order`` and ``rank_item_counts`` are ``get_dp_encoder_lb_assignment``'s
-    shuffle indices and per-rank counts; this rank's ``local_embeddings`` holds its
-    items' rows in that order (zero rows when it has none), item ``i`` taking
-    ``output_lengths[i]`` rows. ``dtype``/``device`` allocate a non-owner's buffer.
-    """
+    """Gather rank-local rows in assignment order and restore the original item order."""
     parallel = get_parallel()
     tp_size = parallel.attn_tp_size
     tp_rank_local = parallel.attn_tp_rank

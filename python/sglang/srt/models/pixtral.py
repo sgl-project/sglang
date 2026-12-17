@@ -158,17 +158,13 @@ class PixtralForConditionalGeneration(nn.Module):
 
         self.language_model = None
         if not config.encoder_only:
-            # Choose language model based on text architecture:
-            # MLA text configs use DeepSeek V3 backbone (model_type="deepseek_v3"),
-            # GQA text configs use the standard Llama-style Mistral backbone.
             text_config = self.config.text_config
-            is_mla = getattr(text_config, "model_type", "") == "deepseek_v3"
             if text_config.model_type == "mistral_large_4":
                 self.language_model = MistralLarge4ForCausalLM(
                     config=text_config,
                     quant_config=kwargs.get("quant_config"),
                 )
-            elif is_mla:
+            elif text_config.model_type == "deepseek_v3":
                 self.language_model = MistralLarge3ForCausalLM(
                     config=text_config,
                     quant_config=kwargs.get("quant_config"),
@@ -187,6 +183,7 @@ class PixtralForConditionalGeneration(nn.Module):
         if config.language_only:
             return
 
+        self._fallback_image_processor = None
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self._shard_images_over_attn_tp = (
             self.use_data_parallel and get_parallel().attn_tp_size > 1
@@ -339,15 +336,16 @@ class PixtralForConditionalGeneration(nn.Module):
     def preprocess_mm_for_encoder(self, mm_data, modality, config, *, image_processor):
         if modality != Modality.IMAGE:
             raise ValueError("Pixtral supports images only")
-        if image_processor is None:
-            image_processor = getattr(self, "_fallback_image_processor", None)
-            if image_processor is None:
-                image_processor = build_pixtral_image_processor(
-                    self.config, get_mm().image_processor_backend
-                )
-                self._fallback_image_processor = image_processor
         patch = self.vision_args.patch_size
         merge = self.vision_args.spatial_merge_size
+        if image_processor is None:
+            if self._fallback_image_processor is None:
+                self._fallback_image_processor = build_pixtral_image_processor(
+                    self.config,
+                    get_mm().image_processor_backend,
+                    spatial_merge_size=merge,
+                )
+            image_processor = self._fallback_image_processor
         options = dict(config.get("image", {}))
         options.update(patch_size=patch * merge, return_tensors="pt")
         batch = image_processor(images=mm_data, **options)
@@ -395,9 +393,20 @@ class PixtralForConditionalGeneration(nn.Module):
         return image_embeds
 
     def _get_dp_sharded_image_feature(self, images: List[torch.Tensor]) -> torch.Tensor:
-        # A bundled item's leading dim holds same-size images: balance them one by one.
-        units = [image[i : i + 1] for image in images for i in range(image.shape[0])]
+        # Validate before sharding so idle ranks never wait for a failed convolution.
         patch_size = self.vision_args.patch_size
+        channels = self.vision_args.num_channels
+        units = []
+        for image in images:
+            if image.ndim != 4 or not image.shape[0] or image.shape[1] != channels:
+                raise ValueError(
+                    f"Expected a nonempty NCHW batch with {channels} channels"
+                )
+            if min(image.shape[-2:]) < patch_size:
+                raise ValueError(
+                    f"Each image must fit a {patch_size}x{patch_size} patch"
+                )
+            units.extend(image.split(1))
         grid_dims = [
             (unit.shape[-2] // patch_size, unit.shape[-1] // patch_size)
             for unit in units

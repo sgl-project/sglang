@@ -1,9 +1,4 @@
-"""Mistral-native Pixtral (Mistral Large 4's vision tower) with --mm-enable-dp-encoder.
-
-Every vision layer is replicated, so attention-TP ranks that each encode a
-size-balanced share of the images return the embeddings one rank encoding all of
-them would, in image order.
-"""
+"""Replicated Pixtral ranks must return all image embeddings in input order."""
 
 import unittest
 from types import SimpleNamespace
@@ -159,14 +154,18 @@ class TestPixtralDpEncoder(CustomTestCase):
         return results
 
     @torch.no_grad()
-    def test_oversized_image_raises_before_collectives_on_every_rank(self):
-        """Every rank—including idle ones—rejects an image past the RoPE table before
-        entering any collective."""
-        oversized = SimpleNamespace(feature=torch.randn(1, 3, 72, 16))
-        for rank in range(TP):
-            with _as_rank(self.group, rank):
-                with self.assertRaisesRegex(ValueError, "RoPE table"):
-                    self.model.get_image_feature([oversized])
+    def test_invalid_image_raises_before_collectives_on_every_rank(self):
+        """Idle ranks must reject invalid images before waiting for the owner."""
+        for shape, error in (
+            ((1, 3, 72, 16), "RoPE table"),
+            ((1, 3, 3, 16), "patch"),
+            ((1, 1, 16, 16), "channels"),
+        ):
+            item = SimpleNamespace(feature=torch.randn(shape))
+            for rank in range(TP):
+                with self.subTest(shape=shape, rank=rank), _as_rank(self.group, rank):
+                    with self.assertRaisesRegex(ValueError, error):
+                        self.model.get_image_feature([item])
         self.assertEqual(self.group.sent, {})
 
     def test_lora_and_encoder_guards(self):

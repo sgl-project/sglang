@@ -88,6 +88,7 @@ class TestPixtralProcessor(CustomTestCase):
             ("pil", PixtralImageProcessorPil),
         ):
             tower = SimpleNamespace(
+                _fallback_image_processor=None,
                 config=SimpleNamespace(
                     vision_config=SimpleNamespace(
                         patch_size=14, image_size=1024, spatial_merge_size=2
