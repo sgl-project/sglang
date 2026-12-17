@@ -322,6 +322,14 @@ control_messages! {
         torch_empty_cache: bool,
     }
 
+    /// `/update_weights_from_modelexpress`: Python's
+    /// `UpdateWeightsFromModelExpressReqInput`.
+    UpdateWeightsFromModelExpressReqInput {
+        weight_version: String,
+        flush_cache: bool,
+        torch_empty_cache: bool,
+    }
+
     /// `/pause_generation`: Python's `PauseGenerationReqInput`. The scheduler
     /// accepts `in_place` and `retract`; `abort` never reaches it.
     PauseGenerationReqInput {
@@ -793,6 +801,25 @@ impl PluginWeightUpdateReqInput {
             abort_all_requests: update.abort_all_requests,
             weight_version: update.weight_version,
             selector: update.selector,
+            torch_empty_cache: update.torch_empty_cache,
+        }
+    }
+}
+
+/// The `/update_weights_from_modelexpress` fields with Python's defaults applied.
+#[derive(Debug, Clone, Default)]
+pub struct ModelExpressWeightUpdate {
+    pub weight_version: String,
+    pub flush_cache: bool,
+    pub torch_empty_cache: bool,
+}
+
+impl UpdateWeightsFromModelExpressReqInput {
+    pub fn new(rid: String, update: ModelExpressWeightUpdate) -> Self {
+        Self {
+            rid,
+            weight_version: update.weight_version,
+            flush_cache: update.flush_cache,
             torch_empty_cache: update.torch_empty_cache,
         }
     }

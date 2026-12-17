@@ -553,6 +553,10 @@ const RELAYED_BY: &[(&str, &[&str])] = &[
     ("BeginWeightUpdateReqInput", &["/begin_weight_update"]),
     ("EndWeightUpdateReqInput", &["/end_weight_update"]),
     ("PluginWeightUpdateReqInput", &["/plugin_weight_update"]),
+    (
+        "UpdateWeightsFromModelExpressReqInput",
+        &["/update_weights_from_modelexpress"],
+    ),
     ("PauseGenerationReqInput", &["/pause_generation"]),
     ("ContinueGenerationReqInput", &["/continue_generation"]),
     ("PdRoleSwitchReqInput", &["/pd_role_switch"]),
