@@ -340,7 +340,9 @@ def test_server_warmup_preserves_peak_after_managed_stage_timeline():
     worker.pipeline = None
     residency_manager = Mock()
     residency_manager.take_warmup_phase_peaks.return_value = {
-        "0:denoise:use:transformer": WarmupPhasePeak(("transformer",), 8)
+        "0:denoise:use:transformer": WarmupPhasePeak(
+            ("transformer",), 8, reserved_bytes=24
+        )
     }
     residency_manager.current_device_components.return_value = ("vae",)
     device_module = Mock()
@@ -364,6 +366,7 @@ def test_server_warmup_preserves_peak_after_managed_stage_timeline():
 
     record = worker._auto_residency_warmup_records[0]
     assert record.peak_allocated_bytes == 9
+    assert record.peak_reserved_bytes == 24
     assert (record.width, record.height, record.num_frames) == (128, 96, 9)
     assert record.num_inference_steps == 4
     assert record.phase_peak_allocated_bytes == {

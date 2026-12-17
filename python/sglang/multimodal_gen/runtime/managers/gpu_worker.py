@@ -1215,8 +1215,12 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 peak_allocated_bytes=request_allocated_peak,
                 succeeded=succeeded,
                 baseline_reserved_bytes=int(baseline_reserved_bytes),
-                peak_reserved_bytes=int(
-                    torch.get_device_module().max_memory_reserved()
+                peak_reserved_bytes=max(
+                    int(torch.get_device_module().max_memory_reserved()),
+                    max(
+                        (peak.reserved_bytes for peak in phase_peaks.values()),
+                        default=0,
+                    ),
                 ),
                 phase_peak_allocated_bytes={
                     phase: peak.allocated_bytes for phase, peak in phase_peaks.items()

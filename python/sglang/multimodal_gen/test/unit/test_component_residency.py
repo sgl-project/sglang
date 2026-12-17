@@ -1453,6 +1453,7 @@ def test_warmup_records_use_and_transition_peaks(monkeypatch):
         is_available=lambda: True,
         reset_peak_memory_stats=Mock(),
         max_memory_allocated=lambda: 7,
+        max_memory_reserved=lambda: 11,
         memory_allocated=lambda: 2,
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
@@ -1478,9 +1479,9 @@ def test_warmup_records_use_and_transition_peaks(monkeypatch):
     manager.finish_request()
 
     peaks = manager.take_warmup_phase_peaks()
-    inactive_peak = WarmupPhasePeak((), 7)
+    inactive_peak = WarmupPhasePeak((), 7, reserved_bytes=11)
     transformer_peak = WarmupPhasePeak(
-        ("transformer",), 7, used_components=("transformer",)
+        ("transformer",), 7, used_components=("transformer",), reserved_bytes=11
     )
     assert peaks["request:before-stage"] == inactive_peak
     assert peaks["0:denoise:setup"] == inactive_peak
@@ -1524,6 +1525,7 @@ def test_warmup_records_same_component_dtype_prepare_as_transition(monkeypatch):
         is_available=lambda: True,
         reset_peak_memory_stats=Mock(),
         max_memory_allocated=lambda: 7,
+        max_memory_reserved=lambda: 0,
         memory_allocated=lambda: 2,
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
@@ -1561,6 +1563,7 @@ def test_warmup_attributes_prefetch_peak_to_prefetched_component(monkeypatch):
         is_available=lambda: True,
         reset_peak_memory_stats=Mock(),
         max_memory_allocated=lambda: 7,
+        max_memory_reserved=lambda: 0,
         memory_allocated=lambda: 2,
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
@@ -1615,6 +1618,7 @@ def test_warmup_splits_sequential_component_transition(monkeypatch):
         is_available=lambda: True,
         reset_peak_memory_stats=Mock(),
         max_memory_allocated=lambda: 7,
+        max_memory_reserved=lambda: 0,
         memory_allocated=lambda: 2,
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
@@ -1656,6 +1660,7 @@ def _warmup_manager(monkeypatch, *uses):
         is_available=lambda: True,
         reset_peak_memory_stats=Mock(),
         max_memory_allocated=lambda: 7,
+        max_memory_reserved=lambda: 0,
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)

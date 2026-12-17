@@ -88,12 +88,14 @@ class WarmupPhasePeak(msgspec.Struct, frozen=True):
     used_components: tuple[str, ...] = ()
     prefetched_components: tuple[str, ...] = ()
     full_weight_transition_components: tuple[str, ...] = ()
+    reserved_bytes: int = 0
 
     def merged(self, other: "WarmupPhasePeak") -> "WarmupPhasePeak":
         """The same phase entered twice: its larger peak, with what both held."""
         return WarmupPhasePeak(
             active_components=_common(self.active_components, other.active_components),
             allocated_bytes=max(self.allocated_bytes, other.allocated_bytes),
+            reserved_bytes=max(self.reserved_bytes, other.reserved_bytes),
             used_components=_common(self.used_components, other.used_components),
             prefetched_components=_common(
                 self.prefetched_components, other.prefetched_components
@@ -944,6 +946,7 @@ class ComponentResidencyManager:
         peak = msgspec.structs.replace(
             self._warmup_phase_layout,
             allocated_bytes=int(torch.get_device_module().max_memory_allocated()),
+            reserved_bytes=int(torch.get_device_module().max_memory_reserved()),
         )
         previous = self._warmup_phase_peaks.get(self._warmup_phase_key)
         self._warmup_phase_peaks[self._warmup_phase_key] = (
