@@ -402,6 +402,22 @@ class Envs:
     SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE = EnvStr("")
 
     # ===================================================================
+    # Engine snapshot (process-level capture with CRIU)
+    # ===================================================================
+    # Artifact directory of the snapshot in progress. `sglang snapshot create`
+    # sets it for the engine child; it is not a user-facing knob, and it is
+    # excluded from the artifact's own environment identity.
+    SGLANG_SNAPSHOT_DIR = EnvStr("")
+    # Set by the snapshot engine entry for the tree it starts; the engine-side
+    # barriers engage on this marker, so a leftover SGLANG_SNAPSHOT_DIR in an
+    # operator's environment cannot park a plain serve.
+    SGLANG_SNAPSHOT_ENGINE = EnvBool(False)
+    # External CRIU binary and optional plugin directory used by `sglang snapshot`
+    # when CRIU or its `cuda_plugin.so` is installed outside standard locations.
+    SGLANG_CRIU = EnvStr("criu")
+    SGLANG_CRIU_PLUGIN_DIR = EnvStr("")
+
+    # ===================================================================
     # HTTP server and health
     # ===================================================================
     # --admin-api-key when the flag is not given; the bundled clients send it as well.
