@@ -23,6 +23,12 @@ class StreamDelta(msgspec.Struct, omit_defaults=True):
     reasoning_content: Union[Optional[str], msgspec.UnsetType]
     role: Optional[str] = None
     content: Optional[str] = None
+
+
+class ToolCallStreamDelta(StreamDelta):
+    """A delta that also carries raw tool-call entries, which only the web
+    search loop forwards; ordinary deltas have no such field to encode."""
+
     tool_calls: Optional[List[dict]] = None
 
 
@@ -91,12 +97,17 @@ def build_sse_content(
     """
     if reasoning_content is None and omit_null_reasoning:
         reasoning_content = msgspec.UNSET
-    delta = StreamDelta(
-        role=role,
-        content=content,
-        reasoning_content=reasoning_content,
-        tool_calls=tool_calls,
-    )
+    if tool_calls is None:
+        delta = StreamDelta(
+            role=role, content=content, reasoning_content=reasoning_content
+        )
+    else:
+        delta = ToolCallStreamDelta(
+            role=role,
+            content=content,
+            reasoning_content=reasoning_content,
+            tool_calls=tool_calls,
+        )
     choice = StreamChoice(
         index=index,
         delta=delta,

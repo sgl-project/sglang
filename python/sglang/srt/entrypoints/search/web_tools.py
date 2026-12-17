@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import re
 import uuid
 from typing import TYPE_CHECKING, Any, Callable, Literal
 from urllib.parse import urlparse
@@ -283,11 +284,27 @@ class WebToolCallStreamFilter:
         self._visible_call_id = visible_call_id
         self._calls: dict[int, dict[str, Any]] = {}
         self._held_frames: dict[int, list[dict[str, Any]]] = {}
+        self._held_internal: dict[int, list[dict[str, Any]]] = {}
         self._is_builtin: dict[int, bool] = {}
         self._client_indices: dict[int, int] = {}
 
-    def feed(self, tool_call_deltas: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Accumulate one chunk's deltas, returning the client-visible frames."""
+    def feed(
+        self,
+        tool_call_deltas: list[dict[str, Any]],
+        *,
+        internal_content: list[dict[str, Any]] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+        """Accumulate one chunk's deltas, returning the client-visible frames.
+
+        ``internal_content`` is the chunk's token provenance, which travels
+        with the deltas it describes: a held-back opening carries it until the
+        call it opened is released, and a hidden call takes it out of sight.
+        """
+        if internal_content and tool_call_deltas:
+            # One chunk opens at most one call, so its tokens belong to the
+            # first delta it carries.
+            first_index = tool_call_deltas[0].get("index", 0)
+            self._held_internal.setdefault(first_index, []).extend(internal_content)
         for delta in tool_call_deltas:
             index = delta.get("index", 0)
             call = self._calls.setdefault(
@@ -311,7 +328,7 @@ class WebToolCallStreamFilter:
                 )
         return self._release()
 
-    def flush(self) -> list[dict[str, Any]]:
+    def flush(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
         """Release calls no argument delta ever closed.
 
         An undeclared name that is still a prefix of a built-in one is an
@@ -345,15 +362,18 @@ class WebToolCallStreamFilter:
     def has_client_calls(self) -> bool:
         return any(not builtin for builtin in self._is_builtin.values())
 
-    def _release(self) -> list[dict[str, Any]]:
+    def _release(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
         visible: list[dict[str, Any]] = []
+        internal: list[dict[str, Any]] = []
         for index in sorted(self._calls):
             if index not in self._is_builtin:
                 break
             held = self._held_frames.pop(index, [])
+            held_internal = self._held_internal.pop(index, [])
             if not self._is_builtin[index]:
                 visible.extend(self._renumber(index, delta) for delta in held)
-        return visible
+                internal.extend(held_internal)
+        return visible, internal or None
 
     def _renumber(self, index: int, delta: dict[str, Any]) -> dict[str, Any]:
         if index not in self._client_indices:
@@ -640,17 +660,35 @@ def build_url_citations(
             url = item.get("final_url") or item.get("url")
             if url and url not in titles:
                 titles[url] = item.get("title") or url
+    spans = _answer_url_spans(answer)
     citations = [
         {
             "type": "url_citation",
             "url_citation": {
                 "url": url,
                 "title": title,
-                "start_index": start,
-                "end_index": start + len(url),
+                "start_index": span[0],
+                "end_index": span[1],
             },
         }
         for url, title in titles.items()
-        if (start := answer.find(url)) >= 0
+        if (span := spans.get(url)) is not None
     ]
     return sorted(citations, key=lambda c: c["url_citation"]["start_index"])
+
+
+# A URL as an answer writes one: markdown brackets, quotes and the parentheses
+# around a link end it, so a result is cited by its whole URL and not as the
+# prefix of a deeper page the answer links instead.
+_ANSWER_URL = re.compile(r"https?://[^\s<>\"'`\[\]()\\{}]+")
+_URL_SENTENCE_PUNCTUATION = ".,;:!?"
+
+
+def _answer_url_spans(answer: str) -> dict[str, tuple[int, int]]:
+    """Where ``answer`` first spells out each complete URL it names."""
+    spans: dict[str, tuple[int, int]] = {}
+    for match in _ANSWER_URL.finditer(answer):
+        url = match.group().rstrip(_URL_SENTENCE_PUNCTUATION)
+        if url and url not in spans:
+            spans[url] = (match.start(), match.start() + len(url))
+    return spans

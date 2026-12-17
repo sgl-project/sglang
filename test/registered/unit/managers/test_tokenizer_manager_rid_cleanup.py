@@ -3088,6 +3088,30 @@ class TestChatDisconnectAbort(CustomTestCase):
 
         asyncio.run(drive())
 
+    def test_finished_response_cleanup_spares_a_reused_rid(self):
+        """A response that ran several generations, as the web-search loop
+        does, is done when it says so: its delayed cleanup must not abort the
+        request a client sent next under the same rid."""
+
+        async def drive():
+            tm = _make_tokenizer_manager(self)
+            tm.server_args.tokenizer_worker_num = 1
+            tm._dispatch_to_scheduler = Mock()
+            first = _make_req_state("job")
+            first.obj.is_single = True
+            cleanup = tm.create_abort_task(first.obj, is_finished=lambda: True)
+
+            # The client reused the rid; that request is live when cleanup runs.
+            reused = _make_req_state("job")
+            reused.dispatched = True
+            tm.rid_to_state["job"] = reused
+            with patch("asyncio.sleep", new_callable=AsyncMock):
+                await cleanup()
+            self.assertEqual(tm._dispatch_to_scheduler.call_args_list, [])
+            self.assertFalse(reused.abort_sent)
+
+        asyncio.run(drive())
+
     def test_orphan_unfinished_output_sends_no_abort(self):
         """An output for an rid with no state must not abort by rid prefix.
 

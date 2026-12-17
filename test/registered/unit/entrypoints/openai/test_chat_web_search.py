@@ -9,6 +9,10 @@ from unittest.mock import Mock
 
 import pytest
 from aiohttp import web
+from tokenizers import Tokenizer as BackendTokenizer
+from tokenizers import models as tokenizer_models
+from tokenizers import pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 from utils import make_serving
 
 from sglang.srt.entrypoints.openai.protocol import (
@@ -39,6 +43,7 @@ from sglang.srt.entrypoints.search.web_tools import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
+from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -57,6 +62,27 @@ QWEN_TOOL_CALL_CHUNKS = (
     "\n</tool_call>",
 )
 QWEN_TOOL_CALL_MARKUP = "".join(QWEN_TOOL_CALL_CHUNKS)
+
+# Renders the three things a continuation turn needs: the tools the prompt
+# advertises, an assistant turn's tool calls, and the results replayed to it.
+_TOOL_REPLAY_TEMPLATE = (
+    "{%- for tool in tools or [] %}<tool>{{ tool.function.name }}</tool>{% endfor %}"
+    "{%- for m in messages %}<|{{ m.role }}|>{{ m.content }}"
+    "{%- for call in m.tool_calls or [] %}<call>{{ call.function.name }}</call>"
+    "{% endfor %}{% endfor %}<|assistant|>"
+)
+
+
+def _replay_tokenizer():
+    backend = BackendTokenizer(
+        tokenizer_models.WordLevel(vocab={"[UNK]": 0}, unk_token="[UNK]")
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, unk_token="[UNK]", eos_token="<|end|>"
+    )
+    tokenizer.chat_template = _TOOL_REPLAY_TEMPLATE
+    return tokenizer
 
 
 @asynccontextmanager
@@ -136,19 +162,23 @@ def _sse(frame: dict) -> str:
     # StreamDelta always serializes reasoning_content, so every real child frame
     # carries the key, null when the step had nothing to report.
     delta = {"reasoning_content": None, **(frame.get("delta") or {})}
+    choice = {
+        "index": 0,
+        "delta": delta,
+        "logprobs": frame.get("logprobs"),
+        "finish_reason": frame.get("finish_reason"),
+    }
+    # The K3 wire puts a turn's token ids on its own frames and the usage of an
+    # interrupted turn on its end choice, with no usage chunk of its own.
+    for key in ("internal_content", "usage"):
+        if frame.get(f"choice_{key}") is not None:
+            choice[key] = frame[f"choice_{key}"]
     payload = {
         "id": "child",
         "object": "chat.completion.chunk",
         "created": 0,
         "model": "x",
-        "choices": [
-            {
-                "index": 0,
-                "delta": delta,
-                "logprobs": frame.get("logprobs"),
-                "finish_reason": frame.get("finish_reason"),
-            }
-        ],
+        "choices": [choice],
     }
     if frame.get("usage") is not None:
         payload["usage"] = frame["usage"]
@@ -443,21 +473,32 @@ class TestWebToolPolicyAndExecution(unittest.IsolatedAsyncioTestCase):
             WebToolConfig(), {"weather", "web_stats"}
         )
         self.assertEqual(
-            stream_filter.feed([{"index": 0, "function": {"name": "web_"}}]), []
+            stream_filter.feed(
+                [{"index": 0, "function": {"name": "web_"}}],
+                internal_content=[{"token_ids": [1, 2]}],
+            ),
+            ([], None),
         )
         for index, name in ((1, "weather"), (2, "web_search")):
             self.assertEqual(
                 stream_filter.feed(
-                    [{"index": index, "function": {"name": name, "arguments": "{}"}}]
+                    [{"index": index, "function": {"name": name, "arguments": "{}"}}],
+                    internal_content=[{"token_ids": [index]}],
                 ),
-                [],
+                ([], None),
             )
-        released = stream_filter.feed(
-            [{"index": 0, "function": {"name": "stats", "arguments": "{}"}}]
+        released, internal = stream_filter.feed(
+            [{"index": 0, "function": {"name": "stats", "arguments": "{}"}}],
+            internal_content=[{"token_ids": [3]}],
         )
         self.assertEqual(
             [(frame["index"], frame["function"].get("name")) for frame in released],
             [(0, "web_"), (0, "stats"), (1, "weather")],
+        )
+        # The held openings' token ids travel with the calls they opened, and
+        # the hidden web_search call's never reach the caller.
+        self.assertEqual(
+            internal, [{"token_ids": [1, 2]}, {"token_ids": [3]}, {"token_ids": [1]}]
         )
         self.assertTrue(stream_filter.has_client_calls())
         self.assertEqual(
@@ -470,7 +511,7 @@ class TestWebToolPolicyAndExecution(unittest.IsolatedAsyncioTestCase):
         stream_filter = WebToolCallStreamFilter(config, {"web_search"})
         stream_filter.feed([{"index": 0, "id": "call_a", "function": {}}])
         stream_filter.feed([{"index": 1, "function": {"name": "__sglang_"}}])
-        self.assertEqual(stream_filter.flush(), [])
+        self.assertEqual(stream_filter.flush(), ([], None))
         self.assertFalse(stream_filter.has_client_calls())
 
 
@@ -642,6 +683,81 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
                     isinstance(adapted.received_time, float)
                     for adapted in adapted_requests[1:]
                 )
+            )
+
+    async def test_two_turn_answer_runs_the_real_conversion(self):
+        """Both turns are converted for real, so the prompt the model reads and
+        the budget it gets are what the conversion actually produces: the
+        results replayed as a tool turn, no tool block once the cap is spent,
+        and a ceiling the first turn's tokens already paid for."""
+        async with mock_search_backend() as (client, seen):
+            chat = self._make_chat_serving(client)
+            # Only generation and the search backend are stubs here.
+            del chat._convert_to_internal_request
+            chat.template_manager.jinja_template_content_format = "string"
+            chat.tokenizer_manager.tokenizer = _replay_tokenizer()
+            rendered: list[str] = []
+            render = chat.tokenizer_manager.tokenizer.apply_chat_template
+
+            def capture(messages, **kwargs):
+                prompt = render(messages, **kwargs)
+                rendered.append(prompt)
+                return prompt
+
+            chat.tokenizer_manager.tokenizer.apply_chat_template = capture
+            turns = [QWEN_TOOL_CALL_MARKUP, "Grounded: https://docs.sglang.io/page"]
+            adapted: list = []
+
+            def generate(adapted_request, raw_request):
+                adapted.append(adapted_request)
+                text = turns.pop(0)
+
+                async def one_response():
+                    yield {
+                        "text": text,
+                        "output_ids": [1, 2, 3],
+                        "meta_info": {
+                            "id": adapted_request.rid,
+                            "prompt_tokens": 10 * len(adapted),
+                            "completion_tokens": 7,
+                            "cached_tokens": 2,
+                            "weight_version": "v",
+                            "finish_reason": {"type": "stop", "matched": None},
+                        },
+                        "index": 0,
+                    }
+
+                return one_response()
+
+            chat.tokenizer_manager.generate_request = generate
+            with envs.SGLANG_WEB_SEARCH_MAX_CALLS.override(1):
+                response = await chat.handle_request(
+                    self._web_request(max_completion_tokens=40, min_tokens=5), None
+                )
+
+            self.assertIn("<tool>web_search</tool>", rendered[0])
+            # The wrap-up prompt replays the results and advertises no tool.
+            self.assertIn("<call>web_search</call>", rendered[1])
+            self.assertIn("docs.sglang.io/web-search", rendered[1])
+            self.assertNotIn("<tool>", rendered[1])
+            self.assertEqual([path for path, _ in seen], ["/v1/search"])
+
+            params = adapted[1].sampling_params
+            SamplingParams(**params).verify(vocab_size=10_000)
+            self.assertEqual(
+                (params["min_new_tokens"], params["max_new_tokens"]), (0, 33)
+            )
+            self.assertEqual({request.rid for request in adapted}, {adapted[0].rid})
+
+            self.assertEqual(
+                response.choices[0].message.content,
+                "Grounded: https://docs.sglang.io/page",
+            )
+            self.assertIsNone(response.choices[0].message.tool_calls)
+            self.assertEqual(response.choices[0].finish_reason, "stop")
+            self.assertEqual(
+                (response.usage.prompt_tokens, response.usage.completion_tokens),
+                (30, 14),
             )
 
     async def test_non_streaming_hides_internal_calls_the_budget_cut_off(self):
@@ -1046,14 +1162,78 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(usage["prompt_tokens"], 35)
             self.assertEqual(usage["completion_tokens"], 12)
             self.assertEqual([path for path, _ in seen], ["/v1/search"])
-            # The streamed id is the engine rid of every turn, so posting it
-            # to /abort_request reaches whichever one is generating.
-            self.assertEqual({payload["id"] for payload in payloads}, {"rid-web-tools"})
-            self.assertEqual(
-                [req.rid for req in chat._convert_to_internal_request.seen[1:]],
-                ["rid-web-tools"],
-            )
+            # The streamed id is the engine rid every turn runs under, so
+            # posting it to /abort_request reaches whichever is generating.
+            converted = chat._convert_to_internal_request.seen
+            engine_rid = converted[0].rid
+            self.assertTrue(engine_rid)
+            self.assertEqual({payload["id"] for payload in payloads}, {engine_rid})
+            self.assertEqual([req.rid for req in converted[1:]], [engine_rid])
             self.assertIsNotNone(response.background)
+
+    async def test_streaming_keeps_held_call_token_ids_and_end_choice_usage(self):
+        """A client tool named like the start of a built-in one is held until
+        its arguments arrive: the token ids of the opening it held travel with
+        it. The turn is then interrupted, which reports the tokens it did
+        spend on the end choice and sends no usage chunk of its own."""
+        web_tool = {
+            "type": "function",
+            "function": {"name": "web", "parameters": {"type": "object"}},
+        }
+        chat = self._make_chat_serving(Mock())
+        chat._generate_chat_stream = _child_stream(
+            [
+                [
+                    dict(
+                        _call_delta(
+                            0, "web", call_id="call_web", arguments="", role=True
+                        ),
+                        choice_internal_content=[{"token_ids": [11, 12]}],
+                    ),
+                    dict(
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {"index": 0, "function": {"arguments": "{}"}}
+                                ]
+                            }
+                        },
+                        choice_internal_content=[{"token_ids": [13]}],
+                    ),
+                    {
+                        "finish_reason": "server_interrupted",
+                        "choice_usage": {"prompt_tokens": 10, "completion_tokens": 4},
+                    },
+                ]
+            ]
+        )
+        response = await chat.handle_request(
+            self._web_request(
+                tools=[web_tool],
+                stream=True,
+                stream_options={
+                    "include_usage": True,
+                    "include_internal_content": True,
+                },
+            ),
+            None,
+        )
+        payloads = _deltas(await _collect(response))
+        self.assertEqual(
+            [call["function"].get("name") for call in _streamed_calls(payloads)],
+            ["web", None],
+        )
+        self.assertEqual(
+            [
+                choice["internal_content"]
+                for choice in _choices(payloads)
+                if choice.get("internal_content")
+            ],
+            [[{"token_ids": [11, 12]}, {"token_ids": [13]}]],
+        )
+        self.assertEqual(_finish_reasons(payloads), ["server_interrupted"])
+        usage = _last_usage(payloads)
+        self.assertEqual((usage["prompt_tokens"], usage["completion_tokens"]), (10, 4))
 
     async def test_streaming_token_budget_holds_without_include_usage(self):
         """Internal turns report usage even when the caller asked for none."""
@@ -1240,11 +1420,14 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
         rejected = await conversation_template.handle_request(self._web_request(), None)
         self.assertEqual(rejected.status_code, 400)
 
-        # Token-level echoes would carry the suppressed calls' own tokens.
+        # Per-generation echoes would carry the suppressed calls' own tokens,
+        # or report one hidden turn of an answer that took several.
         for field, value in (
             ("logprobs", True),
             ("return_output_ids_in_sglext", True),
             ("return_prompt_token_ids", True),
+            ("return_cached_tokens_details", True),
+            ("return_hidden_states", True),
         ):
             with self.subTest(field):
                 response = await self._make_chat_serving(Mock()).handle_request(
@@ -1252,6 +1435,24 @@ class TestChatCompletionsWebSearch(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(response.status_code, 400)
                 self.assertEqual(json.loads(bytes(response.body))["param"], field)
+
+        # The same echoes asked for through the supported header, or by the
+        # server's own default, are applied after the body is validated.
+        headers = SimpleNamespace(
+            headers={"x-sglext-return-output-ids": "1"}, state=SimpleNamespace()
+        )
+        by_header = await self._make_chat_serving(Mock()).handle_request(
+            self._web_request(), headers
+        )
+        self.assertEqual(by_header.status_code, 400)
+        self.assertEqual(
+            json.loads(bytes(by_header.body))["param"], "return_output_ids_in_sglext"
+        )
+        with get_context().override_server_args(return_output_ids=True):
+            by_default = await self._make_chat_serving(Mock()).handle_request(
+                self._web_request(), None
+            )
+        self.assertEqual(by_default.status_code, 400)
 
     def _wrap_up_turn_request(self, chat, user_tools):
         merged = chat._merge_builtin_web_tools(

@@ -3918,10 +3918,16 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         freeze_gc("Tokenizer Manager", gc_threshold)
         return None
 
-    def create_abort_task(self, obj: GenerateReqInput):
-        # Abort the request if the client is disconnected.
+    def create_abort_task(
+        self, obj: GenerateReqInput, *, is_finished: Optional[Callable[[], bool]] = None
+    ):
+        # Abort the request if the client is disconnected. ``is_finished`` tells
+        # a response that may outlive one generation, such as the web-search
+        # loop, that its own are all done and the rid is free for a new request.
         async def abort_request():
             await asyncio.sleep(2)
+            if is_finished is not None and is_finished():
+                return
             rids = [obj.rid] if obj.is_single else obj.rid
             for rid in rids:
                 if rid in self.rid_to_state:
