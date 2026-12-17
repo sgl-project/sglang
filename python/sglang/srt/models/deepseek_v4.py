@@ -145,6 +145,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.managers.mm_utils import (
     embed_mm_inputs,
+    offload_mm_features_to_host,
     pad_mm_tokens,
 )
 from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
@@ -5273,18 +5274,21 @@ class DeepseekV4ForCausalLM(
         return spans
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
+        mm_inputs_list = [
+            item if item is not None else MultimodalInputs(mm_items=[])
+            for item in forward_batch.mm_inputs
+        ]
         # Keep scheduler hash IDs intact: the shared embedder clamps its input in place.
         input_embeds, _ = embed_mm_inputs(
-            mm_inputs_list=[
-                item if item is not None else MultimodalInputs(mm_items=[])
-                for item in forward_batch.mm_inputs
-            ],
+            mm_inputs_list=mm_inputs_list,
             extend_prefix_lens=forward_batch.extend_prefix_lens_cpu,
             extend_seq_lens=forward_batch.extend_seq_lens_cpu,
             input_ids=input_ids.clone(),
             input_embedding=self.get_input_embeddings(),
             multimodal_model=self,
         )
+        # GPU-resident features can arrive from the processor or transport.
+        offload_mm_features_to_host(mm_inputs_list, input_embeds.device)
         forward_batch.mm_input_embeds = input_embeds
         return input_embeds
 
