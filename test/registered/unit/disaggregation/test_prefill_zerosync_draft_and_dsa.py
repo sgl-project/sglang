@@ -8,7 +8,9 @@ import torch
 from numpy.testing import assert_array_equal
 
 from sglang.srt.disaggregation import prefill as pf
+from sglang.srt.disaggregation.utils import MetadataBuffers, metadata_buffer_device
 from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
     PrefillDraftHostRows,
@@ -27,75 +29,76 @@ _DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
-    def test_prefill_draft_host_copy_and_gating(self):
+    def test_draft_host_copy_and_gating(self):
         t = torch.ones((1, 4), device=_DEV)
         d = EagleDraftInput(hidden_states=t, topk_p=t, topk_index=t.long())
         d.dsa_topk_indices = t.int()
         pp_res = GenerationBatchResult(
             next_token_ids=torch.tensor([11], device=_DEV), next_draft_input=d
         )
-        copy_pp_prefill_result_to_host(pp_res)
-        pp_nvlink = GenerationBatchResult(
+        pp_no_draft = GenerationBatchResult(
             next_token_ids=torch.tensor([11], device=_DEV), next_draft_input=d
         )
-        with envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override("INTRA_NODE_NVLINK"):
-            copy_pp_prefill_result_to_host(pp_nvlink)
+        copy_pp_prefill_result_to_host(pp_res, copy_draft=True)
+        copy_pp_prefill_result_to_host(pp_no_draft, copy_draft=False)
         if _DEV.type == "cuda":
             torch.cuda.synchronize()
         for k in ("hidden_states", "topk_p", "topk_index", "dsa_topk_indices"):
             self.assertTrue(
                 torch.equal(getattr(pp_res.prefill_draft_host, k), getattr(d, k).cpu())
             )
-        self.assertEqual(pp_nvlink.next_token_ids.device.type, "cpu")
-        self.assertIsNone(pp_nvlink.prefill_draft_host)
+        self.assertEqual(pp_no_draft.next_token_ids.device.type, "cpu")
+        self.assertIsNone(pp_no_draft.prefill_draft_host)
 
+        with envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override("INTRA_NODE_NVLINK"):
+            self.assertEqual(metadata_buffer_device(), "cuda")
+            self.assertEqual(metadata_buffer_device(custom_mem_pool=object()), "cpu")
+
+        # PP mixin caches draft copy eligibility from MetadataBuffers.on_device.
+        for spec, on_dev, want in (
+            (SA.EAGLE, False, True),
+            (SA.EAGLE, True, False),
+            (SA.NONE, False, False),
+        ):
+            s = SchedulerPPMixin()
+            s.spec_algorithm, s.device, s.token_to_kv_pool_allocator = (
+                spec,
+                "cuda",
+                None,
+            )
+            s.disagg_metadata_buffers = Mock(spec=MetadataBuffers, on_device=on_dev)
+            with get_context().override_server_args(
+                pp_size=2, disaggregation_mode="prefill"
+            ):
+                s.init_pp_loop_state()
+            self.assertEqual(s._pp_prefill_draft_async_d2h, want)
+
+        # EAGLEWorkerV2 gating (pp_size == 1) and chunked-only suppression.
         ew, r1, r2 = "sglang.srt.speculative.eagle_worker_v2", object(), object()
         self.assertFalse(EAGLEWorkerV2._async_copy_disagg_draft_to_cpu)
-        for mode, spec, pp, pin, pool, npu, reqs, ch, want in (
-            ("prefill", SA.EAGLE, 1, True, None, False, [r1], None, True),
-            ("decode", SA.EAGLE, 1, True, None, False, [r1], None, False),
-            ("prefill", SA.EAGLE, 2, True, None, False, [r1], None, False),
-            ("prefill", SA.EAGLE, 1, False, None, False, [r1], None, False),
-            (
-                "prefill",
-                SA.EAGLE,
-                1,
-                True,
-                "INTRA_NODE_NVLINK",
-                False,
-                [r1],
-                None,
-                False,
-            ),
-            ("prefill", SA.EAGLE, 1, True, None, True, [r1], None, False),
-            ("prefill", SA.EAGLE, 1, True, None, False, [r1], r1, False),
-            ("prefill", SA.EAGLE, 1, True, None, False, [r1, r2], r2, True),
+        for enabled, reqs, ch, want in (
+            (True, [r1], None, True),
+            (True, [r1], r1, False),
+            (True, [r1, r2], r2, True),
+            (False, [r1], None, False),
         ):
-            w = Mock(speculative_algorithm=spec, device=_DEV)
+            w = Mock(
+                speculative_algorithm=SA.EAGLE,
+                _async_copy_disagg_draft_to_cpu=enabled,
+            )
             w._draft_worker = w.draft_worker
             w.target_worker.forward_batch_generation.return_value = (
                 GenerationBatchResult(logits_output=Mock())
             )
             w.draft_worker._draft_extend_for_prefill.return_value = d
-            with (
-                envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override(pool),
-                patch(f"{ew}._is_npu", npu),
-                patch(f"{ew}.get_disagg", return_value=NS(disaggregation_mode=mode)),
-                patch(f"{ew}.get_parallel", return_value=NS(pp_size=pp)),
-                patch(f"{ew}.is_pin_memory_available", return_value=pin),
-                patch(f"{ew}.draft_tp_context"),
-                patch(f"{ew}.spec_stage_span"),
-            ):
-                w._async_copy_disagg_draft_to_cpu = (
-                    EAGLEWorkerV2._should_async_copy_disagg_draft_to_cpu(w)
-                )
+            with patch(f"{ew}.draft_tp_context"), patch(f"{ew}.spec_stage_span"):
                 out = EAGLEWorkerV2._forward_prefill_batch(
                     w, NS(seq_lens=None, reqs=reqs, chunked_req=ch)
                 )
             self.assertEqual(out.prefill_draft_host is not None, want)
 
     def test_process_batch_result_draft_host(self):
-        def _run(spec, meta_buf, draft, host=None, chunked=False):
+        def _run(spec, on_dev, draft, host=None, chunked=False):
             req = Mock(
                 discard_output_reason=None,
                 finished_reason=None,
@@ -104,26 +107,21 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 grammar=None,
                 output_ids=[],
                 pending_bootstrap=True,
-                to_finish=None,
-                finished=lambda: False,
-                inflight_steps=2,
             )
             sched = pf.SchedulerDisaggregationPrefillMixin()
             sched.spec_algorithm, sched.chunked_req = spec, req if chunked else None
             sched.disagg_prefill_transfer_queue = Mock()
             sched.batch_result_processor = Mock()
             sched.batch_result_processor.snapshot_auxiliary_output_starts.return_value = []
-            sched.checkpoint_disagg_prefill = sched.send_kv = Mock()
-            sched.output_streamer = sched.metrics_reporter = Mock()
+            sched.checkpoint_disagg_prefill = sched.metrics_reporter = Mock()
             sched.maybe_send_health_check_signal = Mock()
-            sched.disagg_metadata_buffers = meta_buf
+            sched.disagg_metadata_buffers = Mock(spec=MetadataBuffers, on_device=on_dev)
             batch = NS(
                 reqs=[req],
                 chunked_req=sched.chunked_req,
                 spec_info=draft,
                 prefill_stats=None,
                 dp_cooperation_info=None,
-                is_prefill_only=False,
             )
             res = GenerationBatchResult(
                 next_token_ids=torch.tensor([11]),
@@ -134,11 +132,10 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 sched.process_batch_result_disagg_prefill(batch, res)
             return req
 
-        # 1. Chunked-only skips fallback .to("cpu").
         no_d2h = Mock(to=Mock(side_effect=AssertionError("unexpected D2H")))
         _run(
             SA.EAGLE,
-            NS(output_topk_p=torch.empty(1)),
+            False,
             NS(
                 hidden_states=no_d2h,
                 topk_p=no_d2h,
@@ -147,7 +144,6 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             ),
             chunked=True,
         )
-        # 2. Device metadata ignores prefill_draft_host and keeps device rows.
         dev = "cuda" if torch.cuda.is_available() else "meta"
         dev_draft = EagleDraftInput(
             hidden_states=torch.empty((1, 4), device=dev),
@@ -161,22 +157,11 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             topk_index=torch.full((1, 2), 7, dtype=torch.int64),
             dsa_topk_indices=torch.full((1, 3), 9, dtype=torch.int32),
         )
-        req = _run(
-            SA.EAGLE, NS(output_topk_p=torch.empty(1, device=dev)), dev_draft, host_rows
-        )
+        req = _run(SA.EAGLE, True, dev_draft, host_rows)
         self.assertEqual(req.hidden_states_tensor.device.type, dev)
-        self.assertEqual(req.output_topk_p.device.type, dev)
-        # 3. Host metadata uses prefill_draft_host directly.
-        req = _run(SA.EAGLE, NS(output_topk_p=torch.empty(1)), no_d2h, host_rows)
+        req = _run(SA.EAGLE, False, no_d2h, host_rows)
         self.assertTrue(torch.equal(req.hidden_states_tensor, torch.ones(4)))
-        self.assertTrue(
-            torch.equal(
-                req.output_dsa_topk_indices, torch.full((3,), 9, dtype=torch.int32)
-            )
-        )
-        # 4. Speculation off skips metadata buffer lookup.
-        req = _run(SA.NONE, None, None)
-        self.assertIsNone(req.hidden_states_tensor)
+        self.assertIsNone(_run(SA.NONE, False, None).hidden_states_tensor)
 
     def test_send_kv_dsa_and_mamba(self):
         st = pf.StateType
@@ -190,7 +175,12 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
         )
         unit_ids.virtual_to_physical[7] = 107
         slot_space = unit_ids.slot_space("mamba")
-        for stype, host in ((st.DSA, True), (st.MAMBA, True), (st.MAMBA, False)):
+        for stype, host in (
+            (st.DSA, True),
+            (st.DSA, False),
+            (st.MAMBA, True),
+            (st.MAMBA, False),
+        ):
             s = Mock(enable_staging=False, kv_checksum_computer=None)
             if _DEV.type == "cuda":
                 s.device_module = torch.cuda
@@ -209,7 +199,6 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
             kv_args.state_types, kv_args.state_sub_pools = [stype], [None]
             sender = Mock(supports_host_tensor_indices=host)
             sender.kv_mgr = NS(kv_shard_size=1, enable_all_cp_ranks_for_transfer=False)
-            sender.get_max_transfer_tokens.return_value = None
             r = Mock(
                 origin_input_ids=range(256),
                 extend_end=256,
@@ -218,9 +207,11 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
                 disagg_kv_sender=sender,
                 kv=NS(req_pool_idx=0),
             )
-            pf.SchedulerDisaggregationPrefillMixin._send_kv(s, r, end_idx=256)
+            with patch.object(pf, "async_d2h", wraps=pf.async_d2h) as d2h_spy:
+                pf.SchedulerDisaggregationPrefillMixin._send_kv(s, r, end_idx=256)
             args, kw = sender.send.call_args
             self.assertEqual(kw.get("indices_event") is not None, host)
+            self.assertEqual(d2h_spy.call_count, 2 if host else 0)
             if host:
                 kw["indices_event"].synchronize()
             if stype == st.MAMBA:

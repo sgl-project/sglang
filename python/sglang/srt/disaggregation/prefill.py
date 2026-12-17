@@ -877,6 +877,7 @@ class SchedulerDisaggregationPrefillMixin:
     # the transfer queue; they share one timeout, so transfers that never drain
     # stall a pass once.
     disagg_prefill_release_waited: float = 0.0
+    disagg_metadata_buffers: Optional[MetadataBuffers] = None
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -1430,28 +1431,45 @@ class SchedulerDisaggregationPrefillMixin:
         # to it, so with such an output these sends wait until it is consumed.
         held_final_sends: List[Req] = []
         assert batch.spec_info is result.next_draft_input
-        draft_input = None
+        draft_topk_p = None
+        draft_topk_index = None
         draft_hidden_states = None
         draft_dsa_topk_indices = None
         if self.spec_algorithm.is_eagle() and result.next_draft_input is not None:
-            output_topk_p = getattr(
-                getattr(self, "disagg_metadata_buffers", None), "output_topk_p", None
-            )
+            buffers = self.disagg_metadata_buffers
             metadata_on_device = (
-                isinstance(output_topk_p, torch.Tensor)
-                and output_topk_p.device.type != "cpu"
+                isinstance(buffers, MetadataBuffers) and buffers.on_device
             )
             draft_host = None if metadata_on_device else result.prefill_draft_host
             if draft_host is not None:
-                draft_input = draft_host
+                draft_topk_p = draft_host.topk_p
+                draft_topk_index = draft_host.topk_index
                 draft_hidden_states = draft_host.hidden_states
                 draft_dsa_topk_indices = draft_host.dsa_topk_indices
             elif any(req is not batch.chunked_req for req in batch.reqs):
                 draft_input = result.next_draft_input
                 if metadata_on_device:
+                    draft_topk_p = draft_input.topk_p
+                    draft_topk_index = draft_input.topk_index
                     draft_hidden_states = draft_input.hidden_states
                     draft_dsa_topk_indices = draft_input.dsa_topk_indices
+                    if draft_hidden_states.device.type not in ("cpu", "meta"):
+                        stream = torch.get_device_module(
+                            draft_hidden_states.device
+                        ).current_stream()
+                        for tensor in (
+                            draft_topk_p,
+                            draft_topk_index,
+                            draft_hidden_states,
+                            draft_dsa_topk_indices,
+                        ):
+                            if tensor is not None:
+                                tensor.record_stream(stream)
                 else:
+                    draft_topk_p = draft_input.topk_p.to("cpu", non_blocking=False)
+                    draft_topk_index = draft_input.topk_index.to(
+                        "cpu", non_blocking=False
+                    )
                     draft_hidden_states = draft_input.hidden_states.to(
                         "cpu", non_blocking=False
                     )
@@ -1555,9 +1573,9 @@ class SchedulerDisaggregationPrefillMixin:
                     [req],
                     self.disagg_prefill_transfer_queue,
                 )
-                if self.spec_algorithm.is_eagle() and draft_input is not None:
-                    req.output_topk_p = draft_input.topk_p[i].clone()
-                    req.output_topk_index = draft_input.topk_index[i].clone()
+                if draft_hidden_states is not None:
+                    req.output_topk_p = draft_topk_p[i].clone()
+                    req.output_topk_index = draft_topk_index[i].clone()
                     req.hidden_states_tensor = draft_hidden_states[i].clone()
                     if draft_dsa_topk_indices is not None:
                         req.output_dsa_topk_indices = draft_dsa_topk_indices[i].clone()
@@ -2397,7 +2415,9 @@ class SchedulerDisaggregationPrefillMixin:
 
             def _dsa_pages_payload():
                 # Decode already holds the indexer rows of the prefix it cached
-                # (decode_prefix_len, page-aligned); send only the suffix.
+                # (decode_prefix_len, page-aligned), and its rows for a prefix
+                # still being restored point at no page yet: send only the
+                # suffix, positionally matching decode's _dsa_pages_payload.
                 return state_page_indices(
                     self.req_to_token_pool.req_to_token[
                         req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len

@@ -12,6 +12,7 @@ from sglang.kernels.ops.speculative.topk1 import (
 )
 from sglang.srt.configs.model_config import get_dsa_mtp_topk_width
 from sglang.srt.configs.model_execution import draft_model_scope
+from sglang.srt.disaggregation.utils import metadata_buffer_device
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.speculative_runtime import (
     STOCK_SPECULATIVE_RUNTIME_HOOKS,
@@ -1697,8 +1698,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             and self.speculative_algorithm.is_eagle()
             and get_parallel().pp_size == 1
             and is_pin_memory_available(self.device)
-            and not _is_npu
-            and envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() != "INTRA_NODE_NVLINK"
+            and metadata_buffer_device() == "cpu"
         )
 
     @property
@@ -1965,13 +1965,13 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 batch_output.logits_output.mm_input_embeds,
                 iteration_ids=iteration_ids,
             )
-            if self._async_copy_disagg_draft_to_cpu and any(
-                req is not batch.chunked_req for req in batch.reqs
-            ):
-                batch_output.prefill_draft_host = PrefillDraftHostRows.from_draft_input(
-                    batch_output.next_draft_input
-                )
-            return batch_output
+        if self._async_copy_disagg_draft_to_cpu and any(
+            req is not batch.chunked_req for req in batch.reqs
+        ):
+            batch_output.prefill_draft_host = PrefillDraftHostRows.from_draft_input(
+                batch_output.next_draft_input
+            )
+        return batch_output
 
     def _forward_dp_spec_prefill_coordination(
         self, batch, plan, on_publish, pp_proxy_tensors

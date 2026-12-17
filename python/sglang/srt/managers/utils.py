@@ -539,17 +539,19 @@ def pp_output_rows_to_host(tensor_dict: dict) -> bool:
     return copied
 
 
-def copy_pp_prefill_result_to_host(result: GenerationBatchResult) -> None:
-    """Start host copies of a PD prefill result's sampled ids and EAGLE draft rows
-    on the current stream; an event recorded after them on that stream retires them."""
+def copy_pp_prefill_result_to_host(
+    result: GenerationBatchResult, *, copy_draft: bool
+) -> None:
+    """Start host copies of a PD prefill result's sampled ids and (when
+    ``copy_draft`` is True) EAGLE draft rows on the current stream; an event
+    recorded after them on that stream retires them."""
+    result.next_token_ids = _async_d2h(result.next_token_ids)
+    if not copy_draft:
+        return
     from sglang.srt.speculative.eagle_info import EagleDraftInput
 
-    result.next_token_ids = _async_d2h(result.next_token_ids)
     draft_input = result.next_draft_input
-    if (
-        not isinstance(draft_input, EagleDraftInput)
-        or envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.get() == "INTRA_NODE_NVLINK"
-    ):
+    if not isinstance(draft_input, EagleDraftInput):
         return
     result.prefill_draft_host = PrefillDraftHostRows.from_draft_input(draft_input)
 
