@@ -3450,8 +3450,15 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             if len(chunked_dst_kv_indice) < len(
                                 kv_chunk.prefill_kv_indices
                             ):
-                                logger.warning(
-                                    f"len(chunked_dst_kv_indice) = {len(chunked_dst_kv_indice)}, len(kv_chunk.prefill_kv_indices) = {len(kv_chunk.prefill_kv_indices)}"
+                                logger.error(
+                                    "dst/src index mismatch for room %s: "
+                                    "len(chunked_dst_kv_indice) = %s, "
+                                    "len(kv_chunk.prefill_kv_indices) = %s. "
+                                    "Truncating the source writes the wrong rows "
+                                    "into decode's slots.",
+                                    req.room,
+                                    len(chunked_dst_kv_indice),
+                                    len(kv_chunk.prefill_kv_indices),
                                 )
                                 kv_chunk.prefill_kv_indices = (
                                     kv_chunk.prefill_kv_indices[
