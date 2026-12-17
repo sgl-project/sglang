@@ -1904,6 +1904,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const ratingRevRef = useRef({});
   const ratingInflightRef = useRef(new Map());
   const ratingPostInFlightRef = useRef({});
+  const ratingPendingGetRef = useRef({});
   useEffect(() => {
     setRatingPath(window.location.pathname.replace(/\/+$/, "").toLowerCase() || "/");
     if (window.location.origin === "https://docs.sglang.io") {
@@ -1912,6 +1913,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     return () => {
       for (const ctrl of ratingInflightRef.current.values()) ctrl.abort();
       ratingInflightRef.current.clear();
+      ratingPendingGetRef.current = {};
     };
   }, []);
   const recipeId =
@@ -1934,44 +1936,136 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     return h.toString(16).padStart(8, "0");
   })();
   // Cache answers per recipeId with per-recipe monotonic POST revisions so
-  // background GETs never cancel or overwrite an in-flight or saved POST vote.
+  // background GETs never cancel or overwrite an in-flight or saved POST vote,
+  // while failed POSTs recover counts/vote from any pending or subsequent GET.
   const rating = recipeId ? ratings.cache[recipeId] || null : null;
   const ratingAvailable = ratings.available;
   const ratingBusy = !!(recipeId && ratings.busyById[recipeId]);
   const ratingError = recipeId ? ratings.errorById[recipeId] || null : null;
-  const fetchRecipeRating = (id, isPrimary) => {
-    if (!id || ratingInflightRef.current.has(id) || ratingPostInFlightRef.current[id]) return null;
-    const ctrl = new AbortController();
-    const startRev = ratingRevRef.current[id] || 0;
-    ratingInflightRef.current.set(id, ctrl);
-    return fetch(`${RATINGS_ENDPOINT}?id=${encodeURIComponent(id)}`, { signal: ctrl.signal })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if ((ratingRevRef.current[id] || 0) !== startRev || ratingPostInFlightRef.current[id]) return;
-        if (data) {
+  const createRatingActions = ({ endpoint, fetchImpl, refs, setRatings }) => {
+    const fetchRecipeRating = (id, isPrimary) => {
+      if (!id || refs.inflight.current.has(id) || refs.postInFlight.current[id]) return null;
+      const ctrl = new AbortController();
+      const startRev = refs.rev.current[id] || 0;
+      refs.inflight.current.set(id, ctrl);
+      return fetchImpl(`${endpoint}?id=${encodeURIComponent(id)}`, { signal: ctrl.signal })
+        .then((r) => (r && r.ok ? r.json() : null))
+        .then((data) => {
+          if ((refs.rev.current[id] || 0) !== startRev) return;
+          if (refs.postInFlight.current[id]) {
+            if (data) {
+              refs.pendingGet.current[id] = { rev: startRev, data };
+            }
+            return;
+          }
+          if (data) {
+            setRatings((prev) => ({
+              ...prev,
+              available: true,
+              hasSucceeded: true,
+              cache: { ...prev.cache, [id]: data },
+            }));
+          } else if (isPrimary) {
+            setRatings((prev) => (prev.hasSucceeded || !prev.available ? prev : { ...prev, available: false }));
+          }
+        })
+        .catch((err) => {
+          if (err && err.name === "AbortError") return;
+          if ((refs.rev.current[id] || 0) !== startRev || refs.postInFlight.current[id]) return;
+          if (isPrimary) {
+            setRatings((prev) => (prev.hasSucceeded || !prev.available ? prev : { ...prev, available: false }));
+          }
+        }) // A down rating service must never break the page.
+        .finally(() => {
+          if (refs.inflight.current.get(id) === ctrl) {
+            refs.inflight.current.delete(id);
+          }
+        });
+    };
+
+    const castVote = (votedId, vote, currentRating, isBusy, fingerprint) => {
+      if (!votedId || isBusy || refs.postInFlight.current[votedId]) return null;
+      // Clicking the active thumb again withdraws the vote.
+      const next = currentRating && currentRating.mine === vote ? "none" : vote;
+      const startRev = refs.rev.current[votedId] || 0;
+      refs.postInFlight.current[votedId] = true;
+      setRatings((prev) => ({
+        ...prev,
+        busyById: { ...prev.busyById, [votedId]: true },
+        errorById: { ...prev.errorById, [votedId]: null },
+      }));
+      let failed = false;
+      let restoredFromPending = false;
+      const applyFailure = () => {
+        failed = true;
+        const pending = refs.pendingGet.current[votedId];
+        delete refs.pendingGet.current[votedId];
+        if (pending && pending.rev === startRev && (refs.rev.current[votedId] || 0) === startRev) {
+          restoredFromPending = true;
           setRatings((prev) => ({
             ...prev,
             available: true,
             hasSucceeded: true,
-            cache: { ...prev.cache, [id]: data },
+            cache: { ...prev.cache, [votedId]: pending.data },
+            errorById: { ...prev.errorById, [votedId]: "Could not save vote." },
           }));
-        } else if (isPrimary) {
-          setRatings((prev) => (prev.hasSucceeded || !prev.available ? prev : { ...prev, available: false }));
+        } else {
+          setRatings((prev) => ({
+            ...prev,
+            errorById: { ...prev.errorById, [votedId]: "Could not save vote." },
+          }));
         }
+      };
+      return fetchImpl(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: votedId, vote: next, fp: fingerprint }),
       })
-      .catch((err) => {
-        if (err && err.name === "AbortError") return;
-        if ((ratingRevRef.current[id] || 0) !== startRev || ratingPostInFlightRef.current[id]) return;
-        if (isPrimary) {
-          setRatings((prev) => (prev.hasSucceeded || !prev.available ? prev : { ...prev, available: false }));
-        }
-      }) // A down rating service must never break the page.
-      .finally(() => {
-        if (ratingInflightRef.current.get(id) === ctrl) {
-          ratingInflightRef.current.delete(id);
-        }
-      });
+        .then((r) => (r && r.ok ? r.json() : null))
+        .then((data) => {
+          if (data) {
+            refs.rev.current[votedId] = (refs.rev.current[votedId] || 0) + 1;
+            delete refs.pendingGet.current[votedId];
+            setRatings((prev) => ({
+              ...prev,
+              available: true,
+              hasSucceeded: true,
+              cache: { ...prev.cache, [votedId]: data },
+              errorById: { ...prev.errorById, [votedId]: null },
+            }));
+          } else {
+            applyFailure();
+          }
+        })
+        .catch(() => {
+          applyFailure();
+        })
+        .finally(() => {
+          refs.postInFlight.current[votedId] = false;
+          setRatings((prev) => ({
+            ...prev,
+            busyById: { ...prev.busyById, [votedId]: false },
+          }));
+          if (failed && !restoredFromPending && !currentRating && !refs.inflight.current.has(votedId)) {
+            fetchRecipeRating(votedId, true);
+          }
+        });
+    };
+
+    return { fetchRecipeRating, castVote };
   };
+  const ratingActions = createRatingActions({
+    endpoint: RATINGS_ENDPOINT,
+    fetchImpl: (url, init) => fetch(url, init),
+    refs: {
+      rev: ratingRevRef,
+      inflight: ratingInflightRef,
+      postInFlight: ratingPostInFlightRef,
+      pendingGet: ratingPendingGetRef,
+    },
+    setRatings,
+  });
+  const fetchRecipeRating = ratingActions.fetchRecipeRating;
   useEffect(() => {
     if (!recipeId || ratings.cache[recipeId]) return;
     fetchRecipeRating(recipeId, true);
@@ -2173,57 +2267,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     );
   };
 
-  const castVote = (vote) => {
-    if (!recipeId || ratingBusy) return;
-    // Clicking the active thumb again withdraws the vote.
-    const next = rating && rating.mine === vote ? "none" : vote;
-    const votedId = recipeId;
-    const rev = (ratingRevRef.current[votedId] || 0) + 1;
-    ratingRevRef.current[votedId] = rev;
-    ratingPostInFlightRef.current[votedId] = true;
-    setRatings((prev) => ({
-      ...prev,
-      busyById: { ...prev.busyById, [votedId]: true },
-      errorById: { ...prev.errorById, [votedId]: null },
-    }));
-    fetch(RATINGS_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: votedId, vote: next, fp: recipeFingerprint }),
-    })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (ratingRevRef.current[votedId] !== rev) return;
-        if (data) {
-          setRatings((prev) => ({
-            ...prev,
-            available: true,
-            hasSucceeded: true,
-            cache: { ...prev.cache, [votedId]: data },
-            errorById: { ...prev.errorById, [votedId]: null },
-          }));
-        } else {
-          setRatings((prev) => ({
-            ...prev,
-            errorById: { ...prev.errorById, [votedId]: "Could not save vote." },
-          }));
-        }
-      })
-      .catch(() => {
-        if (ratingRevRef.current[votedId] !== rev) return;
-        setRatings((prev) => ({
-          ...prev,
-          errorById: { ...prev.errorById, [votedId]: "Could not save vote." },
-        }));
-      })
-      .finally(() => {
-        ratingPostInFlightRef.current[votedId] = false;
-        setRatings((prev) => ({
-          ...prev,
-          busyById: { ...prev.busyById, [votedId]: false },
-        }));
-      });
-  };
+  const castVote = (vote) => ratingActions.castVote(recipeId, vote, rating, ratingBusy, recipeFingerprint);
 
   // Pin the calculator-computed ratio into the rendered command (before the
   // host/port tail); cells themselves stay ratio-free. Cells sizing the pool
@@ -2597,7 +2641,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   };
 
   const writeClipboard = async (text) => {
-    if (typeof navigator !== "undefined" && navigator.clipboard && window.isSecureContext) {
+    if (!text) return false;
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function" && window.isSecureContext) {
       try {
         await navigator.clipboard.writeText(text);
         return true;
@@ -2605,20 +2650,31 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         // Fall through to legacy textarea copy.
       }
     }
+    let ta = null;
+    const prevFocus = typeof document !== "undefined" ? document.activeElement : null;
     try {
-      const ta = document.createElement("textarea");
+      const activeDialog = typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null;
+      const mount = activeDialog || document.body;
+      if (!mount) return false;
+      ta = document.createElement("textarea");
       ta.value = text;
       ta.setAttribute("readonly", "");
       ta.style.position = "fixed";
       ta.style.top = "-1000px";
+      ta.style.left = "-1000px";
       ta.style.opacity = "0";
-      document.body.appendChild(ta);
+      mount.appendChild(ta);
+      if (typeof ta.focus === "function") ta.focus({ preventScroll: true });
       ta.select();
-      const ok = document.execCommand("copy");
-      document.body.removeChild(ta);
-      return !!ok;
+      if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, text.length);
+      return !!document.execCommand("copy");
     } catch {
       return false;
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+      if (prevFocus && prevFocus !== ta && typeof prevFocus.focus === "function" && prevFocus.isConnected) {
+        try { prevFocus.focus({ preventScroll: true }); } catch {}
+      }
     }
   };
   useEffect(() => {

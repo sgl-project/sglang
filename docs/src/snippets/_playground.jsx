@@ -2926,6 +2926,7 @@ export const Playground = ({ config }) => {
 
   const [modal, setModal] = useState(null); // 'curl' | 'env' | 'submit' | null
   const modalTriggerRef = useRef(null);
+  const activeDialogRef = useRef(null);
   const openModal = (next, triggerEl) => {
     if (modal === null) {
       modalTriggerRef.current = triggerEl
@@ -2947,6 +2948,7 @@ export const Playground = ({ config }) => {
   // Callback-ref: show on mount. .showModal() (not .show()) gives the top
   // layer plus native ESC / focus-trap / scroll-lock.
   const openDialog = (el) => {
+    activeDialogRef.current = el;
     if (el && !el.open) {
       try { el.showModal(); } catch { /* already open or unsupported */ }
       const firstField = el.querySelector("input.sg-command-input, input:not([type=\x27hidden\x27]), textarea");
@@ -3258,24 +3260,38 @@ export const Playground = ({ config }) => {
   const writeClipboard = async (text) => {
     if (!text) return false;
     try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
         await navigator.clipboard.writeText(text);
         return true;
       }
     } catch {}
+    let ta = null;
+    const prevFocus = typeof document !== "undefined" ? document.activeElement : null;
     try {
-      const ta = document.createElement("textarea");
+      const activeDialog = activeDialogRef.current && activeDialogRef.current.open && activeDialogRef.current.isConnected
+        ? activeDialogRef.current
+        : (typeof document.querySelector === "function" ? document.querySelector("dialog[open]") : null);
+      const mount = activeDialog || document.body;
+      if (!mount) return false;
+      ta = document.createElement("textarea");
       ta.value = text;
       ta.setAttribute("readonly", "");
       ta.style.position = "fixed";
       ta.style.top = "-9999px";
-      document.body.appendChild(ta);
+      ta.style.left = "-9999px";
+      ta.style.opacity = "0";
+      mount.appendChild(ta);
+      if (typeof ta.focus === "function") ta.focus({ preventScroll: true });
       ta.select();
-      const ok = document.execCommand("copy");
-      document.body.removeChild(ta);
-      return !!ok;
+      if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, text.length);
+      return !!document.execCommand("copy");
     } catch {
       return false;
+    } finally {
+      if (ta && ta.parentNode) ta.parentNode.removeChild(ta);
+      if (prevFocus && prevFocus !== ta && typeof prevFocus.focus === "function" && prevFocus.isConnected) {
+        try { prevFocus.focus({ preventScroll: true }); } catch {}
+      }
     }
   };
   useEffect(() => {

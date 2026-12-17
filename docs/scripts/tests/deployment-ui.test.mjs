@@ -741,3 +741,228 @@ test("Round 2 rating stability, Playground Inherited base layout, AgentX badges,
   assert.match(specSrc, /paddingTop:\s*'6\.5px'/);
   assert.match(specSrc, /transform:\s*'translateY\(1px\)'[\s\S]{0,60}Enable \{item\.label\}/);
 });
+
+test("Deployment rating GET/POST race recovers real counts on failed vote and preserves saved votes over stale GETs", async () => {
+  const createRatingActions = extractFn(
+    deploymentSource,
+    "  const createRatingActions =",
+    "\n  const ratingActions =",
+    "createRatingActions",
+    ["AbortController"],
+  )(AbortController);
+
+  const deferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const jsonRes = (ok, payload) => ({
+    ok,
+    json: async () => payload,
+  });
+
+  const makeHarness = () => {
+    const requests = [];
+    const fetchImpl = (url, init = {}) => {
+      const d = deferred();
+      requests.push({ url, method: init.method || "GET", body: init.body ? JSON.parse(init.body) : null, ...d });
+      return d.promise;
+    };
+    let state = { cache: {}, available: true, hasSucceeded: false, busyById: {}, errorById: {} };
+    const setRatings = (updater) => {
+      state = typeof updater === "function" ? updater(state) : updater;
+    };
+    const refs = {
+      rev: { current: {} },
+      inflight: { current: new Map() },
+      postInFlight: { current: {} },
+      pendingGet: { current: {} },
+    };
+    const actions = createRatingActions({
+      endpoint: "https://ratings.example/",
+      fetchImpl,
+      refs,
+      setRatings,
+    });
+    return { actions, requests, refs, getState: () => state };
+  };
+
+  // 1. Start GET -> vote before GET resolves -> fail POST -> resolve GET -> real counts and prior vote restored.
+  {
+    const { actions, requests, getState } = makeHarness();
+    const id = "/cookbook/test|h200-fp8";
+    const getP = actions.fetchRecipeRating(id, true);
+    const postP = actions.castVote(id, "up", getState().cache[id] || null, !!getState().busyById[id], "fp1");
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].method, "GET");
+    assert.equal(requests[1].method, "POST");
+
+    requests[1].resolve(jsonRes(false, null));
+    await postP;
+    assert.equal(getState().busyById[id], false);
+    assert.equal(getState().errorById[id], "Could not save vote.");
+    assert.equal(getState().cache[id], undefined);
+    // Original GET is still in flight, so no duplicate refetch should start yet.
+    assert.equal(requests.length, 2);
+
+    requests[0].resolve(jsonRes(true, { up: 7, down: 1, mine: "up" }));
+    await getP;
+    assert.deepEqual(getState().cache[id], { up: 7, down: 1, mine: "up" });
+  }
+
+  // 2. Start GET -> vote before GET resolves -> GET resolves during POST -> POST rejects -> preserved GET restores counts.
+  {
+    const { actions, requests, getState } = makeHarness();
+    const id = "/cookbook/test|b200-fp4";
+    const getP = actions.fetchRecipeRating(id, true);
+    const postP = actions.castVote(id, "up", null, false, "fp2");
+
+    requests[0].resolve(jsonRes(true, { up: 7, down: 1, mine: "down" }));
+    await getP;
+    assert.equal(getState().cache[id], undefined);
+
+    requests[1].reject(new Error("network down"));
+    await postP;
+    assert.deepEqual(getState().cache[id], { up: 7, down: 1, mine: "down" });
+    assert.equal(getState().errorById[id], "Could not save vote.");
+    assert.equal(getState().busyById[id], false);
+  }
+
+  // 3. Failed POST with no cached value and no pending GET triggers a recovery GET once POST guards clear.
+  {
+    const { actions, requests, getState } = makeHarness();
+    const id = "/cookbook/test|gb300-fp4";
+    const postP = actions.castVote(id, "up", null, false, "fp3");
+    assert.equal(requests.length, 1);
+    requests[0].resolve(jsonRes(false, null));
+    await postP;
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].method, "GET");
+
+    requests[1].resolve(jsonRes(true, { up: 4, down: 2, mine: "none" }));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(getState().cache[id], { up: 4, down: 2, mine: "none" });
+  }
+
+  // 4. Successful POST followed by a stale GET keeps the saved POST vote visible.
+  {
+    const { actions, requests, getState } = makeHarness();
+    const id = "/cookbook/test|h100-bf16";
+    const getP = actions.fetchRecipeRating(id, true);
+    const postP = actions.castVote(id, "up", null, false, "fp4");
+
+    requests[1].resolve(jsonRes(true, { up: 8, down: 1, mine: "up" }));
+    await postP;
+    assert.deepEqual(getState().cache[id], { up: 8, down: 1, mine: "up" });
+
+    requests[0].resolve(jsonRes(true, { up: 7, down: 1, mine: "none" }));
+    await getP;
+    assert.deepEqual(getState().cache[id], { up: 8, down: 1, mine: "up" });
+  }
+
+  // 5. Stale GET resolves while POST is in flight, then POST succeeds -> saved POST vote wins and pending GET clears.
+  {
+    const { actions, requests, refs, getState } = makeHarness();
+    const id = "/cookbook/test|h200-bf16";
+    const getP = actions.fetchRecipeRating(id, true);
+    const postP = actions.castVote(id, "up", null, false, "fp5");
+
+    requests[0].resolve(jsonRes(true, { up: 7, down: 1, mine: "none" }));
+    await getP;
+    requests[1].resolve(jsonRes(true, { up: 9, down: 1, mine: "up" }));
+    await postP;
+    assert.deepEqual(getState().cache[id], { up: 9, down: 1, mine: "up" });
+    assert.equal(refs.pendingGet.current[id], undefined);
+  }
+});
+
+test("Playground writeClipboard fallback mounts textarea inside active modal dialog and cleans up in finally", async () => {
+  const makeFakeContainer = (name, props = {}) => {
+    const children = [];
+    const container = {
+      name,
+      children,
+      ...props,
+      appendChild(el) {
+        children.push(el);
+        el.parentNode = container;
+        return el;
+      },
+      removeChild(el) {
+        const idx = children.indexOf(el);
+        if (idx >= 0) children.splice(idx, 1);
+        el.parentNode = null;
+        return el;
+      },
+    };
+    return container;
+  };
+
+  const runCopy = async ({ dialogOpen, execImpl }) => {
+    const body = makeFakeContainer("body");
+    const dialog = makeFakeContainer("dialog", { open: dialogOpen, isConnected: dialogOpen });
+    const mountedTargets = [];
+    let selected = false;
+    const prevFocus = { isConnected: true, focused: false, focus() { this.focused = true; } };
+    const fakeDoc = {
+      body,
+      activeElement: prevFocus,
+      querySelector: (sel) => (sel === "dialog[open]" && dialogOpen ? dialog : null),
+      createElement: (tag) => ({
+        tag,
+        value: "",
+        style: {},
+        parentNode: null,
+        setAttribute() {},
+        focus() {},
+        select() {
+          selected = true;
+          mountedTargets.push(this.parentNode && this.parentNode.name);
+        },
+        setSelectionRange() {},
+      }),
+      execCommand: execImpl,
+    };
+    const fakeNav = {
+      clipboard: {
+        writeText: async () => { throw new Error("blocked"); },
+      },
+    };
+    const activeDialogRef = { current: dialogOpen ? dialog : null };
+    const writeClipboard = extractFn(
+      playgroundSource,
+      "  const writeClipboard = async (text) => {",
+      "\n  useEffect(() => {\n    if (copyTimerRef.current)",
+      "writeClipboard",
+      ["navigator", "document", "activeDialogRef"],
+    )(fakeNav, fakeDoc, activeDialogRef);
+    const ok = await writeClipboard("curl http://localhost:30000");
+    return { ok, selected, mountedTargets, dialogChildren: dialog.children.length, bodyChildren: body.children.length, prevFocused: prevFocus.focused };
+  };
+
+  // Active modal dialog: mounts inside dialog, selects, copies, removes in finally, restores focus.
+  const modalRes = await runCopy({ dialogOpen: true, execImpl: () => true });
+  assert.equal(modalRes.ok, true);
+  assert.equal(modalRes.selected, true);
+  assert.deepEqual(modalRes.mountedTargets, ["dialog"]);
+  assert.equal(modalRes.dialogChildren, 0);
+  assert.equal(modalRes.bodyChildren, 0);
+  assert.equal(modalRes.prevFocused, true);
+
+  // Exception during execCommand: returns false and still cleans up textarea in finally.
+  const errRes = await runCopy({ dialogOpen: true, execImpl: () => { throw new Error("copy failed"); } });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.dialogChildren, 0);
+  assert.equal(errRes.bodyChildren, 0);
+
+  // No open dialog: falls back to document.body and removes textarea in finally.
+  const bodyRes = await runCopy({ dialogOpen: false, execImpl: () => true });
+  assert.equal(bodyRes.ok, true);
+  assert.deepEqual(bodyRes.mountedTargets, ["body"]);
+  assert.equal(bodyRes.bodyChildren, 0);
+});
