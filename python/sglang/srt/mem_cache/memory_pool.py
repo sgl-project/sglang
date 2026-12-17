@@ -37,10 +37,10 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Un
 import numpy as np
 import torch
 import triton
-import triton.language as tl
 
 from sglang.kernels.ops.kvcache.cache_move import (
     copy_all_layer_kv_cache_func,
+    masked_set_kv_buffer,
     set_kv_buffer_prefix_valid_tiled,
     set_kv_buffer_prefix_valid_tiled_fp8,
 )
@@ -3439,27 +3439,12 @@ class MHATokenToKVPool(KVCache, MHAKVView):
             cache_v = cache_v.view(self.store_dtype)
 
         if dcp_kv_mask is not None:
-            N, H, D = cache_k.shape
             k_buf = self.k_buffer[layer_id - self.start_layer]
             v_buf = self.v_buffer[layer_id - self.start_layer]
-            masked_set_kv_buffer_kernel[(N,)](
-                cache_k,
-                cache_v,
-                k_buf,
-                v_buf,
-                loc,
-                dcp_kv_mask,
-                N,
-                H,
-                D,
-                128,
-                cache_k.stride(0),
-                cache_k.stride(1),
-                cache_v.stride(0),
-                cache_v.stride(1),
-                k_buf.stride(0),
-                v_buf.stride(0),
-            )
+            if self.use_hnd:
+                # [pages, heads, page_size, dim] -> [pages, page_size, heads, dim]
+                k_buf, v_buf = k_buf.transpose(1, 2), v_buf.transpose(1, 2)
+            masked_set_kv_buffer(cache_k, cache_v, k_buf, v_buf, loc, dcp_kv_mask)
             return
 
         if self.use_hnd:
@@ -6525,51 +6510,6 @@ def move_kv_cache_native(
     for k_cache, v_cache in zip(k_buffer, v_buffer):
         k_cache[tgt_loc_flat] = k_cache[src_loc_flat]
         v_cache[tgt_loc_flat] = v_cache[src_loc_flat]
-
-
-@triton.jit
-def masked_set_kv_buffer_kernel(
-    k_ptr,
-    v_ptr,
-    k_buffer_ptr,
-    v_buffer_ptr,
-    loc_ptr,
-    mask_ptr,
-    N: tl.constexpr,
-    H: tl.constexpr,
-    D: tl.constexpr,
-    CHUNK: tl.constexpr,
-    k_stride_B: tl.constexpr,
-    k_stride_H: tl.constexpr,
-    v_stride_B: tl.constexpr,
-    v_stride_H: tl.constexpr,
-    k_buffer_stride: tl.constexpr,
-    v_buffer_stride: tl.constexpr,
-):
-    pid = tl.program_id(0)
-    if pid >= N:
-        return
-
-    do_write = tl.load(mask_ptr + pid) != 0
-    if not do_write:
-        return
-
-    loc = tl.load(loc_ptr + pid)
-    total = H * D
-    num_chunks = tl.cdiv(total, CHUNK)
-
-    for c in range(num_chunks):
-        offs = tl.arange(0, CHUNK)
-        idx = c * CHUNK + offs
-        mask = idx < total
-        row = idx // D
-        col = idx % D
-
-        key = tl.load(k_ptr + pid * k_stride_B + row * k_stride_H + col, mask=mask)
-        tl.store(k_buffer_ptr + loc * k_buffer_stride + idx, key, mask=mask)
-
-        value = tl.load(v_ptr + pid * v_stride_B + row * v_stride_H + col, mask=mask)
-        tl.store(v_buffer_ptr + loc * v_buffer_stride + idx, value, mask=mask)
 
 
 class MHATokenToKOnlyPool(KVCache):

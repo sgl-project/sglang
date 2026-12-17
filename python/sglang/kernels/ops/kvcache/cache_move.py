@@ -2,7 +2,12 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.kvcache.paged_rows import head_offset
+from sglang.kernels.ops.kvcache.paged_rows import (
+    head_offset,
+    kernel_page_size,
+    page_and_row_stride,
+    paged_row_offset,
+)
 from sglang.srt.utils import is_cpu
 
 _is_cpu = is_cpu()
@@ -237,4 +242,104 @@ def copy_all_layer_kv_cache_func(
         BYTES_PER_TILE=kv_copy_config["bytes_per_tile"],
         num_warps=kv_copy_config["num_warps"],
         num_stages=2,
+    )
+
+
+@triton.jit
+def masked_set_kv_buffer_kernel(
+    k_ptr,
+    v_ptr,
+    k_buffer_ptr,
+    v_buffer_ptr,
+    loc_ptr,
+    mask_ptr,
+    N: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    CHUNK: tl.constexpr,
+    k_stride_B: tl.constexpr,
+    k_stride_H: tl.constexpr,
+    v_stride_B: tl.constexpr,
+    v_stride_H: tl.constexpr,
+    k_buffer_stride: tl.constexpr,
+    v_buffer_stride: tl.constexpr,
+    # Head h of token loc lands at paged_row_offset(loc, ...) + h * head_stride.
+    k_buffer_head_stride: tl.constexpr,
+    v_buffer_head_stride: tl.constexpr,
+    k_buffer_page_stride: tl.constexpr,
+    v_buffer_page_stride: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    if pid >= N:
+        return
+
+    do_write = tl.load(mask_ptr + pid) != 0
+    if not do_write:
+        return
+
+    loc = tl.load(loc_ptr + pid)
+    k_row_ptr = k_buffer_ptr + paged_row_offset(
+        loc, k_buffer_page_stride, k_buffer_stride, PAGE_SIZE
+    )
+    v_row_ptr = v_buffer_ptr + paged_row_offset(
+        loc, v_buffer_page_stride, v_buffer_stride, PAGE_SIZE
+    )
+    total = H * D
+    num_chunks = tl.cdiv(total, CHUNK)
+
+    for c in range(num_chunks):
+        offs = tl.arange(0, CHUNK)
+        idx = c * CHUNK + offs
+        mask = idx < total
+        row = idx // D
+        col = idx % D
+
+        key = tl.load(k_ptr + pid * k_stride_B + row * k_stride_H + col, mask=mask)
+        k_head = head_offset(row, k_buffer_head_stride)
+        tl.store(k_row_ptr + k_head + col, key, mask=mask)
+
+        value = tl.load(v_ptr + pid * v_stride_B + row * v_stride_H + col, mask=mask)
+        v_head = head_offset(row, v_buffer_head_stride)
+        tl.store(v_row_ptr + v_head + col, value, mask=mask)
+
+
+def masked_set_kv_buffer(
+    cache_k: torch.Tensor,
+    cache_v: torch.Tensor,
+    k_buffer: torch.Tensor,
+    v_buffer: torch.Tensor,
+    loc: torch.Tensor,
+    mask: torch.Tensor,
+) -> None:
+    """Store ``cache_k[i]`` and ``cache_v[i]`` (``[n, heads, dim]``) at token
+    ``loc[i]`` of ``k_buffer`` and ``v_buffer`` where ``mask[i]`` is set. The
+    buffers are ``[slots, heads, dim]`` or ``[pages, page_size, heads, dim]``,
+    their heads any stride apart (an HND pool's pages in token order)."""
+    n, h, d = cache_k.shape
+    page_size = kernel_page_size(k_buffer, v_buffer)
+    k_page_stride, k_row_stride = page_and_row_stride(k_buffer, page_size)
+    v_page_stride, v_row_stride = page_and_row_stride(v_buffer, page_size)
+    masked_set_kv_buffer_kernel[(n,)](
+        cache_k,
+        cache_v,
+        k_buffer,
+        v_buffer,
+        loc,
+        mask,
+        n,
+        h,
+        d,
+        128,
+        cache_k.stride(0),
+        cache_k.stride(1),
+        cache_v.stride(0),
+        cache_v.stride(1),
+        k_row_stride,
+        v_row_stride,
+        k_buffer.stride(-2),
+        v_buffer.stride(-2),
+        k_page_stride,
+        v_page_stride,
+        PAGE_SIZE=page_size,
     )
