@@ -94,6 +94,8 @@ KEYS = {
                          ("sglang.srt.models.qwen4_exp", "_QSA4_K14F", _b())],
     "SGLANG_QSA4_DEX": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_DEX", _b()),
                         ("sglang.srt.models.qwen4_exp", "_QSA4_DEX", _b())],
+    "SGLANG_QSA4_DDX": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_DDX", _b()),
+                        ("sglang.srt.models.qwen4_exp", "_QSA4_DDX", _b())],
     "SGLANG_Q38_QSAF_STAGE1_REQ": [(_QI, "_QSAF_STAGE1_REQ", lambda v: tuple(
         int(x) for x in ((v if v is not None else "") or "0-1048576").split("-")))],
     "SGLANG_Q38_QSAF_STAGE1_KC_MULT": [(_S1, "KC_MULT", lambda v: float(("3" if v is None else v) or 3))],

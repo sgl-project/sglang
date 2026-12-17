@@ -218,6 +218,8 @@ _QSA_POOL_MERGE_GATE = get_bool_env_var("SGLANG_ENABLE_QSA_POOL_MERGE_GATE", "Fa
 _QSA4_K14F = get_bool_env_var("SGLANG_QSA4_K14F", "False")
 # QSA4 DEX (q38_ab key): the TEP draft extend hands the output gate to the pool path's merge.
 _QSA4_DEX = get_bool_env_var("SGLANG_QSA4_DEX", "False")
+# QSA4 DDX (q38_ab key): MTP draft decode hands the output gate to pool_decode_e4m3's merge (the backend says if it did).
+_QSA4_DDX = get_bool_env_var("SGLANG_QSA4_DDX", "False")
 
 
 def _mask_state_indices(
@@ -3072,7 +3074,7 @@ class Qwen4ExpAttentionDecoderLayer(
               and forward_batch.forward_mode.is_target_verify()):
             # Only the pool-decode merge consumes it (and says so); others leave it to us.
             attention_kwargs["q38_output_gate"] = gate
-        elif (_QSA4_K14F and gate is not None and self.is_qsa
+        elif ((_QSA4_K14F or _QSA4_DDX) and gate is not None and self.is_qsa
               and q.is_cuda and q.dtype == torch.bfloat16
               and forward_batch.forward_mode.is_decode()):
             attention_kwargs["q38_output_gate"] = gate

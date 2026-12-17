@@ -95,6 +95,9 @@ _QSA4_K14_TEP = os.environ.get("SGLANG_QSA4_K14_TEP", "0") == "1"
 _QSA4_K14F = os.environ.get("SGLANG_QSA4_K14F", "0") == "1"
 # QSA4 DEX (default off, q38_ab key): the TEP MTP draft extend attends on the target verify's E4M3 pool path.
 _QSA4_DEX = os.environ.get("SGLANG_QSA4_DEX", "0") == "1"
+# QSA4 DDX (default off, q38_ab key): TEP MTP draft decode passes on pool_decode_e4m3's lookup mode (cast write,
+# split-K over the borrowed selection + drafted tail, merge with the output gate) instead of casts + pack + trtllm.
+_QSA4_DDX = os.environ.get("SGLANG_QSA4_DDX", "0") == "1"
 
 
 def _k14_tp_ok() -> bool:
@@ -1148,7 +1151,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             raise RuntimeError(
                 "QSA backend requires a ModelRunner to initialize CUDA graph state"
             )
-        if is_sm103_tep() and (qsa_pool_decode.FUSED_FP8_KV_WRITE or _QSA4_K14F or _QSA4_DEX):
+        if is_sm103_tep() and (qsa_pool_decode.FUSED_FP8_KV_WRITE or _QSA4_K14F or _QSA4_DEX or _QSA4_DDX):
             # The cast-write check must run before capture, or the stock casts stay in the graph.
             pool = self.token_to_kv_pool or getattr(self.runner, "token_to_kv_pool", None)
             mapping = getattr(pool, "full_attention_layer_id_mapping", None)
@@ -2093,6 +2096,13 @@ class QwenSparseAttnBackend(AttentionBackend):
                 and isinstance(indices, DeferredMtpSparseIndices)
                 and not kv_prestored
                 and _k14_tp_ok()
+            )
+            or (
+                _QSA4_DDX
+                and forward_batch.forward_mode.is_decode()
+                and isinstance(indices, DeferredMtpSparseIndices)
+                and not kv_prestored
+                and is_sm103_tep()
             ),
         )
         if prefix is None:
@@ -2283,6 +2293,17 @@ class QwenSparseAttnBackend(AttentionBackend):
                     union, q, k, v, kc, vc, loc, layer, forward_batch, metadata,
                     indices, width, kv_prestored,
                 )
+        if (
+            _QSA4_DDX
+            and mode.is_decode()
+            and isinstance(indices, DeferredMtpSparseIndices)
+            and is_sm103_tep()
+            and not kv_prestored
+        ):
+            ddx_out = self._qsa4_ddx(q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, rows,
+                                     output_gate)
+            if ddx_out is not None:
+                return ddx_out
         k14 = (
             _K14_MTP_POOL_DECODE
             and mode.is_decode()
@@ -2343,6 +2364,57 @@ class QwenSparseAttnBackend(AttentionBackend):
             trtllm_decode,
             new_kv=(k, v, loc, width),
         )
+
+    def _qsa4_ddx(self, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, rows, output_gate):
+        """QSA4 DDX (SGLANG_QSA4_DDX): a TEP MTP draft decode pass over the E4M3 pool in place: one cast write of the
+        new K/V, then pool_decode_e4m3's lookup split-K (the stock packer's attended set) and the merge with the
+        output gate. None (stock path) when the kernel does not serve the shape."""
+        from sglang.srt.layers.attention.qsa import pool_decode_e4m3
+
+        q3 = q.reshape(rows, layer.tp_q_head_num, layer.head_dim)
+        if not (
+            kc.dtype == vc.dtype == torch.float8_e4m3fn
+            and k.dtype in (torch.bfloat16, kc.dtype)
+            and v.dtype == k.dtype
+            and metadata.sequence_lengths.dtype == torch.int32
+            and loc.dtype == torch.int64
+            and pool_decode_e4m3.supports_lookup(q3, kc, indices)
+            and (k.dtype == kc.dtype or qsa_pool_decode.write_new_kv_e4m3_ok(kc, vc))
+        ):
+            if ("ddx-fallback", rows) not in _QSA_MTP_BATCHED_LOGGED:
+                _QSA_MTP_BATCHED_LOGGED.add(("ddx-fallback", rows))
+                logger.warning("QSA4_DDX fallback rows=%d: stock pack + trtllm (kc %s k %s seqlens %s loc %s)", rows,
+                               kc.dtype, k.dtype, metadata.sequence_lengths.dtype, loc.dtype)
+            return None
+        row_requests = metadata.row_req_pool_indices
+        if row_requests is None:
+            row_requests = forward_batch.req_pool_indices
+        merge_gate = None
+        if (
+            output_gate is not None
+            and output_gate.dtype == torch.bfloat16
+            and output_gate.shape[0] == rows
+            and output_gate.stride(-1) == 1
+            and output_gate.numel() == rows * layer.tp_q_head_num * layer.head_dim
+        ):
+            merge_gate = output_gate.view(rows, layer.tp_q_head_num, layer.head_dim)
+        k2, v2 = k.reshape(rows, -1), v.reshape(rows, -1)
+        if k.dtype != kc.dtype:
+            qsa_pool_decode.write_new_kv_e4m3(kc, vc, k2, v2, loc, rows, kc.shape[1], kc.shape[2], True,
+                                              {"launch_pdl": True})
+        else:
+            qsa_pool_decode._qsa_write_new_kv[(rows, kc.shape[1])](
+                kc, vc, k2, v2, loc, k2.stride(0), v2.stride(0), kc.shape[1], kc.shape[2], True,
+                num_warps=1, launch_pdl=True,
+            )
+        _log_qsa_mtp_batched_once("QSA4 DDX cast=%s gate=%s" % (k.dtype != kc.dtype, merge_gate is not None), rows)
+        output = pool_decode_e4m3.sparse_decode_e4m3_lookup(
+            q3, kc, vc, self.req_to_token_pool.req_to_token, row_requests, indices, metadata.sequence_lengths, loc,
+            layer.scaling, gate=merge_gate,
+        )
+        if merge_gate is not None:
+            return output, True
+        return output
 
     def _l57_trts_verify(self, q, k, v, kc, vc, loc, layer, forward_batch, metadata, indices, output_gate,
                          kv_prestored):
@@ -3730,7 +3802,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         if save_kv_cache:
             fused_output = self._try_fused_kv_attention(
                 q, k, v, layer, forward_batch, topk_indices,
-                output_gate=kwargs.get("q38_output_gate") if _QSA4_K14F else None,
+                output_gate=kwargs.get("q38_output_gate") if (_QSA4_K14F or _QSA4_DDX) else None,
                 kv_prestored=bool(kwargs.get("q38_kv_prestored", False)),
             )
             if fused_output is not None:
