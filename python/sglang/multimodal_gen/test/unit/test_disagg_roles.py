@@ -122,7 +122,7 @@ class TestFlux3RoleLoading(CustomTestCase):
                     ),
                     patch.object(
                         module,
-                        "load_file",
+                        "load_safetensors_file",
                         side_effect=lambda *_args, **_kwargs: {
                             "weight": torch.ones(2, 2),
                             "bias": torch.zeros(2),
