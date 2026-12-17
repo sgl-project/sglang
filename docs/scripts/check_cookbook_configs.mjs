@@ -107,14 +107,28 @@ const selectionSpace = (config) => {
     ...(config.matchDims || []),
     ...(config.overlayDims || []),
   ];
-  let space = [{ ...(config.commandBuilder?.defaultSelection || {}) }];
+  let space = [{ ...(config.commandBuilder?.defaultSelection || config.defaultSelection || {}) }];
   for (const d of dims) {
+    if (d.kind === "text") {
+      space = space.map((partial) => ({ ...partial, [d.id]: partial[d.id] ?? d.default ?? "" }));
+      continue;
+    }
     const next = [];
-    const options = d.kind === "number"
-      ? [...new Set([d.default, d.min, d.max])].map((id) => ({ id }))
-      : (d.options || []);
     for (const partial of space) {
-      for (const opt of options) next.push({ ...partial, [d.id]: opt.id });
+      const rawOpts = d.kind === "number"
+        ? [...new Set([d.default, d.min, d.max])].map((id) => ({ id }))
+        : (typeof d.options === "function" ? d.options(partial) : (d.options || []));
+      if (d.kind === "multi") {
+        const req = rawOpts.filter((o) => o.required).map((o) => o.id);
+        const defs = rawOpts.filter((o) => o.default || o.required).map((o) => o.id);
+        const all = rawOpts.map((o) => o.id);
+        const samples = [defs, req, all].filter((a, idx, arr) =>
+          arr.findIndex((b) => b.join(",") === a.join(",")) === idx);
+        for (const s of samples) next.push({ ...partial, [d.id]: s });
+      } else {
+        for (const opt of rawOpts) next.push({ ...partial, [d.id]: opt.id });
+      }
+      if (next.length >= 20000) break;
     }
     space = next.length ? next : space;
     if (space.length > 20000) return space.slice(0, 20000); // cheap blow-up guard
@@ -141,10 +155,11 @@ for (const path of walk(CONFIGS)) {
   if (!config) { fail(where, "no `export const config`"); continue; }
 
   const custom = Array.isArray(config.matchDims);
+  const dynamic = typeof config.resolveCommand === "function";
 
   // A config either declares its own dims or carries the full legacy set —
   // half of each means the engine silently renders a dimension nobody authored.
-  if (!custom) {
+  if (!custom && !dynamic) {
     for (const k of LEGACY_DIMS) {
       if (!Array.isArray(config[k])) fail(where, `legacy config is missing \`${k}\``);
     }
@@ -382,6 +397,13 @@ for (const path of walk(CONFIGS)) {
   for (const dim of [...(config.matchDims || []), ...(config.overlayDims || [])]) {
     if (typeof dim.showWhen === "function") probe(dim.showWhen, `${dim.id}.showWhen`);
     if (typeof dim.verifiedWhen === "function") probe(dim.verifiedWhen, `${dim.id}.verifiedWhen`);
+    if (typeof dim.options === "function") {
+      probe((sel) => {
+        const out = dim.options(sel);
+        if (!Array.isArray(out)) throw new Error(`options returned ${typeof out}, expected an array`);
+      }, `${dim.id}.options`);
+      continue;
+    }
     for (const opt of (dim.options || [])) {
       const tag = `${dim.id}.${opt.id}`;
       if (typeof opt.showWhen === "function") probe(opt.showWhen, `${tag}.showWhen`);
@@ -400,6 +422,20 @@ for (const path of walk(CONFIGS)) {
         }, `${tag}.${key}`);
       }
     }
+  }
+  if (dynamic) {
+    probe((sel) => {
+      const normalized = typeof config.normalizeSelection === "function"
+        ? config.normalizeSelection(sel, null, null, sel)
+        : sel;
+      const out = config.resolveCommand(normalized);
+      if (typeof out !== "string" || !out.trim()) {
+        throw new Error(`resolveCommand returned empty/non-string (${typeof out})`);
+      }
+      if (/\bundefined\b|\bNaN\b/.test(out)) {
+        throw new Error(`resolveCommand produced invalid token in: ${out.slice(0, 120)}`);
+      }
+    }, "resolveCommand");
   }
   if (typeof config.curl === "function") {
     probe((sel) => {
