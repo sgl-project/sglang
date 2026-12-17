@@ -7,6 +7,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -170,6 +171,26 @@ class TestMistralLarge4Weights(CustomTestCase):
                 "layers.1.attention.wq.weight_scale": "model.layers.1.self_attn.q_proj.weight_scale"
             },
         )
+
+
+class TestMistralLarge4IndexerRoPE(CustomTestCase):
+    @patch("sglang.srt.layers.attention.dsa.dsa_indexer._is_hip", True)
+    def test_native_rope_restores_head_shapes(self):
+        positions = torch.arange(3)
+        key = torch.randn(3, 8)
+
+        def rotate(pos, q, k):
+            self.assertIs(pos, positions)
+            self.assertEqual(q.ndim, 3)
+            self.assertEqual(k.shape, (3, 1, 8))
+            return q + 1, k - 1
+
+        indexer = SimpleNamespace(rotary_emb=rotate)
+        # The key-only path supplies a two-dimensional dummy query.
+        for query in (torch.randn(3, 4, 8), torch.zeros_like(key)):
+            q, k = Indexer._apply_rotary_emb(indexer, positions, query, key)
+            torch.testing.assert_close(q, query + 1)
+            torch.testing.assert_close(k, key - 1)
 
 
 class TestMistralLarge4SSMax(CustomTestCase):

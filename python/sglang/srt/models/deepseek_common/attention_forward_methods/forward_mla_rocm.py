@@ -1072,11 +1072,9 @@ class DeepseekMLARocmForwardMixin:
                     not _use_aiter
                     or not _is_gfx95_supported
                     or self.use_dsa
-                    or (
-                        self.current_attention_backend
-                        not in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
-                        and self.current_attention_backend != "aiter"
-                    )
+                    # The AITER path reaches this point only if core cannot fuse RoPE.
+                    or self.current_attention_backend
+                    not in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS
                 )
             )
         )
@@ -1225,12 +1223,13 @@ class DeepseekMLARocmForwardMixin:
             q = torch.cat([q_nope_out, q_pe], dim=-1)
             if llama_4_scaling is not None:
                 q[..., : self.kv_lora_rank] *= llama_4_scaling
-            get_kv_layers().layer(self.attn_mqa.layer_id).store_mla(
-                self.attn_mqa,
-                KVWriteLoc.for_batch(forward_batch),
-                k_nope,
-                k_pe,
-            )
+            if save_kv_cache:
+                get_kv_layers().layer(self.attn_mqa.layer_id).store_mla(
+                    self.attn_mqa,
+                    KVWriteLoc.for_batch(forward_batch),
+                    k_nope,
+                    k_pe,
+                )
             if forward_batch.forward_mode.is_target_verify():
                 k_window = torch.cat([k_nope, k_pe], dim=-1)
                 v_window = k_nope
@@ -1451,16 +1450,23 @@ class DeepseekMLARocmForwardMixin:
         # The asm owned attention returns a natural-log LSE.
         return is_mla_dcp_lse_base_on_e(self.current_attention_backend) or asm_q8
 
+    def _can_fuse_aiter_rope_cache(self: DeepseekV2AttentionMLA) -> bool:
+        # The fused kernel always writes KV. A consumer shares its provider's
+        # cache and must leave those rows intact. LeRoPE uses a combined table.
+        return (
+            _use_aiter_gfx95
+            and self.save_kv_cache
+            and hasattr(self.rotary_emb, "cos_cache")
+            and hasattr(self.rotary_emb, "sin_cache")
+        )
+
     def _skip_rope_for_dsa_tilelang_fused(self: DeepseekV2AttentionMLA) -> bool:
         """
         Check if we should skip rope and use fused rope+cache path for TileLang/Triton DSA on gfx95.
         """
         # The fused write targets the unsharded loc and its core path takes no LSE.
         return (
-            _use_aiter_gfx95
-            # The fused kernel reads aiter's cos_cache/sin_cache tables; a model
-            # that builds sglang's own rope (LeRoPE) has none.
-            and (self.rotary_emb is None or hasattr(self.rotary_emb, "cos_cache"))
+            self._can_fuse_aiter_rope_cache()
             and self.dcp_size == 1
             and self.current_attention_backend == "dsa"
             and (
@@ -1476,6 +1482,7 @@ class DeepseekMLARocmForwardMixin:
         # The platform term goes first: other platforms never look up the KV pool.
         return (
             _use_gfx1250_fused_mla_rope
+            and self.save_kv_cache
             and forward_batch.forward_mode.is_decode()
             and self.current_attention_backend in _GFX1250_FUSED_ROPE_BACKENDS
             and not self.use_dsa
@@ -1489,21 +1496,8 @@ class DeepseekMLARocmForwardMixin:
         )
 
     def _skip_rope_for_aiter_fused_mla(self: DeepseekV2AttentionMLA) -> bool:
-        """
-        Skip rope in prepare and let the fused kernel in forward_absorb_rocm_core handle it,
-        when running aiter-backend MLA on gfx95 (i.e., the `else` branch in
-        forward_absorb_rocm_core that calls fused_qk_rope_cat_and_cache_mla).
-
-        A layer without a rotary_emb has nothing to fuse: that branch reads
-        rotary_emb.cos_cache, so skipping the standalone rope there ends in
-        AttributeError on None. Kimi-K3 has such layers.
-        """
-        # NoPE models (rotary_emb=None, e.g. Kimi-K3) have no rope for the
-        # fused kernel to apply; keep both prepare and core on the plain path.
+        """Defer RoPE to the AITER MLA kernel only when it can write KV."""
         return (
-            _use_aiter_gfx95
-            and self.current_attention_backend == "aiter"
-            and self.rotary_emb is not None
-            # See _skip_rope_for_dsa_tilelang_fused: no aiter tables, no fusion.
-            and hasattr(self.rotary_emb, "cos_cache")
+            self.current_attention_backend == "aiter"
+            and self._can_fuse_aiter_rope_cache()
         )
