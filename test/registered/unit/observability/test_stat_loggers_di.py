@@ -28,10 +28,12 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     SchedulerMetricsReporter,
 )
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.request_list import ListKind
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.observability.metrics_collector import (
+    QueueCount,
     SchedulerMetricsCollector,
     SchedulerStats,
     StorageMetricsCollector,
@@ -540,6 +542,91 @@ class TestHiCacheHostMambaStats(CustomTestCase):
         self.assertEqual(reporter.stats.hicache_host_mamba_used_states, 0)
         self.assertEqual(reporter.stats.hicache_host_mamba_total_states, 138)
         collector.log_stats.assert_called_once_with(reporter.stats)
+
+
+class TestNumUnfinishedReqs(CustomTestCase):
+    """ScheduleBatch.num_unfinished_reqs excludes finished rows.
+
+    Finished rows linger in decode batches re-run for dp-attention MLP
+    sync; counting them inflates num_running_reqs / gen_throughput by up to
+    num_ranks / real_concurrency at low concurrency.
+    """
+
+    @staticmethod
+    def _batch(finished_flags):
+        batch = ScheduleBatch.__new__(ScheduleBatch)
+        batch.reqs = [
+            SimpleNamespace(finished=lambda f=f: f) for f in finished_flags
+        ]
+        return batch
+
+    def test_all_live(self):
+        self.assertEqual(self._batch([False, False, False]).num_unfinished_reqs(), 3)
+
+    def test_finished_rows_excluded(self):
+        self.assertEqual(self._batch([False, True, True]).num_unfinished_reqs(), 1)
+
+    def test_all_finished(self):
+        self.assertEqual(self._batch([True, True]).num_unfinished_reqs(), 0)
+
+
+class TestZeroDecodeGaugesIfIdle(CustomTestCase):
+    """zero_decode_gauges_if_idle zeroes frozen decode gauges on busy->idle.
+
+    Decode gauges refresh only on decode-stat ticks; idle ranks between
+    dp-attention rotation assignments otherwise freeze at their last rate,
+    inflating per-rank sums (measured ~415 vs true ~199 tok/s at BS=4).
+    """
+
+    @staticmethod
+    def _reporter(reqs, gen_throughput=52.0, running_total=1, metrics_enabled=True):
+        reporter = SchedulerMetricsReporter.__new__(SchedulerMetricsReporter)
+        reporter.scheduler = SimpleNamespace(
+            running_batch=SimpleNamespace(reqs=reqs),
+            enable_priority_scheduling=False,
+        )
+        reporter.current_scheduler_metrics_enabled = metrics_enabled
+        reporter.stats = SchedulerStats()
+        reporter.stats.gen_throughput = gen_throughput
+        reporter.stats.num_running_reqs = QueueCount.from_reqs(
+            [object()] * running_total, False
+        )
+        reporter.metrics_collector = MagicMock()
+        return reporter
+
+    def test_idle_rank_zeroes_both_gauges_once(self):
+        reporter = self._reporter(reqs=[])
+
+        reporter.zero_decode_gauges_if_idle()
+
+        self.assertEqual(reporter.stats.gen_throughput, 0)
+        self.assertEqual(reporter.stats.num_running_reqs.total, 0)
+        reporter.metrics_collector.log_stats.assert_called_once_with(reporter.stats)
+
+    def test_second_call_is_a_noop(self):
+        reporter = self._reporter(reqs=[])
+        reporter.zero_decode_gauges_if_idle()
+        reporter.metrics_collector.log_stats.reset_mock()
+
+        reporter.zero_decode_gauges_if_idle()
+
+        reporter.metrics_collector.log_stats.assert_not_called()
+
+    def test_busy_rank_is_untouched(self):
+        reporter = self._reporter(reqs=[object()])
+
+        reporter.zero_decode_gauges_if_idle()
+
+        self.assertEqual(reporter.stats.gen_throughput, 52.0)
+        reporter.metrics_collector.log_stats.assert_not_called()
+
+    def test_metrics_disabled_is_untouched(self):
+        reporter = self._reporter(reqs=[], metrics_enabled=False)
+
+        reporter.zero_decode_gauges_if_idle()
+
+        self.assertEqual(reporter.stats.gen_throughput, 52.0)
+        reporter.metrics_collector.log_stats.assert_not_called()
 
 
 if __name__ == "__main__":

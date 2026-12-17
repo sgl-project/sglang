@@ -787,6 +787,17 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     def is_empty(self):
         return len(self.reqs) == 0
 
+    def num_unfinished_reqs(self):
+        """Rows that still represent live work.
+
+        Finished requests can linger in a decode batch that is re-run so a
+        dp-attention rank stays in step with its peers (MLP sync). Such
+        finished rows must not be counted in the num_running_reqs /
+        gen_throughput metrics, otherwise summed per-rank metrics inflate by
+        up to num_ranks / real_concurrency.
+        """
+        return sum(1 for req in self.reqs if not req.finished())
+
     def num_prefill_rows(self) -> int:
         """The leading rows of the batch that prefill; the rest decode. 0 unless the
         batch extends."""

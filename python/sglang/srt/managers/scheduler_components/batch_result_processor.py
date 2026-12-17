@@ -1326,6 +1326,11 @@ class SchedulerBatchResultProcessor:
             batch.reqs, batch.return_logprob, is_idle_batch=True
         )
 
+        # The rank is idle (MLP-sync idle batch): its decode gauges would
+        # otherwise keep the last decode tick's rate/count frozen, inflating
+        # per-rank sums between rotation assignments.
+        self.metrics_reporter.zero_decode_gauges_if_idle()
+
     def process_batch_result_decode(
         self,
         batch: ScheduleBatch,
@@ -1364,7 +1369,12 @@ class SchedulerBatchResultProcessor:
             self._check_emitted_output(result, output_ids, still_in_batch_rows)
 
         batch_size = batch.batch_size()
-        num_generated_tokens = result.get_num_generated_tokens(batch_size)
+        # Finished rows linger in decode batches re-run for dp-attention MLP
+        # sync; counting them would inflate gen_throughput (up to
+        # num_ranks / real_concurrency at low concurrency).
+        num_generated_tokens = result.get_num_generated_tokens(
+            batch.num_unfinished_reqs()
+        )
         if not batch.spec_algorithm.is_none():
             self.metrics_reporter.update_spec_metrics(
                 batch_size,

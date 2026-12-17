@@ -4350,6 +4350,9 @@ class SchedulerDisaggregationDecodeMixin:
                 if prealloc_now:
                     self._preallocate_new_requests()
                 self._sched_idled = True
+                # No decode batch this iteration: zero the frozen decode
+                # gauges now instead of holding the last tick's rate.
+                self.metrics_reporter.zero_decode_gauges_if_idle()
 
             # Process the last batch
             if self.last_batch:

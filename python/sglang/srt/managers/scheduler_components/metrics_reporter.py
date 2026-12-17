@@ -263,6 +263,31 @@ class SchedulerMetricsReporter:
         # cache_hit_rate stats keep their per-report semantics.
         self.recent_cache_hit_rate = 0.0
 
+    def zero_decode_gauges_if_idle(self) -> None:
+        """Zero decode throughput/running gauges when no request is decoding.
+
+        Decode gauges refresh only on decode-stat ticks. When a dp-attention
+        rank goes idle between assignments (MLP-sync rotation gaps), no new
+        tick arrives, so gen_throughput and num_running_reqs freeze at their
+        last values and per-rank sums inflate well past the real concurrency
+        (measured: summed gauge ~415 vs true ~199 tok/s at BS=4 on 8 ranks).
+        The fully-idle zeroing in _maybe_log_idle_metrics does not cover all
+        idle moments of the disagg-decode overlap loop. On a busy->idle
+        transition, publish zeroed gauges immediately instead of freezing.
+        """
+        if not self.current_scheduler_metrics_enabled:
+            return
+        if self.scheduler.running_batch.reqs:
+            return
+        if self.stats.gen_throughput == 0 and self.stats.num_running_reqs.total == 0:
+            return
+        self.stats.gen_throughput = 0
+        self.stats.num_running_reqs = QueueCount.from_reqs(
+            self.scheduler.running_batch.reqs,
+            self.scheduler.enable_priority_scheduling,
+        )
+        self.metrics_collector.log_stats(self.stats)
+
     def _current_gen_throughput(self, now: float) -> float:
         """last_gen_throughput, decayed to 0 once decode-stats stop arriving.
 
@@ -946,7 +971,9 @@ class SchedulerMetricsReporter:
         self.last_gen_throughput = self.num_generated_tokens / gap_latency
 
         self.num_generated_tokens = 0
-        num_running_reqs = len(batch.reqs)
+        # Finished rows linger in decode batches re-run for dp-attention MLP
+        # sync; count only rows that still represent live work.
+        num_running_reqs = batch.num_unfinished_reqs()
 
         pool_stats = self.scheduler.pool_stats_observer.get_pool_stats()
         token_usage_msg = ", ".join(pool_stats.get_decode_usage_msg_parts()) + ", "
