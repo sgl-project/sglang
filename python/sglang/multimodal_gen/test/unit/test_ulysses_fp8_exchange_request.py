@@ -35,6 +35,7 @@ def _cuda_shard(ptr=0x1000, *, strides=(8192, 512, 128, 1)):
     )
 
 
+# Fresh objects at fixed pointers mirror Wan rebuilding views after yielding.
 def _qkv_shards():
     return _cuda_shard(0x1000), _cuda_shard(0x2000), _cuda_shard(0x3000)
 

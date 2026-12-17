@@ -143,6 +143,8 @@ _Fp8ShardKey = tuple[int, torch.Size, tuple[int, ...], torch.dtype]
 _Fp8ExchangeKey = tuple[_Fp8ShardKey, _Fp8ShardKey, _Fp8ShardKey, torch.device, int]
 
 
+# Key on address and layout, not Tensor objects;
+# forward_qk_filled() callers rebuild views, and same-ptr views can differ.
 def _fp8_exchange_key(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, world: int
 ) -> _Fp8ExchangeKey:
@@ -910,7 +912,7 @@ class USPAttention(nn.Module):
     """
 
     _usp_a2a_stream = None
-    # One-shot (key, supported) from forward_qk_filled() so dense forward skips re-probing.
+    # One-shot (key, supported) from forward_qk_filled() so forward() skips re-probing.
     _fp8_exchange_decision: tuple[_Fp8ExchangeKey, bool] | None = None
 
     def __init__(
@@ -1070,6 +1072,7 @@ class USPAttention(nn.Module):
         communication is bypassed — use this for cross-attention where KV
         content is replicated across ranks (distinct from replicated_k/v args).
         """
+        # Pop at entry so early returns cannot leak a stale handoff to later calls.
         fp8_decision = self._fp8_exchange_decision
         if fp8_decision is not None:
             self._fp8_exchange_decision = None
@@ -1906,6 +1909,7 @@ class USPAttention(nn.Module):
         copy runs. Returns None, having written nothing, when the call would not
         take the pipelined dense path; the caller then runs ``forward`` itself.
         """
+        # Drop any unconsumed handoff if a prior yield never reached forward().
         if self._fp8_exchange_decision is not None:
             self._fp8_exchange_decision = None
         if (
@@ -1921,6 +1925,8 @@ class USPAttention(nn.Module):
             self.sp_attention_mode == "ulysses"
             and ulysses_fp8_exchange.request_wants_fp8_exchange()
         ):
+            # Skip FP8 probing when the 16-bit pipeline cannot run;
+            # forward() checks backend offers and FP8 once.
             if not _can_pipeline_ulysses(
                 self, q, envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
             ):
@@ -1951,6 +1957,7 @@ class USPAttention(nn.Module):
             ),
             fill_all=fill_all,
         )
+        # Record False only on fallthrough; a successful pipeline skips forward().
         if out is None and fp8_world is not None:
             self._fp8_exchange_decision = (
                 _fp8_exchange_key(q, k, v, fp8_world),

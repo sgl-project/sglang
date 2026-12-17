@@ -27,7 +27,7 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 
-# Set by the denoising stage on high-precision steps of a step_precision request.
+# Set by the denoising stage on high-precision steps; one request runs at a time.
 _HIGH_PRECISION_COMM = False
 
 
@@ -79,8 +79,8 @@ class Fp8ExchangeFormat(UlyssesQKVFormat):
             and not torch.cuda.is_current_stream_capturing()
         ):
             return False
-        # Triton tl.float8e4nv casts require SM89+; shard checks above agree
-        # across ranks, while device capability may not, so vote once.
+        # Triton tl.float8e4nv requires SM89+; shard checks above agree across ranks,
+        # while device capability may not, so vote once.
         if not ulysses_group_agrees(
             "ulysses_fp8_exchange",
             torch.cuda.get_device_capability(q.device) >= (8, 9),
