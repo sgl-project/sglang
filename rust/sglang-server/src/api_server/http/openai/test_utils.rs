@@ -32,6 +32,16 @@ pub(in crate::api_server::http) fn checkpoint_formatter(
     config: &serde_json::Value,
     template: &str,
 ) -> super::ChatFormatter {
+    checkpoint_formatter_with_reasoning(config, template, None)
+}
+
+/// The formatter a checkpoint with `config`, Jinja `template`, and optional
+/// `reasoning_parser` selects.
+pub(in crate::api_server::http) fn checkpoint_formatter_with_reasoning(
+    config: &serde_json::Value,
+    template: &str,
+    reasoning_parser: Option<&str>,
+) -> super::ChatFormatter {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("jinja-{}-{id}", std::process::id()));
@@ -39,13 +49,41 @@ pub(in crate::api_server::http) fn checkpoint_formatter(
     std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
     std::fs::write(dir.join("chat_template.jinja"), template).unwrap();
     std::fs::write(dir.join("tokenizer_config.json"), "{}").unwrap();
-    let (formatter, error) =
-        sglang_processor::select_chat_formatter(&sglang_processor::ChatFormatterOptions {
-            tokenizer_path: dir.to_string_lossy().into_owned(),
-            ..Default::default()
-        });
+    let options = sglang_processor::ChatFormatterOptions {
+        tokenizer_path: dir.to_string_lossy().into_owned(),
+        reasoning_parser: reasoning_parser.map(str::to_owned),
+        ..Default::default()
+    };
+    let (formatter, error) = sglang_processor::select_chat_formatter(&options);
     std::fs::remove_dir_all(&dir).unwrap();
     formatter.unwrap_or_else(|| panic!("{error:?}"))
+}
+
+/// Core handle paired with its intake receiver for inspecting submitted requests.
+pub(crate) fn intake_core_handle(
+    server_args: &ServerArgs,
+) -> (CoreHandle, flume::Receiver<TmEvent>) {
+    let (tx, rx) = flume::unbounded();
+    let core = CoreHandle::new(
+        tx,
+        flume::unbounded().0,
+        crate::api_server::handlers::CoreConfig {
+            response_capacity: 4,
+            response_activity: Default::default(),
+            thread_panics: Default::default(),
+            startup_ready: true,
+            is_disaggregation: false,
+            mm_limits: Default::default(),
+            multimodal: false,
+            peer_endpoints: Vec::new(),
+            metadata: crate::api_server::handlers::CoreMetadata::from(server_args),
+            metrics: None,
+            request_log: None,
+            generate_validator: None,
+            abort_hook: None,
+        },
+    );
+    (core, rx)
 }
 
 pub(crate) fn core_handle() -> CoreHandle {
@@ -253,7 +291,13 @@ pub(super) fn answering_app_state_built(
         let mut open = Vec::new();
         while let Ok(TmEvent::Intake { request, admission }) = intake_rx.recv_async().await {
             assert!(admission.try_accept());
-            request.sink.try_send(answer(&request)).unwrap();
+            let item = match &request.kind {
+                crate::message::request::RequestKind::Tokenize(_) => {
+                    ResponseItem::TokenIds(vec![1, 2])
+                }
+                _ => answer(&request),
+            };
+            request.sink.try_send(item).unwrap();
             open.push(request);
         }
     });
@@ -286,7 +330,10 @@ pub(super) fn answering_app_state_built(
     Arc::new(super::AppState {
         core,
         generation_policy: crate::message::request::GenerationPolicy::from(server_args.as_ref()),
-        openai_chat: tokenizer.map(|t| super::OpenAiChat::new(&server_args, &formatter, t)),
+        openai_chat: formatter
+            .supports_openai_lowering()
+            .then(|| tokenizer.map(|t| super::OpenAiChat::new(&server_args, &formatter, t)))
+            .flatten(),
         server_args,
         chat_formatter: Some(formatter),
         generate_hook: None,
@@ -326,7 +373,11 @@ pub(in crate::api_server::http) fn gemma4_marker_state(
         },
         ..Default::default()
     });
-    answering_app_state_with_request(args, chatml_formatter(), Some(tokenizer), move |request| {
+    let formatter = checkpoint_formatter(
+        &json!({"model_type": model_type}),
+        "{% for m in messages %}{{ m.content }}{% endfor %}",
+    );
+    answering_app_state_with_request(args, formatter, Some(tokenizer), move |request| {
         let RequestKind::Generate(generate) = &request.kind else {
             panic!("expected generation");
         };
@@ -1043,6 +1094,17 @@ async fn openai_request_lines_carry_whitelisted_headers() {
             "/v1/chat/completions",
             json!({"model": "model", "messages": messages, "max_completion_tokens": 0}),
         ),
+        // A tool parameter named `file` does not make the request multimodal.
+        (
+            "/v1/chat/completions",
+            json!({"model": "model", "messages": [
+                {"role": "system", "content": "", "tools": [{"type": "function", "function": {
+                    "name": "f",
+                    "parameters": {"type": "object", "properties": {"file": {"type": "string"}}},
+                }}]},
+                {"role": "user", "content": "hi"},
+            ], "tool_choice": "none"}),
+        ),
     ] {
         let req = Request::builder()
             .method("POST")
@@ -1113,6 +1175,16 @@ async fn openai_request_lines_carry_whitelisted_headers() {
         ),
         (
             "/v1/chat/completions",
+            json!({"model": "model", "messages": messages, "ignore_eos": null}),
+            false,
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": "model", "messages": messages, "ignore_eos": "not-a-bool"}),
+            false,
+        ),
+        (
+            "/v1/chat/completions",
             json!({"model": "model", "messages": messages, "tool_choice": "required"}),
             false,
         ),
@@ -1129,19 +1201,6 @@ async fn openai_request_lines_carry_whitelisted_headers() {
                 {"type": "input_audio", "input_audio": {"data": "QUJD", "format": "wav"}},
             ]}]}),
             false,
-        ),
-        // Media only as Python finds it, in message content parts: not a tool
-        // parameter named `file`, which this server refuses after logging.
-        (
-            "/v1/chat/completions",
-            json!({"model": "model", "messages": [
-                {"role": "system", "content": "", "tools": [{"type": "function", "function": {
-                    "name": "f",
-                    "parameters": {"type": "object", "properties": {"file": {"type": "string"}}},
-                }}]},
-                {"role": "user", "content": "hi"},
-            ], "tool_choice": "none"}),
-            true,
         ),
     ] {
         let response = post_json(app.clone(), path, body.clone()).await;

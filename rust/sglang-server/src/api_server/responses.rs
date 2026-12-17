@@ -11,6 +11,7 @@ use std::pin::Pin;
 
 use axum::http::StatusCode;
 use futures::{Stream, StreamExt};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sglang_api_types::api::v1 as api;
 use sglang_processor::dynamo_protocols::types::{
@@ -23,8 +24,8 @@ use tonic::{Code, Status};
 use super::core::{CoreError, ReceivedAs};
 use super::handlers::{CoreCall, CoreHandle};
 use super::http::openai::chat::{
-    OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt, served_chat_model,
-    starts_in_reasoning, unary_chat_response,
+    OutputParsing, SamplingDefaults, chat_sampling, prepare_chat_prompt,
+    resolve_chat_reasoning_state, unary_chat_response,
 };
 use super::http::openai::pd_routing::PDRoutingFields;
 use super::http::openai::{ChatFormatter, unix_seconds_u32};
@@ -807,7 +808,6 @@ pub(crate) struct Plan {
     reasoning_summary: bool,
     encrypted_reasoning: bool,
     json_schema: Option<String>,
-    kwargs: Map<String, Value>,
 }
 
 /// One submitted chat generation and what its reply shaping needs.
@@ -1062,7 +1062,7 @@ impl Responses<'_> {
             kwargs.entry("enable_thinking").or_insert(json!(false));
         }
         if !kwargs.is_empty() {
-            chat_body["chat_template_kwargs"] = Value::Object(kwargs.clone());
+            chat_body["chat_template_kwargs"] = Value::Object(kwargs);
         }
         let echo = Echo {
             id,
@@ -1100,7 +1100,6 @@ impl Responses<'_> {
             reasoning_summary,
             encrypted_reasoning,
             json_schema,
-            kwargs,
         })
     }
 
@@ -1124,16 +1123,11 @@ impl Responses<'_> {
                 typed.insert(key.into(), value.clone());
             }
         }
-        let mut chat_request: CreateChatCompletionRequest =
-            serde_json::from_value(Value::Object(typed.clone()))
-                .map_err(|error| ResponsesFailure::invalid(format!("{error} None")))?;
-        let mut body = Value::Object(typed);
-        if !plan.kwargs.is_empty() {
-            body["chat_template_kwargs"] = Value::Object(plan.kwargs.clone());
-        }
+        let mut chat_request = CreateChatCompletionRequest::deserialize(Value::Object(typed))
+            .map_err(|error| ResponsesFailure::invalid(format!("{error} None")))?;
         let rendered: RenderedChat = prepare_chat_prompt(
             formatter,
-            body,
+            &plan.chat_body,
             &mut chat_request,
             &self.server_args.default_chat_template_kwargs,
         )
@@ -1178,13 +1172,13 @@ impl Responses<'_> {
         if let Some(schema) = plan.json_schema.clone() {
             sampling.json_schema = Some(schema);
         }
-        if served_chat_model(Some(formatter), self.server_args)
-            .keeps_special_tokens(reasoning_parser.as_deref())
-        {
-            sampling.skip_special_tokens = false;
-        }
-        let starts_in_reasoning =
-            starts_in_reasoning(reasoning_parser.as_deref(), rendered.prompt.as_str());
+        let force_reasoning = resolve_chat_reasoning_state(
+            Some(formatter),
+            self.server_args,
+            &plan.chat_body,
+            rendered.prompt.as_str(),
+            &mut sampling,
+        );
         let routing = PDRoutingFields {
             bootstrap_host: request.bootstrap_host.clone(),
             bootstrap_port: request.bootstrap_port.clone(),
@@ -1216,7 +1210,7 @@ impl Responses<'_> {
             routed_dp_rank: routing.routed_dp_rank,
             disagg_prefill_dp_rank: routing.disagg_prefill_dp_rank,
             // The grammar starts after the open reasoning, as on the chat route.
-            require_reasoning: starts_in_reasoning,
+            require_reasoning: force_reasoning == Some(true),
             ..Default::default()
         };
         let call = self
@@ -1230,7 +1224,7 @@ impl Responses<'_> {
             parsing: OutputParsing::Text {
                 reasoning_parser,
                 reasoning_options: ReasoningOptions {
-                    force_reasoning: starts_in_reasoning.then_some(true),
+                    force_reasoning,
                     ..Default::default()
                 },
                 tool_parser: parser,
@@ -2116,5 +2110,149 @@ mod tests {
         assert!(encoded.starts_with(ENCRYPTED_REASONING_PREFIX));
         assert_eq!(decode_reasoning_state(&encoded).as_deref(), Some("why not"));
         assert_eq!(decode_reasoning_state("nope"), None);
+    }
+
+    async fn submit_and_capture(
+        responses: &Responses<'_>,
+        rx: &flume::Receiver<crate::tokenizer_manager::wiring::TmEvent>,
+        payload: serde_json::Value,
+    ) -> (Option<bool>, Box<GenerateRequest>) {
+        use crate::message::request::RequestKind;
+        use crate::tokenizer_manager::wiring::TmEvent;
+
+        let req: api::OpenAiResponsesRequest = serde_json::from_value(payload).unwrap();
+        let submitted = responses.submit(&req, false).await.unwrap();
+        let OutputParsing::Text {
+            reasoning_options, ..
+        } = submitted.parsing
+        else {
+            panic!("expected text output parsing");
+        };
+        let TmEvent::Intake { request, .. } = rx.try_recv().unwrap() else {
+            panic!("expected generation intake");
+        };
+        let RequestKind::Generate(generate) = request.kind else {
+            panic!("expected generate request");
+        };
+        (reasoning_options.force_reasoning, generate)
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_submit_respects_reasoning_effort_and_keeps_special_tokens() {
+        let server_args = ServerArgs {
+            reasoning_parser: Some("kimi_k3".into()),
+            served_model_name: "m".into(),
+            ..Default::default()
+        };
+        let (core, rx) =
+            crate::api_server::http::openai::test_utils::intake_core_handle(&server_args);
+        let formatter = ChatFormatter::KimiK3;
+        let responses = Responses {
+            core: &core,
+            chat_formatter: Some(&formatter),
+            server_args: &server_args,
+        };
+        for (reasoning, expected_force, expected_require) in [
+            (Some(json!({"effort": "none"})), Some(false), false),
+            (None, Some(true), true),
+        ] {
+            let mut payload = json!({
+                "model": "m",
+                "store": false,
+                "input": [{"role": "user", "content": "hi"}],
+            });
+            if let Some(reasoning) = reasoning {
+                payload["reasoning"] = reasoning;
+            }
+            let (force_reasoning, generate) = submit_and_capture(&responses, &rx, payload).await;
+            assert_eq!(force_reasoning, expected_force);
+            assert_eq!(generate.require_reasoning, expected_require);
+            assert!(
+                !generate.sampling_params.skip_special_tokens,
+                "Kimi K3 must preserve special tokens on /v1/responses"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn minimax_m3_submit_starts_in_reasoning_when_prompt_opens_think() {
+        let server_args = ServerArgs {
+            reasoning_parser: Some("minimax-m3".into()),
+            served_model_name: "m".into(),
+            ..Default::default()
+        };
+        let (core, rx) =
+            crate::api_server::http::openai::test_utils::intake_core_handle(&server_args);
+        let template = "{% for m in messages %}{{ m.content }}{% endfor %}{% if enable_thinking is not defined or enable_thinking %}<mm:think>{% endif %}";
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&serde_json::json!({"chat_template": template}))
+                .unwrap();
+        let responses = Responses {
+            core: &core,
+            chat_formatter: Some(&formatter),
+            server_args: &server_args,
+        };
+        for (kwargs, expected_force, expected_require) in [
+            (None, Some(true), true),
+            (Some(json!({"enable_thinking": false})), None, false),
+        ] {
+            let mut payload = json!({
+                "model": "m",
+                "store": false,
+                "input": [{"role": "user", "content": "hi"}],
+            });
+            if let Some(kwargs) = kwargs {
+                payload["chat_template_kwargs"] = kwargs;
+            }
+            let (force_reasoning, generate) = submit_and_capture(&responses, &rx, payload).await;
+            assert_eq!(force_reasoning, expected_force);
+            assert_eq!(generate.require_reasoning, expected_require);
+        }
+    }
+
+    #[tokio::test]
+    async fn qwen4_submit_starts_in_reasoning_when_prompt_opens_think_and_keeps_special_tokens() {
+        let server_args = ServerArgs {
+            reasoning_parser: Some("qwen4".into()),
+            served_model_name: "m".into(),
+            ..Default::default()
+        };
+        let (core, rx) =
+            crate::api_server::http::openai::test_utils::intake_core_handle(&server_args);
+        let template = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}\
+            <|im_start|>assistant\n{% if enable_thinking is not defined or enable_thinking %}<think>\n\
+            {% else %}<think>\n\n</think>\n{% endif %}";
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&serde_json::json!({"chat_template": template}))
+                .unwrap();
+        let responses = Responses {
+            core: &core,
+            chat_formatter: Some(&formatter),
+            server_args: &server_args,
+        };
+        for (reasoning, kwargs, expected_force, expected_require) in [
+            (None, None, Some(true), true),
+            (Some(json!({"effort": "none"})), None, None, false),
+            (None, Some(json!({"enable_thinking": false})), None, false),
+        ] {
+            let mut payload = json!({
+                "model": "m",
+                "store": false,
+                "input": [{"role": "user", "content": "hi"}],
+            });
+            if let Some(reasoning) = reasoning {
+                payload["reasoning"] = reasoning;
+            }
+            if let Some(kwargs) = kwargs {
+                payload["chat_template_kwargs"] = kwargs;
+            }
+            let (force_reasoning, generate) = submit_and_capture(&responses, &rx, payload).await;
+            assert_eq!(force_reasoning, expected_force);
+            assert_eq!(generate.require_reasoning, expected_require);
+            assert!(
+                !generate.sampling_params.skip_special_tokens,
+                "Qwen4 must preserve special tokens on /v1/responses"
+            );
+        }
     }
 }
