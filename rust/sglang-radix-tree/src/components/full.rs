@@ -72,6 +72,7 @@ impl<K: ChildKeyType> TreeComponent<K> for FullComponent {
                     result.best_match_node_id, node.id, result.last_device_node_id
                 )
             });
+            result.tree_match_len += node.key.atom_len();
             kv_host_hit += node.host_value_len(FULL);
             node_idx = parent;
         }

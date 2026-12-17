@@ -4287,10 +4287,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if params.req is None or result.swa_branching_seqlen is not None:
             return result
         branch = self._storage_swa_gap_end_by_reqid.get(params.req.cache_request_handle)
-        if (
-            branch is None
-            or branch <= result.device_prefix_len + result.host_hit_length
-        ):
+        if branch is None or branch <= result.matched_prefix_len:
             return result
         return result._replace(swa_branching_seqlen=branch)
 

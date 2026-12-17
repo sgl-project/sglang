@@ -406,6 +406,16 @@ class MatchResult(NamedTuple):
     # the cache hands the match out (`with_window_hits_by_sub_pool`).
     window_host_hit_lengths: Mapping[ComponentType | str, int] = MappingProxyType({})
 
+    # Depth of the deepest node accepted by all tree components. FULL pages
+    # between the device and joint matches need not have a host copy.
+    tree_match_len: int = 0
+
+    @property
+    def matched_prefix_len(self) -> int:
+        # External hits can extend beyond the tree; legacy caches report only
+        # the device and host spans.
+        return max(self.tree_match_len, self.device_prefix_len + self.host_hit_length)
+
     def with_window_hits_by_sub_pool(
         self, sub_pool_of_slot: Callable[[ComponentType], str]
     ) -> MatchResult:
@@ -438,6 +448,7 @@ def zero_match_result(
         swa_branching_seqlen=None,
         mamba_host_hit_length=0,
         full_kv_hit_length=0,
+        tree_match_len=0,
         last_visited_node_id=None,
         full_device_match_len=None,
     )

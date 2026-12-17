@@ -38,6 +38,7 @@ _CORE_MATCH_FIELDS = (
     "mamba_host_hit_length",
     "mamba_branching_seqlen",
     "full_kv_hit_length",
+    "tree_match_len",
 )
 
 

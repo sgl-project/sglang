@@ -137,16 +137,19 @@ class FullComponent(TreeComponent):
         # last_device_node, summing host_value lengths of evicted nodes.
         ct = self.component_type
         kv_host_hit = 0
+        matched_len = result.device_prefix_len
         node = result.best_match_node
         root_node = self.tree_core.root_node
         while node is not result.last_device_node and node is not root_node:
+            matched_len += len(node.key)
             full_host = node.component_data[ct].host_value
             if full_host is not None:
                 kv_host_hit += len(full_host)
             node = node.parent
-        if kv_host_hit > 0:
+        if matched_len != result.device_prefix_len:
             return result._replace(
-                host_hit_length=max(result.host_hit_length, kv_host_hit)
+                tree_match_len=matched_len,
+                host_hit_length=max(result.host_hit_length, kv_host_hit),
             )
         return result
 
