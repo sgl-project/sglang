@@ -153,6 +153,7 @@ class RowBucketGraphRunner:
         body: Body,
         context: Callable[[ForwardBatch], ContextManager],
         batch_scope: BatchScope = _no_scope,
+        capture_scope: Callable[[], ContextManager] = nullcontext,
         bucket_from: Optional[int] = None,
         out_rows: Optional[int] = None,
         global_num_rows: Optional[int] = None,
@@ -161,7 +162,8 @@ class RowBucketGraphRunner:
         """Run ``body`` on the ``live`` rows from their bucket's graph, capturing
         it on first use. ``key`` names what besides row count and input shapes
         changes the recording; ``context`` and ``batch_scope`` wrap capture and
-        replay with the breaks' and the body's batch; ``bucket_from`` picks the
+        replay with the breaks' and the body's batch. ``capture_scope`` wraps
+        only bucket creation and its eager warmups. ``bucket_from`` picks the
         bucket from another row count. Returns views valid until the next replay,
         cut to ``out_rows`` rows; every bucket of a key shares them.
         ``global_num_rows`` opts into a separate GLOBAL device count and localizes
@@ -209,18 +211,19 @@ class RowBucketGraphRunner:
                 # prompt past a bucket boundary pays it inline. Measured on 4xB200, the first
                 # prompt over 8192 tokens waited 134 s for its first token against 403 ms
                 # here, reproducible across two services (sgl-project/sglang#51636).
-                for r in range(self.max_rows, rows - 1, -self.row_step):
-                    if (r, graph_key) not in self._graphs:
-                        self._graphs[(r, graph_key)] = self._capture(
-                            r,
-                            num_rows,
-                            static,
-                            forward_batch,
-                            body,
-                            batch_scope,
-                            global_num_rows=global_num_rows,
-                            output_key=graph_key,
-                        )
+                with capture_scope():
+                    for r in range(self.max_rows, rows - 1, -self.row_step):
+                        if (r, graph_key) not in self._graphs:
+                            self._graphs[(r, graph_key)] = self._capture(
+                                r,
+                                num_rows,
+                                static,
+                                forward_batch,
+                                body,
+                                batch_scope,
+                                global_num_rows=global_num_rows,
+                                output_key=graph_key,
+                            )
             graph = self._graphs[(rows, graph_key)]
             if graph.packed_token_counts is not None:
                 local_rows = compute_local_num_token_non_padded_cpu(

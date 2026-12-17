@@ -203,6 +203,9 @@ class ExpertDistributionRecorder(ABC):
     def recording_for_batch(self, forward_batch: ForwardBatch) -> bool:
         return self.recording
 
+    def decoder_tail_counts(self) -> Optional[torch.Tensor]:
+        return None
+
     @property
     def recording(self):
         return False
@@ -303,6 +306,34 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         return self.recording and not (
             self._decode_only and forward_batch.is_extend_in_batch
         )
+
+    def decoder_tail_counts(self) -> Optional[torch.Tensor]:
+        # All ranks, even idle DP ranks, must enter the same graph. Only
+        # support the fixed-width CUDA MegaMoE physical count buffer here.
+        if not (
+            envs.SGLANG_EPLB_MEGAMOE_TAIL_REPLAY.get()
+            and self._recording
+            and self._record_current_pass
+            and not self._disable_all
+            and not self._decode_only
+        ):
+            return None
+        moe = get_exec().moe
+        gatherer = self._single_pass_gatherers.get(_SINGLE_PASS_GATHERER_KEY_PRIMARY)
+        if not (
+            moe.enable_eplb
+            and moe.expert_distribution_recorder_mode == "stat"
+            and moe.moe_a2a_backend == "megamoe"
+            and moe.ep_dispatch_algorithm == "static"
+            and moe.elastic_ep_backend is None
+            and len(self._single_pass_gatherers) == 1
+            and isinstance(gatherer, _SelectExpertsSinglePassGatherer)
+            and gatherer._data.is_cuda
+            and gatherer._data.size(1)
+            == self._expert_location_metadata.num_physical_experts
+        ):
+            return None
+        return gatherer._data
 
     def _on_forward_pass_start(self, forward_batch: ForwardBatch):
         self._record_current_pass = self.recording_for_batch(
