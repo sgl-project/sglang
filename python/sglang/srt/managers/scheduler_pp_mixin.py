@@ -42,6 +42,7 @@ from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
     allocate_distinct_stream,
+    copy_pp_prefill_result_to_host,
     get_logprob_dict_from_result,
     get_logprob_from_pp_outputs,
     pp_output_rows_to_host,
@@ -88,7 +89,8 @@ _PP_BATCH_LAYOUT_KEY = "pp_batch_layout"
 _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
 
 # Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
-# on: no MLA, and no transferred state but these. Others keep the result path.
+# on: no transferred state but these, and no MLA beside them. Others keep the
+# result path.
 # Mamba's send reads the request's own slot, which only its release frees.
 _PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset({StateType.MAMBA})
 
@@ -203,6 +205,8 @@ class SchedulerPPMixin:
     _pp_spec_relay: bool = False
     _pp_layout_launch_seq: int = 0
     pp_proxy_rma: Optional[PPProxyRmaTransport] = None
+    # SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H engaged (`init_pp_loop_state`).
+    _pp_prefill_result_async_d2h: bool = False
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions
@@ -353,7 +357,7 @@ class SchedulerPPMixin:
         return (
             get_disagg().disaggregation_transfer_backend == "mooncake"
             and isinstance(self.tree_cache, UnifiedRadixCache)
-            and not (kv_mgr.is_mla_backend or kv_mgr.is_hybrid_mla_backend)
+            and not kv_mgr.is_hybrid_mla_backend
             and set(kv_mgr.kv_args.state_types) <= _PP_PD_EARLY_SEND_STATE_TYPES
             and get_disagg().disaggregation_decode_allocation_policy
             != "prefill_complete"
@@ -977,6 +981,12 @@ class SchedulerPPMixin:
             pp_spec_stable_rows_enabled()
             and get_parallel().pp_size > 1
             and not self.spec_algorithm.is_none()
+        )
+        self._pp_prefill_result_async_d2h = (
+            envs.SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and get_parallel().pp_size > 1
+            and str(self.device).startswith("cuda")
         )
 
         self.send_req_work = []
@@ -2142,6 +2152,9 @@ class SchedulerPPMixin:
                 batch_result = self._pp_prep_batch_result(
                     target, mb_metadata[next_mb_id], next_pp_outputs
                 )
+                if self._pp_prefill_result_async_d2h:
+                    # Before the result event, so its synchronize covers the copies.
+                    copy_pp_prefill_result_to_host(batch_result)
                 d2h_event = self._pp_result_done_event(mb_metadata[next_mb_id])
                 if (
                     batch_result.logits_output is not None
