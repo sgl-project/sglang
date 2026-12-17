@@ -42,7 +42,6 @@ from sglang.srt.mem_cache.base_hisparse_memory_pool import (
     HiSparseDevicePoolMappingMixin,
 )
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
-from sglang.srt.mem_cache.common import hicache_drops_late_swa_rows
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
     DSV4CheckpointBufferInfo,
     DSV4CompressedBufferInfo,
@@ -2192,6 +2191,8 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
     def host_swa_layer_ids(self) -> list[int]:
         """SWA layers HiCache backs up: those before the decoder tail when
         hicache_drops_late_swa_rows, else all."""
+        from sglang.srt.mem_cache.common import hicache_drops_late_swa_rows
+
         layer_ids = self.swa_layer_ids()
         if not (hicache_drops_late_swa_rows() and self.kv_source_layers):
             return layer_ids
