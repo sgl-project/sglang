@@ -326,4 +326,103 @@ mod tests {
         assert_eq!(data[4]["delta"]["stop_reason"], "end_turn");
         assert_eq!(data[4]["usage"]["output_tokens"], 1);
     }
+
+    #[tokio::test]
+    async fn messages_resolves_qwen4_and_minimax_m3_reasoning_state_end_to_end() {
+        use crate::api_server::http::openai::test_utils::{
+            MINIMAX_M3_THINK_TEMPLATE, QWEN4_THINK_TEMPLATE, answering_app_state_with_request,
+            checkpoint_formatter_with_reasoning, chunk,
+        };
+        use crate::message::config::ServerArgs;
+        use crate::message::request::RequestKind;
+
+        let cases = [
+            (
+                "qwen4",
+                serde_json::json!({"model_type": "qwen3"}),
+                QWEN4_THINK_TEMPLATE,
+                "Check.</think>Done.",
+                false,
+            ),
+            (
+                "minimax-m3",
+                serde_json::json!({"model_type": "minimax_m2"}),
+                MINIMAX_M3_THINK_TEMPLATE,
+                "Check.</mm:think>Done.",
+                true,
+            ),
+        ];
+
+        for (parser, config, template, open_reply, expected_skip_special) in cases {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = seen.clone();
+            let args = Arc::new(ServerArgs {
+                served_model_name: "model".into(),
+                reasoning_parser: Some(parser.into()),
+                ..Default::default()
+            });
+            let formatter = checkpoint_formatter_with_reasoning(&config, template, Some(parser));
+            let state = answering_app_state_with_request(args, formatter, None, move |request| {
+                let RequestKind::Generate(generate) = &request.kind else {
+                    panic!("expected generation");
+                };
+                log.lock().unwrap().push((
+                    generate.require_reasoning,
+                    generate.sampling_params.skip_special_tokens,
+                ));
+                let text = if generate.require_reasoning {
+                    open_reply
+                } else {
+                    "Done."
+                };
+                chunk(request.rid.as_str(), text, true)
+            });
+
+            for (thinking, expected_require, expected_blocks) in [
+                (
+                    None,
+                    true,
+                    serde_json::json!([
+                        {"type": "thinking", "thinking": "Check."},
+                        {"type": "text", "text": "Done."},
+                    ]),
+                ),
+                (
+                    Some(serde_json::json!({"type": "disabled"})),
+                    false,
+                    serde_json::json!([{"type": "text", "text": "Done."}]),
+                ),
+            ] {
+                let mut payload = serde_json::json!({
+                    "model": "model",
+                    "max_tokens": 8,
+                    "messages": [{"role": "user", "content": "hi"}],
+                });
+                if let Some(thinking) = thinking {
+                    payload["thinking"] = thinking;
+                }
+                let (status, body) =
+                    post(state.clone(), "/v1/messages", &payload.to_string()).await;
+                assert_eq!(status, StatusCode::OK, "{parser}: {body}");
+                let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let content: Vec<serde_json::Value> = json["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|block| {
+                        let mut block = block.clone();
+                        block.as_object_mut().unwrap().remove("signature");
+                        block
+                    })
+                    .collect();
+                assert_eq!(
+                    serde_json::Value::from(content),
+                    expected_blocks,
+                    "{parser}: {body}"
+                );
+                let last = seen.lock().unwrap().pop().unwrap();
+                assert_eq!(last, (expected_require, expected_skip_special), "{parser}");
+            }
+        }
+    }
 }

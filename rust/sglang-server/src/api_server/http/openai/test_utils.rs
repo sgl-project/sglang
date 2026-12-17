@@ -27,12 +27,38 @@ use crate::message::request::Request as IntakeRequest;
 use crate::message::response::{ChunkEvent, ResponseItem};
 use crate::tokenizer_manager::wiring::TmEvent;
 
+/// Shared test Jinja templates for reasoning start-state tests.
+pub(crate) const QWEN4_THINK_TEMPLATE: &str = "\
+    {% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}\
+    {% if add_generation_prompt %}<|im_start|>assistant\n\
+    {% if enable_thinking is not defined or enable_thinking %}<think>\n\
+    {% elif close_think is not defined or close_think %}<think>\n\n</think>\n{% endif %}{% endif %}";
+pub(crate) const MINIMAX_M3_THINK_TEMPLATE: &str = "\
+    {% for m in messages %}{{ m.content }}{% endfor %}\
+    {% if enable_thinking is not defined or enable_thinking %}<mm:think>{% endif %}";
+
 /// The formatter a checkpoint with `config` and Jinja `template` selects.
 pub(in crate::api_server::http) fn checkpoint_formatter(
     config: &serde_json::Value,
     template: &str,
 ) -> super::ChatFormatter {
     checkpoint_formatter_with_options(config, template, Default::default())
+}
+
+/// [`checkpoint_formatter`] with an optional `reasoning_parser`.
+pub(crate) fn checkpoint_formatter_with_reasoning(
+    config: &serde_json::Value,
+    template: &str,
+    reasoning_parser: Option<&str>,
+) -> super::ChatFormatter {
+    checkpoint_formatter_with_options(
+        config,
+        template,
+        sglang_processor::ChatFormatterOptions {
+            reasoning_parser: reasoning_parser.map(str::to_owned),
+            ..Default::default()
+        },
+    )
 }
 
 /// [`checkpoint_formatter`] with extra [`sglang_processor::ChatFormatterOptions`].
