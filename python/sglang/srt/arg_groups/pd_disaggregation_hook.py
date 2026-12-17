@@ -51,6 +51,29 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             "cross-check the prompt length, so the decode KV would be wrong."
         )
 
+    budget = cfg.disaggregation_decode_prealloc_token_budget
+    ratio = cfg.disaggregation_decode_prealloc_ratio
+    if budget < 0:
+        raise ValueError(
+            "--disaggregation-decode-prealloc-token-budget must be nonnegative"
+        )
+    if not 0 < ratio <= 1:
+        raise ValueError("--disaggregation-decode-prealloc-ratio must be in (0, 1]")
+    if budget and ratio < 1:
+        raise ValueError(
+            "--disaggregation-decode-prealloc-ratio must be 1.0 when "
+            "--disaggregation-decode-prealloc-token-budget is positive"
+        )
+    if (budget or ratio < 1) and (
+        cfg.disaggregation_mode != "decode"
+        or cfg.disaggregation_decode_allocation_policy != "early"
+    ):
+        raise ValueError(
+            "A positive --disaggregation-decode-prealloc-token-budget or "
+            "--disaggregation-decode-prealloc-ratio below 1.0 requires "
+            "decode mode with early allocation"
+        )
+
     if cfg.disaggregation_decode_allocation_policy == "prefill_complete":
         _validate_prefill_complete(server_args)
         if (

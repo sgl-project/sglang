@@ -1828,6 +1828,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             running_loras.update(req.lora_id for req in self.transfer_queue.queue)
             running_loras.update(req.lora_id for req in self.scheduler.waiting_queue)
 
+        cfg = get_disagg()
+        budget = cfg.disaggregation_decode_prealloc_token_budget
+        ratio = cfg.disaggregation_decode_prealloc_ratio
+        if ratio < 1:
+            # Use the denominator of pre-allocated usage. A small positive
+            # ratio must not round to zero and disable the limit.
+            budget = max(1, int(self.scheduler.max_total_num_tokens * ratio))
+        inflight_tokens = self.num_tokens_pre_allocated if budget else 0
+
         # Then, preallocate the remaining requests if possible
         self.host_pool_blocked = False
         for i, decode_req in enumerate(queue):
@@ -1868,6 +1877,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if self.req_to_token_pool.available_size() <= 0:
                 break
 
+            fill_len = pre_alloc_fill_len(decode_req.req)
+            # Allow an oversized request to transfer alone. Check before
+            # reserving state or locking a prefix for a request that must wait.
+            if budget and inflight_tokens and inflight_tokens + fill_len > budget:
+                break
+
             # Reserve enough Mamba capacity for radix COW and tracking buffers
             # before prefix matching can bind state or lock cached entries.
             if not ensure_mamba_capacity(
@@ -1883,7 +1898,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             # Memory estimation: don't add if the projected memory cannot be met
             # TODO: add new_token ratio
-            fill_len = pre_alloc_fill_len(decode_req.req)
             prefix_match: Optional[DecodePrefixMatch] = None
             use_decode_radix_cache = (
                 get_disagg().disaggregation_decode_enable_radix_cache
@@ -2102,6 +2116,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     total_prefix_len=total_prefix_len,
                     fill_len=fill_len,
                 )
+            if budget:
+                inflight_tokens += fill_len
             num_device_preallocated += 1
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)

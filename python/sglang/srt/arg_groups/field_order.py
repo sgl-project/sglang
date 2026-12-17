@@ -613,5 +613,7 @@ POSITIONAL_FIELD_ORDER = (
     "dsv41_lora_can_fuse_wqa_wkv",
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
+    "disaggregation_decode_prealloc_token_budget",
+    "disaggregation_decode_prealloc_ratio",
 )
 # fmt: on
