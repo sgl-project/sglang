@@ -1576,6 +1576,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         raw, packed = "raw_fp8:240:16", "fp8_ds_mla:240:16"
         for number, (src_format, dst_format, kind, stride, valid) in enumerate(
             (
+                (None, None, "VRAM", 0, False),
                 (None, None, "VRAM", 128, False),
                 (None, None, "VRAM", 512, False),
                 (raw, packed, "DRAM", 512, False),
@@ -1860,6 +1861,8 @@ class TestNixlElidedSharedKV(CustomTestCase):
         dst_item_lens,
         src_mem_kinds=None,
         dst_mem_kinds=None,
+        layer_ids=None,
+        dst_layer_ids=None,
     ):
         n = len(src_item_lens)
         src_mem_kinds = src_mem_kinds or ["VRAM"] * n
@@ -1887,11 +1890,12 @@ class TestNixlElidedSharedKV(CustomTestCase):
             pp_rank=0,
             ib_device=None,
             kv_cache_dtype_str="bfloat16",
+            dsa_kv_format=None,
             kv_layout=None,
             kv_packable=False,
             prefill_start_layer=0,
             num_draft_entries=1,
-            kv_layer_ids=[],
+            kv_layer_ids=layer_ids or [],
             kv_data_ptrs=src_ptrs,
             kv_data_lens=[item_len * 4 for item_len in src_item_lens],
             kv_item_lens=src_item_lens,
@@ -1913,6 +1917,7 @@ class TestNixlElidedSharedKV(CustomTestCase):
             agent_name="decode",
             agent_metadata=b"decode",
             dst_kv_ptrs=dst_ptrs,
+            dst_kv_layer_ids=dst_layer_ids or layer_ids or [],
             dst_kv_mem_kinds=dst_mem_kinds,
             dst_aux_ptrs=[],
             dst_aux_item_lens=None,
@@ -1924,9 +1929,8 @@ class TestNixlElidedSharedKV(CustomTestCase):
             dst_kv_item_lens=dst_item_lens,
             dst_num_slots=4,
         )
-        mgr.decode_kv_args_table["decode"] = info
-        mgr._peers["decode"] = mgr._import_peer(info)
-        mgr._prepare_payload_xfer(info)
+        mgr._add_remote_peer(info)
+        self.assertIsNone(info.layout_error)
         return mgr, agent
 
     def test_prepared_kv_skips_elided_layers_and_sends_active_count(self):
@@ -1969,23 +1973,48 @@ class TestNixlElidedSharedKV(CustomTestCase):
                 np.testing.assert_array_equal(dst_idx, [2, 6])
 
     def test_dst_only_elision_falls_back_to_generic_and_skips_elided(self):
+        for layer_ids in (None, [0, 1, 2]):
+            with self.subTest(layer_ids=layer_ids):
+                mgr, agent = self._make_manager(
+                    src_item_lens=[32, 32, 128],
+                    dst_item_lens=[32, 0, 128],
+                    layer_ids=layer_ids,
+                )
+                self.assertFalse(
+                    mgr.transport.is_prepared(
+                        remote=mgr._peers["decode"].remote, layout=_KV_LAYOUT
+                    )
+                )
+                mgr.send_kvcache(
+                    "decode",
+                    np.array([1], dtype=np.int32),
+                    np.array([2], dtype=np.int32),
+                )
+                self.assertEqual(agent.prepped_calls, [])
+                src_descs, dst_descs = agent.get_xfer_descs_calls
+                np.testing.assert_array_equal(
+                    src_descs[0], [[0x1020, 32, 0], [0x3080, 128, 0]]
+                )
+                np.testing.assert_array_equal(
+                    dst_descs[0], [[0x5040, 32, 0], [0x7100, 128, 0]]
+                )
+
+    def test_mixed_memory_splits_at_dst_only_elision(self):
         mgr, agent = self._make_manager(
-            src_item_lens=[32, 32, 128], dst_item_lens=[32, 0, 128]
+            src_item_lens=[32, 32, 64, 128],
+            dst_item_lens=[0, 32, 64, 128],
+            layer_ids=[0, 1, 2, 3],
+            dst_layer_ids=[1, 0, 2, 3],
+            dst_mem_kinds=["DRAM", "DRAM", "DRAM", "VRAM"],
         )
-        self.assertFalse(
-            mgr.transport.is_prepared(
-                remote=mgr._peers["decode"].remote, layout=_KV_LAYOUT
-            )
+        segments = mgr.decode_kv_args_table["decode"].kv_xfer_segments
+        self.assertEqual([(s.start, s.end) for s in segments], [(0, 1), (2, 3), (3, 4)])
+        first = mgr.transport._layouts["decode"][segments[0].dst_layout]
+        self.assertEqual(first.runs[0].key, mgr._peers["decode"].keys.kv[1])
+        mgr.send_kvcache_mixed(
+            "decode", np.array([1], np.int32), np.array([2], np.int32)
         )
-        mgr.send_kvcache(
-            "decode",
-            np.array([1], dtype=np.int32),
-            np.array([2], dtype=np.int32),
-        )
-        self.assertEqual(agent.prepped_calls, [])
-        src_descs, dst_descs = agent.get_xfer_descs_calls
-        np.testing.assert_array_equal(src_descs[0], [[0x1020, 32, 0], [0x3080, 128, 0]])
-        np.testing.assert_array_equal(dst_descs[0], [[0x5040, 32, 0], [0x7100, 128, 0]])
+        self.assertEqual(len(agent.prepped_calls), 3)
 
     def test_dram_destination_per_page_path_skips_elided(self):
         mgr, agent = self._make_manager(
