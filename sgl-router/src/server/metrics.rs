@@ -34,6 +34,14 @@
 //! | `sgl_router_retries_total` | Counter | `model_id` |
 //! | `sgl_router_decode_affinity_total` | Counter | `outcome` |
 //! | `sgl_router_sticky_total` | Counter | `outcome` |
+//! | `sgl_router_mm_prefetch_total` | Counter | `outcome` |
+//! | `sgl_router_mm_prefetch_bytes_total` | Counter | — |
+//! | `sgl_router_mm_prefetch_duration_seconds` | Histogram | `model_id` |
+//! | `sgl_router_mm_prefetch_attempt_duration_seconds` | Histogram | `attempt`, `result` |
+//! | `sgl_router_mm_prefetch_dials_total` | Counter | `client` |
+//! | `sgl_router_mm_prefetch_cache_bytes` | Gauge | — |
+//! | `sgl_router_mm_prefetch_cache_entries` | Gauge | — |
+//! | `sgl_router_mm_prefetch_cache_evictions_total` | Counter | `reason` |
 //! | `sgl_router_policy_decisions_total` | Counter | `policy`, `reason` |
 //! | `sgl_router_policy_selection_failures_total` | Counter | `policy`, `reason` |
 //! | `sgl_router_cache_admission_evaluated_total` | Counter | — |
@@ -123,6 +131,11 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
+
+mod mm_prefetch;
+pub use mm_prefetch::{
+    MmPrefetchAttempt, MmPrefetchAttemptResult, MmPrefetchCacheStats, MmPrefetchOutcome,
+};
 
 /// Histogram bucket upper bounds (seconds) for
 /// `sgl_router_request_duration_seconds`. Standard latency ladder spanning
@@ -497,6 +510,7 @@ pub struct MetricsRegistry {
     stale_requests_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
     decode_affinity_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
     sticky_total: Mutex<HashMap<&'static str, Arc<AtomicU64>>>,
+    mm_prefetch: mm_prefetch::MmPrefetchMetrics,
     policy_decisions_total: Mutex<HashMap<PolicyDecisionKey, Arc<AtomicU64>>>,
     policy_selection_failures_total: Mutex<HashMap<PolicyDecisionKey, Arc<AtomicU64>>>,
     cache_admission_evaluated_total: AtomicU64,
@@ -1362,6 +1376,8 @@ impl MetricsRegistry {
             ));
         }
         drop(guard);
+
+        self.mm_prefetch.render(&mut out);
 
         // policy_decisions_total
         out.push_str(
