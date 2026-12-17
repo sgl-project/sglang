@@ -230,6 +230,7 @@ KEYS = {
     "SGLANG_Q38_G3_FIN_FOLD": [],
     "SGLANG_Q38_G3_LLFUSE": [],
     "SGLANG_Q38_G3_SEL": [],
+    "SGLANG_Q38_G3_ROOTK": [],  # read at capture (FullCudaGraphBackend._capture_one), per arm
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",
