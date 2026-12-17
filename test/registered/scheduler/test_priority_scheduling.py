@@ -13,11 +13,12 @@ from sglang.test.test_utils import (
     STDERR_FILENAME,
     STDOUT_FILENAME,
     CustomTestCase,
+    is_in_amd_ci,
     popen_launch_server,
     send_concurrent_generate_requests_with_custom_params,
 )
 
-register_cuda_ci(est_time=155, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=230, stage="extra-a", runner_config="1-gpu-small")
 register_amd_ci(est_time=195, suite="extra-a-test-1-gpu-small-amd")
 
 
@@ -419,6 +420,43 @@ def _verify_genereate_responses(
         # Collect e2e latencies for scheduling validation
         e2e_latencies.append(
             got_json["meta_info"]["e2e_latency"] if got_status == 200 else None
+        )
+
+
+@unittest.skipIf(is_in_amd_ci(), "Not validated on AMD.")
+class TestPrioritySchedulingUnifiedMemory(
+    TestPrioritySchedulingMultipleRunningRequests
+):
+    """A smoke test of preemption on a unified memory pool: the requests of
+    the inherited cases all complete. Their order, and which of them were
+    preempted, is not checked here; the unit tests of the admission check
+    cover that."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.model = "google/gemma-4-E2B-it"
+        cls.base_url = DEFAULT_URL_FOR_TEST
+
+        cls.stdout = open(STDOUT_FILENAME, "w")
+        cls.stderr = open(STDERR_FILENAME, "w")
+
+        cls.process = popen_launch_server(
+            cls.model,
+            cls.base_url,
+            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            other_args=(
+                "--enable-unified-memory",
+                "--attention-backend",
+                "triton",
+                "--mem-fraction-static",
+                "0.55",
+                "--max-running-requests",
+                "2",
+                "--max-queued-requests",
+                "3",
+                "--enable-priority-scheduling",
+            ),
+            return_stdout_stderr=(cls.stdout, cls.stderr),
         )
 
 

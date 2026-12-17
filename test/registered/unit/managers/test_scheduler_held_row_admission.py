@@ -74,6 +74,7 @@ class _Adder(PrefillAdder):
         self.can_run_list = []
         self.counted_reqs = []
         self.preempt_list = []
+        self.preempt_aborted = []
         self.new_chunked_req = None
         self.rem_chunk_tokens = 0
         self.chunked_req_waits = False

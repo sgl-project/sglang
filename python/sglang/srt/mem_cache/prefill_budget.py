@@ -19,11 +19,13 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import MappingProxyType
 from typing import (
     Dict,
     Hashable,
+    Iterable,
+    Iterator,
     Mapping,
     NamedTuple,
     Optional,
@@ -90,6 +92,18 @@ def estimate_swa_kv_tokens(
     if host_hit_length > 0:
         reserved += -(-host_hit_length // page_size) * page_size
     return reserved
+
+
+class RunningRelease(msgspec.Struct, frozen=True):
+    """What preempting running requests gives back to a prefill pass: the
+    decode and window growth the pass reserved for them, and the state slots
+    and request rows their release frees. Their KV rows are not counted:
+    another request may still lock them in the prefix tree."""
+
+    tokens: float = 0
+    window_tokens: Mapping[str, int] = msgspec.field(default_factory=dict)
+    state_slots: int = 0
+    request_rows: int = 0
 
 
 class DecodingRequest(NamedTuple):
@@ -221,6 +235,10 @@ class PrefillBudget:
         self.total_offset = num_mixed_decode_tokens
         self.current_offset = num_mixed_decode_tokens
         self.swa_offset = 0
+        # The running requests and the decode `reserve_running` charged each;
+        # by id only once a preemption asks (`_running_charges`).
+        self._running_reqs: Tuple[Sequence, Sequence[float]] = ((), ())
+        self._running_tokens: Optional[Dict[int, float]] = None
 
     def ceil_paged_tokens(self, tokens: int) -> int:
         return -(-tokens // self.page_size) * self.page_size
@@ -441,10 +459,45 @@ class PrefillBudget:
                 self.ceil_paged_tokens(unfinished_input_len) + deferred_max_new_tokens
             )
 
+    def reserve_running(self, reqs, max_new_tokens: Sequence[float]) -> None:
+        """Commit what the running requests ``reqs`` may still add as they
+        decode ``max_new_tokens`` more each, remembered per request so that
+        preempting one gives back exactly its charge (`release_running`)."""
+        self.total_offset += sum(max_new_tokens)
+        self._running_reqs = (reqs, max_new_tokens)
+        self.reserve_running_windows(reqs, max_new_tokens)
+
+    def _running_charges(self) -> Dict[int, float]:
+        """The decode `reserve_running` charged each running request, by id."""
+        if self._running_tokens is None:
+            reqs, max_new_tokens = self._running_reqs
+            self._running_tokens = dict(zip(map(id, reqs), max_new_tokens))
+        return self._running_tokens
+
     def reserve_running_windows(self, reqs, max_new_tokens: Sequence[float]) -> None:
         """Commit the window rows the running requests ``reqs`` may still add
         as they decode ``max_new_tokens`` more each; pools of their own commit
         only their token rows, which `total_offset` charges."""
+
+    def released_by(self, reqs: Iterable) -> RunningRelease:
+        """What preempting the running ``reqs`` gives back to this pass; the
+        one answer both the check before a preemption (`crediting_release`)
+        and the preemption itself (`release_running`) use."""
+        charges = self._running_charges()
+        return RunningRelease(tokens=sum(charges.get(id(r), 0) for r in reqs))
+
+    def release_running(self, reqs: Sequence) -> None:
+        """Drop the charges of the running ``reqs``, which preemption
+        released; their state slots and rows went back with the release."""
+        self._drop_release(self.released_by(reqs))
+        charges = self._running_charges()
+        for req in reqs:
+            charges.pop(id(req), None)
+
+    def _drop_release(self, release: RunningRelease) -> None:
+        # Releasing every charge must not leave float rounding below zero,
+        # which `KVDemand` refuses.
+        self.total_offset = max(0, self.total_offset - release.tokens)
 
 
 class SWAPrefillBudget(PrefillBudget):
@@ -718,6 +771,13 @@ class ChainPrefillBudget(PrefillBudget):
     # between them (`_one_memory_state`), and the evictable credit it read.
     _one_state = False
     _held_evictable: Optional[Dict[str, int]] = None
+    # What preemption counts as given back while it checks a release
+    # (`crediting_release`): units per sub-pool, and the leaving request rows.
+    _released_units: Mapping[str, int] = MappingProxyType({})
+    _released_rows = 0
+    _crediting = False
+    # Whether this pass released running requests (`release_running`).
+    _preempted = False
     reprefill_tail_tokens: int = 0
 
     def __init__(self, allocator, tree_cache, *, num_mixed_decode_tokens: int = 0):
@@ -879,7 +939,9 @@ class ChainPrefillBudget(PrefillBudget):
         asked of memory, since the running batch misses PD sends and microbatches."""
         from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 
-        return kv_storage_of(None, self.allocator).others_hold_rows(req)
+        return kv_storage_of(None, self.allocator).others_hold_rows(
+            req, leaving=self._released_rows
+        )
 
     def _waiting_frees_memory(self) -> bool:
         """Whether memory comes back to a request that waits: admitted work, a
@@ -893,7 +955,9 @@ class ChainPrefillBudget(PrefillBudget):
         steps = self.allocator.forward_steps
         if steps is not None and steps.in_flight():
             return True
-        if self.tree_cache.transfers_in_flight():
+        # A preemption's eviction can leave a host copy in flight that the
+        # check before it did not see; its request does not wait for that.
+        if not self._preempted and self.tree_cache.transfers_in_flight():
             return True
         return self._others_hold_memory(None)
 
@@ -942,6 +1006,7 @@ class ChainPrefillBudget(PrefillBudget):
         )
 
         evictable = None if empty_pool else self._evictable()
+        released = None if empty_pool else self._released_units or None
         # The allocator's answer depends only on the question and its pricing
         # key (`ChainAllocator.pricing_key`), so it is priced once per memory state.
         key = (
@@ -951,12 +1016,16 @@ class ChainPrefillBudget(PrefillBudget):
             demand.request_rows,
             # None for the empty pool.
             None if evictable is None else tuple(evictable.items()),
+            None if released is None else tuple(released.items()),
             self.allocator.pricing_key(),
         )
         fits = self._answers.get(key)
         if fits is None:
             fits = self.allocator.admits(
-                demand, evictable=evictable, empty_pool=empty_pool
+                demand,
+                evictable=evictable,
+                empty_pool=empty_pool,
+                released=released,
             )
             self._answers[key] = fits
         return fits
@@ -990,6 +1059,66 @@ class ChainPrefillBudget(PrefillBudget):
             demand.request_rows,
             **kwargs,
         )
+
+    def released_by(self, reqs: Iterable) -> RunningRelease:
+        charges = self._running_charges()
+        reqs = list(reqs)
+        charged = [r for r in reqs if id(r) in charges]
+        return RunningRelease(
+            tokens=sum(charges[id(r)] for r in charged),
+            window_tokens=self._running_window_growth(charged, charges),
+            # The cached checkpoint a working copy is made from stays the tree's.
+            state_slots=(
+                sum(
+                    self.request_held_state_slots(r)
+                    - int(r.kv.mamba_cow_src_index is not None)
+                    for r in reqs
+                )
+                if self.has_state_slots
+                else 0
+            ),
+            # Also what waiting for them would free (`_others_hold_memory`).
+            request_rows=sum(r.kv.req_pool_idx is not None for r in reqs),
+        )
+
+    def _running_window_growth(self, reqs, charges) -> Dict[str, float]:
+        """The window growth `reserve_running_windows` charged ``reqs``,
+        priced again: only a preemption reads it."""
+        growth = {name: 0 for name, _ in self.windows}
+        self._add_running_windows(growth, reqs, [charges[id(r)] for r in reqs])
+        return growth
+
+    def release_running(self, reqs: Sequence) -> None:
+        super().release_running(reqs)
+        self._preempted = True
+
+    def _drop_release(self, release: RunningRelease) -> None:
+        super()._drop_release(release)
+        for name, tokens in release.window_tokens.items():
+            self.window_offsets[name] = max(0, self.window_offsets[name] - tokens)
+
+    @contextmanager
+    def crediting_release(self, release: RunningRelease) -> Iterator[None]:
+        """Answer as if the running requests behind ``release`` had left. Not
+        nested: one release is checked at a time."""
+        assert not self._crediting, "crediting_release does not nest"
+        released = {
+            name: release.request_rows for name in self.allocator.request_allocators
+        }
+        if self.has_state_slots:
+            released[self.allocator.mamba_allocator.sub_pool_name] = release.state_slots
+        total_offset, window_offsets = self.total_offset, dict(self.window_offsets)
+        self._drop_release(release)
+        self._released_units = released
+        self._released_rows = release.request_rows
+        self._crediting = True
+        try:
+            yield
+        finally:
+            self.total_offset, self.window_offsets = total_offset, window_offsets
+            self._released_units = MappingProxyType({})
+            self._released_rows = 0
+            self._crediting = False
 
     @property
     def remaining_window_tokens(self):
@@ -1402,6 +1531,13 @@ class ChainPrefillBudget(PrefillBudget):
         """Commit to each window what the running requests ``reqs`` may still
         add to it, decoding ``max_new_tokens`` more each (`DemandPurpose.RUNNING`);
         this pass's forward rows are unchanged."""
+        self._add_running_windows(self.window_offsets, reqs, max_new_tokens)
+
+    def _add_running_windows(
+        self, offsets: Dict[str, float], reqs, max_new_tokens: Sequence[float]
+    ) -> None:
+        """Add to ``offsets`` (by window) what the running ``reqs`` may still
+        add, decoding ``max_new_tokens`` more each."""
         if not self.windows:
             return
         pricing = self.running_window_pricing()
@@ -1414,7 +1550,7 @@ class ChainPrefillBudget(PrefillBudget):
         # estimated decode.
         for req, new_tokens in zip(reqs, max_new_tokens):
             pricing.add_window_tokens(
-                self.window_offsets,
+                offsets,
                 min(new_tokens, clip),
                 self._retiring_window_rows(req),
             )
