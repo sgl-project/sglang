@@ -327,7 +327,7 @@ class AscendSparseAttentionImpl(AttentionImpl):
             self._dense_metadata = dense_metadata
             self._dense_config_key = config_key
             logger.info_once(
-                "Ascend sparse dense attention: backend=%s, precision=%s.",
+                "Using dense attention: backend=%s, precision=%s.",
                 self._dense_backend.__name__,
                 config["precision"],
             )

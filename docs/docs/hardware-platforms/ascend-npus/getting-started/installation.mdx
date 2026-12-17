@@ -524,6 +524,18 @@ drun --env "HF_TOKEN=<secret>" \
 SGLang will serve on `http://127.0.0.1:30000` by default. You can change the host and port by `--host` and `--port` parameters.
 </Tip>
 
+### Optional MindIE-SD installation for SGLang Diffusion
+
+For multimodal generation with `laser_attn`, `ascend_sparse_attn`, or quantized Ascend FA,
+install MindIE-SD in the Python environment that runs SGLang.
+
+```bash Command
+pip install mindiesd==3.3.4
+```
+
+If installation fails, see [Attention backends](/docs/sglang-diffusion/attention_backends#install-the-optional-sdk)
+for compatibility requirements and instructions to build MindIE-SD from source.
+
 ## System Settings
 
 ### CPU performance power scheme
