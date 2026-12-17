@@ -71,6 +71,7 @@ from sglang.srt.configs.model_config import (
     is_encoderless_language_only_model,
     is_minimax_sparse,
 )
+from sglang.srt.configs.multi_vector_encoder import prepare_multi_vector_prompt
 from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     nemotron_decision_packing_error,
@@ -2116,6 +2117,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     "Nemotron Decision supports single-token reads only; "
                     "use /v1/systemone or max_new_tokens <= 1."
                 )
+        if self.model_config.multi_vector_encoder is not None:
+            input_ids[:] = prepare_multi_vector_prompt(
+                self.model_config.multi_vector_encoder,
+                input_ids=input_ids,
+                has_non_text_input=obj.contains_mm_input()
+                or obj.input_embeds is not None,
+            )
         input_len = len(input_ids) if input_ids is not None else 0
         is_bidir = isinstance(obj, GenerateReqInput) and (
             obj.bidir_prefix_len not in (None, -1)
