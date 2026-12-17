@@ -6256,6 +6256,29 @@ class TestRustServerPrefillReplicaDp(CustomTestCase):
                 args(**kwargs).check_server_args()
 
 
+class TestUniBoostPriorityArgs(CustomTestCase):
+    def test_priority_scheduling_requires_fixed_gamma(self):
+        for priority, adaptive in ((True, False), (False, True), (True, True)):
+            with self.subTest(priority=priority, adaptive=adaptive):
+                args = ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dummy",
+                    page_size=1,
+                    chunked_prefill_size=4096,
+                    schedule_policy="uniboost",
+                    enable_priority_scheduling=priority,
+                    enable_uniboost_gamma_ada=adaptive,
+                )
+                if priority and adaptive:
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        "gamma-ada is incompatible with --enable-priority-scheduling",
+                    ):
+                        args.check_server_args()
+                else:
+                    args.check_server_args()
+
+
 class TestTpLmHeadAllToAllNcclGraphRegister(unittest.TestCase):
     """A decode graph that can capture a collective must not run with NCCL's
     graph buffer registration: the registered graph-pool temporaries alias
@@ -6510,7 +6533,6 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "enable_lora": ["--enable-lora"],
         "lora_paths": ["--lora-paths", "adapter=/adapters/a"],
         "tokenizer_mode": ["--tokenizer-mode", "slow"],
-        "tokenizer_backend": ["--tokenizer-backend", "fastokens"],
         "tokenizer_metrics_allowed_custom_labels": [
             "--tokenizer-metrics-allowed-custom-labels",
             "tenant",
@@ -6568,6 +6590,9 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
                     self._resolve(cli_args)
                 # The Python frontend honors them.
                 self._resolve(cli_args, rust_server=False)
+
+    def test_fastokens_tokenizer_backend_is_accepted(self):
+        self._resolve(["--tokenizer-backend", "fastokens"])
 
     def test_error_names_every_offending_flag(self):
         with self.assertRaises(ValueError) as ctx:
