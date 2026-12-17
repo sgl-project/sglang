@@ -2024,6 +2024,9 @@ class Envs:
     SGLANG_TSEL2_PRESTAGE = EnvBool(False)
     SGLANG_TSEL2_PRESTAGE_CHECK = EnvBool(False)
     SGLANG_TSEL5_PDL = EnvBool(False)
+    # Qwen3.8 Rubin TEP HC up' gate tail (hcpf_splitk GSH): bits 4 (x4 TMEM load) and 128 (speculative fast-form store,
+    # served redo only in a warp with an out-of-range sigmoid denominator); 0 = the served tail. Same bits either way.
+    SGLANG_HCX5_UT = EnvInt(0)
     # The largest batch size the post-verify graph stages the draft extend inputs for (0: every size the draft extend graph
     # replays unpadded). Above it the extend starts no earlier than today: at B8 an earlier start
     # only overlaps more of the side-stream mamba commit.

@@ -448,6 +448,8 @@ _RUBIN_TP_DEFAULTS = {
     "SGLANG_TSEL2_PRESTAGE": "1",
     # FS and K1 slim launched programmatic (PDL) behind the bucket pass; same bits.
     "SGLANG_TSEL5_PDL": "1",
+    # HC up' gate tail: fast-form store first, served redo only in a warp with an out-of-range sigmoid (same bits).
+    "SGLANG_HCX5_UT": "132",
     # Stock's padded PLE extend conv OOMs TEP4 B128 prefill (17 seqs to a 14656-token longest: 4.75 GiB x3);
     # the fused conv is stock's bytes and needs only the [T, C] rows.
     "SGLANG_PLE_FUSED_EXTEND_CONV": "1",
