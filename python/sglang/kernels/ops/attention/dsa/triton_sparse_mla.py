@@ -997,16 +997,20 @@ def _use_prefill_fp8_h64(
         and d_v == 512
         and q_rope.shape[-1] == 64
         and kv.shape[-1] == d_v + 64
+        # the kernel addresses KV rows with DIM=kv.shape[-1] as the row stride
+        and kv.stride(0) == kv.shape[-1]
+        and kv.stride(-1) == 1
         and indices.shape[-1] % _PREFILL_FP8_H64_BLOCK_N == 0
     )
 
 
 def _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices):
-    """The Gluon prefill kernel when it is enabled, importable and takes these shapes."""
+    """The Gluon prefill kernel when it is enabled, usable and takes these shapes."""
     from sglang.srt.environ import envs
 
     if (
-        not envs.SGLANG_GLUON_SPARSE_MLA_PREFILL.get()
+        _GLUON_PREFILL_STATE["disabled"]
+        or not envs.SGLANG_GLUON_SPARSE_MLA_PREFILL.get()
         or not _gluon_prefill_importable()
     ):
         return None
@@ -1023,11 +1027,44 @@ def _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices):
 @functools.cache
 def _gluon_prefill_importable() -> bool:
     try:
-        import sglang.kernels.ops.attention.dsa.gluon_sparse_mla_prefill  # noqa: F401
-    except Exception as e:  # Triton without Gluon's cdna4 async copies
+        from sglang.kernels.ops.attention.dsa.gluon_sparse_mla_prefill import (
+            gluon_prefill_layouts,
+        )
+
+        # Importing only needs triton.experimental.gluon; the layouts are what need
+        # PaddedSharedLayout, DistributedLinearLayout and AMDMFMALayout(tiles_per_warp=),
+        # so build them here rather than on the first prefill.
+        gluon_prefill_layouts()
+    except Exception as e:  # Triton without Gluon's cdna4 async copies or layouts
         print_info_once(f"Gluon sparse MLA prefill unavailable, using Triton: {e}")
         return False
     return True
+
+
+# The JIT only reaches mfma_scaled, the cdna4 async copies and the schedule_hint launch
+# argument when it compiles, which a probe cannot see, so the first launch is guarded
+# and one failure sends every later call to the Triton h64 kernel.
+_GLUON_PREFILL_STATE = {"launched": False, "disabled": False}
+
+
+def _run_gluon_sparse_mla_prefill(
+    gluon_prefill, q_nope, q_rope, kv, indices, sm_scale, return_lse
+):
+    """Run the Gluon prefill, or return None if it never compiled."""
+    try:
+        res = gluon_prefill(
+            q_nope, q_rope, kv, indices, sm_scale, return_lse=return_lse
+        )
+    except Exception as e:
+        # Only the first launch can fail over a missing Gluon API; once the kernel has
+        # run, a failure is a real runtime error and belongs to the caller.
+        if _GLUON_PREFILL_STATE["launched"]:
+            raise
+        _GLUON_PREFILL_STATE["disabled"] = True
+        print_info_once(f"Gluon sparse MLA prefill did not compile, using Triton: {e}")
+        return None
+    _GLUON_PREFILL_STATE["launched"] = True
+    return res
 
 
 def _triton_sparse_mla_fwd_prefill_fp8_h64(
@@ -2286,12 +2323,13 @@ def triton_sparse_mla_fwd(
     ):
         gluon_prefill = _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices)
         if gluon_prefill is not None:
-            res = gluon_prefill(
-                q_nope, q_rope, kv, indices, sm_scale, return_lse=return_lse
+            res = _run_gluon_sparse_mla_prefill(
+                gluon_prefill, q_nope, q_rope, kv, indices, sm_scale, return_lse
             )
-            if return_lse:
-                return res[0].unsqueeze(0), res[1]
-            return res.unsqueeze(0)
+            if res is not None:
+                if return_lse:
+                    return res[0].unsqueeze(0), res[1]
+                return res.unsqueeze(0)
         return _triton_sparse_mla_fwd_prefill_fp8_h64(
             q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
         )

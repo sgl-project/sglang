@@ -389,6 +389,21 @@ def _sparse_mla_prefill_kernel(
 _LAYOUTS = None
 
 
+def gluon_prefill_layouts() -> dict:
+    """Build the kernel's Gluon layouts once.
+
+    Nothing above this point needs more than ``triton.experimental.gluon``, so this is
+    where a Triton whose Gluon predates ``PaddedSharedLayout``,
+    ``DistributedLinearLayout`` or ``AMDMFMALayout(tiles_per_warp=)`` raises. Callers
+    probe with it so that such a Triton falls back instead of failing on the first
+    prefill.
+    """
+    global _LAYOUTS
+    if _LAYOUTS is None:
+        _LAYOUTS = _layouts()
+    return _LAYOUTS
+
+
 def supports_gluon_sparse_mla_prefill(
     q_nope: torch.Tensor, q_rope: torch.Tensor, kv: torch.Tensor, indices: torch.Tensor
 ) -> bool:
@@ -420,9 +435,7 @@ def gluon_sparse_mla_prefill(
     """q_nope [seq, 64, 512], q_rope [seq, 64, 64] (bf16 or fp8), kv [pool, 1, 576] fp8,
     indices [seq, (1,) topk] (-1 = masked). Returns [seq, 64, 512] bf16, and with
     return_lse its [seq, 64] fp32 natural-log LSE (-inf for rows with no key)."""
-    global _LAYOUTS
-    if _LAYOUTS is None:
-        _LAYOUTS = _layouts()
+    layouts = gluon_prefill_layouts()
     if kv.dtype == torch.uint8:
         kv = kv.view(torch.float8_e4m3fn)
     seq, H, _ = q_nope.shape
@@ -454,7 +467,7 @@ def gluon_sparse_mla_prefill(
         TILES=topk // _BN,
         STAGES=_STAGES,
         STORE_LSE=return_lse,
-        **_LAYOUTS,
+        **layouts,
         num_warps=4,
         waves_per_eu=1,
         # iterative-ILP machine scheduling: interleaves the LDS reads into the MFMA chains
