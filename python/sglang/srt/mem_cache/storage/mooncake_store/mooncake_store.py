@@ -564,6 +564,19 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if self.config.tenant_id != DEFAULT_TENANT_ID:
                     setup_kwargs["tenant_id"] = self.config.tenant_id
 
+                # L41 L3: MC_FORCE_MNNVL (set for PD KV transfer) would force the store's own engine onto NVLink,
+                # which cannot reach the host-DRAM segments of remote store services; hide it during setup only.
+                _l41_mnnvl = (
+                    os.environ.pop("MC_FORCE_MNNVL", None)
+                    if transfer_engine is None
+                    and os.environ.get("SGLANG_L41_L3_NO_MNNVL", "0") == "1"
+                    else None
+                )
+                print(
+                    f"L41_L3_SETUP protocol={self.config.protocol} mnnvl_hidden={int(_l41_mnnvl is not None)} "
+                    f"reuse_te={int(transfer_engine is not None)} segment={per_rank_global_segment_size}",
+                    flush=True,
+                )
                 while True:
                     try:
                         ret_code = self.store.setup(
@@ -599,6 +612,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         )
                         for key in unsupported_kwargs:
                             setup_kwargs.pop(key, None)
+                if _l41_mnnvl is not None:
+                    os.environ["MC_FORCE_MNNVL"] = _l41_mnnvl
             if ret_code:
                 raise RuntimeError(
                     f"Failed to setup Mooncake store, error code: {ret_code}"
@@ -951,6 +966,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             suffixes = [f"_{self.mha_suffix}_conv_{i}" for i in range(conv_num)]
             if getattr(host_pool, "temporal_state_elem_size", 1) > 0:
                 suffixes = [f"_{self.mha_suffix}_temporal"] + suffixes
+            side_num = len(getattr(host_pool, "slot_state_buffers", None) or [])
+            suffixes += [f"_{self.mha_suffix}_side_{k}" for k in range(side_num)]
         elif pool_name == PoolName.DRAFT:
             # Draft pool's MLA/MHA layout is independent from the target
             # (e.g. EAGLE-MHA draft on top of an MLA target), so pick the

@@ -64,6 +64,7 @@ from sglang.srt.mem_cache.kv.router import STATE_PART
 from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.q38 import q38_mkgdn_rows32 as _g4
 from sglang.srt.runtime_context import (
     get_exec,
     get_memory,
@@ -2246,7 +2247,9 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     and (meta.query_start_loc.shape[0] in (3, 4) or (
                         meta.query_start_loc.shape[0] == 5
                         and forward_batch.batch_size >= 2
-                        and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1"))))
+                        and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") or (
+                        _g4.admits(4 * (meta.query_start_loc.shape[0] - 1))
+                        and forward_batch.batch_size >= 2))))
                 and meta.retrieve_next_token is None
                 and meta.retrieve_next_sibling is None
                 and meta.retrieve_parent_token is None)
@@ -3367,12 +3370,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 seq_len == 32 and (H, HV) == (4, 12)
                 and os.environ.get("SGLANG_Q38C_MK_GDN_M32_NORM", "0") == "1"
                 and norm_z is not None and norm_weight is not None
-                and norm_z.dtype == torch.bfloat16 and norm_weight.dtype == torch.bfloat16))
+                and norm_z.dtype == torch.bfloat16 and norm_weight.dtype == torch.bfloat16) or (
+                # G4: only behind the MK front, whose caller reads the fused norm's output
+                _g4.admits(seq_len) and (H, HV) == (4, 12)
+                and norm_z is not None and norm_weight is not None))
             and (H, HV, K, V) in ((4, 12, 128, 128), (16, 48, 128, 128))
             and layer_cache.temporal.dtype == torch.bfloat16
             and max_cache_len == 16 and packed_qkv is not None
         ):
             from sglang.kernels.ops.attention.q38_mkgdn import core
+
+            if _g4.admits(seq_len):
+                _g4.log_engaged("core", seq_len, f" grid={seq_len // 4 * HV} fused_norm=1")
 
             normalized = torch.empty_like(out) if norm_weight is not None else None
             result = core(

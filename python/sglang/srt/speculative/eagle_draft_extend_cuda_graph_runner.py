@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import torch
 
+from sglang.kernels.ops.speculative import eager2_prep as _eager2
 from sglang.srt.compilation.torch_compile_decoration import set_torch_compile_config
 from sglang.srt.kernel_plugins.nvidia.binding import (
     megakernel_graph_variants,
@@ -74,6 +75,11 @@ if _SPEC_GLUE:
     from sglang.kernels.ops.memory import spec_glue
 logger = logging.getLogger(__name__)
 _Q38C_EXTEND_TOP1_GRAPH = os.environ.get("SGLANG_Q38C_EXTEND_TOP1_GRAPH", "0") == "1"
+# LLK3 I1b (q38_ab key, read at each capture): 1 = the full-input tail takes the split partial argmax and
+# _publish finalizes it (no torch argmax); 2 = also keep the head's BF16 logits (no FP32 widening copy).
+_EXTEND_FOLD = int(os.environ.get("SGLANG_Q38_EXTEND_FOLD", "0") or 0)
+_EXTEND_FOLD_LOGGED: set = set()
+_EH_STATS = [0, 0]  # SGLANG_Q38_EAGER_EH: rounds whose own hidden copy was skipped / still made
 # the inputs the post-verify graph writes in place (SGLANG_PERFLL_RS_D1) stay out of the shared pool
 _PRIVATE_INPUTS = frozenset({"select_index"}) | (
     DRAFT_EXTEND_STAGED_INPUTS if envs.SGLANG_PERFLL_RS_D1.get() else frozenset()
@@ -120,6 +126,11 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
     loop + backend scaffolding. Overrides capture_one_shape,
     replay, can_run_graph for EAGLE-specific draft-extend semantics.
     """
+
+    # SGLANG_Q38_EAGER_EH (EAGER1): (source, its version, rows, event) of the side-stream hidden copy issued right
+    # after this round's verify forward; execute() waits on the event and skips its own copy of the same source.
+    _eh: Optional[tuple] = None
+    _eh_stream = None
 
     def __init__(
         self,
@@ -511,10 +522,18 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         full_frames = tuple(getattr(draft_graph, "_q38_full_frames", {}).values()) if bs == 1 and not served else ()
         forward_batch._q38_full_tail = bool(full_frames)
         full_topki = torch.empty((1, 1), dtype=torch.int64, device=input_ids.device) if full_frames else None
+        fold_partials = None
         if full_frames:
             key = self._make_graph_key(bs, attention_variant=attention_variant)
             self._q38_full_tails[key] = full_frames
             self._q38_full_tail_tokens[key] = full_topki
+            from sglang.kernels.ops.speculative.topk1 import _DRAFT_TOPK1_BLOCK
+
+            splits = -(-full_frames[0].weight.shape[0] // _DRAFT_TOPK1_BLOCK)
+            fold_partials = (
+                torch.empty((1, splits), dtype=torch.float32, device=input_ids.device),
+                torch.empty((1, splits), dtype=torch.int32, device=input_ids.device),
+            )
         graph_top1 = None
         if (
             _Q38C_EXTEND_TOP1_GRAPH
@@ -553,12 +572,15 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
 
             output_cache_loc_backup = forward_batch.out_cache_loc
             hidden_states_backup = forward_batch.spec_info.hidden_states
+            fold = _EXTEND_FOLD if full_frames else 0
+            forward_batch._q38_extend_bf16 = fold >= 2
 
             ret = self.model_runner.model.forward(
                 forward_batch.input_ids,
                 forward_batch.positions,
                 forward_batch,
             )
+            forward_batch._q38_extend_bf16 = False
 
             # SGLANG_Q38_HEAD_SHARD: the argmax is already reduced to ids
             head_shard_ids = ret.next_token_topk_ids
@@ -572,8 +594,20 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             if full_frames:
                 from sglang.kernels.ops.speculative.draft_full_inputs import publish
 
+                partials = None
                 if head_shard_ids is not None:
                     full_topki.copy_(head_shard_ids[:, :1])
+                elif fold:
+                    from sglang.kernels.ops.speculative.draft_full_inputs import (
+                        extend_partial_argmax,
+                    )
+
+                    partials = extend_partial_argmax(ret.next_token_logits, *fold_partials)
+                    tag = (fold, str(ret.next_token_logits.dtype))
+                    if tag not in _EXTEND_FOLD_LOGGED:
+                        _EXTEND_FOLD_LOGGED.add(tag)
+                        logger.info("LLK3_EXTEND_FOLD engaged mode=%d logits=%s splits=%d",
+                                    fold, tag[1], fold_partials[0].shape[1])
                 else:
                     torch.argmax(
                         ret.next_token_logits, dim=-1, keepdim=True, out=full_topki
@@ -583,7 +617,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                         frame, token=full_topki, hidden=ret.hidden_states,
                         seed=forward_batch.spec_info.dsa_seed_topk_capture,
                         source=draft_graph.buffers, select=forward_batch.spec_info.select_index,
-                        request_slots=forward_batch.req_pool_indices,
+                        request_slots=forward_batch.req_pool_indices, partials=partials,
                     )
                 ret.hidden_states = full_frames[0].buffers.hidden_states[:1]
             forward_batch.out_cache_loc = output_cache_loc_backup
@@ -708,6 +742,42 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             dsts.append(buffers.hidden_states[:num_tokens])
         return dsts, SmallFieldCopyPlan()
 
+    def drop_early_hidden(self) -> None:
+        """Forget an early copy no execute() consumed (an eager draft extend), ordering the stream after it."""
+        eh, self._eh = self._eh, None
+        if eh is not None:
+            self.device_module.current_stream().wait_event(eh[3])
+
+    def issue_early_hidden(self, src: Optional[torch.Tensor]) -> None:
+        """SGLANG_Q38_EAGER_EH: copy this round's verify hidden states into the static input buffer on a side
+        stream, ordered after the verify forward. Bitwise the same write as execute()'s copy; any later mismatch
+        (another source object, an in-place edit, other rows) makes execute() copy again after the event. Called
+        every non-idle verify round, so a token never outlives its round's draft extend."""
+        self.drop_early_hidden()
+        buf = self.buffers.hidden_states
+        if (
+            src is None
+            or buf is None
+            or not src.is_cuda
+            or src.is_inference()  # keeps no _version for execute()'s hit check
+            or src.dim() != 2
+            or src.shape[1] != buf.shape[1]
+            or not 0 < src.shape[0] <= buf.shape[0]
+            or self.device_module.is_current_stream_capturing()
+        ):
+            return
+        if self._eh_stream is None:
+            self._eh_stream = self.device_module.Stream(device=src.device)
+        side = self._eh_stream
+        side.wait_stream(self.device_module.current_stream())
+        n = src.shape[0]
+        with self.device_module.stream(side):
+            buf[:n].copy_(src)
+            event = self.device_module.Event()
+            event.record(side)
+        src.record_stream(side)
+        self._eh = (src, src._version, n, event)
+
     def execute(
         self,
         forward_batch: ForwardBatch,
@@ -720,6 +790,9 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
         assert forward_batch.out_cache_loc is not None
         self.deepep_adapter.replay()
         buffers = self.buffers
+        eh, self._eh = self._eh, None
+        if eh is not None:
+            self.device_module.current_stream().wait_event(eh[3])
 
         raw_bs = forward_batch.batch_size
         num_tokens = forward_batch.input_ids.shape[0]
@@ -752,6 +825,7 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             buffers.extend_seq_lens.fill_(self.captured_req_width)
 
         global_filled = False
+        e2 = False
         staged = inputs_staged or (
             _GRAPH_INPUTS
             and unpadded
@@ -831,7 +905,17 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
                     copy_dsts += [dst for dst, _ in pairs]
                     copy_srcs += [src for _, src in pairs]
                     global_filled = True
-            _grouped_foreach_copy_(copy_dsts, copy_srcs)
+            # SGLANG_Q38_EAGER2_R1 (read per call): this copy and the QSA extend metadata below as one launch
+            e2 = _eager2.R1
+            if e2:
+                _eager2.begin("R1")
+            if not (e2 and _eager2.defer_copy(copy_dsts, copy_srcs)):
+                _grouped_foreach_copy_(copy_dsts, copy_srcs)
+        elif _eager2.R1S:
+            # SGLANG_Q38_EAGER2_R1S (GLUE2, read per call): the inputs are staged, so the region holds only the
+            # QSA extend metadata (layout + row metadata as one launch)
+            e2 = True
+            _eager2.begin("R1")
         if host_trace.ENABLED:
             host_trace.mark(host_trace.EXA)
 
@@ -844,9 +928,19 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             and forward_batch.spec_info.hidden_states.shape[1]
             == buffers.hidden_states.shape[1]
         ):
-            buffers.hidden_states[:num_tokens].copy_(
-                forward_batch.spec_info.hidden_states
+            src = forward_batch.spec_info.hidden_states
+            hit = (
+                eh is not None
+                and src is eh[0]
+                and src._version == eh[1]
+                and num_tokens == eh[2]
             )
+            if not hit:
+                buffers.hidden_states[:num_tokens].copy_(src)
+            if eh is not None:
+                _EH_STATS[0 if hit else 1] += 1
+                if _EH_STATS[0 if hit else 1] == 1:
+                    logger.info("Q38_EAGER_EH_%s rows=%d", "ENGAGED" if hit else "MISS", num_tokens)
 
         # TODO(ch-wan): support num_token_non_padded
         if self.require_gathered_buffer and not global_filled:
@@ -904,6 +998,8 @@ class EAGLEDraftExtendCudaGraphRunner(DecodeCudaGraphRunner):
             spec_info=forward_batch.spec_info,
         )
         self.draft_extend_attn_backend.init_forward_metadata_out_graph(fb_view)
+        if e2:
+            _eager2.end()
         if host_trace.ENABLED:
             host_trace.mark(host_trace.EXB)
 

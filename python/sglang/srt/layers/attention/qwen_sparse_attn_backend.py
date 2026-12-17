@@ -68,6 +68,10 @@ logger = logging.getLogger(__name__)
 
 
 _TRTLLM_SPARSE_PAGE_SIZE = 64
+# HANG1: the sparse decode FMHA reads valid_counts / packed K/V that the kernel right before it writes, and the
+# trtllm-gen kernel reads seq_lens before its PDL wait; a PDL launch next to an early-triggering producer can hang
+# it at a count change (new request). SGLANG_Q38_QSA_FMHA_PDL=1 restores the PDL launch (A/B only).
+_QSA_FMHA_PDL = os.environ.get("SGLANG_Q38_QSA_FMHA_PDL", "0") == "1"
 _Q38_ATTN_CORE_V1 = os.environ.get("Q38_ATTN_CORE_V1", "0") == "1"
 _Q38C_ATTN_CORE_TP4 = os.environ.get("SGLANG_Q38C_ATTN_CORE_TP4", "0") == "1"
 _Q38C_GLUE_MERGE = os.environ.get("SGLANG_Q38C_GLUE_MERGE", "0") == "1"
@@ -3575,6 +3579,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             bmm1_scale=layer.scaling,
             bmm2_scale=1.0,
             multi_ctas_kv_counter_buffer=self._trtllm_counters[key],
+            enable_pdl=_QSA_FMHA_PDL,
         )
         return output.reshape(q.shape[0], -1)
 

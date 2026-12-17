@@ -29,6 +29,8 @@ import multiprocessing as mp
 import os
 import random
 import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -928,6 +930,7 @@ class Engine(EngineScoreMixin, EngineBase):
             and not get_exec().moe.is_ep_joiner
         )
         prelaunched_schedulers = {}
+        ctx_gpus = []
 
         if not use_dp_controller or prelaunch_dp_schedulers:
             # Launch tensor parallel scheduler processes
@@ -948,6 +951,7 @@ class Engine(EngineScoreMixin, EngineBase):
                         + ((pp_rank % pp_size_per_node) * tp_size_per_node)
                         + (tp_rank % tp_size_per_node) * get_device().gpu_id_step
                     )
+                    ctx_gpus.append(gpu_id)
 
                     with maybe_reindex_device_id(gpu_id) as gpu_id:
                         if prelaunch_dp_schedulers:
@@ -1004,6 +1008,8 @@ class Engine(EngineScoreMixin, EngineBase):
 
         def wait_for_ready():
             infos = _wait_for_scheduler_ready(scheduler_pipe_readers, scheduler_procs)
+            if os.environ.get("SGLANG_Q38_CTX_ALL_GPUS", "0") == "1":
+                _q38_ctx_holder(ctx_gpus or list(range(torch.cuda.device_count())))
             if any("kv_event_sources" in info for info in infos):
                 # Both gRPC entrypoints consume the first scheduler info. Keep
                 # the sources from every local scheduler, not just the first.
@@ -1884,6 +1890,25 @@ class Engine(EngineScoreMixin, EngineBase):
         self.collective_rpc("save_sharded_model", **kwargs)
 
     # score() and async_score() are provided by EngineScoreMixin
+
+
+_Q38_CTX_HOLDER = '''
+import os, sys, time, torch
+ppid = os.getppid()
+ts = [torch.zeros(1, device=f"cuda:{int(g)}") for g in sys.argv[1].split(",")]
+torch.cuda.synchronize()
+print("Q38_CTX_UP", flush=True)
+while os.getppid() == ppid:
+    time.sleep(5)
+'''
+
+
+def _q38_ctx_holder(gpu_ids):
+    # SKEW1: a CUDA context created on each worker GPU after the workers' own (sidecar test: TEP4 B1 -0.12 ms, PDL hop
+    # 2.02 -> 1.6 us on ranks 1-3); one created before them does nothing. Held by a child until this process exits.
+    p = subprocess.Popen([sys.executable, "-c", _Q38_CTX_HOLDER, ",".join(map(str, gpu_ids))], stdout=subprocess.PIPE)
+    line = p.stdout.readline().decode()
+    logger.info("SGLANG_Q38_CTX_ALL_GPUS: context holder pid %d on GPUs %s: %s", p.pid, gpu_ids, line.strip())
 
 
 def _set_envs_and_config(server_args: ServerArgs):

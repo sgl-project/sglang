@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from contextlib import contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, List, Optional, Tuple
@@ -649,6 +650,17 @@ def _sharded_sampling_applies(
     )
 
 
+def _race_argmax_on() -> bool:
+    # GLUE1: only the synthetic real-draft-token mode reads a bonus argmax after a race sample
+    from sglang.srt.speculative.spec_utils import SIMULATE_ACC_LEN, SIMULATE_ACC_TOKEN_MODE
+
+    return (
+        os.environ.get("SGLANG_Q38_RACE_ARGMAX", "0") == "1"
+        and SIMULATE_ACC_LEN > 0
+        and SIMULATE_ACC_TOKEN_MODE == "real-draft-token"
+    )
+
+
 def _race_sampling_on() -> bool:
     # GB300 TEP verify: sampled top_k <= 20 rows race on the vocabulary shards.
     from sglang.srt.layers.dp_attention import is_sm103_tep
@@ -734,7 +746,7 @@ def eagle_sample(
     vocab_shard = (
         logits_output.next_token_logits_vocab_shard if _SHARDED_VERIFY else None
     )
-    race_target = None
+    race_target = race_amax = None
     if (
         vocab_shard is not None
         and _race_sampling_on()
@@ -752,13 +764,22 @@ def eagle_sample(
     ):
         from sglang.srt.speculative.sharded_topk_race import race_target_tokens
 
+        # GLUE1 SGLANG_Q38_RACE_ARGMAX (read per call): the synthetic-acceptance bonus argmax comes from the
+        # race's exchanged top-20 keys (written by its final kernel) instead of a second key pass and NCCL gather
+        if _race_argmax_on():
+            race_amax = torch.empty(
+                next_token_logits.shape[0], dtype=torch.int64, device=device
+            )
         race_target = race_target_tokens(
             next_token_logits,
             vocab_shard,
             sampling_info,
             verify_input.draft_token_num,
             get_parallel().tp_group,
+            amax=race_amax,
         )
+        if race_target is None:
+            race_amax = None
     if (
         vocab_shard is not None
         and race_target is None
@@ -1217,13 +1238,16 @@ def eagle_sample(
 
             # Use target argmax as the synthetic bonus for non-greedy requests.
             if target_predict is None or sparse_bonus_argmax or vocab_shard is not None:
-                if topk_ids is None and vocab_shard is None:
-                    bonus_ids = canonical_topk_ids
+                if race_amax is not None and topk_ids is None:
+                    target_predict = race_amax.reshape(bs, verify_input.draft_token_num)
                 else:
-                    bonus_ids = topk_ids
-                target_predict = _target_argmax(
-                    next_token_logits, vocab_shard, bonus_ids
-                ).reshape(bs, verify_input.draft_token_num)
+                    if topk_ids is None and vocab_shard is None:
+                        bonus_ids = canonical_topk_ids
+                    else:
+                        bonus_ids = topk_ids
+                    target_predict = _target_argmax(
+                        next_token_logits, vocab_shard, bonus_ids
+                    ).reshape(bs, verify_input.draft_token_num)
         if chain:
             accept_lens, accept_index = _chain_accept(
                 predict=predict,
@@ -1368,6 +1392,27 @@ def _verify_outputs(
 
 
 _DECODE_ALLOC = envs.SGLANG_PERFLL_HOST_DECODE_ALLOC.get()
+# SGLANG_Q38_EAGER_H2D (default off; read per call, q38_ab toggles it; EAGER1): the decode KV lengths built on the
+# host go to the device on a side stream that waits on nothing, instead of on the schedule stream behind the WAR
+# barrier (the previous draft extend), where they sat on the next forward's critical path.
+_EAGER_H2D = os.environ.get("SGLANG_Q38_EAGER_H2D", "0") == "1"
+_H2D_STREAMS: dict = {}
+
+
+def _h2d_off_war(cpu_tensors, device):
+    """The same non_blocking copies as .to(device, non_blocking=True), issued on a side stream; the current stream
+    waits for them (an event long complete by the time it gets there) and keeps the outputs alive for its own use."""
+    dm = torch.get_device_module(device)
+    cur = dm.current_stream()
+    side = _H2D_STREAMS.get(cur.device)
+    if side is None:
+        side = _H2D_STREAMS[cur.device] = dm.Stream(device=cur.device)
+    with dm.stream(side):
+        outs = [t.to(device=device, non_blocking=True) for t in cpu_tensors]
+    cur.wait_stream(side)
+    for t in outs:
+        t.record_stream(cur)
+    return outs
 
 
 def eagle_prepare_for_decode(batch: ScheduleBatch):
@@ -1439,8 +1484,13 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
 
     # non_blocking H2D: a blocking .to() syncs the schedule stream, which the WAR
     # barrier has chained to the prev forward -> host stalls a full forward.
-    cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
-    nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+    if _EAGER_H2D and _is_cuda and not torch.cuda.is_current_stream_capturing():
+        cur_kv_lens_device, nxt_kv_lens_device = _h2d_off_war(
+            (cur_kv_lens_cpu, nxt_kv_lens_cpu), batch.device
+        )
+    else:
+        cur_kv_lens_device = cur_kv_lens_cpu.to(device=batch.device, non_blocking=True)
+        nxt_kv_lens_device = nxt_kv_lens_cpu.to(device=batch.device, non_blocking=True)
     tree_cache = batch.tree_cache
     req_to_token_pool = batch.req_to_token_pool
     req_pool_indices = batch.req_pool_indices

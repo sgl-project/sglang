@@ -178,6 +178,7 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 
 logger = logging.getLogger(__name__)
+_L42_L3_LOG = os.environ.get("SGLANG_L42_L3_LOG", "0") == "1"
 device_module = get_device_module()
 _HC_PIGGYBACK = envs.SGLANG_PERFLL_HOST_HC_PIGGYBACK.get()
 # SGLANG_HICACHE_GROUPED_DEVICE_FREES (default off): a tree step's, or a write-back batch's,
@@ -2916,6 +2917,12 @@ class UnifiedRadixCache(BasePrefixCache):
             return
 
         allocated_tokens = len(host_indices)
+        if _L42_L3_LOG and completed_tokens > 0:
+            # L42 12-09: per-request L3 load-back size and wait (prefetch start -> result handled)
+            logger.info(
+                f"L42_L3_PREFETCH tok={completed_tokens} alloc={allocated_tokens} "
+                f"ms={(time.monotonic() - operation.start_time) * 1000:.1f}"
+            )
         if completed_tokens < allocated_tokens:
             self._resolve_storage_prefetch_tokens(
                 request,

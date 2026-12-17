@@ -33,6 +33,7 @@ import os
 
 import torch
 
+from sglang.kernels.ops.speculative import eager2_prep as _eager2
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.input_buffers import (
     INDEX_SEMANTIC_BUFFERS,
@@ -68,6 +69,9 @@ def _grouped_foreach_copy_(dsts: List[torch.Tensor], srcs: List[torch.Tensor]) -
                 dst.copy_(src)
 
     if dsts and dsts[0].is_cuda:
+        # SGLANG_Q38_EAGER2_R3: inside the verify runner's eager2 region the copy joins the region's single launch
+        if _eager2.active() and _eager2.defer_copy(dsts, srcs):
+            return
         if _FIELD_COPY:
             from sglang.kernels.ops.memory.small_field_copy import (
                 cached_small_field_copy,
@@ -556,6 +560,12 @@ class CudaGraphBufferRegistry:
             dst.copy_(src)
 
         # Phase 3: post-fill hooks (compute-then-write slots).
+        if _eager2.active() and any(
+            s.enabled and s.buffer is not None and s.post_fill is not None and s.name not in skip_slots
+            and s.name not in paired
+            for s in self._slots.values()
+        ):
+            _eager2.flush()  # SGLANG_Q38_EAGER2_R3: a hook may read what the region deferred
         for slot in self._slots.values():
             if (
                 not slot.enabled
@@ -654,6 +664,8 @@ class CudaGraphBufferRegistry:
             _grouped_foreach_copy_(gpu_dsts, gpu_srcs)
         for dst, src in cpu_pairs:
             dst.copy_(src)
+        if _eager2.active() and any(slot.name not in paired for slot in post_fills):
+            _eager2.flush()  # SGLANG_Q38_EAGER2_R3: a hook may read what the region deferred
         for slot in post_fills:
             if slot.name not in paired:
                 slot.post_fill(slot.buffer, forward_batch, ctx)

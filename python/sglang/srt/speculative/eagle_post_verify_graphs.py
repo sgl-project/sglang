@@ -39,6 +39,8 @@ _SIM_PREDRAW = envs.SGLANG_PERFLL_HOST_SIM_PREDRAW.get()
 _BONUS_DTYPE = torch.int64 if envs.SGLANG_PERFLL_STEP5A_BONUS_I64.get() else torch.int32
 # SGLANG_PERFLL_STEP5A_SEQ_LENS: a batch's lengths may be a slot's new_seq_lens output
 _STAGED_SEQ_LENS = envs.SGLANG_PERFLL_STEP5A_SEQ_LENS.get()
+# TOPX1 hang hunt (k3 real-verify warmup hang): log each new post-verify key state and each capture per rank
+_PV_DEBUG = os.environ.get("SGLANG_Q38_PV_DEBUG", "0") == "1"
 
 
 def simulated_acc_len_generator(seed: int) -> torch.Generator:
@@ -232,6 +234,9 @@ class EaglePostVerifyGraphs:
                 if self._rs_d1 is not None and logits_output.hidden_states is not None
                 else 0
             ),
+            # GLUE1 keys read inside the graph body: a q38_ab arm captures its own post-verify graphs
+            os.environ.get("SGLANG_Q38_RACE_ARGMAX", "0"),
+            os.environ.get("SGLANG_Q38_TOP20_V2", "0"),
         )
 
     def _make_slot(
@@ -497,6 +502,8 @@ class _PostVerifyGraphs:
             state = self._states[key] = SimpleNamespace(
                 warmups=0, turn=0, slots=[None, None]
             )
+            if _PV_DEBUG:
+                logger.info("Q38_PV_DEBUG new key state #%d key=%s", len(self._states), key)
         turn, state.turn = state.turn, state.turn ^ 1
         if host_trace.ENABLED:
             host_trace.mark(host_trace.PVA)
@@ -531,6 +538,8 @@ class _PostVerifyGraphs:
                 with post_verify_late_join.side_commit_tiling():
                     self._commit(slot, outputs)
                 return outputs[:6]
+            if _PV_DEBUG:
+                logger.info("Q38_PV_DEBUG capture start key=%s turn=%d", key, turn)
             self._capture(slot)
         if not getattr(slot, "replay_attested", False):
             logger.info(
@@ -539,7 +548,11 @@ class _PostVerifyGraphs:
                 "track_indices" in slot.staged, slot.load_plan is not None,
             )
             slot.replay_attested = True
+        if host_trace.ENABLED:
+            host_trace.gpu_mark(host_trace.PB)
         slot.graph.replay()
+        if host_trace.ENABLED:
+            host_trace.gpu_mark(host_trace.PE)
         self._main_done.record()
         self._side_stream.wait_event(self._main_done)
         with torch.cuda.stream(self._side_stream):

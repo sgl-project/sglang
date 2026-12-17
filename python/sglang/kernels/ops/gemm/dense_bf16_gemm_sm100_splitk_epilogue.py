@@ -14,6 +14,7 @@ use kernel coordinates: kernel-M carries public N and kernel-N carries public M.
 from __future__ import annotations
 
 import dataclasses
+import os
 
 import cuda.bindings.driver as _cuda
 import cutlass
@@ -352,6 +353,9 @@ _GATE_TILE_ALIGN_BYTES = 16
 class SplitKDenseGemmKernel:
     """Standalone BF16/FP16 GEMM with a cluster-local split-K reduction."""
 
+    # LLGF1 SGLANG_Q38_HC_REAL_SMEM: _get_compiled_splitk_kernel may lower it; the default is the whole SM (stock).
+    launch_smem = utils.get_smem_capacity_in_bytes("sm_100")
+
     def __init__(
         self,
         *,
@@ -361,8 +365,12 @@ class SplitKDenseGemmKernel:
         epilogue_mode: str = "none",
         epilogue_scale: float = 1.0,
         epilogue_group: int = 1,
+        early_trigger: bool = False,
+        upf: bool = False,
     ) -> None:
         self.acc_dtype = cutlass.Float32
+        self.early_trigger = early_trigger
+        self.upf = upf
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
         self.cta_k = _CTA_K
@@ -441,7 +449,7 @@ class SplitKDenseGemmKernel:
             ),
             block=(self.threads_per_cta, 1, 1),
             cluster=self.cluster_shape,
-            smem=cute.Int64(utils.get_smem_capacity_in_bytes("sm_100")),
+            smem=cute.Int64(self.launch_smem),
             stream=stream,
             use_pdl=self.use_pdl,
         )
@@ -665,6 +673,10 @@ class SplitKDenseGemmKernel:
         stages = self.num_ab_stage
         if cutlass.const_expr(not is_a and self.use_pdl):
             cute.arch.griddepcontrol_wait()
+        # SKEW1: release dependents before the weight loop, which blocks on bar_empty once k tiles exceed the stages
+        # (i.e. on the activations). Scheduling only: dependents still griddepcontrol.wait for this grid's completion.
+        if cutlass.const_expr(is_a and self.use_pdl and self.early_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
 
         empty_phase = cutlass.Int32(1)
         for k_tile in cutlass.range(k_tile_count, unroll=1):
@@ -689,7 +701,7 @@ class SplitKDenseGemmKernel:
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
 
-        if cutlass.const_expr(is_a and self.use_pdl):
+        if cutlass.const_expr(is_a and self.use_pdl and not self.early_trigger):
             cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(not is_a and self.has_bias):
             cute.arch.mbarrier_arrive(bar_tma_epilog)
@@ -853,6 +865,22 @@ class SplitKDenseGemmKernel:
                 )
                 rBiasAcc.store(rBias.load().to(self.acc_dtype))
 
+        # HCK1 SGLANG_Q38_HC_UPF: the gate epilogue's mX loads issue right after the grid wait, overlapping the
+        # activation TMA and the MMA, instead of after the MMA + TMEM load + smem staging (same loads and math).
+        pf_vals = []
+        if cutlass.const_expr(self.upf and self.epilogue_mode == "gate"):
+            if cutlass.const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
+            pf_rows = cute.size(mOut, mode=[0])
+            pf_hs = cute.size(mOut, mode=[1])
+            pf_jpt = self.cta_m // self.epilogue_group
+            for pf_it in cutlass.range_constexpr((pf_jpt * self.cta_n) // self.epilog_threads):
+                pf_elem = pf_it * self.epilog_threads + epi_tid
+                pf_m = n_idx * self.cta_n + pf_elem // pf_jpt
+                pf_mc = cutlass.select_(pf_m < pf_rows, pf_m, pf_rows - 1)
+                pf_j = bidx * pf_jpt + pf_elem % pf_jpt
+                for pf_g in cutlass.range_constexpr(self.epilogue_group):
+                    pf_vals.append(mX[pf_mc, pf_g * pf_hs + pf_j].to(cutlass.Float32))
         cute.arch.mbarrier_wait(bar_mma_epilog, 0)
         _tcgen05_fence(before=False)
         cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
@@ -945,7 +973,10 @@ class SplitKDenseGemmKernel:
                         gated = cutlass.Float32(0.0)
                         for g in cutlass.range_constexpr(group):
                             sig = gate_tile[j_local * group + g, m_local]
-                            xv = mX[m_global, g * hs + j_global].to(cutlass.Float32)
+                            if cutlass.const_expr(self.upf):
+                                xv = pf_vals[it * group + g]
+                            else:
+                                xv = mX[m_global, g * hs + j_global].to(cutlass.Float32)
                             gated = gated + sig * xv
                         mOut[m_global, j_global] = (gated * self.epilogue_scale).to(
                             c_dtype
@@ -1122,6 +1153,11 @@ def _to_cute_swap(a, b, out, bias):
 _SPLITK_COMPILE_CACHE: dict = {}
 
 
+def splitk_early_trigger() -> bool:
+    # SKEW1 SGLANG_Q38_SPLITK_EARLY_TRIGGER, read per call (q38_ab key); compile-cache key in both split-K files.
+    return os.environ.get("SGLANG_Q38_SPLITK_EARLY_TRIGGER", "0") == "1"
+
+
 def _get_compiled_splitk_kernel(
     dtype,
     tactic: SplitKTactic,
@@ -1132,7 +1168,16 @@ def _get_compiled_splitk_kernel(
     epilogue_scale: float = 1.0,
     epilogue_group: int = 1,
 ):
+    # LLGF1: launch with the smem the kernel allocates (its own accounting + gate tile + 1 KB) instead of the whole
+    # SM, so PDL successors can become resident beside it. Read per call (q38_ab key); same code and bits.
+    real_smem = os.environ.get("SGLANG_Q38_HC_REAL_SMEM", "0") == "1"
+    early_trigger = splitk_early_trigger()
+    # HCK1: gate-epilogue operand prefetch, read per call (q38_ab key); same bits.
+    upf = os.environ.get("SGLANG_Q38_HC_UPF", "0") == "1"
     key = (
+        real_smem,
+        early_trigger,
+        upf,
         dtype,
         tactic,
         use_pdl,
@@ -1158,7 +1203,14 @@ def _get_compiled_splitk_kernel(
         epilogue_mode=epilogue_mode,
         epilogue_scale=epilogue_scale,
         epilogue_group=epilogue_group,
+        early_trigger=early_trigger,
+        upf=upf,
     )
+    if real_smem:
+        need = _smem_bytes(tactic, tactic.ab_stages)
+        if epilogue_mode == "gate":
+            need = _align_up(need, _GATE_TILE_ALIGN_BYTES) + tactic.mma_m * tactic.mma_n * _FP32_BYTES
+        kernel.launch_smem = int(need) + 1024
     compile_tensors = _make_compile_repr_tensors(
         dtype, has_bias, *leading_dims, epilogue_mode=epilogue_mode
     )

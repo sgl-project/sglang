@@ -75,6 +75,7 @@ from sglang.srt.utils import (
     is_npu,
     is_shm_available,
     is_sm103,
+    is_sm107,
     is_xpu,
 )
 from sglang.srt.utils.custom_op import register_custom_op
@@ -709,7 +710,7 @@ class GroupCoordinator:
         # Bypass the function if we are using only 1 GPU.
         if self.world_size == 1:
             return input_
-        if self.world_size == 4 and input_.dtype == torch.bfloat16 and is_sm103():
+        if self.world_size == 4 and input_.dtype == torch.bfloat16 and (is_sm103() or is_sm107()):
             from sglang.srt.distributed.device_communicators import tep_tp_sum
 
             out = tep_tp_sum.all_reduce(self, input_)

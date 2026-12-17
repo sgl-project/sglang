@@ -64,13 +64,13 @@ def _check(result, what):
     return result[1] if len(result) == 2 else result[1:]
 
 @cache
-def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0):
+def _kernel(device, hk, hv, dt_bf16, fused_norm, norm_f32, vrows, variant=0, early_hist=0, store_o=1):
     from cuda.bindings import driver as cu, nvrtc
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("prewarm MK_GDN before graph capture")
     defs = dict(TT=4, HK=hk, HV=hv, DT_BF16=int(dt_bf16),
                 FUSED_NORM=int(fused_norm), NORM_F32=int(norm_f32),
-                VROWS=vrows, STORE_O=1, TRIGGER=2, PROF=0, NW=4, MINB=1)
+                VROWS=vrows, STORE_O=store_o, TRIGGER=2, PROF=0, NW=4, MINB=1, EARLY_HIST=early_hist)
     if variant:
         defs["FLAT_STORES"] = 1
         import logging
@@ -113,8 +113,11 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
                 and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") and not (
                 rows == 32 and (hk,hv) == (4,12)
                 and normalized is not None and norm_weight is not None
-                and os.environ.get("SGLANG_Q38C_MK_GDN_M32_NORM", "0") == "1"))):
-        raise ValueError("MK_GDN supports M4/M8/M12; TP4 M16 needs MK_GDN_WIDE")
+                and os.environ.get("SGLANG_Q38C_MK_GDN_M32_NORM", "0") == "1") and not (
+                rows in (20, 24, 28, 32) and (hk,hv) == (4,12)
+                and normalized is not None and norm_weight is not None
+                and os.environ.get("SGLANG_Q38_MK_GDN_ROWS32", "0") == "1"))):
+        raise ValueError("MK_GDN supports M4/M8/M12; TP4 M16 needs MK_GDN_WIDE, M20-M32 MK_GDN_ROWS32")
     if qkv.dtype != torch.bfloat16 or checkpoint.dtype != torch.bfloat16:
         raise ValueError("MK_GDN requires BF16 activations/checkpoint")
     if qkv.stride(1) != 1 or qkv.stride(0) % 8 or qkv.data_ptr() % 16:
@@ -144,9 +147,13 @@ def core(qkv, a, b, A_log, dt_bias, checkpoint, ring_d, ring_k, ring_g,
         cache_base=ptr(cache_base), is_flush=ptr(is_flush), norm_w=ptr(norm_weight),
         scale=0, eps=eps, qscale=128**-0.5, y=ptr(y), y_stride=y.stride(0),
         o_out=ptr(out), prof=0)
+    # GDN1 (read per call, in the compile key; same bits): EARLY_HIST loads the committed ring history before the PDL
+    # wait; NO_O drops the raw o_out store, which nothing reads when the norm is fused.
+    early_hist = int(os.environ.get("SGLANG_Q38_MK_GDN_EARLY_HIST", "0") == "1")
+    store_o = int(not (fused and os.environ.get("SGLANG_Q38_MK_GDN_NO_O", "0") == "1"))
     _, fn = _kernel(qkv.device.index, hk, hv, dt_bias.dtype==torch.bfloat16,
                     fused, norm_weight is not None and norm_weight.dtype==torch.float32, vrows,
-                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused))
+                    int(_BS1_VARIANT and rows == 4 and hk == 4 and hv == 12 and fused), early_hist, store_o)
     cfg = cu.CUlaunchConfig()
     cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = rows//4*hv*(128//vrows), 1, 1
     cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = 128, 1, 1

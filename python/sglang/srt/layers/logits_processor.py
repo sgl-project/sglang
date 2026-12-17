@@ -68,6 +68,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
     get_parallel,
+    get_spec,
 )
 from sglang.srt.utils.common import (
     is_cpu,
@@ -95,9 +96,19 @@ _UNQUANTIZED_LM_HEAD_METHODS = {
 _autotune_run_lm_head: Optional[bool] = None
 _Q38_LM_HEAD_ARTIFACTS = os.environ.get("SGLANG_Q38C_LM_HEAD_ARTIFACTS", "")
 _BF16_GEMM_PINS = bool(envs.SGLANG_BF16_GEMM_PIN_FILE.get())
+_LMHEAD_DIE_LOCAL = os.environ.get("SGLANG_Q38_LMHEAD_DIE_LOCAL", "0") == "1"
+
+
+_LMHEAD_WSK = os.environ.get("SGLANG_Q38_LMHEAD_WSK", "0") == "1"
 
 
 def _lm_head_matmul(hidden_states: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    if _LMHEAD_WSK:
+        from sglang.srt.layers import q38_lmhead_wsk
+
+        logits = q38_lmhead_wsk.matmul(hidden_states, weight)
+        if logits is not None:
+            return logits
     return torch.matmul(hidden_states.to(weight.dtype), weight.T)
 
 
@@ -115,6 +126,11 @@ _head_shard_seen = set()
 _HEAD_SHARD_PEER = os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER", "0") == "1"
 _HEAD_SHARD_PEER_ROWS = int(os.environ.get("SGLANG_Q38_HEAD_SHARD_PEER_ROWS", "384"))
 _head_shard_peer = None
+# L3 draftfix c (SGLANG_Q38_DRAFT_SHARD_TOP1): under a TP lm head without attention DP, the MTP draft's greedy top-1
+# (decode steps and draft-extend) is reduced on each rank's vocabulary shard into sharded_verify keys and exchanged,
+# in place of the logits all-gather + cast + split argmax. Off by default.
+_DRAFT_SHARD_TOP1 = os.environ.get("SGLANG_Q38_DRAFT_SHARD_TOP1", "0") == "1"
+_draft_shard_top1_seen = set()
 
 
 def _get_head_shard_peer(dim: int):
@@ -443,6 +459,8 @@ class LogitsMetadata:
     # The FN native top-1 consumer widens BF16 logits to FP32 at each load.
     # Keeping the head's unchanged BF16 output avoids a separate full-vocab copy.
     q38c_native_top1: bool = False
+    # LLK3 I1b mode 2: the draft-extend full-input tail reads the head's BF16 logits directly.
+    q38_extend_bf16: bool = False
 
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
@@ -486,6 +504,7 @@ class LogitsMetadata:
             capture_hidden_mode=forward_batch.capture_hidden_mode,
             next_token_logits_buffer=forward_batch.next_token_logits_buffer,
             q38c_native_top1=getattr(forward_batch, "_q38c_native_top1", False),
+            q38_extend_bf16=getattr(forward_batch, "_q38_extend_bf16", False),
             extend_return_logprob=extend_return_logprob,
             extend_return_top_logprob=extend_return_top_logprob,
             extend_token_ids_logprob=extend_token_ids_logprob,
@@ -594,6 +613,16 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping < 0
         ):
             self.final_logit_softcapping = None
+        self.draft_shard_top1 = (
+            _DRAFT_SHARD_TOP1
+            and self.do_tensor_parallel_all_gather
+            and not self.use_attn_tp_group
+            and not self.do_tensor_parallel_all_gather_dp_attn
+            and not self.use_tp_lm_head_all_to_all
+            and not return_full_logits
+            and self.final_logit_softcapping is None
+        )
+        self._draft_top1_values = None
         self.head_shard = (
             _HEAD_SHARD
             and self.use_attn_tp_group
@@ -750,6 +779,15 @@ class LogitsProcessor(nn.Module):
                     hidden_states=hidden_states_to_store,
                     mm_input_embeds=logits_metadata.mm_input_embeds,
                 )
+            draft_top1 = self._draft_shard_top1(pruned_states, lm_head, logits_metadata)
+            if draft_top1 is not None:
+                return LogitsProcessorOutput(
+                    next_token_logits=draft_top1[0],
+                    next_token_topk_ids=draft_top1[1],
+                    hidden_states=hidden_states_to_store,
+                    last_hidden_states=last_hidden_states_to_store,
+                    mm_input_embeds=logits_metadata.mm_input_embeds,
+                )
             head_shard_k = self._head_shard_k(pruned_states, lm_head, logits_metadata)
             if head_shard_k:
                 if (logits_metadata.forward_mode, head_shard_k) not in _head_shard_seen:
@@ -874,6 +912,58 @@ class LogitsProcessor(nn.Module):
             valid=indices.num_org_elements,
             vocab_size=self.vocab_size,
         )
+
+    def _draft_shard_top1(
+        self,
+        pruned_states: torch.Tensor,
+        lm_head: VocabParallelEmbedding,
+        logits_metadata: LogitsMetadata,
+    ):
+        """L3 draftfix c: (stand-in values [rows, 1] fp32 zeros, top-1 ids [rows, 1] int64) of an MTP draft decode
+        step or draft extend, which the draft worker takes as an argmax already reduced to ids (the
+        next_token_topk_ids path of SGLANG_Q38_HEAD_SHARD); None keeps the gathered logits. Same decision on every
+        rank: the row count, the mode and static config."""
+        mode = logits_metadata.forward_mode
+        rows = pruned_states.shape[0]
+        if not (
+            self.draft_shard_top1
+            and getattr(self, "_q38_is_draft_lm_head", False)
+            and (mode.is_decode() or mode.is_draft_extend_v2())
+            and rows > 0
+            and isinstance(lm_head, VocabParallelEmbedding)
+            and lm_head.shard_indices.num_added_elements_padded == 0
+            and (get_spec().speculative_eagle_topk or 1) == 1
+            and get_spec().speculative_token_map is None
+            and not get_spec().speculative_use_rejection_sampling
+        ):
+            return None
+        from sglang.srt.speculative import sharded_verify as sv
+
+        indices = lm_head.shard_indices
+        shard = sv.VocabShard(
+            start=indices.org_vocab_start_index,
+            valid=indices.num_org_elements,
+            vocab_size=self.vocab_size,
+        )
+        nan_mode = 1 if mode.is_decode() else 2  # draft_topk1_postprocess / torch.argmax NaN order
+        logits = self._get_shard_logits(pruned_states, lm_head)
+        ids = sv.sharded_top1_tokens(logits, shard, get_parallel().tp_group, nan_mode).view(rows, 1)
+        # Graph warmups run eagerly before each capture, so the zeros are written before any graph reads them.
+        values = self._draft_top1_values
+        if values is None or values.shape[0] < rows:
+            values = self._draft_top1_values = torch.zeros(
+                (max(rows, 256), 1), dtype=torch.float32, device=pruned_states.device
+            )
+        key = (nan_mode, rows)
+        if key not in _draft_shard_top1_seen:  # once per mode and row count, at warmup / graph capture
+            _draft_shard_top1_seen.add(key)
+            exchange = "ll" if rows <= sv._LL_MAX_ROWS and sv._ll_state else "nccl"
+            print(
+                f"L3DRAFT_SHARD_TOP1_ENGAGED mode={'decode' if nan_mode == 1 else 'extend'} rows={rows} "
+                f"exchange={exchange} splits={sv.key_splits(logits.shape[-1])}",
+                flush=True,
+            )
+        return values[:rows], ids
 
     def _get_shard_logits(
         self, hidden_states: torch.Tensor, lm_head: VocabParallelEmbedding
@@ -1426,6 +1516,12 @@ class LogitsProcessor(nn.Module):
                     )
                     if logits is not None:
                         return logits
+                if _LMHEAD_DIE_LOCAL:
+                    from sglang.srt.layers import q38_lmhead_die_local
+
+                    logits = q38_lmhead_die_local.matmul(hidden_states, lm_head.weight)
+                    if logits is not None:
+                        return logits
                 if _BF16_GEMM_PINS:
                     from sglang.srt.layers import bf16_gemm_pins
 
@@ -1601,6 +1697,8 @@ class LogitsProcessor(nn.Module):
                     logits_metadata.forward_mode, logits.shape[0], logits.shape[-1],
                 )
                 self._q38c_native_top1_logged = True
+            return logits
+        if logits_metadata.q38_extend_bf16 and logits.dtype == torch.bfloat16 and softcap is None:
             return logits
         if softcap is not None:
             if logits_buffer is None or tuple(logits_buffer.shape) != tuple(

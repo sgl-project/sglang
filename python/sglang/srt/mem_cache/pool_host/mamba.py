@@ -980,11 +980,6 @@ class MambaPoolHost(HostKVCache):
         Only page-first layouts are supported for mamba storage zero-copy because
         each page slot in temporal/conv buffers is directly addressable.
         """
-        if self.slot_state_device_tensors:
-            raise NotImplementedError(
-                "Mamba storage zero-copy does not carry registered slot side "
-                "states; use a whole-page storage backend."
-            )
         assert len(indices) % self.page_size == 0
         if self.layout not in ["page_first", "page_first_direct"]:
             raise ValueError(
@@ -1014,6 +1009,10 @@ class MambaPoolHost(HostKVCache):
             for i in range(len(self.conv_state_shapes))
         ]
 
+        side_base_ptrs = [buf.data_ptr() for buf in self.slot_state_buffers]
+        side_row_bytes = [
+            buf[0].numel() * buf.element_size() for buf in self.slot_state_buffers
+        ]
         for i in range(0, len(indices), self.page_size):
             # Emit component pointers in stable order: temporal first (dropped
             # for conv-only models with no ssm state), then conv_0..conv_n.
@@ -1039,6 +1038,10 @@ class MambaPoolHost(HostKVCache):
                 )
                 ptr_list.append(conv_ptr)
                 element_size_list.append(conv_element_sizes[j])
+            # Side states are slot-major and contiguous; a page is page_size rows.
+            for k in range(len(self.slot_state_buffers)):
+                ptr_list.append(side_base_ptrs[k] + indices[i] * side_row_bytes[k])
+                element_size_list.append(self.page_size * side_row_bytes[k])
         return ptr_list, element_size_list
 
     def is_stride_page_aligned(self, page_size_bytes: int = 4096) -> bool:

@@ -161,6 +161,7 @@ from sglang.srt.utils import (
     use_intel_amx_backend,
 )
 from sglang.srt.utils.hf_transformers_utils import get_processor, get_rope_config
+from sglang.srt.q38 import q38_mkgdn_rows32 as _g4
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
@@ -1058,7 +1059,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and (hidden_states.shape[0] in (4, 8, 12) or (
                 hidden_states.shape[0] == 16 and self.attn_tp_size == 4
                 and forward_batch.batch_size >= 2
-                and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1"))
+                and os.environ.get("SGLANG_Q38C_MK_GDN_WIDE", "0") == "1") or (
+                _g4.admits(hidden_states.shape[0]) and self.attn_tp_size == 4))
             and hidden_states.shape[1] == 2560
             and self.attn_tp_size in (1, 4)
             and self._fused_in_proj_weight is not None
@@ -1070,6 +1072,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             backend = get_attn_backend()
             backend = getattr(backend, "linear_attn_backend", backend)
             if backend.q38_inproj_conv_supported(forward_batch):
+                if _g4.admits(hidden_states.shape[0]):
+                    _g4.maybe_check(self, hidden_states, forward_batch, backend)
                 normalized, _ = backend.forward_inproj_conv(
                     self.attn, forward_batch, hidden_states, self._fused_in_proj_weight,
                     norm_weight=self.norm.weight, norm_eps=self.norm.eps,

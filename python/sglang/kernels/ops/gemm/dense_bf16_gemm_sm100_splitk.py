@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import os
 import cuda.bindings.driver as _cuda
 import cutlass
 import cutlass.cute as cute
@@ -380,8 +381,10 @@ class SplitKDenseGemmKernel:
         tactic: SplitKTactic,
         use_pdl: bool,
         has_bias: bool,
+        early_trigger: bool = False,
     ) -> None:
         self.acc_dtype = cutlass.Float32
+        self.early_trigger = early_trigger
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
         self.cta_k = _CTA_K
@@ -634,6 +637,10 @@ class SplitKDenseGemmKernel:
         stages = self.num_ab_stage
         if cutlass.const_expr(not is_a and self.use_pdl):
             cute.arch.griddepcontrol_wait()
+        # SKEW1: release dependents before the weight loop, which blocks on bar_empty once k tiles exceed the stages
+        # (i.e. on the activations). Scheduling only: dependents still griddepcontrol.wait for this grid's completion.
+        if cutlass.const_expr(is_a and self.use_pdl and self.early_trigger):
+            cute.arch.griddepcontrol_launch_dependents()
 
         empty_phase = cutlass.Int32(1)
         for k_tile in cutlass.range(k_tile_count, unroll=1):
@@ -658,7 +665,7 @@ class SplitKDenseGemmKernel:
             if stage == stages - 1:
                 empty_phase = empty_phase ^ 1
 
-        if cutlass.const_expr(is_a and self.use_pdl):
+        if cutlass.const_expr(is_a and self.use_pdl and not self.early_trigger):
             cute.arch.griddepcontrol_launch_dependents()
         if cutlass.const_expr(not is_a and self.has_bias):
             cute.arch.mbarrier_arrive(bar_tma_epilog)
@@ -995,6 +1002,11 @@ def _to_cute_swap(a, b, out, bias):
     )
 
 
+def splitk_early_trigger() -> bool:
+    # SKEW1 SGLANG_Q38_SPLITK_EARLY_TRIGGER, read per call (q38_ab key); part of the compile-cache key.
+    return os.environ.get("SGLANG_Q38_SPLITK_EARLY_TRIGGER", "0") == "1"
+
+
 @functools.cache
 def _get_compiled_splitk_kernel(
     device_index: int,
@@ -1003,6 +1015,7 @@ def _get_compiled_splitk_kernel(
     use_pdl: bool,
     has_bias: bool,
     leading_dims: tuple[int, int, int],
+    early_trigger: bool = False,
 ):
     if dtype not in _SUPPORTED_TORCH_DTYPES:
         raise ValueError(
@@ -1013,7 +1026,9 @@ def _get_compiled_splitk_kernel(
         compile_tensors = _make_compile_repr_tensors(dtype, has_bias, *leading_dims)
         return cute_ext.compile(
             _bmm_bias if has_bias else _bmm_no_bias,
-            SplitKDenseGemmKernel(tactic=tactic, use_pdl=use_pdl, has_bias=has_bias),
+            SplitKDenseGemmKernel(
+                tactic=tactic, use_pdl=use_pdl, has_bias=has_bias, early_trigger=early_trigger
+            ),
             *(compile_tensors if has_bias else compile_tensors[:3]),
             _cuda.CUstream(_torch.cuda.current_stream().cuda_stream),
         )
@@ -1080,6 +1095,7 @@ def run_splitk_dense(
             use_pdl=pdl,
             has_bias=has_bias,
             leading_dims=tensors[4],
+            early_trigger=splitk_early_trigger(),
         )
         compiled(
             *(tensors[:4] if has_bias else tensors[:3]),

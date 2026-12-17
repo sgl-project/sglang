@@ -57,6 +57,9 @@ _TUNED_TACTICS = os.environ.get("SGLANG_HC_MACRO", "1").strip().lower() not in (
     "off",
 )
 
+# SGLANG_Q38_HC_DOWN_N16_MIN_ROWS: from this row count the tuned down tactic uses 16-row token tiles (0 = off).
+_DOWN_N16_MIN_ROWS = int(os.environ.get("SGLANG_Q38_HC_DOWN_N16_MIN_ROWS", "0"))
+
 
 def _tuned_tactic(m: int, n: int, k: int, SplitKTactic, validate_tactic):
     if n <= 512 and k % (128 * 16) == 0:
@@ -65,6 +68,15 @@ def _tuned_tactic(m: int, n: int, k: int, SplitKTactic, validate_tactic):
             if m <= 8
             else SplitKTactic(mma_m=64, mma_n=8, split_k=8, ab_stages=8)
         )
+        if 0 < _DOWN_N16_MIN_ROWS <= m:
+            # Same split_k 8 (same K slices and order); 16-row token tiles halve the tile count above 24 rows.
+            wide = SplitKTactic(mma_m=64, mma_n=16, split_k=8, ab_stages=8)
+            try:
+                validate_tactic(wide, m, n, k)
+                logger.info("Q38_TEP_WIDE_ENGAGED site=hc_down_n16 rows=%d n=%d k=%d", m, n, k)
+                return wide
+            except ValueError as err:
+                logger.info("Q38_TEP_WIDE_REJECTED site=hc_down_n16 rows=%d n=%d k=%d: %s", m, n, k, err)
     else:
         mma_n = 8 if m <= 8 else 16 if m <= 16 else 32
         tactic = SplitKTactic(mma_m=64, mma_n=mma_n, split_k=1, ab_stages=4)
@@ -299,9 +311,11 @@ def hc_mix_wide_gate(
     hc_count: int,
     hidden_size: int,
     release: bool = False,
+    contiguous_gate: bool = False,
 ):
     """hc_mix_wide whose down GEMM also emits the 4 block-inject gate logits (x @ w_inject.T / 4, bf16) in the
-    columns after the low-rank ones. Returns (mixed [rows, hidden], gate_logits [rows, 4])."""
+    columns after the low-rank ones. Returns (mixed [rows, hidden], gate_logits [rows, 4]); the logits are a view
+    of shared scratch unless contiguous_gate."""
     from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk_epilogue import (
         run_splitk_dense_silu_mask,
     )
@@ -320,10 +334,13 @@ def hc_mix_wide_gate(
     run_splitk_dense_silu_mask(
         x, w_cat.T, mask, t[:, :n], True, down, 1.0 / hc_count, max_m=WIDE_MAX_ROWS
     )
+    gate = t[:, lowrank:n]
+    if contiguous_gate:  # copied before the up GEMM, which keeps its early release of the next GEMM
+        gate = gate.contiguous()
     mixed = hc_up_gate(
         t, w_up_permuted_padded, x, hidden_size, lowrank, config=up, pdl=True, release=release
     )
-    return mixed, t[:, lowrank:n]
+    return mixed, gate
 
 
 @triton.jit
@@ -333,6 +350,7 @@ def _hc_inject_norm_kernel(
     hid_ptr, sgw_ptr, shared_ptr,
     HC_COUNT: tl.constexpr, HIDDEN: tl.constexpr, BLOCK: tl.constexpr,
     PDL_TRIGGER: tl.constexpr = False, HAS_SHARED: tl.constexpr = False, PDL_WAIT: tl.constexpr = False,
+    PREFETCH_W: tl.constexpr = False,
 ):
     # Adapted from TensorRT-LLM qwen4_exp_hc_inject_norm._hc_inject_norm_kernel (Apache-2.0): one program per
     # (row, stream); g = 2 * sigmoid(gate logit); hc_out = bf16(x + b * g); normed = Gemma RMSNorm of hc_out.
@@ -340,7 +358,10 @@ def _hc_inject_norm_kernel(
     # HAS_SHARED forms b = bf16(routed + sigmoid(hid . sgw) * shared), fused_gate_sigmoid_mul_add's arithmetic.
     if PDL_TRIGGER:
         tl.extra.cuda.gdc_launch_dependents()
-    if PDL_WAIT:  # launched with PDL; nothing is read before the predecessor completes
+    if PREFETCH_W:  # the norm weight is a parameter, not a predecessor's output: read it before the wait
+        cols_w = tl.arange(0, BLOCK)
+        wn = tl.load(weight_ptr + (tl.program_id(0) % HC_COUNT) * HIDDEN + cols_w, mask=cols_w < HIDDEN, other=0.0)
+    if PDL_WAIT:  # launched with PDL; no predecessor output is read before the predecessor completes
         tl.extra.cuda.gdc_wait()
     pid = tl.program_id(0).to(tl.int64)
     row = pid // HC_COUNT
@@ -360,16 +381,20 @@ def _hc_inject_norm_kernel(
     tl.store(hc_out_ptr + row * stride_out + offs, xr, mask=mask)
     x = xr.to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / HIDDEN + eps)
-    w = tl.load(weight_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    tl.store(normed_ptr + row * stride_normed + offs, (x * rstd * (1.0 + w)).to(normed_ptr.dtype.element_ty), mask=mask)
+    if not PREFETCH_W:
+        wn = tl.load(weight_ptr + offs, mask=mask, other=0.0)
+    tl.store(normed_ptr + row * stride_normed + offs,
+             (x * rstd * (1.0 + wn.to(tl.float32))).to(normed_ptr.dtype.element_ty), mask=mask)
 
 
 _INJECT_PDL_TRIGGER = os.environ.get("SGLANG_Q38_INJECT_PDL_TRIGGER", "0") == "1"
 _HC_PDL_CHAIN = os.environ.get("SGLANG_Q38_HC_PDL_CHAIN", "0") == "1"
 
 
-def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4, shared=None, pdl_trigger=None):
-    """``shared`` = (hid [rows, H], shared-gate weight [H], shared [rows, H]) folds the MoE shared-expert combine."""
+def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4, shared=None, pdl_trigger=None,
+                   pdl_wait=None):
+    """``shared`` = (hid [rows, H], shared-gate weight [H], shared [rows, H]) folds the MoE shared-expert combine.
+    ``pdl_wait`` overrides SGLANG_Q38_HC_PDL_CHAIN; True also reads the norm weight before the PDL wait."""
     rows, width = hc.shape
     hidden = width // hc_count
     hc_out = torch.empty_like(hc)
@@ -381,7 +406,8 @@ def hc_inject_norm(hc, block, gate_logits, weight, eps, hc_count=4, num_warps=4,
         hid, sgw, sh,
         HC_COUNT=hc_count, HIDDEN=hidden, BLOCK=triton.next_power_of_2(hidden),
         PDL_TRIGGER=_INJECT_PDL_TRIGGER if pdl_trigger is None else pdl_trigger, HAS_SHARED=shared is not None,
-        num_warps=num_warps, **({"PDL_WAIT": True, "launch_pdl": True} if _HC_PDL_CHAIN else {}))
+        num_warps=num_warps, **({"PDL_WAIT": True, "launch_pdl": True} if (_HC_PDL_CHAIN if pdl_wait is None else pdl_wait)
+                                 else {}), **({"PREFETCH_W": True} if pdl_wait else {}))
     return hc_out, normed
 
 

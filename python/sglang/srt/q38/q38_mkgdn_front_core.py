@@ -50,6 +50,10 @@ from cutlass.cute.runtime import from_dlpack, make_fake_stream
 
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+from sglang.kernels.ops.gemm.dense_bf16_gemm_sm100_splitk import (
+    _mbarrier_wait_acquire_cluster,
+    _store_shared_remote_v4,
+)
 
 @dsl_user_op
 def _mul_rn(a, b, *, loc=None, ip=None):
@@ -171,6 +175,7 @@ class MkGdnFront:
         pdl_count: int = -1,
         has_bias: bool = False,
         out_dtype: Type[cutlass.Numeric] = cutlass.BFloat16,
+        split_k: int = 1,
     ):
         self.acc_dtype = acc_dtype
         self.out_dtype = out_dtype
@@ -212,12 +217,28 @@ class MkGdnFront:
             self.cta_group = tcgen05.CtaGroup.ONE
             self.tma_op = cute_ext.OperationTypeEnum.SM90_TMA_LOAD
 
+        # split_k > 1: a (1, split_k, 1) cluster along grid-y; rank r accumulates K tiles
+        # [r*T/split_k, (r+1)*T/split_k) in FP32 and ranks 1.. push their partials to rank 0
+        # through DSMEM (protocol of dense_bf16_gemm_sm100_splitk); rank 0 runs the epilogue.
+        self.split_k = split_k
+        # GDN1 CP: the conv epilogue's inputs (indices, conv state rows, taps) are loaded at epilogue entry, before
+        # the PDL wait, instead of after the split-K reduce; the caller sets it (same values, same arithmetic).
+        self.conv_preload = False
+        if split_k > 1:
+            values_per_thread = cta_m * cta_n // 128
+            if use_2cta or has_bias or values_per_thread % 4:
+                raise ValueError("split_k > 1 needs 1-CTA MMA, no bias and 4k values per epilogue thread")
+            self.cluster_shape = (1, split_k, 1)
+            self.mailbox_elements = (split_k - 1) * 128 * values_per_thread
+
     def __repr__(self) -> str:
         return (
             f"TgvGemmCuteExtKernel_cta{self.cta_m}x{self.cta_n}x{self.cta_k}"
-            f"_2cta{int(self.use_2cta)}_pdl{int(self.use_pdl)}"
+            f"_2cta{int(self.use_2cta)}"
+            f"{f'_sk{self.split_k}' if self.split_k > 1 else ''}_pdl{int(self.use_pdl)}"
             f"_bias{int(self.has_bias)}"
             f"_out{self.out_dtype.__name__.lower()}"
+            f"{'_cp1' if self.conv_preload else ''}"
         )
 
     @cute.experimental.jit
@@ -244,7 +265,7 @@ class MkGdnFront:
         grid = cute.round_up(
             (
                 cute.ceil_div(c.layout.shape[0], self.cta_m),
-                cute.ceil_div(c.layout.shape[1], self.cta_n),
+                cute.ceil_div(c.layout.shape[1], self.cta_n) * self.split_k,
                 c.layout.shape[2],
             ),
             self.cluster_shape,
@@ -331,6 +352,11 @@ class MkGdnFront:
         else:
             cta_rank_in_cluster = leader_rank
             is_leader = cutlass.Boolean(True)
+        split_rank = cutlass.Int32(0)
+        n_idx = bidy
+        if cutlass.const_expr(self.split_k > 1):
+            split_rank = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+            n_idx = bidy // self.split_k
 
         # ---- SMEM A/B (DMA_Stage-staged, swizzled ComposedLayout) ----
         # alignment=1024 covers TMA's natural alignment requirements. 2-CTA
@@ -423,6 +449,15 @@ class MkGdnFront:
         bar_mma_epilog = bar_mma_epilog_arr.iterator  # Pointer[Int64]
         bar_tmem_alloc = bar_tmem_alloc_arr.iterator  # Pointer[Int64]
         tmem_base_ptr = tmem_base_arr.iterator  # Pointer[Int32]
+        mailbox = sE  # dummy operands when split_k == 1 (reduction compiled out)
+        bar_reduce = bar_mma_epilog
+        if cutlass.const_expr(self.split_k > 1):
+            mailbox = cute_ext.allocate(
+                cutlass.Float32, cute.AddressSpace.smem,
+                cute.make_layout(self.mailbox_elements), alignment=128)
+            bar_reduce = cute_ext.allocate(
+                cutlass.Int64, cute.AddressSpace.smem, cute.make_layout(1), alignment=8
+            ).iterator
 
         # ---- Barrier init (1 thread, PTX mbarrier.init is single-thread) ----
         # bar_full arrival = 2 * num_mma_ctas:
@@ -440,9 +475,12 @@ class MkGdnFront:
                 cute.arch.mbarrier_init(
                     bar_tmem_alloc, 32 + 128
                 )  # MMA + 4 EPILOG warps
+                if cutlass.const_expr(self.split_k > 1):
+                    # Rank 0's arrive-and-expect plus the peers' st.async byte credits.
+                    cute.arch.mbarrier_init(bar_reduce, 1)
 
         cute.arch.mbarrier_init_fence()
-        if cutlass.const_expr(self.use_2cta):
+        if cutlass.const_expr(self.use_2cta or self.split_k > 1):
             # Cluster-wide sync: ensure peer's barriers are visible before any
             # cross-CTA arrives. Splitting arrive/wait lets the per-CTA tile
             # setup below overlap with the cluster barrier. (Implicit
@@ -451,13 +489,24 @@ class MkGdnFront:
         else:
             cute.arch.barrier()
 
-        work_tile_info = WorkTileInfo(
-            M_idx=bidx,
-            N_idx=bidy,
-            L_idx=bidz,
-            K_idx_start=cutlass.Int32(0),
-            K_idx_end=cute.ceil_div(cute.size(mA, mode=[1]), self.cta_k),
-        )
+        if cutlass.const_expr(self.split_k > 1):
+            # Host checks the K tile count divides by split_k.
+            k_per_split = cute.ceil_div(cute.size(mA, mode=[1]), self.cta_k) // self.split_k
+            work_tile_info = WorkTileInfo(
+                M_idx=bidx,
+                N_idx=n_idx,
+                L_idx=bidz,
+                K_idx_start=split_rank * k_per_split,
+                K_idx_end=split_rank * k_per_split + k_per_split,
+            )
+        else:
+            work_tile_info = WorkTileInfo(
+                M_idx=bidx,
+                N_idx=bidy,
+                L_idx=bidz,
+                K_idx_start=cutlass.Int32(0),
+                K_idx_end=cute.ceil_div(cute.size(mA, mode=[1]), self.cta_k),
+            )
         k_tile_count = work_tile_info.K_idx_end - work_tile_info.K_idx_start
 
         # ---- CTA-to-Value maps for TMA (constexpr) ----
@@ -504,7 +553,7 @@ class MkGdnFront:
             (work_tile_info.M_idx, work_tile_info.N_idx, work_tile_info.L_idx),
         )
 
-        if cutlass.const_expr(self.use_2cta):
+        if cutlass.const_expr(self.use_2cta or self.split_k > 1):
             # Cluster sync deferred to here — tile-view setup above runs in
             # parallel with the cluster barrier latency.
             cute.arch.cluster_wait()
@@ -518,6 +567,7 @@ class MkGdnFront:
                 gA_tile,
                 sA,
                 a_cta_v_map,
+                work_tile_info.K_idx_start,
                 k_tile_count,
             )
         elif warp_idx == 1:
@@ -529,6 +579,7 @@ class MkGdnFront:
                 gB_tile,
                 sB,
                 b_cta_v_map,
+                work_tile_info.K_idx_start,
                 k_tile_count,
             )
         elif warp_idx == 2:
@@ -561,6 +612,7 @@ class MkGdnFront:
                 c_dtype,
                 d_layout,
                 conv_weight, conv_bias, conv_state, state_indices, window, intermediate_indices, conv_out, sE,
+                mailbox, bar_reduce, split_rank, n_idx,
             )
 
         if cutlass.const_expr(self.use_2cta):
@@ -594,6 +646,7 @@ class MkGdnFront:
         gA_tile: cute.Tensor,  # (CTA_M, CTA_K, Tiles_K) — this CTA's A strip
         sA: cute.Tensor,  # ((Mma_M, Mma_K), NumMma_M, NumMma_K, DMA_Stage)
         a_cta_v_map: cute.Layout,
+        k_tile_start: cutlass.Int32,
         k_tile_count: cutlass.Int32,
     ):
         DMA_Stage = self.num_ab_stage
@@ -634,7 +687,7 @@ class MkGdnFront:
                     peer_cta_rank_in_cluster=leader_rank if self.use_2cta else None,
                 )
             cute_ext.tma_load(
-                gA_tile[None, None, k_tile],  # (CTA_M, CTA_K) GMEM slice
+                gA_tile[None, None, k_tile_start + k_tile],  # (CTA_M, CTA_K) GMEM slice
                 sA[None, None, None, stage],  # ((Mma_M,Mma_K),NumMma_M,NumMma_K)
                 (bar_full + stage).value,  # Pointer→ir.Value bridge
                 cta_v_map=a_cta_v_map,
@@ -678,6 +731,7 @@ class MkGdnFront:
         gB_tile: cute.Tensor,  # (CTA_N, CTA_K, Tiles_K) — this CTA's B strip
         sB: cute.Tensor,  # ((Mma_N, Mma_K), NumMma_N, NumMma_K, DMA_Stage)
         b_cta_v_map: cute.Layout,
+        k_tile_start: cutlass.Int32,
         k_tile_count: cutlass.Int32,
     ):
         DMA_Stage = self.num_ab_stage
@@ -705,7 +759,7 @@ class MkGdnFront:
                     peer_cta_rank_in_cluster=leader_rank if self.use_2cta else None,
                 )
             cute_ext.tma_load(
-                gB_tile[None, None, k_tile],  # (CTA_N, CTA_K) GMEM slice
+                gB_tile[None, None, k_tile_start + k_tile],  # (CTA_N, CTA_K) GMEM slice
                 sB[None, None, None, stage],  # ((Mma_N,Mma_K),NumMma_N,NumMma_K)
                 (bar_full + stage).value,
                 cta_v_map=b_cta_v_map,
@@ -882,7 +936,41 @@ class MkGdnFront:
         intermediate_indices: cute.Tensor,
         conv_out: cute.Tensor,
         sE: cute.Tensor,
+        mailbox,
+        bar_reduce,
+        split_rank: cutlass.Int32,
+        n_idx: cutlass.Int32,
     ):
+        # GDN1 CP: the conv inputs depend only on earlier steps (conv state, written by the previous step's commit)
+        # and static data (indices, taps), like the core's pre-wait checkpoint reads; load them now so the conv after
+        # the reduce has no dependent global load. Indices are clamped so every load is in bounds; the conv below
+        # keeps its own guards (request, lane, pad slot) and uses these values only where it would load the same ones.
+        pre = []
+        pre_w = []
+        pre_bias = cutlass.Float32(0.0)
+        if cutlass.const_expr(self.conv_preload):
+            pre_halves = 2 if self.cta_n == 32 else 1
+            pre_lane = epi_tid
+            if cutlass.const_expr(pre_halves == 2):
+                pre_lane = epi_tid % 64
+            pre_channel = cutlass.min(cute.arch.block_idx()[0] * 64 + pre_lane,
+                                      cutlass.Int32(self.qkv_channels - 1))
+            for pre_h in cutlass.range_constexpr(self.cta_n // 4 // pre_halves):
+                pre_local = pre_h
+                if cutlass.const_expr(pre_halves == 2):
+                    pre_local = (epi_tid // 64) * (self.cta_n // 8) + pre_h
+                pre_req = cutlass.min(n_idx * (self.cta_n // 4) + pre_local,
+                                      cutlass.Int32(self.verify_rows // 4 - 1))
+                pre_slot = cutlass.Int64(state_indices[pre_req])
+                pre_inter = cutlass.Int64(intermediate_indices[pre_req])
+                pre_slot_c = cutlass.max(pre_slot, cutlass.Int64(0))
+                pre.append((pre_slot, pre_inter, conv_state[pre_slot_c, pre_channel, 0],
+                            conv_state[pre_slot_c, pre_channel, 1], conv_state[pre_slot_c, pre_channel, 2]))
+            pre_w = [conv_weight[pre_channel, 0], conv_weight[pre_channel, 1], conv_weight[pre_channel, 2],
+                     conv_weight[pre_channel, 3]]
+            if cutlass.const_expr(self.conv_has_bias):
+                pre_bias = cutlass.Float32(conv_bias[pre_channel])
+
         # Sync with MMA's alloc_tmem (phase 0 of bar_tmem_alloc): 128 arrivals
         # from this warp + 32 from MMA = 160. tmem_base_ptr is uninitialized
         # before the wait clears.
@@ -1026,72 +1114,121 @@ class MkGdnFront:
         if cutlass.const_expr(self.has_bias):
             rAcc.store(rAcc.load() + rBiasAcc.load())
 
-        # fp32 → bf16 cast in RMEM.
-        rD.store(rAcc.load().to(c_dtype))
+        # Split-K: ranks 1.. publish FP32 partials to rank 0, which adds them in rank order.
+        is_owner = cutlass.Boolean(True)
+        if cutlass.const_expr(self.split_k > 1):
+            values_per_thread = cutlass.const_expr(cute.size(rmem_layout))
+            values_per_peer = cutlass.const_expr(128 * values_per_thread)
+            assert (self.split_k - 1) * values_per_peer == self.mailbox_elements
+            if split_rank != 0:
+                for value_idx in cutlass.range_constexpr(0, values_per_thread, 4):
+                    _store_shared_remote_v4(
+                        rAcc[value_idx], rAcc[value_idx + 1], rAcc[value_idx + 2], rAcc[value_idx + 3],
+                        mailbox.iterator + (split_rank - cutlass.Int32(1)) * values_per_peer
+                        + epi_tid * values_per_thread + value_idx,
+                        bar_reduce,
+                        cutlass.Int32(0),
+                    )
+            else:
+                if epi_tid == 0:
+                    cute.arch.mbarrier_arrive_and_expect_tx(bar_reduce, self.mailbox_elements * 4)
+                _mbarrier_wait_acquire_cluster(bar_reduce, cutlass.Int32(0))
+                for peer in cutlass.range_constexpr(self.split_k - 1):
+                    for value_idx in cutlass.range_constexpr(values_per_thread):
+                        rAcc[value_idx] = rAcc[value_idx] + mailbox[
+                            peer * values_per_peer + epi_tid * values_per_thread + value_idx]
+            is_owner = split_rank == 0
 
-        # RMEM → GMEM: cute_ext.partition_and_copy does two things —
-        #   (a) PARTITION: splits non-RMEM operands by thr_copy's thread-value
-        #       layout (RMEM operands skipped — already per-thread). Here only
-        #       gD_epi (the dst) gets partitioned; rD stays as-is.
-        #   (b) INSTRUCTION: picked from (src, dst) memspace pair —
-        #         TMEM→RMEM = tcgen05.ld     (atom-driven)
-        #         RMEM→GMEM = st.global     (simt_auto_vec_copy)
-        #         GMEM→SMEM = cp.async       (async_op=True)
-        # We REUSE thr_t2r so each lane writes to the same (m, n) GMEM coords
-        # where it read from TMEM. A different copy atom would scatter
-        # registers to the wrong addresses.
-        #
-        # OOB STORES are handled automatically by the cute_ext lowering —
-        # simt_auto_vec_copy infers predBounds from the destination tensor's
-        # MemRef shape (propagated from mC through local_tile / flat_divide).
-        # Lanes whose (m, n) coord is past mC's shape simply don't issue an
-        # st.global. Verified with a non-aligned M=63 test: writes to in-bounds rows
-        # 0..62 land correctly, the M=63 row + the rest of the (64,8) tile
-        # stay untouched. So the C++ / vanilla-DSL kernels' explicit predicate
-        # dance (make_identity_tensor + elem_less + basic_copy_if) isn't
-        # needed; the explicit `predicated_tensor_origin` marker isn't either.
-        cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+        if is_owner:
+            # fp32 → bf16 cast in RMEM.
+            rD.store(rAcc.load().to(c_dtype))
 
-        feature_base = cute.arch.block_idx()[0] * 64
-        if feature_base < self.qkv_channels:
-            # All producers are these same 128 epilogue threads. No cross-CTA
-            # publication/spin or dependency on a later-scheduled CTA.
-            cute_ext.partition_and_copy(thr_t2r, rD, sE)
-            cute.arch.barrier(barrier_id=1, number_of_threads=128)
-            for local_request in cutlass.range_constexpr(self.cta_n // 4):
-                request = cute.arch.block_idx()[1] * (self.cta_n // 4) + local_request
-                if request < self.verify_rows // 4:
-                    if epi_tid < 64:
-                        channel = feature_base + epi_tid
-                        slot = cutlass.Int64(state_indices[request])
-                        if slot != self.pad_slot:
-                            inter = cutlass.Int64(intermediate_indices[request])
-                            c0 = conv_state[slot, channel, 0]
-                            c1 = conv_state[slot, channel, 1]
-                            c2 = conv_state[slot, channel, 2]
-                            w0 = conv_weight[channel, 0]
-                            w1 = conv_weight[channel, 1]
-                            w2 = conv_weight[channel, 2]
-                            w3 = conv_weight[channel, 3]
-                            bias_value = cutlass.Float32(0.0)
-                            if cutlass.const_expr(self.conv_has_bias):
-                                bias_value = cutlass.Float32(conv_bias[channel])
-                            for token in cutlass.range_constexpr(4):
-                                xt = sE[epi_tid, local_request * 4 + token]
-                                # Native Triton BF16*BF16 products round to BF16 before
-                                # accumulation into its FP32 accumulator (no FMA).
-                                acc = _add_product(bias_value, c0, w0)
-                                acc = _add_product(acc, c1, w1)
-                                acc = _add_product(acc, c2, w2)
-                                acc = _add_product(acc, xt, w3)
-                                c0 = c1
-                                c1 = c2
-                                c2 = xt
-                                window[inter, token, channel, 0] = c0
-                                window[inter, token, channel, 1] = c1
-                                window[inter, token, channel, 2] = c2
-                                conv_out[request * 4 + token, channel] = cutlass.BFloat16(_silu(acc))
-                            # effective state_len=3; no acceptance-offset/tree path.
-                            conv_state[slot, channel, 0] = c0
-                            conv_state[slot, channel, 1] = c1
-                            conv_state[slot, channel, 2] = c2
+            # RMEM → GMEM: cute_ext.partition_and_copy does two things —
+            #   (a) PARTITION: splits non-RMEM operands by thr_copy's thread-value
+            #       layout (RMEM operands skipped — already per-thread). Here only
+            #       gD_epi (the dst) gets partitioned; rD stays as-is.
+            #   (b) INSTRUCTION: picked from (src, dst) memspace pair —
+            #         TMEM→RMEM = tcgen05.ld     (atom-driven)
+            #         RMEM→GMEM = st.global     (simt_auto_vec_copy)
+            #         GMEM→SMEM = cp.async       (async_op=True)
+            # We REUSE thr_t2r so each lane writes to the same (m, n) GMEM coords
+            # where it read from TMEM. A different copy atom would scatter
+            # registers to the wrong addresses.
+            #
+            # OOB STORES are handled automatically by the cute_ext lowering —
+            # simt_auto_vec_copy infers predBounds from the destination tensor's
+            # MemRef shape (propagated from mC through local_tile / flat_divide).
+            # Lanes whose (m, n) coord is past mC's shape simply don't issue an
+            # st.global. Verified with a non-aligned M=63 test: writes to in-bounds rows
+            # 0..62 land correctly, the M=63 row + the rest of the (64,8) tile
+            # stay untouched. So the C++ / vanilla-DSL kernels' explicit predicate
+            # dance (make_identity_tensor + elem_less + basic_copy_if) isn't
+            # needed; the explicit `predicated_tensor_origin` marker isn't either.
+            cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
+
+            feature_base = cute.arch.block_idx()[0] * 64
+            if feature_base < self.qkv_channels:
+                # All producers are these same 128 epilogue threads. No cross-CTA
+                # publication/spin or dependency on a later-scheduled CTA.
+                cute_ext.partition_and_copy(thr_t2r, rD, sE)
+                cute.arch.barrier(barrier_id=1, number_of_threads=128)
+                # G4 (cta_n 32, 5..8 requests): threads 64..127 take the tile's requests 4..7, so a thread's
+                # dependent state-load chain stays at 4 requests, as at cta_n 16.
+                halves = 2 if self.cta_n == 32 else 1
+                lane = epi_tid
+                if cutlass.const_expr(halves == 2):
+                    lane = epi_tid % 64
+                for half_request in cutlass.range_constexpr(self.cta_n // 4 // halves):
+                    local_request = half_request
+                    if cutlass.const_expr(halves == 2):
+                        local_request = (epi_tid // 64) * (self.cta_n // 8) + half_request
+                    request = n_idx * (self.cta_n // 4) + local_request
+                    if request < self.verify_rows // 4:
+                        if epi_tid < 64 * halves:
+                            channel = feature_base + lane
+                            if cutlass.const_expr(self.conv_preload):
+                                slot = pre[half_request][0]
+                            else:
+                                slot = cutlass.Int64(state_indices[request])
+                            if slot != self.pad_slot:
+                                if cutlass.const_expr(self.conv_preload):
+                                    inter = pre[half_request][1]
+                                    c0 = pre[half_request][2]
+                                    c1 = pre[half_request][3]
+                                    c2 = pre[half_request][4]
+                                    w0 = pre_w[0]
+                                    w1 = pre_w[1]
+                                    w2 = pre_w[2]
+                                    w3 = pre_w[3]
+                                    bias_value = pre_bias
+                                else:
+                                    inter = cutlass.Int64(intermediate_indices[request])
+                                    c0 = conv_state[slot, channel, 0]
+                                    c1 = conv_state[slot, channel, 1]
+                                    c2 = conv_state[slot, channel, 2]
+                                    w0 = conv_weight[channel, 0]
+                                    w1 = conv_weight[channel, 1]
+                                    w2 = conv_weight[channel, 2]
+                                    w3 = conv_weight[channel, 3]
+                                    bias_value = cutlass.Float32(0.0)
+                                    if cutlass.const_expr(self.conv_has_bias):
+                                        bias_value = cutlass.Float32(conv_bias[channel])
+                                for token in cutlass.range_constexpr(4):
+                                    xt = sE[lane, local_request * 4 + token]
+                                    # Native Triton BF16*BF16 products round to BF16 before
+                                    # accumulation into its FP32 accumulator (no FMA).
+                                    acc = _add_product(bias_value, c0, w0)
+                                    acc = _add_product(acc, c1, w1)
+                                    acc = _add_product(acc, c2, w2)
+                                    acc = _add_product(acc, xt, w3)
+                                    c0 = c1
+                                    c1 = c2
+                                    c2 = xt
+                                    window[inter, token, channel, 0] = c0
+                                    window[inter, token, channel, 1] = c1
+                                    window[inter, token, channel, 2] = c2
+                                    conv_out[request * 4 + token, channel] = cutlass.BFloat16(_silu(acc))
+                                # effective state_len=3; no acceptance-offset/tree path.
+                                conv_state[slot, channel, 0] = c0
+                                conv_state[slot, channel, 1] = c1
+                                conv_state[slot, channel, 2] = c2

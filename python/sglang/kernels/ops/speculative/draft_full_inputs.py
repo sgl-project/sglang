@@ -57,13 +57,23 @@ def make_frame(model, buffers, steps, eligible):
 @triton.jit
 def _publish(Token, Hidden, Select, Seed, Seq, Pos, Req, Loc, MPos,
              Weight, DToken, DP, DHidden, DSeed, DSeq, DPos, DReq, DLoc, DMPos,
-             Embedding, Chain, H: tl.constexpr, HS: tl.constexpr,
+             Embedding, Chain, PVals, PIdx, H: tl.constexpr, HS: tl.constexpr,
              SEED: tl.constexpr, SEED_STRIDE: tl.constexpr,
              SELECTED: tl.constexpr, HAS_MROPE: tl.constexpr,
-             MSTRIDE: tl.constexpr, DMSTRIDE: tl.constexpr, BLOCK: tl.constexpr):
+             MSTRIDE: tl.constexpr, DMSTRIDE: tl.constexpr, BLOCK: tl.constexpr,
+             NSPLIT: tl.constexpr = 0, RBLOCK: tl.constexpr = 1):
     tile = tl.program_id(0)
     x = tile * BLOCK + tl.arange(0, BLOCK)
-    token = tl.load(Token).to(tl.int64)
+    if NSPLIT:
+        # LLK3 I1b: every CTA finalizes the split partials itself, with draft_step_fold's
+        # reduction (first max split, first max lane within a split = torch.argmax's lowest index).
+        r = tl.arange(0, RBLOCK)
+        vals = tl.load(PVals + r, r < NSPLIT, other=-float("inf"))
+        token = tl.load(PIdx + tl.argmax(vals, axis=0)).to(tl.int64)
+        if tile == 0:
+            tl.store(Token, token)
+    else:
+        token = tl.load(Token).to(tl.int64)
     row = tl.load(Select).to(tl.int64) if SELECTED else 0
     hidden = tl.load(Hidden + row * HS + x, x < HS, other=0)
     tl.store(DHidden + x, hidden, x < HS)
@@ -88,7 +98,26 @@ def _publish(Token, Hidden, Select, Seed, Seq, Pos, Req, Loc, MPos,
         tl.store(DMPos + x * DMSTRIDE, mpos, x < 3)
 
 
-def publish(frame, *, token, hidden, seed, source, select=None, request_slots=None):
+def extend_partial_argmax(logits, partial_values, partial_indices):
+    """LLK3 I1b: the draft-step fold's split partial argmax on the extend head's logits (BF16 or FP32)."""
+    from sglang.kernels.ops.speculative.topk1 import (
+        _DRAFT_TOPK1_BLOCK,
+        _PDL_SMALL,
+        _draft_topk1_partial_argmax_kernel,
+    )
+
+    bs, vocab = logits.shape
+    splits = partial_values.shape[1]
+    assert bs == 1 and splits == triton.cdiv(vocab, _DRAFT_TOPK1_BLOCK)
+    _draft_topk1_partial_argmax_kernel[(1, splits)](
+        logits, partial_values, partial_indices, logits.stride(0), vocab, splits,
+        BLOCK=_DRAFT_TOPK1_BLOCK, num_warps=8, launch_pdl=_PDL_SMALL, PDL_SMALL=_PDL_SMALL,
+    )
+    return partial_values, partial_indices
+
+
+def publish(frame, *, token, hidden, seed, source, select=None, request_slots=None, partials=None):
+    """partials (LLK3 I1b): (values, indices) of the split argmax; _publish reduces them and also writes token."""
     b = frame.buffers
     seed_width = b.dsa_seed_topk.shape[1] if b.dsa_seed_topk is not None else 0
     # Missing seed in a fallback round must be zero, matching the native fill.
@@ -106,10 +135,13 @@ def publish(frame, *, token, hidden, seed, source, select=None, request_slots=No
         b.dsa_seed_topk if b.dsa_seed_topk is not None else dummy,
         b.seq_lens, b.positions, b.req_pool_indices, b.out_cache_loc, b.mrope_positions,
         frame.embedding, frame.tokens,
+        partials[0] if partials is not None else dummy, partials[1] if partials is not None else dummy,
         H=2560, HS=10240, SEED=seed_width,
         SEED_STRIDE=seed.stride(0) if seed is not None else 0,
         SELECTED=select is not None, HAS_MROPE=source.mrope_positions is not None,
         MSTRIDE=source.mrope_positions.stride(0) if source.mrope_positions is not None else 0,
         DMSTRIDE=b.mrope_positions.stride(0), BLOCK=256,
+        NSPLIT=partials[0].shape[1] if partials is not None else 0,
+        RBLOCK=triton.next_power_of_2(partials[0].shape[1]) if partials is not None else 1,
         num_warps=4,
     )

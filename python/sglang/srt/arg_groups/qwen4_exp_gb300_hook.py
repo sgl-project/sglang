@@ -4,6 +4,8 @@ The kernel and scheduling switches below are the values the GB300 deployments of
 this model run with, keyed on the server's layout. Each is set only when the
 environment does not already name it, and only on SM103, so every other device
 keeps its defaults. SGLANG_QWEN4_EXP_GB300_DEFAULTS=0 turns the whole set off.
+Rubin (SM107) takes the TP/EP decode (_TP) set only, with _RUBIN_TP_DEFAULTS first;
+its other layouts keep the values their recipes name.
 """
 
 import logging
@@ -33,6 +35,11 @@ _MASTER_SWITCH = "SGLANG_QWEN4_EXP_GB300_DEFAULTS"
 _MOE_TACTIC_PIN_FILE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "layers", "moe", "tactic_pins", "qwen38next_nvfp4_gb300_moe.json.py",
+)
+# Dense BF16 GEMM kernel per (M, N, K) for the TEP4 decode shapes (layers/q38_gemmtac.py), measured on GB300.
+_GEMMTAC_TEP4_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "layers", "moe", "tactic_pins", "qwen38next_bf16_gb300_tep4_gemmtac.json.py",
 )
 
 _GB300_ENV_DEFAULTS = (
@@ -312,6 +319,7 @@ _GB300_ENV_DEFAULTS = (
         "SGLANG_Q38C_SCORE_SHORT32": "1",
         "SGLANG_Q38C_TOPK_SHORT_SCAN": "1",
         "SGLANG_Q38C_TOPK_ZERO_START": "1",
+        "SGLANG_Q38_GEMMTAC_FILE": _GEMMTAC_TEP4_FILE,
         "SGLANG_Q38_HC_SMALLM16": "1",
         "SGLANG_QSA_GROUPED_SCORE": "1",
         "SGLANG_QSA_POOL_DECODE": "1",
@@ -421,6 +429,16 @@ _GB300_ENV_DEFAULTS = (
 )
 
 
+# Rubin TP/EP decode: these win over the GB300 values of the same names.
+_RUBIN_TP_DEFAULTS = {
+    "SGLANG_BF16_GEMM_PIN_FILE": "qwen38next_bf16_vr200_gemm_pins.json.py",
+    # Stock's padded PLE extend conv OOMs TEP4 B128 prefill (17 seqs to a 14656-token longest: 4.75 GiB x3);
+    # the fused conv is stock's bytes and needs only the [T, C] rows.
+    "SGLANG_PLE_FUSED_EXTEND_CONV": "1",
+    "SGLANG_PLE_FUSED_EXTEND_CONV_CUDNN_SHAPES": "1",
+}
+
+
 # DP-attention decode (_DP) with at most _MID_BATCH_PER_RANK running requests per rank.
 _DP_MID_DEFAULTS = {
     "SGLANG_Q38_MOE_ROUTE_FRONT_ROWS": "48,64,80,96,112,128,144,160,176,192,208,224,240,256,320,384,448,512,576,640,704,768,832",
@@ -464,15 +482,19 @@ def apply_qwen4_exp_gb300_env_defaults(server_args: Any) -> None:
     )
     if not is_qwen4_exp(hf_config):
         return
-    from sglang.srt.utils import is_sm103
+    from sglang.srt.utils import is_sm103, is_sm107
 
-    if not is_sm103():
+    rubin = is_sm107()
+    if not (is_sm103() or rubin):
         return
     if os.environ.get(_MASTER_SWITCH, "1") == "0":
         logger.info(f"Qwen4-Exp GB300 environment defaults: off ({_MASTER_SWITCH}=0).")
         return
     layout = _layout(cfg)
-    sets = [defaults for layouts, defaults in _GB300_ENV_DEFAULTS if layout in layouts]
+    if rubin and layout != _TP:
+        return
+    sets = [_RUBIN_TP_DEFAULTS] if rubin else []
+    sets += [defaults for layouts, defaults in _GB300_ENV_DEFAULTS if layout in layouts]
     if layout == _DP and _per_rank_requests(cfg) <= _MID_BATCH_PER_RANK:
         sets.append(_DP_MID_DEFAULTS)
     applied = 0
@@ -481,4 +503,4 @@ def apply_qwen4_exp_gb300_env_defaults(server_args: Any) -> None:
             if name not in os.environ:
                 os.environ[name] = value
                 applied += 1
-    logger.info(f"Qwen4-Exp GB300 ({layout}) environment defaults: {applied} set.")
+    logger.info(f"Qwen4-Exp {'Rubin' if rubin else 'GB300'} ({layout}) environment defaults: {applied} set.")

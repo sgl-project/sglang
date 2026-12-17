@@ -175,9 +175,16 @@ _DRAFT_BF16_TOP1_ANYBS = os.environ.get("SGLANG_Q38_DRAFT_BF16_TOP1_ANYBS", "0")
 # SGLANG_Q38_DRAFT_GLUE: the eager post-verify mamba commit runs on a side stream and
 # joins after the draft extend (spec_utils.arm_side_mamba_commit).
 _Q38_DRAFT_GLUE = os.environ.get("SGLANG_Q38_DRAFT_GLUE", "0") == "1"
+# GLUE2 q38_ab key: "1" takes the eager extend-input copy + publish even when SGLANG_PERFLL_RS_D1 wrote them
+_RS_D1_OFF = os.environ.get("SGLANG_Q38_RS_D1_OFF", "0") == "1"
 # PERF-LB: the post-verify mamba state commit (side stream) joins the forward stream before the next verify / prefill
 # instead of right after the draft extend, so it can overlap the draft extend and the next round's draft steps.
 _PLB_LATE_JOIN = envs.SGLANG_PLB_COMMIT_LATE_JOIN.get()
+# SGLANG_Q38_EAGER_EH (default off; read per call, q38_ab toggles it; EAGER1): with the post-verify graphs off, the
+# verify hidden states go into the draft extend graph's input buffer on a side stream right after the verify forward
+# (overlapping the sampling tail), instead of a copy-engine copy on the main stream just before the extend replay.
+_EAGER_EH = os.environ.get("SGLANG_Q38_EAGER_EH", "0") == "1"
+_EH_ARMED = _EAGER_EH or "SGLANG_Q38_EAGER_EH" in os.environ.get("SGLANG_Q38_AB_ARMS", "")
 
 
 def _select_spec_graph_runner_cls(
@@ -1795,6 +1802,8 @@ class EAGLEWorkerV2(BaseSpecWorker):
             return None
         if ab_variants.ACTIVE and ab_variants.current() == "rsoff":
             return None
+        if _RS_D1_OFF:
+            return None
         return prepared[4]
 
     def _rs_d1_check_published(self, batch: ScheduleBatch, batch_output) -> None:
@@ -2509,4 +2518,19 @@ class EAGLEWorkerV2(BaseSpecWorker):
             post_verify_graphs=self._post_verify_graphs,
             simulated_acc_len_rng=self._simulated_acc_len_rng,
             sparse_bonus_argmax=max_top_k is not None,
+            after_target_forward=(
+                self._issue_early_hidden
+                if _EH_ARMED and self._post_verify_graphs is None and self._draft_worker is not None
+                else None
+            ),
         )
+
+    def _issue_early_hidden(self, logits_output) -> None:
+        # _EAGER_EH is read here, after this round's q38_ab tick; an arm with it off drops any unconsumed copy
+        runner = self._draft_worker.cuda_graph_runner_for_draft_extend
+        if runner is None or not hasattr(runner, "issue_early_hidden"):
+            return
+        if _EAGER_EH:
+            runner.issue_early_hidden(logits_output.hidden_states)
+        else:
+            runner.drop_early_hidden()

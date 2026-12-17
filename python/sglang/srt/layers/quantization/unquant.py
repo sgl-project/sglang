@@ -474,6 +474,11 @@ _HC_FOLD = None
 if os.environ.get("SGLANG_Q38_HC_OUT_PROJ_FOLD", "0") == "1":
     from sglang.srt.layers.q38_dp import hc_fold as _HC_FOLD
 
+# TRTGAP gemmtac: per-(M, N, K) kernels from SGLANG_Q38_GEMMTAC_FILE (q38_gemmtac.py); the GB300 hook sets it for TEP4 decode.
+_GEMMTAC = None
+if os.environ.get("SGLANG_Q38_GEMMTAC_FILE") or os.environ.get("SGLANG_Q38_GEMMTAC_LOG", "0") == "1":
+    from sglang.srt.layers import q38_gemmtac as _GEMMTAC
+
 
 def _bf16_gemm_dispatch_impl(
     x: torch.Tensor,
@@ -483,6 +488,10 @@ def _bf16_gemm_dispatch_impl(
 ) -> torch.Tensor:
     if _HC_FOLD is not None and weight is _HC_FOLD.weight and bias is None and addend is None:
         return _HC_FOLD.gemm(x, weight)
+    if _GEMMTAC is not None and bias is None and addend is None:
+        output = _GEMMTAC.gemm(x, weight)
+        if output is not None:
+            return output
     if _MID_ROWS_GEMM and bias is None and addend is None and x.dim() == 2:
         mp_plan = mid_plan(x.shape[0], weight.shape[0], weight.shape[1])
         if mp_plan is not None:
@@ -730,6 +739,10 @@ class UnquantizedLinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run an inference-only BF16 linear into caller-owned storage."""
+        if _GEMMTAC is not None and bias is None and output.is_contiguous() and output.dtype == torch.bfloat16:
+            done = _GEMMTAC.gemm_into(x, layer.weight, output)
+            if done is not None:
+                return done
         if (
             _enable_bf16_splitk_gemm
             and bias is None

@@ -94,7 +94,7 @@ from sglang.srt.model_executor.runner.flashinfer_autotune import (
 )
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
-from sglang.srt.model_executor.runner_backend import ab_variants
+from sglang.srt.model_executor.runner_backend import ab_variants, q38_ab
 from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend import (
     BreakableCudaGraphBackend,
 )
@@ -146,7 +146,12 @@ try:
 except ImportError:
     KTRANSFORMERS_AVAILABLE = False
 
+from sglang.kernels.ops.speculative import eager2_prep as _eager2
+
 logger = logging.getLogger(__name__)
+# SGLANG_Q35MF_MKH_N3B, read per call so q38_ab can toggle it (EAGER1); self._restage_skip marks the runners whose
+# __init__ ran (the class default keeps the others off)
+_N3B = envs.SGLANG_Q35MF_MKH_N3B.get()
 
 
 @contextlib.contextmanager
@@ -587,7 +592,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         )
         # SGLANG_Q35MF_MKH_N3B: a pre-planned replay skips copying input_ids and
         # positions again when the full load_batch copied them (_restage_is_redundant)
-        self._restage_skip = envs.SGLANG_Q35MF_MKH_N3B.get()
+        self._restage_skip = True
         self._staged_inputs: Optional[tuple] = None
         # The DSpark draft runner's prep has no host-fed plan, so the guard above does
         # not apply where its backend says so.
@@ -1550,6 +1555,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # rows by this count, so write the real one on every replay.
         buf = self.buffers.num_token_non_padded
         if buf is not None and _dp_tp_moe_masks_pad_rows():
+            if _eager2.active():
+                _eager2.flush()  # SGLANG_Q38_EAGER2_R3: stream order with a deferred copy into the same slot
             buf.fill_(raw_num_token)
 
     def _validate_capture_hidden_mode(self, forward_batch: ForwardBatch) -> None:
@@ -1673,6 +1680,8 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             graph_size_key = self._capture_graph_size(
                 bs=bs, num_tokens=padded_num_tokens
             )
+            if q38_ab.ACTIVE and self.capture_forward_mode.is_target_verify():
+                q38_ab.tick(bs)
 
         attention_variant = self._resolve_attention_variant(forward_batch, bs)
         glue_key = self._glue_key(
@@ -1681,58 +1690,69 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         early_staged = self._take_early_verify_metadata(
             forward_batch, raw_bs=raw_bs, bs=bs, is_ragged=is_ragged, key=glue_key
         )
-        self.buffer_registry.fill_from(
-            forward_batch,
-            raw_bs=raw_bs,
-            padded_bs=bs,
-            raw_num_tokens=raw_num_token,
-            padded_num_tokens=padded_num_tokens,
-            pp_proxy_tensors=pp_proxy_tensors,
-            skip_slots=STAGED_SLOTS if early_staged else frozenset(),
-        )
-        if self._restage_skip and not early_staged:
-            self._staged_inputs = self._staged_signature(forward_batch)
-        if self._skips_prefilled_inputs:
-            self._prefilled_inputs = (forward_batch.input_ids, forward_batch.positions)
+        # SGLANG_Q38_EAGER2_R3 (read per call): the verify replay's input copy, QSA metadata and mamba state
+        # indices as one launch (kernels/ops/speculative/eager2_prep.py)
+        e2 = _eager2.R3 and self._eager2_r3_ok(is_ragged=is_ragged, early_staged=early_staged)
+        if e2:
+            _eager2.begin("R3")
+        try:
+            self.buffer_registry.fill_from(
+                forward_batch,
+                raw_bs=raw_bs,
+                padded_bs=bs,
+                raw_num_tokens=raw_num_token,
+                padded_num_tokens=padded_num_tokens,
+                pp_proxy_tensors=pp_proxy_tensors,
+                skip_slots=STAGED_SLOTS if early_staged else frozenset(),
+            )
+            if _N3B and self._restage_skip and not early_staged:
+                self._staged_inputs = self._staged_signature(forward_batch)
+            if self._skips_prefilled_inputs:
+                self._prefilled_inputs = (forward_batch.input_ids, forward_batch.positions)
 
-        if (
-            not is_ragged
-            and (
-                self.dllm_uses_input_embeds
-                or (
-                    self.model_runner.spec_algorithm.is_dflash_family()
-                    and self.model_runner.is_draft_worker
+            if (
+                not is_ragged
+                and (
+                    self.dllm_uses_input_embeds
+                    or (
+                        self.model_runner.spec_algorithm.is_dflash_family()
+                        and self.model_runner.is_draft_worker
+                    )
                 )
-            )
-            and forward_batch.input_embeds is not None
-        ):
-            buffers.input_embeds[:raw_num_token].copy_(forward_batch.input_embeds)
-        # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
-        # from the planner already padded to the tier, invalid slots zeroed.
-        self._set_dp_real_num_tokens(raw_num_token)
-        if self.enable_two_batch_overlap:
-            self.tbo_plugin.replay_prepare(
-                forward_mode=self.capture_forward_mode,
-                bs=bs,
-                num_token_non_padded=len(forward_batch.input_ids),
-                spec_info=forward_batch.spec_info,
-            )
-        if (
-            not is_ragged
-            and forward_batch.forward_mode.is_idle()
-            and forward_batch.spec_info is not None
-        ):
-            forward_batch.spec_info.custom_mask = buffers.custom_mask
+                and forward_batch.input_embeds is not None
+            ):
+                if e2:
+                    _eager2.flush()
+                buffers.input_embeds[:raw_num_token].copy_(forward_batch.input_embeds)
+            # Padded tokens aren't read, so skip zeroing. Ragged input_ids arrive
+            # from the planner already padded to the tier, invalid slots zeroed.
+            self._set_dp_real_num_tokens(raw_num_token)
+            if self.enable_two_batch_overlap:
+                self.tbo_plugin.replay_prepare(
+                    forward_mode=self.capture_forward_mode,
+                    bs=bs,
+                    num_token_non_padded=len(forward_batch.input_ids),
+                    spec_info=forward_batch.spec_info,
+                )
+            if (
+                not is_ragged
+                and forward_batch.forward_mode.is_idle()
+                and forward_batch.spec_info is not None
+            ):
+                forward_batch.spec_info.custom_mask = buffers.custom_mask
 
-        self._init_replay_attn_metadata(
-            forward_batch,
-            raw_bs=raw_bs,
-            bs=bs,
-            num_tokens=padded_num_tokens,
-            glue_key=glue_key,
-            early_staged=early_staged,
-            attention_variant=attention_variant,
-        )
+            self._init_replay_attn_metadata(
+                forward_batch,
+                raw_bs=raw_bs,
+                bs=bs,
+                num_tokens=padded_num_tokens,
+                glue_key=glue_key,
+                early_staged=early_staged,
+                attention_variant=attention_variant,
+            )
+        finally:
+            if e2:
+                _eager2.end()
         if self._draft_metadata_glue or self._target_metadata_glue:
             self._maybe_log_draft_glue()
 
@@ -1753,6 +1773,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         stream_idx = get_current_stream_idx() if self.enable_pdmux else None
         self._replay_graph_key = self._make_graph_key(
             graph_size_key, stream_idx, variant_label, attention_variant
+        )
+
+    def _eager2_r3_ok(self, *, is_ragged: bool, early_staged: bool) -> bool:
+        """SGLANG_Q38_EAGER2_R3 applies: a target verify replay whose metadata prep runs eagerly from the view."""
+        return (
+            not is_ragged
+            and not early_staged
+            and self._metadata_glue is None
+            and not self.enable_two_batch_overlap
+            and not self.model_runner.is_draft_worker
+            and self.capture_forward_mode == ForwardMode.TARGET_VERIFY
         )
 
     def _staged_signature(self, forward_batch: ForwardBatch) -> Optional[tuple]:
@@ -1981,9 +2012,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _copy_replay_inputs(self, forward_batch: ForwardBatch) -> None:
         prefilled = self._prefilled_inputs
         self._prefilled_inputs = None
-        staged = None
-        if self._restage_skip:
-            staged, self._staged_inputs = self._staged_inputs, None
+        staged, self._staged_inputs = self._staged_inputs, None
+        if not (_N3B and self._restage_skip):
+            staged = None
         if self._restage_is_redundant(staged, forward_batch):
             return
         # The plan-time load (or the early stage it took) filled these from the very

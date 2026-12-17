@@ -32,6 +32,22 @@ assert not (_L44_ELFOLD and __import__("os").environ.get("SGLANG_Q38_HEAD_GEMM_F
 
 _HEAD_GEMM_FOLD = os.environ.get("SGLANG_Q38_HEAD_GEMM_FOLD", "0") == "1"  # L42: see hyperconnection.py
 _l42_zero_gate = None
+# LLK2: fc_embedding / fc_hidden through the SM107 small-M routes (SGLANG_Q38_TP1_LOWM_ROUTES keys N=K=2560)
+_MTP_FC_ROUTE = os.environ.get("SGLANG_Q38_MTP_FC_ROUTE", "0") == "1"
+# LLK3 I1a (q38_ab key, read per call): norms + fc_embedding + fc_hidden + add as one CuTe DSL launch (T <= 4 rows)
+_I1A = os.environ.get("SGLANG_Q38_MTP_I1A", "0") == "1"
+from sglang.kernels.ops.speculative import q38_mtp_input_fused as i1a  # noqa: E402  (q38_ab sets i1a.IMPL)
+_I1A_LOGGED: set = set()
+
+
+def _mtp_fc(linear: nn.Linear, x: torch.Tensor) -> torch.Tensor:
+    if _MTP_FC_ROUTE:
+        from sglang.srt.layers.quantization import sm107_bf16_smallm
+
+        out = sm107_bf16_smallm.gemm(x, linear.weight)
+        if out is not None:
+            return out
+    return linear(x)
 
 
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
@@ -123,13 +139,27 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
     def _fuse_residual_linear_shared(
         self, input_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        input_embeds = self.fc_embedding(self.pre_fc_norm_embedding(input_embeds))
+        if _I1A and not _HEAD_GEMM_FOLD and not _L44_ELFOLD and self.hc_count == 4:
+            ws = (self.fc_embedding.weight, self.fc_hidden.weight)
+            if i1a.eligible(input_embeds, hidden_states) and all(
+                w.dtype == torch.bfloat16 and w.is_contiguous() and w.shape == (2560, 2560) for w in ws
+            ):
+                rows = input_embeds.shape[0]
+                if rows not in _I1A_LOGGED:
+                    _I1A_LOGGED.add(rows)
+                    logger.info("LLK3_I1A engaged rows=%d", rows)
+                return i1a.fused_input(
+                    input_embeds, hidden_states,
+                    self.pre_fc_norm_embedding.weight.data, self.pre_fc_norm_hidden.weight.data, *ws,
+                    self.pre_fc_norm_embedding.variance_epsilon, self.pre_fc_norm_hidden.variance_epsilon,
+                )
+        input_embeds = _mtp_fc(self.fc_embedding, self.pre_fc_norm_embedding(input_embeds))
         orig_shape = hidden_states.shape
         hidden_states = self.pre_fc_norm_hidden(hidden_states)
         decoder_view = hidden_states.view(
             *hidden_states.shape[:-1], self.hc_count, self.hidden_size
         )
-        encoder_inputs = self.fc_hidden(decoder_view)
+        encoder_inputs = _mtp_fc(self.fc_hidden, decoder_view)
         if _HEAD_GEMM_FOLD and input_embeds.dim() == 2 and input_embeds.dtype == torch.bfloat16:
             # L42: the add and the first read's HC norm in one kernel (2 sigmoid(0) = 1); the read takes the norm.
             from sglang.kernels.ops.gemm.hc_mix_splitk import hc_inject_norm

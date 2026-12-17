@@ -772,6 +772,13 @@ class ModelRunner:
         self.maybe_init_lora_manager()
         self.maybe_enable_batch_invariant_mode()
         self.configure_kv_cache_dtype()
+        if not self.is_draft_worker:
+            from sglang.srt.layers import q38_lmhead_die_local, q38_lmhead_wsk
+
+            if q38_lmhead_wsk.DIE_LOCAL:
+                q38_lmhead_wsk.place_model(self.model)
+            elif q38_lmhead_die_local.ENABLED:
+                q38_lmhead_die_local.place_model(self.model)
         # after every post-load change to the model, before the KV cache is sized
         install_megakernel(
             model=self.model,

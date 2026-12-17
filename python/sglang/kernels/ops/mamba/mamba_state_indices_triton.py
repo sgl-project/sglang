@@ -20,6 +20,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.speculative import eager2_prep
+
 
 @triton.jit
 def _fused_replay_state_indices_kernel(
@@ -74,6 +76,18 @@ def fused_replay_state_indices(
 
     Returns the filled ``out_state_indices[:total_bs]`` view.
     """
+    # SGLANG_Q38_EAGER2_R3: inside the verify runner's eager2 region the job joins the region's single launch
+    if eager2_prep.active():
+        launch = lambda: _launch(req_pool_indices, mamba_index_mapping, out_state_indices, valid_bs, total_bs, v2p)
+        if eager2_prep.defer_mamba(
+            req_pool_indices, mamba_index_mapping, out_state_indices, valid_bs, total_bs, v2p, launch
+        ):
+            return out_state_indices[:total_bs]
+    _launch(req_pool_indices, mamba_index_mapping, out_state_indices, valid_bs, total_bs, v2p)
+    return out_state_indices[:total_bs]
+
+
+def _launch(req_pool_indices, mamba_index_mapping, out_state_indices, valid_bs, total_bs, v2p) -> None:
     _fused_replay_state_indices_kernel[(1,)](
         req_pool_indices,
         mamba_index_mapping,
@@ -84,4 +98,3 @@ def fused_replay_state_indices(
         BS_UPPER=triton.next_power_of_2(total_bs),
         HAS_V2P=v2p is not None,
     )
-    return out_state_indices[:total_bs]
