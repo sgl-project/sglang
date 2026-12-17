@@ -353,3 +353,28 @@ if [[ -n "$CACHE_VOLUME" ]]; then
     echo "CACHE PROBE: NOT SHARED (docker bound a different ${CACHE_HOST})"
   fi
 fi
+
+# [test-only] egress probe for the multimodal input image that times out on MI325
+PROBE_URL="https://is1-ssl.mzstatic.com/image/thumb/Music114/v4/5f/fa/56/5ffa56c2-ea1f-7a17-6bad-192ff9b6476d/825646124206.jpg/600x600bb.jpg"
+CURL_FMT='code=%{http_code} ip=%{remote_ip} dns=%{time_namelookup} connect=%{time_connect} tls=%{time_appconnect} total=%{time_total} size=%{size_download}\n'
+echo "=== egress probe: runner side ==="
+env | grep -i _proxy || echo "no proxy env"
+getent ahosts is1-ssl.mzstatic.com | head -6 || true
+for f in -4 -6; do echo -n "runner curl $f: "; curl $f -sS -o /dev/null -w "$CURL_FMT" --max-time 30 "$PROBE_URL" 2>&1 || true; done
+echo "=== egress probe: ci_sglang container ==="
+docker exec "$CI_CONTAINER_NAME" sh -c "env | grep -i _proxy || echo 'no proxy env'; cat /etc/resolv.conf | grep -v '^#'; getent ahosts is1-ssl.mzstatic.com | head -6; ip -br addr 2>/dev/null; cat /sys/class/net/eth0/mtu 2>/dev/null" || true
+for f in -4 -6; do echo -n "container curl $f: "; docker exec "$CI_CONTAINER_NAME" curl $f -sS -o /dev/null -w "$CURL_FMT" --max-time 30 "$PROBE_URL" 2>&1 || true; done
+docker exec "$CI_CONTAINER_NAME" python3 - "$PROBE_URL" <<'PY' || true
+import sys, time, asyncio, httpx
+url = sys.argv[1]
+async def main():
+    for i in range(3):
+        t = time.time()
+        try:
+            async with httpx.AsyncClient(trust_env=False, follow_redirects=False) as c:
+                r = await c.get(url, timeout=30)
+            print(f"container httpx try{i}: {r.status_code} {len(r.content)}B {time.time()-t:.2f}s")
+        except Exception as e:
+            print(f"container httpx try{i}: {type(e).__name__} {e!r} after {time.time()-t:.2f}s")
+asyncio.run(main())
+PY
