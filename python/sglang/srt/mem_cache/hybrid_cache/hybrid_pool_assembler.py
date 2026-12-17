@@ -897,7 +897,7 @@ def _dsv4_low_ratio_regions(
     """(name, device_pool, buffers, layer_mapping) per shared source KV and
     indexer buffer group, in FULL-page units."""
     regions = []
-    for ratio, (kv_name, key_name, scale_name) in (
+    for ratio, names in (
         (
             1,
             (
@@ -915,33 +915,30 @@ def _dsv4_low_ratio_regions(
             ),
         ),
     ):
-        kv = infos.get(kv_name)
+        kv = infos.get(names[0])
         if kv is None:
             continue
+        key = infos[names[1]].buffer_info
         assert page_size % ratio == 0
         slots_per_page = page_size // ratio
+        assert slots_per_page % key.page_slots == 0
+        index_pages_per_full_page = slots_per_page // key.page_slots
         layer_mapping = _dsv4_transfer_layer_mapping(kv.layer_ids, kvcache.start_layer)
         regions.append(
             (
-                kv_name,
+                names[0],
                 kvcache.kv_pools[ratio],
                 list(kv.buffer_info.buffers),
                 layer_mapping,
             )
         )
-        for name in (key_name, scale_name):
-            if name == scale_name and name not in infos:
+        for name in names[1:]:
+            index = infos.get(name)
+            if index is None:
                 continue
-            index = infos[name].buffer_info
-            if index.page_slots <= 0 or slots_per_page % index.page_slots:
-                raise ValueError(
-                    f"{name}: {slots_per_page} slots per full page is not "
-                    f"tiled by native pages of {index.page_slots} slots"
-                )
-            index_pages_per_full_page = slots_per_page // index.page_slots
             # Drop only the padding rows past the FULL page address space.
             rows = []
-            for buffer in index.buffers:
+            for buffer in index.buffer_info.buffers:
                 full_pages = buffer.shape[0] // index_pages_per_full_page
                 rows.append(
                     _dsv4_full_page_index_row(

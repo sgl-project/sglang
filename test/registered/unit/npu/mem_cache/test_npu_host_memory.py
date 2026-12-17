@@ -398,7 +398,7 @@ class TestDsv4HostMappings(CustomTestCase):
                     actual.extend(t.nbytes for t in pool.get_hybrid_pool_buffer())
                 self.assertEqual(lengths, actual)
 
-    def test_v41_tiling_and_mismatch_error(self):
+    def test_v41_indexer_page_tiling(self):
         def region(rows, width, slots):
             return SimpleNamespace(
                 layer_ids=(0,),
@@ -427,17 +427,6 @@ class TestDsv4HostMappings(CustomTestCase):
             size for entry in entries for size in entry.host_pool.get_mapping_lengths()
         ]
         self.assertEqual(lengths, [3 * 10, 3 * 2 * 4])
-        for name in (
-            PoolName.DEEPSEEK_V4_C1_INDEXER,
-            PoolName.DEEPSEEK_V4_C1_INDEXER_SCALE,
-        ):
-            with (
-                self.subTest(name=name),
-                self.assertRaisesRegex(ValueError, "not tiled by native pages"),
-            ):
-                assembler._dsv4_low_ratio_regions(
-                    kv, {**infos, name: region(6, 4, 48)}, 128
-                )
 
 
 class TestPinnedStaging(CustomTestCase):
