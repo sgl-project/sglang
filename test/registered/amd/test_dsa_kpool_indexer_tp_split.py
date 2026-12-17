@@ -14,7 +14,10 @@ from sglang.srt.layers.attention.dsa.dsa_indexer_kpool import (
     _kpool_indexer_tp_split,
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
-from sglang.srt.layers.attention.dsa.kpool_fp8_index import build_kpool_topk_v2_plan
+from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+    build_kpool_topk_v2_plan,
+    topk_from_pooled_history_logits,
+)
 from sglang.srt.layers.attention.dsa.utils import aiter_can_use_preshuffle_paged_mqa
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_gfx95_supported
@@ -43,14 +46,6 @@ class _GatherGroup:
         for r, part in enumerate(out.chunk(self.world_size)):
             if r in self.blocks:
                 part.copy_(self.blocks[r])
-
-
-def _make_indexer() -> IndexerKPool:
-    indexer = IndexerKPool.__new__(IndexerKPool)
-    torch.nn.Module.__init__(indexer)
-    indexer.index_topk = TOPK
-    indexer.index_kpool = KPOOL
-    return indexer
 
 
 def _make_inputs(reqs: int, next_n: int, pad: int):
@@ -113,7 +108,7 @@ def _metadata(x, *, fused: bool):
     )
 
 
-def _unsplit_topk(indexer, x, next_n, metadata):
+def _unsplit_topk(x, next_n, metadata):
     logits = aiter_paged_mqa_logits(
         x.q_fp8,
         x.kv_cache_fp8,
@@ -125,19 +120,21 @@ def _unsplit_topk(indexer, x, next_n, metadata):
         kv_block_size=BLOCK_KV,
         next_n=next_n,
     )
-    page_table_1, topk_offsets, _ = indexer._kpool_fused_topk_mapping(metadata)
-    return indexer._topk_from_kpool_logits(
+    page_table_1, topk_offsets, _ = IndexerKPool._kpool_fused_topk_mapping(metadata)
+    return topk_from_pooled_history_logits(
         logits=logits,
-        pool_lens=x.pool_seqlens,
+        group_lengths=x.pool_seqlens,
+        kpool=KPOOL,
+        topk=TOPK,
         topk_v2_plan=build_kpool_topk_v2_plan(x.pool_seqlens),
         seq_lens=x.seqlens_32,
-        page_table=page_table_1,
+        page_table=None if page_table_1 is None else page_table_1[: x.n_real],
         topk_offsets=topk_offsets,
         out_rows=x.num_q_padded if x.num_q_padded != x.n_real else None,
     )
 
 
-def _split_topk(indexer, x, next_n, metadata, world):
+def _split_topk(x, next_n, metadata, world):
     """Every rank's output; the second round sees all ranks' blocks."""
     mode = ForwardMode.TARGET_VERIFY if next_n > 1 else ForwardMode.DECODE
     group = _GatherGroup(world, blocks={})
@@ -152,8 +149,10 @@ def _split_topk(indexer, x, next_n, metadata, world):
                 )
                 if split is None:
                     return None
-                out = indexer._get_topk_paged_tp_split(
+                out = IndexerKPool._get_topk_paged_tp_split(
                     split,
+                    index_topk=TOPK,
+                    index_kpool=KPOOL,
                     q_fp8=x.q_fp8,
                     kv_cache_fp8=x.kv_cache_fp8,
                     weights=x.weights,
@@ -196,7 +195,6 @@ class TestKpoolIndexerTpSplit(CustomTestCase):
     @torch.no_grad()
     def test_split_matches_unsplit_as_sets(self):
         torch.manual_seed(0)
-        indexer = _make_indexer()
         for world, reqs, next_n, pad in self.CASES:
             x = _make_inputs(reqs, next_n, pad)
             for fused in (True, False):
@@ -204,8 +202,8 @@ class TestKpoolIndexerTpSplit(CustomTestCase):
                     world=world, reqs=reqs, next_n=next_n, pad=pad, fused=fused
                 ):
                     metadata = _metadata(x, fused=fused)
-                    want = _unsplit_topk(indexer, x, next_n, metadata)
-                    outs = _split_topk(indexer, x, next_n, metadata, world)
+                    want = _unsplit_topk(x, next_n, metadata)
+                    outs = _split_topk(x, next_n, metadata, world)
                     self.assertIsNotNone(outs)
                     self.assertEqual(len(outs), world)
                     for rank, got in enumerate(outs):

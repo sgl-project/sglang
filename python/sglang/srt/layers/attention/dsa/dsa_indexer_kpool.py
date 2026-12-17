@@ -1222,6 +1222,8 @@ class IndexerKPool(MultiPlatformOp):
             if split is not None:
                 topk_split = self._get_topk_paged_tp_split(
                     split,
+                    index_topk=self.index_topk,
+                    index_kpool=self.index_kpool,
                     q_fp8=q_fp8,
                     kv_cache_fp8=kv_cache_fp8,
                     weights=weights,
@@ -1285,10 +1287,12 @@ class IndexerKPool(MultiPlatformOp):
         )
         return topk_result
 
+    @staticmethod
     def _get_topk_paged_tp_split(
-        self,
         split: _KpoolTpSplit,
         *,
+        index_topk: int,
+        index_kpool: int,
         q_fp8: torch.Tensor,
         kv_cache_fp8: torch.Tensor,
         weights: torch.Tensor,
@@ -1309,6 +1313,7 @@ class IndexerKPool(MultiPlatformOp):
         from sglang.kernels.ops.attention.dsa import aiter_paged_mqa_logits
         from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
             build_kpool_topk_v2_plan,
+            topk_from_pooled_history_logits,
         )
 
         next_n = split.next_n
@@ -1316,7 +1321,7 @@ class IndexerKPool(MultiPlatformOp):
         rows = slice(req_lo * next_n, req_hi * next_n)
         rows_per = split.reqs_per_rank * next_n
         reqs = slice(req_lo, req_hi) if next_n > 1 else rows
-        cols = self.index_topk + self.index_kpool - 1
+        cols = index_topk + index_kpool - 1
         # AITER's custom all-gather takes a rank's block only at a multiple of
         # 16 bytes and otherwise falls back to RCCL, about twice as slow at TP4,
         # so pad each rank's int32 rows up to that.
@@ -1340,10 +1345,14 @@ class IndexerKPool(MultiPlatformOp):
                 next_n=next_n,
             )
             pool_lens = pool_seqlens[rows]
-            page_table_1, topk_offsets, _ = self._kpool_fused_topk_mapping(metadata)
-            local = self._topk_from_kpool_logits(
+            page_table_1, topk_offsets, _ = IndexerKPool._kpool_fused_topk_mapping(
+                metadata
+            )
+            local = topk_from_pooled_history_logits(
                 logits=logits,
-                pool_lens=pool_lens,
+                group_lengths=pool_lens,
+                kpool=index_kpool,
+                topk=index_topk,
                 topk_v2_plan=build_kpool_topk_v2_plan(pool_lens),
                 seq_lens=seqlens_32[rows],
                 page_table=_slice_rows(tensor=page_table_1, rows=rows),
