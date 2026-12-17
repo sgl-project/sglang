@@ -1168,6 +1168,91 @@ def test_failed_prefetch_waits_for_its_stream_before_dropping_device_copies(
     assert residency_strategies._PARTIAL_MOVE_ATTR not in module.__dict__
 
 
+def test_the_mark_set_before_a_wait_keeps_a_pending_cast(monkeypatch):
+    """The mark a failed move sets before waiting takes the dtype of the cast that is
+    still pending, so it must not overwrite the dtype an earlier failure recorded.
+    Overwritten with None, it is cleared by the next move without a dtype, and the next
+    use of the cast's dtype takes the one-tensor early return while the module still
+    mixes that dtype with the one the failed cast started from."""
+    device = torch.device("meta")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    stream = Mock()
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda *args: SimpleNamespace(
+            current_stream=lambda: stream, empty_cache=Mock()
+        ),
+    )
+    failing = _OutOfMemoryOnFirstMove()
+    failing.failures_left = 0
+    module = torch.nn.Sequential(torch.nn.Linear(4, 4), failing, torch.nn.Linear(4, 4))
+    module.to(device)
+    use = ComponentUse("TextEncodingStage", "text_encoder", target_dtype=torch.bfloat16)
+    use_without_dtype = ComponentUse("TextEncodingStage", "text_encoder")
+    strategy = ResidentStrategy()
+    mark = residency_strategies._PARTIAL_MOVE_ATTR
+
+    failing.failures_left = 1
+    with pytest.raises(torch.OutOfMemoryError):
+        strategy.prepare_for_use(module, use, ResidencyState())
+    assert module.__dict__[mark] is torch.bfloat16
+
+    failing.failures_left = 1
+    stream.synchronize.side_effect = KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        strategy.prepare_for_use(module, use_without_dtype, ResidencyState())
+    assert module.__dict__[mark] is torch.bfloat16
+
+    stream.synchronize.side_effect = None
+    strategy.prepare_for_use(module, use_without_dtype, ResidencyState())
+    assert module.__dict__[mark] is torch.bfloat16
+
+    strategy.prepare_for_use(module, use, ResidencyState())
+    assert {
+        tensor.dtype for tensor in chain(module.parameters(), module.buffers())
+    } == {torch.bfloat16}
+    assert mark not in module.__dict__
+
+
+@_requires_accelerator
+def test_a_failed_wait_leaves_an_unpointable_module_on_the_device(monkeypatch):
+    """Parameters that cannot be pointed back are copied to the host instead, which the
+    device that just failed the wait may not be able to serve; that fallback and the
+    cache flush are both skipped there, leaving the moved part on the device and marked."""
+    device = _test_device("cuda" if torch.cuda.is_available() else "mps")
+    monkeypatch.setattr(residency_strategies, "get_local_torch_device", lambda: device)
+    monkeypatch.setattr(current_platform, "device_shares_host_memory", lambda: False)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    stream, empty_cache = Mock(), Mock()
+    stream.synchronize.side_effect = KeyboardInterrupt
+    monkeypatch.setattr(
+        torch,
+        "get_device_module",
+        lambda *args: SimpleNamespace(
+            current_stream=lambda: stream, empty_cache=empty_cache
+        ),
+    )
+    from torch.testing._internal.two_tensor import TwoTensor
+
+    module = _partially_movable_module()
+    weight = module[0].weight.detach()
+    module[0].weight = torch.nn.Parameter(TwoTensor(weight.clone(), weight.clone()))
+
+    with pytest.raises(KeyboardInterrupt):
+        ResidentStrategy().prepare_for_use(
+            module, ComponentUse("TextEncodingStage", "text_encoder"), ResidencyState()
+        )
+
+    assert {module[0].weight.a.device.type, module[0].weight.b.device.type} == {
+        device.type
+    }
+    assert residency_strategies._PARTIAL_MOVE_ATTR in module.__dict__
+    empty_cache.assert_not_called()
+
+
 def test_request_tail_uses_dynamic_component_instance():
     pipeline = SimpleNamespace(
         modules={},
