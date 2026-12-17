@@ -10,12 +10,25 @@ from unittest.mock import Mock, call, patch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+
+
+class _GlooGroup:
+    """CPU-only subset of GroupCoordinator used by sync_ranks."""
+
+    def __init__(self, cpu_group):
+        self.cpu_group = cpu_group
+        self.ranks = dist.get_process_group_ranks(cpu_group)
+        self.world_size = len(self.ranks)
+
+    def all_gather_object(self, obj):
+        objects = [None] * self.world_size
+        dist.all_gather_object(objects, obj, group=self.cpu_group)
+        return objects
 
 
 def _check_failure(group, message, *expected):
@@ -44,10 +57,7 @@ def _run_rank(rank, init_method):
         cpu_group = dist.new_group(ranks=ranks, backend="gloo", timeout=timeout)
         if rank not in ranks:
             return
-        group = GroupCoordinator.__new__(GroupCoordinator)
-        group.cpu_group = cpu_group
-        group.ranks = ranks
-        group.world_size = len(ranks)
+        group = _GlooGroup(cpu_group)
 
         messages = [
             RankMessage(agree=b"v1", payload=f"shard-{r}".encode()) for r in ranks

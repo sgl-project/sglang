@@ -165,7 +165,13 @@ class WeightCacheModelLoader(BaseModelLoader):
             # Check quantization even on a miss. Keep the single-rank fast path
             # on its original connection, with the handshake before spec creation.
             method, config = resolve_cache_quantization(model_config)
-            check_ipc_quant_support(method, config, where="client")
+            check_ipc_quant_support(
+                method,
+                config,
+                where="client",
+                model_config=model_config,
+                device=getattr(device_config, "device", None),
+            )
             if collective:
                 spec = self._build_spec(model_config, device_config)
                 publication, backend = self._query_publication(spec, device_config)
