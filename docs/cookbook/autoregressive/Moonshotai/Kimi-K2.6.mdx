@@ -88,9 +88,10 @@ Refer to the [official SGLang installation guide](../../../docs/get-started/inst
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, deployment strategy, and capabilities.
 
-import { KimiK26Deployment } from '/src/snippets/autoregressive/kimi-k26-deployment.jsx'
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/moonshotai/kimi-k26.jsx";
 
-<KimiK26Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
