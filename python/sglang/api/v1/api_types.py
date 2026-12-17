@@ -4312,6 +4312,7 @@ class DeploymentInfo(msgspec.Struct, kw_only=True, frozen=True):
     kv_event_sources: List[KvEventSource] = []
     node_listeners: List[NodeRustListener] = []
     grpc_kv_events_block_size: Optional[int] = None
+    kv_cache_bigram_keys: Optional[bool] = None
 
     @classmethod
     def from_json_value(cls, value: Any) -> "DeploymentInfo":
@@ -12253,6 +12254,8 @@ def decode_DeploymentInfo(value: Any) -> DeploymentInfo:
             kw["node_listeners"] = [] if x is None else [decode_NodeRustListener(e) for e in _expect_seq(x, expected="a sequence")]
         elif key == "grpc_kv_events_block_size":
             kw["grpc_kv_events_block_size"] = None if x is None else _expect_uint(x, expected="u32")
+        elif key == "kv_cache_bigram_keys":
+            kw["kv_cache_bigram_keys"] = None if x is None else _expect_bool(x, expected="a boolean")
     return DeploymentInfo(**kw)
 
 
@@ -12291,6 +12294,8 @@ def encode_DeploymentInfo(v: DeploymentInfo) -> Dict[str, Any]:
         d["node_listeners"] = [encode_NodeRustListener(e) for e in v.node_listeners]
     if v.grpc_kv_events_block_size is not None:
         d["grpc_kv_events_block_size"] = v.grpc_kv_events_block_size
+    if v.kv_cache_bigram_keys is not None:
+        d["kv_cache_bigram_keys"] = v.kv_cache_bigram_keys
     return d
 
 

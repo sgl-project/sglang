@@ -6,6 +6,8 @@ import pytest
 
 from sglang.api.v1 import api_types
 from sglang.srt import rust_extensions
+from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import (
     derive_attention_ranks,
     get_context,
@@ -18,7 +20,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
-def _scheduler_for_typed_config(load_snapshot_writer=None):
+def _scheduler_for_typed_config(load_snapshot_writer=None, tree_cache=None):
     return SimpleNamespace(
         server_args=SimpleNamespace(
             enable_return_hidden_states=True,
@@ -44,7 +46,7 @@ def _scheduler_for_typed_config(load_snapshot_writer=None):
             local_kv_event_relay=MagicMock(return_value=None),
         ),
         page_size=16,
-        tree_cache=None,
+        tree_cache=tree_cache,
         rust_server_tokenizer_path=lambda: "tokenizer",
         tokenizer=None,
         max_total_num_tokens=1024,
@@ -55,7 +57,7 @@ def _scheduler_for_typed_config(load_snapshot_writer=None):
     )
 
 
-def _reported_deployment_info() -> api_types.DeploymentInfo:
+def _reported_deployment_info(tree_cache=None) -> api_types.DeploymentInfo:
     """The DeploymentInfo this rank's listener reports, decoded by the api.v1
     contract."""
     extension = MagicMock()
@@ -64,7 +66,7 @@ def _reported_deployment_info() -> api_types.DeploymentInfo:
         patch.object(rust_config, "_launch_server_info", return_value="{}"),
     ):
         rust_config._build_server_args(
-            _scheduler_for_typed_config(), extension=extension
+            _scheduler_for_typed_config(tree_cache=tree_cache), extension=extension
         )
     return api_types.DeploymentInfo.from_json_value(
         json.loads(extension.ServerArgs.call_args.kwargs["deployment_info"])
@@ -104,6 +106,35 @@ def test_deployment_info_reports_listener_dp_rank(server_args, ranks, expected):
         extension.ServerArgs.call_args.kwargs["deployment_info"]
     )
     assert deployment_info["dp_rank"] == expected
+
+
+def _unified_tree(*, is_eagle: bool) -> UnifiedRadixCache:
+    tree = object.__new__(UnifiedRadixCache)
+    tree.tree_core = SimpleNamespace(is_eagle=is_eagle)
+    return tree
+
+
+def _radix_tree(*, is_eagle: bool) -> RadixCache:
+    tree = object.__new__(RadixCache)
+    tree.is_eagle = is_eagle
+    return tree
+
+
+@pytest.mark.parametrize(
+    "tree_cache,expected",
+    [
+        (_unified_tree(is_eagle=False), False),
+        (_unified_tree(is_eagle=True), True),
+        (_radix_tree(is_eagle=True), True),
+        (SimpleNamespace(), None),
+    ],
+    ids=["recurrent-state-tree", "unified-bigram", "radix-bigram", "unknown-backend"],
+)
+def test_deployment_info_reports_the_tree_key_mode(tree_cache, expected):
+    """KV event consumers hash queries as the tree keys pages: a tree with
+    recurrent state keeps unigram keys under EAGLE, so the speculative
+    algorithm alone is not the answer; an unknown backend reports nothing."""
+    assert _reported_deployment_info(tree_cache).kv_cache_bigram_keys is expected
 
 
 @pytest.mark.parametrize(
