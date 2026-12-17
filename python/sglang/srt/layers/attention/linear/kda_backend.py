@@ -689,6 +689,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
 
             self._fused_chain_verify_fn = fused_kda_conv_gating_verify
             rank0_log("KDA fused chain-verify kernel enabled (topk==1 path).")
+        elif batch_invariant and envs.SGLANG_OPT_FUSED_KDA_VERIFY.get():
+            rank0_log(
+                "Deterministic inference runs the KDA chain verify unfused; "
+                "SGLANG_OPT_FUSED_KDA_VERIFY is ignored."
+            )
         if (
             not batch_invariant
             and is_gfx95_supported()
