@@ -195,10 +195,10 @@ export const CommunityNotes = () => {
   const accent = isDark ? "#FDBA74" : "#C2410C";
   const danger = isDark ? "#fca5a5" : "#b91c1c";
   const button = {
-    minHeight: "26px", boxSizing: "border-box", padding: "5px 10px",
+    minHeight: "26px", boxSizing: "border-box", padding: "0 10px",
     border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`, borderRadius: "4px",
     background: isDark ? "#1f2937" : "#fff", color: text, fontSize: "12px", fontWeight: 500,
-    lineHeight: "1.25", maxWidth: "100%", textAlign: "left",
+    lineHeight: "1", maxWidth: "100%", textAlign: "left",
     fontVariantNumeric: "tabular-nums",
     cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px",
     transition: "background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1)",
@@ -217,7 +217,7 @@ export const CommunityNotes = () => {
     fontWeight: 600,
   };
   const field = {
-    width: "100%", boxSizing: "border-box", padding: "6px 8px", fontSize: "13px",
+    width: "100%", height: "34px", boxSizing: "border-box", padding: "0 10px", fontSize: "13px", lineHeight: "normal",
     border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`, borderRadius: "4px",
     background: isDark ? "#111827" : "#fff", color: isDark ? "#e5e7eb" : "#111827",
   };
@@ -250,16 +250,16 @@ export const CommunityNotes = () => {
     if (name === "up") {
       return (
         <svg {...props} width="14" height="14" viewBox="0 0 18 18" strokeWidth="1.5">
-          <path d="M5.25 7.494C5.25 7.014 5.423 6.55 5.736 6.187L10 1.25C10.854 1.677 11.25 2.678 10.92 3.574L9.75 6.75H14.152C15.465 6.75 16.421 7.993 16.085 9.262L14.894 13.762C14.662 14.639 13.868 15.25 12.961 15.25H7.25C6.145 15.25 5.25 14.355 5.25 13.25" />
-          <path d="M4.25 6.75H2.75C2.19772 6.75 1.75 7.19772 1.75 7.75V14.25C1.75 14.8023 2.19772 15.25 2.75 15.25H4.25C4.80228 15.25 5.25 14.8023 5.25 14.25V7.75C5.25 7.19772 4.80228 6.75 4.25 6.75Z" />
+          <path d="M5.25 8.244C5.25 7.764 5.423 7.3 5.736 6.937L10 2C10.854 2.427 11.25 3.428 10.92 4.324L9.75 7.5H14.152C15.465 7.5 16.421 8.743 16.085 10.012L14.894 14.512C14.662 15.389 13.868 16 12.961 16H7.25C6.145 16 5.25 15.105 5.25 14" />
+          <path d="M4.25 7.5H2.75C2.19772 7.5 1.75 7.94772 1.75 8.5V15C1.75 15.5523 2.19772 16 2.75 16H4.25C4.80228 16 5.25 15.5523 5.25 15V8.5C5.25 7.94772 4.80228 7.5 4.25 7.5Z" />
         </svg>
       );
     }
     if (name === "down") {
       return (
         <svg {...props} width="14" height="14" viewBox="0 0 18 18" strokeWidth="1.5">
-          <path d="M5.25 10.506C5.25 10.986 5.423 11.45 5.736 11.813L10 16.75C10.854 16.323 11.25 15.322 10.92 14.426L9.75 11.25H14.152C15.465 11.25 16.421 10.007 16.085 8.738L14.894 4.238C14.662 3.361 13.868 2.75 12.961 2.75H7.25C6.145 2.75 5.25 3.645 5.25 4.75" />
-          <path d="M4.25 2.75H2.75C2.19772 2.75 1.75 3.19772 1.75 3.75V10.25C1.75 10.8023 2.19772 11.25 2.75 11.25H4.25C4.80228 11.25 5.25 10.8023 5.25 10.25V3.75C5.25 3.19772 4.80228 2.75 4.25 2.75Z" />
+          <path d="M5.25 9.756C5.25 10.236 5.423 10.7 5.736 11.063L10 16C10.854 15.573 11.25 14.572 10.92 13.676L9.75 10.5H14.152C15.465 10.5 16.421 9.257 16.085 7.988L14.894 3.488C14.662 2.611 13.868 2 12.961 2H7.25C6.145 2 5.25 2.895 5.25 4" />
+          <path d="M4.25 2H2.75C2.19772 2 1.75 2.44772 1.75 3V9.5C1.75 10.0523 2.19772 10.5 2.75 10.5H4.25C4.80228 10.5 5.25 10.0523 5.25 9.5V3C5.25 2.44772 4.80228 2 4.25 2Z" />
         </svg>
       );
     }
@@ -406,7 +406,7 @@ export const CommunityNotes = () => {
         <div style={{ fontWeight: 600 }}>{f.editing ? "Edit your note" : "Share a note"}</div>
         <input style={field} aria-label="Note title" maxLength={120} placeholder="Title, e.g. “--mem-fraction-static 0.8 avoids OOM on GB300”"
           value={f.title} onChange={(e) => set({ title: e.target.value })} />
-        <textarea style={{ ...field, minHeight: "120px", fontFamily: "inherit" }} aria-label="Note details" maxLength={5000}
+        <textarea style={{ ...field, height: "auto", padding: "8px 10px", lineHeight: 1.45, minHeight: "120px", fontFamily: "inherit" }} aria-label="Note details" maxLength={5000}
           placeholder={"What did you run, what happened, what fixed it? Put commands between ``` lines."}
           value={f.body} onChange={(e) => set({ body: e.target.value })} />
         {recipe.command && (
@@ -439,16 +439,16 @@ export const CommunityNotes = () => {
         <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
           <button type="button" disabled={f.busy} onClick={submit}
             style={{ ...primaryButton, opacity: f.busy ? 0.6 : 1 }}>
-            {f.editing ? "Submit edit for review" : "Submit for review"}
+            <span>{f.editing ? "Submit edit for review" : "Submit for review"}</span>
           </button>
-          <button type="button" className="sg-community-btn" style={button} onClick={() => setForm(null)}>Cancel</button>
+          <button type="button" className="sg-community-btn" style={button} onClick={() => setForm(null)}><span>Cancel</span></button>
         </div>
       </div>
     );
   };
   const toggle = (value, cur, setter, label) => (
     <button type="button" className="sg-community-btn" data-active={cur === value ? "true" : undefined} onClick={() => setter(value)} aria-pressed={cur === value}
-      style={{ ...button, ...(cur === value ? active : {}) }}>{label}</button>
+      style={{ ...button, ...(cur === value ? active : {}) }}><span>{label}</span></button>
   );
 
   if (!current) return null; // Still loading: render nothing rather than a flash.

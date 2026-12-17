@@ -776,9 +776,10 @@ const run = async () => {
           const label = row.querySelector("label.sg-specbundle-label");
           const input = row.querySelector('input:not([type="checkbox"]):not([type="radio"])');
           if (!label || !input) continue;
-          const lr = label.getBoundingClientRect();
+          const labelTarget = label.querySelector("span") || label;
+          const lr = labelTarget.getBoundingClientRect();
           const ir = input.getBoundingClientRect();
-          const labelTextCenter = lr.top + parseFloat(getComputedStyle(label).paddingTop) + parseFloat(getComputedStyle(label).lineHeight) / 2;
+          const labelTextCenter = (lr.top + lr.bottom) / 2;
           const inputCenter = (ir.top + ir.bottom) / 2;
           maxInputLabelDelta = Math.max(maxInputLabelDelta, Math.abs(labelTextCenter - inputCenter));
         }
@@ -1138,6 +1139,129 @@ const run = async () => {
         "AgentX Copy / Copy all / Copy link: uniform 2x Retina icon height and cap-height alignment",
         axIconChecks.length === 3 && axHeightSpread <= 1.0 && axMaxDelta <= 0.75,
         JSON.stringify({ spreadPx: axHeightSpread, maxDeltaCss: axMaxDelta, items: axIconChecks }),
+      );
+
+      // =======================================================================
+      // 10. ROUND-3 BLUE-MIDLINE ALIGNMENT GATES (thumbs-up/down step, cmd-head
+      //     height parity, stacked rails, zoom 1.5 bench non-clip, Diffusion
+      //     status/expand/overlay fade, SpecBundle copy-fail/checkbox, AgentX focus)
+      // =======================================================================
+
+      // AgentX active tab outer focus ring & stacked KV rail
+      const axFocusAndRail = await page.evaluate(() => {
+        const tab = document.querySelector('.sg-agentx-tabs [role="tab"][aria-selected="true"]');
+        if (tab) tab.focus();
+        const kv = document.querySelector(".sg-agentx-row-kv");
+        const kvPill = kv && kv.parentElement && kv.parentElement.querySelector(".sg-command-visualizer-choice");
+        return {
+          outlineOffset: tab ? getComputedStyle(tab).outlineOffset : null,
+          kvDelta: kv && kvPill ? Math.abs(((kv.getBoundingClientRect().top + kv.getBoundingClientRect().bottom) / 2) - ((kvPill.getBoundingClientRect().top + kvPill.getBoundingClientRect().bottom) / 2)) : 0,
+        };
+      });
+      record(
+        "AgentX (Round-3): active tab outer focus ring (2px) & stacked KV rail centered",
+        axFocusAndRail.outlineOffset === "2px" && axFocusAndRail.kvDelta <= 1.5,
+        JSON.stringify(axFocusAndRail),
+      );
+
+      // Deployment Mistral-Large-4: cmd-head height parity, Benchmark zoom=1.5 non-clip, cURL modal 16px header
+      await gotoPage(page, "/cookbook/autoregressive/Mistral/Mistral-Large-4", false, "#deployment-configurator");
+      const depR3 = await page.evaluate(() => {
+        const h = document.querySelector("#deployment-configurator .sg-cmd-head");
+        const badge = h && h.querySelector(".sg-cmd-head-left > div:first-child");
+        const tabs = h && h.querySelector('[role="tablist"]');
+        const btn = h && h.querySelector(".sg-command-action-btn");
+        const hs = [badge, tabs, btn].filter(Boolean).map((el) => el.getBoundingClientRect().height);
+        return {
+          heights: hs.map((v) => +v.toFixed(1)),
+          spread: hs.length === 3 ? +(Math.max(...hs) - Math.min(...hs)).toFixed(2) : 99,
+        };
+      });
+      record(
+        "Deployment cmd-head (Round-3): Verified badge, tabs, and action buttons share uniform 22px height",
+        depR3.spread <= 0.5,
+        JSON.stringify(depR3),
+      );
+
+      await page.evaluate(() => { document.documentElement.style.zoom = "1.5"; });
+      await page.waitForTimeout(150);
+      const benchZoom15 = await page.evaluate(() => {
+        const t = document.querySelector("#deployment-configurator .sg-bench-title");
+        const r = document.querySelector("#deployment-configurator .sg-bench-repro");
+        if (!t || !r) return null;
+        const tr = t.getBoundingClientRect();
+        const rr = r.getBoundingClientRect();
+        const overlap = !(tr.right <= rr.left + 1 || tr.bottom <= rr.top + 1 || rr.bottom <= tr.top + 1);
+        return { clipped: t.scrollWidth > t.clientWidth + 1, overlap };
+      });
+      await page.evaluate(() => { document.documentElement.style.zoom = ""; });
+      record(
+        "Deployment Benchmark header (Round-3, zoom 1.5): zero title clipping or Reproduce overlap",
+        Boolean(benchZoom15 && !benchZoom15.clipped && !benchZoom15.overlap),
+        JSON.stringify(benchZoom15),
+      );
+
+      // GLM-5.3-Flash stacked-choice left-rail centering
+      await gotoPage(page, "/cookbook/autoregressive/GLM/GLM-5.3-Flash", false, "#deployment-configurator");
+      const glmStackedRail = await page.evaluate(() => {
+        const rows = [...document.querySelectorAll('#deployment-configurator .sg-dep-row:has(.sg-sel-choices[data-stacked="true"])')];
+        const deltas = rows.map((row) => {
+          const lbl = row.querySelector(".sg-dep-row-label");
+          const pill = row.querySelector(".sg-command-visualizer-choice");
+          const lr = lbl.getBoundingClientRect();
+          const pr = pill.getBoundingClientRect();
+          return Math.abs(((lr.top + lr.bottom) / 2) - ((pr.top + pr.bottom) / 2));
+        });
+        return { count: deltas.length, maxDelta: deltas.length ? +Math.max(...deltas).toFixed(2) : 99 };
+      });
+      record(
+        "Deployment GLM-5.3-Flash (Round-3): stacked-choice left-rail labels centered against first pill row",
+        glmStackedRail.count > 0 && glmStackedRail.maxDelta <= 1.5,
+        JSON.stringify(glmStackedRail),
+      );
+
+      // Diffusion MiniMax-H3: Status dot/text parity, Expand/Collapse zero width jump, overlay fade right=0
+      await gotoPage(page, "/cookbook/diffusion/MiniMax/MiniMax-H3", false, ".sgd-command-builder");
+      const diffR3 = await page.evaluate(() => {
+        const st = document.querySelector(".sgd-builder-status");
+        const dot = st && st.querySelector("span:first-child");
+        const txt = st && st.querySelector("span:last-child");
+        const dr = dot && dot.getBoundingClientRect();
+        const tr = txt && txt.getBoundingClientRect();
+        const req = document.querySelector('.sgd-builder-output[data-output="request"] .sgd-builder-code');
+        const afterRight = req ? getComputedStyle(req, "::after").right : null;
+        return {
+          statusDelta: dr && tr ? +Math.abs(((dr.top + dr.bottom) / 2) - ((tr.top + tr.bottom) / 2)).toFixed(2) : 99,
+          hasVbar: req ? req.dataset.hasVbar : null,
+          afterRight,
+        };
+      });
+      const diffExpBtn = page.locator(".sgd-builder-output footer button.sgd-builder-text-action").first();
+      const expW0 = (await diffExpBtn.boundingBox()).width;
+      await diffExpBtn.click();
+      await page.waitForTimeout(80);
+      const expW1 = (await diffExpBtn.boundingBox()).width;
+      record(
+        "Diffusion Builder (Round-3): Status dot/text aligned, Expand/Collapse zero jump, overlay right=0",
+        diffR3.statusDelta <= 0.75 && Math.abs(expW1 - expW0) <= 0.5 && (diffR3.hasVbar === "true" || diffR3.afterRight === "0px"),
+        JSON.stringify({ ...diffR3, expandDW: +(expW1 - expW0).toFixed(2) }),
+      );
+
+      // SpecBundle: universal .sg-checkbox-row and clipboard-failure warning state
+      await gotoPage(page, "/cookbook/specbundle/specbundle_usage", false, ".sg-specbundle");
+      const sbR3 = await page.evaluate(() => {
+        const cbLbl = document.querySelector('.sg-specbundle label.sg-checkbox-row[for="sg-sb-trustRemoteCode"]');
+        navigator.clipboard.writeText = () => Promise.reject(new Error("denied"));
+        document.execCommand = () => false;
+        return { hasCheckboxRow: Boolean(cbLbl) };
+      });
+      await page.locator(".sg-specbundle button.sg-command-action-btn").first().click();
+      await page.waitForTimeout(80);
+      const sbFailedAttr = await page.locator(".sg-specbundle button.sg-command-action-btn").first().getAttribute("data-copy-failed");
+      record(
+        "SpecBundle (Round-3): universal .sg-checkbox-row and Copy failure fallback state",
+        sbR3.hasCheckboxRow && sbFailedAttr === "true",
+        JSON.stringify({ ...sbR3, copyFailedAttr: sbFailedAttr }),
       );
 
       await ctx.close();

@@ -400,6 +400,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     // VERIFY_LABEL / verifyStatusOf in section 3.
     badge: (status) => ({
       display: "inline-flex", alignItems: "center", gap: "6px",
+      minHeight: "22px", boxSizing: "border-box",
       padding: "3px 8px", borderRadius: "10px",
       background: {
         verified:      isDark ? "#0f2e22" : "#d1fae5",
@@ -445,7 +446,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       userSelect: "none",
     },
     runModeChip: (active, index = 0, count = 2) => ({
-      padding: "4px 10px 3px",
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      height: "20px",
+      padding: "0 10px",
+      boxSizing: "border-box",
       border: "none",
       borderRadius: count === 1
         ? "5px"
@@ -514,7 +520,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
     formInput: {
-      padding: "8px 10px 7px", fontSize: "13px", lineHeight: "1.25",
+      height: "34px", padding: "0 10px", boxSizing: "border-box", fontSize: "13px", lineHeight: "normal",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
       borderRadius: "6px",
       background: isDark ? "#181818" : "#fff",
@@ -538,17 +544,17 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#d4d4d4" : "#262626",
     },
     modalFooterNote: {
-      fontSize: "11px", color: isDark ? "#a1a1a1" : "#6b6b6b", margin: 0,
+      fontSize: "11px", lineHeight: "1.4", color: isDark ? "#a1a1a1" : "#6b6b6b", margin: 0,
     },
     modalActionGrid: {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      padding: "7px 14px 6px", fontSize: "13px", lineHeight: "1", justifyContent: "center",
+      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", fontSize: "13px", lineHeight: "1", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      padding: "7px 14px 6px", background: "#C54E36", color: "white",
+      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", background: "#C54E36", color: "white",
       border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
       fontSize: "13px", fontWeight: 500, lineHeight: "1",
     },
@@ -562,16 +568,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       minWidth: 0, maxWidth: "100%", boxSizing: "border-box",
     },
     benchHeader: {
-      display: "flex", flexWrap: "wrap", alignItems: "baseline", justifyContent: "space-between",
+      display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between",
       gap: "6px 12px", minWidth: 0,
     },
     benchTitle: {
-      fontSize: "13px", fontWeight: 600,
+      fontSize: "13px", fontWeight: 600, lineHeight: "1.2",
       color: isDark ? "#ededed" : "#171717",
     },
     benchVersion: {
       display: "inline-flex", alignItems: "center", flexWrap: "wrap", gap: "5px",
-      fontSize: "11px", lineHeight: "1.35",
+      fontSize: "11px", lineHeight: "1.2",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
       minWidth: 0, maxWidth: "100%", overflowWrap: "anywhere",
     },
@@ -1973,12 +1979,18 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     if (!el || !el.parentElement) return;
     const hasOverflow = el.scrollWidth - el.clientWidth > 2;
     const hasOverflowY = el.scrollHeight - el.clientHeight > 2;
-    const hasHbar = el.offsetHeight - el.clientHeight > 2;
+    const hbarH = Math.max(0, el.offsetHeight - el.clientHeight);
+    const vbarW = Math.max(0, el.offsetWidth - el.clientWidth);
+    const hasHbar = hbarH > 2;
+    const hasVbar = vbarW > 2;
     const more = el.scrollWidth - el.clientWidth - el.scrollLeft > 2;
     el.parentElement.dataset.overflowX = hasOverflow ? "true" : "false";
     el.parentElement.dataset.overflowY = hasOverflowY ? "true" : "false";
     el.parentElement.dataset.hasHbar = hasHbar ? "true" : "false";
+    el.parentElement.dataset.hasVbar = hasVbar ? "true" : "false";
     el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
+    el.parentElement.style.setProperty("--sg-hbar-h", `${hbarH}px`);
+    el.parentElement.style.setProperty("--sg-vbar-w", `${vbarW}px`);
   };
   const bindOverflowX = (key) => (el) => {
     const prev = overflowObserversRef.current.get(key);
@@ -2317,16 +2329,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     if (name === "up") {
       return (
         <svg {...svgProps} viewBox="0 0 18 18" strokeWidth="1.5">
-          <path d="M5.25 7.494C5.25 7.014 5.423 6.55 5.736 6.187L10 1.25C10.854 1.677 11.25 2.678 10.92 3.574L9.75 6.75H14.152C15.465 6.75 16.421 7.993 16.085 9.262L14.894 13.762C14.662 14.639 13.868 15.25 12.961 15.25H7.25C6.145 15.25 5.25 14.355 5.25 13.25" />
-          <path d="M4.25 6.75H2.75C2.19772 6.75 1.75 7.19772 1.75 7.75V14.25C1.75 14.8023 2.19772 15.25 2.75 15.25H4.25C4.80228 15.25 5.25 14.8023 5.25 14.25V7.75C5.25 7.19772 4.80228 6.75 4.25 6.75Z" />
+          <path d="M5.25 8.244C5.25 7.764 5.423 7.3 5.736 6.937L10 2C10.854 2.427 11.25 3.428 10.92 4.324L9.75 7.5H14.152C15.465 7.5 16.421 8.743 16.085 10.012L14.894 14.512C14.662 15.389 13.868 16 12.961 16H7.25C6.145 16 5.25 15.105 5.25 14" />
+          <path d="M4.25 7.5H2.75C2.19772 7.5 1.75 7.94772 1.75 8.5V15C1.75 15.5523 2.19772 16 2.75 16H4.25C4.80228 16 5.25 15.5523 5.25 15V8.5C5.25 7.94772 4.80228 7.5 4.25 7.5Z" />
         </svg>
       );
     }
     if (name === "down") {
       return (
         <svg {...svgProps} viewBox="0 0 18 18" strokeWidth="1.5">
-          <path d="M5.25 10.506C5.25 10.986 5.423 11.45 5.736 11.813L10 16.75C10.854 16.323 11.25 15.322 10.92 14.426L9.75 11.25H14.152C15.465 11.25 16.421 10.007 16.085 8.738L14.894 4.238C14.662 3.361 13.868 2.75 12.961 2.75H7.25C6.145 2.75 5.25 3.645 5.25 4.75" />
-          <path d="M4.25 2.75H2.75C2.19772 2.75 1.75 3.19772 1.75 3.75V10.25C1.75 10.8023 2.19772 11.25 2.75 11.25H4.25C4.80228 11.25 5.25 10.8023 5.25 10.25V3.75C5.25 3.19772 4.80228 2.75 4.25 2.75Z" />
+          <path d="M5.25 9.756C5.25 10.236 5.423 10.7 5.736 11.063L10 16C10.854 15.573 11.25 14.572 10.92 13.676L9.75 10.5H14.152C15.465 10.5 16.421 9.257 16.085 7.988L14.894 3.488C14.662 2.611 13.868 2 12.961 2H7.25C6.145 2 5.25 2.895 5.25 4" />
+          <path d="M4.25 2H2.75C2.19772 2 1.75 2.44772 1.75 3V9.5C1.75 10.0523 2.19772 10.5 2.75 10.5H4.25C4.80228 10.5 5.25 10.0523 5.25 9.5V3C5.25 2.44772 4.80228 2 4.25 2Z" />
         </svg>
       );
     }
@@ -2341,7 +2353,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     if (name === "check") {
       return (
         <svg {...svgProps}>
-          <path d="M2.75 8.4 6.2 11.85 13.25 4.15" />
+          <path d="M2.75 8.65 6.15 12.05 13.25 3.95" />
         </svg>
       );
     }
@@ -2374,9 +2386,9 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       const wSize = String(wNum);
       return (
         <svg {...svgProps} width={wSize} height={wSize} strokeWidth={wNum <= 13 ? "1.25" : "1.15"}>
-          <path d="M6.75 3.1a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
-          <path d="M8 6.05v2.75" />
-          <circle cx="8" cy="10.8" r="0.68" fill="currentColor" stroke="none" />
+          <path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
+          <path d="M8 6.55v2.75" />
+          <circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" />
         </svg>
       );
     }
@@ -3639,7 +3651,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             )}
             {(errors.length > 0 || warnings.length > 0) && (
               <div className="sgd-builder-messages" data-state={errors.length ? "error" : "warning"}>
-                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning")}</span>
+                <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
                 <div className="sgd-builder-messages-body">
                   {(errors.length ? errors : warnings).map((message, index) => <p key={index}>{message}</p>)}
                 </div>
@@ -3773,7 +3785,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     const renderBuilderMessages = () => (
       (errors.length > 0 || warnings.length > 0) ? (
         <div className="sgd-builder-messages" data-state={errors.length ? "error" : "warning"}>
-          <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning")}</span>
+          <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
           <div className="sgd-builder-messages-body">
             {(errors.length ? errors : warnings).map((message, index) => <p key={index}>{message}</p>)}
           </div>
@@ -3803,7 +3815,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
     const renderStatus = (status) => (
       <span className="sgd-builder-status" data-status={status}>
-        <span aria-hidden="true" />{statusText(status)}
+        <span aria-hidden="true" />
+        <span>{statusText(status)}</span>
       </span>
     );
 
@@ -3848,8 +3861,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     onClick={serve ? handleCopy : copyCurl}
                   >
                     <svg className="sgd-builder-copy-glyph" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /></svg>
-                    <svg className="sgd-builder-copy-check" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2.75 8.4 6.2 11.85 13.25 4.15" /></svg>
-                    <svg className="sgd-builder-copy-fail" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6.75 3.1a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.05v2.75" /><circle cx="8" cy="10.8" r="0.68" fill="currentColor" stroke="none" /></svg>
+                    <svg className="sgd-builder-copy-check" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2.75 8.65 6.15 12.05 13.25 3.95" /></svg>
+                    <svg className="sgd-builder-copy-fail" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.55v2.75" /><circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" /></svg>
                   </button>
                 );
               })()}
@@ -3865,7 +3878,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                   data-selected={activeRunMode === mode ? "true" : "false"}
                   key={mode}
                   onClick={() => setRunMode(mode)}
-                >{mode === "docker" ? "Docker" : "Python"}</button>
+                ><span>{mode === "docker" ? "Docker" : "Python"}</span></button>
               ))}
             </div>
           )}
@@ -3902,15 +3915,23 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           </div>
           {invalid && (
             <div className="sgd-builder-output-error">
-              <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning")}</span>
+              <span className="sgd-builder-msg-icon" aria-hidden="true">{renderUiIcon("warning", 13)}</span>
               <span>{errors[0]}</span>
             </div>
           )}
           <footer>
             {canExpand && (
               <button type="button" className="sgd-builder-text-action" onClick={() => setExpanded(!expanded)}>
-                {renderUiIcon(expanded ? "chevrons-down-up" : "chevrons-up-down", 14)}
-                <span>{expanded ? "Collapse" : "Expand"}</span>
+                <span style={{ display: "inline-grid", alignItems: "center", justifyItems: "start" }}>
+                  <span style={{ gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px", visibility: expanded ? "hidden" : "visible" }} aria-hidden={expanded || undefined}>
+                    {renderUiIcon("chevrons-up-down", 14)}
+                    <span>Expand</span>
+                  </span>
+                  <span style={{ gridArea: "1 / 1", display: "inline-flex", alignItems: "center", gap: "5px", visibility: expanded ? "visible" : "hidden" }} aria-hidden={!expanded || undefined}>
+                    {renderUiIcon("chevrons-down-up", 14)}
+                    <span>Collapse</span>
+                  </span>
+                </span>
               </button>
             )}
             <div>
@@ -3954,7 +3975,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 if (btns && btns[nextIdx]) btns[nextIdx].focus();
               }}
             >
-              {scopeLabel[scope]}
+              <span>{scopeLabel[scope]}</span>
             </button>
           ))}
         </nav>
@@ -4021,8 +4042,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               <div className="sg-modal-foot" style={s.modalFooter}>
                 <p style={s.modalFooterNote}>Saved locally in browser storage across cookbooks.</p>
                 <div className="sg-modal-actions" style={s.modalActionGrid}>
-                  <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}>Cancel</button>
-                  <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); setModal(null); }}>Save</button>
+                  <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
+                  <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); setModal(null); }}><span>Save</span></button>
                 </div>
               </div>
             </div>
@@ -4136,7 +4157,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             const selectedDesc = opts.find((o) => o.id === displayVal)?.description || "";
             return (
               <div key={d.id} className="sg-dep-row" style={{ ...(rowIndex > 0 ? s.selectorRowSeparated : s.selectorRow), ...(isSingle && stackRow ? { alignItems: "center" } : {}) }}>
-                <div className="sg-dep-row-label" style={s.selectorRowLabel}>{rowTitle}</div>
+                <div className="sg-dep-row-label" style={{ ...s.selectorRowLabel, ...(stackRow && !isSingle ? { minHeight: "44px" } : {}) }}>{rowTitle}</div>
                 <div
                   className="sg-sel-choices"
                   role={isSingle ? undefined : "radiogroup"}
@@ -4195,7 +4216,20 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
       {/* Command box */}
       <div className="sg-dep-cmd-card" style={{ ...s.card, alignItems: "flex-start" }}>
-        <div className="sg-dep-cmd-title" style={{ ...s.title, display: "flex", alignItems: "center", minHeight: "37px", lineHeight: "16px" }}>Command</div>
+        <div
+          className="sg-dep-cmd-title"
+          style={{
+            ...s.title,
+            display: "flex",
+            alignItems: "center",
+            boxSizing: "border-box",
+            ...(((cell && cell.redirect) || isCommentOnlyCmd)
+              ? { minHeight: "38px", paddingTop: "18px", lineHeight: "16px" }
+              : { minHeight: "36px", paddingTop: "1px", lineHeight: "16px" }),
+          }}
+        >
+          <span>Command</span>
+        </div>
         <div style={s.commandWrap}>
           {cell && cell.redirect ? (
             cell.warn && (
@@ -4247,7 +4281,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         role="tab"
                         aria-selected={activeRunMode === mode}
                       >
-                        {mode === "docker" ? "Docker" : "Python"}
+                        <span>{mode === "docker" ? "Docker" : "Python"}</span>
                       </button>
                     ))}
                   </div>
@@ -4322,7 +4356,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     style={s.ratingButton("up", rating ? rating.mine === "up" : false, ratingBusy)}
                   >
                     {renderUiIcon("up", 14)}
-                    <span style={{ display: "inline-flex", alignItems: "center", lineHeight: 1 }}>{rating ? rating.up : 0}</span>
+                    <span style={{ lineHeight: 1 }}>{rating ? rating.up : 0}</span>
                   </button>
                   <span style={s.ratingDivider} aria-hidden="true" />
                   <button
@@ -4335,7 +4369,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     style={s.ratingButton("down", rating ? rating.mine === "down" : false, ratingBusy)}
                   >
                     {renderUiIcon("down", 14)}
-                    <span style={{ display: "inline-flex", alignItems: "center", lineHeight: 1 }}>{rating ? rating.down : 0}</span>
+                    <span style={{ lineHeight: 1 }}>{rating ? rating.down : 0}</span>
                   </button>
                 </div>
               </div>
@@ -4445,14 +4479,16 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               cursor: "pointer",
               fontSize: "12px",
               fontWeight: 600,
+              lineHeight: "1.45",
               textAlign: "left",
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "4px",
+              display: "inline",
             }}
           >
-            <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>Jump to the Agentic Long-Context section</span>
-            {renderUiIcon("arrow-right", 12)}
+            <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>Jump to the Agentic Long-Context</span>{" "}
+            <span style={{ display: "inline-flex", alignItems: "center", gap: "4px", whiteSpace: "nowrap", verticalAlign: "baseline" }}>
+              <span style={{ textDecoration: "underline", textUnderlineOffset: "2px" }}>section</span>
+              {renderUiIcon("arrow-right", 12)}
+            </span>
           </button>
         </div>
       )}
@@ -4473,8 +4509,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             </div>
             <div className="sg-modal-body">
               <div style={s.commandWrap}>
-                <div style={s.commandHeader}>
-                  <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+                <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
+                  <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, lineHeight: 1.2, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
                     {curlEndpointLabel}
                   </span>
                   <button
@@ -4577,8 +4613,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 Values persist in browser storage across cookbooks.
               </p>
               <div className="sg-modal-actions" style={s.modalActionGrid}>
-                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}>Cancel</button>
-                <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); setModal(null); }}>Save</button>
+                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
+                <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); setModal(null); }}><span>Save</span></button>
               </div>
             </div>
           </div>
@@ -4654,8 +4690,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     </div>
                   )}
                   <div style={{ ...s.commandWrap, marginBottom: 6 }}>
-                    <div style={s.commandHeader}>
-                      <div style={{ fontSize: 11, opacity: 0.7 }}>{selAcc.label}</div>
+                    <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
+                      <span style={{ fontSize: 11, lineHeight: 1.2, opacity: 0.7 }}>{selAcc.label}</span>
                       <button
                         type="button"
                         className="sg-command-action-btn"
@@ -4696,8 +4732,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     </div>
                   )}
                   <div style={{ ...s.commandWrap, marginBottom: 6 }}>
-                    <div style={s.commandHeader}>
-                      <div style={{ fontSize: 11, opacity: 0.7 }}>max-concurrency = {selConc}</div>
+                    <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
+                      <span style={{ fontSize: 11, lineHeight: 1.2, opacity: 0.7 }}>max-concurrency = {selConc}</span>
                       <button
                         type="button"
                         className="sg-command-action-btn"

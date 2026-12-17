@@ -634,8 +634,8 @@ export const AgentX = ({ data: input }) => {
   const cleanAgentxText = (text) => (typeof text === "string" ? text.replace(/\s*\u00b7\s*/g, ", ") : text);
   const renderAgentxIcon = (kind) => {
     const props = { width: 14, height: 14, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: kind === "check" ? 1.3 : 1.15, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", style: { flexShrink: 0, display: "block" } };
-    if (kind === "check") return <svg {...props}><path d="M2.75 8.4 6.2 11.85 13.25 4.15" /></svg>;
-    if (kind === "warning") return <svg {...props}><path d="M6.75 3.1a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.05v2.75" /><circle cx="8" cy="10.8" r="0.68" fill="currentColor" stroke="none" /></svg>;
+    if (kind === "check") return <svg {...props}><path d="M2.75 8.65 6.15 12.05 13.25 3.95" /></svg>;
+    if (kind === "warning") return <svg {...props}><path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" /><path d="M8 6.55v2.75" /><circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" /></svg>;
     if (kind === "copy") return <svg {...props}><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /></svg>;
     if (kind === "copyAll") return <svg {...props}><rect x="2.75" y="5.5" width="7.75" height="7.75" rx="1.85" /><path d="M5.5 5.5V4.6a1.85 1.85 0 0 1 1.85-1.85h4.05a1.85 1.85 0 0 1 1.85 1.85v4.05a1.85 1.85 0 0 1-1.85 1.85h-.9" /><path d="M5.08 8.33h3.1" /><path d="M5.08 10.43h3.1" /></svg>;
     return <svg {...props}><path d="M4.92 6.62 3.42 8.13A3.15 3.15 0 1 0 7.87 12.58L9.38 11.08" /><path d="M11.08 9.38 12.58 7.87A3.15 3.15 0 1 0 8.13 3.42L6.62 4.92" /><path d="M6.13 9.87 9.87 6.13" /></svg>;
@@ -647,7 +647,7 @@ export const AgentX = ({ data: input }) => {
       borderRadius: "8px", display: "flex", alignItems: "flex-start", gap: "12px",
       background: isDark ? "#242424" : "#ffffff",
     },
-    title: { fontSize: "12px", fontWeight: 600, lineHeight: 1.25, minWidth: "108px", flexShrink: 0, paddingTop: "6px", color: ink },
+    title: { display: "flex", alignItems: "center", minHeight: "28px", fontSize: "12px", fontWeight: 600, lineHeight: 1.25, minWidth: "108px", flexShrink: 0, color: ink },
     chips: { display: "flex", flexWrap: "wrap", gap: "6px", flex: 1, minWidth: 0 },
     chip: (on, singleOpt) => (singleOpt ? {
       display: "inline-flex", alignItems: "center", gap: "6px", minHeight: "28px", padding: "5px 10px",
@@ -687,7 +687,7 @@ export const AgentX = ({ data: input }) => {
       }[kind];
       return {
         display: "inline-flex", alignItems: "flex-start", gap: "7px", padding: "4px 9px",
-        borderRadius: "6px", fontSize: "11.5px", fontWeight: 600, lineHeight: 1.35,
+        borderRadius: "6px", fontSize: "12px", fontWeight: 600, lineHeight: 1.35,
         color: palette.fg, background: palette.bg, border: `1px solid ${palette.bd}`,
         dot: palette.dot,
       };
@@ -899,7 +899,7 @@ export const AgentX = ({ data: input }) => {
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
-        <span style={S.title} className="sg-agentx-row sg-agentx-row-kv">KV offload</span>
+        <span style={{ ...S.title, minHeight: "44px" }} className="sg-agentx-row sg-agentx-row-kv">KV offload</span>
         <div style={S.chips}>
           {["none", "hicache", "mooncake"].map((t) => {
             const ok = kvSelectable(cell, point, t);
@@ -926,7 +926,7 @@ export const AgentX = ({ data: input }) => {
         </div>
       </div>
       <div style={S.card} className="sg-agentx-card">
-        <span style={S.title} className="sg-agentx-row sg-agentx-row-router">Router</span>
+        <span style={{ ...S.title, minHeight: "44px" }} className="sg-agentx-row sg-agentx-row-router">Router</span>
         <div style={S.chips}>
           {Object.keys(cell.routers).sort().map((r) => {
             const on = router === r;
@@ -953,7 +953,7 @@ export const AgentX = ({ data: input }) => {
       <div style={{ ...S.card, flexDirection: "column", gap: "6px" }} className="sg-agentx-card">
         <div>
           <span style={badgeCss}>
-            <span style={{ width: "6px", height: "6px", marginTop: "4.5px", borderRadius: "999px", background: badgeDot, flexShrink: 0 }} aria-hidden="true" />
+            <span style={{ width: "6px", height: "6px", marginTop: "0.42em", borderRadius: "999px", background: badgeDot, flexShrink: 0 }} aria-hidden="true" />
             <span>{statusText}</span>
           </span>
         </div>

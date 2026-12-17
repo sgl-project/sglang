@@ -274,8 +274,10 @@ export const Qwen38MambaRatioCalculator = () => {
 
   const inputStyle = {
     width: "100%",
+    height: "34px",
     boxSizing: "border-box",
-    padding: "8px 10px",
+    padding: "0 10px",
+    lineHeight: "normal",
     border: `1px solid ${colors.ctrlBorder}`,
     borderRadius: "6px",
     background: colors.input,
@@ -292,7 +294,7 @@ export const Qwen38MambaRatioCalculator = () => {
   const chipStyle = {
     display: "inline-flex",
     alignItems: "center",
-    padding: "4.5px 9px 3.5px",
+    padding: "4px 9px",
     border: `1px solid ${colors.ctrlBorder}`,
     borderRadius: "6px",
     background: colors.input,
@@ -420,7 +422,7 @@ export const Qwen38MambaRatioCalculator = () => {
         </span>
         <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
           {derivedChips.map((c) => (
-            <span key={c} style={chipStyle}>{c}</span>
+            <span key={c} className="sg-mamba-chip" style={chipStyle}><span>{c}</span></span>
           ))}
         </div>
       </div>
@@ -475,15 +477,15 @@ export const Qwen38MambaRatioCalculator = () => {
                 </span>
                 <span style={{ ...copyLayerStyle, visibility: copied === "copied" ? "visible" : "hidden" }} aria-hidden={copied !== "copied" || undefined}>
                   <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.3} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                    <path d="M2.75 8.4 6.2 11.85 13.25 4.15" />
+                    <path d="M2.75 8.65 6.15 12.05 13.25 3.95" />
                   </svg>
                   <span>Copied</span>
                 </span>
                 <span style={{ ...copyLayerStyle, visibility: copied === "failed" ? "visible" : "hidden" }} aria-hidden={copied !== "failed" || undefined}>
                   <svg width={14} height={14} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.15} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ flexShrink: 0, display: "block" }}>
-                    <path d="M6.75 3.1a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
-                    <path d="M8 6.05v2.75" />
-                    <circle cx="8" cy="10.8" r="0.68" fill="currentColor" stroke="none" />
+                    <path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
+                    <path d="M8 6.55v2.75" />
+                    <circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" />
                   </svg>
                   <span>Failed</span>
                 </span>

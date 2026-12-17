@@ -59,16 +59,35 @@ export const SpecBundleDeployment = () => {
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef(null);
   useEffect(() => () => { if (copyTimerRef.current) clearTimeout(copyTimerRef.current); }, []);
-  const handleCopyCommand = () => {
-    const text = generateCommand();
-    const mark = () => {
-      setCopied(true);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
-    };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(mark).catch(() => {});
+  const writeClipboard = async (text) => {
+    if (!text) return false;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.top = '-9999px';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch {
+      return false;
     }
+  };
+  const handleCopyCommand = async () => {
+    const text = generateCommand();
+    const ok = await writeClipboard(text);
+    setCopied(ok ? 'copied' : 'failed');
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1800);
   };
 
   // Detect dark mode
@@ -152,7 +171,7 @@ export const SpecBundleDeployment = () => {
   const cardStyle = { padding: '10px 12px', display: 'flex', alignItems: 'flex-start', gap: '12px' };
   const rowDividerStyle = { borderTop: `1px solid ${isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)'}` };
   const standaloneCardStyle = { ...cardStyle, border: `1px solid ${borderCol}`, borderRadius: '8px', background: isDark ? '#242424' : '#ffffff' };
-  const titleStyle = { fontSize: '12.5px', fontWeight: '600', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', paddingTop: '5px', lineHeight: '1.35' };
+  const titleStyle = { fontSize: '12.5px', fontWeight: '600', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', lineHeight: '1.35' };
   const contentStyle = { flex: 1, minWidth: 0 };
   const itemsStyle = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: '6px', alignItems: 'stretch' };
   const labelBaseStyle = { padding: '6px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '6px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '12.5px', userSelect: 'none', minWidth: '45px', textAlign: 'center', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717' };
@@ -170,10 +189,10 @@ export const SpecBundleDeployment = () => {
         : part
     );
   };
-  const inputLabelStyle = { fontSize: '12.5px', fontWeight: '500', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', paddingTop: '10.5px', lineHeight: '1.35', cursor: 'pointer' };
+  const inputLabelStyle = { display: 'flex', alignItems: 'center', minHeight: '34px', fontSize: '12.5px', fontWeight: '500', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', lineHeight: '1.35', cursor: 'pointer' };
   const inputContentStyle = { flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' };
-  const inputStyle = { padding: '8px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '6px', fontSize: '13px', lineHeight: '1.4', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717', width: '100%', boxSizing: 'border-box' };
-  const textareaStyle = { ...inputStyle, minHeight: '64px', resize: 'vertical' };
+  const inputStyle = { height: '34px', padding: '0 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '6px', fontSize: '13px', lineHeight: 'normal', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717', width: '100%', boxSizing: 'border-box' };
+  const textareaStyle = { ...inputStyle, height: 'auto', padding: '8px 10px', lineHeight: '1.45', minHeight: '64px', resize: 'vertical' };
   const descStyle = { color: isDark ? '#a1a1a1' : '#6b6b6b', marginTop: '4px', fontSize: '11px', lineHeight: '1.45' };
   const commandWrapStyle = { flex: 1, minWidth: 0, background: isDark ? '#141415' : '#f5f5f5', borderRadius: '6px', border: `1px solid ${borderCol}`, overflow: 'hidden' };
   const commandHeaderStyle = { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', padding: '6px 8px 6px 14px', borderBottom: `1px solid ${borderCol}`, background: isDark ? '#1e1e20' : '#fafafa' };
@@ -196,10 +215,10 @@ export const SpecBundleDeployment = () => {
       >
         <label
           htmlFor={inputId}
-          style={{ ...inputLabelStyle, ...(item.type === 'checkbox' ? { paddingTop: '6.5px' } : {}) }}
+          style={{ ...inputLabelStyle, ...(item.type === 'checkbox' ? { minHeight: '28px' } : {}) }}
           className="sg-specbundle-label"
         >
-          {item.label}
+          <span>{item.label}</span>
         </label>
         <div style={inputContentStyle}>
           {item.type === 'textarea' ? (
@@ -213,18 +232,16 @@ export const SpecBundleDeployment = () => {
           ) : item.type === 'checkbox' ? (
             <label
               htmlFor={inputId}
-              style={{ display: 'inline-flex', alignItems: 'center', cursor: 'pointer', gap: '8px', padding: '5px 0' }}
+              className="sg-checkbox-row"
+              style={{ fontSize: '13px', lineHeight: 1.45, color: isDark ? '#ededed' : '#171717', padding: '4.5px 0' }}
             >
               <input
                 id={inputId}
                 type="checkbox"
                 checked={values[item.id]}
                 onChange={(e) => handleCheckboxChange(item.id, e.target.checked)}
-                style={{ width: '16px', height: '16px', cursor: 'pointer' }}
               />
-              <span style={{ fontSize: '13px', lineHeight: '1.2', color: isDark ? '#ededed' : '#171717', transform: 'translateY(1px)' }}>
-                Enable {item.label}
-              </span>
+              <span>Enable {item.label}</span>
             </label>
           ) : (
             <input
@@ -248,7 +265,7 @@ export const SpecBundleDeployment = () => {
     <div style={containerStyle} className="not-prose sg-command-visualizer sg-specbundle">
       {displayOptions.mode && (
         <div style={{ ...standaloneCardStyle, alignItems: 'center' }} className="sg-specbundle-card">
-          <div style={{ ...titleStyle, paddingTop: '1.5px' }} className="sg-specbundle-label">{displayOptions.mode.title}</div>
+          <div style={titleStyle} className="sg-specbundle-label"><span>{displayOptions.mode.title}</span></div>
           <div style={{ ...contentStyle, ...itemsStyle }}>
             {displayOptions.mode.items.map(item => {
               const isChecked = values[displayOptions.mode.name] === item.id;
@@ -286,14 +303,15 @@ export const SpecBundleDeployment = () => {
       )}
 
       <div style={standaloneCardStyle} className="sg-specbundle-card">
-        <div style={{ ...titleStyle, display: 'flex', alignItems: 'center', minHeight: '38px', paddingTop: '2px' }} className="sg-specbundle-label">Generated Command</div>
+        <div style={{ ...titleStyle, display: 'flex', alignItems: 'center', minHeight: '36px', paddingTop: '1px', boxSizing: 'border-box' }} className="sg-specbundle-label"><span>Generated Command</span></div>
         <div style={commandWrapStyle}>
           <div style={commandHeaderStyle}>
-            <span style={{ fontSize: '11px', fontWeight: 600, color: isDark ? '#a1a1a1' : '#6b6b6b' }}>Shell</span>
+            <span style={{ fontSize: '11px', fontWeight: 600, lineHeight: 1, color: isDark ? '#a1a1a1' : '#6b6b6b' }}>Shell</span>
             <button
               type="button"
               className="sg-command-action-btn"
-              data-copied={copied ? 'true' : undefined}
+              data-copied={copied === 'copied' || copied === true ? 'true' : undefined}
+              data-copy-failed={copied === 'failed' ? 'true' : undefined}
               style={copyBtnStyle}
               onClick={handleCopyCommand}
             >
@@ -305,11 +323,19 @@ export const SpecBundleDeployment = () => {
                   </svg>
                   <span>Copy</span>
                 </span>
-                <span style={{ gridArea: '1 / 1', display: 'inline-flex', alignItems: 'center', gap: '5px', visibility: copied ? 'visible' : 'hidden' }} aria-hidden={!copied ? 'true' : undefined}>
+                <span style={{ gridArea: '1 / 1', display: 'inline-flex', alignItems: 'center', gap: '5px', visibility: copied === 'copied' || copied === true ? 'visible' : 'hidden' }} aria-hidden={!(copied === 'copied' || copied === true) ? 'true' : undefined}>
                   <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'block', flexShrink: 0 }} aria-hidden="true">
-                    <path d="M2.75 8.4 6.2 11.85 13.25 4.15" />
+                    <path d="M2.75 8.65 6.15 12.05 13.25 3.95" />
                   </svg>
                   <span>Copied</span>
+                </span>
+                <span style={{ gridArea: '1 / 1', display: 'inline-flex', alignItems: 'center', gap: '5px', visibility: copied === 'failed' ? 'visible' : 'hidden' }} aria-hidden={copied !== 'failed' ? 'true' : undefined}>
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" style={{ display: 'block', flexShrink: 0 }} aria-hidden="true">
+                    <path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
+                    <path d="M8 6.55v2.75" />
+                    <circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" />
+                  </svg>
+                  <span>Failed</span>
                 </span>
               </span>
             </button>

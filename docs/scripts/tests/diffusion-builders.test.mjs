@@ -756,7 +756,7 @@ test("diffusion builder and bare bash blocks enforce neutral palette, edge align
   assert.match(builderCss, /--sgdb-brand:\s*#D45D44;/);
   assert.match(builderCss, /\.sgd-builder-hardware\s*\{[^}]*align-items:\s*center;[^}]*justify-content:\s*center;/);
   assert.match(builderCss, /\.sgd-builder-hw-line\s*\{[^}]*align-items:\s*baseline;/);
-  assert.match(builderCss, /\.sgd-builder-output-title\s*\{[^}]*align-items:\s*baseline;/);
+  assert.match(builderCss, /\.sgd-builder-output-title\s*\{[^}]*align-items:\s*center;/);
   assert.match(builderCss, /\.sgd-builder-output-title strong\s*\{[^}]*flex-shrink:\s*0;[^}]*line-height:\s*1;/);
   assert.match(builderCss, /\.sgd-builder-output-title span\s*\{[^}]*line-height:\s*1;/);
   assert.match(builderCss, /\.sgd-builder-status\s*\{[^}]*line-height:\s*1;/);

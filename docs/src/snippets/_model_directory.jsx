@@ -1142,7 +1142,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
         )}
 
         <div className="sgc-dir-row">
-          <span className="sgc-dir-label">{isUseCases ? "Use case" : "Modality"}</span>
+          <span className="sgc-dir-label"><span>{isUseCases ? "Use case" : "Modality"}</span></span>
           {(() => {
             const mobileVal = roleModality
               ? (roleModality === "action" ? "action-policies" : "world-models-and-simulation")

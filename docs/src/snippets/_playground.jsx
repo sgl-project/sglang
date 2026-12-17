@@ -2616,6 +2616,7 @@ export const Playground = ({ config }) => {
     // Three-state badge — matches _deployment.jsx's verified / in-progress / unverified badge.
     badge: (status) => ({
       display: "inline-flex", alignItems: "center", gap: "6px",
+      minHeight: "22px", boxSizing: "border-box",
       padding: "3px 8px", borderRadius: "10px",
       background: {
         verified:      isDark ? "#0f2e22" : "#d1fae5",
@@ -2659,7 +2660,12 @@ export const Playground = ({ config }) => {
       userSelect: "none",
     },
     runModeChip: (active, index = 0, count = 2) => ({
-      padding: "3px 10px",
+      display: "inline-flex",
+      alignItems: "center",
+      justifyContent: "center",
+      height: "20px",
+      padding: "0 10px",
+      boxSizing: "border-box",
       border: "none",
       borderRadius: count === 1
         ? "5px"
@@ -2672,7 +2678,7 @@ export const Playground = ({ config }) => {
         ? { borderRight: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}` }
         : {}),
       cursor: "pointer",
-      lineHeight: "1.4",
+      lineHeight: "1",
       fontSize: "11px",
       fontWeight: 600,
       ...(active
@@ -2727,7 +2733,7 @@ export const Playground = ({ config }) => {
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
     formInput: {
-      padding: "8px 10px 7px", fontSize: "13px", lineHeight: "1.25",
+      height: "34px", padding: "0 10px", boxSizing: "border-box", fontSize: "13px", lineHeight: "normal",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
       borderRadius: "6px",
       background: isDark ? "#181818" : "#fff",
@@ -2751,17 +2757,17 @@ export const Playground = ({ config }) => {
       color: isDark ? "#d4d4d4" : "#262626",
     },
     modalFooterNote: {
-      fontSize: "11px", color: isDark ? "#a1a1a1" : "#6b6b6b", margin: 0,
+      fontSize: "11px", lineHeight: "1.4", color: isDark ? "#a1a1a1" : "#6b6b6b", margin: 0,
     },
     modalActionGrid: {
       display: "inline-grid", gridAutoFlow: "column", gridAutoColumns: "1fr", gap: "8px",
     },
     modalActionBtn: {
-      padding: "7px 14px 6px", fontSize: "13px", lineHeight: "1", justifyContent: "center",
+      minHeight: "28px", padding: "0 14px", boxSizing: "border-box", fontSize: "13px", lineHeight: "1", justifyContent: "center",
     },
     primaryBtn: {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
-      padding: "7px 14px 6px",
+      minHeight: "28px", padding: "0 14px", boxSizing: "border-box",
       background: "#C54E36",
       color: "white",
       border: "1px solid #C54E36", borderRadius: "6px", cursor: "pointer",
@@ -3436,7 +3442,7 @@ export const Playground = ({ config }) => {
     if (name === "check") {
       return (
         <svg {...svgProps}>
-          <path d="M2.75 8.4 6.2 11.85 13.25 4.15" />
+          <path d="M2.75 8.65 6.15 12.05 13.25 3.95" />
         </svg>
       );
     }
@@ -3504,9 +3510,9 @@ export const Playground = ({ config }) => {
       const wSize = String(wNum);
       return (
         <svg {...svgProps} width={wSize} height={wSize} strokeWidth={wNum <= 13 ? "1.25" : "1.15"}>
-          <path d="M6.75 3.1a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
-          <path d="M8 6.05v2.75" />
-          <circle cx="8" cy="10.8" r="0.68" fill="currentColor" stroke="none" />
+          <path d="M6.75 3.6a1.42 1.42 0 0 1 2.5 0l4.2 7.65a1.42 1.42 0 0 1-1.25 2.15H3.8a1.42 1.42 0 0 1-1.25-2.15l4.2-7.65Z" />
+          <path d="M8 6.55v2.75" />
+          <circle cx="8" cy="11.3" r="0.68" fill="currentColor" stroke="none" />
         </svg>
       );
     }
@@ -3953,7 +3959,7 @@ export const Playground = ({ config }) => {
                     role="tab"
                     aria-selected={activeRunMode === mode}
                   >
-                    {mode === "docker" ? "Docker" : "Python"}
+                    <span>{mode === "docker" ? "Docker" : "Python"}</span>
                   </button>
                 ))}
               </div>
@@ -4234,8 +4240,8 @@ export const Playground = ({ config }) => {
               Values persist in browser storage and are shared with the Deployment panel.
             </p>
             <div className="sg-modal-actions" style={s.modalActionGrid}>
-              <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}>Cancel</button>
-              <button type="button" style={s.primaryBtn} onClick={handleSaveEnv}>Save</button>
+              <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
+              <button type="button" style={s.primaryBtn} onClick={handleSaveEnv}><span>Save</span></button>
             </div>
           </div>
         </dialog>
@@ -4343,8 +4349,8 @@ export const Playground = ({ config }) => {
             <textarea
               id="sg-pg-submit-notes"
               className="sg-command-input"
-              style={{ ...s.formInput, width: "100%", boxSizing: "border-box",
-                       minHeight: 110, resize: "vertical", fontFamily: "inherit" }}
+              style={{ ...s.formInput, height: "auto", width: "100%", boxSizing: "border-box",
+                       minHeight: 110, resize: "vertical", fontFamily: "inherit", lineHeight: 1.45 }}
               placeholder="Cluster config, env-var quirks, NIC mappings, multi-node bootstrap details, …"
               value={submitDraft.notes}
               onChange={(e) => setSubmitDraft({ ...submitDraft, notes: e.target.value })}
@@ -4365,7 +4371,7 @@ export const Playground = ({ config }) => {
                 </p>
               )}
               <div className="sg-modal-actions" style={{ display: "inline-flex", gap: 8, marginLeft: "auto" }}>
-                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}>Cancel</button>
+                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
                 <a
                   href={submitReady ? submitUrl : undefined}
                   aria-disabled={!submitReady ? "true" : undefined}
