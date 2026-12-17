@@ -547,3 +547,15 @@ def race_target_tokens(logits, shard, sampling_info, width, tp_group, amax=None)
         keys = top20(logits[:, : shard.valid], shard.start, _state)
     return final(rows, sampling_info.temperatures.view(-1), sampling_info.top_ks, sampling_info.top_ps,
                  _state, keys=_gather(keys), G=tp_group.world_size, W=width, amax=amax)
+
+
+def q38_preflight():
+    """ovlpre compile hook (TAIL1): tail1_top20 compiles and equals shard_top20 bit for bit at the served shape."""
+    dev = torch.device("cuda", torch.cuda.current_device())
+    st = new_state(dev, MAX_ROWS)
+    g = torch.Generator(device=dev).manual_seed(7)
+    for rows, S, dt in ((4, 62080, torch.bfloat16), (1, 62080, torch.bfloat16), (4, 62080, torch.float32)):
+        x = torch.randn(rows, S + 64, device=dev, generator=g).to(dt)[:, :S]
+        a, b = shard_top20(x, 124160, st), tail1_top20(x, 124160, st)
+        assert b is not None and torch.equal(a, b), ("TAIL1 top20 differs from shard_top20", rows, S, dt)
+    torch.cuda.synchronize(dev)
