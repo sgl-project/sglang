@@ -281,6 +281,20 @@ impl SglangService for GrpcService {
         }
     }
 
+    type WatchEngineStateStream = ResponseStream<api::EngineStateSnapshot>;
+
+    async fn watch_engine_state(
+        &self,
+        _: Request<api::WatchEngineStateRequest>,
+    ) -> Result<Response<Self::WatchEngineStateStream>, Status> {
+        let stream = self
+            .core
+            .clone()
+            .watch_engine_state(self.config.response_timeout.min(self.config.health_timeout))
+            .map(|result| result.map_err(native_api::status));
+        Ok(Response::new(Box::pin(stream)))
+    }
+
     async fn get_model_info(
         &self,
         _request: Request<api::GetModelInfoRequest>,
@@ -2337,6 +2351,88 @@ mod tests {
         assert!(info.skip_tokenizer_init);
         assert_eq!(info.num_reserved_tokens, 4);
         assert_eq!(info.proto_version, sglang_api_types::VERSION);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn engine_state_rechecks_weights_and_drops_reads_superseded_by_pause() {
+        let h = Harness::new(1, false, Duration::from_secs(1));
+        let core = &h.service.core;
+        let mut stream = h
+            .service
+            .watch_engine_state(Request::new(api::WatchEngineStateRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+
+        let intake = &h.intake_rx;
+        let reply = |version: &'static str| async move {
+            let TmEvent::Intake { request, admission } = intake.recv_async().await.unwrap() else {
+                panic!("expected a local scheduler read");
+            };
+            assert!(admission.try_accept());
+            let RequestKind::Control(control) = &request.kind else {
+                panic!()
+            };
+            let wire: serde_json::Value =
+                rmp_serde::from_slice(&control.encode().unwrap()).unwrap();
+            assert_eq!(wire[0], "GetInternalStateReq");
+            assert_eq!(wire[3], true);
+            let state =
+                serde_json::json!({"internal_state":{"ready":true,"weight_version":version}});
+            request
+                .sink
+                .try_send(ResponseItem::Control(
+                    rmp_serde::to_vec_named(&state).unwrap().into(),
+                ))
+                .unwrap();
+        };
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let (first, ()) = tokio::join!(stream.next(), reply("5"));
+            let first = first.unwrap().unwrap();
+            assert!(first.ready);
+            assert_eq!(first.revision, 1);
+            assert_eq!(first.weight_version.as_deref(), Some("5"));
+
+            // Start the periodic refresh but pause before the scheduler answers.
+            let (paused, ()) = tokio::join!(stream.next(), async {
+                let TmEvent::Intake { admission, .. } = intake.recv_async().await.unwrap() else {
+                    panic!()
+                };
+                assert!(admission.try_accept());
+                core.set_paused_for_test(true);
+            });
+            let paused = paused.unwrap().unwrap();
+            assert!(!paused.ready);
+            assert_eq!(paused.weight_version, None);
+
+            core.set_paused_for_test(false);
+            let (resumed, ()) = tokio::join!(stream.next(), reply("6"));
+            let resumed = resumed.unwrap().unwrap();
+            assert_eq!(resumed.instance_id, first.instance_id);
+            assert!(resumed.revision > paused.revision);
+            assert_eq!(resumed.weight_version.as_deref(), Some("6"));
+
+            core.begin_drain(false);
+            assert!(!stream.next().await.unwrap().unwrap().ready);
+            assert!(stream.next().await.is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn engine_state_times_out_instead_of_returning_cached_metadata() {
+        let h = Harness::new(1, false, Duration::from_secs(1));
+        let mut stream = h
+            .service
+            .watch_engine_state(Request::new(api::WatchEngineStateRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(error.code(), Code::DeadlineExceeded);
+        assert!(stream.next().await.is_none());
     }
 
     /// gRPC `GetServerInfo` advertises the same nonempty owning-runtime id on

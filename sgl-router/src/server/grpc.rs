@@ -234,6 +234,7 @@ sglang_service! {
     open_ai_retrieve_model(OpenAiRetrieveModelRequest) -> OpenAiModelCard;
 
     [
+        watch_engine_state(WatchEngineStateRequest) -> WatchEngineStateStream<EngineStateSnapshot>;
         ollama_chat(OllamaChatRequest) -> OllamaChatStream<OllamaChatResponse>;
         ollama_generate(OllamaGenerateRequest) -> OllamaGenerateStream<OllamaGenerateResponse>;
         anthropic_stream_messages(AnthropicMessagesRequest) -> AnthropicStreamMessagesStream<AnthropicStreamEvent>;

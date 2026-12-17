@@ -8,12 +8,82 @@ use crate::message::info::{DpListener, InternalState, ModelInfo, ServerInfo};
 use crate::message::io_struct::{ControlRequest, GetHiCacheL3LayoutReq, GetInternalStateReq};
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use super::frontend_state::ModelFacts;
 use super::handle::CoreHandle;
 use crate::api_server::core::CoreError;
 
+#[derive(Default, serde::Deserialize)]
+struct SchedulerState {
+    ready: bool,
+    weight_version: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct StateReply {
+    internal_state: SchedulerState,
+}
+
 impl CoreHandle {
+    // Unlike model_info, a failed read must never fall back to cached weights.
+    async fn scheduler_state(&self) -> Result<SchedulerState, CoreError> {
+        if !self.is_serving() || self.is_paused() || self.is_draining() || self.thread_panicked() {
+            return Ok(SchedulerState::default());
+        }
+        let request = GetInternalStateReq::engine_state(Rid::new().to_string());
+        let bytes = self
+            .submit_control_req(ControlRequest::GetInternalStateReq(request))
+            .await?;
+        rmp_serde::from_slice::<StateReply>(&bytes)
+            .map(|reply| reply.internal_state)
+            .map_err(|_| CoreError::InvalidResponse("invalid engine state".into()))
+    }
+
+    pub(crate) fn watch_engine_state(
+        self,
+        read_timeout: Duration,
+    ) -> impl futures::Stream<Item = Result<api::EngineStateSnapshot, CoreError>> {
+        use tokio::time::{sleep, timeout};
+
+        async_stream::try_stream! {
+            let mut changes = self.inner.frontend.state_changes();
+            let mut revision = 0;
+            loop {
+                changes.mark_unchanged();
+                // A pause or update racing a scheduler read supersedes that reply.
+                let result = tokio::select! {
+                    biased;
+                    _ = changes.changed() => continue,
+                    result = timeout(read_timeout, self.scheduler_state()) => result,
+                };
+                let state = result.map_err(|_| CoreError::DeadlineExceeded(
+                    "engine state read timed out".into()
+                ))??;
+                if changes.has_changed().unwrap_or(true) {
+                    continue;
+                }
+                let terminal = self.is_draining() || self.thread_panicked();
+                let ready = state.ready && !terminal && !self.is_paused();
+                revision += 1;
+                yield api::EngineStateSnapshot {
+                    instance_id: self.inner.instance_id.clone(),
+                    revision,
+                    ready,
+                    weight_version: if ready { state.weight_version } else { None },
+                };
+                if terminal {
+                    break;
+                }
+                // Refresh even without a frontend event, e.g. a scheduler stall.
+                tokio::select! {
+                    _ = changes.changed() => {},
+                    _ = sleep(Duration::from_secs(5)) => {},
+                }
+            }
+        }
+    }
+
     /// The scheduler-owned model facts: the cache, refreshed from the local
     /// scheduler when a control call since may have changed them. A failed
     /// refresh keeps the last facts (logged), so metadata reads never fail

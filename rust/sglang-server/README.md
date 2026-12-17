@@ -31,3 +31,21 @@ cargo test -p sglang-api-types --test json_parity
 These tests are written but have not been executed. Only code generation and
 static checks have run; compilation, CPU execution, live engine restart and GPU
 validation remain pending. Tracking: https://github.com/sgl-project/sglang/issues/38075.
+
+## Watching a listener during weight updates
+
+Call `sglang.api.v1.SglangService/WatchEngineState` on each native gRPC listener.
+The first snapshot includes the same runtime UUID as `GetServerInfo`. Each
+stream numbers its snapshots from 1. Discard the last snapshot on disconnect.
+For a fresh check before routing, read the first snapshot on a new stream.
+
+Pause and update events wake the stream. Changes can coalesce. Each subscriber
+also refreshes after five idle seconds. A serving listener reads its local
+scheduler without generating tokens. A read that exceeds the shorter of the
+health and gRPC response timeouts ends the stream.
+
+A paused listener or an open weight update reports `ready=false` without a
+version. After a failed session finalization the scheduler waits for a
+successful finalization before reporting ready again. The controller still
+needs the trainer's success result and matching version on every target
+listener. A snapshot gives no guarantee that earlier requests have drained.
