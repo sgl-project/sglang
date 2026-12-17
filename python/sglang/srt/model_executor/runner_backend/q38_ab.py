@@ -229,6 +229,7 @@ KEYS = {
     # GLUE3 (q38fn-rubin-glue3): read per call through os.environ inside the captured draft / draft-extend forwards
     "SGLANG_Q38_G3_FIN_FOLD": [],
     "SGLANG_Q38_G3_LLFUSE": [],
+    "SGLANG_Q38_G3_SEL": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

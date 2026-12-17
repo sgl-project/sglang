@@ -409,6 +409,19 @@ class LogitsProcessorOutput:
                     sequences[i] = [row for span in spans for row in span.tolist()]
 
 
+
+def g3_select_rows(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
+    """x[index] for a 1-D integer index; SGLANG_Q38_G3_SEL=1 (read per call) uses index_select, one
+    small-index copy kernel instead of the generic advanced-index gather. Same rows, bitwise."""
+    if (
+        os.environ.get("SGLANG_Q38_G3_SEL", "0") == "1"
+        and index.dim() == 1
+        and index.dtype in (torch.int32, torch.int64)
+        and index.device == x.device
+    ):
+        return x.index_select(0, index)
+    return x[index]
+
 @dataclasses.dataclass
 class LogitsMetadata:
     forward_mode: ForwardMode
@@ -995,9 +1008,9 @@ class LogitsProcessor(nn.Module):
                 # selected logits. Build selected variants for every hidden-state
                 # representation; FULL capture below still uses the original
                 # unpruned tensors.
-                pruned_states = hidden_states[draft_extend_select_index]
+                pruned_states = g3_select_rows(hidden_states, draft_extend_select_index)
                 pruned_states_before_norm = (
-                    hidden_states_before_norm[draft_extend_select_index]
+                    g3_select_rows(hidden_states_before_norm, draft_extend_select_index)
                     if hidden_states_before_norm is not None
                     else None
                 )
