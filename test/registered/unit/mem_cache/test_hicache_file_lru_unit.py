@@ -133,6 +133,7 @@ class HiCacheFileLRUTestBase(CustomTestCase):
         self.make_backend = _BackendBuilder(self.tmpdir)
         # Neutralise env vars so user shell can't leak settings into tests.
         self._env_overrides = [
+            envs.SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR.override(None),
             envs.SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE.override("0"),
             envs.SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE.override("0"),
         ]
@@ -224,6 +225,44 @@ class TestCapBasedEviction(HiCacheFileLRUTestBase):
 
 
 class TestScanExistingFiles(HiCacheFileLRUTestBase):
+    def test_scan_preserves_peer_with_overlapping_suffix(self):
+        """Starting or writing to foo must not charge or evict bar_foo's page."""
+        key = "a" * 64
+        for cap in (32, 64):
+            with self.subTest(cap=cap):
+                shared = {"subdir": str(cap), "enable_metadata_cache": False}
+                peer = self.make_backend(
+                    model="bar_foo-dtype_bfloat16", max_size=128, **shared
+                )
+                self.assertTrue(peer.set(key, _t(64, 7)))
+
+                local = self.make_backend(
+                    model="foo-dtype_bfloat16", max_size=cap, **shared
+                )
+                self.assertTrue(peer.exists(key))
+                self.assertEqual(local._evictor._total_bytes, 0)
+                self.assertTrue(local.set("b" * 64, _t(32, 3)))
+                torch.testing.assert_close(peer.get(key, _t(64)), _t(64, 7))
+
+    def test_scan_distinguishes_pool_and_model_underscores(self):
+        """Sidecars with underscores must be recovered only for their own model."""
+        peer = self.make_backend(model="bar_foo", subdir="shared")
+        writer = self.make_backend(model="foo", subdir="shared")
+        keys = [f"page.{PoolName.INDEXER_SCALE}", "page.window_128"]
+        for key in keys:
+            self.assertTrue(peer.set(key, _t(64)))
+            self.assertTrue(writer.set(key, _t(32)))
+
+        local = self.make_backend(
+            model="foo", subdir="shared", max_size=256, enable_metadata_cache=True
+        )
+        self.assertEqual(local._evictor._total_bytes, 64)
+        for key in keys:
+            self.assertTrue(
+                local.metadata_cache.contains(writer._get_suffixed_key(key))
+            )
+            self.assertFalse(local.metadata_cache.contains(peer._get_suffixed_key(key)))
+
     def test_scan_seeds_lru_in_mtime_order(self):
         # Pre-create files, then check older mtimes land at the LRU front.
         d = tempfile.mkdtemp(prefix="hicache_seed_", dir=self.tmpdir)

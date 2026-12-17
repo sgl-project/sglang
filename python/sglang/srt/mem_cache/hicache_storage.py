@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -953,6 +954,21 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         self._backend.close()
 
 
+# Page hashes have no underscores. Match the longest sidecar name first
+# so ".indexer_scale" is not split into ".indexer" and a "_scale..." suffix.
+_FILE_POOL_PATTERN = "|".join(
+    sorted((re.escape(pool.value) for pool in PoolName), key=len, reverse=True)
+)
+_FILE_PAGE_STEM = re.compile(
+    rf"[^._]+(?:\.(?:{_FILE_POOL_PATTERN}|window(?:_\d+)?))?(?P<suffix>_.*)"
+)
+
+
+def _file_page_suffix(stem: str) -> str | None:
+    match = _FILE_PAGE_STEM.fullmatch(stem)
+    return match["suffix"] if match else None
+
+
 class HiCacheFile(HiCacheStorage):
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
@@ -1220,14 +1236,12 @@ class HiCacheFile(HiCacheStorage):
             names = os.listdir(self.file_path)
         except FileNotFoundError:
             return
+        suffixes = self._unified_suffixes or (self.config_suffix, self.tp_config_suffix)
         for fn in names:
             if not fn.endswith(".bin"):
                 continue
             stem = fn[:-4]
-            # Only files belonging to this rank/model.
-            if stem.endswith(
-                self._unified_suffixes or (self.config_suffix, self.tp_config_suffix)
-            ):
+            if _file_page_suffix(stem) in suffixes:
                 self.metadata_cache.add(stem)
 
     def get(
