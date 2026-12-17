@@ -68,7 +68,7 @@ from sglang.srt.disaggregation.mori.wire.legacy import (
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.srt.disaggregation.transport.base import Copy, Status
 from sglang.srt.disaggregation.utils import (
-    align_window_tails,
+    align_state_indices,
     build_transfer_entry_pairs,
     compute_mamba_state_slice_byte_blocks,
     is_elided_entry,
@@ -1436,7 +1436,7 @@ class MoriKVManager(CommonKVManager):
                 f"remote={len(peer_info.dst_state_mem_descs)})"
             )
 
-        src_state_indices = align_window_tails(
+        src_state_indices = align_state_indices(
             self.kv_args, src_state_indices, dst_state_indices
         )
         src_state_item_lens = self.kv_args.state_item_lens
@@ -1511,6 +1511,8 @@ class MoriKVManager(CommonKVManager):
                 "c128_state",
                 "minimax_index_k",
                 "minimax_dense_kv",
+                "kv_canary",
+                "kv_canary_swa",
             ):
                 statuses.extend(
                     self._send_swa_dsa_state(
