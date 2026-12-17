@@ -156,8 +156,16 @@ def _mha_ring_unsupported_reason(
         )
     if enable_dp_attention:
         return "an MHA draft's ring is not supported with DP attention"
+    # RadixAttention turns sliding_window_size=0 into -1 (unbounded), which
+    # would read aliased pages once the paged ring wraps.
+    if draft_window_size is not None and int(draft_window_size) <= 1:
+        return (
+            f"--speculative-draft-window-size {draft_window_size} leaves a "
+            "zero left window, which RadixAttention treats as unbounded"
+        )
 
     from sglang.srt.speculative.dflash_utils import (
+        get_dflash_attention_sliding_window_size,
         get_dflash_layer_types,
         parse_dflash_draft_config,
     )
@@ -169,6 +177,12 @@ def _mha_ring_unsupported_reason(
         layer_types = get_dflash_layer_types(draft_hf_config)
         if not layer_types or any(t != "sliding_attention" for t in layer_types):
             return f"not every draft layer is sliding_attention ({layer_types})"
+    native_window_left = get_dflash_attention_sliding_window_size(draft_hf_config)
+    if native_window_left is not None and native_window_left <= 0:
+        return (
+            f"a draft sliding_attention layer has window_left={native_window_left}, "
+            "which RadixAttention treats as unbounded"
+        )
     return None
 
 

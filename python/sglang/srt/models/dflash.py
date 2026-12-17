@@ -142,6 +142,10 @@ def _get_dflash_layer_attention_params(
     config, layer_id: int
 ) -> Tuple[int, AttentionType]:
     spec = get_spec()
+    # On the paged draft KV ring, map --speculative-draft-window-size W to
+    # backend-native window_left = W - 1 (matching HF sliding_window = W in
+    # get_dflash_attention_sliding_window_size) instead of page-aligned compact
+    # table slicing.
     ring_window_cap = (
         int(spec.speculative_draft_window_size) - 1
         if spec.speculative_dflash_draft_kv_ring
