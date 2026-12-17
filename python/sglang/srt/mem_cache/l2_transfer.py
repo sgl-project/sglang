@@ -83,8 +83,9 @@ def controller_virtual_ids(
 class L2TransferEngine:
     """Runs resolved device↔host transfers without owning cache state."""
 
-    def __init__(self, io_backend: str):
+    def __init__(self, io_backend: str, mla_host_dedup_ctx: Optional[Any] = None):
         self.io_backend = io_backend
+        self.mla_host_dedup_ctx = mla_host_dedup_ctx
         if (
             io_backend == "direct"
             and device_module is torch.cuda
@@ -95,6 +96,19 @@ class L2TransferEngine:
         # Device-to-host copies that wait for another stream's queued work.
         self.fenced_device_to_host_stream = device_module.Stream()
         self.host_to_device_stream = device_module.Stream()
+        # Under layer-striped MLA host dedup, local PCIe H2D copies run on
+        # h2d_local_stream so all attention-TP ranks pull their owned 1/N layers
+        # over parallel PCIe links simultaneously while host_to_device_stream
+        # drains symmetric zero-SM NVLink P2P broadcasts layer-by-layer.
+        self.h2d_local_stream = (
+            device_module.Stream()
+            if (
+                mla_host_dedup_ctx is not None
+                and getattr(mla_host_dedup_ctx, "layer_stripe_enabled", False)
+            )
+            else None
+        )
+        self._local_h2d_events: dict[int, Any] = {}
         # Index preparation runs here, never queued behind earlier copies: the
         # direct backend reads the device indices back on the host.
         self.index_stream = device_module.Stream()
@@ -200,6 +214,8 @@ class L2TransferEngine:
                 self._record_stream(transfers + prepared, stream)
         except Exception:
             index_stream.synchronize()
+            if self.h2d_local_stream is not None:
+                self.h2d_local_stream.synchronize()
             stream.synchronize()
             raise
         finally:
@@ -219,11 +235,25 @@ class L2TransferEngine:
                 stream = self.fenced_device_to_host_stream
                 transfer_key = "fenced_device_to_host"
             stream.wait_stream(after_stream)
-        with self._submission(transfers, stream, transfer_key) as (
-            transfers,
+        if (
+            self.mla_host_dedup_ctx is not None
+            and self.mla_host_dedup_ctx.is_dummy_rank
+        ):
+            with self._submission([], stream, transfer_key) as (_, completion):
+                pass
+            return completion
+        active_transfers = [
+            t for t in transfers if not getattr(t.host_pool, "_is_dummy", False)
+        ]
+        if not active_transfers:
+            with self._submission([], stream, transfer_key) as (_, completion):
+                pass
+            return completion
+        with self._submission(active_transfers, stream, transfer_key) as (
+            prepared_transfers,
             completion,
         ):
-            for transfer in transfers:
+            for transfer in prepared_transfers:
                 transfer.host_pool.backup_from_device_all_layer_physical(
                     transfer.device_pool,
                     transfer.host_indices,
@@ -245,37 +275,164 @@ class L2TransferEngine:
             if self._h2d_on_current_stream
             else self.host_to_device_stream
         )
+        dedup = self.mla_host_dedup_ctx
+        broadcaster = dedup.broadcaster if dedup is not None else None
+        is_dummy = dedup.is_dummy_rank if dedup is not None else False
+        raw_transfers = transfers
         with self._submission(transfers, stream, "host_to_device", start_event) as (
             transfers,
             completion,
         ):
             primary = transfers[0] if transfers else None
             delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
-            for layer_id in range(transfer_layer_id_max):
-                if delay_cycles:
-                    torch.cuda._sleep(delay_cycles)
+            bcast_prepared = None
+            include_target_kv = False
+            include_target_idx = False
+            include_draft_kv_pools: set[int] = set()
+            include_draft_idx_pools: set[int] = set()
+            if (
+                broadcaster is not None
+                and primary is not None
+                and primary.device_indices.numel() > 0
+            ):
+                from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+
+                bcast_prepared = broadcaster.prepare_broadcast(
+                    primary.device_indices, stream
+                )
                 for transfer in transfers:
-                    local_layer_id = (
-                        transfer.layer_mapper(layer_id)
-                        if transfer.layer_mapper is not None
-                        else layer_id
+                    is_idx = isinstance(transfer.host_pool, DSAIndexerPoolHost)
+                    if transfer.is_draft:
+                        if is_idx:
+                            include_draft_idx_pools.add(id(transfer.device_pool))
+                        else:
+                            include_draft_kv_pools.add(id(transfer.device_pool))
+                    elif transfer.device_pool is broadcaster.device_pool:
+                        if is_idx:
+                            include_target_idx = True
+                        else:
+                            include_target_kv = True
+
+            use_dual_h2d = (
+                self.h2d_local_stream is not None
+                and not self._h2d_on_current_stream
+                and not is_dummy
+                and bcast_prepared is not None
+            )
+            if use_dual_h2d:
+                if (include_draft_kv_pools or include_draft_idx_pools) and (
+                    transfer_layer_id_max != broadcaster.layer_num
+                ):
+                    raise AssertionError(
+                        "Dual-stream H2D draft layer mapping mismatch: "
+                        f"transfer_layer_id_max={transfer_layer_id_max} != "
+                        f"broadcaster.layer_num={broadcaster.layer_num}"
                     )
-                    if local_layer_id is None or (
-                        transfer is not primary
-                        and transfer.layer_mapper is None
-                        and layer_id >= transfer.host_pool.layer_num
-                    ):
-                        continue
-                    transfer.host_pool.load_to_device_per_layer_physical(
-                        transfer.device_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        local_layer_id,
-                        self.io_backend,
-                        is_draft=transfer.is_draft,
+                self.h2d_local_stream.wait_stream(stream)
+                recorded_local_layers: set[int] = set()
+                with device_module.stream(self.h2d_local_stream):
+                    for layer_id in range(transfer_layer_id_max):
+                        launched = False
+                        for transfer in transfers:
+                            if getattr(transfer.host_pool, "_is_dummy", False):
+                                continue
+                            local_layer_id = (
+                                transfer.layer_mapper(layer_id)
+                                if transfer.layer_mapper is not None
+                                else layer_id
+                            )
+                            if local_layer_id is None or (
+                                transfer is not primary
+                                and transfer.layer_mapper is None
+                                and layer_id >= transfer.host_pool.layer_num
+                            ):
+                                continue
+                            owns_fn = getattr(
+                                transfer.host_pool, "owns_transfer_layer", None
+                            )
+                            if owns_fn is not None and not owns_fn(
+                                local_layer_id, is_draft=transfer.is_draft
+                            ):
+                                continue
+                            transfer.host_pool.load_to_device_per_layer_physical(
+                                transfer.device_pool,
+                                transfer.host_indices,
+                                transfer.device_indices,
+                                local_layer_id,
+                                self.io_backend,
+                                is_draft=transfer.is_draft,
+                            )
+                            launched = True
+                        if launched:
+                            ev = self._local_h2d_events.get(layer_id)
+                            if ev is None:
+                                ev = device_module.Event()
+                                self._local_h2d_events[layer_id] = ev
+                            ev.record(self.h2d_local_stream)
+                            recorded_local_layers.add(layer_id)
+
+                for layer_id in range(transfer_layer_id_max):
+                    if delay_cycles:
+                        torch.cuda._sleep(delay_cycles)
+                    if layer_id in recorded_local_layers:
+                        stream.wait_event(self._local_h2d_events[layer_id])
+                    broadcaster.broadcast_loaded_layer(
+                        layer_id,
+                        bcast_prepared,
+                        include_target_kv=include_target_kv,
+                        include_target_idx=include_target_idx,
+                        include_draft_kv_pools=include_draft_kv_pools,
+                        include_draft_idx_pools=include_draft_idx_pools,
                     )
-                if on_layer_done is not None:
-                    on_layer_done(layer_id)
+                    if on_layer_done is not None:
+                        on_layer_done(layer_id)
+                stream.wait_stream(self.h2d_local_stream)
+                self._record_stream(raw_transfers + transfers, self.h2d_local_stream)
+            else:
+                for layer_id in range(transfer_layer_id_max):
+                    if delay_cycles:
+                        torch.cuda._sleep(delay_cycles)
+                    if not is_dummy:
+                        for transfer in transfers:
+                            if getattr(transfer.host_pool, "_is_dummy", False):
+                                continue
+                            local_layer_id = (
+                                transfer.layer_mapper(layer_id)
+                                if transfer.layer_mapper is not None
+                                else layer_id
+                            )
+                            if local_layer_id is None or (
+                                transfer is not primary
+                                and transfer.layer_mapper is None
+                                and layer_id >= transfer.host_pool.layer_num
+                            ):
+                                continue
+                            owns_fn = getattr(
+                                transfer.host_pool, "owns_transfer_layer", None
+                            )
+                            if owns_fn is not None and not owns_fn(
+                                local_layer_id, is_draft=transfer.is_draft
+                            ):
+                                continue
+                            transfer.host_pool.load_to_device_per_layer_physical(
+                                transfer.device_pool,
+                                transfer.host_indices,
+                                transfer.device_indices,
+                                local_layer_id,
+                                self.io_backend,
+                                is_draft=transfer.is_draft,
+                            )
+                    if bcast_prepared is not None:
+                        broadcaster.broadcast_loaded_layer(
+                            layer_id,
+                            bcast_prepared,
+                            include_target_kv=include_target_kv,
+                            include_target_idx=include_target_idx,
+                            include_draft_kv_pools=include_draft_kv_pools,
+                            include_draft_idx_pools=include_draft_idx_pools,
+                        )
+                    if on_layer_done is not None:
+                        on_layer_done(layer_id)
         return completion
 
     @staticmethod

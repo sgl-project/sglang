@@ -18,11 +18,14 @@ from sglang.srt.mem_cache.memory_pool import (
     MLATokenToKVPoolFP4,
 )
 from sglang.srt.mem_cache.mla_host_dedup_p2p import (
+    POOL_KIND_DRAFT_IDX,
+    POOL_KIND_DRAFT_KV,
     POOL_KIND_TARGET_IDX,
     POOL_KIND_TARGET_KV,
     P2PCETransport,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
+from sglang.srt.runtime_context import get_memory, get_parallel
 from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
@@ -76,12 +79,16 @@ def mla_dedup_rank_and_size() -> tuple[int, int]:
 
 
 def mla_host_dedup_eligible(kv_cache, storage_backend: Optional[str]) -> bool:
-    """Rank-independent gate. CUDA only; FP4 excluded (its per-rank scale
-    buffer is not covered by the broadcast)."""
+    """Rank-independent gate. CUDA only; FP4/sharded/DCP/buffer-only excluded."""
+    parallel = get_parallel()
     return (
         isinstance(kv_cache, MLAKVView)
         and kv_cache.storage_rank_replicated
         and not isinstance(kv_cache, MLATokenToKVPoolFP4)
+        and not isinstance(kv_cache, PageInterleaveKVPoolMixin)
+        and not parallel.dcp_enabled
+        and not getattr(kv_cache, "layer_shard_enabled", False)
+        and get_memory().hicache_host_memory_mode == "cache"
         and is_cuda()
         and storage_supports_host_dedup(storage_backend)
     )
@@ -96,8 +103,10 @@ class MLAHostDedupBroadcaster:
         group: Optional[torch.distributed.ProcessGroup],
         src_global_rank: int,
         *,
+        packed_draft_device_pools: tuple = (),
         p2p_ce: Optional[P2PCETransport] = None,
         group_ranks: Optional[Sequence[int]] = None,
+        layer_stripe_enabled: bool = False,
     ):
         self.device_pool = device_pool
         self.group = group
@@ -115,19 +124,28 @@ class MLAHostDedupBroadcaster:
             if group_ranks is not None
             else tuple(range(self.dedup_size))
         )
+        self.layer_stripe_enabled = bool(layer_stripe_enabled and self.dedup_size > 1)
         self.layer_num = device_pool.layer_num
         self.device = device_pool.device
+        self.packed_draft_device_pools = tuple(packed_draft_device_pools)
+        self._draft_pools_by_layer: dict[int, list[tuple[int, object]]] = {}
+        for depth, draft_pool in enumerate(self.packed_draft_device_pools):
+            target_layer = min(depth, max(self.layer_num - 1, 0))
+            self._draft_pools_by_layer.setdefault(target_layer, []).append(
+                (depth, draft_pool)
+            )
         self.chunk_tokens = envs.SGLANG_MLA_DEDUP_CHUNK_TOKENS.get()
         if self.chunk_tokens <= 0:
             raise ValueError(
                 "SGLANG_MLA_DEDUP_CHUNK_TOKENS must be positive, "
                 f"got {self.chunk_tokens}."
             )
+        self.kv_elem = device_pool.kv_cache_dim
         self.kv_staging = (
             None
             if self.use_p2p_ce
             else torch.empty(
-                self.layer_num * self.chunk_tokens * device_pool.kv_cache_dim,
+                self.layer_num * self.chunk_tokens * self.kv_elem,
                 dtype=device_pool.kv_buffer[0].dtype,
                 device=self.device,
             )
@@ -135,29 +153,107 @@ class MLAHostDedupBroadcaster:
         self.idx_bufs = None
         self.idx_elem = None
         self.idx_staging = None
+        self.owned_idx_layers: frozenset[int] = frozenset()
+        sample_idx = None
         if (
             isinstance(device_pool, DSATokenToKVPool)
             and device_pool.index_k_with_scale_buffer
         ):
-            self.idx_bufs = device_pool.index_k_with_scale_buffer
-            sample_idx = next(
-                (buf for buf in self.idx_bufs if buf.shape[0] > 0),
-                self.idx_bufs[0],
-            )
+            skip = getattr(device_pool, "skip_topk_layers", None)
+            if skip is None:
+                live = [
+                    i
+                    for i, buf in enumerate(device_pool.index_k_with_scale_buffer)
+                    if buf.shape[0] > 0
+                ]
+            else:
+                live = [
+                    i
+                    for i, s in enumerate(skip)
+                    if not s and device_pool.index_k_with_scale_buffer[i].shape[0] > 0
+                ]
+            if live:
+                self.owned_idx_layers = frozenset(live)
+                self.idx_bufs = device_pool.index_k_with_scale_buffer
+                sample_idx = self.idx_bufs[live[0]]
+        if sample_idx is None:
+            for draft_pool in self.packed_draft_device_pools:
+                if (
+                    isinstance(draft_pool, DSATokenToKVPool)
+                    and draft_pool.index_k_with_scale_buffer
+                ):
+                    skip = getattr(draft_pool, "skip_topk_layers", None)
+                    buf0 = draft_pool.index_k_with_scale_buffer[0]
+                    if (skip is None or not skip[0]) and buf0.shape[0] > 0:
+                        sample_idx = buf0
+                        break
+        self.has_idx = sample_idx is not None
+        if sample_idx is not None:
             self.idx_elem = math.prod(sample_idx.shape[1:]) or 1
             if not self.use_p2p_ce:
+                page_size = max(1, getattr(device_pool, "page_size", 1))
+                chunk_pages = max(1, (self.chunk_tokens + page_size - 1) // page_size)
                 self.idx_staging = torch.empty(
-                    self.layer_num * self.chunk_tokens * self.idx_elem,
+                    self.layer_num * chunk_pages * self.idx_elem,
                     dtype=sample_idx.dtype,
                     device=self.device,
                 )
-        logger.info(
-            "MLA host-dedup broadcast configured: transport=%s, base_tokens=%d, "
-            "effective_layer_tokens=%d",
-            "p2p_ce" if self.use_p2p_ce else "nccl",
-            self.chunk_tokens,
-            self.layer_num * self.chunk_tokens,
+
+        # Deterministic layer ownership across attention-TP ranks:
+        # - Target KV layers stripe by layer_id % dedup_size.
+        # - Live DSA indexer layers stripe by ordinal among non-skipped layers
+        #   so stride-2/stride-4 skip_topk patterns balance evenly across ranks.
+        # - Packed draft depth d is owned by (layer_num + d) % dedup_size.
+        sorted_idx_layers = sorted(self.owned_idx_layers)
+        self._idx_owner_map: dict[int, int] = {
+            layer_id: (ord_idx % self.dedup_size if self.layer_stripe_enabled else 0)
+            for ord_idx, layer_id in enumerate(sorted_idx_layers)
+        }
+        self.owned_target_kv_layers: tuple[int, ...] = tuple(
+            layer_id
+            for layer_id in range(self.layer_num)
+            if self.kv_owner_for_layer(layer_id) == self.dedup_rank
         )
+        self.owned_target_idx_layers: tuple[int, ...] = tuple(
+            layer_id
+            for layer_id in sorted_idx_layers
+            if self.idx_owner_for_layer(layer_id) == self.dedup_rank
+        )
+        self.owned_draft_depths: tuple[int, ...] = tuple(
+            depth
+            for depth in range(len(self.packed_draft_device_pools))
+            if self.draft_owner(depth) == self.dedup_rank
+        )
+        logger.info(
+            "MLA host-dedup broadcast configured: transport=%s, rank=%d/%d, "
+            "layer_stripe=%s, local_kv_layers=%d/%d, local_idx_layers=%d/%d, "
+            "local_drafts=%d/%d",
+            "p2p_ce" if self.use_p2p_ce else "nccl",
+            self.dedup_rank,
+            self.dedup_size,
+            self.layer_stripe_enabled,
+            len(self.owned_target_kv_layers),
+            self.layer_num,
+            len(self.owned_target_idx_layers),
+            len(self.owned_idx_layers),
+            len(self.owned_draft_depths),
+            len(self.packed_draft_device_pools),
+        )
+
+    def kv_owner_for_layer(self, layer_id: int) -> int:
+        if not getattr(self, "layer_stripe_enabled", False):
+            return 0
+        return layer_id % self.dedup_size
+
+    def idx_owner_for_layer(self, layer_id: int) -> int:
+        if not getattr(self, "layer_stripe_enabled", False):
+            return 0
+        return self._idx_owner_map[layer_id]
+
+    def draft_owner(self, depth: int) -> int:
+        if not getattr(self, "layer_stripe_enabled", False):
+            return 0
+        return (self.layer_num + depth) % self.dedup_size
 
     @classmethod
     def build(
@@ -165,6 +261,9 @@ class MLAHostDedupBroadcaster:
         device_pool,
         tp_group: torch.distributed.ProcessGroup,
         attn_tp_group: Optional[torch.distributed.ProcessGroup],
+        *,
+        packed_draft_device_pools: tuple = (),
+        layer_stripe_enabled: bool = False,
     ) -> MLAHostDedupBroadcaster:
         """Build zero-SM P2P CE transport (when enabled & eligible) or NCCL group."""
         from sglang.srt.distributed.parallel_state import create_custom_parallel_group
@@ -173,6 +272,12 @@ class MLAHostDedupBroadcaster:
         if is_dp_attention_enabled() and attn_tp_group is not None:
             base_group = attn_tp_group
         group_ranks = list(torch.distributed.get_process_group_ranks(base_group))
+
+        extra_kwargs: dict = {}
+        if packed_draft_device_pools:
+            extra_kwargs["packed_draft_device_pools"] = packed_draft_device_pools
+        if layer_stripe_enabled:
+            extra_kwargs["layer_stripe_enabled"] = layer_stripe_enabled
 
         if envs.SGLANG_MLA_DEDUP_P2P_CE.get():
             dedup_size = len(group_ranks)
@@ -202,6 +307,7 @@ class MLAHostDedupBroadcaster:
                     src_global_rank=group_ranks[0],
                     p2p_ce=p2p_ce,
                     group_ranks=group_ranks,
+                    **extra_kwargs,
                 )
             msg = (
                 "MLA host-dedup P2P CE was requested (SGLANG_MLA_DEDUP_P2P_CE=1) "
@@ -219,6 +325,7 @@ class MLAHostDedupBroadcaster:
             group,
             src_global_rank=group_ranks[0],
             group_ranks=group_ranks,
+            **extra_kwargs,
         )
         broadcaster._warmup_group()
         return broadcaster
@@ -228,9 +335,18 @@ class MLAHostDedupBroadcaster:
         if self.group is None or self.kv_staging is None:
             return
         warmup = self.kv_staging[:1]
-        if self.is_src:
-            warmup.zero_()
-        torch.distributed.broadcast(warmup, src=self.src_global_rank, group=self.group)
+        bcast_tensor = (
+            warmup.view(torch.uint8)
+            if warmup.dtype.is_floating_point and warmup.element_size() == 1
+            else warmup
+        )
+        senders = range(self.dedup_size) if self.layer_stripe_enabled else (0,)
+        for src_rank in senders:
+            if self.dedup_rank == src_rank:
+                bcast_tensor.zero_()
+            torch.distributed.broadcast(
+                bcast_tensor, src=self.group_ranks[src_rank], group=self.group
+            )
         torch.cuda.synchronize(self.device)
         logger.info("MLA host-dedup NCCL broadcast group warmup completed")
 
@@ -247,7 +363,7 @@ class MLAHostDedupBroadcaster:
             indices.record_stream(load_stream)
 
         page_idx = None
-        if self.idx_bufs is not None:
+        if getattr(self, "has_idx", False) or self.idx_bufs is not None:
             page_size = self.device_pool.page_size
             if page_size > 1:
                 if indices.numel() % page_size != 0:
@@ -261,8 +377,6 @@ class MLAHostDedupBroadcaster:
                 page_idx = indices
             if page_idx.is_cuda:
                 page_idx.record_stream(load_stream)
-        # Cycle 1..255 so every prepared batch carries a non-zero immutable epoch
-        # bound to its returned tuple (immune to interleaved prepare_broadcast calls).
         batch_epoch = (getattr(self, "_next_batch_epoch", 0) % 255) + 1
         self._next_batch_epoch = batch_epoch
         return _PreparedBroadcast(indices, page_idx, batch_epoch)
@@ -272,44 +386,99 @@ class MLAHostDedupBroadcaster:
         layer_id: int,
         prepared: tuple[torch.Tensor, Optional[torch.Tensor]],
         *,
-        src_dedup_rank: int = 0,
+        src_dedup_rank: Optional[int] = None,
         idx_src_dedup_rank: Optional[int] = None,
+        include_target_kv: bool = True,
+        include_target_idx: bool = True,
+        include_draft_kv_pools: Optional[set[int]] = None,
+        include_draft_idx_pools: Optional[set[int]] = None,
     ) -> None:
-        """Broadcast one loaded KV layer and its optional DSA indexer layer."""
+        """Broadcast one loaded KV layer, optional DSA indexer, and packed drafts."""
         indices, page_idx = prepared
         batch_epoch = getattr(prepared, "batch_epoch", 0)
-        self._bcast_layer(
-            self.device_pool.kv_buffer,
-            self.kv_staging,
-            indices,
-            self.device_pool.kv_cache_dim,
-            layer_id,
-            src_dedup_rank=src_dedup_rank,
-            pool_kind=POOL_KIND_TARGET_KV,
-            logical_layer_id=layer_id,
-            batch_epoch=batch_epoch,
+        kv_src = (
+            self.kv_owner_for_layer(layer_id)
+            if src_dedup_rank is None
+            else src_dedup_rank
         )
-        if (
+        if include_target_kv:
+            self._bcast_layer(
+                self.device_pool.kv_buffer,
+                self.kv_staging,
+                indices,
+                self.device_pool.kv_cache_dim,
+                layer_id,
+                src_dedup_rank=kv_src,
+                pool_kind=POOL_KIND_TARGET_KV,
+                logical_layer_id=layer_id,
+                batch_epoch=batch_epoch,
+            )
+        owned_idx = getattr(self, "owned_idx_layers", None)
+        idx_layer_live = (
             self.idx_bufs is not None
             and layer_id < len(self.idx_bufs)
             and self.idx_bufs[layer_id].shape[0] > 0
-        ):
+            and (owned_idx is None or layer_id in owned_idx)
+        )
+        if include_target_idx and idx_layer_live:
             assert page_idx is not None
+            idx_src = (
+                self.idx_owner_for_layer(layer_id)
+                if idx_src_dedup_rank is None
+                else idx_src_dedup_rank
+            )
             self._bcast_layer(
                 self.idx_bufs,
                 self.idx_staging,
                 page_idx,
                 self.idx_elem,
                 layer_id,
-                src_dedup_rank=(
-                    src_dedup_rank
-                    if idx_src_dedup_rank is None
-                    else idx_src_dedup_rank
-                ),
+                src_dedup_rank=idx_src,
                 pool_kind=POOL_KIND_TARGET_IDX,
                 logical_layer_id=layer_id,
                 batch_epoch=batch_epoch,
             )
+        draft_map = getattr(self, "_draft_pools_by_layer", None)
+        if not draft_map:
+            return
+        for depth, draft_pool in draft_map.get(layer_id, ()):
+            pool_id = id(draft_pool)
+            draft_src = self.draft_owner(depth)
+            if include_draft_kv_pools is None or pool_id in include_draft_kv_pools:
+                draft_kv_elem = math.prod(draft_pool.kv_buffer[0].shape[1:]) or 1
+                self._bcast_layer(
+                    draft_pool.kv_buffer,
+                    self.kv_staging,
+                    indices,
+                    draft_kv_elem,
+                    0,
+                    src_dedup_rank=draft_src,
+                    pool_kind=POOL_KIND_DRAFT_KV,
+                    logical_layer_id=depth,
+                    batch_epoch=batch_epoch,
+                )
+            if (
+                (include_draft_idx_pools is None or pool_id in include_draft_idx_pools)
+                and getattr(self, "has_idx", False)
+                and isinstance(draft_pool, DSATokenToKVPool)
+                and draft_pool.index_k_with_scale_buffer
+            ):
+                skip = getattr(draft_pool, "skip_topk_layers", None)
+                buf0 = draft_pool.index_k_with_scale_buffer[0]
+                if (skip is None or not skip[0]) and buf0.shape[0] > 0:
+                    assert page_idx is not None
+                    draft_idx_elem = math.prod(buf0.shape[1:]) or 1
+                    self._bcast_layer(
+                        draft_pool.index_k_with_scale_buffer,
+                        self.idx_staging,
+                        page_idx,
+                        draft_idx_elem,
+                        0,
+                        src_dedup_rank=draft_src,
+                        pool_kind=POOL_KIND_DRAFT_IDX,
+                        logical_layer_id=depth,
+                        batch_epoch=batch_epoch,
+                    )
 
     def _bcast_layer(
         self,
@@ -404,12 +573,22 @@ class MLAHostDedupContext:
         return self.broadcaster.is_src
 
     @property
+    def layer_stripe_enabled(self) -> bool:
+        return self.broadcaster.layer_stripe_enabled
+
+    @property
     def is_dummy_rank(self) -> bool:
+        if self.layer_stripe_enabled:
+            return False
         return not self.is_src
 
     @property
     def uses_p2p_ce(self) -> bool:
         return self.broadcaster.use_p2p_ce
+
+    @property
+    def needs_forward_stream_serialization(self) -> bool:
+        return not self.broadcaster.use_p2p_ce
 
     def destroy(self) -> None:
         self.broadcaster.destroy()
@@ -432,6 +611,8 @@ def maybe_create_mla_host_dedup_context(
     attn_tp_group: Optional[torch.distributed.ProcessGroup],
     storage_backend: Optional[str],
     enabled: bool = False,
+    *,
+    packed_draft_device_pools: tuple = (),
 ) -> Optional[MLAHostDedupContext]:
     """Create dedup state before host allocation, or preserve the original path."""
     if not enabled:
@@ -441,7 +622,18 @@ def maybe_create_mla_host_dedup_context(
     if mla_dedup_rank_and_size()[1] <= 1:
         return None
 
-    broadcaster = MLAHostDedupBroadcaster.build(kv_cache, tp_group, attn_tp_group)
+    # Layer-striping across attention-TP ranks requires pure L2 host cache
+    # (no L3 storage backend expecting full-layer pages on rank 0).
+    layer_stripe_enabled = bool(
+        envs.SGLANG_MLA_DEDUP_LAYER_STRIPE.get() and storage_backend in (None, "")
+    )
+    broadcaster = MLAHostDedupBroadcaster.build(
+        kv_cache,
+        tp_group,
+        attn_tp_group,
+        packed_draft_device_pools=packed_draft_device_pools,
+        layer_stripe_enabled=layer_stripe_enabled,
+    )
     prefetch_hits_sync_groups = None
     prefetch_completion_sync_groups = None
     if storage_backend is not None:

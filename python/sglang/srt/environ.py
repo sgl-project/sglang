@@ -985,6 +985,12 @@ class Envs:
     SGLANG_HICACHE_LOAD_BLOCK_QUOTA = EnvInt(None)
     # Base token count for each MLA/DSA dedup broadcast chunk.
     SGLANG_MLA_DEDUP_CHUNK_TOKENS = EnvInt(2048)
+    # Opt-in host-memory deduplication for MLA/DSA HiCache pools (supports kernel
+    # IO backend, attention CP, sparse DSA indexers, and packed MTP/EAGLE drafts).
+    SGLANG_ENABLE_MLA_HOST_DEDUP = EnvBool(False)
+    # Stripe MLA/DSA host cache layers across attention-TP ranks for pure L2
+    # dedup, balancing host DRAM and unlocking parallel TPx PCIe H2D transfers.
+    SGLANG_MLA_DEDUP_LAYER_STRIPE = EnvBool(True)
     # Use intra-node zero-SM NVLink Copy Engine P2P broadcast (cudaMemcpyPeerAsync
     # over CUDA IPC rings) in MLAHostDedupBroadcaster, falling back to NCCL when
     # multi-node or P2P access is unavailable.
