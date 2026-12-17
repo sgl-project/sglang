@@ -85,6 +85,7 @@ from sglang.multimodal_gen.runtime.models.dits.cosmos3_async_tp import (
     Tp2Plan,
     cosmos3_row_parallel,
     plan_tp2,
+    project_mlp_rows,
     project_ready_rows,
     supports_tp2_projections,
 )
@@ -1250,6 +1251,16 @@ class Cosmos3GenDecoderLayer(nn.Module):
 
         mlp_args = {}
         if isinstance(hidden_states, PendingPartials):
+            # The staging allocation can switch both ranks to pull at Out.
+            if tp2_plan.down.precision == "w8a8" and hidden_states.state.pushed:
+                down = project_mlp_rows(
+                    hidden_states,
+                    self.post_attention_layernorm,
+                    self.mlp,
+                    residual,
+                    tp2_plan.down,
+                )
+                return down, residual
             mlp_args["gate_up"] = project_ready_rows(
                 hidden_states,
                 self.post_attention_layernorm,

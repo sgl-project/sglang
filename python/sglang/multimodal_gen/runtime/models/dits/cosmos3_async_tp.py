@@ -49,8 +49,8 @@ class Tp2Plan(NamedTuple):
     down: ProjectionPlan
 
 
-def _band_plan(rows: int) -> AsyncTpPlan:
-    plan = AsyncTpPlan(4)
+def _band_plan(rows: int, chunks: int = 4) -> AsyncTpPlan:
+    plan = AsyncTpPlan(chunks)
     # Publish every actual chunk. The final publication is implicit.
     num_chunks = len(plan.producer_slices(rows))
     return AsyncTpPlan(plan.chunks, tuple(range(1, num_chunks)))
@@ -199,7 +199,10 @@ def plan_tp2(
         down = ProjectionPlan(precision, AsyncTpPlan(4))
         return [Tp2Plan(attention, down)] * len(layers)
 
-    bands = _band_plan(hidden.numel() // width)
+    # Both ranks agree on the copy stream during TP initialization. Finer
+    # W8A8 bands let later Gate/Up projections overlap the first Down copies.
+    chunks = 6 if precision == "w8a8" and ASYNC_TP.copy_stream is not None else 4
+    bands = _band_plan(hidden.numel() // width, chunks)
     early = ProjectionPlan(precision, bands)
     # Only the last down projection has no subsequent QKV consumer.
     final = ProjectionPlan(precision, AsyncTpPlan(bands.chunks))
@@ -317,3 +320,27 @@ def project_ready_rows(pending: PendingPartials, norm, column, residual):
 
     pending.consume(consume_rows)
     return output.view(*residual.shape[:-1], n)
+
+
+def project_mlp_rows(
+    pending: PendingPartials, norm, mlp, residual: torch.Tensor, plan: ProjectionPlan
+) -> torch.Tensor | PendingPartials:
+    """Enqueue each Down projection before waiting for the next attention band."""
+    rows = residual.view(-1, residual.shape[-1])
+    column = mlp.gate_up_proj
+
+    def write_rows(region: slice, parts: PartialSum, dst: torch.Tensor) -> None:
+        normalized, _ = norm(parts.reduce(), rows[region])
+        gate_up = rows.new_empty((len(normalized), column.output_size_per_partition))
+        _write_column_rows(column, normalized, gate_up)
+        activation, project = _prepare_projection(
+            mlp.down_proj, mlp.act_fn(gate_up), plan.precision
+        )
+        project(activation, dst)
+
+    result = pending.consume_into(
+        mlp.down_proj, residual, plan=plan.schedule, write_rows=write_rows
+    )
+    if isinstance(result, PendingPartials):
+        return result
+    return result.reduce().view(residual.shape)

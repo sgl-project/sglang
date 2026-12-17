@@ -655,3 +655,79 @@ def test_async_tp_keeps_slots_and_signals_separate_from_legacy_tp(push):
             state.submit(layer, activation, x, write_rows=write, plan=plan)
         state.reset()
         assert state.pending is None and not state.buffers and legacy.calls == 2
+
+
+@pytest.fixture
+def async_tp_projection():
+    state = AsyncTp()
+    state.copy_stream, state.memops = MagicMock(), MagicMock()
+    group = SimpleNamespace(device_group=object())
+    layer = SimpleNamespace(tp_size=2, reduce_results=True, tp_group=group)
+    state.group = group.device_group
+    x = torch.arange(44, dtype=torch.float32).view(11, 4)
+    # Loop each push back into the receive slot to simulate an identical peer.
+    recv = x.new_zeros((2, x.numel()))
+    state.buffers[x.dtype] = recv, recv, torch.zeros_like(recv)
+    plan = AsyncTpPlan(4, (1, 2, 3))
+    with (
+        patch.object(TpPeerPartials, "ready", return_value=True),
+        patch.object(torch.cuda, "current_stream"),
+        patch.object(torch.cuda, "stream"),
+    ):
+        pending = state.submit(
+            layer, x, x, plan=plan, write_rows=lambda rows, dst: dst.copy_(rows)
+        )
+        yield state, layer, x, pending
+
+
+@pytest.mark.parametrize("publish_after", [(1, 2), ()])
+def test_async_tp_consume_into_order(async_tp_projection, publish_after):
+    state, layer, x, pending = async_tp_projection
+    signals = []
+
+    def project(rows, parts, dst):
+        signals.append(state.memops.write.call_args.args[-1])
+        assert state.memops.mock_calls[-1] == call.wait(
+            state.compute_stream, state.flag, len(signals)
+        )
+        dst.copy_(parts.reduce() + x[rows])
+
+    plan = AsyncTpPlan(4, publish_after)
+    result = pending.consume_into(layer, x.unsqueeze(0), plan=plan, write_rows=project)
+    if publish_after:
+        assert signals == [4, 5, 6, 6]
+        # Three publications of 3/3/5 rows cannot feed three chunks of 4/4/3.
+        with pytest.raises(ValueError, match="boundaries"):
+            result.consume_into(layer, x, plan=AsyncTpPlan(3), write_rows=project)
+        bands = []
+        result.consume(lambda rows, parts: bands.append(parts.reduce()))
+        assert [len(b) for b in bands] == [3, 3, 5]
+        actual = torch.cat(bands)
+    else:
+        assert signals == [4] * 4
+        actual = result.reduce()
+    assert torch.equal(actual, 2 * (2 * x + x))
+    assert state.calls == 2 and state.pending is None
+    state.memops.wait.assert_called_with(
+        state.compute_stream, state.flag, 5 + len(publish_after)
+    )
+
+
+def test_async_tp_consume_into_failure_cannot_replay_rows(async_tp_projection):
+    state, layer, x, pending = async_tp_projection
+
+    def project(rows, parts, dst):
+        if rows.start:
+            raise RuntimeError("interrupted")
+        with pytest.raises(RuntimeError, match="before another projection"):
+            state.submit(layer, x, x, plan=plan, write_rows=MagicMock())
+        dst.copy_(parts.reduce())
+
+    plan = AsyncTpPlan(4, (1, 2))
+    with pytest.raises(RuntimeError, match="interrupted"):
+        pending.consume_into(layer, x, plan=plan, write_rows=project)
+    assert state.signal == 5
+    with pytest.raises(RuntimeError, match="already consumed"):
+        pending.consume(MagicMock())
+    with pytest.raises(RuntimeError, match="before another projection"):
+        state.submit(layer, x, x, plan=plan, write_rows=MagicMock())
