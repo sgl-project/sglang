@@ -27,7 +27,9 @@ SHAPES = {
     (6144, 4096): (16, 2),
 }
 Tile = collections.namedtuple(
-    "Tile", "min_m max_m co block_n threads d quant_in_kernel per_m"
+    "Tile",
+    "min_m max_m co block_n threads d quant_in_kernel per_m kt",
+    defaults=(False,),
 )
 SHAPES_TILED = {
     (7168, 2048): (
@@ -66,6 +68,37 @@ SHAPES_TILED = {
             False,
         ),
     ),
+    (2560, 4096): (
+        Tile(1, 8, "smallm_fp8_bs_gfx942_n2560_k4096_q.co", 16, 512, 4, True, True),
+        Tile(
+            9, 16, "smallm_fp8_bs_gfx942_n2560_k4096_q_m16.co", 16, 512, 2, True, False
+        ),
+        Tile(
+            17, 32, "smallm_fp8_bs_gfx942_n2560_k4096_m32.co", 32, 512, 2, False, False
+        ),
+        Tile(33, 128, "smallm_fp8_bs_gfx942_n2560_k4096.co", 16, 256, 4, False, False),
+    ),
+    (4096, 1024): (
+        Tile(1, 4, "smallm_fp8_bs_gfx942_n4096_k1024_q.co", 32, 512, 1, True, True),
+        Tile(
+            5, 16, "smallm_fp8_bs_gfx942_n4096_k1024_q_m16.co", 16, 512, 1, True, True
+        ),
+        Tile(17, 32, "smallm_fp8_bs_gfx942_n4096_k1024_q.co", 32, 512, 1, True, False),
+        Tile(
+            33, 64, "smallm_fp8_bs_gfx942_n4096_k1024_q_m64.co", 64, 256, 2, True, False
+        ),
+        Tile(
+            65,
+            128,
+            "smallm_fp8_bs_gfx942_n4096_k1024_q_m128.co",
+            64,
+            256,
+            2,
+            True,
+            False,
+            True,
+        ),
+    ),
 }
 _mods = {}
 _fns = {}
@@ -84,6 +117,20 @@ class Args(ctypes.Structure):
         ("M", ctypes.c_int32),
         ("N", ctypes.c_int32),
         ("unused_dbg", ctypes.c_void_p),
+    ]
+
+
+class TiledArgsT(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = [
+        ("x", ctypes.c_void_p),
+        ("xs", ctypes.c_void_p),
+        ("xs_row", ctypes.c_int32),
+        ("xs_col", ctypes.c_int32),
+        ("w", ctypes.c_void_p),
+        ("ws", ctypes.c_void_p),
+        ("out", ctypes.c_void_p),
+        ("M", ctypes.c_int32),
     ]
 
 
@@ -177,7 +224,15 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         return out
     rq = next(r for r in (1, 2, 4, 8, 16) if r >= M) if tile.per_m else 16
     p = tile.threads // 64
-    name = f"_Z2kpILi16ELi{tile.block_n}ELi{p}ELi{tile.d}ELi{rq}EEvPKhPKfiiS1_S3_PtiPf"
+    if tile.kt:
+        name = (
+            f"_Z2ktILi16ELi16ELi{tile.block_n}ELi1ELi4ELi4ELi{tile.d}"
+            "EEvPKhPKfiiS1_S3_Pti"
+        )
+    else:
+        name = (
+            f"_Z2kpILi16ELi{tile.block_n}ELi{p}ELi{tile.d}ELi{rq}EEvPKhPKfiiS1_S3_PtiPf"
+        )
     fn = _kernel((tile.co, rq), tile.co, name, x.device)
     if fn is None:
         return None
@@ -188,17 +243,11 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale):
         a, xs = _per1x128_quant()(x)
         xs_row, xs_col = xs.stride(0), xs.stride(1)
         xs = xs.data_ptr()
-    args = TiledArgs(
-        a.data_ptr(),
-        xs,
-        xs_row,
-        xs_col,
-        WQ.data_ptr(),
-        w_scale.data_ptr(),
-        out.data_ptr(),
-        M,
-        None,
-    )
+    fields = (a.data_ptr(), xs, xs_row, xs_col, WQ.data_ptr(), w_scale.data_ptr())
+    if tile.kt:
+        args = TiledArgsT(*fields, out.data_ptr(), M)
+    else:
+        args = TiledArgs(*fields, out.data_ptr(), M, None)
     nt = (N // tile.block_n) * ((M + 15) // 16)
     fn.launch(8 * ((nt + 7) // 8), args, stream, block=tile.threads)
     return out
