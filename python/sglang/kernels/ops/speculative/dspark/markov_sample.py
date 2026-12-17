@@ -305,12 +305,15 @@ def _draft_params_by_slot_kernel(
     force = tl.load(FORCE)
     temp = tl.load(TEMP_ROW + slot, mask=mask, other=1.0)
     # torch.clamp(min=1e-5) in fp32, bit for bit: a NaN input keeps its own bits.
-    # The select runs on the integer bit patterns so it cannot become a float max
-    # (max.NaN would return the canonical NaN instead).
-    floor = tl.full([BLOCK], 1e-5, tl.float32)
-    temp = tl.where(
-        temp < floor, floor.to(tl.int32, bitcast=True), temp.to(tl.int32, bitcast=True)
-    ).to(tl.float32, bitcast=True)
+    # "temp < 1e-5" is decided on the int32 bit pattern (no float compare), so the
+    # compiler cannot fold the select into max.NaN, which returns the canonical NaN.
+    # Less than 1e-5 (0x3727C5AC): any negative non-NaN (-0 included), or a
+    # non-negative pattern below 0x3727C5AC; NaNs of either sign never are.
+    bits = temp.to(tl.int32, bitcast=True)
+    below = ((bits < 0) & ((bits & 0x7FFFFFFF) <= 0x7F800000)) | (
+        (bits >= 0) & (bits < 0x3727C5AC)
+    )
+    temp = tl.where(below, 0x3727C5AC, bits).to(tl.float32, bitcast=True)
     temp = tl.where(force, 1.0, temp)
     greedy = (tl.load(TOPK_ROW + slot, mask=mask, other=0) <= 1) | force
     tl.store(TEMP_OUT + offs, temp, mask=mask)
