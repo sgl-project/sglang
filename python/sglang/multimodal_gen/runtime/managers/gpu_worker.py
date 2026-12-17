@@ -1179,11 +1179,16 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if residency_manager is not None
             else {}
         )
+        device_module = torch.get_device_module()
         tracked_peak = max(
             (peak.allocated_bytes for peak in phase_peaks.values()), default=0
         )
-        request_allocated_peak = max(
-            int(torch.get_device_module().max_memory_allocated()), tracked_peak
+        final_allocated_peak = int(device_module.max_memory_allocated())
+        final_reserved_peak = int(device_module.max_memory_reserved())
+        request_allocated_peak = max(final_allocated_peak, tracked_peak)
+        request_reserved_peak = max(
+            final_reserved_peak,
+            max((peak.reserved_bytes for peak in phase_peaks.values()), default=0),
         )
         if request_allocated_peak > tracked_peak:
             # work after the managed stage timeline (e.g. output
@@ -1195,6 +1200,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     else ()
                 ),
                 request_allocated_peak,
+                reserved_bytes=final_reserved_peak,
             )
         metrics = req.metrics if req.metrics is not None else RequestMetrics("")
         # metrics are keyed by profiler stage name, phases by registered name
@@ -1215,13 +1221,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 peak_allocated_bytes=request_allocated_peak,
                 succeeded=succeeded,
                 baseline_reserved_bytes=int(baseline_reserved_bytes),
-                peak_reserved_bytes=max(
-                    int(torch.get_device_module().max_memory_reserved()),
-                    max(
-                        (peak.reserved_bytes for peak in phase_peaks.values()),
-                        default=0,
-                    ),
-                ),
+                peak_reserved_bytes=request_reserved_peak,
                 phase_peak_allocated_bytes={
                     phase: peak.allocated_bytes for phase, peak in phase_peaks.items()
                 },

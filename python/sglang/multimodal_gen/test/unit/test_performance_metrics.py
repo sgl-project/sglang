@@ -15,6 +15,7 @@ from sglang.multimodal_gen.runtime.disaggregation.orchestrator import (
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
+    estimate_allocator_headroom_bytes,
     estimate_default_workload_timing,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -406,6 +407,50 @@ def test_server_warmup_does_not_treat_allocator_cache_as_untracked_live_memory()
     record = worker._auto_residency_warmup_records[0]
     assert record.peak_allocated_bytes == 8
     assert "request:untracked" not in record.phase_peak_allocated_bytes
+
+
+def test_server_warmup_preserves_earlier_phase_reserved_peak():
+    worker = GPUWorker.__new__(GPUWorker)
+    worker._auto_residency_warmup_records = []
+    worker.pipeline = None
+    residency_manager = Mock()
+    residency_manager.take_warmup_phase_peaks.return_value = {
+        "0:denoise:use:transformer": WarmupPhasePeak(
+            ("transformer",),
+            20,
+            used_components=("transformer",),
+            reserved_bytes=24,
+        ),
+        "1:decode:use:vae": WarmupPhasePeak(
+            ("vae",),
+            10,
+            used_components=("vae",),
+            reserved_bytes=12,
+        ),
+    }
+    device_module = Mock()
+    device_module.max_memory_allocated.return_value = 10
+    device_module.max_memory_reserved.return_value = 12
+    with (
+        patch.object(torch, "get_device_module", return_value=device_module),
+        patch.object(
+            gpu_worker_module,
+            "peek_global_component_residency_manager",
+            return_value=residency_manager,
+        ),
+    ):
+        worker._record_server_warmup_memory(
+            req=SimpleNamespace(metrics=None),
+            workload=(128, 128, 1, 4),
+            baseline_allocated_bytes=3,
+            baseline_reserved_bytes=4,
+            succeeded=True,
+        )
+
+    (record,) = worker._auto_residency_warmup_records
+    assert record.peak_allocated_bytes == 20
+    assert record.peak_reserved_bytes == 24
+    assert estimate_allocator_headroom_bytes(records=[record], target_units=None) == 4
 
 
 def test_baseline_config_loads_per_scenario_peak_vram(tmp_path):

@@ -17,6 +17,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
 )
 from sglang.multimodal_gen.runtime.loader.utils import component_residency_bytes
 from sglang.multimodal_gen.runtime.managers.memory_managers import (
+    component_manager as component_manager_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers import (
     component_residency_strategies as residency_strategies,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers import (
@@ -1448,16 +1451,45 @@ def test_warmup_hints_respect_explicit_residency(
             )
 
 
-def test_warmup_records_use_and_transition_peaks(monkeypatch):
+def _patch_cuda_warmup_platform(
+    monkeypatch,
+    *,
+    max_memory_allocated=lambda: 7,
+    max_memory_reserved=lambda: 9,
+    memory_allocated=lambda: 2,
+    memory_reserved=lambda: 3,
+    reset_peak_memory_stats=None,
+    empty_cache=None,
+    mem_get_info=None,
+):
     device_module = SimpleNamespace(
         is_available=lambda: True,
-        reset_peak_memory_stats=Mock(),
-        max_memory_allocated=lambda: 7,
-        max_memory_reserved=lambda: 11,
-        memory_allocated=lambda: 2,
+        reset_peak_memory_stats=(
+            reset_peak_memory_stats if reset_peak_memory_stats is not None else Mock()
+        ),
+        max_memory_allocated=max_memory_allocated,
+        max_memory_reserved=max_memory_reserved,
+        memory_allocated=memory_allocated,
+        memory_reserved=memory_reserved,
+        empty_cache=empty_cache if empty_cache is not None else Mock(),
+        mem_get_info=(
+            mem_get_info
+            if mem_get_info is not None
+            else (lambda: (16 * 1024**3, 16 * 1024**3))
+        ),
     )
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_type",
+        lambda device_type: device_type == "cuda",
+    )
+    return device_module
+
+
+def test_warmup_records_use_and_transition_peaks(monkeypatch):
+    _patch_cuda_warmup_platform(monkeypatch)
 
     use = ComponentUse("denoise", "transformer")
     stage = _Stage(use)
@@ -1479,9 +1511,9 @@ def test_warmup_records_use_and_transition_peaks(monkeypatch):
     manager.finish_request()
 
     peaks = manager.take_warmup_phase_peaks()
-    inactive_peak = WarmupPhasePeak((), 7, reserved_bytes=11)
+    inactive_peak = WarmupPhasePeak((), 7, reserved_bytes=9)
     transformer_peak = WarmupPhasePeak(
-        ("transformer",), 7, used_components=("transformer",), reserved_bytes=11
+        ("transformer",), 7, used_components=("transformer",), reserved_bytes=9
     )
     assert peaks["request:before-stage"] == inactive_peak
     assert peaks["0:denoise:setup"] == inactive_peak
@@ -1491,16 +1523,11 @@ def test_warmup_records_use_and_transition_peaks(monkeypatch):
     assert peaks["0:denoise:between"] == inactive_peak
     # a non-preferred component is released, so it is not held after cleanup
     assert peaks["request:cleanup:transformer"] == inactive_peak
-    assert peaks["idle"] == WarmupPhasePeak((), 2)
+    assert peaks["idle"] == WarmupPhasePeak((), 2, reserved_bytes=3)
 
 
 def test_warmup_skips_memory_tracking_for_unsupported_pipeline(monkeypatch):
-    device_module = SimpleNamespace(
-        is_available=lambda: True,
-        reset_peak_memory_stats=Mock(),
-    )
-    monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    device_module = _patch_cuda_warmup_platform(monkeypatch)
 
     stage = _Stage()
     pipeline = SimpleNamespace(
@@ -1521,15 +1548,7 @@ def test_warmup_skips_memory_tracking_for_unsupported_pipeline(monkeypatch):
 
 
 def test_warmup_records_same_component_dtype_prepare_as_transition(monkeypatch):
-    device_module = SimpleNamespace(
-        is_available=lambda: True,
-        reset_peak_memory_stats=Mock(),
-        max_memory_allocated=lambda: 7,
-        max_memory_reserved=lambda: 0,
-        memory_allocated=lambda: 2,
-    )
-    monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    _patch_cuda_warmup_platform(monkeypatch)
 
     first = ComponentUse("stage", "transformer", target_dtype=torch.float16)
     second = ComponentUse("stage", "transformer", target_dtype=torch.bfloat16)
@@ -1554,20 +1573,14 @@ def test_warmup_records_same_component_dtype_prepare_as_transition(monkeypatch):
     manager._record_warmup_phase_peak()
     assert manager._warmup_phase_peaks[
         "0:stage:transition:transformer->transformer"
-    ] == WarmupPhasePeak(("transformer",), 7, used_components=("transformer",))
+    ] == WarmupPhasePeak(
+        ("transformer",), 7, used_components=("transformer",), reserved_bytes=9
+    )
     assert strategy.prepare_for_use.call_count == 2
 
 
 def test_warmup_attributes_prefetch_peak_to_prefetched_component(monkeypatch):
-    device_module = SimpleNamespace(
-        is_available=lambda: True,
-        reset_peak_memory_stats=Mock(),
-        max_memory_allocated=lambda: 7,
-        max_memory_reserved=lambda: 0,
-        memory_allocated=lambda: 2,
-    )
-    monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    _patch_cuda_warmup_platform(monkeypatch)
 
     encoder_use = ComponentUse("encode", "text_encoder")
     transformer_use = ComponentUse("denoise", "transformer", memory_intensive=True)
@@ -1609,20 +1622,15 @@ def test_warmup_attributes_prefetch_peak_to_prefetched_component(monkeypatch):
         7,
         used_components=("text_encoder",),
         prefetched_components=("transformer",),
+        reserved_bytes=9,
     )
-    assert manager._warmup_phase_peaks["0:encode:between"] == WarmupPhasePeak((), 7)
+    assert manager._warmup_phase_peaks["0:encode:between"] == WarmupPhasePeak(
+        (), 7, reserved_bytes=9
+    )
 
 
 def test_warmup_splits_sequential_component_transition(monkeypatch):
-    device_module = SimpleNamespace(
-        is_available=lambda: True,
-        reset_peak_memory_stats=Mock(),
-        max_memory_allocated=lambda: 7,
-        max_memory_reserved=lambda: 0,
-        memory_allocated=lambda: 2,
-    )
-    monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    _patch_cuda_warmup_platform(monkeypatch)
 
     first = ComponentUse("stage", "text_encoder")
     second = ComponentUse("stage", "transformer")
@@ -1649,21 +1657,18 @@ def test_warmup_splits_sequential_component_transition(monkeypatch):
 
     assert manager._warmup_phase_peaks[
         "0:stage:transition:text_encoder->idle"
-    ] == WarmupPhasePeak(("text_encoder",), 7, used_components=("text_encoder",))
+    ] == WarmupPhasePeak(
+        ("text_encoder",), 7, used_components=("text_encoder",), reserved_bytes=9
+    )
     assert manager._warmup_phase_peaks[
         "0:stage:transition:idle->transformer"
-    ] == WarmupPhasePeak(("transformer",), 7, used_components=("transformer",))
+    ] == WarmupPhasePeak(
+        ("transformer",), 7, used_components=("transformer",), reserved_bytes=9
+    )
 
 
 def _warmup_manager(monkeypatch, *uses):
-    device_module = SimpleNamespace(
-        is_available=lambda: True,
-        reset_peak_memory_stats=Mock(),
-        max_memory_allocated=lambda: 7,
-        max_memory_reserved=lambda: 0,
-    )
-    monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
-    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    _patch_cuda_warmup_platform(monkeypatch)
     stage = _Stage(*uses)
     pipeline = SimpleNamespace(
         modules={},
@@ -1688,11 +1693,13 @@ def test_warmup_keeps_each_repeated_phase_layout(monkeypatch):
     manager._record_warmup_phase_peak()
 
     assert manager._warmup_phase_peaks["0:stage:between"] == WarmupPhasePeak(
-        ("text_encoder",), 7, used_components=("text_encoder",)
+        ("text_encoder",), 7, used_components=("text_encoder",), reserved_bytes=9
     )
     assert manager._warmup_phase_peaks[
         "0:stage:between:occurrence:1"
-    ] == WarmupPhasePeak(("transformer",), 7, used_components=("transformer",))
+    ] == WarmupPhasePeak(
+        ("transformer",), 7, used_components=("transformer",), reserved_bytes=9
+    )
 
 
 def test_full_weight_transition_is_its_own_phase(monkeypatch):
@@ -1706,12 +1713,401 @@ def test_full_weight_transition_is_its_own_phase(monkeypatch):
 
     assert manager._warmup_phase_peaks[
         "0:stage:full-weight-transition:transformer"
-    ] == WarmupPhasePeak((), 7, full_weight_transition_components=("transformer",))
+    ] == WarmupPhasePeak(
+        (), 7, full_weight_transition_components=("transformer",), reserved_bytes=9
+    )
     # the interrupted phase resumes under its own key
     assert manager._warmup_phase_peaks["0:stage:use:transformer"] == WarmupPhasePeak(
-        ("transformer",), 7, used_components=("transformer",)
+        ("transformer",), 7, used_components=("transformer",), reserved_bytes=9
     )
     assert "0:stage:use:transformer:occurrence:1" not in manager._warmup_phase_peaks
+
+
+def test_warmup_phase_layout_includes_resident_device_component(monkeypatch):
+    _patch_cuda_warmup_platform(monkeypatch)
+    use = ComponentUse("denoise", "transformer")
+    stage = _Stage(use)
+    vae = torch.nn.Linear(2, 2)
+    transformer = torch.nn.Linear(2, 2)
+    dormant_layerwise = torch.nn.Linear(2, 2)
+    pipeline = SimpleNamespace(
+        modules={
+            "vae": vae,
+            "transformer": transformer,
+            "audio_dit": dormant_layerwise,
+        },
+        _stage_name_mapping={"denoise": stage},
+        component_residency_strategies={},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.strategy_for = Mock(return_value=Mock())
+    monkeypatch.setattr(
+        manager,
+        "_module_device",
+        lambda module: "cuda" if module in (vae, dormant_layerwise) else "cpu",
+    )
+    monkeypatch.setattr(
+        component_manager_module,
+        "is_layerwise_offloaded_module",
+        lambda module: module is dormant_layerwise,
+    )
+    manager.refresh_pipeline(pipeline)
+    manager.begin_request([stage], SimpleNamespace(is_warmup=True), server_args)
+    manager.before_stage(stage, 0, SimpleNamespace(is_warmup=True), server_args)
+    manager.begin_stage()
+    manager.end_stage()
+    manager.finish_request()
+
+    peaks = manager.take_warmup_phase_peaks()
+    assert peaks["request:before-stage"] == WarmupPhasePeak(
+        ("vae",), 7, reserved_bytes=9
+    )
+    assert peaks["0:denoise:use:transformer"] == WarmupPhasePeak(
+        ("transformer", "vae"), 7, used_components=("transformer",), reserved_bytes=9
+    )
+    assert peaks["idle"] == WarmupPhasePeak(("vae",), 2, reserved_bytes=3)
+    assert manager.current_device_components() == ("vae",)
+
+
+def test_warmup_preserves_reserved_peak_across_phase_resets(monkeypatch):
+    stats = {"alloc": 4, "res": 5, "live_alloc": 2, "live_res": 4}
+
+    def reset_peak_memory_stats():
+        stats["alloc"] = stats["live_alloc"]
+        stats["res"] = stats["live_res"]
+
+    _patch_cuda_warmup_platform(
+        monkeypatch,
+        max_memory_allocated=lambda: stats["alloc"],
+        max_memory_reserved=lambda: stats["res"],
+        memory_allocated=lambda: stats["live_alloc"],
+        memory_reserved=lambda: stats["live_res"],
+        reset_peak_memory_stats=reset_peak_memory_stats,
+    )
+    denoise_use = ComponentUse("denoise", "transformer", memory_intensive=True)
+    decode_use = ComponentUse("decode", "vae")
+    denoise_stage = _Stage(denoise_use)
+    decode_stage = _Stage(decode_use)
+    pipeline = SimpleNamespace(
+        modules={
+            "transformer": torch.nn.Linear(2, 2),
+            "vae": torch.nn.Linear(2, 2),
+        },
+        _stage_name_mapping={"denoise": denoise_stage, "decode": decode_stage},
+        component_residency_strategies={},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.strategy_for = Mock(return_value=Mock())
+    manager.refresh_pipeline(pipeline)
+    batch = SimpleNamespace(is_warmup=True)
+    manager.begin_request([denoise_stage, decode_stage], batch, server_args)
+
+    manager.before_stage(denoise_stage, 0, batch, server_args)
+    manager.begin_stage()
+    stats["alloc"] = 20
+    stats["res"] = 24
+    stats["live_alloc"] = 8
+    stats["live_res"] = 12
+    manager.end_stage()
+
+    manager.before_stage(decode_stage, 1, batch, server_args)
+    manager.begin_stage()
+    stats["alloc"] = 10
+    stats["res"] = 12
+    stats["live_alloc"] = 2
+    stats["live_res"] = 4
+    manager.end_stage()
+    manager.finish_request()
+
+    peaks = manager.take_warmup_phase_peaks()
+    assert peaks["0:denoise:use:transformer"].allocated_bytes == 20
+    assert peaks["0:denoise:use:transformer"].reserved_bytes == 24
+    assert peaks["1:decode:use:vae"].allocated_bytes == 10
+    assert peaks["1:decode:use:vae"].reserved_bytes == 12
+    assert peaks["idle"] == WarmupPhasePeak((), 2, reserved_bytes=4)
+
+
+@pytest.mark.parametrize("outcome", ["skipped", "oom", "loaded"])
+def test_warmup_cleanup_layout_reflects_actual_preload_outcome(monkeypatch, outcome):
+    stats = {"alloc": 2, "res": 3, "live_alloc": 2, "live_res": 3}
+
+    def reset_peak_memory_stats():
+        stats["alloc"] = stats["live_alloc"]
+        stats["res"] = stats["live_res"]
+
+    free_bytes = 64 if outcome == "skipped" else 8 * 1024**3
+    _patch_cuda_warmup_platform(
+        monkeypatch,
+        max_memory_allocated=lambda: stats["alloc"],
+        max_memory_reserved=lambda: stats["res"],
+        memory_allocated=lambda: stats["live_alloc"],
+        memory_reserved=lambda: stats["live_res"],
+        reset_peak_memory_stats=reset_peak_memory_stats,
+        mem_get_info=lambda: (free_bytes, 16 * 1024**3),
+    )
+    text_encoder = torch.nn.Linear(64, 64)
+    vae = torch.nn.Linear(2, 2)
+    devices = {"text_encoder": "cpu", "vae": "cuda"}
+    monkeypatch.setattr(
+        residency_strategies,
+        "_module_ready_on_local_device",
+        lambda module, **kwargs: (
+            devices["text_encoder"] == "cuda"
+            if module is text_encoder
+            else devices["vae"] == "cuda"
+        ),
+    )
+
+    strategy = ComponentOffloadStrategy()
+
+    def prepare_for_use(module, use, state):
+        if outcome == "oom":
+            stats["alloc"] = 18
+            stats["res"] = 22
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        devices["text_encoder"] = "cuda"
+        stats["alloc"] = 12
+        stats["res"] = 14
+        stats["live_alloc"] = 12
+        stats["live_res"] = 14
+
+    def finish_use(module, use, state):
+        devices["text_encoder"] = "cpu"
+        stats["live_alloc"] = 2
+        stats["live_res"] = 3
+
+    strategy.prepare_for_use = Mock(side_effect=prepare_for_use)
+    strategy.wait_for_use = Mock()
+    strategy.finish_use = Mock(side_effect=finish_use)
+
+    use = ComponentUse("encode", "text_encoder", preferred_ready_after_request=True)
+    stage = _Stage(use)
+    pipeline = SimpleNamespace(
+        modules={"text_encoder": text_encoder, "vae": vae},
+        _stage_name_mapping={"encode": stage},
+        component_residency_strategies={"text_encoder": strategy},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    monkeypatch.setattr(
+        manager,
+        "_module_device",
+        lambda module: (
+            devices["text_encoder"] if module is text_encoder else devices["vae"]
+        ),
+    )
+    manager.refresh_pipeline(pipeline)
+    batch = SimpleNamespace(is_warmup=True)
+    manager.begin_request([stage], batch, server_args)
+    manager.before_stage(stage, 0, batch, server_args)
+    # Mark text_encoder as seen and offloaded before cleanup runs.
+    manager._uses_seen["text_encoder"] = use
+    manager._modules_seen["text_encoder"] = text_encoder
+    manager.finish_request()
+
+    peaks = manager.take_warmup_phase_peaks()
+    cleanup = peaks["request:cleanup:text_encoder"]
+    if outcome == "loaded":
+        assert cleanup == WarmupPhasePeak(
+            ("text_encoder", "vae"),
+            12,
+            used_components=("text_encoder",),
+            reserved_bytes=14,
+        )
+        assert peaks["idle"] == WarmupPhasePeak(
+            ("text_encoder", "vae"), 12, reserved_bytes=14
+        )
+    elif outcome == "skipped":
+        assert cleanup == WarmupPhasePeak(("vae",), 2, reserved_bytes=3)
+        assert peaks["idle"] == WarmupPhasePeak(("vae",), 2, reserved_bytes=3)
+    else:
+        assert cleanup == WarmupPhasePeak(("vae",), 18, reserved_bytes=22)
+        assert peaks["idle"] == WarmupPhasePeak(("vae",), 2, reserved_bytes=3)
+
+
+def test_warmup_includes_shared_components_in_stage_use_timeline(monkeypatch):
+    _patch_cuda_warmup_platform(monkeypatch)
+    audio_use = ComponentUse("denoise", "audio_dit")
+    video_use = ComponentUse("denoise", "video_dit", phase="video_dit")
+    vae_use = ComponentUse("decode", "vae")
+    denoise_stage = _Stage(audio_use, video_use)
+    decode_stage = _Stage(vae_use)
+    audio_dit = torch.nn.Linear(2, 2)
+    video_dit = torch.nn.Linear(2, 2)
+    vae = torch.nn.Linear(2, 2)
+    pipeline = SimpleNamespace(
+        modules={"audio_dit": audio_dit, "video_dit": video_dit, "vae": vae},
+        _stage_name_mapping={"denoise": denoise_stage, "decode": decode_stage},
+        component_residency_strategies={},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.strategy_for = Mock(return_value=Mock())
+    # Even a layerwise shared module skipped by the device scan stays attributed.
+    monkeypatch.setattr(
+        component_manager_module,
+        "is_layerwise_offloaded_module",
+        lambda module: module is audio_dit,
+    )
+    manager.refresh_pipeline(pipeline)
+    batch = SimpleNamespace(is_warmup=True)
+    manager.begin_request([denoise_stage, decode_stage], batch, server_args)
+
+    manager.before_stage(denoise_stage, 0, batch, server_args)
+    manager.ensure_ready(audio_use, module=audio_dit)
+    manager.begin_use(video_use, module=video_dit)
+    manager.end_stage()
+
+    manager.before_stage(decode_stage, 1, batch, server_args)
+    manager.begin_stage()
+    manager.end_stage()
+    manager.finish_request()
+
+    peaks = manager.take_warmup_phase_peaks()
+    assert peaks["0:denoise:transition:idle->audio_dit"] == WarmupPhasePeak(
+        ("audio_dit",), 7, used_components=("audio_dit",), reserved_bytes=9
+    )
+    assert peaks["0:denoise:transition:idle->video_dit"] == WarmupPhasePeak(
+        ("audio_dit", "video_dit"),
+        7,
+        used_components=("audio_dit", "video_dit"),
+        reserved_bytes=9,
+    )
+    assert peaks["0:denoise:use:video_dit"] == WarmupPhasePeak(
+        ("audio_dit", "video_dit"),
+        7,
+        used_components=("audio_dit", "video_dit"),
+        reserved_bytes=9,
+    )
+    assert peaks["0:denoise:transition:video_dit->idle"] == WarmupPhasePeak(
+        ("audio_dit", "video_dit"),
+        7,
+        used_components=("audio_dit", "video_dit"),
+        reserved_bytes=9,
+    )
+    assert peaks["1:decode:use:vae"] == WarmupPhasePeak(
+        ("vae",), 7, used_components=("vae",), reserved_bytes=9
+    )
+
+
+def test_warmup_includes_shared_component_prepared_during_active_use(monkeypatch):
+    _patch_cuda_warmup_platform(monkeypatch)
+    refiner_use = ComponentUse("refine", "transformer_2")
+    vae_use = ComponentUse("refine", "vae")
+    refine_stage = _Stage(refiner_use, vae_use)
+    refiner = torch.nn.Linear(2, 2)
+    vae = torch.nn.Linear(2, 2)
+    pipeline = SimpleNamespace(
+        modules={"transformer_2": refiner, "vae": vae},
+        _stage_name_mapping={"refine": refine_stage},
+        component_residency_strategies={},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.strategy_for = Mock(return_value=Mock())
+    manager.refresh_pipeline(pipeline)
+    batch = SimpleNamespace(is_warmup=True)
+    manager.begin_request([refine_stage], batch, server_args)
+    manager.before_stage(refine_stage, 0, batch, server_args)
+
+    manager.begin_use(refiner_use, module=refiner)
+    manager.ensure_ready(vae_use, module=vae)
+    manager.end_use(refiner_use, module=refiner)
+    manager.end_stage()
+    manager.finish_request()
+
+    peaks = manager.take_warmup_phase_peaks()
+    assert peaks["0:refine:transition:transformer_2->vae"] == WarmupPhasePeak(
+        ("transformer_2", "vae"),
+        7,
+        used_components=("transformer_2", "vae"),
+        reserved_bytes=9,
+    )
+    assert peaks["0:refine:use:transformer_2:occurrence:1"] == WarmupPhasePeak(
+        ("transformer_2", "vae"),
+        7,
+        used_components=("transformer_2", "vae"),
+        reserved_bytes=9,
+    )
+
+
+@pytest.mark.parametrize("prefetch_succeeds", [True, False])
+def test_warmup_tracks_next_request_prefetch_before_idle_snapshot(
+    monkeypatch, prefetch_succeeds
+):
+    stats = {"alloc": 7, "res": 9, "live_alloc": 2, "live_res": 3}
+
+    def reset_peak_memory_stats():
+        stats["alloc"] = stats["live_alloc"]
+        stats["res"] = stats["live_res"]
+
+    _patch_cuda_warmup_platform(
+        monkeypatch,
+        max_memory_allocated=lambda: stats["alloc"],
+        max_memory_reserved=lambda: stats["res"],
+        memory_allocated=lambda: stats["live_alloc"],
+        memory_reserved=lambda: stats["live_res"],
+        reset_peak_memory_stats=reset_peak_memory_stats,
+    )
+    use = ComponentUse(
+        "denoise",
+        "transformer",
+        phase="denoise",
+        memory_intensive=True,
+        prefetch_after_request=True,
+    )
+    stage = _Stage(use)
+    transformer = torch.nn.Linear(2, 2)
+    devices = {"transformer": "cpu"}
+
+    def prefetch_for_use(module, component_use, state):
+        if not prefetch_succeeds:
+            return False
+        devices["transformer"] = "cuda"
+        stats["alloc"] = 15
+        stats["res"] = 19
+        stats["live_alloc"] = 14
+        stats["live_res"] = 18
+        return True
+
+    strategy = Mock()
+    strategy.prefetch_for_use.side_effect = prefetch_for_use
+    strategy.finish_request.return_value = False
+    pipeline = SimpleNamespace(
+        modules={"transformer": transformer},
+        _stage_name_mapping={"denoise": stage},
+        component_residency_strategies={},
+    )
+    server_args = _server_args()
+    manager = ComponentResidencyManager(pipeline, server_args)
+    manager.strategy_for = Mock(return_value=strategy)
+    monkeypatch.setattr(
+        manager, "_module_device", lambda module: devices["transformer"]
+    )
+    manager.refresh_pipeline(pipeline)
+    batch = SimpleNamespace(is_warmup=True)
+    manager.begin_request([stage], batch, server_args)
+    manager.before_stage(stage, 0, batch, server_args)
+    manager.begin_stage()
+    manager.end_stage()
+    manager.finish_request()
+
+    peaks = manager.take_warmup_phase_peaks()
+    if prefetch_succeeds:
+        assert peaks["request:prefetch:denoise"] == WarmupPhasePeak(
+            ("transformer",),
+            15,
+            prefetched_components=("transformer",),
+            reserved_bytes=19,
+        )
+        assert peaks["idle"] == WarmupPhasePeak(("transformer",), 14, reserved_bytes=18)
+    else:
+        assert peaks["request:prefetch:denoise"] == WarmupPhasePeak(
+            (), 2, reserved_bytes=3
+        )
+        assert peaks["idle"] == WarmupPhasePeak((), 2, reserved_bytes=3)
 
 
 def _manager_for_stage(stage, modules):
