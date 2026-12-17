@@ -85,44 +85,67 @@ def _run_cell(
     repeats: int,
     index_pattern: str,
     backend: str,
+    request_tokens: int = 0,
 ):
     q = torch.randn((m, heads, DIM), device="cuda", dtype=torch.bfloat16) * 0.01
+    # A serving batch names only its own pages: with --request-tokens the keys
+    # come from that many pool rows in the middle of the pool.
+    first_page = (kv_len - request_tokens) // 2 if request_tokens else 0
+    num_pages = request_tokens or kv_len
     if index_pattern == "shared":
         indices = (
-            torch.randint(0, kv_len, (1, 1, TOPK), device="cuda", dtype=torch.int32)
+            torch.randint(0, num_pages, (1, 1, TOPK), device="cuda", dtype=torch.int32)
             .expand(m, -1, -1)
             .contiguous()
         )
     else:
         indices = torch.randint(
-            0, kv_len, (m, 1, TOPK), device="cuda", dtype=torch.int32
+            0, num_pages, (m, 1, TOPK), device="cuda", dtype=torch.int32
         )
+    indices += first_page
     indices[..., live_topk:] = -1
     if backend == "triton":
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
             triton_sparse_mla_fwd,
         )
 
-        def run_complete():
+        # The DSA backend hands Triton the natural top-k width and the batch's
+        # page bounds; only --request-tokens has bounds to give.
+        triton_indices = indices
+        page_bounds = None
+        if request_tokens:
+            triton_indices = indices[..., :DEFAULT_LIVE_TOPK].contiguous()
+            page_bounds = (first_page, first_page + num_pages - 1)
+
+        def run_complete(kv_page_bounds=page_bounds):
             return triton_sparse_mla_fwd(
                 q,
                 q[..., DIM:],
                 kv,
-                indices,
+                triton_indices,
                 1.0 / math.sqrt(256),
                 d_v=DIM,
+                kv_page_bounds=kv_page_bounds,
             )
 
         actual = run_complete()
         torch.cuda.synchronize()
-        complete_ms = _time_ms(run_complete, warmup, repeats)
-        return actual, {
+        row = {
             "backend": backend,
             "heads": heads,
             "m": m,
             "live_topk": live_topk,
-            "complete_ms": complete_ms,
+            "complete_ms": _time_ms(run_complete, warmup, repeats),
         }
+        if request_tokens:
+            # The same launch without the bounds reads the whole KV pool.
+            whole_pool = run_complete(None)
+            row.update(
+                request_tokens=request_tokens,
+                whole_pool_ms=_time_ms(lambda: run_complete(None), warmup, repeats),
+                whole_pool_identical=bool(torch.equal(actual, whole_pool)),
+            )
+        return actual, row
 
     if backend == "triton-decode":
         from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
@@ -212,9 +235,18 @@ def main():
     parser.add_argument(
         "--index-pattern", choices=("shared", "random"), default="shared"
     )
+    parser.add_argument(
+        "--request-tokens",
+        type=int,
+        default=0,
+        help="draw the keys from this many pool rows and give the Triton prefill "
+        "call their page bounds (0: keys from the whole pool, no bounds)",
+    )
     args = parser.parse_args()
     if not 0 <= args.live_topk <= TOPK:
         parser.error(f"--live-topk must be in [0, {TOPK}]")
+    if not 0 <= args.request_tokens <= args.kv_len:
+        parser.error("--request-tokens must be in [0, --kv-len]")
 
     torch.manual_seed(20260928)
     kv = torch.zeros((args.kv_len, 1, DIM), device="cuda", dtype=torch.bfloat16)
@@ -234,6 +266,7 @@ def main():
             args.repeats,
             args.index_pattern,
             "tilelang",
+            args.request_tokens,
         )
         torch.manual_seed(20260928 + m)
         candidate, candidate_row = _run_cell(
@@ -250,6 +283,7 @@ def main():
             args.repeats,
             args.index_pattern,
             args.candidate_backend,
+            args.request_tokens,
         )
         delta = candidate.float() - baseline.float()
         candidate_row.update(

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -499,6 +499,9 @@ class DSAMetadata:
     indexer_seq_lens_cpu: Optional[torch.Tensor] = None
     # seq lens for each batch.
     indexer_seq_lens: Optional[torch.Tensor] = None
+    # (first, last) KV page of a long prefill batch, read once for all layers.
+    # See DSABackend._prefill_kv_page_bounds.
+    kv_page_bounds: Optional[Tuple[int, int]] = None
     # batch index for each token.
     token_to_batch_idx: Optional[torch.Tensor] = None
     # Prefill CP (interleave): the rows are this rank's token shard.
@@ -1654,6 +1657,58 @@ class DeepseekSparseAttnBackend(
         ).view_as(topk_indices)
         return physical_indices.masked_fill(padding, -1)
 
+    def _prefill_kv_page_bounds(
+        self, forward_batch: ForwardBatch, metadata: DSAMetadata
+    ) -> Optional[Tuple[int, int]]:
+        """(first, last) KV page a long prefill batch's sparse attention can name.
+
+        Every index the prefill attention kernel reads is an entry of the batch's
+        page table, so its extremes bound them. gfx950's Triton prefill kernel
+        uses the bounds to read a KV pool above 2 GiB through a window below it
+        (SGLANG_ROCM_SPARSE_MLA_KV_WINDOW). One host sync per forward, so only
+        the batches that kernel takes ask: long gfx950 prefill (the caller checks
+        the device and the mode) off a CUDA graph that reads the pool's own rows.
+        None leaves the kernel on the whole pool.
+        """
+        from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
+            GLM53_KV_WINDOW_MIN_ROWS,
+        )
+
+        lens = metadata.indexer_seq_lens_cpu
+        if not (
+            envs.SGLANG_ROCM_SPARSE_MLA_KV_WINDOW.get()
+            and self.dsa_prefill_impl == "triton"
+            and forward_batch.input_ids.shape[0] >= GLM53_KV_WINDOW_MIN_ROWS
+            and not metadata.dcp_gathered_prefill
+            and not metadata.prefill_cp_sharded
+            and not self.dsa_shards_index_k
+            and self._kv_shard_pool is None
+            and self.hisparse_coordinator is None
+            and metadata.page_table_1 is not None
+            and lens is not None
+            and metadata.page_table_1.shape[0] == len(lens)
+            and not (
+                metadata.page_table_1.is_cuda
+                and torch.cuda.is_current_stream_capturing()
+            )
+            and not self._is_in_breakable_cuda_graph()
+        ):
+            return None
+        extremes = [
+            torch.aminmax(metadata.page_table_1[i, :kv_len])
+            for i, kv_len in enumerate(lens.tolist())
+            if kv_len > 0
+        ]
+        if not extremes:
+            return None
+        first, last = torch.stack(
+            [
+                torch.stack([e.min for e in extremes]).min(),
+                torch.stack([e.max for e in extremes]).max(),
+            ]
+        ).tolist()
+        return int(first), int(last)
+
     def get_device_int32_arange(self, length: int) -> torch.Tensor:
         if length > len(self._arange_buf):
             next_pow_of_2 = 1 << (length - 1).bit_length()
@@ -2148,6 +2203,13 @@ class DeepseekSparseAttnBackend(
             topk_transform_method=topk_transform_method,
             kpool_inputs=kpool_inputs,
         )
+        if _IS_GFX95 and forward_batch.forward_mode in (
+            ForwardMode.EXTEND,
+            ForwardMode.MIXED,
+        ):
+            kv_page_bounds = self._prefill_kv_page_bounds(forward_batch, metadata)
+            if kv_page_bounds is not None:
+                metadata = replace(metadata, kv_page_bounds=kv_page_bounds)
         self.forward_metadata = metadata
         self.init_kernel_metadata(forward_batch)
 
@@ -3232,6 +3294,7 @@ class DeepseekSparseAttnBackend(
                 indices=page_table_1.unsqueeze(1),
                 sm_scale=layer.scaling,
                 d_v=layer.v_head_dim,
+                kv_page_bounds=metadata.kv_page_bounds,
                 topk_length=None,
                 max_topk_length=(
                     min(metadata.max_seq_len_k, page_table_1.shape[-1])

@@ -123,6 +123,60 @@ class TestDsaEagerMetadataNoHostSync(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.check_metadata(mode, True)
 
+    def test_prefill_kv_page_bounds(self):
+        """Long gfx950 Triton prefill reads the batch's first and last KV page once."""
+        table = torch.tensor([[900, 17, 400, 5, 5], [30, 31, 2_000_000, 0, 0]])
+        metadata = SimpleNamespace(
+            indexer_seq_lens_cpu=torch.tensor([3, 2]),
+            page_table_1=table,
+            dcp_gathered_prefill=False,
+            prefill_cp_sharded=False,
+        )
+        batch = SimpleNamespace(input_ids=torch.zeros(4096, dtype=torch.int64))
+        backend = SimpleNamespace(
+            dsa_prefill_impl="triton",
+            dsa_shards_index_k=False,
+            _kv_shard_pool=None,
+            hisparse_coordinator=None,
+            _is_in_breakable_cuda_graph=lambda: False,
+        )
+        bounds = module.DeepseekSparseAttnBackend._prefill_kv_page_bounds
+
+        # Entries past a request's length (5, 2_000_000, 0) are not its pages.
+        self.assertEqual(bounds(backend, batch, metadata), (17, 900))
+        metadata.indexer_seq_lens_cpu = torch.tensor([3, 3])
+        self.assertEqual(bounds(backend, batch, metadata), (17, 2_000_000))
+        metadata.indexer_seq_lens_cpu = torch.tensor([0, 2])
+        self.assertEqual(bounds(backend, batch, metadata), (30, 31))
+
+        def refused(**changed):
+            holders = (backend, batch, metadata)
+            saved = []
+            for name, value in changed.items():
+                holder = next(h for h in holders if hasattr(h, name))
+                saved.append((holder, name, getattr(holder, name)))
+                setattr(holder, name, value)
+            try:
+                return bounds(backend, batch, metadata) is None
+            finally:
+                for holder, name, value in saved:
+                    setattr(holder, name, value)
+
+        self.assertTrue(refused(input_ids=torch.zeros(1023, dtype=torch.int64)))
+        self.assertTrue(refused(dsa_prefill_impl="tilelang"))
+        self.assertTrue(refused(dcp_gathered_prefill=True))
+        self.assertTrue(refused(prefill_cp_sharded=True))
+        self.assertTrue(refused(dsa_shards_index_k=True))
+        self.assertTrue(refused(_kv_shard_pool=object()))
+        self.assertTrue(refused(hisparse_coordinator=object()))
+        self.assertTrue(refused(page_table_1=None))
+        self.assertTrue(refused(indexer_seq_lens_cpu=None))
+        self.assertTrue(refused(indexer_seq_lens_cpu=torch.tensor([0, 0])))
+        self.assertTrue(refused(_is_in_breakable_cuda_graph=lambda: True))
+        with patch.object(module.envs.SGLANG_ROCM_SPARSE_MLA_KV_WINDOW, "get") as get:
+            get.return_value = False
+            self.assertTrue(refused())
+
     def test_fp4_prefill_logits_split_requests_from_host_ks(self):
         # Three requests at k_start 0, 100 and 300: rows [0, 4), [4, 7), [7, 10)
         batch = SimpleNamespace(
