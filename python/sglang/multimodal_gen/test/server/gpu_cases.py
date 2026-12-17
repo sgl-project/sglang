@@ -1,6 +1,8 @@
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.test.server.testcase_configs import (
     MODELOPT_FLUX2_FP8_TRANSFORMER,
@@ -749,6 +751,22 @@ else:
             run_consistency_check=True,
             run_perf_check=True,
         ),
+        # The CI case parser skips pytest.param entries, so this gets no B200 slot.
+        pytest.param(
+            _make_modelopt_ci_case(
+                "flux_2_klein_modelopt_nvfp4_t2i",
+                model_path=MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL,
+                modality="image",
+                sampling_params=T2I_sampling_params,
+                extras=[],
+                env_vars=MODELOPT_NVFP4_B200_ENV_VARS,
+                run_consistency_check=True,
+                run_perf_check=True,
+            ),
+            marks=pytest.mark.skip(
+                reason="kept out of SGLang CI to save B200 capacity"
+            ),
+        ),
         _make_modelopt_ci_case(
             "ideogram4_nvfp4_t2i",
             model_path="Comfy-Org/Ideogram-4",
@@ -780,19 +798,6 @@ else:
             run_perf_check=True,
         ),
     ]
-
-# Not registered in any suite; add it to ONE_GPU_MODELOPT_NVFP4_CASES and
-# regenerate its b200.json baseline and consistency GT to run it in CI.
-FLUX2_KLEIN_MODELOPT_NVFP4_T2I_CASE = _make_modelopt_ci_case(
-    "flux_2_klein_modelopt_nvfp4_t2i",
-    model_path=MODELOPT_FLUX2_KLEIN_4B_NVFP4_MODEL,
-    modality="image",
-    sampling_params=T2I_sampling_params,
-    extras=[],
-    env_vars=MODELOPT_NVFP4_B200_ENV_VARS,
-    run_consistency_check=True,
-    run_perf_check=True,
-)
 
 # Explicit entries (no comprehension) so the CI case parser can list them.
 MINIMAX_H3_IMAGE_B200_CASES = [
