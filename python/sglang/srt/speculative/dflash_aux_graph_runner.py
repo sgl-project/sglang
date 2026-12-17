@@ -81,7 +81,8 @@ class DFlashAuxGraphRunner:
         # A private pool: the graphs may replay on a side stream beside other graphs.
         self._pool = torch.cuda.graph_pool_handle()
         # Largest first, so smaller buckets reuse the pool's blocks.
-        # Reuse the shared capture stream to avoid activating an extra CUDA stream.
+        # Warm-up on a fresh stream after the target decode capture
+        # removes PDL overlap from target decode graph replays.
         stream = get_or_create_global_graph_capture_stream()
         current = torch.cuda.current_stream(self.device)
         for bs in reversed(self.capture_bs):
