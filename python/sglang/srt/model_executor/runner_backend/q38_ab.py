@@ -25,7 +25,12 @@ ACTIVE = bool(_ARMS)
 BLOCK = int(os.environ.get("SGLANG_Q38_AB_BLOCK") or 40)
 SKIP = int(os.environ.get("SGLANG_Q38_AB_SKIP") or 4)
 _PIN = os.environ.get("SGLANG_Q38_AB_PIN_FILE", "")
-_SEQ = list(range(len(_ARMS))) + list(reversed(range(len(_ARMS))))
+# TOOLS16: SGLANG_Q38_AB_SEQ "i,j,..." replaces the default palindrome 0..n-1,n-1..0 (one arm index per block)
+_SEQ = [int(x) for x in (os.environ.get("SGLANG_Q38_AB_SEQ") or "").split(",") if x.strip()] or (
+    list(range(len(_ARMS))) + list(reversed(range(len(_ARMS)))))
+# TOOLS16: SGLANG_Q38_AB_CAPTURE_ORDER "i,j,..." (a permutation of the arms) replaces capture order 0..n-1 per shape
+_CAPORD = [int(x) for x in (os.environ.get("SGLANG_Q38_AB_CAPTURE_ORDER") or "").split(",") if x.strip()] or list(
+    range(len(_ARMS)))
 _BOOT: dict = {}  # boot values of the toggled keys, read at the first capture (after any env-default hooks)
 _GAP_S = 0.25  # a longer tick gap is idle time, not a round: it closes the block
 
@@ -72,6 +77,9 @@ _PDL_MODS = _PDL_EARLY_MODS + [
                      "speculative.q38_mk_mtp.metadata", "activation.softcap")] + ["sglang.srt.models.qwen4_exp"]
 
 KEYS = {
+    # GLUE8: PLE prep / gather (1) and the hidden-independent PLE chain (2) on the PLE prefetch stream
+    "SGLANG_GLUE8_PLE_EARLY": [("sglang.srt.models.qwen4_exp", "_GLUE8_PLE_EARLY",
+                                lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_KAUD1_SK_TACTIC": [],  # KAUD1: split-K tactic overrides "m,n,k=tactic;..." (unquant dispatch, per call)
     _EPI: [(_PX, "GDN_VERIFY_CONV_EPILOGUE", _b()), ("sglang.srt.models.qwen3_5", "_GDN_VERIFY_CONV_EPILOGUE", _b()),
            ("sglang.srt.layers.attention.hybrid_linear_attn_backend", "GDN_VERIFY_CONV_EPILOGUE", _b()),
@@ -88,6 +96,9 @@ KEYS = {
                                     lambda v: int(("0" if v is None else v) or 0))],
     "SGLANG_Q38_QSAF_STAGE1": [(_QI, "_QSAF_STAGE1", _b()), (_S1, "ENABLED", _b())],
     "SGLANG_QSA4_FS": [(_QI, "_QSA4_FS", _b())],  # QSA4: fold + rows4 score in one launch (TEP verify)
+    "SGLANG_QSA11_FG": [(_QI, "_QSA11_FG", _b())],  # QSA11: FS on a fixed grid (fold_score_fg.py)
+    "SGLANG_QSA11_FG_CTAS": [(_QI, "_QSA11_FG_CTAS", lambda v: int(("48" if v is None else v) or 48))],
+    "SGLANG_QSA11_FG_PV": [(_QI, "_QSA11_FG_PV", lambda v: int(("3" if v is None else v) or 3))],
     # QSA4: K14 MTP draft decode at TEP, and its fused cast + gate form
     "SGLANG_K14_MTP_POOL_DECODE": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_K14_MTP_POOL_DECODE", _b())],
     "SGLANG_QSA4_K14_TEP": [("sglang.srt.layers.attention.qwen_sparse_attn_backend", "_QSA4_K14_TEP", _b())],
@@ -236,6 +247,8 @@ KEYS = {
     "SGLANG_HCX1_PADK": [],
     # HCX1 TS: up' weights to TMEM before the grid wait, A-from-TMEM MMAs (hcpf_splitk, read per call); bitwise
     "SGLANG_HCX1_TS": [],
+    # HCX2 GSH: up' gate sigmoids gathered by warp shuffles (hcpf_splitk, read per call); bitwise
+    "SGLANG_HCX2_GSH": [],
     # DRAFTS1: the MTP layer's HC fold (B+C), its first read (A), the target's terminal-mix fold (read per call)
     "SGLANG_Q38_DRAFT_HCPF": [],
     "SGLANG_Q38_DRAFT_HCPF_A": [],
@@ -258,6 +271,7 @@ KEYS = {
     "SGLANG_Q38_FCE": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_FCE", lambda v: v == "1")],
     # MOEC7 2a-LL: front -> FC engine hand-off through LL words (decode_front.run reads _LL per call via prepare)
     "SGLANG_Q38_FCE_LL": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_LL", lambda v: v == "1")],
+    "SGLANG_Q38_FCE_TK": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_TK", lambda v: v == "1")],
     # MOEC8 finalize F form: the LL engine publishes into the finalize rings, the folded finalize is reduce-only
     "SGLANG_Q38_FIN_F": [("sglang.srt.layers.moe.moe_runner.q38_fin_f", "_F", lambda v: v == "1")],
     "SGLANG_Q38_SHARED_GATE_EARLY": [("sglang.kernels.ops.moe.shared_expert_gate", "_EARLY", _b())],
@@ -341,6 +355,8 @@ def prepare():
     if _ready:
         return
     _BOOT.update({k: os.environ.get(k) for a in _ARMS for k in a})
+    assert all(0 <= i < len(_ARMS) for i in _SEQ), f"SGLANG_Q38_AB_SEQ {_SEQ}: index outside 0..{len(_ARMS) - 1}"
+    assert sorted(_CAPORD) == list(range(len(_ARMS))), f"SGLANG_Q38_AB_CAPTURE_ORDER {_CAPORD}: not a permutation"
     bad = sorted({k for a in _ARMS for k in a} - set(KEYS))
     assert not bad, f"SGLANG_Q38_AB_ARMS: keys with no refresh hook {bad}; allowed: {sorted(KEYS)}"
     for k, why in _BOOT_ON.items():
@@ -367,7 +383,8 @@ def prepare():
                 assert got == want, f"q38_ab parser for {k} disagrees with {mod}.{attr}: {got!r} vs {want!r}"
     _ready = True
     apply(0)  # the server rests on arm 0 from the first capture on
-    logger.info("Q38_AB on: %d arms %s, block %d rounds, skip %d, pin file %r", len(_ARMS), _ARMS, BLOCK, SKIP, _PIN)
+    logger.info("Q38_AB on: %d arms %s, block %d rounds, skip %d, pin file %r, capture order %s, seq %s", len(_ARMS),
+                _ARMS, BLOCK, SKIP, _PIN, _CAPORD, _SEQ)
 
 
 def apply(i: int) -> None:
@@ -386,7 +403,7 @@ def capture_arms(runner, shape_key):
     if type(runner).__name__ not in _LOGGED:
         _LOGGED.add(type(runner).__name__)
         logger.info("Q38_AB capture %s: %d arms per shape", type(runner).__name__, len(_ARMS))
-    return [(i, replace(shape_key, ab=i)) for i in range(len(_ARMS))]
+    return [(i, replace(shape_key, ab=i)) for i in _CAPORD]
 
 
 def replay_key(shape_key, graphs):

@@ -63,9 +63,10 @@ def _table_sizes(rows, num_local, tile):
     return [rows * TOP_K, (ctas + 1) * tile, ctas, ctas, 1, 1]
 
 
-def _compile(rows, stride, num_local, tile, early=None, ts=False, ll=False):
+def _compile(rows, stride, num_local, tile, early=None, ts=False, ll=False, tk=False, tkc=False, tkr=1):
     early = _EARLY if early is None else early
-    key = ("fn", rows, stride, num_local, tile, early) + (("ts",) if ts else ()) + (("ll",) if ll else ())
+    key = ("fn", rows, stride, num_local, tile, early) + (("ts",) if ts else ()) + (("ll",) if ll else ()) + (
+        ("tk",) if tk else ()) + (("tkc",) if tkc else ()) + ((("tkr", tkr),) if tkr > 1 else ())
     if key in _STATE:
         return _STATE[key]
     if torch.cuda.is_current_stream_capturing():
@@ -81,7 +82,7 @@ def _compile(rows, stride, num_local, tile, early=None, ts=False, ll=False):
     if rows * TOP_K <= 32 * K_WARPS and num_local % 32 == 0 and num_local <= 32 * K_WARPS:
         kern = MoeDecodeFrontKernel(num_rows=rows, k_extent=H, k_warps=K_WARPS, use_pdl=True, num_experts=E,
                                     top_k=TOP_K, num_local=num_local, tile=tile, a_stride=stride, early=early,
-                                    ts=ts, ll=ll)
+                                    ts=ts, ll=ll, tk=tk, tkc=tkc, tkr=tkr)
         dev = torch.device("cuda", torch.cuda.current_device())
         a = torch.empty([rows, stride], dtype=torch.bfloat16, device=dev)[:, :H]
         w = torch.empty([E, H], dtype=torch.bfloat16, device=dev)
@@ -141,7 +142,8 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
     plan = q38_fce.prepare(rows=rows, tile=tile, maxt=maxt, quant_info=quant_info, moe_kwargs=moe_kwargs,
                            hidden_states=hidden_states) if q38_fce._arm is not None else None
     fn = _compile(rows, hidden_states.stride(0), nl, tile, early=q38_fce.front_early(plan),
-                  ll=bool(q38_fce.front_ctrl(plan)))
+                  ll=bool(q38_fce.front_ctrl(plan)), tk=q38_fce.front_tk(plan),
+                  tkr=q38_fce.TK_REPS if q38_fce.front_tk(plan) else 1)
     if fn is None:
         return fallback()
     # Per layer (keyed by its expert weights): tables, ids, weights, staging buffer; the deferred finalize reads them later.
@@ -182,7 +184,8 @@ def run(pending, *, hidden_states, topk_output, quant_info, moe_kwargs):
     if plan is not None:  # MOEC5: FC engine (+ shared expert) on the front's tables instead of FC1 / FC2
         g2 = q38_fce.run(plan, rows=rows, tile=tile, maxt=maxt, p2t=md.permuted_idx_to_token_idx,
                          cte=md.cta_idx_xy_to_batch_idx, ctl=md.cta_idx_xy_to_mn_limit, nct=md.num_non_exiting_ctas,
-                         quant_info=quant_info, moe_kwargs=moe_kwargs, hidden_states=hidden_states, tids=tids)
+                         quant_info=quant_info, moe_kwargs=moe_kwargs, hidden_states=hidden_states, tids=tids,
+                         stage=stage, local_start=off)
         return [g2, tw, e2p], moe_kwargs
     flat = inputs.to_list()
     mdl = list(md.tensors())

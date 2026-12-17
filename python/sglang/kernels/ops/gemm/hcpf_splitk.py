@@ -485,6 +485,15 @@ def _rcp_nr(d: Float32, *, loc=None, ip=None) -> Float32:
         "=f,f", has_side_effects=False, is_align_stack=False, asm_dialect=llvm.AsmDialect.AD_ATT, loc=loc, ip=ip))
 
 
+@dsl_user_op
+def _tc_ld8(taddr: Int32, *, loc=None, ip=None):
+    """HCX2 GSH: this thread's TMEM lane x 8 fp32 columns (32x32b.x8: thread = lane), waited."""
+    res = _fasm(llvm.StructType.get_literal([T.f32()] * 8), [taddr.ir_value(loc=loc, ip=ip)],
+                "tcgen05.ld.sync.aligned.32x32b.x8.b32 {$0, $1, $2, $3, $4, $5, $6, $7}, [$8];\n"
+                "tcgen05.wait::ld.sync.aligned;", "=f,=f,=f,=f,=f,=f,=f,=f,r", loc, ip)
+    return [Float32(llvm.extractvalue(T.f32(), res, [i], loc=loc, ip=ip)) for i in range(8)]
+
+
 #: Epilogue modes; "none" preserves the vendored store path byte-for-byte.
 _EPILOGUE_MODES = ("none", "silu", "silu_mask", "gate")
 
@@ -523,6 +532,7 @@ class SplitKDenseGemmKernel:
         bld: int = 0,
         padk: int = 0,
         ts: int = 0,
+        gsh: int = 0,
     ) -> None:
         # HCX1 BLD (bitwise): warp 1 loads the B operand (the activation: y_w for down', t for up') with plain L2
         # loads after the grid wait and writes the B stages itself (ARD v2's swizzled layout) instead of the TMA.
@@ -541,6 +551,16 @@ class SplitKDenseGemmKernel:
         if ts and not (fold == "up" and tactic.mma_m == 128 and tactic.mma_n == 8 and tactic.split_k == 1
                        and tactic.ab_stages >= 3):
             raise ValueError("HCX1 ts needs fold up, mma 128 x 8, split_k 1, >= 3 stages")
+        # HCX2 GSH (fold up gate, M128 N8, group 4, UPF; bitwise): each epilogue thread holds the sigmoids of its
+        # accumulator row (feature 4j + g) for the 8 token columns; the 4 g of output j sit in 4 consecutive lanes, so
+        # lane l of warp w forms output (j = 8w + l // 4, token l % 4 (+ 4)) from 4 shuffles instead of the smem gate
+        # tile + 128-thread barrier 7, with the served expression and order (gated = gated + sig * xv, g = 0..3).
+        # Sigmoids and outputs of token columns 4..7 are skipped when the tile has <= 4 live rows. The accumulator is
+        # loaded by 32x32b.x8 (thread = TMEM lane = row) instead of the served 16x256b copy.
+        self.gsh = gsh
+        if gsh and not (fold == "up" and epilogue_mode == "gate" and epilogue_group == 4 and tactic.mma_m == 128
+                        and tactic.mma_n == 8 and upf and not has_bias):
+            raise ValueError("HCX2 gsh needs fold up gate, group 4, mma 128 x 8, UPF, no bias")
         # HCX1 rig knockouts (timing only, results wrong; 0 = served code): 1 no tcgen05 MMA; 16 no grid wait before
         # the activation TMA / epilogue loads (warp 3 waits instead); down: 2 no DSMEM exchange, 4 no gate-partial warp,
         # 8 no rstd (ss) loads, 32 no TMEM load; up: 2 no gate math (sigmoid, staging, barrier 7, dot), 4 no TMEM
@@ -1359,8 +1379,12 @@ class SplitKDenseGemmKernel:
             for pf_it in cutlass.range_constexpr((pf_jpt * self.cta_n) // self.epilog_threads):
                 pf_elem = pf_it * self.epilog_threads + epi_tid
                 pf_m = n_idx * self.cta_n + pf_elem // pf_jpt
-                pf_mc = cutlass.select_(pf_m < pf_rows, pf_m, pf_rows - 1)
                 pf_j = bidx * pf_jpt + pf_elem % pf_jpt
+                if cutlass.const_expr(self.gsh != 0):
+                    # GSH output map: lane l of epilogue warp w -> j = 8 w + l // 4, token 4 pf_it + l % 4
+                    pf_m = n_idx * self.cta_n + Int32(4 * pf_it) + (epi_tid % 32) % 4
+                    pf_j = bidx * pf_jpt + (epi_tid // 32) * 8 + (epi_tid % 32) // 4
+                pf_mc = cutlass.select_(pf_m < pf_rows, pf_m, pf_rows - 1)
                 for pf_g in cutlass.range_constexpr(self.epilogue_group):
                     pf_x = mX[pf_mc, pf_g * pf_hs + pf_j].to(cutlass.Float32)
                     if cutlass.const_expr(self.fold == "up"):
@@ -1374,7 +1398,14 @@ class SplitKDenseGemmKernel:
             if epi_tid == 0:
                 self._st(6)
         _tcgen05_fence(before=False)
-        if cutlass.const_expr(not (self.ko & (32 if self.fold == "down" else 4))):
+        if cutlass.const_expr(self.gsh != 0):
+            # GSH: the served copy is 16x256b (2 rows x 2 columns per thread); the shuffle map needs thread = row
+            g_ta = cute.arch.retrieve_tmem_ptr(self.acc_dtype, 16, tmem_base_ptr).toint() + (
+                ((epi_tid // 32) * Int32(32)) << Int32(16))
+            g_v = _tc_ld8(g_ta)
+            for g_i in cutlass.range_constexpr(8):
+                rAcc[g_i] = g_v[g_i]
+        elif cutlass.const_expr(not (self.ko & (32 if self.fold == "down" else 4))):
             cute_ext.partition_and_copy(thr_t2r, acc_view, rAcc)
         else:
             for ko_i in cutlass.range_constexpr(cute.size(rAcc)):
@@ -1458,7 +1489,9 @@ class SplitKDenseGemmKernel:
                         if m_global < ko_rows:
                             xv = pf_vals[it * self.epilogue_group] if self.upf else Float32(1.0)
                             mOut[m_global, j_global] = (rAcc[it] * xv).to(c_dtype)
-                if cutlass.const_expr(self.epilogue_mode == "gate" and not (self.ko & 2)):
+                if cutlass.const_expr(self.epilogue_mode == "gate" and not (self.ko & 2) and self.gsh != 0):
+                    self.gsh_gate(rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype)
+                if cutlass.const_expr(self.epilogue_mode == "gate" and not (self.ko & 2) and self.gsh == 0):
                     group = self.epilogue_group
                     rSig = cute_ext.allocate(
                         self.acc_dtype,
@@ -1517,12 +1550,56 @@ class SplitKDenseGemmKernel:
                             self._st(14)
                         if epi_tid == 127:
                             self._st(13)
-                else:
+                if cutlass.const_expr(not (self.epilogue_mode == "gate" and not (self.ko & 2))):
                     rD.store(rAcc.load().to(c_dtype))
                     # Preserve TMEM coordinates; the copy predicates output tails.
                     cute_ext.partition_and_copy(thr_t2r, rD, gD_epi[None, None, 0, 0])
 
         # The reduction mbarrier covers remote stores; no cluster barrier needed.
+
+    @cute.experimental.jit
+    def gsh_gate(self, rAcc, pf_vals, mOut, n_idx, bidx, epi_tid, c_dtype: cutlass.Constexpr):
+        """HCX2 GSH gate epilogue (see __init__): rAcc[n] = accumulator (row epi_tid, token column n)."""
+        rows = cute.size(mOut, mode=[0])
+        lane = epi_tid % 32
+        q = lane % 4
+        base = lane - q
+        jg = bidx * (self.cta_m // 4) + (epi_tid // 32) * 8 + lane // 4
+        for it in cutlass.range_constexpr(2):
+            if n_idx * self.cta_n + Int32(4 * it) < rows:
+                rSig = cute_ext.allocate(self.acc_dtype, cute.AddressSpace.rmem, cute.make_layout(4), alignment=16)
+                if cutlass.const_expr(self.sgf):
+                    # SGF per 4 columns: in range the fast form equals the served one, so redoing only this half on
+                    # an out-of-range d gives the served bits
+                    nbad = Int32(0)
+                    for si in cutlass.range_constexpr(4):
+                        sd = cute_math.exp(rAcc[4 * it + si] * -1.0) + 1.0
+                        rSig[si] = _rcp_nr(sd)
+                        nbad = nbad + Int32(cutlass.select_(sd < SIG_FAST_LIM, Int32(0), Int32(1)))
+                    if nbad != Int32(0):
+                        for si in cutlass.range_constexpr(4):
+                            rSig[si] = _sigmoid_f32(rAcc[4 * it + si])
+                else:
+                    for si in cutlass.range_constexpr(4):
+                        rSig[si] = _sigmoid_f32(rAcc[4 * it + si])
+                sig = [rSig[si] for si in range(4)]
+                # round r: lane l reads lane base + (q + r) % 4 (its g), which sends its sig[(q_src - r) % 4] (= l's
+                # token column)
+                got = []
+                for r in cutlass.range_constexpr(4):
+                    si = (q + Int32(4 - r)) % 4
+                    val = cutlass.select_(si == 0, sig[0], cutlass.select_(si == 1, sig[1], cutlass.select_(
+                        si == 2, sig[2], sig[3])))
+                    got.append(cute.arch.shuffle_sync(val, base + (q + Int32(r)) % 4))
+                m_global = n_idx * self.cta_n + Int32(4 * it) + q
+                if m_global < rows:
+                    gated = cutlass.Float32(0.0)
+                    for g in cutlass.range_constexpr(4):
+                        rr = (Int32(g + 4) - q) % 4  # the round that carried g
+                        sg = cutlass.select_(rr == 0, got[0], cutlass.select_(rr == 1, got[1], cutlass.select_(
+                            rr == 2, got[2], got[3])))
+                        gated = gated + sg * pf_vals[it * 4 + g]
+                    mOut[m_global, jg] = (gated * self.epilogue_scale).to(c_dtype)
 
     @cute.experimental.jit
     def fold_reduce_store(
@@ -1967,7 +2044,11 @@ def _get_compiled_splitk_kernel(
     # HCX1 TS: up' weights to TMEM before the grid wait, A-from-TMEM MMAs (read per call; fold up M128 N8 only).
     ts = int(os.environ.get("SGLANG_HCX1_TS", "0")) if (fold == "up" and tactic.mma_m == 128 and tactic.mma_n == 8
                                                          and tactic.split_k == 1 and tactic.ab_stages >= 3) else 0
+    # HCX2 GSH: up' gate by warp shuffles (SGLANG_HCX2_GSH=1, read per call; fold up gate M128 N8 group 4 with UPF)
+    gsh = int(fold == "up" and epilogue_mode == "gate" and epilogue_group == 4 and tactic.mma_m == 128
+              and tactic.mma_n == 8 and bool(upf) and os.environ.get("SGLANG_HCX2_GSH", "0") == "1")
     key = (
+        gsh,
         ko,
         bld,
         padk,
@@ -2020,6 +2101,7 @@ def _get_compiled_splitk_kernel(
         bld=bld,
         padk=padk,
         ts=ts,
+        gsh=gsh,
     )
     if real_smem:
         need = _smem_bytes(tactic, tactic.ab_stages)

@@ -35,11 +35,15 @@ from .q38fce_tep import (BAC1, BAC2, BB2, J1E, J2E, NBAR, NBLK, TS_FC2W, prefetc
 from .q38fce_isl_tep import _trap
 from .q38fce_island import SPIN_NS
 from .q38fce_tcg_moe import _asm, _gtimer
+from ..trtllm_cute.moe_decode_front import (_SORT16, _key1, _max_u32, _min_u32, _redux_max_u32, _scan_add, _sel_eq,
+                                            _st_v4)
 
 # MOEC7 2a-LL: the front's LL words (sglang.kernels.ops.trtllm_cute.moe_decode_front LL_*), at the table buffer's
 # aux offset: [0] tiles | V, [1] launch tag | V, [2 + y] local expert | (k + 1) of token m << (7 + 4 m) | V (0: not
 # routed; M <= 6), [62 + q] quant CTA q done.
 LL_TILE, LL_QF, LL_WORDS = 2, 62, 64
+_QX_BAR = 5                   # MOEC11 tq: warp 0 (quant acquired, tag, x copy) -> warps 4-7 (160 threads)
+TK_REPS = 8                   # MOEC11 tr: staging replicas (rows 4 r + m of the front's [32, 512] buffer; 0 = router)
 C_LL = 112                    # ctrl word: CTAs done reading the LL words (the last one clears them)
 
 
@@ -103,6 +107,89 @@ def _ll_poll(addr, y0, y1, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _tk_poll16(addr, backoff=0, *, loc=None, ip=None):
+    """MOEC10 TKE: this lane's 16 staging words at addr (4 x v4, ld.volatile as the front's router CTA) until bit 16
+    of every word in the warp is set. One asm loop that exits on vote.all with bra.uni, so ptxas keeps the MMA warp's
+    later tcgen05 operands provably uniform (MOEC7). Bounded: trap after SPIN_NS."""
+    text = ("{ .reg .pred p, q; .reg .b32 a, t0, t1;\n"
+            "mov.u32 t0, %globaltimer_lo;\n"
+            "TKP_${:uid}:\n"
+            "ld.volatile.global.v4.b32 {$0, $1, $2, $3}, [$16];\n"
+            "ld.volatile.global.v4.b32 {$4, $5, $6, $7}, [$16+16];\n"
+            "ld.volatile.global.v4.b32 {$8, $9, $10, $11}, [$16+32];\n"
+            "ld.volatile.global.v4.b32 {$12, $13, $14, $15}, [$16+48];\n"
+            "and.b32 a, $0, $1;\n" + "".join(f"and.b32 a, a, ${i};\n" for i in range(2, 16)) +
+            "and.b32 a, a, 65536;\n"
+            "setp.ne.u32 p, a, 0;\n"
+            "vote.sync.all.pred p, p, 0xffffffff;\n"
+            "@p bra.uni TKD_${:uid};\n"
+            "mov.u32 t1, %globaltimer_lo;\n"
+            "sub.u32 t1, t1, t0;\n"
+            f"setp.gt.u32 q, t1, {SPIN_NS};\n"
+            "@q trap;\n" + (f"nanosleep.u32 {backoff};\n" if backoff else "") +
+            "bra.uni TKP_${:uid};\n"
+            "TKD_${:uid}:\n"
+            "}")
+    res = _asm(llvm.StructType.get_literal([T.i32()] * 16), [Int64(addr).ir_value(loc=loc, ip=ip)], text,
+               ",".join(["=r"] * 16) + ",l,~{memory}", loc, ip)
+    return [Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(16)]
+
+
+@dsl_user_op
+def _tk_poll_v(addr, need, *, loc=None, ip=None):
+    """MOEC10 TKE: this lane's word at addr (ld.relaxed.gpu) until every lane that needs one (need != 0) holds a
+    valid word (bit 31). One asm loop, exit on vote.all with bra.uni. Bounded: trap after SPIN_NS."""
+    return Int32(_asm(T.i32(), [Int64(addr).ir_value(loc=loc, ip=ip), Int32(need).ir_value(loc=loc, ip=ip)],
+                      "{ .reg .pred p, q; .reg .b32 t0, t1;\n"
+                      "mov.u32 t0, %globaltimer_lo;\n"
+                      "TKV_${:uid}:\n"
+                      "ld.relaxed.gpu.global.b32 $0, [$1];\n"
+                      "setp.lt.s32 p, $0, 0;\n"
+                      "setp.eq.u32 q, $2, 0;\n"
+                      "or.pred p, p, q;\n"
+                      "vote.sync.all.pred p, p, 0xffffffff;\n"
+                      "@p bra.uni TKW_${:uid};\n"
+                      "mov.u32 t1, %globaltimer_lo;\n"
+                      "sub.u32 t1, t1, t0;\n"
+                      f"setp.gt.u32 q, t1, {SPIN_NS};\n"
+                      "@q trap;\n"
+                      "bra.uni TKV_${:uid};\n"
+                      "TKW_${:uid}:\n"
+                      "}", "=r,l,r,~{memory}", loc, ip))
+
+
+@dsl_user_op
+def _tk_poll_ge(addr, target, backoff, *, loc=None, ip=None):
+    """MOEC10 tkc: the word at addr (ld.relaxed.gpu, every lane the same address) until >= target; vote.all + bra.uni
+    exit, nanosleep backoff between polls. Bounded: trap after SPIN_NS."""
+    _asm(None, [Int64(addr).ir_value(loc=loc, ip=ip)],
+         "{ .reg .pred p, q; .reg .b32 v, t0, t1;\n"
+         "mov.u32 t0, %globaltimer_lo;\n"
+         "TKG_${:uid}:\n"
+         "ld.relaxed.gpu.global.b32 v, [$0];\n"
+         f"setp.ge.s32 p, v, {target};\n"
+         "vote.sync.all.pred p, p, 0xffffffff;\n"
+         "@p bra.uni TKH_${:uid};\n"
+         "mov.u32 t1, %globaltimer_lo;\n"
+         "sub.u32 t1, t1, t0;\n"
+         f"setp.gt.u32 q, t1, {SPIN_NS};\n"
+         "@q trap;\n"
+         f"nanosleep.u32 {backoff};\n"
+         "bra.uni TKG_${:uid};\n"
+         "TKH_${:uid}:\n"
+         "}", "l,~{memory}", loc, ip)
+
+
+@dsl_user_op
+def _tk_pick(tkm, lid, lane, v, *, loc=None, ip=None):
+    """MOEC10 TKE: predicated red.shared.or of v into tkm[lid] when lid is local (unsigned < 128) and lane < 10 (one
+    top-k slot per lane); no branch in the warp (the MMA warp runs this)."""
+    _asm(None, [Int32(x).ir_value(loc=loc, ip=ip) for x in (tkm, lid, lane, v)],
+         "{ .reg .pred q, r; .reg .b32 a;\n setp.lt.u32 q, $1, 128;\n setp.lt.u32 r, $2, 10;\n and.pred q, q, r;\n"
+         " shl.b32 a, $1, 2;\n add.u32 a, a, $0;\n @q red.shared.or.b32 [a], $3; }", "r,r,r,r,~{memory}", loc, ip)
+
+
+@dsl_user_op
 def _gdc_wait_asm(*, loc=None, ip=None):
     _asm(None, [], "griddepcontrol.wait;", "~{memory}", loc, ip)
 
@@ -110,12 +197,13 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
                               # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem);
-                              # pub: MOEC8 F form (see the module docstring)
+                              # pub: MOEC8 F form (see the module docstring); tk: MOEC10 TKE (top-k in the engine,
+                              # see _front_tables_tk; needs ll, M == 4)
 RING_MAXR = 8                 # hcpf_finred ring: rows per source
 KQ = H * 2 // 16 // EPI_WARPS  # 16 B chunks of a pair row per warp in pq (80)
 QPL = (KQ + 31) // 32         # chunk slots per lane in pq (3)
@@ -151,6 +239,23 @@ class FceFront(fe.FceTep):
             self.L.smem = d3._round_up(self.L.pubt + 5 * 8, 16)
             assert self.L.smem <= 232448, self.L.smem
         self.kw_off = self.L.kw if self.pub else self.L.vinfo  # _front_tables_ll's kws tensor (unused without pub)
+        self.tk = "tk" in self.opts
+        if self.tk:  # smem: the raw local-expert masks the four token warps OR their picks into
+            assert self.ll and not self.llw and M == 4
+            self.L.tkm = d3._round_up(self.L.smem, 16)
+            self.L.tkt = self.L.tkm + NLOC * 4   # stamped builds: 8 globaltimer words of the tk phase
+            self.L.smem = d3._round_up(self.L.tkt + 8 * 4, 16)
+            assert self.L.smem <= 232448, self.L.smem
+        # rig variants (bitwise; the tagged-word poll still validates): tkb = 200 ns backoff between staging polls;
+        # tkc = warp 4 first waits for the front GEMM CTAs' done counter (LL word 2; front opt tkc), then one read
+        self.tkb = 200 if "tkb" in self.opts else 0
+        self.tkc = "tkc" in self.opts
+        # MOEC11 (bitwise): tq = warp 0 acquires the quant flag, reads the tag and starts the pair x copy, so the four
+        # token warps only poll their rows (warp 5 no longer serializes quant -> row); tr = engine CTA b reads staging
+        # replica 1 + b % 7 (front tkr 8; the router keeps replica 0), the last reader clears all 8
+        self.tq = "tq" in self.opts
+        self.tr = "tr" in self.opts
+        assert not (self.tq or self.tr) or (self.tk and not self.tkc)
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -237,6 +342,10 @@ class FceFront(fe.FceTep):
             pts = _smem(base + L.pubt, 5, Int64, 8)  # a tensor (not a call) as the store target in the runtime if
             if tidx < 5:  # host-written at setup: safe before any wait
                 pts[tidx] = cute.arch.load(gptr(g2 + Int64(tidx) * 8, Int64, 8), Int64)
+        if cutlass.const_expr(self.tk):
+            tkz = _smem(base + L.tkm, NLOC)
+            if tidx >= 128:
+                tkz[tidx - 128] = Int32(0)
         _fence_before()
         cute.arch.barrier()
         _fence_after()
@@ -256,13 +365,18 @@ class FceFront(fe.FceTep):
                             d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
         cute.arch.barrier()
         if warp < EPI_WARPS:
+            if cutlass.const_expr(self.tq):
+                if warp == 0:
+                    self._tq_quant(p2t, ctrl, x, xrow, base, xbar, xbar_a)
             if cutlass.const_expr(not self.pl and not self.np):
                 self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
             bar_sync(_TAB_BAR, THREADS)
             tag = misc[d3._M_TAG]
             self._e_epi_f(a1, a2, norm, lines, g2, base, misc[d3._M_NV], tag, dv, wv, item, xbar, act, sh, ctrl, tsb)
         else:
-            if cutlass.const_expr(self.ll):
+            if cutlass.const_expr(self.tk):
+                self._front_tables_tk(p2t, cte, ctl, ctrl, x, xrow, base, xbar, xbar_a, tsb)
+            elif cutlass.const_expr(self.ll):
                 self._front_tables_ll(p2t, ctrl, x, xrow, base, xbar, xbar_a)
             else:
                 self._front_tables(p2t, cte, ctl, nct, base)
@@ -272,6 +386,9 @@ class FceFront(fe.FceTep):
             bar_arrive(_TAB_BAR, THREADS)
             nv = misc[d3._M_NV]
             tag = misc[d3._M_TAG]
+            if cutlass.const_expr(self.tk):
+                if warp == STG_WARP + 1:
+                    self._tk_tail(p2t, cte, ctrl, base)
             if warp == MMA_WARP:
                 self._e_mma(base, nv, tsb)
             if warp == STG_WARP:
@@ -288,6 +405,18 @@ class FceFront(fe.FceTep):
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._ts(tsb, 13)
+            if cutlass.const_expr(self.tk):
+                tt = _smem(base + L.tkt, 8)
+                if tidx == 32:   # tk stamps: quant acquired, poll exit min / max over the 4 token warps, picks, header
+                    p0 = cutlass.min(cutlass.min(tt[1], tt[2]), cutlass.min(tt[3], tt[4]))
+                    p1 = cutlass.max(cutlass.max(tt[1], tt[2]), cutlass.max(tt[3], tt[4]))
+                    self._tsv(tsb, TS_SLOTS + 2, tt[0])
+                    self._tsv(tsb, TS_SLOTS + 3, p0)
+                    self._tsv(tsb, TS_SLOTS + 5, p1)
+                    self._tsv(tsb, TS_SLOTS + 7, tt[5])
+                    self._tsv(tsb, TS_SLOTS + 8, tt[6])
+                    self._tsv(tsb, TS_SLOTS + 4, tt[7])   # MOEC11: quant poll exit, before the fence
+                    self._tsv(tsb, TS_SLOTS + 11, tt[2])  # MOEC11: warp 5's (token 1) row seen
         if warp == MMA_WARP:
             _fence_after()
             cute.arch.dealloc_tmem(cute.arch.retrieve_tmem_ptr(Float32, 16, misc.iterator + d3._M_TMEM), TMEM_COLS)
@@ -379,6 +508,167 @@ class FceFront(fe.FceTep):
                 isl.st_global_v2(aux + Int64(lane) * 8, Int32(0), Int32(0))
                 if lane == 0:
                     cute.arch.store(gptr(ctrl + C_LL * 4), Int32(0), sem="relaxed", scope="gpu")
+
+    @cute.jit
+    def _front_tables_tk(self, p2t, stage, lstart, ctrl, x, xrow, base, xbar, xbar_a, tsb):
+        """MOEC10 TKE, warps 4-7 (token m = warp - 4, M == 4): poll the front's tagged logits (its staging rows, as
+        the router CTA does) and run the router's top-k (same keys, bitonic sort, redux rounds, so the same picks and
+        k order), OR-ing each local pick (bit m, (k + 1) nibble at 8 + 4 m) into smem; warp 5 then builds vinfo / mask
+        / kws / NV the router's tables warp would (tiles in local-expert order). This drops the router -> LL -> engine
+        hop off the chain. Warp 5 first acquires the quant flag(s) (x and the previous launch's ctrl tag are visible
+        after it). Warp 6, after the tables, waits for the router's LL header (the router has read every staging row
+        and stored ids / wts), counts this CTA and the last one clears the staging rows and the LL words, then
+        triggers the dependents (finalize reads ids / wts before its wait)."""
+        L = self.L
+        bidx, _, _ = cute.arch.block_idx()
+        warp = self._warp(cute.arch.thread_idx()[0])
+        lane = cute.arch.lane_idx()
+        aux = p2t + Int64(self.aux_off)
+        misc = self._misc(base)
+        tkm = base + L.tkm
+        tkt = _smem(base + L.tkt, 8)   # stamped builds only (a tensor, not a call, as the store target)
+        tg = Int32(0)
+        if cutlass.const_expr(not self.tq):
+            if warp == STG_WARP:
+                ql = cutlass.min(lane, Int32(self.nq - 1))
+                _tk_poll_v(aux + Int64(LL_QF + ql) * 4, ((lane - Int32(self.nq)) >> 31) & Int32(1))
+                if cutlass.const_expr(self.ts):
+                    if lane == 0:
+                        tkt[7] = _gtimer()
+                _fence_acq_rel()
+                if cutlass.const_expr(self.ts):
+                    if lane == 0:
+                        tkt[0] = _gtimer()
+                tg = _ldg(ctrl + d3.C_TAG * 4, sem="relaxed", scope="gpu")   # consumed after the top-k
+                if lane == 0:
+                    if cutlass.const_expr(not self.np):
+                        if bidx >= self.p0 and bidx < self.p0 + self.npc:
+                            _fence_proxy_async_global()
+                            cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
+                            for m in cutlass.range_constexpr(self.M):
+                                d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
+        tok = warp - 4
+        if cutlass.const_expr(self.tkc):
+            if warp == MMA_WARP:
+                _tk_poll_ge(aux + Int64(LL_TILE) * 4, 64, 64)
+            cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+        row = tok
+        if cutlass.const_expr(self.tr):
+            row = (Int32(1) + bidx % Int32(TK_REPS - 1)) * Int32(4) + tok
+        wd = _tk_poll16(stage + Int64(row * 512 + lane * 16) * 4, self.tkb)
+        if cutlass.const_expr(self.ts):
+            if lane == 0:
+                tkt[1 + tok] = _gtimer()
+        keys = cute.make_rmem_tensor((16,), Int32)
+        for j in cutlass.range_constexpr(16):
+            keys[j] = _key1(wd[j], lane * 16 + j)
+        for pi in cutlass.range_constexpr(len(_SORT16)):
+            i, jj, imax = _SORT16[pi]
+            hi = _max_u32(keys[i], keys[jj])
+            lo = _min_u32(keys[i], keys[jj])
+            if cutlass.const_expr(imax):
+                keys[i] = hi
+                keys[jj] = lo
+            else:
+                keys[i] = lo
+                keys[jj] = hi
+        my_sel = Int32(0)
+        for k in cutlass.range_constexpr(10):
+            head = keys[0]
+            g = _redux_max_u32(head)
+            my_sel = _sel_eq(lane, Int32(k), Int32(65535) - (g & Int32(65535)), my_sel)
+            if cutlass.const_expr(k < 9):
+                for j in cutlass.range_constexpr(9):
+                    keys[j] = _sel_eq(head, g, keys[j + 1], keys[j])
+        _tk_pick(tkm, my_sel - lstart.to(Int32), lane, (Int32(1) << tok) | ((lane + 1) << (8 + 4 * tok)))
+        cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+        if cutlass.const_expr(self.ts):
+            if cute.arch.thread_idx()[0] == 128:
+                tkt[5] = _gtimer()
+        if warp == STG_WARP:
+            tk = _smem(tkm, NLOC)
+            mask = _smem(base + L.mask, E)
+            vinfo = _smem(base + L.vinfo, NLOC)
+            kws = _smem(base + self.kw_off, NLOC)
+            e0 = lane * 4
+            mw = [tk[e0 + j] for j in range(4)]
+            pc = [cutlass.min(mw[j], Int32(1)) for j in range(4)]   # picks are non-zero, never negative
+            tot = pc[0] + pc[1] + pc[2] + pc[3]
+            incl = tot
+            for d in cutlass.range_constexpr(5):
+                incl = _scan_add(incl, 1 << d)
+            y = incl - tot
+            for j in cutlass.range_constexpr(4):
+                if mw[j] != Int32(0):
+                    vinfo[y] = e0 + j
+                    mask[e0 + j] = mw[j] & Int32(0xFF)
+                    if cutlass.const_expr(self.pub):
+                        kws[y] = (e0 + j) | (((mw[j] >> 8) & Int32(0xFFFFFF)) << 7) | Int32(-(1 << 31))
+                y = y + pc[j]
+            if lane == 31:
+                misc[d3._M_NV] = incl
+            if cutlass.const_expr(not self.tq):
+                if lane == 0:
+                    misc[d3._M_TAG] = tg + 1
+        if cutlass.const_expr(self.tq):
+            bar_sync(_QX_BAR, 160)   # warp 0's quant acquire / tag (and warp 5's tables) before any warp 4-7 reads them
+        else:
+            cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+
+    @cute.jit
+    def _tq_quant(self, p2t, ctrl, x, xrow, base, xbar, xbar_a):
+        """MOEC11 tq, warp 0: acquire the quant flag(s) (x and the previous launch's ctrl tag are visible after it), read
+        the tag into misc, start the pair CTAs' x copy, then release warps 4-7 (_QX_BAR)."""
+        L = self.L
+        bidx, _, _ = cute.arch.block_idx()
+        lane = cute.arch.lane_idx()
+        aux = p2t + Int64(self.aux_off)
+        misc = self._misc(base)
+        tkt = _smem(base + L.tkt, 8)
+        ql = cutlass.min(lane, Int32(self.nq - 1))
+        _tk_poll_v(aux + Int64(LL_QF + ql) * 4, ((lane - Int32(self.nq)) >> 31) & Int32(1))
+        if cutlass.const_expr(self.ts):
+            if lane == 0:
+                tkt[7] = _gtimer()
+        _fence_acq_rel()
+        if cutlass.const_expr(self.ts):
+            if lane == 0:
+                tkt[0] = _gtimer()
+        tg = _ldg(ctrl + d3.C_TAG * 4, sem="relaxed", scope="gpu")
+        if lane == 0:
+            misc[d3._M_TAG] = tg + 1
+            if cutlass.const_expr(not self.np):
+                if bidx >= self.p0 and bidx < self.p0 + self.npc:
+                    _fence_proxy_async_global()
+                    cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
+                    for m in cutlass.range_constexpr(self.M):
+                        d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
+        bar_arrive(_QX_BAR, 160)
+
+    @cute.jit
+    def _tk_tail(self, p2t, stage, ctrl, base):
+        """MOEC10 TKE, warp 6 after the tables: the router's LL header, then count / last-CTA clear, then trigger."""
+        lane = cute.arch.lane_idx()
+        aux = p2t + Int64(self.aux_off)
+        tkt = _smem(base + self.L.tkt, 8)
+        _tk_poll_v(aux, Int32(1))
+        _fence_acq_rel()
+        if cutlass.const_expr(self.ts):
+            if lane == 0:
+                tkt[6] = _gtimer()
+        old = Int32(0)
+        if lane == 0:
+            old = cute.arch.atomic_add(gptr(ctrl + C_LL * 4), Int32(1), sem="acq_rel", scope="gpu")
+        old = _shfl0(old)
+        if old == Int32(self.G - 1):
+            isl.st_global_v2(aux + Int64(lane) * 8, Int32(0), Int32(0))
+            z = Int32(0)
+            nrow = (TK_REPS if self.tr else 1) * self.M
+            for i in cutlass.range_constexpr(nrow * 512 // 128):
+                _st_v4(stage + Int64(i * 128 + lane * 4) * 4, z, z, z, z)
+            if lane == 0:
+                cute.arch.store(gptr(ctrl + C_LL * 4), Int32(0), sem="relaxed", scope="gpu")
+        cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def _warp(self, tidx):
@@ -605,7 +895,9 @@ class FceFrontRunner:
     def __init__(self, dev, M, maxt, ts=False, nts=1, opts=OPTS):
         assert all(o in OPTS + XOPTS for o in opts), opts
         props = torch.cuda.get_device_properties(dev)
-        self.k = FceFront(props.multi_processor_count, M, maxt, ts=ts, opts=opts)
+        # MOEC11 g1: grid = SMs - 1, so no engine CTA waits for the router CTA's SM (it entered ~0.5 us after the
+        # router's exit, and under tk its FC job / shared-down slice became the layer's critical chain)
+        self.k = FceFront(props.multi_processor_count - (1 if "g1" in opts else 0), M, maxt, ts=ts, opts=opts)
         self.M = M
         self.ctrl = torch.zeros(d3.C_WORDS, dtype=torch.int32, device=dev)
         self.lines = torch.zeros(PMAX_T * NBLK * M * 4, dtype=torch.int64, device=dev)
@@ -639,19 +931,26 @@ class FceFrontRunner:
                                d3.tensor_map(w2.view(torch.uint8).reshape(-1, d3.I // 2), 128, 5))
         return self.tmaps[key]
 
-    def __call__(self, w1, s1, w2, s2, a1, a2, norm, x, wgu, wd, p2t, cte, ctl, nct, xq, xsf, ts_slot=0, pub=None):
+    def __call__(self, w1, s1, w2, s2, a1, a2, norm, x, wgu, wd, p2t, cte, ctl, nct, xq, xsf, ts_slot=0, pub=None,
+                 stage=None, local_start=0):
         """w1 / s1 / w2 / s2: the rank's 128 local experts (trtllm-gen layout); a1 / a2: per local expert alphas (fp32);
         norm: the FC2 input scale (fp32 [1]); x [M, 2560] bf16 rows (row stride x.stride(0)); wgu [320, 2560],
         wd [2560, 160] bf16 (TP4 shard); p2t / cte / ctl / nct: the front's tables; xq / xsf: the front's NVFP4 x;
-        pub (opt pub only): the pub table, int64 [5] (ring slot bases of ranks 0..3, this rank's shared offset)."""
+        pub (opt pub only): the pub table, int64 [5] (ring slot bases of ranks 0..3, this rank's shared offset);
+        stage / local_start (opt tk only): the front's logit staging rows (int32, rows of 512) and the rank's first
+        expert (they take the cte / ctl argument slots, which tk does not read)."""
         assert x.shape == (self.M, H) and x.stride(1) == 1 and x.stride(0) % 8 == 0
         assert (pub is not None) == self.k.pub and (pub is None or (pub.dtype == torch.int64 and pub.numel() == 5))
         assert wgu.shape == (2 * IS, H) and wd.shape == (H, IS) and w1.shape[0] == NLOC
+        assert (stage is not None) == self.k.tk
         t13, t2 = self._tmaps(w1, w2)
         P = lambda t: Int64(t.data_ptr())  # noqa: E731
-        args = [P(t13), P(s1), P(t2), P(s2), P(a1), P(a2), P(norm), P(x), P(wgu), P(wd), P(p2t), P(cte), P(ctl),
-                P(nct), P(xq), P(xsf), P(self.act), P(self.sh), P(self.lines), P(self.g2 if pub is None else pub),
-                P(self.ctrl),
+        if stage is not None:
+            assert stage.dtype == torch.int32 and stage.is_contiguous() and stage.numel() >= self.M * 512
+            cte, ctl = stage, None
+        args = [P(t13), P(s1), P(t2), P(s2), P(a1), P(a2), P(norm), P(x), P(wgu), P(wd), P(p2t), P(cte),
+                P(ctl) if ctl is not None else Int64(local_start), P(nct), P(xq), P(xsf), P(self.act), P(self.sh),
+                P(self.lines), P(self.g2 if pub is None else pub), P(self.ctrl),
                 Int64(self.tsb[ts_slot % self.nts].data_ptr()), Int32(x.stride(0))]
         stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
         if self.compiled is None:

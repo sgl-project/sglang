@@ -253,6 +253,7 @@ class FceTep(itp.IslTep):
         self.ps = "ps" in self.opts
         self.tmpf = "tmpf" in self.opts
         self.w2l = 3 if "w2late" in self.opts else (1 if "w2mid" in self.opts else -1)
+        self.tk = False   # MOEC10 TKE (q38fce_front opt tk): the PDL trigger moves to warp 6
         self.spread = "spread" in self.opts
         self.xu = "xu" in self.opts
         self.L = _FceLayout(M, nb)
@@ -526,7 +527,8 @@ class FceTep(itp.IslTep):
         if cutlass.const_expr(self.ts):
             if cute.arch.lane_idx() == 0:
                 self._ts(tsb, 11)
-        cute.arch.griddepcontrol_launch_dependents()
+        if cutlass.const_expr(not self.tk):
+            cute.arch.griddepcontrol_launch_dependents()
         self._exit(ctrl, tag)
         if cutlass.const_expr(self.w2l >= 0):
             if f2 < j2n:

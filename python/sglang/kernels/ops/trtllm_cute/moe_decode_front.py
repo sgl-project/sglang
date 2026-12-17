@@ -659,6 +659,18 @@ def _red_max_u32(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
     )
 
 
+@dsl_user_op
+def _red_add_rel(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(value, loc, ip)],
+        "red.release.gpu.global.add.u32 [$0], $1;",
+        "l,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
 def _bitonic_pairs(n: int):
     """Compare-exchange stages of a descending bitonic sort of n (power of two) values: (i, j, i_gets_max)."""
     pairs = []
@@ -712,6 +724,9 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         early: int = 0,
         ts: bool = False,
         ll: bool = False,
+        tk: bool = False,
+        tkc: bool = False,
+        tkr: int = 1,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -756,6 +771,21 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.ll = ll
         if ll and not (num_rows <= 6 and num_rows <= tile and num_local <= 128):
             raise ValueError("ll: one tile per expert, M <= 6, <= 128 local experts")
+        # MOEC10 TKE: the FC engine reads the staging rows and routes itself; its last reader clears them (the router
+        # leaves them), and of the LL words only the header is written (the engine's PDL trigger waits for it).
+        self.tk = tk
+        if tk and not ll:
+            raise ValueError("tk needs ll")
+        # MOEC10 rig variant tkc: each GEMM CTA counts itself done in LL word 2 (unused under tk; the engine's last
+        # reader clears it with the other LL words); the tkc engine waits for it before reading the staging rows
+        self.tkc = tkc
+        if tkc and not tk:
+            raise ValueError("tkc needs tk")
+        # MOEC11 tkr: the GEMM CTAs also write replicas 1 .. tkr - 1 of their staging words (rows r * M + m of the
+        # [32, E] buffer; the router keeps replica 0) so the FC engine's readers spread over tkr - 1 copies
+        self.tkr = tkr
+        if tkr > 1 and not (tk and not tkc and tkr * num_rows <= 32):
+            raise ValueError("tkr needs tk (not tkc) and tkr * rows <= 32")
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -951,21 +981,44 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             red[warp, 16 * t + r + 8, col] = acc[t, 2]
             red[warp, 16 * t + r + 8, col + 1] = acc[t, 3]
         cute.arch.sync_threads()
-        for idx in cutlass.range(tidx, num_rows * N_TILE, 32 * k_warps):
-            out_row = idx // N_TILE
-            out_col = idx % N_TILE
-            value = Float32(0.0)
-            for w in cutlass.range_constexpr(k_warps):
-                value = value + red[w, out_row, out_col]
-            value = value * alpha
-            gC[out_row, n0 + out_col] = value.to(gC.element_type)
-            _st_b32(
-                sync_ptr
-                + (Int64(out_row) * Int64(self.num_experts) + Int64(n0 + out_col)) * Int64(4),
-                _tagged_bf16(value),
-            )
+        if const_expr(self.tkr == 1):
+            for idx in cutlass.range(tidx, num_rows * N_TILE, 32 * k_warps):
+                out_row = idx // N_TILE
+                out_col = idx % N_TILE
+                value = Float32(0.0)
+                for w in cutlass.range_constexpr(k_warps):
+                    value = value + red[w, out_row, out_col]
+                value = value * alpha
+                gC[out_row, n0 + out_col] = value.to(gC.element_type)
+                _st_b32(
+                    sync_ptr
+                    + (Int64(out_row) * Int64(self.num_experts) + Int64(n0 + out_col)) * Int64(4),
+                    _tagged_bf16(value),
+                )
+        else:
+            # MOEC11 tkr: one (replica, word) per thread, same summation order as above (bitwise equal words)
+            for idx in cutlass.range(tidx, self.tkr * num_rows * N_TILE, 32 * k_warps):
+                rep = idx // (num_rows * N_TILE)
+                jj = idx % (num_rows * N_TILE)
+                out_row = jj // N_TILE
+                out_col = jj % N_TILE
+                value = Float32(0.0)
+                for w in cutlass.range_constexpr(k_warps):
+                    value = value + red[w, out_row, out_col]
+                value = value * alpha
+                if rep == 0:
+                    gC[out_row, n0 + out_col] = value.to(gC.element_type)
+                _st_b32(
+                    sync_ptr
+                    + (Int64(rep * num_rows + out_row) * Int64(self.num_experts) + Int64(n0 + out_col))
+                    * Int64(4),
+                    _tagged_bf16(value),
+                )
         # This barrier follows the CTA's last global access.
         cute.arch.sync_threads()
+        if const_expr(self.tkc):
+            if tidx == 0:
+                _red_add_rel(tab_ptr + Int64(self.off_aux + LL_TILE) * Int64(4), Int32(1))
         if const_expr(self.ts):
             if tidx == 0:
                 self._stp(tab_ptr, 11, 1)
@@ -1120,13 +1173,14 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
                 if lane == 0:
                     self._stp(tab_ptr, 2, 1)
                     self._stp(tab_ptr, 3, 2)
-            zero = Int32(0)
-            for v in cutlass.range_constexpr(4):
-                _st_v4(src0 + Int64(16 * v), zero, zero, zero, zero)
-            if const_expr(tpw == 2):
-                if tok1 != warp:
-                    for v in cutlass.range_constexpr(4):
-                        _st_v4(src1 + Int64(16 * v), zero, zero, zero, zero)
+            if const_expr(not self.tk):
+                zero = Int32(0)
+                for v in cutlass.range_constexpr(4):
+                    _st_v4(src0 + Int64(16 * v), zero, zero, zero, zero)
+                if const_expr(tpw == 2):
+                    if tok1 != warp:
+                        for v in cutlass.range_constexpr(4):
+                            _st_v4(src1 + Int64(16 * v), zero, zero, zero, zero)
             e0 = lane * 16
             keys = cute.make_rmem_tensor(cute.make_layout((16 * tpw,)), Int32)
             for r in cutlass.range_constexpr(tpw):
@@ -1263,15 +1317,21 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         if const_expr(self.ll):
             # LL words first (the engine waits on them; the served tables below follow)
             aux = tab_ptr + Int64(self.off_aux) * Int64(4)
-            lo = offs
-            for j in cutlass.range_constexpr(epl):
-                if nct[j] != Int32(0):
-                    _st_rlx(aux + Int64(LL_TILE + lo) * Int64(4),
-                            (e0 + Int32(j)) | (((msk[j] >> Int32(8)) & Int32(0xFFFFFF)) << Int32(7)) | Int32(LL_V))
-                lo = lo + nct[j]
+            if const_expr(not self.tk):
+                lo = offs
+                for j in cutlass.range_constexpr(epl):
+                    if nct[j] != Int32(0):
+                        _st_rlx(aux + Int64(LL_TILE + lo) * Int64(4),
+                                (e0 + Int32(j)) | (((msk[j] >> Int32(8)) & Int32(0xFFFFFF)) << Int32(7)) | Int32(LL_V))
+                    lo = lo + nct[j]
             if lane == 31:
+                if const_expr(self.tk):
+                    # tk: the header releases this CTA's staging reads (the engine's last reader clears the rows)
+                    # and its ids / wts stores (the finalize reads them before its wait)
+                    _fence_acq_rel_gpu()
                 _st_rlx(aux + Int64(LL_HDR) * Int64(4), incl | Int32(LL_V))
-                _st_rlx(aux + Int64(LL_TAG) * Int64(4), (tag & Int32(0x7FFFFFFF)) | Int32(LL_V))
+                if const_expr(not self.tk):
+                    _st_rlx(aux + Int64(LL_TAG) * Int64(4), (tag & Int32(0x7FFFFFFF)) | Int32(LL_V))
         for j in cutlass.range_constexpr(epl):
             e = e0 + j
             _st_shared(offs_addr + e * 4, offs)

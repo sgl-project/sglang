@@ -28,6 +28,15 @@ ENGINE_OPTS = ("tmpf", "w2mid", "xu", "pq")
 # and the engine polls them instead of its entry PDL wait (q38fce_front opt ll). Front and engine flags always pair:
 # prepare() decides before the front launch.
 _LL = os.environ.get("SGLANG_Q38_FCE_LL", "0") == "1"
+# MOEC10 TKE (SGLANG_Q38_FCE_TK=1, q38_ab key, read per call; needs LL, rows <= 4): every engine CTA reads the router
+# logits from the front's staging buffer and runs the front's top-10 itself (q38fce_front opt tk), so FC1 no longer
+# waits for the router CTA's tables and a second hop.
+_TK = os.environ.get("SGLANG_Q38_FCE_TK", "0") == "1"
+TK_ROWS = (4,)
+# MOEC11 TKE v2 (bitwise): tq = quant acquire in warp 0, tr = the engine polls one of 8 staging replicas (the front
+# writes them: decode_front passes tkr = TK_REPS)
+TK_OPTS = ("tk", "tq", "tr")   # g1 (grid SMs - 1) killed in rig r4b: +0.063 us/layer vs tq.tr
+TK_REPS = 8
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -76,23 +85,23 @@ def disarm():
     return out
 
 
-def _opts(ll, pub=False):
-    return ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ())
+def _opts(ll, pub=False, tk=False):
+    return ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
 
 
-def _runner(dev, rows, maxt, ll, pub=False):
-    key = (dev.index, rows, maxt, ll, pub)
+def _runner(dev, rows, maxt, ll, pub=False, tk=False):
+    key = (dev.index, rows, maxt, ll, pub) + (("tk",) if tk else ())
     if key not in _R:
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
-        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub))
+        _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk))
     return _R[key]
 
 
 def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
-    """Called by decode_front.run before the front launch (consumes the arm): (runner, arm, ll, pub) when the engine
-    runs for this call, else None (served FC1 / FC2). pub (MOEC8, q38_fin_f): the engine publishes into the finalize
-    rings and the folded finalize runs reduce-only."""
+    """Called by decode_front.run before the front launch (consumes the arm): (runner, arm, ll, pub, tk) when the
+    engine runs for this call, else None (served FC1 / FC2). pub (MOEC8, q38_fin_f): the engine publishes into the
+    finalize rings and the folded finalize runs reduce-only. tk (MOEC10): the engine routes from the staging rows."""
     global _arm
     a, _arm = _arm, None
     if a is None or rows not in ROWS or tile != 8 or quant_info.local_num_experts != 128:
@@ -105,8 +114,12 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
         return None
     ll = _LL
     capturing = torch.cuda.is_current_stream_capturing()
-    r = _R.get((x.device.index, rows, maxt, ll, False))
+    # MOEC13: the gate runner is the non-pub runner of the family this call launches (under tk the warmup never builds
+    # the plain one, so gating on it sent every tk capture to the served FC1 / FC2)
+    tkf = _TK and ll and rows in TK_ROWS
+    r = _R.get((x.device.index, rows, maxt, ll, False) + (("tk",) if tkf else ()))
     if (r is None or not r.ready(quant_info.w13_weight)) and capturing:
+        _miss(rows, ll, tkf)
         return None  # buffers, compile and tensor maps outside any capture (the capture's warmup runs eagerly first)
     pub = ll and q38_fin_f.prepare(rows, quant_info)
     if ll and q38_fin_f._F and not capturing:  # the publishing engine compiles in the warmup too
@@ -114,7 +127,26 @@ def prepare(*, rows, tile, maxt, quant_info, moe_kwargs, hidden_states):
     if pub:
         rp = _R.get((x.device.index, rows, maxt, ll, True))
         pub = rp is not None and rp.ready(quant_info.w13_weight)
-    return _runner(x.device, rows, maxt, ll, pub), a, ll, pub
+    tk = ll and rows in TK_ROWS
+    if tk and _TK and not capturing:  # both tk engines (pub or not) compile in the warmup
+        for p_ in {False, bool(pub or (ll and q38_fin_f._F))}:
+            _runner(x.device, rows, maxt, ll, p_, True).precompile(quant_info.w13_weight, quant_info.w2_weight,
+                                                                   x.stride(0))
+    if tk:
+        rt = _R.get((x.device.index, rows, maxt, ll, pub, "tk"))
+        tk = _TK and rt is not None and rt.ready(quant_info.w13_weight)
+    rs = _R.get((x.device.index, rows, maxt, ll, pub) + (("tk",) if tk else ()))
+    if (rs is None or not rs.ready(quant_info.w13_weight)) and capturing:
+        _miss(rows, ll, tk)
+        return None  # the selected runner too: never built or compiled inside a capture
+    return _runner(x.device, rows, maxt, ll, pub, tk), a, ll, pub, tk
+
+
+def _miss(rows, ll, tk):
+    if ("miss", rows, ll, tk) not in _seen:
+        _seen.add(("miss", rows, ll, tk))
+        logger.warning("Q38_FCE_CAPTURE_MISS rows=%d ll=%d tk=%d: runner not ready, this capture keeps the served FC1 / FC2",
+                       rows, ll, tk)
 
 
 def front_early(plan):
@@ -122,28 +154,37 @@ def front_early(plan):
     return FRONT_EARLY if plan is not None else None
 
 
+def front_tk(plan) -> bool:
+    """The front's tk flag (MOEC10): leave the staging rows to the engine, LL header only."""
+    return bool(plan is not None and plan[4])
+
+
 def front_ctrl(plan) -> int:
     """The front's ctrl_ptr: the engine's ctrl words under 2a-LL (its next launch tag), else 0."""
     return plan[0].ctrl.data_ptr() if plan is not None and plan[2] else 0
 
 
-def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, hidden_states, tids=None):
+def run(plan, *, rows, tile, maxt, p2t, cte, ctl, nct, quant_info, moe_kwargs, hidden_states, tids=None, stage=None,
+        local_start=0):
     """Called by decode_front.run right after the front launch: the engine's g2 (FC2 rows at the front's e2p; under
     pub nothing is written there: the finalize takes q38_fin_f's rings)."""
     global _out
-    r, (wgu, wd, norm), ll, pub = plan
+    r, (wgu, wd, norm), ll, pub, tk = plan
     xq, xsf = moe_kwargs["hidden_states"], moe_kwargs["hidden_states_scale"]
     kw = {"pub": q38_fin_f.table(quant_info.w13_weight, tids)} if pub else {}
+    if tk:
+        kw.update(stage=stage, local_start=local_start)
     g2, sh = r(quant_info.w13_weight, quant_info.w13_weight_scale, quant_info.w2_weight, quant_info.w2_weight_scale,
                quant_info.g1_alphas, quant_info.g2_alphas, norm, hidden_states, wgu, wd, p2t, cte, ctl, nct, xq, xsf,
                **kw)
     _out = sh
     if pub:
         q38_fin_f.say(rows)
-    if (rows, ll) not in _seen and torch.cuda.is_current_stream_capturing():
-        _seen.add((rows, ll))
+    if (rows, ll, tk) not in _seen and torch.cuda.is_current_stream_capturing():
+        _seen.add((rows, ll, tk))
         rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        logger.info("Q38_FCE_ENGAGED rank=%d rows=%d tile=%d maxt=%d ll=%d %s", rank, rows, tile, maxt, ll, r.info())
+        logger.info("Q38_FCE_ENGAGED rank=%d rows=%d tile=%d maxt=%d ll=%d tk=%d %s", rank, rows, tile, maxt, ll, tk,
+                    r.info())
     return g2
 
 
@@ -155,6 +196,7 @@ def q38_preflight():
 
     from sglang.kernels.ops.moe.q38fce_front import FceFront
 
-    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count, 4, 40, opts=_opts(_LL))
+    o = _opts(_LL, tk=_LL and _TK)
+    k = FceFront(torch.cuda.get_device_properties(0).multi_processor_count - (1 if "g1" in o else 0), 4, 40, opts=o)
     cute.compile(k, *([Int64(0)] * 22), Int32(2560), cuda.CUstream(torch.cuda.current_stream().cuda_stream))
     return k.L.smem

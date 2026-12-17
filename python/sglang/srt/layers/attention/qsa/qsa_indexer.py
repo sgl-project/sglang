@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import math
 import functools
@@ -262,6 +263,11 @@ _Q38C_MK_QSA = os.environ.get("SGLANG_Q38C_MK_QSA", "0") == "1"
 _QSA_SCORE_PDL = os.environ.get("SGLANG_QSA_SCORE_PDL", "0") == "1"
 # QSA4 FS: TEP target verify runs the index prologue fold and the rows4 score as one launch (fold_score.py).
 _QSA4_FS = os.environ.get("SGLANG_QSA4_FS", "0") == "1"
+# QSA11 FG: the FS launch on a fixed grid of _QSA11_FG_CTAS CTAs per group, keys gathered before the wait
+# (fold_score_fg.py; both read per call, q38_ab keys).
+_QSA11_FG = os.environ.get("SGLANG_QSA11_FG", "0") == "1"
+_QSA11_FG_CTAS = int(os.environ.get("SGLANG_QSA11_FG_CTAS", "48") or 48)
+_QSA11_FG_PV = int(os.environ.get("SGLANG_QSA11_FG_PV", "3") or 3)  # fold_score_fg PV bits (7 = keys in TMEM)
 # qsa/prefill_select.py: the same prefill selection with fewer, fuller launches.
 _QSA_PREFILL_FAST_SELECT = _qsa_env_flag("SGLANG_ENABLE_QSA_PREFILL_FAST_SELECT", "0")
 
@@ -274,6 +280,16 @@ def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     max_padded_rows = max(block_q, _QSA_PREFILL_LOGITS_BUDGET_BYTES // bytes_per_row)
     max_padded_rows = max(block_q, max_padded_rows // block_q * block_q)
     return min(rows, max_padded_rows)
+
+
+def _fg_warm_ctas():
+    """QSA11 FG grid sizes this boot may run (its env and every q38_ab arm that turns FG on)."""
+    out = {(_QSA11_FG_CTAS, _QSA11_FG_PV)} if _QSA11_FG else set()
+    for arm in json.loads(os.environ.get("SGLANG_Q38_AB_ARMS") or "[]"):
+        if arm.get("SGLANG_QSA11_FG", os.environ.get("SGLANG_QSA11_FG", "0")) == "1":
+            out.add((int(arm.get("SGLANG_QSA11_FG_CTAS") or os.environ.get("SGLANG_QSA11_FG_CTAS", "48") or 48),
+                     int(arm.get("SGLANG_QSA11_FG_PV") or os.environ.get("SGLANG_QSA11_FG_PV", "3") or 3)))
+    return sorted(out)
 
 
 class QSAIndexer(MultiPlatformOp):
@@ -325,6 +341,10 @@ class QSAIndexer(MultiPlatformOp):
             from sglang.srt.layers.attention.qsa import fold_score as FS
 
             FS.warm(torch.cuda.current_device())
+            for ctas, pv in _fg_warm_ctas():
+                from sglang.srt.layers.attention.qsa import fold_score_fg as FG
+
+                FG.warm(torch.cuda.current_device(), ctas, pv=pv)
 
     @staticmethod
     def _validate_config(config) -> None:
@@ -1122,13 +1142,27 @@ class QSAIndexer(MultiPlatformOp):
                 self._fs_fallback_logged = True
             return None
         logits = torch.empty((rows, max_model_len), dtype=torch.float32, device=q.device)
-        FS.fold_score(
+        fs_call = (
             fs_args["qk"], fs_args["positions"], fs_args["cos_sin_cache"], fs_args["axis_map"],
             fs_args["q_weight"], fs_args["cache_loc"], fs_args["key_state_buffer"],
             fs_args["rope_position_buffer"], fs_args["q_eps"], fs_args["group_locs"], fs_args["k_weight"],
             fs_args["write_locs"], fs_args["compressed_k_buffer"], fs_args["k_eps"], k_cache, pt, cl, logits,
             math.sqrt(q.shape[-1]), self.block_topk,
         )
+        if _QSA11_FG:
+            from sglang.srt.layers.attention.qsa import fold_score_fg as FG
+
+            if FG.fits(_QSA11_FG_CTAS, pt.shape[1]):
+                FG.fold_score(*fs_call, ctas=_QSA11_FG_CTAS, pv=_QSA11_FG_PV)
+                if not getattr(self, "_fg_logged", False):
+                    logger.info("QSA11_FG_ACTIVE layer=%s rows=%s ctas=%s pv=%s pages=%s", self.layer_id, rows,
+                                _QSA11_FG_CTAS, _QSA11_FG_PV, pt.shape[1])
+                    self._fg_logged = True
+                return logits
+            if not getattr(self, "_fg_logged", False):
+                logger.info("QSA11_FG_FALLBACK layer=%s ctas=%s pages=%s", self.layer_id, _QSA11_FG_CTAS, pt.shape[1])
+                self._fg_logged = True
+        FS.fold_score(*fs_call)
         if not getattr(self, "_fs_logged", False):
             logger.info("QSA4_FS_ACTIVE layer=%s rows=%s max_model_len=%s positions=%s", self.layer_id, rows,
                         max_model_len, tuple(fs_args["positions"].shape))

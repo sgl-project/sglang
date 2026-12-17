@@ -3,6 +3,7 @@
 import math
 import re
 import os
+import sys
 import types
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
@@ -208,6 +209,19 @@ def _k46_ple_tail(full_hidden, gated_value, conv_output, valid, out, batch) -> b
         _K46_PLE_TAIL_LOGGED[0] = True
         logger.info("K46 PLE tail fused: first call live=%d total=%d valid=%s", live, total, valid is not None)
     return True
+# GLUE8 (q38_ab key): PLE work that does not read the hidden states moves off the decode critical chain onto the
+# PLE prefetch stream. 1 = the PLE batch layout, n-gram ids and gather run there; 2 = also the table all-reduce,
+# scale, key/value projections and the key norm (the layer then only joins). Same kernels and inputs (bitwise).
+_GLUE8_PLE_EARLY = int(os.environ.get("SGLANG_GLUE8_PLE_EARLY", "0") or 0)
+_GLUE8_LOGGED: set = set()
+
+
+def _glue8_say(tag, mode):
+    if (tag, mode) not in _GLUE8_LOGGED:
+        _GLUE8_LOGGED.add((tag, mode))
+        logger.info("GLUE8_PLE_EARLY engaged %s mode=%d", tag, mode)
+
+
 # Opt-in, read once: target-verify PLE layout in one launch at any batch.
 _Q38_PLE_VERIFY_PREPARE_BATCHED = get_bool_env_var(
     "SGLANG_ENABLE_Q38_PLE_VERIFY_PREPARE_BATCHED", "False"
@@ -407,6 +421,17 @@ def _breakable_commit_ple_batch(batch):
         batch=batch.batch,
         forward_batch=get_tc_piecewise_forward_context().forward_batch,
     )
+
+
+def _glue8_side_stream(model):
+    """The prefetch stream of the first PLE layer after layer 0 (GLUE8), or None."""
+    if not torch.cuda.is_current_stream_capturing() or is_in_breakable_cuda_graph():
+        return None
+    for i in range(model.start_layer + 1, model.end_layer):
+        ple = model.layers[i].ple
+        if ple is not None:
+            return None if ple.ple_embedding.gather_dp_tokens else ple._prefetch_stream
+    return None
 
 
 def _prepare_ple_batch(
@@ -1697,6 +1722,22 @@ class Qwen4ExpPLELayer(nn.Module):
             return
         if self._prefetch_state is not None:
             raise RuntimeError("PLE prefetch state was not consumed before reuse")
+        if (
+            _GLUE8_PLE_EARLY
+            and batch is not None
+            and not self.ple_embedding.gather_dp_tokens
+            and torch.cuda.is_current_stream_capturing()
+            and not is_in_breakable_cuda_graph()
+            and torch.cuda.current_stream() != self._prefetch_stream
+        ):
+            stream = self._prefetch_stream
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                self.start_prefetch(batch, forward_batch)
+                if _GLUE8_PLE_EARLY >= 2 and self._prefetch_state is not None:
+                    self._glue8_early_projections(forward_batch, batch)
+            _glue8_say("prefetch", _GLUE8_PLE_EARLY)
+            return
         if batch is None:
             if not self.ple_embedding.gather_dp_tokens:
                 return
@@ -1719,11 +1760,31 @@ class Qwen4ExpPLELayer(nn.Module):
         offloaded_embedding = self.ple_embedding.ngram_embedding
 
         stream = self._prefetch_stream
-        stream.wait_stream(torch.cuda.current_stream())
-        lookup_ids.record_stream(stream)
+        if torch.cuda.current_stream() != stream:
+            stream.wait_stream(torch.cuda.current_stream())
+            lookup_ids.record_stream(stream)
         with torch.cuda.stream(stream):
             offloaded_embedding.gather(lookup_ids, out=output_view)
         self._prefetch_state = prefetched, semantic_tokens, physical_tokens
+
+    def _glue8_early_projections(self, forward_batch: ForwardBatch, batch: _PLEBatch) -> None:
+        """GLUE8 mode 2, on the prefetch stream: everything of forward() that reads only the embeddings."""
+        hcpf = sys.modules.get("sglang.srt.layers.q38_hcpf")
+        if hcpf is not None and getattr(hcpf, "_arm", None) is not None:
+            return  # an armed attention fold would take this all-reduce; keep mode 1
+        embeddings, semantic_tokens, physical_tokens = self._prefetch_state
+        embeddings = self.ple_embedding.ngram_embedding.reduce(embeddings)
+        embeddings = embeddings * self.ple_embedding.ngram_embedding.weight_scale
+        embeddings = self.ple_embedding._finish_embedding_lookup(
+            embeddings, semantic_tokens, forward_batch, physical_tokens
+        )
+        key, _ = self.key_proj(embeddings)
+        value, _ = self.value_proj(embeddings)
+        token_count = batch.processed_tokens
+        key = key.reshape(key.shape[0], self.hc_count, self.hidden_size)
+        key_normed = self._apply_ple_norm(self.norm_key, key)
+        self._prefetch_state = ("glue8", key_normed, value, token_count)
+        _glue8_say("projections", 2)
 
     def _consume_prefetched_embeddings(
         self, forward_batch: ForwardBatch
@@ -1752,24 +1813,52 @@ class Qwen4ExpPLELayer(nn.Module):
     ) -> Optional[torch.Tensor]:
         full_hidden = hidden_states
         hidden_states = hidden_states[: batch.processed_tokens]
-        if self._prefetch_state is not None:
-            embeddings = self._consume_prefetched_embeddings(forward_batch)
-        else:
-            embeddings = self.ple_embedding(batch, forward_batch)
-        key, _ = self.key_proj(embeddings)
-        value, _ = self.value_proj(embeddings)
         token_count = hidden_states.shape[0]
         hidden_size = self.hidden_size
         hc_count = self.hc_count
-        if hidden_states.shape[-1] != hc_count * hidden_size:
-            raise RuntimeError(
-                "PLE hidden size does not match its hyper-connection layout: "
-                f"expected {hc_count * hidden_size}, got {hidden_states.shape[-1]}"
-            )
-        key = key.reshape(token_count, hc_count, hidden_size)
-        query = hidden_states.reshape(token_count, hc_count, hidden_size)
-        key_normed = self._apply_ple_norm(self.norm_key, key)
-        query_normed = self._apply_ple_norm(self.norm_query, query)
+        state = self._prefetch_state
+        early = state is not None and isinstance(state[0], str)
+        if early and state[1].shape[0] != token_count:
+            raise RuntimeError(f"GLUE8 PLE early rows {state[1].shape[0]} != {token_count}")
+        if (
+            _GLUE8_PLE_EARLY
+            and not early
+            and self._prefetch_stream is not None
+            and torch.cuda.is_current_stream_capturing()
+        ):
+            # GLUE8: the batch layout may come from the prefetch stream.
+            torch.cuda.current_stream().wait_stream(self._prefetch_stream)
+        if early:
+            # GLUE8 mode 2: key_normed / value were made on the prefetch stream; the query norm runs before the join.
+            self._prefetch_state = None
+            key_normed, value = state[1], state[2]
+            if hidden_states.shape[-1] != hc_count * hidden_size:
+                raise RuntimeError(
+                    "PLE hidden size does not match its hyper-connection layout: "
+                    f"expected {hc_count * hidden_size}, got {hidden_states.shape[-1]}"
+                )
+            query = hidden_states.reshape(token_count, hc_count, hidden_size)
+            query_normed = self._apply_ple_norm(self.norm_query, query)
+            main = torch.cuda.current_stream()
+            main.wait_stream(self._prefetch_stream)
+            key_normed.record_stream(main)
+            value.record_stream(main)
+        else:
+            if self._prefetch_state is not None:
+                embeddings = self._consume_prefetched_embeddings(forward_batch)
+            else:
+                embeddings = self.ple_embedding(batch, forward_batch)
+            key, _ = self.key_proj(embeddings)
+            value, _ = self.value_proj(embeddings)
+            if hidden_states.shape[-1] != hc_count * hidden_size:
+                raise RuntimeError(
+                    "PLE hidden size does not match its hyper-connection layout: "
+                    f"expected {hc_count * hidden_size}, got {hidden_states.shape[-1]}"
+                )
+            key = key.reshape(token_count, hc_count, hidden_size)
+            query = hidden_states.reshape(token_count, hc_count, hidden_size)
+            key_normed = self._apply_ple_norm(self.norm_key, key)
+            query_normed = self._apply_ple_norm(self.norm_query, query)
         from sglang.kernels.ops.elementwise.qwen4_gate import (
             can_fuse_qwen4_gate_reduce,
             fused_qwen4_gate_reduce,
@@ -3430,12 +3519,17 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 holder=ple_batch,
             )
         elif self.has_ple:
-            ple_batch = _prepare_ple_batch(
-                input_ids=input_ids,
-                forward_batch=forward_batch,
-                ngram_size=self.ple_ngram_size,
-                ngram_eos_token_id=self.ple_ngram_eos_token_id,
-            )
+            side = _glue8_side_stream(self) if _GLUE8_PLE_EARLY else None
+            if side is not None:
+                side.wait_stream(torch.cuda.current_stream())  # fork before switching (the side joins the capture)
+                _glue8_say("layout", _GLUE8_PLE_EARLY)
+            with (torch.cuda.stream(side) if side is not None else nullcontext()):
+                ple_batch = _prepare_ple_batch(
+                    input_ids=input_ids,
+                    forward_batch=forward_batch,
+                    ngram_size=self.ple_ngram_size,
+                    ngram_eos_token_id=self.ple_ngram_eos_token_id,
+                )
         aux_hidden_states = AuxHiddenStateList()
         normalized_input = None
         gate_partials = None
