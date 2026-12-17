@@ -773,8 +773,8 @@ class TestMiniMaxFp8StagingAcrossPipelineStages(CustomTestCase):
     DRAFT_LAYERS = 2
     STAGES = ((0, 4), (4, 8))
 
-    def _pool(self, start, end, kv_heads):
-        layers = list(range(self.LAYERS))
+    def _pool(self, start, end, kv_heads, dense_layers=()):
+        layers = [i for i in range(self.LAYERS) if i not in dense_layers]
         return MiniMaxSparseKVPool(
             size=16,
             page_size=4,
@@ -782,7 +782,7 @@ class TestMiniMaxFp8StagingAcrossPipelineStages(CustomTestCase):
             head_num=kv_heads,
             head_dim=8,
             idx_head_dim=8,
-            dense_layer_ids=[],
+            dense_layer_ids=list(dense_layers),
             sparse_layer_ids=layers,
             disable_value_sparse_layer_ids=layers,
             device="cpu",
@@ -844,6 +844,27 @@ class TestMiniMaxFp8StagingAcrossPipelineStages(CustomTestCase):
                 self.assertEqual(
                     [slot_ids[i] for i, _ in pairs], [decode_ids[j] for _, j in pairs]
                 )
+
+    def test_draft_owning_stage_without_sparse_layers_stages_the_draft(self):
+        # The last stage holds only dense layers (which ride the state channel)
+        # and the draft: its staged slots are the draft's, sized by the draft.
+        dense = range(4, 8)
+        draft_ids = list(range(self.LAYERS, self.LAYERS + self.DRAFT_LAYERS))
+        decode_ids = self._staging(
+            self._pool(0, self.LAYERS, 1, dense), draft_dtype=torch.float8_e4m3fn
+        )[2]
+        k_buffers, v_buffers, slot_ids = self._staging(
+            self._pool(4, 8, 4, dense), draft_dtype=torch.float8_e4m3fn
+        )
+        self.assertEqual(slot_ids, draft_ids + draft_ids)
+        self.assertEqual((len(k_buffers), len(v_buffers)), (2, 2))
+        pairs = build_transfer_entry_pairs(
+            slot_ids, decode_ids, len(slot_ids), len(decode_ids)
+        )
+        self.assertEqual(
+            [slot_ids[i] for i, _ in pairs], [decode_ids[j] for _, j in pairs]
+        )
+        self.assertEqual(len(pairs), len(slot_ids))
 
     def test_draft_of_another_geometry_is_rejected(self):
         # The gather sizes every slot by the first buffer: a bf16 draft behind

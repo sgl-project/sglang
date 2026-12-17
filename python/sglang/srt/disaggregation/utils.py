@@ -1700,8 +1700,15 @@ def build_kv_layer_ids(
     # The owner region reports the ids its entries pair by. A unified pool's
     # owner region is one whole-envelope entry with none, yet a pool wrapping
     # one token KV view still pairs its draft's entries by id.
-    layer_ids = list(storage.regions(storage.owner).layer_ids)
-    if not layer_ids and token_to_kv_pool.layer_router.wrapped_view() is None:
+    owner = storage.regions(storage.owner)
+    layer_ids = list(owner.layer_ids)
+    # A PP stage holding no target KV entries has no ids to report, but its draft
+    # entries still pair by id; only a pool with entries but no ids falls back.
+    if (
+        not layer_ids
+        and owner.ptrs
+        and token_to_kv_pool.layer_router.wrapped_view() is None
+    ):
         return []
     if draft_token_to_kv_pool is None:
         return layer_ids
@@ -1844,19 +1851,23 @@ def _minimax_staging_slot_metadata(
     ids = list(kv_layer_ids or [])
     if not num_draft_entries:
         return k_buffers, v_buffers, ids
-    # The gather and scatter size every slot by the first buffer's heads, head
-    # dim and element size, so the draft must match the target on all three.
-    if not (
-        isinstance(draft_kv_pool, MHAKVView)
-        and all(
-            buffer.shape[1:] == k_buffers[0].shape[1:]
-            and buffer.element_size() == k_buffers[0].element_size()
-            for buffer in list(draft_kv_pool.k_buffer) + list(draft_kv_pool.v_buffer)
+    if not isinstance(draft_kv_pool, MHAKVView):
+        raise RuntimeError(
+            "SGLANG_DISAGG_STAGING_BUFFER cannot stage this draft KV with the "
+            "MiniMax KV; unset it or give the draft a token-major KV pool."
         )
+    draft_buffers = list(draft_kv_pool.k_buffer) + list(draft_kv_pool.v_buffer)
+    # The gather and scatter size every slot by the first buffer's heads, head
+    # dim and element size; a stage holding no sparse layers stages the draft alone.
+    reference = k_buffers[0] if k_buffers else draft_buffers[0]
+    if not all(
+        buffer.shape[1:] == reference.shape[1:]
+        and buffer.element_size() == reference.element_size()
+        for buffer in draft_buffers
     ):
         raise RuntimeError(
             "SGLANG_DISAGG_STAGING_BUFFER cannot stage this draft KV with the "
-            f"MiniMax KV ({k_buffers[0].dtype}, {tuple(k_buffers[0].shape[1:])} per "
+            f"MiniMax KV ({reference.dtype}, {tuple(reference.shape[1:])} per "
             "token); unset it or give the draft the target's KV cache dtype."
         )
     # [K target, V target, K draft, V draft] in kv_data_ptrs; all K, then all V here.
