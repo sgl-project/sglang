@@ -1756,8 +1756,7 @@ class HybridCacheController(BaseHiCacheController):
             pool_transfers=extra_pools,
             kv_event_metadata=kv_event_metadata,
         )
-        self.backup_queue.put(operation)
-        return operation.id
+        return self._enqueue_storage_backup(operation)
 
     def _storage_hit_query(self, operation) -> tuple[list[str], int]:
         hash_value = get_storage_hash_str(
@@ -2120,6 +2119,7 @@ class HybridCacheController(BaseHiCacheController):
             extra_info = HiCacheStorageExtraInfo(
                 prefix_keys=prefix_keys,
                 extra_info=_storage_write_extra(operation),
+                backup_id=operation.backup_id,
             )
             success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if not success:

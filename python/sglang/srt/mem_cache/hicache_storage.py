@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 STORAGE_BATCH_SIZE = 128
 
 
+class StorageBackendCloseError(RuntimeError):
+    """The backend still owns resources. Keep it alive for a detach retry."""
+
+
 @dataclass
 class HiCacheStorageConfig:
     tp_rank: int
@@ -60,8 +64,9 @@ class HiCacheStorageConfig:
     rank_replicated: Optional[bool] = None
     # The controller filters storage I/O to pages owned by this rank.
     kv_sharded_store: bool = False
-    # Page-interleaved storage elects writers according to page placement.
+    # Page sharding and Gather can override the default writer election.
     storage_writer_override: Optional[bool] = None
+    kv_reshard_metadata: Optional[dict] = None
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -143,6 +148,8 @@ class HiCacheStorageExtraInfo:
     #       KV pool's write (with its sidecars) or an all-pages pool's write
     #       beside a logical KV carries it; trailing-window writes carry none.
     extra_info: Optional[dict] = None
+    # Backup sequence within this attachment, shared by all batches of a write.
+    backup_id: Optional[int] = None
 
 
 class PoolName(str, Enum):
