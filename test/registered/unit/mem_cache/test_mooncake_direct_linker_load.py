@@ -9,7 +9,8 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+from sglang.srt.mem_cache.hicache_storage import PoolHitPolicy, PoolName, PoolTransfer
+from sglang.srt.mem_cache.storage.mooncake_store.lease_refresh import LeaseRefresher
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
     MooncakeDirectLinker,
 )
@@ -117,6 +118,85 @@ def load(linker, request_transfers):
     index = linker.layer_done_counter.update_producer()
     linker.load_layer_wise(index, request_transfers)
     return index
+
+
+class TestLeaseRefresh(CustomTestCase):
+    def test_shared_prefix_expiry_and_reset(self):
+        renewed = []
+        worker = LeaseRefresher(120, renewed.append)
+        self.addCleanup(worker.close)
+        with patch("time.monotonic", side_effect=[10, 11, 130, 131]):
+            worker.submit(["a", "b"])
+            worker.submit(["a", "c"])
+            worker.submit(["a", "c"])
+            worker.reset()
+            worker.submit(["c"])
+            worker.reset()
+        self.assertEqual(renewed, [["a", "b"], ["c"], ["a"], ["c"]])
+
+    def test_full_queue_drops_work_without_starting_its_cooldown(self):
+        blocked, release = threading.Event(), threading.Event()
+        result = []
+
+        def renew(pages):
+            if pages == ["first"]:
+                blocked.set()
+                release.wait(10)
+            result.extend(pages)
+
+        worker = LeaseRefresher(120, renew)
+        self.addCleanup(worker.close)
+        self.addCleanup(release.set)
+        worker.submit(["first"])
+        self.assertTrue(blocked.wait(3))
+        for i in range(worker._queue.maxsize):
+            worker.submit([str(i)])
+        worker.submit(["dropped"])
+        release.set()
+        worker._queue.join()
+        self.assertNotIn("dropped", result)
+        worker.submit(["dropped"])
+        worker.reset()
+        self.assertEqual(result[-1], "dropped")
+
+    def test_store_error_does_not_stop_renewal(self):
+        result = []
+
+        def renew(pages):
+            if pages == ["lost"]:
+                raise OSError("unavailable")
+            result.extend(pages)
+
+        worker = LeaseRefresher(120, renew)
+        self.addCleanup(worker.close)
+        with self.assertLogs(level="WARNING"):
+            worker.submit(["lost"])
+            worker.submit(["alive"])
+            worker.reset()
+        self.assertEqual(result, ["alive"])
+
+    def test_only_full_components_use_tagged_object_keys(self):
+        linker = make_linker(
+            FakeStore(), num_layers=1, layer_group=1, threads=1, pools={}
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda *a, **kw: [
+                SimpleNamespace(hit_policy=PoolHitPolicy.ALL_PAGES, name="kv"),
+                SimpleNamespace(hit_policy=PoolHitPolicy.TRAILING_PAGES, name="tail"),
+            ]
+        )
+        exists = []
+        linker.storage = SimpleNamespace(
+            _get_hybrid_page_component_keys=lambda hashes, child: (
+                [child.name + h for h in hashes],
+                1,
+            ),
+            _tag_keys=lambda keys: ["ns/" + k for k in keys],
+            _batch_exist=exists.extend,
+        )
+        linker._renew_pages(["a", "b"])
+        self.assertEqual(exists, ["ns/kva", "ns/kvb"])
 
 
 class TestGroupedLoad(CustomTestCase):
