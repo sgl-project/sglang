@@ -611,5 +611,6 @@ POSITIONAL_FIELD_ORDER = (
     "shared_experts_dwdp_size",
     "max_running_requests_cap",
     "mm_preprocessing_device",
+    "_allow_legacy_dspine",
 )
 # fmt: on

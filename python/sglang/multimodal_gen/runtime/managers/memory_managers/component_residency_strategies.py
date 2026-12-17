@@ -361,6 +361,10 @@ class ComponentResidencyStrategy:
     # differs from the load dtype runs on copies instead of casting in place.
     keep_load_dtype: bool = False
 
+    def supports_auto_residency(self) -> bool:
+        """Whether runtime placement may change underneath this strategy."""
+        return False
+
     def prepare_for_use(
         self,
         module: nn.Module,
