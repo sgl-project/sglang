@@ -296,6 +296,8 @@ def is_graph_dsa_split_op_surface(forward_batch: "ForwardBatch") -> bool:
 
 
 def can_dsa_prefill_cp_interleave(forward_batch: "ForwardBatch"):
+    if getattr(forward_batch, "cp_disabled", False):
+        return False
     if not forward_batch.forward_mode.is_context_parallel_extend():
         return False
     cp_size = get_parallel().attn_cp_size

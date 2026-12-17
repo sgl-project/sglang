@@ -1302,6 +1302,21 @@ class GlmMoeDsaForCausalLMNextN(DeepseekV3ForCausalLMNextN):
 
     _NEXTN_SPEC_WEIGHT_NAMES = ("shared_head.norm", "eh_proj", "enorm", "hnorm")
 
+    # Only the DSA draft backend plans rank-local CP query rows.
+    cp_prefill_attention_backends = ("dsa",)
+
+    def prepare_cp_inputs(self, forward_batch, **kwargs):
+        # EAGLE prefill can contain a full prompt chunk. Let the runner shard
+        # token embeddings and spec_info.hidden_states together before NextN's
+        # norm/projection and decoder, then gather before logits processing.
+        input_embeds = kwargs.get("input_embeds")
+        if input_embeds is None:
+            input_embeds = self.model.embed_input_ids(
+                forward_batch.input_ids, forward_batch
+            )
+        # The NextN body accepts no other forward kwargs.
+        return input_embeds, forward_batch.positions, {}
+
     @classmethod
     def num_fusable_shared_experts(cls, hf_config) -> int:
         # The Gluon draft kernel keeps the BF16 shared expert native. Pin the

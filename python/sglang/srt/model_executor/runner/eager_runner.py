@@ -277,6 +277,23 @@ class EagerRunner(BaseRunner):
         if mixed_as_extend:
             forward_batch.eager_mixed_as_extend = True
 
+        cp_backends = getattr(model_runner.model, "cp_prefill_attention_backends", None)
+        forward_batch.cp_disabled = model_runner.is_draft_worker and (
+            (
+                not get_parallel().enable_cp_tp_group_sharing
+                and getattr(model_runner.model, "prepare_cp_inputs", None) is None
+            )
+            or (
+                cp_backends is not None
+                and model_runner.attn_backend.prefill_attention_backend_str
+                not in cp_backends
+            )
+        )
+        if forward_batch.cp_disabled:
+            # Draft prefill may be long enough for the target's CP strategy,
+            # but an unsupported model/backend must keep the full batch.
+            # Publish the fallback before DSA metadata/indexer planning too.
+            forward_batch.attn_cp_metadata = None
         cp_active = is_cp_active(forward_batch)
         if cp_active:
             prepare_cp_forward(forward_batch)

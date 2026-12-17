@@ -819,6 +819,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     tbo_padded_len: Optional[int] = None
     tbo_children: Optional[List[ForwardBatch]] = None
 
+    # A runner can keep a draft unsharded even when the target uses prefill CP.
+    # Metadata and model consumers must honor that decision for this batch.
+    cp_disabled: bool = False
     attn_cp_metadata: Optional[BaseContextParallelMetadata] = None
     # Capture-stable local views, populated only by PrefillCPBCGInput.prepare.
     cp_positions: Optional[torch.Tensor] = None
