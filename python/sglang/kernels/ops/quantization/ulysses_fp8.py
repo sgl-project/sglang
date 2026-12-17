@@ -83,9 +83,9 @@ def _quantize_records(
     tokens,
     heads,
     world,
-    stride_b,
-    stride_t,
-    stride_h,
+    stride_b: tl.int64,
+    stride_t: tl.int64,
+    stride_h: tl.int64,
     N: tl.constexpr,
     D: tl.constexpr,
     BLOCK_D: tl.constexpr,
@@ -100,7 +100,7 @@ def _quantize_records(
     mask = rows[:, None] & (columns < D)[None, :]
     t64 = t.to(tl.int64)
     record = _record_index(b, t64, h, batch, tokens, heads, world, SPLIT)
-    source = b.to(tl.int64) * stride_b + t64 * stride_t + h.to(tl.int64) * stride_h
+    source = b.to(tl.int64) * stride_b + t64 * stride_t + h * stride_h
     _quantize_one(x0, payload, scales, source, record, columns, rows, mask, 0, N, D)
     if N > 1:
         _quantize_one(x1, payload, scales, source, record, columns, rows, mask, 1, N, D)

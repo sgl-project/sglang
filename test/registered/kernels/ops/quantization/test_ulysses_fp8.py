@@ -149,11 +149,16 @@ def test_rounding_error_is_one_e4m3_step():
     rms = (y.float() - x.float()).pow(2).mean().sqrt() / x.float().pow(2).mean().sqrt()
     assert rms < 0.03, rms
     assert torch.equal(_round_trip((torch.zeros_like(x),))[0], torch.zeros_like(x))
-    # Rows whose amax / 448 flushes to 0 under FTZ must stay finite.
+    # Rows whose amax / 448 flushes to 0 under FTZ clamp to the 1e-12 scale floor.
     tiny = torch.zeros(1, 2, 2, 128, device="cuda", dtype=torch.bfloat16)
     tiny[0, 0, 0, 0] = 1e-37
     tiny[0, 1, 0, 0] = -torch.finfo(torch.bfloat16).smallest_normal
-    (tiny_out,) = _round_trip((tiny,))
+    records = torch.empty(4 * record_bytes(1, 128), dtype=torch.uint8, device="cuda")
+    quantize_records((tiny,), records)
+    scales = records.view(torch.float32).view(4, -1)[:, -1]
+    assert torch.equal(scales, torch.full_like(scales, 1e-12))
+    tiny_out = torch.empty_like(tiny)
+    dequantize_records(records, (tiny_out,))
     assert torch.isfinite(tiny_out).all()
     assert (tiny_out.float() - tiny.float()).abs().max() < 1e-30
 
