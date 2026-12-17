@@ -2880,11 +2880,15 @@ class QwenSparseAttnBackend(AttentionBackend):
         metadata = self._resolve_metadata(forward_batch)
         indexer = metadata.indexer_metadata
         loc = forward_batch.out_cache_loc
+        width = draft_extend_union.WIDTH
+        if rows != forward_batch.req_pool_indices.numel() * width:
+            # MTP k4/k5 (untested): the draft extend's num_tokens_per_req (k + 1) rows a request; k3 keeps 4.
+            width = int(getattr(forward_batch.spec_info, "num_tokens_per_req", 0) or 0) or width
         if not (
             metadata.is_cuda_graph
             and 0 < rows <= _QSA_POOL_E4M3_MAX_ROWS
             and q.shape[0] == rows
-            and rows == forward_batch.req_pool_indices.numel() * draft_extend_union.WIDTH
+            and rows == forward_batch.req_pool_indices.numel() * width
             and indexer is not None
             and indexer.decode_logical_positions is not None
             and metadata.row_req_pool_indices is not None
@@ -2930,7 +2934,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         # is read after the wait.
         return self._pool_e4m3_verify(
             q, k, v, layer, forward_batch, metadata, indexer, blocks, kc, vc, loc, rows,
-            draft_extend_union.WIDTH, output_gate, prestored, tok_in=tok_in, q_post=prestored,
+            width, output_gate, prestored, tok_in=tok_in, q_post=prestored,
         )
 
     def _qsa_draft_extend_union(self, q, k, v, layer, forward_batch, indices):
