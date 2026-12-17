@@ -727,6 +727,61 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             self.assertTrue(indexer.dcp_sharded)
             self.assertEqual(indexer.page_size, 1)
 
+    def test_mha_swa_packs_draft_kv_on_full_or_window_pages(self):
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        kvcache = SWAKVPool(
+            size=6,
+            size_swa=6,
+            page_size=2,
+            dtype=torch.uint8,
+            head_num=1,
+            head_dim=3,
+            swa_attention_layer_ids=[4, 6],
+            full_attention_layer_ids=[5],
+            device="cpu",
+            enable_alt_stream=False,
+            kv_cache_layout="nhd",
+        )
+        draft = MHATokenToKVPool(
+            size=6,
+            page_size=2,
+            dtype=torch.uint8,
+            head_num=1,
+            head_dim=7,
+            layer_num=1,
+            device="cpu",
+            enable_memory_saver=False,
+            enable_alt_stream=False,
+            kv_cache_layout="nhd",
+        )
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(), sidecar_draft_device_pools=(draft,)
+        )
+
+        def layer_mappings():
+            group = resolve_hybrid_device_pool_group(
+                kvcache=kvcache,
+                page_size=2,
+                params=params,
+                components={ComponentType.FULL, ComponentType.SWA},
+            )
+            self.assertEqual(group.num_layers, 3)
+            self.assertEqual(set(group.entry_map), {PoolName.KV, PoolName.SWA})
+            return [
+                group.entry_map[name].layer_mapping
+                for name in (PoolName.KV, PoolName.SWA)
+            ]
+
+        self.assertEqual(layer_mappings(), [{1: (0, 1, 2, 3)}, {0: (0, 2), 2: (1, 3)}])
+        draft.follows_target_swa_ids = True
+        self.assertEqual(layer_mappings(), [{1: (0, 1)}, {0: (0, 2), 2: (1, 3, 4, 5)}])
+
+        params.sidecar_draft_device_pools = (object(),)
+        with self.assertRaisesRegex(ValueError, "this model's draft KV"):
+            layer_mappings()
+
 
 if __name__ == "__main__":
     unittest.main()

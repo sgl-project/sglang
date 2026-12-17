@@ -456,5 +456,57 @@ class TestPPLookup(CustomTestCase):
         self.assertEqual(queried, [["k0", "k1"]])
 
 
+class TestBufferRegistration(CustomTestCase):
+    def test_post_capture_vmm_pool_registers_physically_backed_span(self):
+        import torch
+
+        from sglang.srt.mem_cache.memory_pool import KVCache
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+            _registerable_buffer_spans,
+        )
+
+        class FakePostCapturePool(KVCache):
+            post_capture_active = True
+
+            def __init__(self, buffers, backed_lens):
+                self._buffers = buffers
+                self._backed_lens = backed_lens
+
+            def get_contiguous_buf_infos(self):
+                ptrs = [int(buf.data_ptr()) for buf in self._buffers]
+                return ptrs, list(self._backed_lens), [64] * len(self._buffers)
+
+        reserved_k = torch.zeros((16, 8), dtype=torch.uint8)
+        reserved_v = torch.zeros((16, 8), dtype=torch.uint8)
+        backed_len = 64
+        vmm_pool = FakePostCapturePool(
+            [reserved_k, reserved_v], [backed_len, backed_len]
+        )
+        regular_buf = torch.zeros((10, 8), dtype=torch.uint8)
+
+        pools = {
+            PoolName.KV: SimpleNamespace(
+                device_pool=vmm_pool,
+                get_hybrid_pool_buffer=lambda: [reserved_k, reserved_v],
+            ),
+            PoolName.SWA: SimpleNamespace(
+                device_pool=SimpleNamespace(post_capture_active=False),
+                get_hybrid_pool_buffer=lambda: [regular_buf],
+            ),
+        }
+
+        self.assertEqual(
+            _registerable_buffer_spans(pools),
+            [
+                (int(reserved_k.data_ptr()), backed_len),
+                (int(reserved_v.data_ptr()), backed_len),
+                (
+                    int(regular_buf.untyped_storage().data_ptr()),
+                    int(regular_buf.untyped_storage().nbytes()),
+                ),
+            ],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

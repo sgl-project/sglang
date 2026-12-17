@@ -140,6 +140,33 @@ def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> lis
     raise ValueError(f"Unsupported pool hit policy under PP: {transfer.hit_policy}")
 
 
+def _registerable_buffer_spans(pools) -> list[tuple[int, int]]:
+    from sglang.srt.mem_cache.memory_pool import KVCache
+
+    seen: set[tuple[int, int]] = set()
+    spans: list[tuple[int, int]] = []
+    for pool in pools.values():
+        backed_spans: dict[int, int] = {}
+        device_pool = pool.device_pool
+        if isinstance(device_pool, KVCache) and device_pool.post_capture_active:
+            # Post-capture VMM tensors leave the tail beyond final_span_bytes unmapped;
+            # register only the physically backed span.
+            ptrs, lens, _ = device_pool.get_contiguous_buf_infos()
+            backed_spans = {int(ptr): int(length) for ptr, length in zip(ptrs, lens)}
+        for buffer in pool.get_hybrid_pool_buffer():
+            ptr = int(buffer.data_ptr())
+            if ptr in backed_spans:
+                allocation = (ptr, backed_spans[ptr])
+            else:
+                storage = buffer.untyped_storage()
+                allocation = (int(storage.data_ptr()), int(storage.nbytes()))
+            if allocation in seen:
+                continue
+            seen.add(allocation)
+            spans.append(allocation)
+    return spans
+
+
 class MooncakeDirectLinker(UnifiedCacheLinker):
     supports_batched_lookup = True
 
@@ -342,15 +369,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.start()
 
     def register_buffers(self) -> None:
-        seen = set()
-        for pool in self.pools.values():
-            for buffer in pool.get_hybrid_pool_buffer():
-                storage = buffer.untyped_storage()
-                allocation = (int(storage.data_ptr()), int(storage.nbytes()))
-                if allocation in seen:
-                    continue
-                seen.add(allocation)
-                self._register_buffer(*allocation)
+        spans = _registerable_buffer_spans(self.pools)
+        total_bytes = 0
+        for ptr, size in spans:
+            total_bytes += size
+            self._register_buffer(ptr, size)
+        logger.info(
+            "Mooncake direct linker registered %d GPU KV buffers (%.2f GB).",
+            len(spans),
+            total_bytes / (1024**3),
+        )
         if self.staging is not None:
             self._register_buffer(self.staging.data_ptr(), self.staging.numel())
 
