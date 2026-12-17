@@ -125,6 +125,8 @@ def is_dsv41_lora_config(config) -> bool:
     return getattr(config, "model_type", None) == "deepseek_v41"
 
 
+MOE_LORA_PROJECTIONS = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
+
 # Fused base projections and the PEFT names a regex selects them by.
 _VIRTUAL_LORA_SUBMODULES = {
     "qkv_proj": ("q_proj", "k_proj", "v_proj"),
@@ -190,7 +192,7 @@ def resolve_regex_target_modules(pattern: str, base_model) -> set[str]:
         if should_apply is not None and not should_apply(name):
             continue
         if isinstance(unwrapped, FusedMoE):
-            for proj in ("gate_proj", "up_proj", "down_proj", "gate_up_proj"):
+            for proj in MOE_LORA_PROJECTIONS:
                 if _matches(f"{name}.{proj}") or any(
                     _matches(f"{name}.{expert_id}.{proj}")
                     for expert_id in range(unwrapped.num_experts)
@@ -242,6 +244,12 @@ def get_normalized_target_modules(
     if isinstance(target_modules, str):
         if target_modules in ["all", "all-linear"]:
             return {"all"}
+        # V4.1 selects attention fusion before the module tree exists.
+        if is_dsv41_lora_config(base_hf_config):
+            raise ValueError(
+                "DeepSeek-V4.1 requires a list of LoRA targets or 'all-linear' "
+                "instead of a target_modules regex."
+            )
         if base_model is not None:
             resolved = resolve_regex_target_modules(target_modules, base_model)
             if resolved:

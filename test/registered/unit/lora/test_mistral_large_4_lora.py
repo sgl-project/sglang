@@ -18,6 +18,7 @@ from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 from sglang.srt.models.pixtral import PixtralForConditionalGeneration
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -129,7 +130,7 @@ def _manager():
         )
 
 
-class TestMistralLarge4LoRA(unittest.TestCase):
+class TestMistralLarge4LoRA(CustomTestCase):
     def test_standalone_q_and_kv_a_normalization(self):
         ml4 = _DummyML4Model()
         targets = get_normalized_target_modules(
@@ -505,10 +506,19 @@ class TestMistralLarge4LoRA(unittest.TestCase):
         moe.shared_experts_weight_block_size = [128, 128]
         self.assertFalse(DeepseekV2MoE.compute_shared_moe_prequant_eligible(moe)[0])
 
+    def _assert_routed_target(self, model_config, target, expected):
+        cfg = SimpleNamespace(lora_target_modules=None, lora_paths=["a=/tmp/a"])
+        with patch(
+            "sglang.srt.arg_groups.lora_hook.load_adapter_config",
+            return_value={"target_modules": target},
+        ):
+            self.assertEqual(
+                _targets_routed_experts(cfg, model_config), expected, target
+            )
+
     def test_lora_hook_regex_targets_routed_experts(self):
         """Runner selection sees a regex that targets any routed expert of any layer,
         not only layer 1 expert 0, the same names the LoRA resolver matches."""
-        cfg = SimpleNamespace(lora_target_modules=None, lora_paths=["a=/tmp/a"])
         text_config = SimpleNamespace(num_hidden_layers=88, n_routed_experts=128)
         model_config = SimpleNamespace(
             hf_text_config=text_config, hf_config=text_config
@@ -521,16 +531,9 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             (r"^model\.layers\.30\.mlp\.experts\.7\.(gate|up|down)_proj$", True),
             (r"^model\.layers\.30\.mlp\.experts\.200\.down_proj$", False),
         ):
-            with patch(
-                "sglang.srt.arg_groups.lora_hook.load_adapter_config",
-                return_value={"target_modules": target},
-            ):
-                self.assertEqual(
-                    _targets_routed_experts(cfg, model_config), want, target
-                )
+            self._assert_routed_target(model_config, target, want)
 
     def test_lora_hook_regex_skips_dense_layers(self):
-        cfg = SimpleNamespace(lora_target_modules=None, lora_paths=["a=/tmp/a"])
         layer_0 = r"^model\.layers\.0\.mlp\..*down_proj$"
         layer_1 = r"^model\.layers\.1\.mlp\..*down_proj$"
         for layout in (
@@ -542,20 +545,11 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             text = SimpleNamespace(num_hidden_layers=4, n_routed_experts=8, **layout)
             model_config = SimpleNamespace(hf_text_config=text, hf_config=text)
             for target, want in ((layer_0, False), (layer_1, True)):
-                with patch(
-                    "sglang.srt.arg_groups.lora_hook.load_adapter_config",
-                    return_value={"target_modules": target},
-                ):
-                    self.assertEqual(
-                        _targets_routed_experts(cfg, model_config),
-                        want,
-                        (layout, target),
-                    )
+                self._assert_routed_target(model_config, target, want)
 
     def test_lora_hook_regex_sees_language_model_prefix_only_on_wrappers(self):
         """A negative lookahead on `model.` must still exclude routed experts on a
         text-only model, which has no `language_model.` prefix to slip past it."""
-        cfg = SimpleNamespace(lora_target_modules=None, lora_paths=["a=/tmp/a"])
         text = SimpleNamespace(num_hidden_layers=2, n_routed_experts=8)
         not_experts = r"^(?!model\..*\.experts\.).*\.(gate_up_proj|down_proj)$"
         prefixed = r"^language_model\.model\.layers\.\d+\.mlp\.experts\.\d+\.down_proj$"
@@ -564,13 +558,7 @@ class TestMistralLarge4LoRA(unittest.TestCase):
             (prefixed, SimpleNamespace(), True),
         ):
             model_config = SimpleNamespace(hf_text_config=text, hf_config=hf_config)
-            with patch(
-                "sglang.srt.arg_groups.lora_hook.load_adapter_config",
-                return_value={"target_modules": target},
-            ):
-                self.assertEqual(
-                    _targets_routed_experts(cfg, model_config), want, target
-                )
+            self._assert_routed_target(model_config, target, want)
 
 
 if __name__ == "__main__":

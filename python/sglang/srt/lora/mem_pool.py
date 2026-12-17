@@ -626,8 +626,7 @@ class LoRAMemoryPool:
         }
         # Shared-expert wrappers (InklingSharedFusedMoE) keep their own buffers.
         has_wrapped_moe = any(
-            isinstance(m, FusedMoEWithLoRA)
-            and not getattr(m.base_layer, "is_shared_fused_moe", False)
+            isinstance(m, FusedMoEWithLoRA) and not m.base_layer.is_shared_fused_moe
             for m in base_model.modules()
         )
         # Only KV source layers own compressor projections. C2 may fuse both.

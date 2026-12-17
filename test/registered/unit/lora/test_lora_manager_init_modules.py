@@ -117,6 +117,20 @@ def _module_manager(modules, target_modules, num_layers=1):
 class TestShouldApplyLoRAGate(CustomTestCase):
     """init_lora_modules wraps only modules that should_apply_lora admits."""
 
+    def test_dsv41_regex_cannot_alias_indexer_to_attention(self):
+        """A hot-loaded indexer adapter must never update main attention."""
+        config = SimpleNamespace(model_type="deepseek_v41")
+        model = SimpleNamespace(
+            config=config,
+            named_modules=lambda: [
+                ("model.layers.0.self_attn.indexer.wq_b", Mock(spec=LinearBase)),
+            ],
+        )
+        with self.assertRaisesRegex(ValueError, "DeepSeek-V4.1"):
+            get_normalized_target_modules(
+                r".*\.indexer\.wq_b", config, base_model=model
+            )
+
     def test_vision_tower_module_sharing_a_target_name_is_skipped(self):
         """The vision tower's qkv_proj is skipped while the decoder's is wrapped,
         and the gate stays below the embed_tokens / lm_head handling, which sits

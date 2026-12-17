@@ -118,6 +118,22 @@ class TestLoraMoeRunnerDefault(CustomTestCase):
             _resolve(**kwargs), {"moe_runner_backend": backend} if backend else {}
         )
 
+    def test_mixtral_regex_uses_block_sparse_moe(self):
+        """Mixtral exposes routed experts under block_sparse_moe."""
+        config = PretrainedConfig(num_hidden_layers=2, num_local_experts=8)
+        config.model_type = "mixtral"
+        with tempfile.TemporaryDirectory() as directory:
+            for parent, backend in (
+                ("block_sparse_moe", "lora_cutedsl"),
+                ("mlp", None),
+            ):
+                adapter = _adapter(
+                    directory,
+                    parent,
+                    rf"model\.layers\.1\.{parent}\.experts\.7\.(gate|up|down)_proj",
+                )
+                self.assert_runner(backend, hf_text_config=config, lora_paths=[adapter])
+
     def test_minimax_m3_null_moe_layer_freq(self):
         config = PretrainedConfig(
             num_hidden_layers=2, num_experts=8, moe_layer_freq=None

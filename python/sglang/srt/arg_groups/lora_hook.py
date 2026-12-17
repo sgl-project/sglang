@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterator
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
 from sglang.srt.arg_groups.overrides import declare_resolution, register_post_process
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_config import (
+    MOE_LORA_PROJECTIONS,
     get_normalized_target_modules,
     load_adapter_config,
 )
@@ -225,24 +227,22 @@ def _is_routed_moe_layer(text_config: Any, layer: int) -> bool:
     )
 
 
-def _routed_expert_module_names(model_config: Any) -> list[str]:
-    """Every routed-expert projection name a PEFT regex can select, as the LoRA
-    resolver sees them (``resolve_regex_target_modules``)."""
+def _routed_expert_module_names(model_config: Any) -> Iterator[str]:
     text_config = model_config.hf_text_config
     num_experts = _routed_expert_count(model_config)
-    names = []
+    mlp = (
+        "block_sparse_moe"
+        if getattr(text_config, "model_type", None) == "mixtral"
+        else "mlp"
+    )
     for layer in range(text_config.num_hidden_layers):
         if not _is_routed_moe_layer(text_config, layer):
             continue
-        base = f"model.layers.{layer}.mlp.experts"
-        projections = ("gate_proj", "up_proj", "down_proj", "gate_up_proj")
-        names.extend(f"{base}.{proj}" for proj in projections)
-        names.extend(
-            f"{base}.{expert}.{proj}"
-            for expert in range(num_experts)
-            for proj in projections
-        )
-    return names
+        base = f"model.layers.{layer}.{mlp}.experts"
+        for proj in MOE_LORA_PROJECTIONS:
+            yield f"{base}.{proj}"
+            for expert in range(num_experts):
+                yield f"{base}.{expert}.{proj}"
 
 
 def _regex_targets_routed_experts(pattern: str, model_config: Any) -> bool:
