@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from typing import Any, Collection, Literal, NamedTuple, Optional, Tuple, Union
 
@@ -175,13 +176,21 @@ def _schema_types(
     return None
 
 
-def _admitted_value(value: Any, types: frozenset[str]) -> Any:
+def _admitted_value(value: Any, types: frozenset[str], raw: str) -> Any:
     """``value`` as the type set admits it, or ``_REJECTED``."""
     kind = _value_type(value)
     if kind == "number":
         if "number" in types:
             return value
-        return int(value) if "integer" in types and value.is_integer() else _REJECTED
+        if "integer" not in types:
+            return _REJECTED
+        # The float decoded by json.loads may have rounded away low bits or a
+        # fractional part. Check integrality and convert from the source text.
+        try:
+            exact = Decimal(raw.strip())
+        except InvalidOperation:
+            return _REJECTED
+        return int(exact) if exact == exact.to_integral_value() else _REJECTED
     return value if kind in types else _REJECTED
 
 
@@ -268,13 +277,13 @@ def _decode_value(raw: str, schema: Any, root_schema: Optional[dict]) -> Any:
             ):
                 return raw
             return value
-        value = _admitted_value(value, types)
+        value = _admitted_value(value, types, raw)
         if value is _REJECTED or not _is_valid(value, schema, root_schema):
             return raw
         return value
     if value is None:
         return None if "null" in types else raw
-    value = _admitted_value(value, types)
+    value = _admitted_value(value, types, raw)
     return raw if value is _REJECTED else value
 
 
