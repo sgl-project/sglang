@@ -37,6 +37,9 @@ TK_REPS = 8
 # Vectorized pub: with pub, the engine stores FC2 rows 8 B per lane per ring and the shared-down rows from an smem
 # stage (q38fce_front opts vp, vs); the ring bits are the same.
 _VP = True
+# FC1 -> FC2 line poll (q38fce_tep opt pg): warps 5-6 start polling after this CTA's own first FC1 accumulator (poll
+# timing only, bitwise).
+_PG = True
 _arm = None  # (wgu, wd, norm) for the next decode_front.run
 _out = None  # the engine's shared partial for the call that armed it
 _R: dict = {}
@@ -87,11 +90,12 @@ def disarm():
 
 def _opts(ll, pub=False, tk=False, vp=False):
     return (ENGINE_OPTS + (("ll",) if ll else ()) + (("pub",) if pub else ()) + (TK_OPTS if tk else ())
-            + (("vp", "vs") if pub and vp else ()))
+            + (("vp", "vs") if pub and vp else ()) + (("pg",) if _PG else ()))
 
 
 def _key(idx, rows, maxt, ll, pub, tk=False):
-    return (idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
+    return ((idx, rows, maxt, ll, pub) + (("tk",) if tk else ()) + (("vp",) if pub and _VP else ())
+            + (("pg",) if _PG else ()))
 
 
 def _runner(dev, rows, maxt, ll, pub=False, tk=False):
@@ -100,6 +104,8 @@ def _runner(dev, rows, maxt, ll, pub=False, tk=False):
         from sglang.kernels.ops.moe.q38fce_front import FceFrontRunner
 
         _R[key] = FceFrontRunner(dev, rows, maxt, opts=_opts(ll, pub, tk, "vp" in key))
+        logger.info("FC engine runner: rows=%d ll=%d pub=%d tk=%d opts=%s", rows, ll, pub, tk,
+                    ",".join(sorted(_R[key].k.opts)))
     return _R[key]
 
 

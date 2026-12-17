@@ -44,6 +44,7 @@ from ..trtllm_cute.moe_decode_front import (_SORT16, _key1, _max_u32, _min_u32, 
 # routed; M <= 6), [62 + q] quant CTA q done.
 LL_TILE, LL_QF, LL_WORDS = 2, 62, 64
 _QX_BAR = 5                   # MOEC11 tq: warp 0 (quant acquired, tag, x copy) -> warps 4-7 (160 threads)
+_SHW_BAR = 6                  # MOEC14 shw: warps 4-7's pair partials -> warps 0-3's sums (256 threads)
 TK_REPS = 8                   # MOEC11 tr: staging replicas (rows 4 r + m of the front's [32, 512] buffer; 0 = router)
 C_LL = 112                    # ctrl word: CTAs done reading the LL words (the last one clears them)
 
@@ -206,7 +207,7 @@ NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
 XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
-         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+         "pub", "tk", "tkb", "tkc", "tq", "tr", "g1", "vp", "vs", "shd", "shw")                # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
                               # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
                               # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
@@ -214,8 +215,15 @@ XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu",
                               # pub: MOEC8 F form (see the module docstring); tk: MOEC10 TKE (top-k in the engine,
                               # see _front_tables_tk; needs ll, M == 4)
 RING_MAXR = 8                 # hcpf_finred ring: rows per source
+M12OPTS = ("pg", "sfh", "sf4", "sfb", "sbx", "sbxn", "s2a", "fs", "fsw", "fsn", "ps", "sb4", "sbr", "k128",  # MOEC12 rig opts handled by q38fce_tep.FceTep (pass through to it)
+           "xsd", "xpb",      # MOEC12 timing probes (outputs not valid): xsd = no shared down at all (no S spin, act
+                              # load, dot or store); xpb = shared down computed, its stores skipped
+           "xnx", "xnc",      # xnx = pair CTAs skip the x bulk copy (stale smem x); xnc = pairs skip the gate_up dot
+           "xg")              # xg (bitwise): pair warps read their x chunks with ld.global.cg (no bulk copy into smem)
 KQ = H * 2 // 16 // EPI_WARPS  # 16 B chunks of a pair row per warp in pq (80)
 QPL = (KQ + 31) // 32         # chunk slots per lane in pq (3)
+SHD = 12                      # MOEC14 shd: CTAs holding the shared gate_up pairs (routed jobs on SHD .. G - 1: 200 at G 212)
+SHD_P = -(-NPT // SHD)        # pairs per shd CTA, at most (14)
 
 
 class FceFront(fe.FceTep):
@@ -235,6 +243,11 @@ class FceFront(fe.FceTep):
         self.ll = "ll" in self.opts
         self.llw = self.ll and "llw" in self.opts
         self.wu = "wu" in self.opts
+        self.xsd = "xsd" in self.opts
+        self.xpb = "xpb" in self.opts
+        self.xnx = "xnx" in self.opts
+        self.xnc = "xnc" in self.opts
+        self.xg = "xg" in self.opts
         # LL words: the front's aux area, (maxt + 1) * TILE + 2 maxt + 2 + 64 words past p2t; its quant CTAs
         self.aux_off = ((maxt + 1) * TILE + 2 * maxt + 2 + 64) * 4
         self.nq = -(-(M * (H // 16)) // 640)
@@ -263,6 +276,21 @@ class FceFront(fe.FceTep):
             self.L.tkm = d3._round_up(self.L.smem, 16)
             self.L.tkt = self.L.tkm + NLOC * 4   # stamped builds: 8 globaltimer words of the tk phase
             self.L.smem = d3._round_up(self.L.tkt + 8 * 4, 16)
+            assert self.L.smem <= 232448, self.L.smem
+        # MOEC14 shd (bitwise vs pq): the 160 gate_up pairs only on CTAs 0 .. SHD - 1 (pairs bidx NPT / SHD ..), with pq's
+        # per-pair arithmetic (4-warp K split, _wsum, warp-order sum); their gate / up rows bulk-copied at entry into the
+        # routed operand region (a1 .. b2, unused there), x from the pair x copy; routed jobs on CTAs SHD .. G - 1
+        self.shd = "shd" in self.opts
+        self.shw = "shw" in self.opts   # shd variant: warps 4-7 of the shd CTAs take the odd pairs after their tables
+        assert self.shd or not self.shw
+        if self.shd:
+            assert self.pq and not (self.pl or self.np or self.xg or self.xnx or self.xnc or "ph" in self.opts)
+            self.D = SHD
+            self.npc, self.p0 = SHD, 0
+            assert self.L.a1 + 2 * SHD_P * H * 2 <= self.L.b2, self.L.b2
+            assert SHD_P * 64 * 4 <= EPI_WARPS * 32 * (self.nb + 1) * 4   # per-pair partials in tbuf
+            self.L.wbar = d3._round_up(self.L.smem, 8)
+            self.L.smem = d3._round_up(self.L.wbar + 8, 16)
             assert self.L.smem <= 232448, self.L.smem
         # rig variants (bitwise; the tagged-word poll still validates): tkb = 200 ns backoff between staging polls;
         # tkc = warp 4 first waits for the front GEMM CTAs' done counter (LL word 2; front opt tkc), then one read
@@ -311,6 +339,13 @@ class FceFront(fe.FceTep):
                     cnt = 2
                 cute.arch.mbarrier_init(self._fb(base, i), cnt)
             cute.arch.mbarrier_init(xbar, 1)
+            if cutlass.const_expr(self.sfh):
+                cute.arch.mbarrier_init(self._bsf(base), 1)
+            if cutlass.const_expr(self.shd):
+                cute.arch.mbarrier_init(sptr(base + L.wbar, Int64, 8), 1)
+            if cutlass.const_expr(self.fs):
+                for g in cutlass.range_constexpr(20):
+                    cute.arch.mbarrier_init(self._bg(base, g // 10, g % 10), self.fsc[g % 10])
             cute.arch.mbarrier_init_fence()
         if warp == MMA_WARP:
             cute.arch.alloc_tmem(TMEM_COLS, misc.iterator + d3._M_TMEM)
@@ -325,7 +360,9 @@ class FceFront(fe.FceTep):
         if cutlass.const_expr(self.pq):
             item = bidx - self.p0
         if warp < EPI_WARPS:
-            if cutlass.const_expr(self.pq):
+            if cutlass.const_expr(self.shd):
+                pass   # the shd CTAs' pair rows go to smem (below)
+            elif cutlass.const_expr(self.pq):
                 if bidx >= self.p0 and bidx < self.p0 + self.npc:
                     for i in cutlass.range_constexpr(QPL):
                         cc = lane + 32 * i
@@ -367,6 +404,12 @@ class FceFront(fe.FceTep):
         _fence_before()
         cute.arch.barrier()
         _fence_after()
+        if cutlass.const_expr(self.shd):   # static weights: before any wait
+            if bidx < SHD and tidx == 0:
+                s0 = bidx * NPT // SHD
+                cute.arch.mbarrier_arrive_and_expect_tx(sptr(base + L.wbar, Int64, 8), 2 * SHD_P * H * 2)
+                d3.bulk_g2s(base + L.a1, wgu + Int64(s0) * (H * 2), SHD_P * H * 2, base + L.wbar)
+                d3.bulk_g2s(base + L.a1 + SHD_P * H * 2, wgu + Int64(NPT + s0) * (H * 2), SHD_P * H * 2, base + L.wbar)
         if cutlass.const_expr(not self.ll or self.llw):
             cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.ts):
@@ -387,7 +430,7 @@ class FceFront(fe.FceTep):
                 if warp == 0:
                     self._tq_quant(p2t, ctrl, x, xrow, base, xbar, xbar_a)
             if cutlass.const_expr(not self.pl and not self.np):
-                self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
+                self._pairs_f(wv, item, base, act, ctrl, xbar, tsb, x, xrow)
             bar_sync(_TAB_BAR, THREADS)
             tag = misc[d3._M_TAG]
             self._e_epi_f(a1, a2, norm, lines, g2, base, misc[d3._M_NV], tag, dv, wv, item, xbar, act, sh, ctrl, tsb)
@@ -415,6 +458,10 @@ class FceFront(fe.FceTep):
                 self._e_poll(lines, base, nv, tag)
             if warp == PROD_WARP:
                 self._e_produce(tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
+            if cutlass.const_expr(self.shw):
+                if bidx < SHD:
+                    self._wait(xbar, 0)
+                    self._pair_d(base, act, bidx, True)
         _fence_before()
         cute.arch.barrier()
         if cutlass.const_expr(self.ll):
@@ -513,9 +560,12 @@ class FceFront(fe.FceTep):
                 if cutlass.const_expr(not self.np):
                     if bidx >= self.p0 and bidx < self.p0 + self.npc:
                         _fence_proxy_async_global()   # x (a prior grid's generic writes, acquired above) -> bulk copy
-                        cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
-                        for m in cutlass.range_constexpr(self.M):
-                            d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
+                        if cutlass.const_expr(self.xnx or self.xg):   # xg: the pair warps load x themselves
+                            cute.arch.mbarrier_arrive(xbar)
+                        else:
+                            cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
+                            for m in cutlass.range_constexpr(self.M):
+                                d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
         cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
         if warp == STG_WARP + 1:   # warp 6 counts (an L2 round trip off warp 5's x staging; warp 6 next polls FC2 input)
             old = Int32(0)
@@ -708,7 +758,7 @@ class FceFront(fe.FceTep):
         return mk
 
     @cute.jit
-    def _pairs_f(self, wv, item, base, act, ctrl, xbar, tsb):
+    def _pairs_f(self, wv, item, base, act, ctrl, xbar, tsb, x=None, xrow=None):
         """Warps 0-3 of CTAs < NPC: one shared gate_up pair per warp (x from this CTA's bulk copy), then count S."""
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -717,8 +767,12 @@ class FceFront(fe.FceTep):
             if cutlass.const_expr(self.ts):
                 if tidx == 0:
                     self._tsv(tsb, TS_SLOTS + 0, fe._gtimer())     # x ready (overwrites the entry clock)
-            if cutlass.const_expr(self.pq):
-                self._pair_q(wv, item, base, act)
+            if cutlass.const_expr(self.xnc):
+                pass
+            elif cutlass.const_expr(self.shd):
+                self._pair_d(base, act, bidx)
+            elif cutlass.const_expr(self.pq):
+                self._pair_q(wv, item, base, act, x, xrow)
             else:
                 self._pair(wv, item, base, act)
             if cutlass.const_expr(self.ts):
@@ -731,7 +785,7 @@ class FceFront(fe.FceTep):
                     self._ts(tsb, 9)
 
     @cute.jit
-    def _pair_q(self, wv, j, base, act):
+    def _pair_q(self, wv, j, base, act, x=None, xrow=None):
         """pq: warp q's quarter of gate row j and up row IS + j (chunks KQ q ..) for all rows -> fp32 partials in smem
         (the acts region, free until this CTA's shared down); warp 0 sums the 4 in warp order and stores
         act[m, j] = bf16(silu(bf16 g) * bf16 u)."""
@@ -741,10 +795,21 @@ class FceFront(fe.FceTep):
         lane = cute.arch.lane_idx()
         ag = [Float32(0.0)] * self.M
         au = [Float32(0.0)] * self.M
+        xr = cute.make_rmem_tensor((QPL * self.M, 4), Int32)
+        if cutlass.const_expr(self.xg):   # every x chunk of this lane in flight at once (L2: written by a prior grid)
+            for i in cutlass.range_constexpr(QPL):
+                cq = cutlass.min(lane + 32 * i, Int32(KQ - 1)) + KQ * warp
+                for m in cutlass.range_constexpr(self.M):
+                    q = ld_global_v4(x + Int64(xrow) * (2 * m) + cq * 16)
+                    for z in cutlass.range_constexpr(4):
+                        xr[i * self.M + m, z] = q[z]
         for i in cutlass.range_constexpr(QPL):
             cq = cutlass.min(lane + 32 * i, Int32(KQ - 1)) + KQ * warp
             for m in cutlass.range_constexpr(self.M):
-                xv = isl.ld_shared_v4(base + L.xs + m * (H * 2) + cq * 16)
+                if cutlass.const_expr(self.xg):
+                    xv = [xr[i * self.M + m, z] for z in range(4)]
+                else:
+                    xv = isl.ld_shared_v4(base + L.xs + m * (H * 2) + cq * 16)
                 for z in cutlass.range_constexpr(4):
                     wg = wv[z, i]
                     wu = wv[z, QPL + i]
@@ -771,6 +836,79 @@ class FceFront(fe.FceTep):
                 gb = isl.as_f32(d3.bf16_bits_from_f32(g) << 16)
                 ub = isl.as_f32(d3.bf16_bits_from_f32(u) << 16)
                 isl.st_global_u16(act + (Int64(lane) * IS + j) * 2, d3.bf16_bits_from_f32(isl.silu_mul(gb, ub)))
+
+    @cute.jit
+    def _pair_d(self, base, act, bidx, hi=False):
+        """shd, CTA bidx < SHD: pairs j = s + p (s = bidx NPT / SHD, p < n) with _pair_q's arithmetic (warp q: K quarter
+        q, lane chunks lane + 32 i, the clamped chunk's weights masked to 0, _wsum, warp-order sum); x in registers from
+        the pair x copy, gate / up rows from the smem stage (wbar), partials per pair in tbuf. All SHD_P slots are
+        computed (unrolled; a 13-pair CTA's 14th is the next CTA's first row, never stored). shw: warps 0-3 take the
+        even slots and warps 4-7 (hi) the odd ones; warps 0-3 then sum and store every pair."""
+        L = self.L
+        tidx, _, _ = cute.arch.thread_idx()
+        warp = self._warp(tidx)
+        lane = cute.arch.lane_idx()
+        wq = warp
+        if cutlass.const_expr(hi):
+            wq = warp - 4
+        s = bidx * NPT // SHD
+        n = (bidx + 1) * NPT // SHD - s
+        xr = cute.make_rmem_tensor((QPL * self.M, 4), Int32)
+        for i0 in cutlass.range_constexpr(QPL):
+            cx = cutlass.min(lane + 32 * i0, Int32(KQ - 1)) + KQ * wq
+            for m0 in cutlass.range_constexpr(self.M):
+                qx = isl.ld_shared_v4(base + L.xs + m0 * (H * 2) + cx * 16)
+                for z0 in cutlass.range_constexpr(4):
+                    xr[i0 * self.M + m0, z0] = qx[z0]
+        self._wait(sptr(base + L.wbar, Int64, 8), 0)
+        pt = _smem(base + L.tbuf, SHD_P * 64, Float32)
+        for p in cutlass.range_constexpr((1 if hi else 0), SHD_P, (2 if self.shw else 1)):
+            ag = [Float32(0.0)] * self.M
+            au = [Float32(0.0)] * self.M
+            for i in cutlass.range_constexpr(QPL):
+                cc = lane + 32 * i
+                keep = ((Int32(KQ - 1) - cc) >> 31) ^ Int32(-1)    # all ones for a valid chunk
+                cq = cutlass.min(cc, Int32(KQ - 1)) + KQ * wq
+                qg = isl.ld_shared_v4(base + L.a1 + p * (H * 2) + cq * 16)
+                qu = isl.ld_shared_v4(base + L.a1 + (SHD_P + p) * (H * 2) + cq * 16)
+                for m in cutlass.range_constexpr(self.M):
+                    for z in cutlass.range_constexpr(4):
+                        wg = qg[z] & keep
+                        wu = qu[z] & keep
+                        xl = isl.lo_f(xr[i * self.M + m, z])
+                        xh = isl.hi_f(xr[i * self.M + m, z])
+                        ag[m] = isl.fma_f32(isl.lo_f(wg), xl, ag[m])
+                        ag[m] = isl.fma_f32(isl.hi_f(wg), xh, ag[m])
+                        au[m] = isl.fma_f32(isl.lo_f(wu), xl, au[m])
+                        au[m] = isl.fma_f32(isl.hi_f(wu), xh, au[m])
+            sel_g = Int32(0)
+            sel_u = Int32(0)
+            for m in cutlass.range_constexpr(self.M):
+                sel_g = isl.sel_eq(lane, Int32(m), isl.f32_bits(self._wsum(ag[m])), sel_g)
+                sel_u = isl.sel_eq(lane, Int32(m), isl.f32_bits(self._wsum(au[m])), sel_u)
+            if lane < self.M:
+                pt[p * 64 + (2 * wq) * 8 + lane] = isl.as_f32(sel_g)
+                pt[p * 64 + (2 * wq + 1) * 8 + lane] = isl.as_f32(sel_u)
+        if cutlass.const_expr(hi):
+            bar_arrive(_SHW_BAR, THREADS)
+        else:
+            if cutlass.const_expr(self.shw):
+                bar_sync(_SHW_BAR, THREADS)
+            else:
+                cute.arch.barrier(barrier_id=d3._EPI_BAR, number_of_threads=EPI_WARPS * 32)
+            pp = warp
+            while pp < n:
+                if lane < self.M:
+                    o = pp * 64
+                    g = isl.add_rn(isl.add_rn(isl.add_rn(pt[o + lane], pt[o + 16 + lane]), pt[o + 32 + lane]),
+                                   pt[o + 48 + lane])
+                    u = isl.add_rn(isl.add_rn(isl.add_rn(pt[o + 8 + lane], pt[o + 24 + lane]), pt[o + 40 + lane]),
+                                   pt[o + 56 + lane])
+                    gb = isl.as_f32(d3.bf16_bits_from_f32(g) << 16)
+                    ub = isl.as_f32(d3.bf16_bits_from_f32(u) << 16)
+                    isl.st_global_u16(act + (Int64(lane) * IS + s + pp) * 2,
+                                      d3.bf16_bits_from_f32(isl.silu_mul(gb, ub)))
+                pp += 4
 
     @cute.jit
     def _sdown_f(self, dv, act, sh, ctrl, base, tag, tsb):
@@ -816,7 +954,7 @@ class FceFront(fe.FceTep):
                 if lane < self.M:
                     if cutlass.const_expr(self.vs):
                         stg[lane * 16 + (hr - h0)] = san16(fe.bf16_bits_from_f32(sel))
-                    else:
+                    elif cutlass.const_expr(not self.xpb):
                         self._pub_sh(base, lane, hr, fe.bf16_bits_from_f32(sel), sh)
         if cutlass.const_expr(self.vs):
             # row m's columns h0 .. h1 - 1 are contiguous in each ring: warp w stores ring w, two rows of 16 columns
@@ -906,7 +1044,7 @@ class FceFront(fe.FceTep):
         """Warps 0-3: FC1 jobs -> LL lines; this CTA's shared-down rows; FC2 units -> g2 rows (FceTep._e_epi)."""
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
-        bidx, _, _ = cute.arch.block_idx()
+        bidx = self._rb()   # MOEC14 shd: routed index
         warp = self._warp(tidx)
         lane = cute.arch.lane_idx()
         tl = self._misc(base)[d3._M_TMEM] + ((warp * 32) << 16)
@@ -935,10 +1073,10 @@ class FceFront(fe.FceTep):
                     if lane == 0:
                         self._ts(tsb, 7)
             i += 1
-            j += self.G
+            j += self.Gr
         if cutlass.const_expr(self.pl and not self.np):
             self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
-        if cutlass.const_expr(not self.np):
+        if cutlass.const_expr(not self.np and not self.xsd):
             self._sdown_f(dv, act, sh, ctrl, base, tag, tsb)
         i = Int32(0)
         j = self._f2(bidx)
@@ -953,7 +1091,7 @@ class FceFront(fe.FceTep):
                     self._ts(tsb, 8)
             self._fc2_g2(tl + fe.ACC2 + 8 * i, u, _ldg(a2 + Int64(e) * 4, Float32), v, mask[e], g2)
             i += 1
-            j += self.G
+            j += self.Gr
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._ts(tsb, 12)
@@ -964,7 +1102,7 @@ class FceFrontRunner:
     bf16 rows at the front's e2p, sh [M, 2560] bf16 (this rank's shared partial, pre-gate)."""
 
     def __init__(self, dev, M, maxt, ts=False, nts=1, opts=OPTS):
-        assert all(o in OPTS + XOPTS for o in opts), opts
+        assert all(o in OPTS + XOPTS + M12OPTS for o in opts), opts
         props = torch.cuda.get_device_properties(dev)
         # MOEC11 g1: grid = SMs - 1, so no engine CTA waits for the router CTA's SM (it entered ~0.5 us after the
         # router's exit, and under tk its FC job / shared-down slice became the layer's critical chain)

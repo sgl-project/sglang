@@ -17,6 +17,7 @@ from sglang.srt.kernel_plugins.nvidia.binding import (
 from sglang.srt.layers.dp_attention import (
     DpPaddingMode,
     deployment_attn_dp_size,
+    is_sm107_tep,
     set_dp_buffer_len,
     set_is_extend_in_batch,
 )
@@ -1003,8 +1004,8 @@ class EAGLEDraftCudaGraphRunner(DecodeCudaGraphRunner):
 
         inputs_staged = inputs_staged and bs == raw_bs
         global_filled = False
-        # SGLANG_Q38_EAGER2_R2 (read per call): the input copy and the per-step QSA draft metadata as one launch
-        e2 = _eager2.R2 and frame is None
+        # SGLANG_Q38_EAGER2_R2 or Rubin TEP: the input copy and the per-step QSA draft metadata as one launch
+        e2 = (_eager2.R2 or is_sm107_tep()) and frame is None
         if e2:
             _eager2.begin("R2")
         staged = frame is not None or (

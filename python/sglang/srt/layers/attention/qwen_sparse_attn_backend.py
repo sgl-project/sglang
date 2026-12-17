@@ -99,9 +99,8 @@ _QSA4_K14F = os.environ.get("SGLANG_QSA4_K14F", "0") == "1"
 # - DDX: the MTP draft decode passes on pool_decode_e4m3's lookup mode (cast write, split-K over the borrowed
 #   selection + drafted tail, merge with the output gate) instead of casts + pack + trtllm; its q/k norm-rope launch
 #   also stores the new K/V into the E4M3 pool (rope_kv_write_target).
-# QSA5 MAPPF (default off): pool_decode_e4m3's split-K prefetches the row's req_to_token entries to L2
-# before its PDL wait (verify, DEX, DDX).
-_QSA5_MAPPF = os.environ.get("SGLANG_QSA5_MAPPF", "0") == "1"
+# Rubin TEP: pool_decode_e4m3's split-K prefetches the row's req_to_token entries to L2 before its PDL wait
+# (verify, DEX, DDX; map_pf, the same bits).
 
 
 def _k14_tp_ok() -> bool:
@@ -2079,7 +2078,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     qkf, kc, vc, self.req_to_token_pool.req_to_token, row_requests.to(torch.int32),
                     indices if tok_in else indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
                     indexer.decode_logical_positions, loc.to(torch.int64), layer.scaling,
-                    ratio=self.compress_ratio, token_indices=tok_in, map_pf=_QSA5_MAPPF,
+                    ratio=self.compress_ratio, token_indices=tok_in, map_pf=is_sm107_tep(),
                 )
                 _log_qsa_mtp_batched_once("QSA12 QKF fold %s tok_in=%s" % (forward_batch.forward_mode, tok_in), rows)
                 return output, True
@@ -2096,7 +2095,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 q3, kc, vc, self.req_to_token_pool.req_to_token, row_requests.to(torch.int32),
                 indices if tok_in else indices.to(torch.int32).contiguous(), metadata.sequence_lengths,
                 indexer.decode_logical_positions, loc.to(torch.int64), layer.scaling,
-                ratio=self.compress_ratio, gate=merge_gate, token_indices=tok_in, q_post=q_post, map_pf=_QSA5_MAPPF,
+                ratio=self.compress_ratio, gate=merge_gate, token_indices=tok_in, q_post=q_post, map_pf=is_sm107_tep(),
             )
         else:
             from sglang.srt.layers.attention.qsa.pool_decode import qsa_pool_sparse_decode
@@ -2441,7 +2440,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if prestored and merge_gate is not None and rows <= pool_decode_e4m3_qkf.MAX_ROWS:
                 output = pool_decode_e4m3_qkf.sparse_decode_e4m3_lookup_qkf(
                     qkf, kc, vc, self.req_to_token_pool.req_to_token, row_requests, indices,
-                    metadata.sequence_lengths, loc, layer.scaling, map_pf=_QSA5_MAPPF,
+                    metadata.sequence_lengths, loc, layer.scaling, map_pf=is_sm107_tep(),
                 )
                 _log_qsa_mtp_batched_once("QSA12 QKF fold draft decode", rows)
                 return output, True
@@ -2461,7 +2460,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             k.dtype != kc.dtype, merge_gate is not None, prestored), rows)
         output = pool_decode_e4m3.sparse_decode_e4m3_lookup(
             q3, kc, vc, self.req_to_token_pool.req_to_token, row_requests, indices, metadata.sequence_lengths, loc,
-            layer.scaling, gate=merge_gate, q_post=prestored, map_pf=_QSA5_MAPPF,
+            layer.scaling, gate=merge_gate, q_post=prestored, map_pf=is_sm107_tep(),
         )
         if merge_gate is not None:
             return output, True

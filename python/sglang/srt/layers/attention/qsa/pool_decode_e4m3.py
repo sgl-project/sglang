@@ -833,6 +833,11 @@ def _compiled_splitk(rows, q_shape, q_stride, group, width, n_splits, tps, scale
                      map_pf=False):
     """lookup: None (block indices), or (tail, idx_shape, req_dtype, lreq_dtype, cap_len, lq_dtype) for an MTP
     draft decode lookup."""
+    if map_pf:  # one line per compiled key
+        import logging
+
+        logging.getLogger(__name__).info("QSA split-K req_to_token prefetch (map_pf) in use: rows=%d splits=%d lookup=%s",
+                                         rows, n_splits, lookup is not None)
     kern = _SplitKKernel(group=group, width=width, splits=n_splits, tps=tps, scale=scale, ib=ib,
                          ratio=ratio, map_width=map_shape[1], num_slots=num_slots,
                          k_strides=k_strides, v_strides=v_strides, pdl=pdl,

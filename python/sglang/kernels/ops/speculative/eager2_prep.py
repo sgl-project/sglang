@@ -1,8 +1,10 @@
 """EAGER2 stage 2 (eager/README.md): one launch per eager region between the decode CUDA graphs.
 
 Regions:
-  R1  draft extend runner: graph-input field copy + QSA layout + QSA row metadata (mode 2); SGLANG_Q38_EAGER2_R1
-  R2  draft decode runner: field copy + multi-step QSA draft metadata (mode 0, one job per step); SGLANG_Q38_EAGER2_R2
+  R1  draft extend runner: graph-input field copy + QSA layout + QSA row metadata (mode 2); SGLANG_Q38_EAGER2_R1,
+      and on Rubin TEP when the post-verify graph staged the draft extend inputs (QSA layout + row metadata only)
+  R2  draft decode runner: field copy + multi-step QSA draft metadata (mode 0, one job per step); SGLANG_Q38_EAGER2_R2,
+      on by default for Rubin TEP decode
   R3  target verify runner: field copy + QSA row metadata (mode 1) + mamba replay state indices; on by default
       for Rubin TEP decode, with the GDN track-index refresh as a field of the same launch
 
@@ -29,8 +31,6 @@ logger = logging.getLogger(__name__)
 
 R1 = os.environ.get("SGLANG_Q38_EAGER2_R1", "0") == "1"
 R2 = os.environ.get("SGLANG_Q38_EAGER2_R2", "0") == "1"
-# R1 also when the post-verify graph staged the draft extend inputs: QSA layout + row metadata as one launch
-R1S = os.environ.get("SGLANG_Q38_EAGER2_R1S", "0") == "1"
 
 _MAX_COPY = 20
 _MAX_QSA = 4
@@ -59,7 +59,7 @@ def build() -> None:
     _module()
 
 
-if R1 or R2 or R1S:
+if R1 or R2:
     build()
 
 
@@ -455,5 +455,5 @@ def flush() -> None:
         r.dsts, r.srcs, r.copy_desc, r.dst_key, r.qsa, r.mamba = [], [], [], (), [], None
 
 
-__all__ = ["R1", "R2", "R1S", "build", "defer_tail_copy", "begin", "end", "active", "flush", "defer_copy", "defer_qsa", "defer_draft_qsa",
+__all__ = ["R1", "R2", "build", "defer_tail_copy", "begin", "end", "active", "flush", "defer_copy", "defer_qsa", "defer_draft_qsa",
            "defer_mamba", "STATS"]
