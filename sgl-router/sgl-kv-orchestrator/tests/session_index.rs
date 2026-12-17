@@ -1,25 +1,32 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 The SGLang Authors
 // SPDX-License-Identifier: Apache-2.0
 
-use serde_json::{from_value, json};
-use sgl_kv_orchestrator::{models::SessionIdentity, protocol::HASH_SCHEME, session_index::*};
+use serde_json::json;
+use sgl_kv_orchestrator::{
+    models::{Compatibility, SessionIdentity},
+    protocol::HASH_SCHEME,
+    session_index::*,
+};
 
 fn index() -> SessionIndex {
-    let limits = json!({
-        "max_sessions": 2,
-        "max_branches": 1,
-        "max_requests": 2,
-        "max_token_material_bytes": 32,
-        "max_claims": 1,
-        "max_intents": 1,
-        "max_identifier_bytes": 128,
-        "max_components": 1,
-    });
-    SessionIndex::new(from_value(limits).unwrap())
+    SessionIndex::new(SessionLimits {
+        max_sessions: 2,
+        max_branches: 1,
+        max_requests: 2,
+        max_token_material_bytes: 32,
+        max_claims: 1,
+        max_intents: 1,
+        max_identifier_bytes: 128,
+        max_components: 1,
+    })
 }
 
 fn task(id: &str) -> SessionIdentity {
-    from_value(json!({"caller_id": "router", "incarnation": "i", "session_id": id})).unwrap()
+    SessionIdentity {
+        caller_id: "router".into(),
+        session_id: id.into(),
+        incarnation: "i".into(),
+    }
 }
 
 fn request(id: &str) -> RequestIdentity {
@@ -29,23 +36,23 @@ fn request(id: &str) -> RequestIdentity {
     }
 }
 
-fn association(rev: u64, branch: &str, id: &str) -> Association {
+fn association(revision: u64, branch: &str, id: &str) -> Association {
     Association {
         session: task("child"),
-        session_revision: rev,
+        session_revision: revision,
         branch_id: branch.into(),
-        branch_revision: rev,
+        branch_revision: revision,
         request: Some(request(id)),
-        tokens: vec![rev as u32; 5],
+        tokens: vec![revision as u32; 5],
         original_end: 5,
-        compatibility: from_value(json!({
-            "namespace": "w",
-            "layout_id": "full",
-            "page_size": 2,
-            "components": ["full"],
-            "hash_scheme": HASH_SCHEME,
-        }))
-        .unwrap(),
+        compatibility: Compatibility {
+            namespace: "w".into(),
+            cache_salt: None,
+            layout_id: "full".into(),
+            page_size: 2,
+            components: vec!["full".into()],
+            hash_scheme: HASH_SCHEME.into(),
+        },
     }
 }
 

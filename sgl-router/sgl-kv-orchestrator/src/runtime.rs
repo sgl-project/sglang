@@ -328,31 +328,3 @@ impl Actor {
         });
     }
 }
-
-#[cfg(test)]
-pub(crate) fn test_config() -> OrchestrationConfig {
-    serde_json::from_value(json!({
-        "caller_id": "test",
-        "hint_endpoint": "tcp://127.0.0.1:0",
-        "hint_secret": "testing",
-        "control_bearer": "test",
-        "queue_capacity": 4,
-        "max_operations": 8,
-        "max_workers": 1,
-        "max_engine_bytes": 8192,
-        "rpc_timeout_ms": 500,
-        "poll_ms": 10,
-        "operation_ttl_ms": 2000,
-        "limits": {
-            "max_sessions": 4,
-            "max_branches": 4,
-            "max_requests": 4,
-            "max_token_material_bytes": 8192,
-            "max_claims": 4,
-            "max_intents": 4,
-            "max_identifier_bytes": 128,
-            "max_components": 4,
-        },
-    }))
-    .unwrap()
-}

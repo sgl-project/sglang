@@ -23,6 +23,7 @@ mod grpc_routing;
 mod h2c_forward;
 mod header_forwarding;
 mod inbound_h2c;
+mod kv_orchestration;
 mod messages_api;
 mod openai_generate;
 mod pd_bootstrap_injection;
@@ -39,5 +40,3 @@ mod shared_prefill_admission;
 mod sticky_input_ids;
 mod sticky_routing;
 mod timeout;
-
-mod kv_orchestration;

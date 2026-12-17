@@ -169,6 +169,13 @@ impl Runtime {
     /// caller is trusted; body caller_id is never consulted. Incarnations are
     /// explicit, so legacy session_id alone remains an unknown lifecycle signal.
     pub fn extract(&self, body: Bytes) -> Result<(Bytes, Option<KvContext>), String> {
+        Self::extract_context(body, self.config.limits.max_identifier_bytes)
+    }
+
+    fn extract_context(
+        body: Bytes,
+        max_identifier_bytes: usize,
+    ) -> Result<(Bytes, Option<KvContext>), String> {
         if !may_have_kv_context(&body) {
             return Ok((body, None));
         }
@@ -190,7 +197,7 @@ impl Runtime {
             &meta.request_id,
             &meta.request_incarnation,
         ] {
-            if id.is_empty() || id.len() > self.config.limits.max_identifier_bytes {
+            if id.is_empty() || id.len() > max_identifier_bytes {
                 return Err("invalid kv_context identity".into());
             }
         }
@@ -277,13 +284,10 @@ fn may_have_kv_context(body: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn extract_skips_unmarked_bodies_and_scans_escaped_keys() {
-        let runtime = Runtime::start(crate::runtime::test_config(), Vec::new)
-            .await
-            .unwrap();
+    #[test]
+    fn extract_skips_unmarked_bodies_and_scans_escaped_keys() {
         let body = Bytes::from_static(br#"{"incomplete": "#);
-        let (returned, context) = runtime.extract(body.clone()).unwrap();
+        let (returned, context) = Runtime::extract_context(body.clone(), 128).unwrap();
         assert_eq!(returned.as_ptr(), body.as_ptr());
         assert_eq!(returned, body);
         assert!(context.is_none());
