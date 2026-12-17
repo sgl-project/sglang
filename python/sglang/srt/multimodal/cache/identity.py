@@ -16,16 +16,26 @@ from urllib.parse import unquote, urlparse
 import numpy as np
 import torch
 import transformers
-from PIL import Image
+from PIL import ExifTags, Image
 
 from sglang.srt.environ import envs
-from sglang.srt.multimodal.cache.digest import dataclass_items, structured_digest
+from sglang.srt.multimodal.cache.digest import (
+    dataclass_items,
+    pil_exif_orientation,
+    structured_digest,
+)
 from sglang.srt.runtime_context import get_mm, get_model
 
 CONTENT_HASH_PREFIX = "sha256:"
 _SHA256_HEX_LENGTH = 64
 _MEDIA_ENVELOPE_FIELDS = frozenset(
     {"type", "format", "url", "image", "video", "audio", "content_hash"}
+)
+_EXIF_ORIENTATION_INFO_KEYS = (
+    "exif",
+    "Raw profile type exif",
+    "XML:com.adobe.xmp",
+    "xmp",
 )
 
 
@@ -80,6 +90,25 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         snapshot.load()
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
+    orientation = pil_exif_orientation(image)
+    for key in _EXIF_ORIENTATION_INFO_KEYS:
+        value = snapshot.info.get(key)
+        if isinstance(value, (bytearray, memoryview)):
+            snapshot.info[key] = bytes(value)
+    if pil_exif_orientation(snapshot) != orientation:
+        for key in _EXIF_ORIENTATION_INFO_KEYS:
+            snapshot.info.pop(key, None)
+        if orientation != 1:
+            exif = Image.Exif()
+            exif[ExifTags.Base.Orientation] = orientation
+            snapshot.info["exif"] = exif.tobytes()
+        try:
+            snapshot_exif = snapshot.getexif()
+            snapshot_exif.clear()
+            if orientation != 1:
+                snapshot_exif[ExifTags.Base.Orientation] = orientation
+        except Exception:
+            pass
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -101,6 +130,7 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         palette_mode,
         palette,
         transparency_payload,
+        str(orientation).encode(),
         payload,
     )
     return MediaSnapshot(snapshot, digest, len(payload), "pil")
