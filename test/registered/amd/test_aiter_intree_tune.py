@@ -98,6 +98,25 @@ class TestHipblasltRows(CustomTestCase):
                     self.assertEqual(out["M"].tolist(), kept)
 
 
+class TestSwigluLimitRows(CustomTestCase):
+    def test_rows_are_ones_aiter_accepts_under_a_clamp(self):
+        """aiter raises on a clamp-tagged row that is one-stage, split-K or not a SiLU
+        gate-up instance, and reads a row only under the tag of its limit."""
+        table = tables.FMOE_SWIGLU_LIMIT
+        rows = tables.read_intree_rows(table, table.csv_paths())
+        self.assertGreater(len(rows), 0)
+        self.assertFalse(rows.duplicated(subset=list(table.key_cols)).any())
+        self.assertTrue(rows["_tag"].str.fullmatch(r"swiglu_limit=[0-9.]+").all())
+        self.assertFalse(rows["run_1stage"].astype(bool).any())
+        self.assertTrue((rows["ksplit"] <= 1).all())
+        self.assertTrue(rows["kernelName1"].str.contains("_silu_").all())
+        self.assertFalse(rows["kernelName1"].str.contains("Splitk").any())
+        # the two stages share one sort, so both kernels are built for the row's block_m
+        for stage, col in (("gemm1", "kernelName1"), ("gemm2", "kernelName2")):
+            block_m = rows[col].str.extract(rf"_{stage}_\d+x(\d+)x")[0].astype(int)
+            self.assertEqual(block_m.tolist(), rows["block_m"].tolist())
+
+
 def _aiter_commit() -> str:
     try:
         version = importlib.metadata.version("amd-aiter")
@@ -141,6 +160,8 @@ class TestInTreeTables(CustomTestCase):
             with self.subTest(table.name):
                 rows = tables.read_intree_rows(table, csvs)
                 self.assertFalse(rows.duplicated(subset=list(table.key_cols)).any())
+                if not hasattr(AITER_CONFIGS, table.attr):
+                    continue  # an older aiter without this table
                 stats, path = tables.install_intree_table(
                     table, csvs, out_dir=os.path.join(self.tmp, "out")
                 )

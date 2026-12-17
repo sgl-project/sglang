@@ -707,14 +707,17 @@ class LogitsProcessor(nn.Module):
         # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
         self.verify_lm_head = None
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
-        self._sharded_verify_eligible = (
-            _runtime_optimized_vocab_shards_enabled()
-            and self.do_tensor_parallel_all_gather
+        # the LM head's output is a plain TP all-gather of per-rank vocab shards
+        self._vocab_shards_eligible = (
+            self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
             and not return_full_logits
             and self._lm_head_vp_group is None
+        )
+        self._sharded_verify_eligible = (
+            _runtime_optimized_vocab_shards_enabled() and self._vocab_shards_eligible
         )
         # A speculative worker must explicitly opt in after establishing that
         # its verify consumer understands ``next_token_logits_layout``.
@@ -722,6 +725,11 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        # Set by a worker whose target verify commits the argmax of every row
+        # whatever the batch samples (an EAGLE chain on ROCm without rejection
+        # sampling): every target verify keeps its logits as vocab shards, in one
+        # graph format, and the consumer gathers them when it needs the full logits.
+        self.sharded_verify_always = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -777,6 +785,15 @@ class LogitsProcessor(nn.Module):
         self.sharded_verify = self._sharded_verify_eligible
         self._sharded_verify_temperature_keys = temperature_keys
 
+    def enable_sharded_verify_always(self) -> bool:
+        """Keep every target verify's logits as vocab shards (see
+        ``sharded_verify_always``). Returns whether the LM head's layout allows it;
+        every TP rank decides the same."""
+        self.sharded_verify_always = (
+            self._vocab_shards_eligible and self.final_logit_softcapping is None
+        )
+        return self.sharded_verify_always
+
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
 
@@ -802,6 +819,8 @@ class LogitsProcessor(nn.Module):
         ) and spec_allows_vocab_shards(get_spec())
 
     def _batch_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
+        if self.sharded_verify_always:
+            return forward_batch.forward_mode.is_target_verify()
         if not self.sharded_verify:
             return False
         from sglang.srt.model_executor.runner_utils.capture_mode import (
@@ -1041,7 +1060,7 @@ class LogitsProcessor(nn.Module):
     ):
         """The VocabShard a target verify keeps its logits in, or None for the gather."""
         if not (
-            self.sharded_verify
+            (self.sharded_verify or self.sharded_verify_always)
             and logits_metadata.verify_vocab_shards
             and not self.defer_verify_gather
             and logits_metadata.forward_mode.is_target_verify()
