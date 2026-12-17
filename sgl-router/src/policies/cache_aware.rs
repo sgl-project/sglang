@@ -57,8 +57,9 @@ impl CacheAwarePolicy {
             }
             let matched_prefix_blocks =
                 cap_matched_prefix_blocks(signal.query_blocks, entry.matched_prefix_blocks);
+            let prefix_tokens = ctx.prefix_query_tokens().unwrap_or(input_tokens);
             let matched_prefix_tokens = estimate_matched_prefix_tokens(
-                input_tokens,
+                prefix_tokens,
                 signal.query_blocks,
                 matched_prefix_blocks,
             );

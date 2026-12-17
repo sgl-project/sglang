@@ -215,7 +215,8 @@ impl Policy for LoadBasedPolicy {
                     let signal = source
                         .lookup(request.token_ids, request.cache_namespace)
                         .await?;
-                    prefix_hits_by_url(signal.as_deref(), request.input_tokens)
+                    let prefix_tokens = request.prefix_query_tokens.unwrap_or(request.input_tokens);
+                    prefix_hits_by_url(signal.as_deref(), prefix_tokens)
                 }
                 None => (HashMap::new(), 0),
             };

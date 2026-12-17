@@ -296,8 +296,8 @@ pub(super) struct PreparedRequest {
     sequence_tokens: TokenCount,
     /// The longest prompt, for bucket and context checks.
     pub(super) sequence_token_count: usize,
-    /// The longest prompt plus its own output budget.
-    pub(super) expected_peak_sequence_tokens: Option<u64>,
+    /// The longest prompt plus its own output budget, with explicit uncertainty bounds.
+    pub(super) expected_peak_sequence_tokens: Option<TokenCount>,
     pub(super) caller_set_rid: bool,
     pub(super) fans_out: bool,
     /// Media items of chat `messages`, `/generate` or typed `Generate` media
@@ -419,7 +419,7 @@ impl Preprocessor {
             sequence_tokens: TokenCount::exact(input_tokens as u64),
             sequence_token_count: input_tokens,
             expected_peak_sequence_tokens: output_tokens
-                .map(|output| (input_tokens as u64).saturating_add(output)),
+                .map(|output| TokenCount::exact((input_tokens as u64).saturating_add(output))),
             body,
             tokens,
             cache_namespace: parsed_body
@@ -463,7 +463,7 @@ impl Preprocessor {
                 RequestImageTokenEstimate {
                     image_count: prepared.media.images as usize,
                     tokens,
-                    image_url_bytes: None,
+                    image_url_bytes: Some(fields.image_url_bytes),
                 }
             };
             prepared.apply_image_token_estimate(est);
@@ -567,7 +567,7 @@ impl Preprocessor {
             expected_peak_sequence_tokens: outputs.map(|outputs| {
                 let peaks = lengths.iter().zip(outputs);
                 let peaks = peaks.map(|(&input, output)| (input as u64).saturating_add(output));
-                peaks.max().unwrap_or(sequence_tokens as u64)
+                TokenCount::exact(peaks.max().unwrap_or(sequence_tokens as u64))
             }),
             body,
             tokens,
@@ -704,7 +704,7 @@ impl Preprocessor {
             sequence_tokens: TokenCount::exact(input as u64),
             sequence_token_count: input,
             expected_peak_sequence_tokens: output
-                .map(|output| (input as u64).saturating_add(output)),
+                .map(|output| TokenCount::exact((input as u64).saturating_add(output))),
             caller_set_rid,
             fans_out,
             media: view.media,
@@ -760,7 +760,7 @@ impl PreparedRequest {
             base_input_tokens: lengths.iter().sum::<usize>().max(1),
             sequence_tokens: TokenCount::exact(sequence_tokens as u64),
             sequence_token_count: sequence_tokens,
-            expected_peak_sequence_tokens: Some(sequence_tokens as u64),
+            expected_peak_sequence_tokens: Some(TokenCount::exact(sequence_tokens as u64)),
             body,
             tokens: None,
             cache_namespace: CacheNamespace::default(),
@@ -799,11 +799,17 @@ impl PreparedRequest {
         self.sequence_tokens
     }
 
-    /// Peak sequence token count (input + known output budget) with explicit
-    /// uncertainty bounds, or `None` when the output budget is unset.
-    pub(super) fn expected_peak_token_bounds(&self) -> Option<TokenCount> {
-        self.output_tokens
-            .map(|output| self.sequence_tokens.saturating_add_exact(output))
+    /// Token span actually hashed by prefix lookup (`tokens.ids.len()`) when
+    /// `sequence_tokens` also includes unhashed heuristic visual tokens; `None`
+    /// when the full `input_token_count` participates in prefix matching.
+    pub(super) fn prefix_query_tokens(&self) -> Option<u64> {
+        (!self.sequence_tokens.is_exact()).then(|| {
+            self.tokens
+                .as_ref()
+                .map_or(self.sequence_tokens.lower_bound, |tokens| {
+                    (tokens.ids.len() as u64).min(self.sequence_tokens.estimated)
+                })
+        })
     }
 
     /// Update routing/bucket token counts from a visual-token estimate.
@@ -815,6 +821,10 @@ impl PreparedRequest {
         if est.image_count == 0 {
             return;
         }
+        let per_seq_output = self.expected_peak_sequence_tokens.map(|peak| {
+            peak.estimated
+                .saturating_sub(self.sequence_tokens.estimated)
+        });
         let text_count = match &self.tokens {
             // Rendered chat prompt includes one image placeholder token per image.
             Some(tokens) if tokens.rendered_from_chat => {
@@ -849,9 +859,8 @@ impl PreparedRequest {
         };
         self.input_token_count = updated;
         self.sequence_token_count = updated;
-        self.expected_peak_sequence_tokens = self
-            .output_tokens
-            .map(|output| (updated as u64).saturating_add(output));
+        self.expected_peak_sequence_tokens =
+            per_seq_output.map(|output| self.sequence_tokens.saturating_add_exact(output));
     }
 
     pub(super) async fn prefetch_media(
@@ -1051,6 +1060,10 @@ pub(super) struct RoutingFields {
     prompt_batch: bool,
     /// Media content parts of chat `messages`, counted without retaining them.
     media: MediaCounts,
+    /// Total byte length of `image_url` strings seen in chat `messages`, used
+    /// to strip inline Base64 data from body-length estimates when the full
+    /// request body is not parsed.
+    image_url_bytes: usize,
     return_routed_experts: bool,
     routed_experts_start_len: Option<i64>,
     /// The engine may still coerce a value serde cannot read as an integer.
@@ -1304,7 +1317,9 @@ impl<'de> serde::de::Visitor<'de> for RoutingFieldsVisitor {
                         prompt.get(0).is_some_and(|p| p.is_string() || p.is_array());
                 }
                 RequestKey::Messages => {
-                    fields.media = map.next_value::<MessagesMedia>()?.0;
+                    let MessagesMedia(media, image_url_bytes) = map.next_value()?;
+                    fields.media = media;
+                    fields.image_url_bytes = image_url_bytes;
                 }
                 RequestKey::ReturnRoutedExperts => {
                     fields.return_routed_experts = map.next_value::<Value>()? == true;
@@ -1769,19 +1784,24 @@ fn rerank_media(value: &Value) -> MediaCounts {
 /// router never holds them. Shapes the engine rejects count nothing rather than
 /// failing the parse, so the engine's own error still reaches the client.
 #[derive(Default)]
-struct MessagesMedia(MediaCounts);
+struct MessagesMedia(MediaCounts, usize);
 
 /// A chat message's media parts.
 #[derive(Default)]
-struct MessageMedia(MediaCounts);
+struct MessageMedia(MediaCounts, usize);
 
 /// A message `content` value's media parts; string content has none.
 #[derive(Default)]
-struct ContentMedia(MediaCounts);
+struct ContentMedia(MediaCounts, usize);
 
-/// One content part, counted by its `type`.
+/// One content part, counted by its `type` plus its `image_url` byte length.
 #[derive(Default)]
-struct PartMedia(MediaCounts);
+struct PartMedia(MediaCounts, usize);
+
+/// Byte length of an `image_url` value (`"..."` or `{"url": "..."}`) without
+/// retaining the string.
+#[derive(Default)]
+struct ImageUrlLen(usize);
 
 /// JSON of another type than the visitor expects counts nothing.
 macro_rules! lenient_json_scalars {
@@ -1824,10 +1844,12 @@ impl<'de> Deserialize<'de> for MessagesMedia {
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut counts = MediaCounts::default();
-                while let Some(MessageMedia(message)) = seq.next_element()? {
+                let mut url_bytes = 0usize;
+                while let Some(MessageMedia(message, bytes)) = seq.next_element()? {
                     counts.add(message);
+                    url_bytes = url_bytes.saturating_add(bytes);
                 }
-                Ok(MessagesMedia(counts))
+                Ok(MessagesMedia(counts, url_bytes))
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -1865,14 +1887,17 @@ impl<'de> Deserialize<'de> for MessageMedia {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut counts = MediaCounts::default();
+                let mut url_bytes = 0usize;
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "content" {
-                        counts = map.next_value::<ContentMedia>()?.0;
+                        let ContentMedia(c, b) = map.next_value()?;
+                        counts = c;
+                        url_bytes = b;
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
-                Ok(MessageMedia(counts))
+                Ok(MessageMedia(counts, url_bytes))
             }
         }
         d.deserialize_any(V)
@@ -1896,10 +1921,12 @@ impl<'de> Deserialize<'de> for ContentMedia {
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut counts = MediaCounts::default();
-                while let Some(PartMedia(part)) = seq.next_element()? {
+                let mut url_bytes = 0usize;
+                while let Some(PartMedia(part, bytes)) = seq.next_element()? {
                     counts.add(part);
+                    url_bytes = url_bytes.saturating_add(bytes);
                 }
-                Ok(ContentMedia(counts))
+                Ok(ContentMedia(counts, url_bytes))
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -1937,6 +1964,7 @@ impl<'de> Deserialize<'de> for PartMedia {
                 mut map: A,
             ) -> Result<Self::Value, A::Error> {
                 let mut counts = MediaCounts::default();
+                let mut url_bytes = 0usize;
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "type" {
                         // Last `type` wins, as it does for the engine's parser.
@@ -1944,11 +1972,118 @@ impl<'de> Deserialize<'de> for PartMedia {
                         if let Some(part_type) = map.next_value::<Value>()?.as_str() {
                             counts.add_part(part_type);
                         }
+                    } else if key == "image_url" {
+                        url_bytes = map.next_value::<ImageUrlLen>()?.0;
                     } else {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
-                Ok(PartMedia(counts))
+                Ok(PartMedia(
+                    counts,
+                    if counts.images > 0 { url_bytes } else { 0 },
+                ))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+impl<'de> Deserialize<'de> for ImageUrlLen {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ImageUrlLen;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an image_url string or object")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ImageUrlLen(v.len()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::Visitor::visit_seq(IgnoredAny, seq).map(|_| Self::Value::default())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut len = 0usize;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "url" {
+                        len = map.next_value::<StrLen>()?.0;
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(ImageUrlLen(len))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Lenient byte length of a JSON string; non-string values yield `0`.
+#[derive(Default)]
+struct StrLen(usize);
+
+impl<'de> Deserialize<'de> for StrLen {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = StrLen;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON string")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Self::Value::default())
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(StrLen(v.len()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::Visitor::visit_seq(IgnoredAny, seq).map(|_| Self::Value::default())
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                serde::de::Visitor::visit_map(IgnoredAny, map).map(|_| Self::Value::default())
             }
         }
         d.deserialize_any(V)
@@ -2292,7 +2427,10 @@ mod tests {
             assert!(r.tokens.is_none());
             assert_eq!(r.input_token_count, total);
             assert_eq!(r.sequence_token_count, longest);
-            assert_eq!(r.expected_peak_sequence_tokens, Some(longest as u64));
+            assert_eq!(
+                r.expected_peak_sequence_tokens,
+                Some(TokenCount::exact(longest as u64))
+            );
         }
     }
 
@@ -2378,7 +2516,7 @@ mod tests {
                 r.input_token_count,
                 r.sequence_token_count,
                 r.output_tokens,
-                r.expected_peak_sequence_tokens,
+                r.expected_peak_sequence_tokens.map(|p| p.estimated),
             );
             assert_eq!((r.fans_out, actual), (fans_out, counts));
         }
@@ -3380,6 +3518,7 @@ mod tests {
         let mut req =
             PreparedRequest::no_output(CHAT_PATH, ModelId("m".into()), Bytes::new(), &[20]);
         req.output_tokens = Some(100);
+        req.expected_peak_sequence_tokens = Some(TokenCount::exact(120));
         req.tokens = Some(RequestTokens {
             ids: vec![1; 20],
             rendered_from_chat: true,
@@ -3397,7 +3536,7 @@ mod tests {
             TokenCount::heuristic(18 + 2 * unknown, 18)
         );
         assert_eq!(
-            req.expected_peak_token_bounds(),
+            req.expected_peak_sequence_tokens,
             Some(TokenCount::heuristic(18 + 2 * unknown + 100, 118))
         );
         assert_eq!(req.input_token_count, (18 + 2 * unknown) as usize);
@@ -3412,7 +3551,10 @@ mod tests {
         assert_eq!(req.sequence_token_bounds(), TokenCount::heuristic(1018, 18));
         assert_eq!(req.input_token_count, 1018);
         assert_eq!(req.sequence_token_count, 1018);
-        assert_eq!(req.expected_peak_sequence_tokens, Some(1118));
+        assert_eq!(
+            req.expected_peak_sequence_tokens,
+            Some(TokenCount::heuristic(1118, 118))
+        );
     }
 
     #[test]

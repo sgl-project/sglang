@@ -64,6 +64,9 @@ pub(crate) struct PrefillSelectionInputs<'a> {
     /// Sequence token length with explicit `[lower_bound, upper_bound]`
     /// uncertainty bounds for bucket selection.
     pub sequence_tokens: TokenCount,
+    /// Token span actually hashed by prefix lookup when `request_sequence_tokens`
+    /// also includes unhashed heuristic visual tokens.
+    pub prefix_query_tokens: Option<u64>,
     pub request_tokens: Option<&'a [u32]>,
     pub cache_namespace: &'a CacheNamespace,
     pub external_prefix: Option<&'a PrefixLookupResult>,
@@ -173,15 +176,9 @@ fn best_reusable_tokens(inputs: &PrefillSelectionInputs<'_>) -> u64 {
     let sgl_kv_indexer::PrefixOutcome::Matched { matches, .. } = &signal.outcome else {
         return 0;
     };
-    // When `sequence_tokens` includes heuristic visual tokens that are not
-    // present in the hashed `request_tokens`, cap prefix-match projection to
-    // the verified text `lower_bound` so unhashed visual tokens are never
-    // counted as cache hits.
-    let prefix_tokens = if inputs.sequence_tokens.is_exact() {
-        inputs.request_sequence_tokens
-    } else {
-        inputs.sequence_tokens.lower_bound
-    };
+    let prefix_tokens = inputs
+        .prefix_query_tokens
+        .unwrap_or(inputs.request_sequence_tokens);
     matches
         .iter()
         .filter(|entry| {
@@ -448,6 +445,7 @@ impl<'a> Selector<'a> {
             .with_session_id(inputs.session_id)
             .with_candidate_range_id(candidate_range_id)
             .with_input_tokens(inputs.request_input_tokens)
+            .with_prefix_query_tokens(inputs.prefix_query_tokens)
             .with_request_tokens(inputs.request_tokens)
             .with_cache_namespace(inputs.cache_namespace)
             .with_external_prefix(inputs.external_prefix)
@@ -1020,6 +1018,7 @@ mod tests {
             request_input_tokens,
             request_sequence_tokens: request_input_tokens,
             sequence_tokens: TokenCount::exact(request_input_tokens),
+            prefix_query_tokens: None,
             request_tokens: None,
             cache_namespace: crate::state::kv_events::CacheNamespace::NONE,
             external_prefix: None,

@@ -31,7 +31,9 @@ pub(super) async fn select_workers(
             "input and output token counts overflow".into(),
         ));
     }
-    let expected_peak_tokens = request.expected_peak_sequence_tokens;
+    let expected_peak_tokens = request
+        .expected_peak_sequence_tokens
+        .map(|peak| peak.estimated);
 
     let ttft_ms = if resolver.ttft_slo != SloPreference::Disabled {
         parse_optional_positive_u64_header(headers, &X_SGL_TTFT_SLO_MS, "TTFT SLO")?
@@ -46,7 +48,7 @@ pub(super) async fn select_workers(
     let buckets = resolver
         .resolve_token_count(
             request.sequence_token_bounds(),
-            request.expected_peak_token_bounds(),
+            request.expected_peak_sequence_tokens,
             ttft_ms,
             tokens_per_second,
         )
@@ -65,6 +67,7 @@ pub(super) async fn select_workers(
         input_tokens,
         total_input_tokens: request.input_token_count as u64,
         expected_peak_tokens,
+        prefix_query_tokens: request.prefix_query_tokens(),
         token_ids: request.tokens.as_ref().map(|tokens| tokens.ids.as_slice()),
         cache_namespace: &request.cache_namespace,
         session_key: ctx
