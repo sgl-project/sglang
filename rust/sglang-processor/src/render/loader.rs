@@ -25,6 +25,16 @@ pub fn load_chat_formatter(
     model_type: Option<&str>,
     chat_template_arg: Option<&str>,
 ) -> Result<ChatFormatter, TemplateError> {
+    load_chat_formatter_with_version(config_file, model_path, model_type, None, chat_template_arg)
+}
+
+pub(super) fn load_chat_formatter_with_version(
+    config_file: Option<&str>,
+    model_path: Option<&str>,
+    model_type: Option<&str>,
+    model_version: Option<&str>,
+    chat_template_arg: Option<&str>,
+) -> Result<ChatFormatter, TemplateError> {
     // Python resolves registry names before looking at the filesystem — and
     // before touching the tokenizer config, so a built-in name works even when
     // `tokenizer_config.json` is absent.
@@ -39,7 +49,8 @@ pub fn load_chat_formatter(
     // a legacy model whose config has no `chat_template` still gets one.
     if chat_template_arg.is_none()
         && let Some(model_path) = model_path
-        && let Some(spec) = infer_legacy_template_from_model_path(model_path, model_type)
+        && let Some(spec) =
+            infer_legacy_template_from_model_path(model_path, model_type, model_version)
     {
         tracing::info!(%model_path, "inferred legacy chat template from model path");
         return Ok(ChatFormatter::Legacy(Box::new(LegacyFormatter { spec })));

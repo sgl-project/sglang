@@ -1,5 +1,6 @@
 //! Native port of Python's `conversation.py` legacy chat templates.
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use dynamo_protocols::types::{
@@ -11,7 +12,7 @@ use dynamo_protocols::types::{
 use dynamo_renderer::OAIChatLikeRequest;
 use serde_json::Value;
 
-use super::{OneOrMany, TemplateError};
+use super::{OneOrMany, TemplateError, requested_thinking};
 
 mod builtins;
 
@@ -66,6 +67,9 @@ pub(super) struct LegacySpec {
     pub(super) stop_str: Option<OneOrMany<String>>,
     pub(super) image_token: String,
     pub(super) audio_token: String,
+    /// Whether `Conversation.enable_thinking_suffix` appends a thinking suffix
+    /// after the assistant opening when `enable_thinking` or reasoning is active.
+    pub(super) has_enable_thinking_suffix: bool,
 }
 
 impl Default for LegacySpec {
@@ -81,6 +85,7 @@ impl Default for LegacySpec {
             stop_str: None,
             image_token: "<image>".into(),
             audio_token: "<audio>".into(),
+            has_enable_thinking_suffix: false,
         }
     }
 }
@@ -95,6 +100,156 @@ pub struct LegacyFormatter {
 
 impl LegacyFormatter {
     pub(super) fn render(&self, request: &dyn OAIChatLikeRequest) -> Result<String, TemplateError> {
+        let enable_thinking = request
+            .chat_template_args()
+            .and_then(|args| args.get("enable_thinking"));
+        self.render_with_continuation(request, false, enable_thinking)
+    }
+
+    pub(super) fn render_raw_with_continuation(
+        &self,
+        body: &Value,
+        default_kwargs: &std::collections::HashMap<String, Value>,
+        continuing: bool,
+    ) -> Result<String, TemplateError> {
+        let mut system_message = self.spec.system_message.clone();
+        let mut messages: Vec<(String, String)> = Vec::new();
+        let raw_messages = body["messages"]
+            .as_array()
+            .ok_or_else(|| TemplateError::Renderer {
+                message: "messages must be an array".into(),
+            })?;
+        let mut last_is_assistant = false;
+        for message in raw_messages {
+            let role = message["role"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            last_is_assistant = role == "assistant";
+            match role.as_str() {
+                "system" => {
+                    // `conversation.py::generate_chat_conv`: `content: None` leaves
+                    // `conv.system_message` unchanged rather than raising.
+                    if !message["content"].is_null() {
+                        system_message = extract_raw_single_text(&message["content"], "system")?;
+                    }
+                }
+                "user" => {
+                    let content = match &message["content"] {
+                        Value::String(text) => text.clone(),
+                        Value::Array(parts) => {
+                            let mut text = String::new();
+                            for part in parts {
+                                match part["type"].as_str() {
+                                    Some("text") => {
+                                        text.push_str(part["text"].as_str().unwrap_or_default());
+                                    }
+                                    _ => {
+                                        return Err(TemplateError::MediaContent { role: "user" });
+                                    }
+                                }
+                            }
+                            text
+                        }
+                        _ => return Err(TemplateError::NonTextContent { role: "user" }),
+                    };
+                    messages.push((self.spec.roles.0.clone(), content));
+                }
+                "assistant" => {
+                    let content = if message.get("content").is_none_or(Value::is_null) {
+                        String::new()
+                    } else {
+                        extract_raw_single_text(&message["content"], "assistant")?
+                    };
+                    messages.push((self.spec.roles.1.clone(), content));
+                }
+                "developer" => return Err(TemplateError::UnsupportedRole { role: "developer" }),
+                "tool" => return Err(TemplateError::UnsupportedRole { role: "tool" }),
+                "function" => return Err(TemplateError::UnsupportedRole { role: "function" }),
+                _ => {
+                    return Err(TemplateError::Renderer {
+                        message: format!("unsupported legacy role: {role}"),
+                    });
+                }
+            }
+        }
+        let continuing = continuing && last_is_assistant;
+        // Python precedence (`protocol.py::normalize_reasoning_inputs` +
+        // `serving_chat.py::_apply_request_defaults`): explicit kwargs (including
+        // null), then request-derived thinking, then server defaults.
+        let enable_thinking = body["chat_template_kwargs"]
+            .get("enable_thinking")
+            .map(Cow::Borrowed)
+            .or_else(|| requested_thinking(body).map(|value| Cow::Owned(Value::Bool(value))))
+            .or_else(|| default_kwargs.get("enable_thinking").map(Cow::Borrowed));
+        self.finalize_prompt(
+            &system_message,
+            &mut messages,
+            continuing,
+            true,
+            enable_thinking.as_deref(),
+        )
+    }
+
+    fn finalize_prompt(
+        &self,
+        system_message: &str,
+        messages: &mut Vec<(String, String)>,
+        continuing: bool,
+        add_generation_prompt: bool,
+        enable_thinking: Option<&Value>,
+    ) -> Result<String, TemplateError> {
+        self.check_enable_thinking_suffix(continuing, enable_thinking)?;
+        if !continuing && add_generation_prompt {
+            messages.push((self.spec.roles.1.clone(), String::new()));
+        }
+        let mut prompt = self.render_prompt(system_message, messages)?;
+        if continuing {
+            self.strip_continuation_suffix(&mut prompt);
+        }
+        Ok(prompt)
+    }
+
+    fn check_enable_thinking_suffix(
+        &self,
+        continuing: bool,
+        enable_thinking: Option<&Value>,
+    ) -> Result<(), TemplateError> {
+        if !continuing
+            && self.spec.has_enable_thinking_suffix
+            && enable_thinking.is_some_and(|value| !value.is_null())
+        {
+            return Err(TemplateError::NeedsRenderFallback {
+                message: "the Python legacy reasoning prefix".into(),
+            });
+        }
+        Ok(())
+    }
+
+    fn strip_continuation_suffix(&self, prompt: &mut String) {
+        // `_apply_conversation_template` strips stops, then separators.
+        let stops = match &self.spec.stop_str {
+            Some(OneOrMany::One(stop)) => std::slice::from_ref(stop),
+            Some(OneOrMany::Many(stops)) => stops.as_slice(),
+            None => &[],
+        };
+        for suffix in stops.iter().map(String::as_str).chain(
+            [Some(self.spec.sep.as_str()), self.spec.sep2.as_deref()]
+                .into_iter()
+                .flatten(),
+        ) {
+            if let Some(rest) = prompt.strip_suffix(suffix) {
+                prompt.truncate(rest.len());
+            }
+        }
+    }
+
+    pub(super) fn render_with_continuation(
+        &self,
+        request: &dyn OAIChatLikeRequest,
+        continuing: bool,
+        enable_thinking: Option<&Value>,
+    ) -> Result<String, TemplateError> {
         let mut system_message = self.spec.system_message.clone();
         let mut messages: Vec<(String, String)> = Vec::new();
         let typed_messages = request
@@ -152,10 +307,18 @@ impl LegacyFormatter {
                 }
             }
         }
-        if request.should_add_generation_prompt() {
-            messages.push((self.spec.roles.1.clone(), String::new()));
-        }
-        self.render_prompt(&system_message, &messages)
+        let continuing = continuing
+            && matches!(
+                typed_messages.last(),
+                Some(ChatCompletionRequestMessage::Assistant(_))
+            );
+        self.finalize_prompt(
+            &system_message,
+            &mut messages,
+            continuing,
+            request.should_add_generation_prompt(),
+            enable_thinking,
+        )
     }
 
     fn render_prompt(
@@ -602,6 +765,22 @@ fn sep2<'a>(spec: &'a LegacySpec, style: &str) -> Result<&'a str, TemplateError>
         })
 }
 
+fn extract_raw_single_text(content: &Value, role: &'static str) -> Result<String, TemplateError> {
+    match content {
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(parts) => {
+            let mut texts = parts
+                .iter()
+                .filter_map(|part| (part["type"] == "text").then(|| part["text"].as_str())?);
+            match (texts.next(), texts.next()) {
+                (Some(text), None) if parts.len() == 1 => Ok(text.to_owned()),
+                _ => Err(TemplateError::NonTextContent { role }),
+            }
+        }
+        _ => Err(TemplateError::NonTextContent { role }),
+    }
+}
+
 /// Python `generate_chat_conv` system extraction: a plain string, or an array
 /// with exactly one `text` part.
 fn extract_system_text(
@@ -651,6 +830,7 @@ fn extract_assistant_text(
 pub(super) fn infer_legacy_template_from_model_path(
     model_path: &str,
     model_type: Option<&str>,
+    model_version: Option<&str>,
 ) -> Option<LegacySpec> {
     let lower = model_path.to_lowercase();
     // Regexes without regex: every Python pattern here is a plain substring or
@@ -691,13 +871,24 @@ pub(super) fn infer_legacy_template_from_model_path(
         return builtin_template("chatml-llava");
     }
     // MiniCPM: 4.6+ uses its own template and must not fall back to the
-    // legacy conv template.
-    if contains("minicpm-v-4.6")
+    // legacy conv template (`conversation.py::match_minicpm`).
+    if matches!(model_type, Some("minicpmv4_6" | "minicpmv4_7"))
+        || contains("minicpm-v-4.6")
         || contains("minicpm-v-4_6")
         || contains("minicpm-o-4.6")
         || contains("minicpm-o-4_6")
+        || contains("minicpm-v-4.7")
+        || contains("minicpm-v-4_7")
+        || contains("minicpm-o-4.7")
+        || contains("minicpm-o-4_7")
     {
         return None;
+    }
+    if (model_type == Some("minicpmv") && model_version == Some("4.5"))
+        || contains("minicpm-v-4.5")
+        || contains("minicpm-v-4_5")
+    {
+        return builtin_template("minicpmv-4.5");
     }
     if contains("minicpm-v") {
         return builtin_template("minicpmv");
@@ -1212,7 +1403,7 @@ mod tests {
             "paddleocr-vl",
             "whisper",
         ] {
-            let spec = infer_legacy_template_from_model_path(model_path, None)
+            let spec = infer_legacy_template_from_model_path(model_path, None, None)
                 .unwrap_or_else(|| panic!("no inference for {model_path}"));
             let _ = spec;
         }
@@ -1222,10 +1413,205 @@ mod tests {
     /// and nothing else to try, that surfaces as the missing-config error.
     #[test]
     fn minicpm_4_6_skips_legacy_inference() {
-        assert!(infer_legacy_template_from_model_path("minicpm-v-4.6", None).is_none());
+        for model_path in ["minicpm-v-4.6", "minicpm-v-4.7", "minicpm-o-4_7"] {
+            assert!(
+                infer_legacy_template_from_model_path(model_path, None, None).is_none(),
+                "{model_path}"
+            );
+        }
+        assert!(
+            infer_legacy_template_from_model_path("minicpm-v", Some("minicpmv4_7"), None).is_none()
+        );
+        let v45 = infer_legacy_template_from_model_path("MiniCPM-V-4_5", None, None).unwrap();
+        assert_eq!(v45.name, "minicpmv-4.5");
+        assert!(v45.has_enable_thinking_suffix);
+        let v45_by_version =
+            infer_legacy_template_from_model_path("/models/custom", Some("minicpmv"), Some("4.5"))
+                .unwrap();
+        assert_eq!(v45_by_version.name, "minicpmv-4.5");
+        assert!(v45_by_version.has_enable_thinking_suffix);
+        let v40_by_version =
+            infer_legacy_template_from_model_path("/models/custom", Some("minicpmv"), Some("4.0"))
+                .unwrap();
+        assert_eq!(v40_by_version.name, "minicpmv");
+        assert!(!v40_by_version.has_enable_thinking_suffix);
         assert!(matches!(
             load_chat_formatter(None, Some("minicpm-v-4.6"), None, None),
             Err(TemplateError::MissingConfig)
         ));
+    }
+
+    /// `minicpmv-4.5` declines on both `render_request` and `render_template` whenever
+    /// Python's `enable_thinking` precedence yields a non-null value, and preserves
+    /// explicit `chat_template_kwargs.enable_thinking: null` over effort and defaults.
+    #[test]
+    fn minicpm_4_5_enable_thinking_declines_on_both_render_paths() {
+        let formatter = load_chat_formatter(None, None, None, Some("minicpmv-4.5")).unwrap();
+        let no_defaults = std::collections::HashMap::new();
+        let enable_defaults = std::collections::HashMap::from([(
+            "enable_thinking".to_owned(),
+            serde_json::json!(true),
+        )]);
+        let render_both =
+            |body: serde_json::Value,
+             defaults: &std::collections::HashMap<String, serde_json::Value>| {
+                let raw = formatter.render_request(body.clone(), defaults);
+                let typed: CreateChatCompletionRequest =
+                    serde_json::from_value(body.clone()).unwrap();
+                let args = crate::render::TemplateArgs::new(&body, defaults);
+                let template = formatter.render_template(&typed, &args);
+                (raw, template)
+            };
+        let assert_declines =
+            |case: &str,
+             body: serde_json::Value,
+             defaults: &std::collections::HashMap<String, serde_json::Value>| {
+                let (raw, template) = render_both(body, defaults);
+                for (path, result) in [("render_request", raw), ("render_template", template)] {
+                    match result {
+                        Err(TemplateError::NeedsRenderFallback { ref message })
+                            if message.contains("legacy reasoning prefix") => {}
+                        other => panic!(
+                            "{case} ({path}): expected legacy reasoning fallback, got {other:?}"
+                        ),
+                    }
+                }
+            };
+
+        let decline_cases = [
+            (
+                "chat_template_kwargs.enable_thinking=true",
+                serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "chat_template_kwargs": {"enable_thinking": true},
+                }),
+                &no_defaults,
+            ),
+            (
+                "chat_template_kwargs.enable_thinking=false",
+                serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "chat_template_kwargs": {"enable_thinking": false},
+                }),
+                &no_defaults,
+            ),
+            (
+                "reasoning_effort=high",
+                serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": "high",
+                }),
+                &no_defaults,
+            ),
+            (
+                "reasoning_effort=none",
+                serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": "none",
+                }),
+                &no_defaults,
+            ),
+            (
+                "reasoning.enabled=true",
+                serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning": {"enabled": true},
+                }),
+                &no_defaults,
+            ),
+            (
+                "thinking.type=enabled",
+                serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "thinking": {"type": "enabled"},
+                }),
+                &no_defaults,
+            ),
+            (
+                "thinking.type=disabled",
+                serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "thinking": {"type": "disabled"},
+                }),
+                &no_defaults,
+            ),
+            (
+                "default_kwargs.enable_thinking=true",
+                serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                }),
+                &enable_defaults,
+            ),
+        ];
+        for (case, body, defaults) in decline_cases {
+            assert_declines(case, body, defaults);
+        }
+
+        // Explicit null in chat_template_kwargs blocks requested_thinking and defaults.
+        let expected_prompt = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n";
+        for (case, body, defaults) in [
+            (
+                "explicit null overrides effort and defaults",
+                serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning_effort": "high",
+                    "chat_template_kwargs": {"enable_thinking": null},
+                }),
+                &enable_defaults,
+            ),
+            (
+                "reasoning.enabled=false leaves enable_thinking unset",
+                serde_json::json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "reasoning": {"enabled": false},
+                }),
+                &no_defaults,
+            ),
+        ] {
+            let (raw, template) = render_both(body, defaults);
+            assert_eq!(raw.unwrap().0.as_str(), expected_prompt, "{case} (raw)");
+            assert_eq!(
+                template.unwrap().0.as_str(),
+                expected_prompt,
+                "{case} (template)"
+            );
+        }
+
+        // Continuing a trailing assistant turn skips the thinking suffix.
+        let continuing = serde_json::json!({
+            "model": "test",
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Hel"},
+            ],
+            "continue_final_message": true,
+            "reasoning_effort": "high",
+        });
+        let (raw, template) = render_both(continuing, &no_defaults);
+        let expected_cont = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\nHel";
+        assert_eq!(
+            raw.unwrap(),
+            (
+                dynamo_renderer::RenderedPrompt::text(expected_cont.into()),
+                String::new()
+            )
+        );
+        assert_eq!(
+            template.unwrap(),
+            (
+                dynamo_renderer::RenderedPrompt::text(expected_cont.into()),
+                String::new()
+            )
+        );
     }
 }
