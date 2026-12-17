@@ -82,6 +82,48 @@ def _take_new_pages_on_host(owner, n, page_tokens, **kwargs):
     )
 
 
+def _build_tri_pool(n_full, n_swa, n_state, page_size, **options):
+    full, swa, mamba = tri_sub_pool_specs()
+    total = (
+        n_full * full.entry_bytes()
+        + n_swa * swa.entry_bytes()
+        + n_state * mamba.entry_bytes()
+    )
+    pool = arena_of(
+        total_bytes=total,
+        sub_pool_specs=[full, swa, mamba],
+        device=_DEV,
+        enable_memory_saver=False,
+        page_size=page_size,
+    )
+    kvcache = FakeUnifiedSWAKVPool(pool)
+    mamba_kv = FakeKVCache(pool, "mamba")
+    allocator = ChainAllocator(
+        roles=ChainRoles(owner="full", window="swa", state="mamba"),
+        arena=pool,
+        kvcache=kvcache,
+        views=stand_in_views(
+            ChainRoles(owner="full", window="swa", state="mamba"), kvcache, mamba_kv
+        ),
+        device=_DEV,
+        full_max_total_num_tokens=n_full,
+        swa_max_total_num_tokens=n_swa,
+        page_size=page_size,
+        need_sort=False,
+        forward_stream=None,
+        **options,
+    )
+    return pool, allocator, kvcache, mamba_kv
+
+
+def _build_paged(page_size=4, n_full=64, n_swa=32, n_state=8):
+    return _build_tri_pool(n_full, n_swa, n_state, page_size)[:2]
+
+
+def _paged_allocator(page_size):
+    return _build_paged(page_size=page_size)[1]
+
+
 class _PoolTestCase(unittest.TestCase):
     def setUp(self):
         from sglang.srt.runtime_context import reset_context
@@ -99,37 +141,9 @@ class TestUnifiedTriPool(_PoolTestCase):
         page_size=1,
         lazy_compaction=True,
     ):
-        full, swa, mamba = tri_sub_pool_specs()
-        total = (
-            n_full * full.entry_bytes()
-            + n_swa * swa.entry_bytes()
-            + n_state * mamba.entry_bytes()
+        return _build_tri_pool(
+            n_full, n_swa, n_state, page_size, lazy_compaction=lazy_compaction
         )
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, swa, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=page_size,
-        )
-        kvcache = FakeUnifiedSWAKVPool(pool)
-        mamba_kv = FakeKVCache(pool, "mamba")
-        allocator = ChainAllocator(
-            roles=ChainRoles(owner="full", window="swa", state="mamba"),
-            arena=pool,
-            kvcache=kvcache,
-            views=stand_in_views(
-                ChainRoles(owner="full", window="swa", state="mamba"), kvcache, mamba_kv
-            ),
-            device=_DEV,
-            full_max_total_num_tokens=n_full,
-            swa_max_total_num_tokens=n_swa,
-            page_size=page_size,
-            need_sort=False,
-            forward_stream=None,
-            lazy_compaction=lazy_compaction,
-        )
-        return pool, allocator, kvcache, mamba_kv
 
     def _stamp(self, allocator, kvcache, v):
         fa = allocator.full_attn_allocator
@@ -484,41 +498,9 @@ class TestTriPagedFreeGroup(_PoolTestCase):
     keeps the free path off the data-dependent `torch.unique` host sync.
     """
 
-    def _build_paged(self, page_size=4, n_full=64, n_swa=32, n_state=8):
-        full, swa, mamba = tri_sub_pool_specs()
-        total = (
-            n_full * full.entry_bytes()
-            + n_swa * swa.entry_bytes()
-            + n_state * mamba.entry_bytes()
-        )
-        pool = arena_of(
-            total_bytes=total,
-            sub_pool_specs=[full, swa, mamba],
-            device=_DEV,
-            enable_memory_saver=False,
-            page_size=page_size,
-        )
-        kvcache = FakeUnifiedSWAKVPool(pool)
-        mamba_kv = FakeKVCache(pool, "mamba")
-        allocator = ChainAllocator(
-            roles=ChainRoles(owner="full", window="swa", state="mamba"),
-            arena=pool,
-            kvcache=kvcache,
-            views=stand_in_views(
-                ChainRoles(owner="full", window="swa", state="mamba"), kvcache, mamba_kv
-            ),
-            device=_DEV,
-            full_max_total_num_tokens=n_full,
-            swa_max_total_num_tokens=n_swa,
-            page_size=page_size,
-            need_sort=False,
-            forward_stream=None,
-        )
-        return pool, allocator
-
     def test_free_group_segment_release_reaches_the_float(self):
         """The exact production sequence the scheduler runs per decode batch."""
-        pool, allocator = self._build_paged()
+        pool, allocator = _build_paged()
         v = allocator.alloc(8)
         self.assertIsNotNone(v)
         before = largest_take(allocator)
@@ -533,7 +515,7 @@ class TestTriPagedFreeGroup(_PoolTestCase):
         self.assertTrue(allocator.swa_attn_allocator._is_frontier_transparent())
 
     def test_deferred_full_frees_flush_full_only_group_without_closing_it(self):
-        _, allocator = self._build_paged(page_size=1)
+        _, allocator = _build_paged(page_size=1)
         full_indices = allocator.alloc(8)
         self.assertIsNotNone(full_indices)
         allocator.free_swa(full_indices)
@@ -565,14 +547,8 @@ class TestTriFreeSwaNoHostSync(_PoolTestCase):
 
     PS = 4
 
-    def _tri(self):
-        inst = TestTriPagedFreeGroup(
-            [m for m in dir(TestTriPagedFreeGroup) if m.startswith("test_")][0]
-        )
-        return inst._build_paged(page_size=self.PS)[1]
-
     def test_ratchet_shape_free_swa_never_syncs_on_the_float(self):
-        alloc = self._tri()
+        alloc = _paged_allocator(self.PS)
         v = alloc.alloc(8 * self.PS)
         self.assertIsNotNone(v)
         from unittest import mock
@@ -591,7 +567,7 @@ class TestTriFreeSwaNoHostSync(_PoolTestCase):
     def test_fallback_free_swa_still_correct_for_radix_shapes(self):
         """Radix eviction hands arbitrary node values (no start_pos): the
         dedup fallback must end in the same state as the stride path."""
-        a1, a2 = self._tri(), self._tri()
+        a1, a2 = _paged_allocator(self.PS), _paged_allocator(self.PS)
         v1, v2 = a1.alloc(6 * self.PS), a2.alloc(6 * self.PS)
         self.assertTrue(torch.equal(v1, v2))
         a1.free_swa_segment(v1[: 4 * self.PS], start_pos=0)
@@ -614,17 +590,11 @@ class TestShortEndRelief(_PoolTestCase):
 
     PS = 4
 
-    def _tri(self):
-        inst = TestTriPagedFreeGroup(
-            [m for m in dir(TestTriPagedFreeGroup) if m.startswith("test_")][0]
-        )
-        return inst._build_paged(page_size=self.PS)[1]
-
     def test_the_float_yields_to_either_short_end(self):
         """Either end, short where it stands, has the float move away from it."""
         for side in ("low", "high"):
             with self.subTest(side=side):
-                alloc = self._tri()
+                alloc = _paged_allocator(self.PS)
                 flt = alloc.swa_attn_allocator
                 self.assertIsNotNone(alloc.alloc(8 * self.PS))
                 end = (
@@ -646,7 +616,7 @@ class TestShortEndRelief(_PoolTestCase):
     def test_a_take_beyond_any_layout_moves_nothing(self):
         """When the band's own index space binds, no layout serves the take:
         it is refused and no page moves."""
-        alloc = self._tri()
+        alloc = _paged_allocator(self.PS)
         self.assertIsNotNone(alloc.alloc(4 * self.PS))
         ma = alloc.mamba_allocator
         sa = alloc.swa_attn_allocator
@@ -668,14 +638,8 @@ class TestFloatPolicyTotalTarget(_PoolTestCase):
 
     PS = 4
 
-    def _tri(self):
-        inst = TestTriPagedFreeGroup(
-            [m for m in dir(TestTriPagedFreeGroup) if m.startswith("test_")][0]
-        )
-        return inst._build_paged(page_size=self.PS)[1]
-
     def test_partial_gap_state_alloc_still_succeeds(self):
-        alloc = self._tri()
+        alloc = _paged_allocator(self.PS)
         v = alloc.alloc(6 * self.PS)
         self.assertIsNotNone(v)
         ma, sa = alloc.mamba_allocator, alloc.swa_attn_allocator
@@ -697,14 +661,8 @@ class TestTriDeferredAbsorption(_PoolTestCase):
 
     PS = 4
 
-    def _tri(self):
-        inst = TestTriPagedFreeGroup(
-            [m for m in dir(TestTriPagedFreeGroup) if m.startswith("test_")][0]
-        )
-        return inst._build_paged(page_size=self.PS)[1]
-
     def test_per_step_flush_reclaims_the_span(self):
-        alloc = self._tri()
+        alloc = _paged_allocator(self.PS)
         v = alloc.alloc(8 * self.PS)
         sa = alloc.swa_attn_allocator
         span = sa._span_pages()
@@ -719,7 +677,7 @@ class TestTriDeferredAbsorption(_PoolTestCase):
     def test_deferral_is_conservative_never_over_reports(self):
         """Availability with a stale-wide span must never EXCEED the absorbed
         value -- under-reporting is safe, over-reporting would over-admit."""
-        alloc = self._tri()
+        alloc = _paged_allocator(self.PS)
         v = alloc.alloc(8 * self.PS)
         alloc.free_swa_segment(v[6 * self.PS :], start_pos=6 * self.PS)
         deferred = alloc.available_size()
@@ -735,7 +693,7 @@ class TestTriDeferredAbsorption(_PoolTestCase):
         D2H."""
         from unittest import mock
 
-        alloc = self._tri()
+        alloc = _paged_allocator(self.PS)
         v = alloc.alloc(8 * self.PS)
         alloc.free_swa_segment(v[2 * self.PS : 4 * self.PS], start_pos=2 * self.PS)
         alloc.flush_opportunistic()  # consumes the dirty flag
@@ -750,7 +708,7 @@ class TestTriDeferredAbsorption(_PoolTestCase):
     def test_alloc_between_frees_cannot_hide_a_boundary_hole(self):
         """An alloc drains holes and can restore a previously-seen hole
         COUNT, so the flag must be armed by `free`, not read off `numel()`."""
-        alloc = self._tri()
+        alloc = _paged_allocator(self.PS)
         v = alloc.alloc(8 * self.PS)
         sa = alloc.swa_attn_allocator
         alloc.free_swa_segment(v[: 2 * self.PS], start_pos=0)  # low-edge holes
@@ -766,7 +724,7 @@ class TestTriDeferredAbsorption(_PoolTestCase):
     def test_transparency_still_exact_without_absorption(self):
         """Park-on-empty stays in `free` because it is sync-free -- a float
         that empties must go transparent immediately, with no flush needed."""
-        alloc = self._tri()
+        alloc = _paged_allocator(self.PS)
         v = alloc.alloc(4 * self.PS)
         sa = alloc.swa_attn_allocator
         self.assertFalse(sa._is_frontier_transparent())
