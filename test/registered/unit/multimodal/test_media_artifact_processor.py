@@ -10,6 +10,7 @@ from typing import Optional
 from PIL import Image
 
 from sglang.srt.multimodal.cache import (
+    MediaSnapshot,
     MissAbandoned,
     MultimodalPreprocessCache,
     snapshot_media,
@@ -17,6 +18,11 @@ from sglang.srt.multimodal.cache import (
 from sglang.srt.multimodal.media_artifacts import (
     MediaArtifactCacheMixin,
     MediaArtifactInput,
+)
+from sglang.srt.multimodal.media_budget import (
+    MediaBudgetExceeded,
+    MediaThreadPool,
+    media_budget,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -798,6 +804,56 @@ class TestMediaArtifactProcessor(CustomTestCase):
                         content_hashes=[snapshot_media(b"different").content_digest],
                     )
                 )
+        finally:
+            processor.close()
+
+    def test_snapshot_and_prepare_preserve_media_budget_exceeded(self):
+        payload = b"oversized-image-bytes"
+        with media_budget(len(payload) - 1):
+            with self.assertRaises(MediaBudgetExceeded):
+                snapshot_media(payload)
+
+        processor = _Processor()
+        processor.io_executor.shutdown()
+        processor.io_executor = MediaThreadPool(max_workers=2)
+        try:
+            with media_budget(len(payload) - 1):
+                with self.assertRaises(MediaBudgetExceeded):
+                    asyncio.run(processor.prepare_media_artifacts([payload]))
+        finally:
+            processor.close()
+
+    def test_decode_media_snapshot_preserves_media_budget_exceeded(self):
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8), "navy").save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        data_uri = "data:image/png;base64," + base64.b64encode(png_bytes).decode()
+
+        class _RealDecodeProcessor(_Processor):
+            gpu_image_decode = False
+            decode_media_snapshot = MediaArtifactCacheMixin.decode_media_snapshot
+
+        processor = _RealDecodeProcessor()
+        try:
+            snapshot = MediaSnapshot(
+                data=data_uri,
+                content_digest="sha256:" + "0" * 64,
+                size_bytes=len(png_bytes),
+                source="bytes",
+            )
+            with media_budget(len(png_bytes) - 1):
+                with self.assertRaises(MediaBudgetExceeded):
+                    processor.decode_media_snapshot(snapshot, Modality.IMAGE)
+
+            bad_snapshot = MediaSnapshot(
+                data=b"not-a-valid-image",
+                content_digest="sha256:" + "1" * 64,
+                size_bytes=17,
+                source="bytes",
+            )
+            with self.assertRaises(ValueError) as ctx:
+                processor.decode_media_snapshot(bad_snapshot, Modality.IMAGE)
+            self.assertNotIsInstance(ctx.exception, MediaBudgetExceeded)
         finally:
             processor.close()
 

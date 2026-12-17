@@ -172,6 +172,7 @@ def snapshot_media(media: Any) -> MediaSnapshot:
             media = media["image"]
 
     if isinstance(media, (str, bytes)):
+        from sglang.srt.multimodal.media_budget import MediaBudgetExceeded
         from sglang.srt.multimodal.media_io import (
             CLIENT_MEDIA_EXCEPTIONS,
             shorten_media_source,
@@ -179,6 +180,8 @@ def snapshot_media(media: Any) -> MediaSnapshot:
 
         try:
             payload = _read_media_bytes(media)
+        except MediaBudgetExceeded:
+            raise
         except CLIENT_MEDIA_EXCEPTIONS as e:
             raise ValueError(
                 f"Could not load media {shorten_media_source(str(media))}: {e}"
