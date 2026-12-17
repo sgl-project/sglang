@@ -82,7 +82,6 @@ class SdsaDecodeSelect:
         # int32 flat offsets slot * row_width must not overflow.
         self.ok = req_to_token.numel() < 2**31 and top_k <= 2048
         self._overflow = None
-        self._warm = set()
 
     def _overflow_buf(self):
         if self._overflow is None:
@@ -121,34 +120,7 @@ class SdsaDecodeSelect:
             and index_q.shape[-1] == 128
         ):
             return False
-        if not torch.cuda.is_current_stream_capturing():
-            self._warm_up(index_q, index_keys, r)
         return True
-
-    def _warm_up(self, index_q, index_keys, r: int) -> None:
-        """Compile the grouped scorer variant (and the Top-K / map kernels) once per group
-        size, eagerly: CUDA graph capture cannot compile, and the eager warmup before it
-        may take the generic path, which compiles a different scorer variant."""
-        if (
-            r in self._warm
-            or not 1 <= r <= MAX_ROWS_PER_REQUEST
-            or index_q.dtype != torch.bfloat16
-        ):
-            return
-        self._warm.add(r)
-        dev = index_q.device
-        page_table = torch.zeros(
-            1, (self.row_width + 63) // 64, dtype=torch.int32, device=dev
-        )
-        one = torch.ones(1, dtype=torch.int32, device=dev)
-        prep = (
-            page_table,
-            one,
-            torch.zeros(1, dtype=torch.int32, device=dev),
-            torch.zeros(r, dtype=torch.int32, device=dev),
-            torch.ones(r, dtype=torch.int32, device=dev),
-        )
-        self.select(index_q[:r].contiguous(), index_keys, prep, r)
 
     def prep(self, req_pool_indices: torch.Tensor, context_lens: torch.Tensor, r: int):
         """Per-forward tables shared by all layers."""
@@ -173,7 +145,8 @@ class SdsaDecodeSelect:
             rows.context_lens.shape[0],
             torch.cuda.is_current_stream_capturing(),
             tuple(
-                (t.data_ptr(), t._version)
+                # inference tensors (SGLANG_ENABLE_TORCH_INFERENCE_MODE) have no version
+                (t.data_ptr(), None if t.is_inference() else t._version)
                 for t in (rpi, forward_batch.seq_lens, forward_batch.positions)
                 if t is not None
             ),

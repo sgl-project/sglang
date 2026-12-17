@@ -383,6 +383,26 @@ class TestDecodeSelectPrep(CustomTestCase):
         ):  # a cache built eagerly is never reused by the graph capture
             self.assertIsNot(sel.get_prep(fb, rows, 1, a), a)
 
+    def test_get_prep_with_inference_tensors(self):
+        # SGLANG_ENABLE_TORCH_INFERENCE_MODE: the scheduler's tensors keep no version
+        r2t, _ = _pool(2, 4096, [3000, 4000], "cpu")
+        sel = sds.SdsaDecodeSelect(r2t, 4096, TOPK, "cpu", 1 << 30)
+        with torch.inference_mode():
+            fb = SimpleNamespace(
+                req_pool_indices=torch.tensor([1, 0]),
+                seq_lens=torch.tensor([4000, 3000]),
+                positions=torch.tensor([3999, 2999]),
+            )
+            rows = SimpleNamespace(
+                context_lens=torch.tensor([4000, 3000], dtype=torch.int32)
+            )
+            self.assertTrue(fb.req_pool_indices.is_inference())
+            with patch.object(
+                torch.cuda, "is_current_stream_capturing", return_value=False
+            ):
+                a = sel.get_prep(fb, rows, 1, None)
+                self.assertIs(sel.get_prep(fb, rows, 1, a), a)
+
     def test_requests_per_chunk(self):
         r2t = torch.zeros(2, 1024, dtype=torch.int32)
         # 1 GiB of FP32 scores at a 1M-wide score row = 256 rows.
@@ -399,11 +419,8 @@ class TestDecodeSelectPrep(CustomTestCase):
         n = batch * rows_per_req
         q = torch.zeros(n, INDEX_DIM, dtype=torch.bfloat16)
         keys = torch.zeros(4, PAGE, INDEX_DIM, dtype=torch.bfloat16)
-        with (
-            patch.object(
-                torch.cuda, "is_current_stream_capturing", return_value=capturing
-            ),
-            patch.object(sel, "_warm_up"),
+        with patch.object(
+            torch.cuda, "is_current_stream_capturing", return_value=capturing
         ):
             return sel.applicable(q, keys, n, batch)
 
