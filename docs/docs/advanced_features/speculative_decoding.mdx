@@ -36,7 +36,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - **You have a UNO adapter for the target model**: Use **UNO** with `--speculative-algorithm UNO` and `--uno-lora-path ...`.
 - **You have a DFlash draft checkpoint**: Use **DFLASH** with `--speculative-algorithm DFLASH` and `--speculative-draft-model-path ...`.
 - **You have a smaller draft LLM**: Use **STANDALONE** (`--speculative-algorithm STANDALONE`).
-- **No extra model available**: Use **NGRAM** (`--speculative-algorithm NGRAM`; CUDA, CPU, or Intel XPU).
+- **No extra model available**: Use **NGRAM** (`--speculative-algorithm NGRAM`, CUDA, CPU, XPU, or Ascend NPU).
 
 ### Method comparison (mini table)
 
@@ -116,7 +116,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Ngram cache from previous tokens</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>--speculative-algorithm NGRAM</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA, CPU, or Intel XPU; no DP attention (<code>--attn-dp-size</code> &gt; 1); disables mixed chunked prefill</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA, CPU, XPU, Ascend NPU; no DP attention (<code>--attn-dp-size</code> &gt; 1); disables mixed chunked prefill; NPU uses synchronous scheduling</td>
     </tr>
 </tbody>
 </table>
@@ -797,6 +797,63 @@ Both keys default to `0`, so a checkpoint whose config lost them builds no convo
 
 ---
 
+## DSpine decoding
+
+[DSpine](https://github.com/Tencent/DSpine) injects each position's predicted
+predecessor feature between draft layers, then refines the last write for each
+candidate pair. SGLang loads native and speculators-format `DSpineDraftModel`
+checkpoints directly; the external `sglang-dspine` plugin is not required.
+
+`DSPINE` selects the DFlash runtime with the DSpine model and refinement head.
+The scheduler, context KV cache, overlap execution, graph sampler, and rejection
+sampling remain on the existing DFlash path. Sampled proposals publish their
+realized conditional probabilities to verification, including mixed greedy and
+sampled batches. With TP, ranks share the prefill anchor, proposal uniforms,
+and sampled accept length and bonus token used to commit target state.
+
+The initial implementation supports NVIDIA CUDA on Linux, Qwen3 draft
+backbones and a full-vocabulary BF16/FP32 target output head. Tensor
+parallelism supports `--tp-size 1` and larger values compatible with the target
+and draft model dimensions. With TP, each output-head shard must contain at
+least the checkpoint's candidate top-k count in real vocabulary rows. Server
+DP, attention DP, PP, attention CP, and decode CP each require size 1.
+Draft quantization, reduced vocabularies, LoRA, and disaggregated serving are
+rejected. The trained block size must be used in full; unlike vLLM's
+`num_speculative_tokens`, SGLang's `speculative_num_draft_tokens` includes the
+anchor row. The published block-16 checkpoint therefore uses **16**, not 15.
+
+```bash
+python -m sglang.launch_server \
+  --model-path Qwen/Qwen3-8B \
+  --speculative-algorithm DSPINE \
+  --speculative-draft-model-path tencent/Qwen3-8B-DSpine-b16 \
+  --speculative-num-draft-tokens 16 \
+  --tp-size 1 --dtype bfloat16 \
+  --attention-backend flashinfer --page-size 1 \
+  --mem-fraction-static 0.65 --context-length 8192 \
+  --max-running-requests 32
+```
+
+The bridge uses fused CUDA kernels on BF16 inputs and a Torch reference path
+otherwise. Final refinement keeps the sender states implicit in rank space;
+its FP32 weights and Gram matrix are prepared once before graph capture.
+Same-shape draft weight reloads refresh these buffers in place.
+
+To validate a deployment, run the CPU numerical/configuration tests and the
+CUDA bridge and real-weight tests:
+
+```bash
+python -m pytest test/registered/unit/spec/test_dspine.py
+python -m pytest test/registered/spec/dspine/
+```
+
+The real-weight tests cover TP=1 and TP=2. They compare target-only greedy
+token IDs with eager and graph/overlap decoding, change batch sizes across
+rounds, and check mixed sampling and acceptance counters. On FA3, target-only
+decoding and block verification can produce different logits due to attention
+kernel selection, which can change greedy outputs at near-ties. Throughput and acceptance baselines must be
+measured on the deployment GPU; no unmeasured speedup is assumed.
+
 ## Standalone Speculative Decoding (Small Draft Model)
 
 Besides EAGLE/MTP, SGLang also supports **token-level speculative decoding** using a smaller **draft model**. Enable it with `--speculative-algorithm STANDALONE` and provide a draft model via `--speculative-draft-model-path`.
@@ -947,7 +1004,7 @@ Enable it with:
   <tbody>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-num-draft-tokens</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of draft tokens verified per step. If omitted, defaults to <code>12</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of tree nodes verified per step, including the root. Defaults to <code>12</code> independently of the trie depth.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>12</code> (with default ngram settings)</td>
     </tr>
     <tr>
@@ -972,17 +1029,54 @@ Enable it with:
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-ngram-capacity</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Cache capacity (number of entries).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CPU trie node capacity, including the root; does not limit external SAM memory.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>10,000,000</code></td>
     </tr>
   </tbody>
 </table>
 
+External corpus options use the same CPU suffix automaton (SAM) on every device:
+
+| Parameter | Description | Default |
+| --- | --- | --- |
+| `--speculative-ngram-external-corpus-path` | UTF-8 JSONL file containing one JSON string per nonblank line. Loaded and tokenized at startup; requires a positive SAM budget. | Unset |
+| `--speculative-ngram-external-sam-budget` | Non-root draft nodes shared by all loaded SAMs. Each receives an equal floor-divided share; remaining nodes are assigned to the online trie. Range: `0` through `speculative-num-draft-tokens - 1`. | `0` |
+| `--speculative-ngram-external-corpus-max-tokens` | Total token limit for loaded external corpora, including separators between documents. Loading fails if the limit is exceeded. | `10,000,000` |
+
 Notes:
-- Ngram speculative decoding supports **CUDA, CPU, and Intel XPU** devices.
+- Ngram speculative decoding supports CUDA, CPU, XPU, and Ascend NPU.
 - It currently **does not support** DP attention (`--attn-dp-size` > 1).
-- It disables mixed chunked prefill. The overlap scheduler stays on, except on CPU.
-- If `--speculative-ngram-max-bfs-breadth > 1` (thus `speculative_eagle_topk > 1`) and `page_size > 1`, use `--attention-backend flashinfer`; otherwise the server will error.
+- It disables mixed chunked prefill. CPU and NPU also disable overlap scheduling.
+- If `--speculative-ngram-max-bfs-breadth > 1` (thus `speculative_eagle_topk > 1`) and `page_size > 1`, use `--attention-backend flashinfer` on CUDA or `--attention-backend ascend` on NPU.
+- BFS breadth bounds must satisfy `1 <= min <= max`. `PROB` uses the maximum as per-node top-k and ignores the minimum. A breadth of one can still produce branches when several suffix matches are merged.
+
+Ascend NPU verifies irregular trees with paged full-mask attention, follows child/sibling pointers during greedy verification, and compacts the accepted KV rows before the next iteration. It requires an updated `sgl-kernel-npu` providing the public NGRAM attention-mask, tree reconstruction, greedy verification, and KV relocation operators. NPU execution uses synchronous scheduling. Full-attention MHA/GQA and dense MLA models with FP16/BF16 KV caches are supported. MHA/GQA uses BSH attention. NPU graphs can run target verification for both attention families. MLA graph replay has known numerical differences from eager execution. Pass `--disable-decode-cuda-graph` for eager execution. Prefill always runs eagerly. The graph path updates a fixed-address mask buffer and KV lengths before replay. CPU corpus lookup and acceptance processing stay outside the graph. MLA uses latent+RoPE TND attention and supports both ND and NZ KV layouts. Sliding-window/linear attention, sparse indexed MLA, attention sinks, ALiBi, logit capping, pipeline/context parallelism, and chain rejection sampling are unsupported.
+
+For MLA accuracy comparisons, set `ASCEND_USE_FIA=true` for both ordinary decoding and NGRAM so they use the same attention family. The legacy paged MLA decoder can produce different BF16 rounding. Weight quantization and KV quantization are separate: W8A8 target weights can use a BF16 KV cache. MLA validation uses DeepSeek-V2-Lite-W8A8 on Linux with Ascend910_9362 and CANN 9.1.
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model-path /path/to/Qwen3-0.6B \
+    --device npu \
+    --attention-backend ascend \
+    --speculative-algorithm NGRAM \
+    --speculative-num-draft-tokens 12 \
+    --speculative-ngram-min-bfs-breadth 1 \
+    --speculative-ngram-max-bfs-breadth 10 \
+    --speculative-ngram-match-type BFS \
+    --speculative-ngram-max-trie-depth 18 \
+    --speculative-ngram-capacity 10000000 \
+    --speculative-ngram-external-corpus-path /path/to/corpus.jsonl \
+    --speculative-ngram-external-sam-budget 4 \
+    --speculative-ngram-external-corpus-max-tokens 10000000
+```
+
+Omit the corpus path and use SAM budget `0` to draft only from the online trie. A corpus file can contain:
+
+```json
+"A document with text that may be reused during generation."
+"A second independent document."
+```
 
 ```bash Command
 python3 -m sglang.launch_server \
