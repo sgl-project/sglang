@@ -85,8 +85,15 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     TopLogprob,
 )
-from sglang.srt.entrypoints.openai.serving_base import OpenAIServingBase
+from sglang.srt.entrypoints.openai.serving_base import (
+    OpenAIServingBase,
+    request_chat_template_error,
+)
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
+    ToolCallConstraintCache,
+    tool_call_constraint_key,
+)
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import (
     cached_tokens_details_from_dict,
@@ -172,6 +179,9 @@ logger = logging.getLogger(__name__)
 
 _MEDIA_CONTENT_PART_TYPES = frozenset({"image_url", "video_url", "audio_url"})
 _CHAT_TEMPLATE_CACHE_MAX_SIZE = 128
+_TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES = 256
+# A 177-tool strict tag with its key takes about 1 MiB.
+_TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES = 64 << 20
 _QWEN4_THINK_START_TOKEN = "<think>"
 _QWEN4_THINK_END_TOKEN = "</think>"
 
@@ -260,6 +270,7 @@ def _inject_supernode_peer_hint(
     raw_request: Optional[Request], sampling_params: dict[str, Any]
 ) -> None:
     peer_hint = raw_request.headers.get("x-sgl-supernode-peer") if raw_request else None
+    # Arbitrary cap to bound untrusted header length.
     if peer_hint and len(peer_hint) <= 256:
         sampling_params["custom_params"] = {
             **(sampling_params.get("custom_params") or {}),
@@ -765,6 +776,10 @@ class OpenAIServingChat(OpenAIServingBase):
         )
         self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
             OrderedDict()
+        )
+        self._tool_call_constraint_cache = ToolCallConstraintCache(
+            max_entries=_TOOL_CALL_CONSTRAINT_CACHE_MAX_ENTRIES,
+            max_bytes=_TOOL_CALL_CONSTRAINT_CACHE_MAX_BYTES,
         )
         self._doc_splitter = ChatDocSplitter.for_model(
             self, handle_window=super().handle_request
@@ -1483,20 +1498,16 @@ class OpenAIServingChat(OpenAIServingBase):
         if not request.messages:
             return "Messages cannot be empty."
 
+        template_error = request_chat_template_error(
+            request.chat_template_kwargs, self.default_chat_template_kwargs
+        )
+        if template_error is not None:
+            return template_error
         if (
-            request.chat_template_kwargs
-            and "chat_template" in request.chat_template_kwargs
+            self.is_qwen4_tokenizer
+            and (request.chat_template_kwargs or {}).get("chat_template") is not None
         ):
-            if not get_serving().trust_request_chat_template:
-                return (
-                    "Request-supplied chat_template is not allowed. Start the server "
-                    "with --trust-request-chat-template to permit it."
-                )
-            if (
-                self.is_qwen4_tokenizer
-                and request.chat_template_kwargs.get("chat_template") is not None
-            ):
-                return _QWEN4_CHAT_TEMPLATE_UNSUPPORTED_ERROR
+            return _QWEN4_CHAT_TEMPLATE_UNSUPPORTED_ERROR
 
         if request.return_sampling_mask and not request.return_meta_info:
             return "return_sampling_mask requires return_meta_info=true."
@@ -1879,6 +1890,62 @@ class OpenAIServingChat(OpenAIServingBase):
                 ),
             )
         return adapted_request, request
+
+    def _tool_call_constraint(
+        self,
+        request: ChatCompletionRequest,
+        parser: FunctionCallParser,
+        *,
+        thinking_mode: bool,
+        allow_auto_structural_tag: bool,
+    ) -> ToolCallConstraint | None:
+        """The tool-call constraint, serialized and cached across requests;
+        response-template parsers build theirs per request."""
+        template_parser = isinstance(parser.detector, ResponseTemplateToolDetector)
+        # The reasoning parser owns think tokens, so free text may hold them; template
+        # tags exclude their own closers, which can be think literals (Beam's <|end|>).
+        stripped_excludes = (
+            None
+            if self._reasoning_detector is None or template_parser
+            else (
+                self._reasoning_detector.think_start_token,
+                self._reasoning_detector.think_end_token,
+            )
+        )
+        key = None
+        # Unconstrained automatic choice, the common case, stays unkeyed so it
+        # never pays for the key.
+        if not template_parser and (
+            request.tool_choice != "auto" or parser.constrains_auto_tool_choice()
+        ):
+            key = tool_call_constraint_key(
+                tool_call_parser=self.tool_call_parser,
+                tools=parser.tools,
+                tool_strict_level=parser.tool_strict_level,
+                tool_choice=request.tool_choice,
+                parallel_tool_calls=request.parallel_tool_calls,
+                thinking_mode=thinking_mode,
+                stripped_excludes=stripped_excludes,
+            )
+        if key is not None:
+            cached = self._tool_call_constraint_cache.get(key)
+            if cached is not None:
+                return cached
+        constraint = parser.get_structure_constraint(
+            request.tool_choice,
+            parallel_tool_calls=request.parallel_tool_calls,
+            thinking_mode=thinking_mode,
+            allow_auto_structural_tag=allow_auto_structural_tag,
+        )
+        if (
+            constraint is not None
+            and constraint[0] == "structural_tag"
+            and stripped_excludes is not None
+        ):
+            strip_structural_tag_excludes(constraint[1], stripped_excludes)
+        if key is None:
+            return constraint
+        return self._tool_call_constraint_cache.put(key, constraint)
 
     def _set_response_parser_context(
         self,
@@ -2311,6 +2378,7 @@ class OpenAIServingChat(OpenAIServingBase):
         glm_constraint = (
             FunctionCallParser.ToolCallParserEnum.get(self.tool_call_parser)
             is Glm47MoeDetector
+            and envs.SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT.get()
             and bool(effective_tools)
             and request.tool_choice != "none"
             and not any(tool.function.strict for tool in effective_tools)
@@ -2339,32 +2407,15 @@ class OpenAIServingChat(OpenAIServingBase):
                     self.tool_call_parser,
                     tokenizer=self.tokenizer_manager.tokenizer,
                 )
-                tool_call_constraint = parser.get_structure_constraint(
-                    request.tool_choice,
-                    parallel_tool_calls=request.parallel_tool_calls,
+                tool_call_constraint = self._tool_call_constraint(
+                    request,
+                    parser,
                     thinking_mode=xgrammar_reasoning,
                     allow_auto_structural_tag=(
                         self.tokenizer_manager.config_value("grammar_backend")
                         == "xgrammar"
                     ),
                 )
-                if (
-                    tool_call_constraint is not None
-                    and tool_call_constraint[0] == "structural_tag"
-                    and self._reasoning_detector is not None
-                    # Template tags exclude their own field closers,
-                    # which can be the think literals (Beam's <|end|>).
-                    and not isinstance(parser.detector, ResponseTemplateToolDetector)
-                ):
-                    # Same ownership rule: the reasoning parser handles think
-                    # tokens, so the grammar must not forbid them in free text.
-                    strip_structural_tag_excludes(
-                        tool_call_constraint[1],
-                        (
-                            self._reasoning_detector.think_start_token,
-                            self._reasoning_detector.think_end_token,
-                        ),
-                    )
                 required_parsed_natively = parser.detector.parses_required_natively()
                 if isinstance(parser.detector, ResponseTemplateToolDetector):
                     template_tool_parser = parser
@@ -2465,8 +2516,15 @@ class OpenAIServingChat(OpenAIServingBase):
         return result
 
     def _apply_request_defaults(self, request: ChatCompletionRequest) -> None:
-        """Settle the thinking and effort that rendering reads; repeating it
-        changes nothing."""
+        """Reject a request-supplied chat_template, then settle the thinking and
+        effort that rendering reads; repeating it changes nothing. Every render of
+        a chat-shaped request starts here, including routes that build a
+        ChatCompletionRequest without running _validate_request."""
+        template_error = request_chat_template_error(
+            request.chat_template_kwargs, self.default_chat_template_kwargs
+        )
+        if template_error is not None:
+            raise ValueError(template_error)
         requested_efforts = (
             request.reasoning_effort,
             (request.chat_template_kwargs or {}).get("reasoning_effort"),
@@ -4150,22 +4208,16 @@ class OpenAIServingChat(OpenAIServingBase):
         Some reasoning parsers rely on special-token delimiters that would be
         removed during detokenization when ``skip_special_tokens=True``.
         """
-        if self.reasoning_parser == "apertus2509":
-            request.skip_special_tokens = False
-        if self.reasoning_parser == "kimi_k3" or self.chat_encoding_spec == "kimi_k3":
-            request.skip_special_tokens = False
-        if self.reasoning_parser == "xing4_0":
-            request.skip_special_tokens = False
-
+        parser = self.reasoning_parser
         if (
-            self.reasoning_parser == "mistral" or self._uses_mistral_common_tokenizer
-        ) and request.reasoning_effort not in (None, "none"):
-            request.skip_special_tokens = False
-        elif self.reasoning_parser == "inkling":
-            request.skip_special_tokens = False
-        elif self.reasoning_parser in ("muse", "qwen4"):
-            request.skip_special_tokens = False
-        elif self.reasoning_parser == "gigachat4" and request.separate_reasoning:
+            parser in ("apertus2509", "kimi_k3", "xing4_0", "inkling", "muse", "qwen4")
+            or self.chat_encoding_spec == "kimi_k3"
+            or (
+                (parser == "mistral" or self._uses_mistral_common_tokenizer)
+                and request.reasoning_effort not in (None, "none")
+            )
+            or (parser == "gigachat4" and request.separate_reasoning)
+        ):
             request.skip_special_tokens = False
 
     def supports_native_reasoning_history(self) -> bool:
