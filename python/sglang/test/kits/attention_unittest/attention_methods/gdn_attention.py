@@ -43,6 +43,9 @@ from sglang.srt.runtime_context import (
     get_server_args,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.test.kits.attention_unittest.attention_methods.linear_cases import (
+    make_linear_cases,
+)
 
 _parallel_override = get_parallel().override(attn_tp_size=1)
 _parallel_override.__enter__()
@@ -92,86 +95,91 @@ class GDNAttentionCase:
 
 
 def make_gdn_cases(backend: str) -> tuple[GDNAttentionCase, ...]:
-    common = dict(backend=backend, num_k_heads=2, num_v_heads=2)
+    return make_linear_cases(
+        GDNAttentionCase, "gdn", backend, num_k_heads=2, num_v_heads=2
+    )
+
+
+def make_gdn_cuda_graph_cases(backend: str):
     return (
         GDNAttentionCase(
-            name="gdn_extend_page_size_1",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=1,
-            prefix_lens=(2, 4),
-            extend_lens=(3, 1),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_zero_prefix_exact_page",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(0,),
-            extend_lens=(16,),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_zero_prefix_input_page_edges",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(0, 0, 0),
-            extend_lens=(15, 16, 17),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_prefix_exact_page",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(16,),
-            extend_lens=(2,),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_total_exact_page",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(8,),
-            extend_lens=(8,),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_cross_page_boundary",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(15,),
-            extend_lens=(2,),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_ragged_page_boundary",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=16,
-            prefix_lens=(0, 8, 16),
-            extend_lens=(15, 8, 1),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_extend_page32_cross_boundary",
-            forward_mode=ForwardMode.EXTEND,
-            page_size=32,
-            prefix_lens=(31,),
-            extend_lens=(2,),
-            **common,
-        ),
-        GDNAttentionCase(
-            name="gdn_decode_page_boundary",
+            name="runner_cuda_graph_gdn_decode_page_boundary",
+            backend=backend,
             forward_mode=ForwardMode.DECODE,
+            num_k_heads=2,
+            num_v_heads=2,
             page_size=16,
             prefix_lens=(14, 15, 16),
-            **common,
+        ),
+    )
+
+
+def make_gdn_split_op_cases(backend: str):
+    return (
+        (
+            GDNAttentionCase(
+                name="runner_split_op_gdn_extend_ragged_page_boundary",
+                backend=backend,
+                forward_mode=ForwardMode.EXTEND,
+                num_k_heads=2,
+                num_v_heads=2,
+                page_size=16,
+                prefix_lens=(0, 8, 16),
+                extend_lens=(15, 8, 1),
+            ),
+            32,
+        ),
+    )
+
+
+def make_gdn_layout_cases(backend: str):
+    return (
+        GDNAttentionCase(
+            name="layout_gdn_extend_two_request",
+            backend=backend,
+            forward_mode=ForwardMode.EXTEND,
+            num_k_heads=4,
+            num_v_heads=4,
+            page_size=16,
+            prefix_lens=(0, 0),
+            extend_lens=(16, 16),
         ),
         GDNAttentionCase(
-            name="gdn_decode_bsz1_nonzero_prefix",
+            name="layout_gdn_decode_page_boundary",
+            backend=backend,
             forward_mode=ForwardMode.DECODE,
+            num_k_heads=4,
+            num_v_heads=4,
             page_size=16,
-            prefix_lens=(7,),
-            **common,
+            prefix_lens=(14, 15, 16),
         ),
+    )
+
+
+def make_gdn_verify_cases(backend: str, *, cuda_graph: bool = False):
+    runner = "runner_cuda_graph" if cuda_graph else "runner"
+    return tuple(
+        (
+            GDNAttentionCase(
+                name=f"{runner}_{kind}_verify_gdn_{shape}",
+                backend=backend,
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                num_k_heads=2,
+                num_v_heads=2,
+                page_size=16,
+                prefix_lens=prefix,
+                extend_lens=(3, 3),
+            ),
+            topk,
+            kind,
+        )
+        for kind, shape, topk, prefix in (
+            ("eagle", "chain", 1, (4, 7)),
+            ("eagle", "tree", 2, (5, 6)),
+            ("frozen_kv_mtp", "chain", 1, (4, 7)),
+            ("dflash", "chain", 1, (4, 7)),
+            ("ngram", "chain", 1, (4, 7)),
+        )
     )
 
 
