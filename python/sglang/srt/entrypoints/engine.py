@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import contextlib
 import copy
 import dataclasses
 import gc
@@ -40,6 +41,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Literal,
     Optional,
     Tuple,
     Union,
@@ -76,6 +78,7 @@ from sglang.srt.managers.detokenizer_manager import run_detokenizer_process
 from sglang.srt.managers.disagg_service import start_disagg_service_for_rust_server
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
+    CheckpointReqOutput,
     CloseSessionReqInput,
     DestroyWeightsUpdateGroupReqInput,
     EmbeddingReqInput,
@@ -98,6 +101,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromIPCReqInput,
     UpdateWeightsFromTensorReqInput,
 )
+from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -143,12 +147,14 @@ from sglang.srt.server_args import (
     ServerArgs,
     redact_server_args_secrets,
     reject_removed_kwargs,
+    translate_renamed_kwargs,
 )
 from sglang.srt.utils import (
     MultiprocessingSerializer,
     SerializedTensorPayload,
     assert_pkg_version,
     configure_logger,
+    configure_torch_cuda_env,
     get_bool_env_var,
     is_cuda,
     is_mnnvl_fabric_device,
@@ -157,6 +163,7 @@ from sglang.srt.utils import (
     normalize_serialized_named_tensor_payloads,
     numa_utils,
     set_ulimit,
+    warn_if_torch_cuda_untested,
 )
 from sglang.srt.utils.foundry_adapter import activate_foundry
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
@@ -305,6 +312,7 @@ class Engine(EngineScoreMixin, EngineBase):
             if "log_level" not in kwargs:
                 # Do not print logs by default
                 kwargs["log_level"] = "error"
+            translate_renamed_kwargs(kwargs)
             reject_removed_kwargs(self.server_args_class, kwargs)
             server_args = self.server_args_class(**kwargs)
             # There was no command line, so the call is what the operator
@@ -932,9 +940,10 @@ class Engine(EngineScoreMixin, EngineBase):
                 _calculate_rank_ranges(get_parallel().node_rank)
             )
 
+            scheduler_inits = []
             for pp_rank in pp_rank_range:
                 for tp_rank in tp_rank_range:
-                    reader, writer = mp.Pipe(duplex=prelaunch_dp_schedulers)
+                    reader, writer = mp.Pipe(duplex=True)
                     gpu_id = compute_local_gpu_id(
                         pp_rank,
                         tp_rank,
@@ -945,27 +954,20 @@ class Engine(EngineScoreMixin, EngineBase):
                     )
 
                     with maybe_reindex_device_id(gpu_id) as gpu_id:
-                        if prelaunch_dp_schedulers:
-                            target = run_scheduler_process_with_init_pipe
-                            args = (run_scheduler_process_func, writer)
-                        else:
-                            target = run_scheduler_process_func
-                            args = (
-                                server_args,
-                                port_args,
-                                gpu_id,
-                                tp_rank,
-                                pp_rank,
-                                None,
-                                writer,
-                            )
-                        proc = mp.Process(target=target, args=args)
+                        # Arguments follow over the pipe: pickled with the process,
+                        # ones larger than a pipe buffer block start() until the
+                        # child has imported the scheduler, one rank after another.
+                        proc = mp.Process(
+                            target=run_scheduler_process_with_init_pipe,
+                            args=(run_scheduler_process_func, writer),
+                        )
                         with (
                             memory_saver_adapter.configure_subprocess(),
                             foundry_adapter.configure_subprocess(server_args),
                             numa_utils.configure_subprocess(server_args, gpu_id),
                         ):
                             proc.start()
+                    writer.close()
 
                     scheduler_procs.append(proc)
                     if envs.SGLANG_RUST_SERVER.get() and _rank_hosts_rust_listener(
@@ -974,9 +976,21 @@ class Engine(EngineScoreMixin, EngineBase):
                         rust_listener_procs.append(proc)
                     if prelaunch_dp_schedulers:
                         prelaunched_schedulers[pp_rank, tp_rank] = (proc.pid, reader)
-                        writer.close()
                     else:
+                        scheduler_args = (
+                            server_args,
+                            port_args,
+                            gpu_id,
+                            tp_rank,
+                            pp_rank,
+                            None,
+                        )
+                        scheduler_inits.append((reader, scheduler_args))
                         scheduler_pipe_readers.append(reader)
+
+            _send_scheduler_args(
+                scheduler_inits=scheduler_inits, scheduler_procs=scheduler_procs
+            )
 
         local_scheduler_procs = list(scheduler_procs)
         if use_dp_controller:
@@ -1507,6 +1521,7 @@ class Engine(EngineScoreMixin, EngineBase):
             except FileNotFoundError:
                 pass
             self._multi_tokenizer_shm = None
+            unlink_pushed_counts(self.port_args.instance_id)
         try:
             if (
                 self.tokenizer_manager is not None
@@ -1803,12 +1818,14 @@ class Engine(EngineScoreMixin, EngineBase):
         tensors: Union[Dict[str, torch.Tensor], List[SerializedTensorPayload]],
         config_dict: Dict,
         load_format: Optional[str] = None,
+        pinned: bool = False,
     ):
         serialized_named_tensors = self.serialize_tensors_per_rank(tensors, load_format)
         lora_req = LoadLoRAAdapterFromTensorsReqInput(
             lora_name=lora_name,
             config_dict=config_dict,
             serialized_named_tensors=serialized_named_tensors,
+            pinned=pinned,
             load_format=load_format,
         )
         return self.loop.run_until_complete(
@@ -1877,6 +1894,26 @@ class Engine(EngineScoreMixin, EngineBase):
             self.tokenizer_manager.resume_memory_occupation(obj, None)
         )
 
+    def checkpoint_prepare(
+        self, mode: Literal["abort", "retract"] = "abort"
+    ) -> CheckpointReqOutput:
+        """Start preparing for an external process checkpoint: pause generation
+        with `mode` as pause_generation does, then release the KV cache. Poll
+        checkpoint_state() until its state is PREPARED. If the engine cannot
+        prepare now, success is False and nothing changed."""
+        return self.loop.run_until_complete(
+            self.tokenizer_manager.checkpoint_prepare(mode)
+        )
+
+    def checkpoint_restore(self) -> CheckpointReqOutput:
+        """Bring back what preparing released and continue generation, in a
+        process started from the capture or in place."""
+        return self.loop.run_until_complete(self.tokenizer_manager.checkpoint_restore())
+
+    def checkpoint_state(self) -> CheckpointReqOutput:
+        """The lifecycle state of every DP rank, with the error if FAILED."""
+        return self.loop.run_until_complete(self.tokenizer_manager.checkpoint_state())
+
     def freeze_gc(self):
         """
         To maintain a high performance server with low latency, we want to reduce the
@@ -1937,19 +1974,18 @@ def _set_envs_and_config(server_args: ServerArgs):
         # details in https://github.com/NVIDIA/nccl-tests/issues/333#issuecomment-3103636985
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
-    os.environ["CUDA_DEVICE_MAX_CONNECTIONS"] = "8"
+    os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
+    configure_torch_cuda_env(
+        borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
+    )
 
     if os.environ.get("TRTLLM_ENABLE_PDL", "1") != "0":
         # flashinfer uses this environment variable for various kernels from MoE to quant kernels
         os.environ["TRTLLM_ENABLE_PDL"] = "1"
 
-    if os.environ.get("CUTE_DSL_LOG_LEVEL") is None:
-        # Default to warning level, to avoid too many logs
-        os.environ["CUTE_DSL_LOG_LEVEL"] = "30"
-
-    if os.environ.get("CUTE_DSL_LOG_TO_CONSOLE") is None:
-        # Need to set log to console, otherwise the log level won't take effect
-        os.environ["CUTE_DSL_LOG_TO_CONSOLE"] = "1"
+    # CuTe DSL needs console logging for the warning level to take effect.
+    os.environ.setdefault("CUTE_DSL_LOG_LEVEL", "30")
+    os.environ.setdefault("CUTE_DSL_LOG_TO_CONSOLE", "1")
 
     # Can also be passed as argument
     os.environ["SGLANG_RUN_ID"] = (
@@ -1972,7 +2008,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         ):
             assert_pkg_version(
                 "flashinfer_python",
-                "0.7.5.post1",
+                "0.7.7",
                 "Please uninstall the old version and "
                 "reinstall the latest version by following the instructions "
                 "at https://docs.flashinfer.ai/installation.html.",
@@ -1980,9 +2016,10 @@ def _set_envs_and_config(server_args: ServerArgs):
         if _is_cuda:
             assert_pkg_version(
                 "sglang-kernel",
-                "0.4.11",
+                "0.4.12",
                 "Please reinstall the latest version with `pip install sglang-kernel --force-reinstall`",
             )
+            warn_if_torch_cuda_untested()
 
     # Signal handlers can only be registered from the main thread.
     if threading.current_thread() is threading.main_thread():
@@ -2027,6 +2064,24 @@ def _scheduler_died_error(rank: int, proc) -> RuntimeError:
         f"If exit code is -9 (SIGKILL), a common cause is the OS OOM killer. "
         f"Run `dmesg -T | grep -i oom` to check."
     )
+
+
+def _send_scheduler_args(scheduler_inits: List, scheduler_procs: List) -> None:
+    try:
+        for reader, scheduler_args in scheduler_inits:
+            # A rank that died before reading is reported by the ready wait.
+            with contextlib.suppress(BrokenPipeError):
+                reader.send((scheduler_args, ()))
+    except BaseException:
+        # Ranks still in recv() wait for as long as anything holds their reader,
+        # such as a caller that keeps the traceback.
+        for reader, _ in scheduler_inits:
+            reader.close()
+        for proc in scheduler_procs:
+            proc.kill()
+        for proc in scheduler_procs:
+            proc.join()
+        raise
 
 
 def _wait_for_scheduler_ready(
