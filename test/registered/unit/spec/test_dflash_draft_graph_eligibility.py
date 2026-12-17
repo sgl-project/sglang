@@ -27,6 +27,7 @@ class TestDSpineDraftGraphEligibility(unittest.TestCase):
             _draft_worker=Mock(),
             draft_model_runner=SimpleNamespace(capture_tail_hooks=[]),
             _maybe_build_draft_sampler=Mock(),
+            _draft_lm_head_dtype=None,
         )
         with (
             patch.object(
