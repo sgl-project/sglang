@@ -132,7 +132,7 @@ class GenerationBatchResult:
     num_correct_drafts_per_req_cpu: Optional[List[int]] = None
     num_block_accept_tokens: int = 0
     num_cap_tokens: int = 0
-    # FDFO dLLM batching: per-request accepted block length and carried algo state.
+    # FDFO block progress or self-spec accepted drafts (excluding the bonus).
     accept_length_per_req_cpu: Optional[List[int]] = None
     dllm_algo_state: Optional[List[Any]] = None
     can_run_cuda_graph: bool = False

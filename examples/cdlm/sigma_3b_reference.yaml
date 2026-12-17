@@ -1,0 +1,14 @@
+# Undistilled Sigma-3B Base and Instruct reference inference, TP1/PP1, BF16.
+sampler: ddim
+steps: 32
+time_schedule: edm_sigma
+guidance_scale: 3.0
+score_temp: 0.3
+batch_cfg: false
+native_fusions: false
+cuda_graphs: false
+fused_readout: false
+persistent_graphs: false
+step_graphs: false
+fused_rope: false
+residual_stream: false

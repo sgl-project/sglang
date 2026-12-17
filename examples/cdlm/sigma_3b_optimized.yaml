@@ -1,0 +1,16 @@
+# Undistilled Sigma-3B Base and Instruct optimized inference, TP1/PP1, BF16.
+# EDM-sigma matches the latency benchmarks. Use log_snr for the paper recipe.
+sampler: ddim
+steps: 32
+time_schedule: edm_sigma
+guidance_scale: 3.0
+score_temp: 0.3
+batch_cfg: true
+native_fusions: true
+cuda_graphs: true
+fused_readout: true
+persistent_graphs: true
+step_graphs: true
+fused_rope: true
+residual_stream: true
+graph_cache_limit: 8

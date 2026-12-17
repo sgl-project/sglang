@@ -695,6 +695,11 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # dLLM committed positions are immutable, including literal mask-token IDs.
     # None when no request in the batch has a literal mask ID.
     dllm_prompt_mask: Optional[torch.Tensor] = None
+    sigma_cfg_batch_size: int = 0
+    sigma_step_inputs: Optional[Tuple[torch.Tensor, ...]] = None
+    sigma_step_final: bool = False
+    sigma_self_spec_graph: Optional[str] = None
+    dllm_sampling_seeds: Optional[List[Optional[int]]] = None
 
     # For extend
     extend_num_tokens: Optional[int] = None
@@ -1208,6 +1213,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             encoder_cached=batch.encoder_cached,
             encoder_lens_cpu=batch.encoder_lens_cpu,
             lora_ids=[req.lora_id for req in batch.reqs],
+            dllm_sampling_seeds=(
+                [req.sampling_params.sampling_seed for req in batch.reqs]
+                if batch.dllm_config is not None
+                and batch.dllm_config.algorithm in ("SigmaDiffusion", "SigmaSelfSpec")
+                else None
+            ),
             rids=[req.rid for req in batch.reqs],
             bidir_blocks=bidir_blocks,
             attention_kv_len_lower_bound=(
@@ -1284,9 +1295,12 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 model_runner.lora_manager.reset_lora_batch()
             return ret
 
-        # A dLLM denoise pass rewrites a fixed-size block in place. Context
-        # encoding uses the ordinary EXTEND position path below.
-        if batch.dllm_config is not None and ret.forward_mode.is_dllm_extend():
+        # Context encoding and fused bonus drafts use the actual extend layout.
+        if (
+            batch.dllm_config is not None
+            and ret.forward_mode.is_dllm_extend()
+            and not batch.dllm_config.fuse_bonus_draft
+        ):
             block_size = batch.dllm_config.block_size
             positions_dtype = torch.int64 if is_hip() or _is_npu else torch.int32
             positions = [

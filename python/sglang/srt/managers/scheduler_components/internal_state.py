@@ -135,6 +135,12 @@ class SchedulerInternalStateController:
 
     def _add_speculative(self, state: Dict[str, Any]) -> None:
         scheduler = self.scheduler
+        if (
+            getattr(getattr(scheduler, "dllm_config", None), "algorithm", None)
+            == "SigmaSelfSpec"
+        ):
+            model = scheduler.tp_worker.model_runner.model
+            state["sigma_self_spec_graphs"] = model.sigma_self_spec_graphs
         if scheduler.spec_algorithm.is_none():
             return
         accept_length = self._average_accept_length()

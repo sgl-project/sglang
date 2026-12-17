@@ -753,6 +753,9 @@ class PrefillAdder:
             reason=reason,
         )
 
+    def _dllm_decode_width(self, req: Optional[Req]) -> int:
+        return self.dllm_block_size + int(getattr(req, "dllm_bonus_pending", False))
+
     def _get_dllm_remain_tokens(
         self, req: Optional[Req] = None, *, reuses_kv: bool = False
     ) -> int:
@@ -764,7 +767,7 @@ class PrefillAdder:
             and req is not None
             and req.is_dllm_prefill()
         ):
-            _rem_tokens = min(_rem_tokens, self.dllm_block_size)
+            _rem_tokens = min(_rem_tokens, self._dllm_decode_width(req))
         if _rem_tokens <= 0:
             _rem_tokens = self.rem_dllm_tokens
 
@@ -788,7 +791,7 @@ class PrefillAdder:
         separate = self.dllm_config.requires_separate_context_encoding
         cap = self.rem_dllm_tokens
         if not (separate and req is not None and req.is_dllm_prefill()):
-            cap = min(cap, self.dllm_block_size)
+            cap = min(cap, self._dllm_decode_width(req))
         if reuses_kv:
             return max(0, cap)
         # Priced as the block's own take: the pages past those its prefix fills,
@@ -821,7 +824,7 @@ class PrefillAdder:
             )
             limit = self.rem_dllm_tokens
             if not req.is_dllm_prefill():
-                limit = min(limit, self.dllm_block_size)
+                limit = min(limit, self._dllm_decode_width(req))
             trunc_len = min(limit, remaining)
         else:
             trunc_len = (

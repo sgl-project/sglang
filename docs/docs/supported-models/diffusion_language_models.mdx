@@ -65,6 +65,117 @@ curl http://127.0.0.1:30000/v1/chat/completions \
 
 The block-diffusion implementation requires FDFO and disables prefix caching and chunked prefill. It does not support quantized loading, LoRA, pipeline/context parallelism, attention data parallelism, penalties, constrained decoding (including strict thinking), streaming sessions, logprob, prompt readout (`token_indices_to_pool` and `multi_item_delimiter_indices`), or hidden-state requests. LinearSpec is not implemented.
 
+## Nemotron Labs Sigma-3B
+
+| Model | Pinned revision | Algorithm |
+| --- | --- | --- |
+| `nvidia/Nemotron-Labs-Sigma-3B` | `7eff02e0b72dace46d9084430330c192bf5a4386` | `SigmaDiffusion` |
+| `nvidia/Nemotron-Labs-Sigma-3B-instruct` | `057a0843f4979c1f8ef0182b194dd1133e85b764` | `SigmaDiffusion` |
+| `nvidia/Nemotron-Labs-Sigma-distill-spec-3B` | `9769b2d388000e0ff61736d26359074efbf0dc9d` | `SigmaSelfSpec` |
+
+### Ordinary decoding
+
+From the repository root, use one assigned CUDA device, BF16, Triton attention,
+TP1 and PP1. Set `CUDA_VISIBLE_DEVICES` to that device before launch. This
+example serves Instruct. To serve Base, use the Base model and revision above
+with the same YAML. Send a text continuation to `/generate` for Base and
+chat messages to `/v1/chat/completions` for Instruct.
+
+```bash Command
+python -m sglang.launch_server \
+  --model-path nvidia/Nemotron-Labs-Sigma-3B-instruct \
+  --revision 057a0843f4979c1f8ef0182b194dd1133e85b764 \
+  --trust-remote-code --dtype bfloat16 --attention-backend triton \
+  --dllm-algorithm SigmaDiffusion \
+  --dllm-algorithm-config examples/cdlm/sigma_3b_optimized.yaml \
+  --max-running-requests 8 --host 127.0.0.1 --port 30000
+```
+
+Sigma decodes 32-token blocks. The optimized and reference presets use
+DDIM-32 with the EDM-sigma schedule. Use `examples/cdlm/sigma_3b_reference.yaml`
+for the matched eager control, `examples/cdlm/native_reference_ddim32.yaml`
+for eager log-SNR, or `examples/cdlm/ddim8.yaml` for DDIM-8. To select the
+tested DDPM-256 configuration, copy the reference YAML and set
+`sampler: ddpm` and `steps: 256`. Diffusion `score_temp` is a YAML setting
+distinct from API temperature.
+
+Ordinary persistent CUDA Graphs allow at most two physical requests per
+eligible forward. Larger batches can serve eagerly. With
+`inter_request_telemetry: true`, the server logs request membership,
+output shape, graph capture counts and replay deltas for each denoising
+execution. Compare eager and optimized runs with matching tokens, seeds
+and physical batch history. Output tokens can vary across batch shapes
+or after reconstruction of an unaligned prefix on retraction.
+
+### Self-speculative decoding
+
+Use the pinned distilled-spec checkpoint with greedy sampling, TP1, PP1,
+BF16, Triton and one to four running requests. Radix prefix caching and
+chunked prefill are disabled for this algorithm.
+
+```bash Command
+python -m sglang.launch_server \
+  --model-path nvidia/Nemotron-Labs-Sigma-distill-spec-3B \
+  --revision 9769b2d388000e0ff61736d26359074efbf0dc9d \
+  --trust-remote-code --dtype bfloat16 --attention-backend triton \
+  --dllm-algorithm SigmaSelfSpec \
+  --dllm-algorithm-config examples/cdlm/sigma_3b_self_spec.yaml \
+  --max-running-requests 4 --host 127.0.0.1 --port 30000
+```
+
+```bash Command
+curl --fail-with-body http://127.0.0.1:30000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Explain how solar panels convert sunlight into electricity."}],"temperature":0,"max_tokens":128,"stop":["<extra_id_1>","$end"]}'
+curl --fail http://127.0.0.1:30000/server_info
+```
+
+Read draft and verify capture, replay and fallback counters under
+`internal_states[].sigma_self_spec_graphs`. Graphs support eligible
+physical batches up to four. With a full cache, new shapes can run eagerly.
+For an eager control, copy the preset and disable both `draft_cuda_graphs`
+and `verify_cuda_graphs`.
+
+### Correctness and benchmarking
+
+Run the native live probe only against a dedicated ordinary Sigma server.
+Use the pinned Instruct snapshot with the HF reference script on a single
+visible GPU. Its default is DDIM-8. To match it on the native server, select
+the DDIM-8 preset and use the same tokenized prompts, cap, seed and stop
+settings. Native and HF RNG streams can differ despite identical seeds.
+
+```bash Command
+curl --fail http://127.0.0.1:30000/health
+python -B test/manual/dllm/test_sigma_live.py --port 30000
+CUDA_VISIBLE_DEVICES= python -B -m unittest discover -s test/registered/unit/dllm -p 'test_sigma_*.py'
+```
+
+For a fixed-seed HF reference, use the same pinned Instruct snapshot and
+one assigned GPU. Run separately from native serving if sharing a GPU.
+
+```bash Command
+SIGMA_MODEL="$(hf download nvidia/Nemotron-Labs-Sigma-3B-instruct \
+  --revision 057a0843f4979c1f8ef0182b194dd1133e85b764 --quiet)"
+python -B scripts/cdlm/run_hf_reference.py --model "$SIGMA_MODEL" \
+  --seed 17 --max-new-tokens 128 'Explain why the sky appears blue.'
+```
+
+For static scheduling checks on a dedicated server, set
+`SIGMA_STATIC_BENCHMARK=1` before launch and pass `--static` to the live
+probe. Use `--radix` only with a preset that sets
+`radix_prefix_reuse: true`.
+
+For a bounded performance check against the running Instruct server, use
+the native benchmark and record actual output lengths and graph replay.
+
+```bash Command
+python -m sglang.benchmark.server_traffic --backend sglang \
+  --model nvidia/Nemotron-Labs-Sigma-3B-instruct --port 30000 \
+  --dataset-name random --num-prompts 40 --random-input-len 256 \
+  --random-output-len 64 --max-concurrency 8
+sgl-eval run gsm8k --base-url http://127.0.0.1:30000/v1 --num-examples 200
+```
+
 ## Example Configuration File
 
 Depending on the algorithm selected, the configuration parameters vary.

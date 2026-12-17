@@ -1,0 +1,4 @@
+fuse_bonus_draft: true
+draft_cuda_graphs: true
+verify_cuda_graphs: true
+graph_cache_limit: 24

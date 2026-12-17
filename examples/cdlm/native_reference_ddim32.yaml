@@ -1,0 +1,18 @@
+# Evaluation-only native DDIM-32 reference profile.
+sampler: ddim
+steps: 32
+time_schedule: log_snr
+guidance_scale: 3.0
+score_temp: 0.3
+batch_cfg: false
+native_fusions: false
+cuda_graphs: false
+fused_readout: false
+persistent_graphs: false
+step_graphs: false
+fused_rope: false
+residual_stream: false
+graph_cache_limit: 8
+inter_request_telemetry: true
+idle_batch_coalesce_ms: 250
+radix_prefix_reuse: false

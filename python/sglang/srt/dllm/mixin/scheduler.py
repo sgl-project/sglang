@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
+import time
 from array import array
 from functools import partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Set
@@ -8,7 +11,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Set
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_LENGTH
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
@@ -27,6 +30,12 @@ from sglang.srt.observability.req_time_stats import set_time_batch
 from sglang.srt.runtime_context import get_exec, get_schedule
 
 logger = logging.getLogger(__name__)
+_DLLM_TRACE_REQUEST_PREFIX = os.environ.get("SGLANG_DLLM_TRACE_REQUEST_PREFIX")
+if _DLLM_TRACE_REQUEST_PREFIX == "":
+    _DLLM_TRACE_REQUEST_PREFIX = None
+if _DLLM_TRACE_REQUEST_PREFIX is None and os.environ.get("SIGMA_DEMO_TRACE") == "1":
+    _DLLM_TRACE_REQUEST_PREFIX = "demo-trace-"
+
 
 if TYPE_CHECKING:
     from sglang.srt.managers.io_struct import AbortReq
@@ -52,6 +61,26 @@ class SchedulerDllmMixin:
                 f"(max_req_len={self.max_req_len}, "
                 f"max_req_input_len={self.max_req_input_len})"
             )
+        sigma = (
+            self.dllm_config is not None
+            and self.dllm_config.algorithm == "SigmaDiffusion"
+        )
+        self._sigma_options = self.dllm_config.algorithm_config if sigma else {}
+        self._sigma_static_batching = sigma and (
+            self._sigma_options.get("static_batching", False)
+            or os.environ.get("SIGMA_STATIC_BENCHMARK") == "1"
+        )
+        if (
+            self._sigma_static_batching
+            and self.enable_priority_scheduling
+            and not get_schedule().disable_priority_preemption
+        ):
+            raise ValueError(
+                "Sigma static cohorts require priority preemption to be disabled"
+            )
+        self._sigma_idle_started_at = None
+        self._sigma_pending_cohort = None
+        self._last_dllm_bonus_pending = True
         self.dllm_manager = DllmManager(
             dllm_config=self.dllm_config,
             abort=self._abort_dllm_req,
@@ -74,14 +103,29 @@ class SchedulerDllmMixin:
             running_batch.batch_is_full = False
 
         # Early exit if batch is full or no requests available
-        if self._should_skip_prefill(running_batch=running_batch):
+        # An idle static cohort must still reach its deadline when the live
+        # request limit or available rows are exhausted.
+        static_waiting = (
+            self._sigma_static_batching
+            and self.waiting_queue
+            and not running_batch.reqs
+            and not staged
+            and self.dllm_manager.is_empty()
+        )
+        if not static_waiting and self._should_skip_prefill(running_batch=running_batch):
+            if not self.waiting_queue:
+                self._sigma_idle_started_at = None
+                self._sigma_pending_cohort = None
             return None
 
         running_bs = len(running_batch.reqs)
         self._ack_waiting_health_checks()
-        self.waiting_queue.reorder(
-            self.schedule_planner.calc_priority(self.waiting_queue)
-        )
+        if not self._sigma_static_batching:
+            if self._should_coalesce_idle_dllm_batch(running_batch, staged):
+                return None
+            self.waiting_queue.reorder(
+                self.schedule_planner.calc_priority(self.waiting_queue)
+            )
 
         # Create prefill adder with resource constraints
         adder = self._create_dllm_prefill_adder(running_bs, running_batch=running_batch)
@@ -89,14 +133,28 @@ class SchedulerDllmMixin:
         # The last round's requests start their next block.
         for req in staged:
             req.init_next_round_input()
-        self._fetch_waiting_reqs()
-
-        # Process batches
-        forward_mode = self._process_dllm_batches(adder, running_batch=running_batch)
+        cohort = self._fetch_waiting_reqs(running_batch, staged)
+        if cohort:
+            if not self._admit_initial_static_cohort(adder, cohort, running_batch):
+                return None
+            forward_mode = ForwardMode.EXTEND
+        else:
+            forward_mode = self._process_dllm_batches(adder, running_batch=running_batch)
 
         can_run_list = adder.can_run_list
         if not can_run_list:
             return None
+
+        if self.dllm_config.algorithm == "SigmaDiffusion" and all(
+            req.sampling_params.sampling_seed is not None for req in can_run_list
+        ):
+            can_run_list.sort(
+                key=lambda req: (
+                    req.sampling_params.sampling_seed,
+                    tuple(req.origin_input_ids),
+                    req.dllm_block_offset,
+                )
+            )
 
         # Record metrics and update state
         set_time_batch(can_run_list, "set_forward_entry_time")
@@ -129,6 +187,37 @@ class SchedulerDllmMixin:
             if result.dllm_algo_state is not None:
                 for req, state in zip(batch.reqs, result.dllm_algo_state):
                     req.dllm_algo_state = state
+                    req.dllm_bonus_pending = False
+            if getattr(self.dllm_config, "algorithm", None) in (
+                "SigmaDiffusion",
+                "SigmaSelfSpec",
+            ):
+                prefill_only = [
+                    req
+                    for req in batch.reqs
+                    if req.is_prefill_only and req.extend_end == req.dllm_block_offset
+                ]
+                release_ops = []
+                for req in prefill_only:
+                    req.finish_outside_step(FINISH_LENGTH(length=0))
+                    req.time_stats.set_completion_time()
+                    release_ops.append(
+                        partial(
+                            self.request_retirer.release,
+                            req,
+                            checkpoint=self._sigma_options.get(
+                                "radix_prefix_reuse", False
+                            ),
+                        )
+                    )
+                if prefill_only:
+                    stream_then_release(
+                        stream=lambda: self.output_streamer.stream_output(
+                            prefill_only, batch.return_logprob
+                        ),
+                        reqs=prefill_only,
+                        release_ops=release_ops,
+                    )
             self.metrics_reporter.report_prefill_stats(
                 batch=batch,
                 prefill_stats=batch.prefill_stats,
@@ -154,6 +243,14 @@ class SchedulerDllmMixin:
 
                 if not fdfo_mode:
                     next_token_ids = result.next_token_ids[idx].tolist()
+                    if self.dllm_config.commits_verified_prefix:
+                        self._commit_verified_dllm_tokens(
+                            req,
+                            next_token_ids,
+                            result.accept_length_per_req_cpu[idx],
+                            release_ops,
+                        )
+                        continue
                     new_tokens = len(next_token_ids)
                     if new_tokens == 0:
                         continue
@@ -165,6 +262,15 @@ class SchedulerDllmMixin:
 
                     req.output_ids.extend(next_token_ids)
                     req.update_finish_state(new_accepted_len=new_tokens)
+                    if _DLLM_TRACE_REQUEST_PREFIX is not None and req.rid.startswith(
+                        _DLLM_TRACE_REQUEST_PREFIX
+                    ):
+                        logger.info(
+                            "dllm_block_commit %s %d %d",
+                            req.rid,
+                            time.perf_counter_ns(),
+                            len(req.output_ids),
+                        )
                     self._finish_dllm_request_if_needed(req, release_ops)
                     continue
 
@@ -203,6 +309,15 @@ class SchedulerDllmMixin:
                 self.metrics_reporter.num_generated_tokens += len(next_token_ids)
                 req.output_ids.extend(next_token_ids)
                 req.update_finish_state(new_accepted_len=len(next_token_ids))
+                if _DLLM_TRACE_REQUEST_PREFIX is not None and req.rid.startswith(
+                    _DLLM_TRACE_REQUEST_PREFIX
+                ):
+                    logger.info(
+                        "dllm_block_commit %s %d %d",
+                        req.rid,
+                        time.perf_counter_ns(),
+                        len(req.output_ids),
+                    )
                 self._finish_dllm_request_if_needed(req, release_ops)
 
             stream_then_release(
@@ -236,19 +351,64 @@ class SchedulerDllmMixin:
             )
 
         if req.finished():
+            publish_clean_prefix = (
+                self.dllm_config.requires_separate_context_encoding
+                and self._sigma_options.get("radix_prefix_reuse", False)
+            )
+            if publish_clean_prefix:
+                self._trim_dllm_volatile_kv(req)
             release_ops.append(
                 partial(
                     self.request_retirer.release,
                     req,
-                    checkpoint=not self.dllm_config.requires_separate_context_encoding,
+                    checkpoint=(
+                        not self.dllm_config.requires_separate_context_encoding
+                        or publish_clean_prefix
+                    ),
                 )
             )
             req.time_stats.set_completion_time()
 
-    def _stash_dllm_context(self: Scheduler, req: Req) -> None:
+    def _commit_verified_dllm_tokens(
+        self: Scheduler,
+        req: Req,
+        tokens: list[int],
+        accepted: int,
+        release_ops: List[Callable[[], None]],
+    ) -> None:
+        prefix_len = req.dllm_block_offset
+        output_start = len(req.output_ids)
+        remaining = min(
+            req.sampling_params.max_new_tokens - output_start,
+            self.model_config.context_len - prefix_len,
+        )
+        assert len(tokens) == accepted + 1 and remaining > 0
+        tokens = tokens[:remaining]
+        req.output_ids.extend(tokens)
+        req.update_finish_state(new_accepted_len=len(tokens))
+        output_end = len(req.output_ids_through_stop)
+        del req.output_ids[output_end:]
+        req.full_untruncated_fill_ids[prefix_len:] = req.output_ids[output_start:]
+        req.dllm_algo_state = None
+
+        # The bonus already belongs to the output. Its clean KV is written by
+        # the next context pass, so only retained draft positions are reusable.
+        retained = output_end - output_start
+        self._trim_dllm_kv(req, prefix_len + min(accepted, retained))
+        self.metrics_reporter.num_generated_tokens += retained
+        self._finish_dllm_request_if_needed(req, release_ops)
+        req.dllm_bonus_pending = (
+            self.dllm_config.fuse_bonus_draft
+            and not req.finished()
+            and retained == accepted + 1
+        )
+
+    def _trim_dllm_volatile_kv(self: Scheduler, req: Req) -> None:
         context_len = req.dllm_block_offset
-        block_size = self.dllm_config.block_size
-        assert req.extend_end == context_len + block_size
+        assert req.extend_end == context_len + self.dllm_config.block_size
+        self._trim_dllm_kv(req, context_len)
+
+    def _trim_dllm_kv(self: Scheduler, req: Req, context_len: int) -> None:
         assert req.kv is not None and req.kv.req_pool_idx is not None
 
         allocated_len = req.kv.kv_allocated_len
@@ -263,6 +423,9 @@ class SchedulerDllmMixin:
         req.kv.set_row_len(context_len)
         assert req.kv.max_evicted_seqlen <= context_len
         req.extend_end = context_len
+
+    def _stash_dllm_context(self: Scheduler, req: Req) -> None:
+        self._trim_dllm_volatile_kv(req)
         self.stash_chunked_request(req)
 
     def finish_dllm_forward(self: Scheduler, req: Req) -> None:
@@ -273,14 +436,119 @@ class SchedulerDllmMixin:
 
         if req.is_dllm_prefill():
             self.stash_chunked_request(req)
-        elif self.dllm_config.requires_separate_context_encoding:
+        elif (
+            self.dllm_config.requires_separate_context_encoding
+            and not self.dllm_config.commits_verified_prefix
+        ):
             self._stash_dllm_context(req)
         else:
             # The row stays with the request between blocks: a later abort
             # releases its KV and tree lock through it.
             self.stash_chunked_request(req)
 
-    def _fetch_waiting_reqs(self: Scheduler):
+    def _should_coalesce_idle_dllm_batch(self: Scheduler, running_batch, staged):
+        delay = self._sigma_options.get("idle_batch_coalesce_ms", 0)
+        if (
+            not delay
+            or running_batch.reqs
+            or staged
+            or not self.dllm_manager.is_empty()
+            or len(self.waiting_queue)
+            >= min(
+                self.dllm_config.max_running_requests, self.get_num_allocatable_reqs(0)
+            )
+        ):
+            self._sigma_idle_started_at = None
+            return False
+
+        now = time.monotonic()
+        if self._sigma_idle_started_at is None:
+            self._sigma_idle_started_at = now
+        if (now - self._sigma_idle_started_at) * 1000 < delay:
+            return True
+        self._sigma_idle_started_at = None
+        return False
+
+    def _fetch_static_dllm_cohort(
+        self: Scheduler, running_batch, staged
+    ) -> Optional[List[Req]]:
+        if running_batch.reqs or staged or not self.dllm_manager.is_empty():
+            return None
+        if not self.waiting_queue:
+            self._sigma_pending_cohort = None
+            return None
+        first = self.waiting_queue[0]
+        tagged = re.fullmatch(r"(static-[a-f0-9]+)-([1-8])-([0-7])", first.rid)
+        if not tagged:
+            self._sigma_pending_cohort = None
+            if first.rid.startswith("static-"):
+                self.request_retirer.abort(
+                    first, reason=FINISH_ABORT("Invalid static cohort request ID")
+                )
+            elif self.get_num_allocatable_reqs(0) > 0:
+                # Built-in startup warmup and ordinary singleton requests.
+                running_batch.batch_is_full = False
+                self.dllm_manager.add_waiting_reqs([first])
+            return None
+
+        name, size = tagged.group(1), int(tagged.group(2))
+        ids = [f"{name}-{size}-{index}" for index in range(size)]
+        members = {req.rid: req for req in self.waiting_queue if req.rid in ids}
+        # Incomplete and resource-deferred cohorts share a bounded wait.
+        now = time.monotonic()
+        key = (name, size)
+        if self._sigma_pending_cohort is None or self._sigma_pending_cohort[0] != key:
+            self._sigma_pending_cohort = (key, now)
+        if (
+            int(tagged.group(3)) >= size
+            or size > self.dllm_config.max_running_requests
+            or now - self._sigma_pending_cohort[1] >= 5
+        ):
+            self._sigma_pending_cohort = None
+            reason = FINISH_ABORT("Static cohort admission timed out or is invalid")
+            for req in [first, *(req for req in members.values() if req is not first)]:
+                self.request_retirer.abort(
+                    req, reason=reason, finished_reason=reason.to_json()
+                )
+            return None
+        if len(members) == size and size <= self.get_num_allocatable_reqs(0):
+            return [members[rid] for rid in ids]
+        return None
+
+    def _admit_initial_static_cohort(
+        self: Scheduler,
+        adder: PrefillAdder,
+        cohort: List[Req],
+        running_batch: ScheduleBatch,
+    ) -> bool:
+        # Normal admission owns budgeting and prefix locks. There is no
+        # allocation/forward until _create_dllm_batch. Host transfers, unlike
+        # these prefix pins, cannot be unwound by discarding the adder.
+        running_batch.batch_is_full = False
+        self.process_dllm_incoming_reqs(
+            adder, cohort, running_batch, initial_static_cohort=True
+        )
+        self._sigma_pending_cohort = None
+        if len(adder.can_run_list) == len(cohort) and all(
+            req.extend_end == req.dllm_block_offset for req in cohort
+        ):
+            self.dllm_manager.add_waiting_reqs(cohort)
+            return True
+        for req in adder.can_run_list:
+            if not req.kv.holds_kv and not req.kv.holds_mamba:
+                # RequestRetirer releases row-owned pins only.
+                self.tree_cache.unlock(req.lock)
+                req.lock = None
+        reason = FINISH_ABORT("Insufficient resources for full static cohort")
+        for req in cohort:
+            self.request_retirer.abort(
+                req, reason=reason, finished_reason=reason.to_json()
+            )
+        return False
+
+    def _fetch_waiting_reqs(self: Scheduler, running_batch, staged):
+        if self._sigma_static_batching:
+            return self._fetch_static_dllm_cohort(running_batch, staged)
         # Calculate how many requests can be added to DLLM manager
         max_dllm_capacity = self.dllm_config.max_running_requests - len(
             self.dllm_manager.waiting_queue
@@ -340,22 +608,38 @@ class SchedulerDllmMixin:
                 DllmReqPhase.INCOMING_PREFILL,
                 running_batch=running_batch,
             )
-            return (
-                ForwardMode.EXTEND
-                if self.dllm_config.requires_separate_context_encoding
-                else ForwardMode.DLLM_EXTEND
-            )
+            if adder.can_run_list or not self.dllm_config.commits_verified_prefix:
+                return (
+                    ForwardMode.EXTEND
+                    if self.dllm_config.requires_separate_context_encoding
+                    else ForwardMode.DLLM_EXTEND
+                )
+
+        decode_reqs = self.dllm_manager.get_decode_requests()
+        if self.dllm_config.fuse_bonus_draft:
+            # Alternate widths and try the other one if the first group cannot fit.
+            last = self._last_dllm_bonus_pending
+            groups = [
+                [req for req in decode_reqs if req.dllm_bonus_pending == pending]
+                for pending in (not last, last)
+            ]
         else:
-            # Fall back to decode batch
-            decode_reqs = self.dllm_manager.get_decode_requests()
+            groups = [decode_reqs]
+        for group in groups:
             self._process_batch_by_phase(
                 adder,
-                decode_reqs,
+                group,
                 DllmReqPhase.STAGING_DECODE,
                 DllmReqPhase.INCOMING_DECODE,
                 running_batch=running_batch,
             )
-            return ForwardMode.DLLM_EXTEND
+            if adder.can_run_list:
+                if self.dllm_config.fuse_bonus_draft:
+                    self._last_dllm_bonus_pending = adder.can_run_list[
+                        0
+                    ].dllm_bonus_pending
+                break
+        return ForwardMode.DLLM_EXTEND
 
     def _process_batch_by_phase(
         self,
@@ -423,6 +707,8 @@ class SchedulerDllmMixin:
         adder: PrefillAdder,
         reqs: List[Req],
         running_batch: ScheduleBatch,
+        *,
+        initial_static_cohort: bool = False,
     ) -> AddReqResult:
         """Process incoming DLLM requests with resource allocation and preemption."""
         res = AddReqResult.CONTINUE
@@ -444,6 +730,8 @@ class SchedulerDllmMixin:
 
             # Prepare and add request
             req.init_next_round_input(self.tree_cache)
+            if initial_static_cohort and req.needs_host_load_back():
+                return AddReqResult.OTHER
             res = adder.add_one_req(
                 req,
                 has_chunked_req=True,

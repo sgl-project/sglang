@@ -18,6 +18,8 @@ class DllmConfig:
         capture_input_preparation: bool = False,
         delete_token_id: int | None = None,
         split_token_id: int | None = None,
+        commits_verified_prefix: bool = False,
+        fuse_bonus_draft: bool = False,
     ):
         self.algorithm = algorithm
         self.algorithm_config = algorithm_config
@@ -29,6 +31,8 @@ class DllmConfig:
         self.capture_input_preparation = capture_input_preparation
         self.delete_token_id = delete_token_id
         self.split_token_id = split_token_id
+        self.commits_verified_prefix = commits_verified_prefix
+        self.fuse_bonus_draft = fuse_bonus_draft
 
     def validate_request(self, req) -> str | None:
         from sglang.srt.dllm.algorithm import get_algorithm_cls
@@ -53,6 +57,11 @@ class DllmConfig:
             "LLaDA2MoeModelLM": {"block_size": 32, "mask_id": 156895},
             "SDARForCausalLM": {"block_size": 4, "mask_id": 151669},
             "SDARMoeForCausalLM": {"block_size": 4, "mask_id": 151669},
+            "NemotronLabsSigmaModel": {
+                "block_size": 32,
+                "mask_id": -1,
+                "algorithms": ("SigmaDiffusion", "SigmaSelfSpec"),
+            },
             "DiffusionGemmaForBlockDiffusion": {
                 "block_size": getattr(model_config.hf_config, "canvas_length", 256),
                 "mask_id": -1,
@@ -102,6 +111,9 @@ class DllmConfig:
             raise ValueError(
                 f"{arch} requires the {required_algorithm} diffusion algorithm"
             )
+        allowed_algorithms = params.get("algorithms")
+        if allowed_algorithms and cfg.dllm_algorithm not in allowed_algorithms:
+            raise ValueError(f"{arch} requires one of {', '.join(allowed_algorithms)}")
         if (
             algorithm_cls.supported_architectures
             and arch not in algorithm_cls.supported_architectures
@@ -177,6 +189,23 @@ class DllmConfig:
             # Parse common algorithm configurations
             block_size = algorithm_config.get("block_size", block_size)
 
+        fuse_bonus_draft = False
+        if cfg.dllm_algorithm == "SigmaSelfSpec":
+            algorithm_cls.validate_algorithm_config(algorithm_config)
+            fuse_bonus_draft = algorithm_config.get("fuse_bonus_draft", False)
+            if fuse_bonus_draft and cfg.enable_deterministic_inference:
+                raise ValueError(
+                    "SigmaSelfSpec bonus fusion requires two-stage Triton attention"
+                )
+            if (
+                fuse_bonus_draft
+                and cfg.max_prefill_tokens is not None
+                and cfg.max_prefill_tokens < 33
+            ):
+                raise ValueError(
+                    "SigmaSelfSpec bonus fusion requires max_prefill_tokens >= 33"
+                )
+
         if arch == "NemotronLabsDiffusionModel":
             if (
                 isinstance(block_size, bool)
@@ -237,4 +266,6 @@ class DllmConfig:
             ),
             delete_token_id=delete_token_id,
             split_token_id=split_token_id,
+            commits_verified_prefix=algorithm_cls.commits_verified_prefix,
+            fuse_bonus_draft=fuse_bonus_draft,
         )

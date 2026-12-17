@@ -28,6 +28,7 @@ class ReqDllmMixin:
         self.dllm_initialized = False
         self.dllm_incomplete_ids = array("q")
         self.dllm_algo_state = None
+        self.dllm_bonus_pending = False
         self.dllm_phase: Optional[DllmReqPhase] = None
         if self.dllm_config is None:
             return
@@ -57,9 +58,11 @@ class ReqDllmMixin:
 
         prefix_length = self.prefix_len
         if self.dllm_config.requires_separate_context_encoding:
+            # A pending bonus is committed text and is encoded by the draft pass.
+            context_end = self.dllm_block_offset - int(self.dllm_bonus_pending)
             self.dllm_phase = (
                 DllmReqPhase.STAGING_PREFILL
-                if prefix_length < self.dllm_block_offset
+                if prefix_length < context_end
                 else DllmReqPhase.STAGING_DECODE
             )
             return
