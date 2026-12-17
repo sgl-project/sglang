@@ -12,6 +12,8 @@ from sglang.multimodal_gen.configs.models.encoders.qwen3vl import (
 class Ideogram4TextEncoderConfig(Qwen3VLConfig):
     """Use the local Ideogram text_encoder as a language-only Qwen3-VL encoder."""
 
+    default_fp8: bool = True
+
     def update_model_arch(self, source_model_dict):
         super().update_model_arch(source_model_dict)
         self.post_diffusers_config_update()
@@ -28,7 +30,10 @@ class Ideogram4TextEncoderConfig(Qwen3VLConfig):
         quant_method_name = str(quant_method).lower()
         use_bitsandbytes = "bitsandbytes" in quant_method_name and load_in_4bit
         self.arch_config.ideogram_bnb_4bit_weight_only = use_bitsandbytes
-        self.arch_config.ideogram_fp8_weight_only = not use_bitsandbytes
+        self.arch_config.ideogram_fp8_weight_only = not use_bitsandbytes and (
+            self.default_fp8
+            or getattr(self.arch_config, "ideogram_fp8_weight_only", False)
+        )
         self.arch_config.requires_gpu_resident_text_encoder = use_bitsandbytes
 
     arch_config: Qwen3VLArchConfig = field(default_factory=Qwen3VLArchConfig)

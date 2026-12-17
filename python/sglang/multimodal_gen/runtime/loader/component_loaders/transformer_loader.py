@@ -608,10 +608,16 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 component_name,
             )
 
-        # every rank loads this DiT whole from the same safetensors files
+        # every rank loads this DiT whole from the same safetensors files; a direct-GPU
+        # load uses the group only to split reads with parallel_safetensors
         replicated_group = (
             None
-            if use_fsdp or quant_spec.gguf_file is not None or direct_gpu_weight_loading
+            if use_fsdp
+            or quant_spec.gguf_file is not None
+            or (
+                direct_gpu_weight_loading
+                and not envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
+            )
             else replicated_load_group(
                 component_server_args, weight_load_plan.checkpoint_load_device
             )
