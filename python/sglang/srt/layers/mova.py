@@ -21,7 +21,6 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.utils import is_npu
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -31,7 +30,6 @@ _ROUTED_LINEAR_CHUNK_SIZE = 64 * 1024
 # The NPU chunk gathers every (token, expert) pair before the grouped matmul,
 # so it is sized to bound that gathered buffer instead of the tile cache.
 _ROUTED_LINEAR_NPU_CHUNK_TOKENS = 8192
-_is_npu = is_npu()
 
 
 def _prepare_mova_moe_config(config: dict) -> dict:
@@ -67,9 +65,9 @@ def mova_router_topk(
             f"top_k must be in [1, {router_logits.shape[-1]}], got {top_k}"
         )
     if (
-        # torch_npu's transfer_to_npu aliases Tensor.is_cuda to Tensor.is_npu.
-        not _is_npu
-        and router_logits.is_cuda
+        # Dispatch on the device type rather than ``Tensor.is_cuda``: torch_npu's
+        # transfer_to_npu aliases that property to ``is_npu``.
+        router_logits.device.type == "cuda"
         and (score_func == "sigmoid" or router_bias is None)
     ):
         # Reuse SGLang's fused sigmoid/softmax top-k kernels. They implement
@@ -246,16 +244,14 @@ def _routed_linear_npu_chunk(
         group_list=group_list,
         output_dtype=hidden_states.dtype,
     )[0]
-    # Restore the [tokens, top_k] route order of ``routing_weights``.
-    route_order = torch.empty(
-        flat_experts.shape, dtype=torch.int64, device=hidden_states.device
+    # Restore the [tokens, top_k] route order of ``routing_weights``. Every
+    # destination row is written exactly once because ``sort_order`` is a
+    # permutation of the flat routes.
+    restored = torch.empty(
+        projected.shape, dtype=projected.dtype, device=projected.device
     )
-    route_order[sort_order] = torch.arange(
-        sort_order.shape[0], dtype=sort_order.dtype, device=sort_order.device
-    )
-    projected = projected.index_select(0, route_order).view(
-        num_tokens, top_k, output_size
-    )
+    restored.index_copy_(0, sort_order, projected)
+    projected = restored.view(num_tokens, top_k, output_size)
     projected = F.silu(projected)
     return (projected * routing_weights.to(projected).unsqueeze(-1)).sum(dim=1)
 
@@ -268,12 +264,14 @@ def routed_linear(
 ) -> torch.Tensor:
     """Run routed value projections with the device's grouped-MoE first GEMM."""
 
-    if _is_npu:
-        # torch_npu aliases ``Tensor.is_cuda`` to ``is_npu``; without this
-        # branch the CUDA dispatch below would run on NPU.
+    device_type = hidden_states.device.type
+    if device_type == "npu":
         chunk_fn = _routed_linear_npu_chunk
         chunk_size = _ROUTED_LINEAR_NPU_CHUNK_TOKENS
-    elif not hidden_states.is_cuda:
+    elif device_type != "cuda":
+        # Dispatch on the device type rather than ``Tensor.is_cuda``: torch_npu's
+        # transfer_to_npu aliases that property to ``is_npu``, which would send
+        # NPU tensors into the CUDA chunk below.
         return routed_linear_reference(
             hidden_states, expert_weights, routing_weights, selected_experts
         )
