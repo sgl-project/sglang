@@ -3,15 +3,23 @@
 namespaced tools under joined names, and shell as Beam's trained bash."""
 
 import json
+from functools import cache
 from typing import Union
 
-from openai.types.responses import ResponseFunctionShellToolCall
-from openai.types.responses.response_input_item_param import ShellCall, ShellCallOutput
 from pydantic import BaseModel, TypeAdapter
 
 from sglang.srt.entrypoints.openai.responses_adapters import response_tool_name
 
-_SHELL_INPUT = TypeAdapter(Union[ShellCall, ShellCallOutput])
+
+@cache
+def _shell_input_adapter():
+    # Older SDKs can serve Responses requests without shell tools.
+    from openai.types.responses.response_input_item_param import (
+        ShellCall,
+        ShellCallOutput,
+    )
+
+    return TypeAdapter(Union[ShellCall, ShellCallOutput])
 
 
 class ResponseToolChoiceError(ValueError):
@@ -22,7 +30,7 @@ def flat_namespace_tool_name(namespace: str | None, name: str) -> str:
     return f"{namespace}__{name}" if namespace is not None else name
 
 
-def flatten_response_tools(tools):
+def flatten_response_tools(tools, *, loaded_names: set[str] | None = None):
     """Return flat tools and a declared-name map for existing function parsers."""
     flat_tools, names = [], {}
     namespaces = set()
@@ -60,6 +68,14 @@ def flatten_response_tools(tools):
             names[alias] = {"name": name}
             if namespace is not None:
                 names[alias]["namespace"] = namespace
+            # Keep declared names for replay and collision checks. A deferred
+            # name can be offered or selected only after a search loads it.
+            if (
+                loaded_names is not None
+                and alias not in loaded_names
+                and (tool.get("defer_loading") or child.get("defer_loading"))
+            ):
+                continue
             flat = {**child, "name": alias}
             if namespace is not None and tool.get("description"):
                 flat["description"] = (
@@ -134,15 +150,23 @@ class BeamToolAdapter:
                 self._add(tool)
 
     @classmethod
-    def from_request(cls, request, *, tool_call_parser):
+    def from_request(
+        cls, request, *, tool_call_parser, input_items=None, loaded_names=None
+    ):
         """Translate tool definitions while retaining their public representation."""
         from sglang.srt.entrypoints.openai.protocol import (
             ResponseTool,
             ResponseToolState,
         )
 
-        flat_tools, names = flatten_response_tools(request.tools)
+        flat_tools, names = flatten_response_tools(
+            request.tools, loaded_names=loaded_names
+        )
         adapter = cls(flat_tools, request.tool_choice)
+        # The public name map also contains deferred tools omitted from flat_tools.
+        for alias in adapter.builtins:
+            if alias in names:
+                raise ValueError(f"Duplicate or colliding tool name: {alias!r}")
         if adapter.builtins and tool_call_parser not in ("beam", "response_template"):
             raise ValueError(
                 "Beam built-in tools require the beam or response_template tool-call parser"
@@ -211,7 +235,7 @@ class BeamToolAdapter:
             if "bash" in self.names and self.builtins.get("bash") != "shell":
                 raise ValueError("Shell replay conflicts with a user-defined bash tool")
         if item.get("type") == "shell_call":
-            call = _SHELL_INPUT.validate_python(item)
+            call = _shell_input_adapter().validate_python(item)
             self._options(
                 item["action"], {"commands", "timeout_ms", "max_output_length"}
             )
@@ -236,12 +260,13 @@ class BeamToolAdapter:
                 "status": call.get("status") or "completed",
             }
         if item.get("type") == "shell_call_output":
-            output = _SHELL_INPUT.validate_python(item)
+            shell_input = _shell_input_adapter()
+            output = shell_input.validate_python(item)
             output["output"] = list(output["output"])
             return {
                 "type": "function_call_output",
                 "call_id": output["call_id"],
-                "output": _SHELL_INPUT.dump_json(output, exclude_none=True).decode(),
+                "output": shell_input.dump_json(output, exclude_none=True).decode(),
             }
         return flatten_response_input(item)
 
@@ -259,6 +284,8 @@ class BeamToolAdapter:
 
     @staticmethod
     def _shell_call(item):
+        from openai.types.responses import ResponseFunctionShellToolCall
+
         try:
             args = json.loads(item.get("arguments") or "{}")
         except ValueError:

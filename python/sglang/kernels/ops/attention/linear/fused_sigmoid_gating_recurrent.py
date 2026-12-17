@@ -17,11 +17,19 @@ from sglang.srt.utils import (
 
 _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
-# The narrow-tile PTX add below has no AMDGCN form.
-_PTX_NARROW_KDA_ADD = tl.constexpr(not _is_hip)
+# The narrow-tile PTX add below has no AMDGCN form and is CUDA-only;
+# other backends (e.g. Ascend NPU) must keep the generic add.
+_PTX_NARROW_KDA_ADD = tl.constexpr(is_cuda() and not _is_hip)
 _is_sm90 = is_sm90_supported()
 _is_sm103 = is_cuda() and get_device_sm() == 103
 _is_sm107 = is_cuda() and get_device_sm() == 107
+_is_sm120 = is_cuda() and get_device_sm() == 120
+
+
+def _tree_token_tile(num_tokens: int, *, has_tree_mask: bool) -> int:
+    if not has_tree_mask:
+        return 1
+    return triton.next_power_of_2(num_tokens)
 
 
 def _select_recurrent_launch_config(
@@ -72,6 +80,20 @@ def _select_recurrent_launch_config(
         # where BV=8 is 15.2 vs 19.9 us at n=1, T=8. One warp matches BV=32 bit for bit.
         return 8, 1
     if (
+        _is_hip
+        and _is_gfx95
+        and is_kda
+        and target_verify
+        and 0 < n <= 16
+        and hv == 16
+        and k == 128
+        and v == 128
+    ):
+        # One wave per program; narrower V tiles widen the grid past the 64
+        # programs of BV=32 at TP4 small batch. Bit-identical across BV. Only
+        # measured at 16 heads per GPU (GLM-5.3-Flash TP4).
+        return (4 if n <= 2 else 8 if n <= 8 else 16), 1
+    if (
         target_verify
         and not _is_hip
         and not is_kda
@@ -84,6 +106,10 @@ def _select_recurrent_launch_config(
         # with narrow tiles but not bit-identical to BV=32. Only the dense
         # intermediate-state verify sets target_verify; cache_ring keeps BV=32.
         return 4, 1
+    if _is_sm120 and target_verify and not is_kda and n == 1 and k == 128 and v == 128:
+        # RTX PRO 6000, one request, 32 value heads, 4..8-token verify: BV=8 is 24%
+        # faster than BV=32 and bit-identical; larger batches are unmeasured.
+        return 8, 1
     if (
         _is_sm103
         and is_kda
@@ -252,6 +278,15 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     USE_GDC: tl.constexpr = False,
     MATCH_CUTEDSL_DECODE: tl.constexpr = False,
     ROUND_STATE_TO_BF16: tl.constexpr = False,
+    ROUND_BETA_TO_INPUT_DTYPE: tl.constexpr = False,
+    # Lossless GDN tuple verify: cache per-position corrected values
+    # u (=beta*(v - k^T h)), the l2-normed k and the decay g instead of full
+    # [K,V] states. Per-layer shapes [slots, cache_steps, HV, {V,K,-}] (no
+    # K x V product -> ~K x smaller). S_accept is replayed post-accept.
+    u_states_buffer=None,
+    k_states_buffer=None,
+    g_states_buffer=None,
+    CACHE_U_TUPLES: tl.constexpr = False,
 ):
     """
     Fused kernel that combines sigmoid gating computation with recurrent delta rule update.
@@ -352,7 +387,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
     # contiguous but `cache_idx * cache_steps * HV * K * V` can exceed int32 for
     # large slot counts.
     cache_idx = -1
-    if CACHE_INTERMEDIATE_STATES:
+    if CACHE_INTERMEDIATE_STATES or CACHE_U_TUPLES:
         cache_idx = tl.load(intermediate_state_indices + i_n).to(tl.int64)
 
     step_idx = 0
@@ -422,6 +457,8 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
             b_beta = b_b
         else:
             b_beta = 1.0 / (1.0 + tl.exp(-b_b))
+            if ROUND_BETA_TO_INPUT_DTYPE:
+                b_beta = b_beta.to(b.dtype.element_ty).to(tl.float32)
 
         # fused ring-write: stash this step's raw inputs + in-kernel gate/beta
         # into the per-slot ring for the commit fold to replay. Must sit here --
@@ -531,7 +568,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         # Update hidden state: h += k[:, None] * v[None, :]
         if MATCH_CUTEDSL_DECODE:
             b_h = tl.fma(b_k[:, None], b_v[None, :], b_h)
-        elif IS_KDA and V == 128 and BV == 4 and _PTX_NARROW_KDA_ADD:
+        elif (IS_KDA and V == 128) and (BV == 4 and _PTX_NARROW_KDA_ADD):
             # The narrow KDA tile keeps the separate FP32 multiply/add rounding.
             b_h = tl.inline_asm_elementwise(
                 "add.rn.f32 $0, $1, $2;",
@@ -562,6 +599,37 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
                 )
                 tl.store(cache_ptr, b_h.to(cache_ptr.dtype.element_ty), mask=mask_h)
 
+        # Lossless-verify tuple cache: store the corrected value u (=b_v here) per
+        # position. k (l2-normed) and g are also kept, so any accepted S_p can be
+        # replayed post-accept as h = exp(g) * h + k outer u.
+        if CACHE_U_TUPLES:
+            if cache_idx >= 0:
+                u_ptr = (
+                    u_states_buffer
+                    + cache_idx * cache_steps * HV * V
+                    + step_idx * HV * V
+                    + i_hv * V
+                    + o_v
+                )
+                tl.store(u_ptr, b_v.to(u_ptr.dtype.element_ty), mask=mask_v)
+                # k and g are independent of the V-block, so store them once per
+                # (step, v-head) from the i_v==0 program.
+                if i_v == 0:
+                    k_ptr = (
+                        k_states_buffer
+                        + cache_idx * cache_steps * HV * K
+                        + step_idx * HV * K
+                        + i_hv * K
+                        + o_k
+                    )
+                    tl.store(k_ptr, b_k.to(k_ptr.dtype.element_ty), mask=mask_k)
+                    g_ptr = (
+                        g_states_buffer
+                        + cache_idx * cache_steps * HV
+                        + step_idx * HV
+                        + i_hv
+                    )
+                    tl.store(g_ptr, b_g.to(g_ptr.dtype.element_ty))
         # A BF16 recurrent-state decode persists its state after every token.
         # Multi-token verification must make that precision boundary visible to
         # the next recurrence step instead of retaining the FP32 accumulator for
@@ -633,6 +701,12 @@ def fused_sigmoid_gating_delta_rule_update(
     # decays and updates through FMA, and a BF16 state pool is rounded after
     # every token.
     match_cutedsl_decode: bool = False,
+    # Match the input-dtype sigmoid materialized by packed GDN decode.
+    round_beta_to_input_dtype: bool = False,
+    # Lossless verify tuple ring (per-layer views [slots, steps, HV, ...]).
+    u_states_buffer: Optional[torch.Tensor] = None,
+    k_states_buffer: Optional[torch.Tensor] = None,
+    g_states_buffer: Optional[torch.Tensor] = None,
 ):
     """
     Fused triton implementation of sigmoid gating delta rule update.
@@ -657,6 +731,8 @@ def fused_sigmoid_gating_delta_rule_update(
             "match_cutedsl_decode reproduces an NVIDIA-only kernel and is not "
             "available on ROCm."
         )
+    if torch.compiler.is_compiling():
+        q, k, v, a, b = (t.contiguous() for t in (q, k, v, a, b))
     B, T, H, K, V = *k.shape, v.shape[-1]
     stride_q = q.stride()[1]
     stride_k = k.stride()[1]
@@ -683,7 +759,9 @@ def fused_sigmoid_gating_delta_rule_update(
         K,
         V,
         is_kda,
-        target_verify=target_verify,
+        # The lossless tuple verify must tile exactly like the dense one it
+        # replaces, so its outputs stay bit-identical on every arch.
+        target_verify=(target_verify or u_states_buffer is not None),
         cache_steps=cache_steps,
     )
     if is_kda and _is_sm90 and envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get():
@@ -708,7 +786,7 @@ def fused_sigmoid_gating_delta_rule_update(
         stride_retrieve_parent_token_seq = 0
         stride_retrieve_parent_token_token = 0
 
-    NP2_T = triton.next_power_of_2(T)
+    NP2_T = _tree_token_tile(T, has_tree_mask=retrieve_parent_token is not None)
 
     split_n_hv_grid = q.device.type == "cuda"
     grid = (NV, N, HV) if split_n_hv_grid else (NK, NV, N * HV)
@@ -716,7 +794,17 @@ def fused_sigmoid_gating_delta_rule_update(
     # Adaptive spec changes the runtime draft count without changing the
     # allocated per-request pitch, which is preserved in stride(0).
     if intermediate_states_buffer is not None:
+        # The kernel addresses a row at `row * cache_steps * HV*K*V`.
+        assert intermediate_states_buffer.stride(0) % (HV * K * V) == 0, (
+            f"intermediate_states_buffer row stride "
+            f"{intermediate_states_buffer.stride(0)} is not a whole number of "
+            f"{HV * K * V}-element steps"
+        )
         cache_stride_steps = intermediate_states_buffer.stride(0) // (HV * K * V)
+    elif u_states_buffer is not None:
+        # The tuple ring keeps the allocated per-request pitch in dim 1, which
+        # can exceed the runtime draft count under --speculative-adaptive.
+        cache_stride_steps = u_states_buffer.shape[1]
     elif cache_steps is not None and cache_steps > 0:
         cache_stride_steps = cache_steps
     else:
@@ -817,6 +905,10 @@ def fused_sigmoid_gating_delta_rule_update(
         stride_beta_slot=stride_beta_slot,
         MAX_CACHE_LEN=max_cache_len,
         CACHE_RING=cache_ring,
+        u_states_buffer=u_states_buffer,
+        k_states_buffer=k_states_buffer,
+        g_states_buffer=g_states_buffer,
+        CACHE_U_TUPLES=u_states_buffer is not None,
         ring_indices=ring_indices
         if ring_indices is not None
         else initial_state_indices,
@@ -824,6 +916,7 @@ def fused_sigmoid_gating_delta_rule_update(
         SPLIT_N_HV_GRID=split_n_hv_grid,
         MATCH_CUTEDSL_DECODE=match_cutedsl_decode,
         ROUND_STATE_TO_BF16=round_state_to_bf16,
+        ROUND_BETA_TO_INPUT_DTYPE=round_beta_to_input_dtype,
         num_warps=num_warps,
         num_stages=num_stages,
         **pdl_kwargs,

@@ -1,16 +1,16 @@
 ---
 name: code-cleanup
-description: Audit and clean up SGLang production code -- dead or unreachable code, duplicate implementations, redundant flags and env vars, compatibility shims, misplaced modules, wrong hardware gates -- using a catalog of patterns from this repo's refactor and cleanup PRs, RFCs and reverts, and the evidence bar those PRs were held to. Use when asked to clean up or simplify an area, remove dead code, dedupe kernels or helpers, retire a flag, env var, backend or feature, or review a cleanup or refactor PR.
+description: Audit, simplify or review SGLang production code using lessons from cleanup PRs, RFCs and reverts. Use for behavior-preserving refactors, dead code removal, kernel or dispatch deduplication, redundant flags and environment variables, compatibility shims, misplaced modules, hardware gates and feature or backend retirement. Covers evidence for numerical, performance and test parity.
 ---
 
 # Code Cleanup
 
-Keeps production code under `python/sglang/`, `sgl-kernel/` and `rust/`, and the docs that
+Keeps production code under `python/sglang/` and `rust/`, and the docs that
 describe it, free of code nothing runs, code that exists twice, and knobs that restate what
 the code can decide. Neighbors:
 
-- Tests and CI: [ci-test-audit](../ci-test-audit/SKILL.md). A cleanup keeps finding tests
-  that never run; hand them over with the evidence.
+- For test and fixture deduplication, use the
+  [coverage checks](../ci-test-audit/SKILL.md#preserve-coverage-during-refactoring).
 - Proving a move or split is a pure relocation:
   [mechanical-refactor-verify](../mechanical-refactor-verify/SKILL.md).
 - Where a kernel belongs, and which of several implementations of one kernel contract
@@ -30,11 +30,18 @@ The user names the scope: a directory, a subsystem, a kind of debt ("env vars th
 the GPU"), or a PR to review. Every finding is specific: the file and symbol, the pattern
 it matches, the evidence, and the action. "This module could be simpler" is not a finding.
 
+For aggressive cleanup with unchanged behavior, search widely for unreachable
+code and equivalent implementations. Preserve side effects when deleting unused
+assignments. Keep numerical results, performance, CLI and HTTP contracts,
+defaults, overrides, errors, hardware gates, backend selection and test coverage
+intact. List unrelated bugs or proposed retirements under “For the owners”.
+A relocation proof covers the move alone. Check function identity (F2), tuning
+(B1) and dispatch (B5) where relevant.
+
 ## Workflow
 
-1. **Fix the base.** Work from the latest main and record the SHA every comparison uses.
-   Merge main again before opening the PR and re-run the leftover greps; main may have
-   added a reader of something you deleted while the PR was open.
+1. **Fix the base.** Record the latest main and candidate SHAs. Before landing,
+   refresh main, repeat the reader search and test the proposed merge (G13).
 2. **Inventory with scripts before reading files.**
    - Identifier frequency over the whole repo, strings included: top-level defs whose name
      occurs only at their definition. Then drop the dynamic ones (A1, "Not this pattern").
@@ -47,7 +54,7 @@ it matches, the evidence, and the action. "This module could be simpler" is not 
    - Baseline: import every module under the packages in scope and run `pytest
      --collect-only` on the test trees, on the base SHA.
 3. **Verify every candidate at every site.** Read the code, not the grep line. Check the
-   other platforms (ROCm, NPU, XPU, MUSA, CPU), out-of-tree users (the `sgl-kernel` wheel
+   other platforms (ROCm, NPU, XPU, MUSA, CPU), out-of-tree users (the `sglang-kernel` wheel
    API, plugin pins, `from sglang import ...`), open PRs that are about to use it (`gh pr
    list --state all --search <symbol>`), trackers closed by the inactivity bot (stalled, not
    finished), and its age: code merged in the last few weeks is usually waiting to be
@@ -58,9 +65,8 @@ it matches, the evidence, and the action. "This module could be simpler" is not 
    an in-flight migration covers it.
 5. **Implement.**
    - Delete the whole footprint: definition, every reader, docs and cookbook rows, tests,
-     benchmarks, CI and scripts that set it. Grep the bare name, the dotted access and the
-     string across `python/ test/ docs/ scripts/ docker/ .github/ benchmark/ rust/
-     sgl-kernel/ .agents/` until nothing is left.
+     benchmarks, CI and scripts that set it. Use `git grep` from the repository root to
+     check the bare name, the dotted access and the string across all tracked files.
    - No forwarding shims for internal moves, no comments narrating the change, no
      compatibility code for names that were never public.
    - Keep relocation commits apart from semantic ones, and bug fixes apart from both.
@@ -79,15 +85,25 @@ runs produce port collisions (`EADDRINUSE`) that look like failures.
 
 - **Dead code deletion:** whole-repo grep including strings and configs; the import walk and
   `--collect-only` show no new failures; the tests that cover the neighborhood pass. A
-  deleted AOT op needs a clean rebuild of sgl-kernel.
-- **Refactor that claims no behavior change:** greedy tokens and logprobs compared bitwise,
-  base vs branch. A small accuracy eval cannot resolve it: identical code has moved GSM8K by
-  0.03 on 200 questions.
-- **Dedup of two implementations:** outputs bit-identical (`torch.equal`, or identical
-  generated code) over the shapes and dtypes every caller uses, on each architecture
-  claimed, including edge inputs (zero tokens, fully masked rows, ties, all-underflow). Force
-  the merged path when the default config skips it, and log or count that it ran. If not
-  bit-exact, keep both and say why in one line.
+  deleted AOT op needs a clean rebuild of `sglang-kernel` from `python/sglang/kernels/aot/`.
+- **Model refactor.** Compare deterministic greedy token IDs and logprobs at the
+  precision returned, with identical inputs, seeds, weights and server arguments.
+  Check prefill and decode. A small accuracy eval can miss a changed path.
+- **Implementation deduplication.** Compare each caller's shapes, dtypes and edge
+  inputs (empty, fully masked, ties, underflow). Count hits on the changed path.
+  For bitwise claims, check shape and dtype, then use `torch.equal` on byte views
+  of each output. For a dense tensor, clone with
+  `x = t.detach().clone(memory_format=torch.contiguous_format)`, then take
+  `x.reshape(-1).view(torch.uint8)`.
+  Value equality alone misses signed zero and dtype changes. Compare only defined
+  regions, check unexpected nonfinite values and verify any layout contract
+  separately. Keep both paths if exact parity fails (B1).
+- **Hot paths.** Match hardware, software and
+  [L2 cache conditions](../../../.claude/rules/kernel-benchmark.md). Warm both
+  versions, synchronize timings and interleave repeated samples (e.g. ABBA).
+  Reverse the starting order across launches. Report medians and spread by shape
+  or batch, including noisy runs. Investigate repeatable slowdowns. Distinguish
+  native execution, forced branches, simulation and end-to-end throughput.
 - **Kernel rewrite or move between packages:** the above, plus CUDA graph / piecewise graph
   / `torch.compile` paths, the custom-op registration, and the nightly accuracy test of an
   affected model; JIT lands with a bitwise JIT-vs-AOT test before the AOT copy goes.
@@ -143,13 +159,13 @@ failures it finds, not its size.
 - zsh does not word-split `$VAR` and treats `$VAR:t` as a modifier: use `${=VAR}` and
   `"${VAR}:path"`, or write the loop in Python. A keep-list that silently fails to split
   deletes what it was meant to keep.
-- `CUDA_VISIBLE_DEVICES=` (empty) crashes collection in some test utilities; hide GPUs with
-  a valid index set instead.
+- An empty `CUDA_VISIBLE_DEVICES` crashes collection in some test utilities.
+  Match device visibility across both runs and report collection errors by file.
 - A test that passes on sm_103 has not been validated on sm_100; validate on the lane's own
   architecture.
 - If main changes a file you deleted while the PR is open: a change that extends a guard
   or a test means the file is alive, restore it; a mechanical sync keeps it deleted.
-- `from sgl_kernel import X` under an XPU branch resolves to `sgl-kernel-xpu`; it is not a
+- `from sgl_kernel import X` under an XPU branch resolves to `sglang-kernel-xpu`; it is not a
   reader of the CUDA AOT op.
 - `DeprecationWarning` raised from library code is hidden by default; a deprecation users
   must see needs `logger.warning`, `UserWarning` or `FutureWarning`.
