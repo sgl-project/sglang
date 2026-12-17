@@ -110,6 +110,7 @@ def grouped_matmul(
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
     for group in range(GROUPS):
         k = group * GROUP_SIZE + lanes
+        # Overlap scale latency with the tile loads and dot.
         act_scale = tl.load(ACT_SCALES + rows * GROUPS + group, rows < M, other=0)
         weight_scale = tl.load(
             WEIGHT_SCALES + columns * W_SCALE_N + group * W_SCALE_G,
@@ -277,6 +278,7 @@ def swiglu_fc1_quantize(
     weight_rows = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     accumulator = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for group in tl.range(0, GROUPS, num_stages=STAGES):
+        # Overlap scale latency with TMA loads and dot.
         act_scale = tl.load(ACT_SCALES + group * M + rows, rows < M, other=0)
         weight_scale = tl.load(
             WEIGHT_SCALES + weight_rows * W_SCALE_N + group * W_SCALE_G
@@ -462,6 +464,7 @@ def bf16_integer_matmul(quantized, scales, weight, weight_scale, output):
     """int8_matmul for INT8 values held in BF16 activations and weights."""
     from triton.tools.tensor_descriptor import TensorDescriptor
 
+    # grouped_matmul_bf16 assumes row-major scales, unlike the strided INT8 kernels.
     weight_scale = weight_scale.contiguous()
     m, k = quantized.shape
     n, groups = weight_scale.shape
@@ -495,6 +498,7 @@ def by_group_matmul(quantized, scales, weight, weight_scale, output):
     n, groups = weight_scale.shape
     group_size = k // groups
     if m < 128:
+        # Deeper pipelining hides per-group latency on small-M projections (e.g. audio).
         block_m = min(64, max(16, triton.next_power_of_2(m)))
         block_n, warps, group_m, stages = 64, 4, 4, 4
     elif group_size == 128:
