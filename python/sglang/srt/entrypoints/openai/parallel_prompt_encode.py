@@ -30,6 +30,8 @@ segments with their special tokens on their own. Those are the cut points, so
 the prompt is not scanned and no length threshold applies, and the ids of the
 text between them are cached per tokenizer: text that recurs across requests,
 like the system prompt, the tool list and earlier turns, is encoded once.
+With Fastokens, uncached runs go straight to the native encoder. No Python
+regex scan is needed within those runs.
 
 Gated by SGLANG_PARALLEL_PROMPT_ENCODE and SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.
 """
@@ -156,7 +158,7 @@ def _alternation(tokens):
     return re.compile("|".join(re.escape(t) for t in alts))
 
 
-def _build_plan(tokenizer):
+def _build_plan(tokenizer, *, fastokens_segments=False):
     """Return (backend, specials_added, pattern, normalized_pattern, intra)
     or None."""
     try:
@@ -203,6 +205,10 @@ def _build_plan(tokenizer):
     pp = backend.post_processor
     if pp is None:
         specials_added = 0
+    elif fastokens_segments:
+        # The Fastokens shim exposes this count on the tokenizer. Keep the
+        # ordinary parallel_prompt_encode fallback for non-HF processors.
+        specials_added = backend.num_special_tokens_to_add(False)
     elif isinstance(pp, PostProcessor):
         specials_added = pp.num_special_tokens_to_add(False)
     else:
@@ -324,7 +330,8 @@ def _cuts_at(token, added_tokens):
 
 
 class _SegmentEncoder:
-    def __init__(self, plan):
+    def __init__(self, plan, native=None):
+        self.native = native
         (
             self.backend,
             self.specials_added,
@@ -388,7 +395,7 @@ class _SegmentEncoder:
                 ids.append(item)
         return ids
 
-    def _encode(self, texts):
+    def _encode_chunks(self, texts):
         min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         chunks, counts = [], []
         for text in texts:
@@ -406,6 +413,19 @@ class _SegmentEncoder:
                 chain.from_iterable(e.ids for e in encodings[start : start + count])
             )
             start += count
+        return encoded
+
+    def _encode(self, texts):
+        if self.native is None:
+            encoded = self._encode_chunks(texts)
+        elif len(texts) == 1:
+            # GLM treats literal special-token spellings in user text the
+            # same as in the joined prompt, so allow_special must be true.
+            text = texts[0]
+            encoded = {text: tuple(self.native.encode_segments([(text, True)]).ids)}
+        else:
+            encodings = self.backend.encode_batch(texts, add_special_tokens=False)
+            encoded = {text: tuple(e.ids) for text, e in zip(texts, encodings)}
 
         with self.lock:
             for text, ids in encoded.items():
@@ -427,8 +447,21 @@ def _segment_encoder_for(tokenizer):
         pass
     except TypeError:
         return None
-    plan = _plan_for(tokenizer)
-    encoder = None if plan is None else _SegmentEncoder(plan)
+    # Reuse the live Fastokens tokenizer, including its regex limits and
+    # added vocabulary. The compatibility shim does not expose encode_segments
+    # directly. Fall back to the usual plan if its backing object changes.
+    backend = getattr(tokenizer, "_tokenizer", None)
+    native = None
+    if type(backend).__module__.partition(".")[0] == "fastokens":
+        candidate = getattr(backend, "_fast", None)
+        if hasattr(candidate, "encode_segments"):
+            native = candidate
+    plan = (
+        _build_plan(tokenizer, fastokens_segments=True)
+        if native is not None
+        else _plan_for(tokenizer)
+    )
+    encoder = None if plan is None else _SegmentEncoder(plan, native)
     _segment_encoders[tokenizer] = encoder
     return encoder
 
