@@ -3327,11 +3327,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         """Dispatch MLU Indexer execution and broadcast the completed top-k."""
 
         if is_graph_dsa_split_op_surface(forward_batch):
-            topk_result = torch.full(
+            topk_result = torch.empty(
                 (x.shape[0], self.index_topk)
                 if return_indices
                 else (0, self.index_topk),
-                -1,
                 dtype=torch.int32,
                 device=x.device,
             )
