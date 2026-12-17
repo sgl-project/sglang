@@ -250,12 +250,14 @@ class TestModelJSONResponse(unittest.TestCase):
         self.assertIs(model_json_response(error), error)
 
 
-def _stream_chunk(*, token_logprobs, top_logprobs=(), rid="r1", text=""):
+def _stream_chunk(
+    *, token_logprobs, top_logprobs=(), rid="r1", text="", finish_reason=None
+):
     return {
         "text": text,
         "meta_info": {
             "id": rid,
-            "finish_reason": None,
+            "finish_reason": finish_reason,
             "output_token_logprobs": token_logprobs,
             "output_top_logprobs": list(top_logprobs),
         },
@@ -304,6 +306,26 @@ class TestCumulativeStreamEncoder(unittest.TestCase):
         encoder = CumulativeStreamEncoder()
         self.assert_same_bytes(encoder, {"text": "hi", "meta_info": {"id": "r1"}})
         self.assert_same_bytes(encoder, _stream_chunk(token_logprobs=[]))
+
+    def test_finished_request_entries_are_freed_in_a_batch(self):
+        """A finished item of a batched stream must not stay cached until the slowest one ends."""
+        encoder = CumulativeStreamEncoder()
+        fast, slow = [(-0.1, 1, None)], [(-0.2, 2, None)]
+        for rid, logprobs in (("fast", fast), ("slow", slow)):
+            chunk = _stream_chunk(
+                token_logprobs=logprobs, top_logprobs=[logprobs], rid=rid
+            )
+            self.assert_same_bytes(encoder, chunk)
+
+        fast.append((-0.3, 3, None))
+        done = _stream_chunk(
+            token_logprobs=fast, top_logprobs=[fast], rid="fast", finish_reason="stop"
+        )
+        self.assert_same_bytes(encoder, done)
+
+        self.assertEqual({rid for rid, _ in encoder._prefixes}, {"slow"})
+        slow.append((-0.4, 4, None))
+        self.assert_same_bytes(encoder, _stream_chunk(token_logprobs=slow, rid="slow"))
 
 
 if __name__ == "__main__":

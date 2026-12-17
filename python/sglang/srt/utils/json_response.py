@@ -103,6 +103,11 @@ class CumulativeStreamEncoder:
         for key in keys:
             encoded = self._encode_list(rid=meta["id"], key=key, items=meta[key])
             patched[key] = meteorjson.Fragment(encoded)
+        if meta.get("finish_reason") is not None:
+            # A finished request sends no more chunks; free its entries now
+            # instead of when the slowest request of a batch finishes.
+            for key in keys:
+                del self._prefixes[(meta["id"], key)]
         return dumps_json({**out, "meta_info": patched})
 
     def _encode_list(self, *, rid: str, key: str, items: list) -> bytes:
