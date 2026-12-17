@@ -7,7 +7,7 @@ inventory.
 
 from sglang.kernels import spec
 from sglang.kernels.registry import register_op
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+from sglang.kernels.spec import KernelBackend
 
 # (module, public_fn) migrated from speculative/triton_ops.
 _TRITON_KERNELS = [
@@ -78,7 +78,7 @@ for _fn in (
     register_op(
         f"speculative.{_fn}",
         KernelBackend.TRITON,
-        capabilities=frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
+        capabilities=spec.CUDA_OR_HIP,
         target=f"sglang.kernels.ops.speculative.domino_rollout_fused:{_fn}",
     )
 del _fn
@@ -117,9 +117,7 @@ for _fn in ("dflash_local_topk", "dflash_select_walk"):
         f"speculative.{_fn}",
         KernelBackend.JIT,
         module="dflash_select",
-        capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 3))}
-        ),
+        capabilities=spec.CUDA_SM100_TO_SM103,
     )
 
 __all__ = []

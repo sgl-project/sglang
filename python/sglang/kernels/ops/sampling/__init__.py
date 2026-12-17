@@ -20,12 +20,7 @@ if TYPE_CHECKING:
 register_op(
     "sampling.softmax",
     KernelBackend.CAKE,
-    capabilities=frozenset(
-        {
-            CapabilityRequirement.cuda(min_sm=(10, 0), max_sm=(10, 0)),
-            CapabilityRequirement.cuda(min_sm=(10, 3), max_sm=(10, 3)),
-        }
-    ),
+    spec.CUDA_SM100_OR_SM103,
     target="sglang.kernels.cake_kernels.sampling:softmax",
 )
 
