@@ -10,9 +10,8 @@ request intake and the idle housekeeping."""
 
 import unittest
 from array import array
-from collections import Counter, deque
+from collections import Counter
 from contextlib import contextmanager
-from dataclasses import MISSING, fields
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -34,6 +33,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
@@ -121,6 +121,7 @@ class _LoopScheduler:
     scheduling methods, bound unmodified, over real pools, policy, adder and
     result processor. Requests arrive by loop iteration."""
 
+    scala_prefill_graph = None
     event_loop_overlap = Scheduler.event_loop_overlap
     event_loop_normal = Scheduler.event_loop_normal
     should_process_last_batch_early = Scheduler.should_process_last_batch_early
@@ -136,6 +137,8 @@ class _LoopScheduler:
     def _elastic_scale_down_in_transition(self):
         return False
 
+    get_max_running_requests = Scheduler.get_max_running_requests
+    get_admission_cap = Scheduler.get_admission_cap
     get_num_allocatable_reqs = Scheduler.get_num_allocatable_reqs
     _drop_unadmitted_match = Scheduler._drop_unadmitted_match
     _should_defer_prefill = Scheduler._should_defer_prefill
@@ -148,6 +151,8 @@ class _LoopScheduler:
     _on_step_processed = Scheduler._on_step_processed
     chunked_req = Scheduler.chunked_req
     _add_request_to_queue = Scheduler._add_request_to_queue
+    _flush_linker_ingress_batch = Scheduler._flush_linker_ingress_batch
+    _uses_pp_linker_boundary = Scheduler._uses_pp_linker_boundary
     _set_or_validate_priority = Scheduler._set_or_validate_priority
     _abort_on_queued_limit = Scheduler._abort_on_queued_limit
     _prefetch_kvcache = Scheduler._prefetch_kvcache
@@ -276,6 +281,7 @@ class _LoopScheduler:
         self.enable_hicache_storage = False
         self.enable_lmcache = False
         self.enable_unified_cache_external_linker = False
+        self._linker_ingress_pending = []
         self.enable_hierarchical_cache = False
         self.truncation_align_size = None
         self.disaggregation_mode = DisaggregationMode.NULL
@@ -298,27 +304,27 @@ class _LoopScheduler:
         self.decode_offload_manager = None
         self.running_batch = ScheduleBatch(reqs=[], batch_is_full=False)
         self.last_batch = None
-        self.result_queue = deque()
+        self.inflight_steps = InflightSteps()
         self.cur_batch_for_debug = None
         self.is_generation = True
         self.enable_unified_memory = False
         self.pause_state = SimpleNamespace(paused=False)
         self.gracefully_exit = False
 
-        processor_args = dict.fromkeys(
-            field.name
-            for field in fields(SchedulerBatchResultProcessor)
-            if field.default is MISSING
-        )
-        processor_args.update(
+        self.batch_result_processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            disaggregation_mode=DisaggregationMode.NULL,
             model_config=self.model_config,
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
+            hisparse_coordinator=self.hisparse_coordinator,
             req_to_token_pool=self.req_to_token_pool,
+            kv_weight_version_tracker=None,
+            decode_offload_manager=self.decode_offload_manager,
             metrics_collector=MagicMock(),
             metrics_reporter=self.metrics_reporter,
+            draft_worker=None,
+            model_worker=self.tp_worker,
+            logprob_result_processor=None,
             output_streamer=self.output_streamer,
             beam_coordinator=self.beam_coordinator,
             request_retirer=self.request_retirer,
@@ -326,7 +332,6 @@ class _LoopScheduler:
             still_in_batch=self.still_in_batch,
             prefill_launched_reqs=self.prefill_launched_reqs,
         )
-        self.batch_result_processor = SchedulerBatchResultProcessor(**processor_args)
 
         # The stand-in's own state.
         self.arrivals = dict(arrivals or {})  # iteration -> requests
@@ -357,7 +362,7 @@ class _LoopScheduler:
             self.on_loop_top(self)
         finished = self.all_reqs and all(req.finished() for req in self.all_reqs)
         arrivals_left = any(i >= self.iteration for i in self.arrivals)
-        if finished and not self.result_queue and not arrivals_left:
+        if finished and not self.inflight_steps and not arrivals_left:
             self.done_at = self.iteration - 1
             self.gracefully_exit = True
         elif self.iteration > self.max_iters:
@@ -414,7 +419,7 @@ class _LoopScheduler:
         if (
             self.running_batch.is_empty()
             and not len(self.waiting_queue)
-            and not self.result_queue
+            and not self.inflight_steps
         ):
             self.new_token_ratio_tracker.reset()
 
@@ -490,10 +495,6 @@ def _short_req(rid, *, max_new_tokens=3):
     return _req(rid, range(first, first + 3), max_new_tokens=max_new_tokens)
 
 
-# A stand-in that has no allocator attribute at all.
-_MISSING = object()
-
-
 # What upstream's tests hand to the hooks where a real scheduler has its
 # allocator. None of them is SCALA.
 def _non_scala_allocators():
@@ -555,7 +556,9 @@ def _update_running_batch(allocator, batch, *, finishing=()):
         patch("sglang.srt.managers.scheduler.TEST_RETRACT", False),
         patch(
             "sglang.srt.managers.scheduler.retract_decode",
-            side_effect=lambda batch, request_retirer: batch.retract_decode(request_retirer),
+            side_effect=lambda batch, request_retirer: batch.retract_decode(
+                request_retirer
+            ),
         ),
     ):
         return Scheduler.update_running_batch(scheduler, batch)
@@ -672,6 +675,7 @@ class TestAdmissionBehindTheLatch(CustomTestCase):
         through."""
         delayer = SimpleNamespace(should_delay=Mock(return_value=True))
         scheduler = SimpleNamespace(
+            token_to_kv_pool_allocator=allocator,
             grammar_manager=SimpleNamespace(has_waiting_grammars=lambda: False),
             enable_priority_preemption=False,
             is_hybrid_swa=False,
@@ -680,27 +684,21 @@ class TestAdmissionBehindTheLatch(CustomTestCase):
             min_free_slots_delayer=delayer,
             get_num_allocatable_reqs=lambda running_bs, running_batch: 1,
         )
-        if allocator is not _MISSING:
-            scheduler.token_to_kv_pool_allocator = allocator
         result = Scheduler._get_new_batch_prefill_raw(scheduler, None, running_batch)
         self.assertEqual(result, (None, running_batch))
         return delayer.should_delay.called
 
-    def test_check_passes_stand_ins_and_non_scala_allocators(self):
-        """Upstream drives this method with a running batch that is a bare
-        namespace and with scheduler stand-ins without a SCALA allocator."""
+    def test_admission_requires_both_a_latch_and_a_scala_allocator(self):
         latched = ScheduleBatch(reqs=[object()], scala_decode_waits=True)
         self.assertFalse(self._admission_pass(_allocator(scala=True), latched))
 
-        spec_mock = Mock(spec=PagedTokenToKVPoolAllocator)
-        for allocator in (_MISSING, None, spec_mock, *_non_scala_allocators()):
+        spec_mock = Mock(spec=PagedTokenToKVPoolAllocator, scala_ledger=None)
+        for allocator in (None, spec_mock, *_non_scala_allocators()):
             with self.subTest(allocator=type(allocator).__name__):
                 self.assertTrue(self._admission_pass(allocator, latched))
 
-        bare = SimpleNamespace(
-            reqs=[object()], batch_is_full=False, is_empty=lambda: False
-        )
-        self.assertTrue(self._admission_pass(_allocator(scala=True), bare))
+        unlatched = ScheduleBatch(reqs=[object()])
+        self.assertTrue(self._admission_pass(_allocator(scala=True), unlatched))
 
 
 class TestDecodeBubbleLoops(CustomTestCase):

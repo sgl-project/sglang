@@ -29,6 +29,7 @@ from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.shared_experts import SharedExpertsConfig  # noqa: E402
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput  # noqa: E402
 from sglang.srt.managers.req import Req
@@ -95,6 +96,28 @@ def _batch(mode):
     )
 
 
+class _DispatchRunner:
+    """Exercise the real dispatch paths with recording executors."""
+
+    forward = ModelRunner.forward
+    _forward_raw = ModelRunner._forward_raw
+    _reset_new_request_rows = ModelRunner._reset_new_request_rows
+    model_context = nullcontext
+    forward_pass_id = 0
+    req_to_token_pool = None
+    token_to_kv_pool_allocator = None
+    msprobe_debugger = None
+    is_draft_worker = False
+    canary_manager = None
+    enable_elastic_ep = False
+    eplb_manager = None
+    device = "cuda"
+    device_timer = None
+    attn_backend = None
+    hisparse_coordinator = None
+    uocr_greedy_graph = None
+
+
 class TestRunnerUnitDispatch(CustomTestCase):
     """``ModelRunner.forward`` on a runner whose dispatch stages only record."""
 
@@ -129,19 +152,8 @@ class TestRunnerUnitDispatch(CustomTestCase):
         def stage(name):
             return lambda *args, **kwargs: self.events.append(name)
 
-        runner = object.__new__(ModelRunner)
+        runner = _DispatchRunner()
         runner.server_args = SimpleNamespace(enable_prefill_weight_versions=False)
-        runner.forward_pass_id = 0
-        runner.req_to_token_pool = None
-        runner.token_to_kv_pool_allocator = None
-        runner.msprobe_debugger = None
-        runner.is_draft_worker = False
-        runner.enable_elastic_ep = False
-        runner.eplb_manager = None
-        runner.device = "cuda"
-        runner.device_timer = None
-        runner.attn_backend = None
-        runner.hisparse_coordinator = None
         runner.model = SimpleNamespace(shared_experts_config=SharedExpertsConfig())
         runner.decode_cuda_graph_runner = SimpleNamespace(
             can_run_graph=lambda batch: decode_graph, execute=stage("decode_graph")
@@ -292,11 +304,12 @@ class TestRunnerRuntimeConstruction(CustomTestCase):
             (False, KVCacheConfigurator),
         ):
             with self.subTest(enable_scala=enable_scala):
-                runner = MagicMock()
+                runner = MagicMock(
+                    is_draft_worker=False, spec_algorithm=SpeculativeAlgorithm.NONE
+                )
+                runner.model_config.hf_config = KimiLinearConfig()
                 runner.server_args = SimpleNamespace(enable_scala=enable_scala)
                 with (
-                    # The constructor sizes the pools of a loaded model.
-                    patch.object(KVCacheConfigurator, "__init__", return_value=None),
                     patch.object(
                         model_runner_module, "megakernel_state", return_value=None
                     ),
@@ -308,38 +321,43 @@ class TestRunnerRuntimeConstruction(CustomTestCase):
                 ):
                     ModelRunner.init_kv_cache_configurator(runner)
                 self.assertIs(type(runner.kv_cache_configurator), configurator_cls)
+                self.assertIs(
+                    runner.kv_cache_configurator.mambaish_config,
+                    runner.model_config.hf_config,
+                )
 
 
 class TestDecodeGraphPreLaunch(CustomTestCase):
     def test_pre_launch_hooks_run_between_the_batch_load_and_the_replay(self):
         events = []
         logits = torch.zeros(3, 4)
-        runner = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
-        runner.model_runner = SimpleNamespace(
-            device_timer=None,
-            is_draft_worker=False,
-            pre_launch_hooks=[
-                lambda: events.append("first_hook"),
-                lambda: events.append("second_hook"),
-            ],
-        )
-        runner.backend = SimpleNamespace(
-            supports_shared_read_events=False,
-            replay_session=nullcontext,
-            prepare_replay=lambda batch: False,
-            replay=lambda key, batch: (
-                events.append("replay")
-                or LogitsProcessorOutput(next_token_logits=logits)
+        runner = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                device_timer=None,
+                is_draft_worker=False,
+                pre_launch_hooks=[
+                    lambda: events.append("first_hook"),
+                    lambda: events.append("second_hook"),
+                ],
             ),
+            backend=SimpleNamespace(
+                supports_shared_read_events=False,
+                replay_session=nullcontext,
+                prepare_replay=lambda batch: False,
+                replay=lambda key, batch: (
+                    events.append("replay")
+                    or LogitsProcessorOutput(next_token_logits=logits)
+                ),
+            ),
+            model_context=nullcontext,
+            load_batch=lambda batch, pp_proxy_tensors: events.append("load_batch"),
+            _replay_graph_key="key",
+            _process_output_after_replay=lambda output, batch: output,
+            raw_num_token=2,
+            is_dllm=False,
         )
-        runner.model_context = nullcontext
-        runner.load_batch = lambda batch, pp_proxy_tensors: events.append("load_batch")
-        runner._replay_graph_key = "key"
-        runner._process_output_after_replay = lambda output, batch: output
-        runner.raw_num_token = 2
-        runner.is_dllm = False
 
-        output = runner.execute(SimpleNamespace(forward_mode=ForwardMode.DECODE))
+        output = DecodeCudaGraphRunner.execute(runner, _batch(ForwardMode.DECODE))
 
         self.assertEqual(events, ["load_batch", "first_hook", "second_hook", "replay"])
         self.assertEqual(output.next_token_logits.shape, (2, 4))

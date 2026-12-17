@@ -16,7 +16,6 @@ from sglang.srt.mem_cache.allocator.base import scala_ledger_of
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.capacity import create_prefill_budget
 from sglang.srt.mem_cache.common import evict_from_tree_cache
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -25,6 +24,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
 from sglang.srt.scala.tree_cache import ScalaUnifiedRadixCache
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
@@ -99,17 +99,18 @@ class TestRadixEvictionQuarantine(CustomTestCase):
                 self.assertIsNotNone(allocator.alloc(3072))
                 self.assertEqual(allocator.available_size(), 0 if scala else 1024)
 
-                batch = ScheduleBatch.__new__(ScheduleBatch)
-                batch.token_to_kv_pool_allocator = allocator
-                batch.tree_cache = cache
-                batch.reqs = [
-                    SimpleNamespace(
-                        rid="fill-2",
-                        kv=ReqKvInfo(kv_committed_len=3072, kv_allocated_len=3072),
-                        beam_group=None,
-                    )
-                ]
-                batch.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+                req = SimpleNamespace(
+                    rid="fill-2",
+                    kv=ReqKvInfo(kv_committed_len=3072, kv_allocated_len=3072),
+                    beam_group=None,
+                )
+                batch = ScheduleBatch(
+                    reqs=[req],
+                    token_to_kv_pool_allocator=allocator,
+                    tree_cache=cache,
+                    spec_algorithm=SpeculativeAlgorithm.NONE,
+                    device="cpu",
+                )
                 self.assertEqual(batch.check_decode_mem(), not scala)
                 self.assertEqual(cache.evictable_size(), 2048)
                 hit = self.match(cache, 50001, 2047)
@@ -191,9 +192,15 @@ class TestRadixEvictionQuarantine(CustomTestCase):
                 allocator = cache.token_to_kv_pool_allocator
                 self.insert(cache, 10, 128)
                 self.insert(cache, 11, 128)
-                adder = PrefillAdder.__new__(PrefillAdder)
-                adder._scala_admission = scala_ledger_of(allocator) is not None
-                adder.memory_budget = create_prefill_budget(allocator, cache)
+                adder = PrefillAdder(
+                    page_size=allocator.page_size,
+                    tree_cache=cache,
+                    token_to_kv_pool_allocator=allocator,
+                    running_batch=None,
+                    new_token_ratio=1.0,
+                    rem_input_tokens=256,
+                    rem_chunk_tokens=None,
+                )
                 adder.memory_budget.total_offset = 64
                 adder.memory_budget.current_offset = 32
 

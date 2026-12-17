@@ -103,7 +103,7 @@ class TestCanonicalWritebackDrain(unittest.TestCase):
 
 class TestSingleReplayDecodeGuard(unittest.TestCase):
     def test_decode_unit_raises_while_a_replay_hook_is_registered(self):
-        runtime = SimpleNamespace(begin_unit=Mock())
+        runtime = SimpleNamespace(begin_unit=Mock(), requires_prefill_graph=True)
         batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
         with patch.object(replay_hooks, "_HOOKS", []):
             self.assertIs(
@@ -129,7 +129,7 @@ class TestSingleReplayDecodeGuard(unittest.TestCase):
             runtime.begin_unit.assert_not_called()
 
     def test_prefill_unit_begins_while_a_replay_hook_is_registered(self):
-        runtime = SimpleNamespace(begin_unit=Mock())
+        runtime = SimpleNamespace(begin_unit=Mock(), requires_prefill_graph=True)
         batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
         with patch.object(replay_hooks, "_HOOKS", []):
             replay_hooks.register_replay_hook(lambda: False)
@@ -201,8 +201,17 @@ class TestHostAccessDrainsFirst(unittest.TestCase):
 
     def test_dense_pool_cpu_copies_drain_before_canonical_access(self):
         storage = self._storage(2)
-        pool = ScalaDenseMHATokenToKVPool.__new__(ScalaDenseMHATokenToKVPool)
-        pool._scala_canonical = {"k_buffer": storage}
+        pool = ScalaDenseMHATokenToKVPool(
+            size=7,
+            page_size=1,
+            dtype=torch.float32,
+            head_num=1,
+            head_dim=2,
+            layer_num=2,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        pool._scala_canonical["k_buffer"] = storage
         rows = torch.tensor([1, 3], dtype=torch.int64)
         expected = storage.rows[:, rows].clone()
 
@@ -217,17 +226,15 @@ class TestHostAccessDrainsFirst(unittest.TestCase):
 
     def test_recurrent_pool_cpu_copies_drain_before_canonical_access(self):
         storage = self._storage(3)
-        pool = ScalaHybridMambaPool.__new__(ScalaHybridMambaPool)
-        pool.canonical_hosts = (storage,)
-        pool.resident_pool = None
+        pool = SimpleNamespace(canonical_hosts=(storage,), resident_pool=None)
         rows = torch.tensor([2, 5], dtype=torch.int64)
         expected = storage.rows[:, rows].clone()
 
-        backup = pool.get_cpu_copy(rows)
+        backup = ScalaHybridMambaPool.get_cpu_copy(pool, rows)
         self._assert_drained_before("canonical")
 
         storage.rows[:, rows] = -1
-        pool.load_cpu_copy(backup, rows)
+        ScalaHybridMambaPool.load_cpu_copy(pool, backup, rows)
         self._assert_drained_before("canonical")
         torch.testing.assert_close(storage.rows[:, rows], expected)
 

@@ -14,7 +14,8 @@ import test_scala_runtime_selection as selection
 import torch
 from test_decode_state_machine import CaptureHarness
 from test_kimi_pool_binding import kda_cache_params
-from test_recurrent_checkpoint import copy_all_layers, copy_layer
+from test_recurrent_checkpoint import CheckpointBackend, copy_all_layers, copy_layer
+from test_scala_configurator import make_configurator
 
 from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.layers.attention import hybrid_linear_attn_backend as backend_module
@@ -118,14 +119,22 @@ class TestResidentLayers(CustomTestCase):
         for _ in range(2):
             log = harness.capture()
             self.assertFalse(any("state1" in entry for entry in log))
-        machine = ArenaTransferMachine.__new__(ArenaTransferMachine)
-        machine._prefill = None
-        machine.consumer_order = (25, 26)
-        machine._slot_layers = {0: (25,), 1: (), 2: (26,), 3: ()}
         with (
-            patch.object(machine, "_check_compute_stream"),
-            patch.object(machine, "_submit_h2d") as submit,
+            patch.object(torch.cuda, "Stream"),
+            patch.object(torch.cuda, "Event"),
+            patch.object(torch.cuda, "current_stream"),
+            patch.object(ArenaTransferMachine, "_submit_h2d") as submit,
         ):
+            machine = ArenaTransferMachine(
+                device=torch.device("cpu"),
+                slot_count=4,
+                consumer_order=(25, 26),
+                slot_of_layer={25: 0, 26: 2},
+                state_wait=Mock(),
+                state_write=Mock(),
+                enqueue_program=Mock(),
+                copy_batch=Mock(),
+            )
             machine.begin_prefill_unit({25: object(), 26: object()})
         self.assertEqual(
             [call.args for call in submit.call_args_list], [(0, 25), (2, 26)]
@@ -154,17 +163,6 @@ class TestResidentLayers(CustomTestCase):
         """The spare arena must not silently eat the MLA allocation budget."""
         from sglang.srt.runtime_context import get_schedule
 
-        params = SimpleNamespace(layers=list(KDA), mamba_cache_per_req=20 * 2**20)
-        fake = SimpleNamespace(
-            mambaish_config=SimpleNamespace(mamba2_cache_params=params),
-            extra_mamba_cache_bytes_per_req=0,
-            extra_mamba_cache_bytes_per_request_row=0,
-            fused_entry_bytes=lambda name: None,
-            spec_algorithm=SimpleNamespace(is_none=lambda: True),
-            attn_dp_size=1,
-            pp_size=1,
-        )
-        per_layer = params.mamba_cache_per_req // 20
         # An auto-sized pool never drops below the native charge; an explicit
         # one is charged the layers each slot holds in HBM.
         for ids, auto_layers, explicit_layers in (
@@ -187,10 +185,11 @@ class TestResidentLayers(CustomTestCase):
                         enable_linear_replayssm_spec=False,
                     ),
                 ):
-                    remaining = ScalaKVCacheConfigurator._handle_max_mamba_cache(
-                        fake, 1.0
-                    )
-                    self.assertEqual(fake.extra_mamba_cache_bytes_per_req, 0)
+                    configurator = make_configurator(ScalaKVCacheConfigurator)
+                    params = configurator.mambaish_config.mamba2_cache_params
+                    per_layer = params.mamba_cache_per_req // len(KDA)
+                    remaining = configurator._handle_max_mamba_cache(1.0)
+                    self.assertEqual(configurator.extra_mamba_cache_bytes_per_req, 0)
                     slots = get_schedule().max_mamba_cache_size
                     expected = (slots + 1) * charged_layers * per_layer
                     self.assertAlmostEqual(remaining, 1.0 - expected / 2**30)
@@ -248,15 +247,7 @@ class TestResidentLayers(CustomTestCase):
         """Main's checkpoint gate must not fuse partial pools into an arena pair."""
         with get_context().override_server_args(scala_resident_layers=[0, 4, 25]):
             req = request_pool((0, 4, 25))
-        backend = backend_module.MambaAttnBackendBase.__new__(
-            backend_module.MambaAttnBackendBase
-        )
-        backend.state_pool = req.mamba_pool
-        backend.state_layer_indices = req.mamba_map
-        backend.enable_unified_memory = False
-        backend.forward_metadata = SimpleNamespace(
-            mamba_track_indices=torch.tensor([10])
-        )
+        backend = CheckpointBackend(req.mamba_pool, req.mamba_map, [10])
         batch = SimpleNamespace(mamba_track_mask=torch.tensor([True]), batch_size=1)
         with (
             patch.object(
@@ -272,7 +263,7 @@ class TestResidentLayers(CustomTestCase):
                 state = req.mamba2_layer_cache(layer)
                 state.conv[0][1].fill_(layer + 10)
                 state.temporal[1].fill_(layer + 20)
-                backend._track_mamba_state_decode(
+                backend.track_mamba_state_decode(
                     batch, state.conv[0], state.temporal, torch.tensor([1]), layer
                 )
                 # Observe immediately, before the arena can be refilled/released.
@@ -382,7 +373,11 @@ class TestResidentLayers(CustomTestCase):
         k3_kda = tuple(l for l in range(96) if l not in k3_mla)
         streamed = tuple(l for l in k3_mla if l not in residents)
         kda_host = CanonicalHostStorage(
-            layer_count=len(k3_kda), rows=4, row_shape=(2,), dtype=torch.bfloat16
+            layer_count=len(k3_kda),
+            rows=4,
+            row_shape=(2,),
+            dtype=torch.bfloat16,
+            pin_memory=False,
         )
         mla_host = (
             CanonicalHostStorage(
@@ -390,6 +385,7 @@ class TestResidentLayers(CustomTestCase):
                 rows=8,
                 row_shape=(1, 4),
                 dtype=torch.bfloat16,
+                pin_memory=False,
             )
             if streamed
             else None

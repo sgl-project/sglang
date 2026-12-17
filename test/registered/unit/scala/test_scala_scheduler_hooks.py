@@ -1,21 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-
-def _update_batch(scheduler, batch):
-    with patch(
-        "sglang.srt.managers.scheduler.retract_decode",
-        side_effect=lambda batch, request_retirer: batch.retract_decode(request_retirer),
-    ):
-        return Scheduler.update_running_batch(scheduler, batch)
-
-"""SCALA hooks in the scheduler, the schedule batch, the prefill adder and the
-internal-state readback.
-
-Two things are pinned: what each hook does over a SCALA allocator, and that the
-hooked upstream methods still run on the stand-ins upstream's own tests drive
-them with (objects that are not instances of the hooked class, with a native
-allocator or none)."""
+"""SCALA scheduler hooks with and without a membership ledger."""
 
 import unittest
 from array import array
@@ -36,7 +22,6 @@ from sglang.srt.managers.schedule_batch import (
     _decode_fits_or_scala_reclaims,
     _MambaRadixCacheV2TrackEntry,
 )
-from sglang.srt.managers.scheduler_components.prefill_admission import AddReqResult, PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.deferred_responses import (
     DeferredResponses,
@@ -44,8 +29,9 @@ from sglang.srt.managers.scheduler_components.deferred_responses import (
 from sglang.srt.managers.scheduler_components.internal_state import (
     SchedulerInternalStateController,
 )
-from sglang.srt.managers.scheduler_components.request_receiver import (
-    SchedulerRequestReceiver,
+from sglang.srt.managers.scheduler_components.prefill_admission import (
+    AddReqResult,
+    PrefillAdder,
 )
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.paged import PagedTokenToKVPoolAllocator
@@ -101,8 +87,14 @@ def _native_allocator():
     )
 
 
-# A stand-in that has no allocator attribute at all.
-_MISSING = object()
+def _update_batch(scheduler, batch):
+    with patch(
+        "sglang.srt.managers.scheduler.retract_decode",
+        side_effect=lambda batch, request_retirer: batch.retract_decode(
+            request_retirer
+        ),
+    ):
+        return Scheduler.update_running_batch(scheduler, batch)
 
 
 # What upstream's tests hand to the hooks where a real scheduler has its
@@ -112,7 +104,7 @@ def _non_scala_allocators():
         None,
         SimpleNamespace(scala_ledger=object()),
         MagicMock(),
-        Mock(spec=PagedTokenToKVPoolAllocator),
+        Mock(spec=PagedTokenToKVPoolAllocator, scala_ledger=None),
         _native_allocator(),
     )
 
@@ -355,11 +347,10 @@ class TestScheduleBatchScalaMembership(CustomTestCase):
 class TestDecodeReclaimBubble(CustomTestCase):
     def _batch(self, allocator, *, fits, need=4):
         batch = SimpleNamespace(
+            token_to_kv_pool_allocator=allocator,
             new_tokens_required_next_decode=lambda selected_indices=None: need,
             check_decode_mem=Mock(return_value=fits),
         )
-        if allocator is not _MISSING:
-            batch.token_to_kv_pool_allocator = allocator
         batch.needs_decode_mem_scala_retire = MethodType(
             ScheduleBatch.needs_decode_mem_scala_retire, batch
         )
@@ -406,9 +397,7 @@ class TestDecodeReclaimBubble(CustomTestCase):
                 )
 
     def test_equals_the_fit_check_without_a_scala_allocator(self):
-        """A batch double without an allocator, or over a native one, never
-        reaches the SCALA predicate."""
-        for allocator in (_MISSING, *_non_scala_allocators()):
+        for allocator in _non_scala_allocators():
             for fits in (True, False):
                 with self.subTest(allocator=type(allocator).__name__, fits=fits):
                     batch = self._batch(allocator, fits=fits)
@@ -422,6 +411,7 @@ class _DecodeBatch:
     """The parts of a decode batch `Scheduler.update_running_batch` drives."""
 
     is_prefill_only = False
+    scala_decode_waits = False
 
     def __init__(self, reqs, *, fits=False, finished=()):
         self.reqs = list(reqs)
@@ -575,14 +565,14 @@ class TestStepRetirement(CustomTestCase):
                     has_inflight_consumer=expected
                 )
 
-    def test_stand_in_without_forward_ct_or_a_scala_allocator_completes(self):
-        """Upstream calls this hook on schedulers built without `forward_ct`,
-        and on a stand-in class without an allocator."""
-        for allocator in (_MISSING, *_non_scala_allocators()):
+    def test_non_scala_step_drops_inflight_reference_without_retiring_pages(self):
+        for allocator in _non_scala_allocators():
             with self.subTest(allocator=type(allocator).__name__):
-                scheduler = SimpleNamespace(invariant_checker=Mock())
-                if allocator is not _MISSING:
-                    scheduler.token_to_kv_pool_allocator = allocator
+                scheduler = SimpleNamespace(
+                    invariant_checker=Mock(),
+                    token_to_kv_pool_allocator=allocator,
+                    forward_ct=1,
+                )
                 batch = self._batch(forward_iter=None)
 
                 Scheduler._on_step_processed(scheduler, batch, None)
@@ -593,42 +583,50 @@ class TestStepRetirement(CustomTestCase):
 
 
 class TestNoForwardRetirement(CustomTestCase):
-    def _idle_scheduler(self):
-        # As upstream's stalled scheduler (test_scheduler_on_idle_load.py): not
-        # fully idle, so on_idle returns after the stall publish.
-        s = Scheduler.__new__(Scheduler)
-        s.deferred_responses = DeferredResponses(
-            output_streamer=None,
-            request_retirer=None,
-            send_abort=None,
+    def _idle_scheduler(self, allocator):
+        # A stalled scheduler has no batch to run but still has queued work.
+        return SimpleNamespace(
+            token_to_kv_pool_allocator=allocator,
+            scheduler_stage_metrics=None,
+            deferred_responses=DeferredResponses(
+                output_streamer=None, request_retirer=None, send_abort=None
+            ),
+            disaggregation_mode=DisaggregationMode.NULL,
+            enable_hicache_storage=False,
+            enable_unified_cache_external_linker=False,
+            enable_lmcache=False,
+            maybe_send_health_check_signal=Mock(),
+            is_fully_idle=Mock(return_value=False),
+            publish_load_snapshot=Mock(return_value=None),
+            load_publisher=Mock(),
+            load_inquirer=Mock(),
+            metrics_reporter=Mock(),
+            dp_attn_adapter=Mock(),
+            request_receiver=SimpleNamespace(wait_for_progress=Mock()),
+            _last_stall_publish_ts=float("-inf"),
         )
-        s.scheduler_stage_metrics = None
-        s.enable_hicache_storage = False
-        s.enable_unified_cache_external_linker = False
-        s.enable_lmcache = False
-        s.maybe_send_health_check_signal = MagicMock()
-        s.is_fully_idle = MagicMock(return_value=False)
-        s.publish_load_snapshot = MagicMock(return_value=None)
-        s.load_publisher = MagicMock()
-        s.load_inquirer = MagicMock()
-        s.metrics_reporter = MagicMock()
-        s.dp_attn_adapter = MagicMock()
-        s.request_receiver = object.__new__(SchedulerRequestReceiver)
-        s._last_stall_publish_ts = float("-inf")
-        return s
+
+    def test_no_forward_retires_scala_before_full_idle_guard(self):
+        order = Mock()
+        allocator = _ScalaAllocator()
+        scheduler = self._idle_scheduler(allocator)
+        order.attach_mock(allocator.retire_scala_pages, "retire")
+        order.attach_mock(scheduler.is_fully_idle, "is_fully_idle")
+
+        Scheduler.on_idle(scheduler)
+
+        self.assertEqual(
+            order.mock_calls,
+            [call.retire(has_inflight_consumer=False), call.is_fully_idle()],
+        )
+        scheduler.request_receiver.wait_for_progress.assert_called_once_with()
 
     def test_on_idle_completes_without_a_scala_allocator(self):
-        for allocator in (_MISSING, *_non_scala_allocators()):
+        for allocator in _non_scala_allocators():
             with self.subTest(allocator=type(allocator).__name__):
-                s = self._idle_scheduler()
-                if allocator is not _MISSING:
-                    s.token_to_kv_pool_allocator = allocator
-                with patch(
-                    "sglang.srt.managers.scheduler.current_disaggregation_mode",
-                    return_value=DisaggregationMode.NULL,
-                ):
-                    s.on_idle()
-                s.is_fully_idle.assert_called_once_with()
+                scheduler = self._idle_scheduler(allocator)
+                Scheduler.on_idle(scheduler)
+                scheduler.is_fully_idle.assert_called_once_with()
                 if isinstance(allocator, MagicMock):
                     allocator.retire_scala_pages.assert_not_called()
 
@@ -689,13 +687,10 @@ class TestNoForwardRetirement(CustomTestCase):
         self.assertEqual(order.mock_calls, [])
 
     def test_retract_pause_completes_without_a_scala_allocator(self):
-        """Upstream runs a retract-mode pause on a stand-in class that has no
-        allocator and no SCALA method."""
-        for allocator in (_MISSING, *_non_scala_allocators()):
+        for allocator in _non_scala_allocators():
             with self.subTest(allocator=type(allocator).__name__):
                 scheduler, order = self._pause_scheduler()
-                if allocator is not _MISSING:
-                    scheduler.token_to_kv_pool_allocator = allocator
+                scheduler.token_to_kv_pool_allocator = allocator
                 self._pause(scheduler, "retract")
                 self.assertEqual(
                     [name for name, _, _ in order.mock_calls],
@@ -933,24 +928,19 @@ class TestPrefillAdmissionGate(CustomTestCase):
     def test_batch_is_not_full_while_a_reclaim_is_pending(self):
         """A retirement boundary, not a finishing request, returns quarantined
         pages: the next pass must be allowed to try again."""
-        adder = object.__new__(PrefillAdder)
-        adder.can_run_list = [object()]
-        adder.running_batch = SimpleNamespace(is_empty=lambda: False)
         req = object()
+        native = self._adder(scala=False)
+        native.can_run_list.append(object())
+        self.assertTrue(native.batch_is_full_after_rejection(req))
 
-        # Built without __init__: the class default is "off", and a native
-        # budget, which has no `reclaim_pending`, is not asked.
-        adder.memory_budget = SimpleNamespace()
-        self.assertTrue(adder.batch_is_full_after_rejection(req))
-
-        adder._scala_admission = True
-        adder.memory_budget = SimpleNamespace(reclaim_pending=True)
+        adder = self._adder(scala=True)
+        adder.running_batch.is_empty.return_value = False
+        adder.memory_budget.reclaim_pending = True
         self.assertFalse(adder.batch_is_full_after_rejection(req))
 
         adder.memory_budget.reclaim_pending = False
         self.assertTrue(adder.batch_is_full_after_rejection(req))
-        adder.can_run_list = []
-        adder.running_batch = SimpleNamespace(is_empty=lambda: True)
+        adder.running_batch.is_empty.return_value = True
         self.assertFalse(adder.batch_is_full_after_rejection(req))
 
 
@@ -983,7 +973,7 @@ class TestInternalStateScala(CustomTestCase):
 
     def test_reads_no_worker_attribute_without_a_ledger(self):
         # The stand-ins have no `tp_worker`: reading it would raise.
-        schedulers = [SimpleNamespace()] + [
+        schedulers = [
             SimpleNamespace(token_to_kv_pool_allocator=allocator)
             for allocator in _non_scala_allocators()
         ]

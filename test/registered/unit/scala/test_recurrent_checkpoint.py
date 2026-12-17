@@ -16,6 +16,23 @@ from sglang.test.test_utils import CustomTestCase
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
+class CheckpointBackend:
+    """Run the backend's decode tracking against CPU state and metadata."""
+
+    _track_pools = backend_module.MambaAttnBackendBase._track_pools
+    track_mamba_state_decode = (
+        backend_module.MambaAttnBackendBase.track_mamba_state_decode
+    )
+
+    def __init__(self, pool, layer_indices, destinations):
+        self.state_pool = pool
+        self.state_layer_indices = layer_indices
+        self.enable_unified_memory = False
+        self.forward_metadata = SimpleNamespace(
+            mamba_track_indices=torch.tensor(destinations)
+        )
+
+
 def copy_layer(conv, temporal, src, mask, dst, batch_size, **kwargs):
     src, dst = src[:batch_size][mask], dst[:batch_size][mask]
     conv[dst] = conv[src]
@@ -40,17 +57,10 @@ class TestRecurrentCheckpoint(CustomTestCase):
         # The backend sees SGLang's native layer ordinals; a streamed layer's
         # arena is its ordinal modulo the arena count.
         layer_map = {layer: ordinal for ordinal, layer in enumerate(layer_ids)}
-        backend = backend_module.MambaAttnBackendBase.__new__(
-            backend_module.MambaAttnBackendBase
-        )
-        backend.state_pool = SimpleNamespace(
+        pool = SimpleNamespace(
             mamba_cache=SimpleNamespace(conv=[conv], temporal=temporal)
         )
-        backend.state_layer_indices = layer_map
-        backend.enable_unified_memory = False
-        backend.forward_metadata = SimpleNamespace(
-            mamba_track_indices=torch.tensor([3, 4])
-        )
+        backend = CheckpointBackend(pool, layer_map, [3, 4])
         batch = SimpleNamespace(
             mamba_track_mask=torch.tensor([True, False]), batch_size=2
         )
@@ -74,7 +84,7 @@ class TestRecurrentCheckpoint(CustomTestCase):
                     temporal[physical].fill_(-1)
                 conv[physical, 1].fill_(ordinal + 10)
                 temporal[physical, 1].fill_(ordinal + 20)
-                backend._track_mamba_state_decode(
+                backend.track_mamba_state_decode(
                     batch, conv[physical], temporal[physical], sources, layer
                 )
                 if streamed:

@@ -6,15 +6,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
+from test_unified_radix_scala_pages import (
+    PAGE_SIZE,
+    _make_cache,
+    _RecordingScalaAllocator,
+)
 
 from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-from sglang.srt.scala.tree_cache import ScalaUnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-
-PAGE_SIZE = 4
 
 
 def _request_table():
@@ -50,18 +53,7 @@ class _NativeRowCache(BasePrefixCache):
         raise NotImplementedError
 
 
-class TestFreeKvRowScalaPages(unittest.TestCase):
-    @staticmethod
-    def _cache(allocator):
-        cache = ScalaUnifiedRadixCache.__new__(ScalaUnifiedRadixCache)
-        cache.req_to_token_pool = _request_table()
-        cache.token_to_kv_pool_allocator = allocator
-        return cache
-
-    @staticmethod
-    def _allocator():
-        return SimpleNamespace(page_size=PAGE_SIZE, free=Mock())
-
+class TestFreeKvRowScalaPages(CustomTestCase):
     @staticmethod
     def _kv(*, pages=()):
         return ReqKvInfo(req_pool_idx=0, scala_kv_pages=list(pages))
@@ -89,45 +81,49 @@ class TestFreeKvRowScalaPages(unittest.TestCase):
         allocator.free_full_segments.assert_not_called()
 
     def test_scala_full_release_uses_all_owned_host_pages(self):
-        allocator = self._allocator()
-        cache = self._cache(allocator)
+        allocator = _RecordingScalaAllocator()
+        cache = _make_cache(allocator, _request_table())
 
         cache.free_kv_row(self._kv(pages=(11, 7, 23)), [(0, 10)])
 
-        args, kwargs = allocator.free.call_args
-        self.assertTrue(torch.equal(args[0], torch.arange(40, 50)))
-        self.assertEqual(kwargs, {"host_page_ids": (11, 7, 23)})
+        ((indices, pages),) = allocator.free_calls
+        self.assertTrue(torch.equal(indices, torch.arange(40, 50)))
+        self.assertEqual(pages, (11, 7, 23))
 
     def test_scala_protected_release_selects_exact_host_pages(self):
         # One range, and the same rows as two ranges that meet inside a page:
         # the shared page is named once.
-        for ranges in ([(4, 11)], [(4, 9), (9, 11)]):
+        for ranges, expected_pages in (
+            ([(4, 7)], (7,)),
+            ([(4, 11)], (7, 23)),
+            ([(4, 9), (9, 11)], (7, 23)),
+        ):
             with self.subTest(ranges=ranges):
-                allocator = self._allocator()
-                cache = self._cache(allocator)
+                allocator = _RecordingScalaAllocator()
+                cache = _make_cache(allocator, _request_table())
 
                 cache.free_kv_row(self._kv(pages=(11, 7, 23)), ranges)
 
-                allocator.free.assert_called_once()
-                args, kwargs = allocator.free.call_args
-                self.assertTrue(torch.equal(args[0], torch.arange(44, 51)))
-                self.assertEqual(kwargs, {"host_page_ids": (7, 23)})
+                ((indices, pages),) = allocator.free_calls
+                expected_indices = torch.arange(44, 40 + ranges[-1][1])
+                self.assertTrue(torch.equal(indices, expected_indices))
+                self.assertEqual(pages, expected_pages)
 
     def test_scala_missing_host_page_ownership_is_rejected(self):
-        allocator = self._allocator()
-        cache = self._cache(allocator)
+        allocator = _RecordingScalaAllocator()
+        cache = _make_cache(allocator, _request_table())
 
         with self.assertRaisesRegex(RuntimeError, "metadata is incomplete"):
             cache.free_kv_row(self._kv(pages=(11, 7)), [(0, 10)])
-        allocator.free.assert_not_called()
+        self.assertEqual(allocator.free_calls, [])
 
     def test_scala_misaligned_protected_release_is_rejected(self):
-        allocator = self._allocator()
-        cache = self._cache(allocator)
+        allocator = _RecordingScalaAllocator()
+        cache = _make_cache(allocator, _request_table())
 
         with self.assertRaisesRegex(RuntimeError, "release is misaligned"):
             cache.free_kv_row(self._kv(pages=(11, 7)), [(2, 8)])
-        allocator.free.assert_not_called()
+        self.assertEqual(allocator.free_calls, [])
 
 
 if __name__ == "__main__":

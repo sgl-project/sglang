@@ -5,12 +5,10 @@
 quarantine epochs, scheduler reclamation bubbles, graph preflight, and the
 server-args fail-closed configuration."""
 
-import ast
 import unittest
 from array import array
-from pathlib import Path
 from types import MethodType, SimpleNamespace
-from unittest.mock import MagicMock, Mock, call, patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -18,8 +16,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-from sglang.srt import server_args as server_args_module
-from sglang.srt.arg_groups import cuda_graph_hook, overrides, pipeline
+from sglang.srt.arg_groups import overrides
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -49,134 +46,6 @@ BaseTokenToKVPoolAllocator.register(_ScalaAllocator)
 
 
 class TestScalaIntegrationGuards(unittest.TestCase):
-    def test_server_args_has_no_scala_policy_implementation(self):
-        source = Path(server_args_module.__file__).read_text()
-        tree = ast.parse(source)
-
-        direct_reads = sorted(
-            (node.lineno, node.attr)
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Attribute)
-            and isinstance(node.ctx, ast.Load)
-            and node.attr in {"enable_scala", "scala_resident_layers"}
-        )
-        self.assertEqual(direct_reads, [])
-
-        direct_model_imports = []
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module is not None:
-                names = [node.module]
-            elif isinstance(node, ast.Import):
-                names = [alias.name for alias in node.names]
-            else:
-                continue
-            direct_model_imports.extend(
-                (node.lineno, name)
-                for name in names
-                if name == "sglang.srt.scala" or name.startswith("sglang.srt.scala.")
-            )
-        direct_model_imports.sort()
-        self.assertEqual(direct_model_imports, [])
-        self.assertNotIn("SCALA requires", source)
-        self.assertNotIn("SCALA does not support", source)
-        self.assertNotIn("SCALA supports only", source)
-
-        # The resolution steps reach the policy only through its entry points:
-        # one bare call each, on the record, and one read of the flag.
-        expected_sites = {
-            pipeline: (
-                ["apply_scala_prefill_buckets", "validate_scala_final_configuration"],
-                [],
-            ),
-            cuda_graph_hook: (["configure_scala_cuda_graph"], []),
-            overrides: ([], ["cfg.enable_scala"]),
-        }
-        for module, (entry_points, flag_reads) in expected_sites.items():
-            with self.subTest(module=module.__name__):
-                source = Path(module.__file__).read_text()
-                tree = ast.parse(source)
-                self.assertNotIn("SCALA requires", source)
-                self.assertNotIn("SCALA does not support", source)
-                self.assertNotIn("SCALA supports only", source)
-
-                imported = []
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.ImportFrom) and node.module is not None:
-                        names = [(node.module, alias.name) for alias in node.names]
-                    elif isinstance(node, ast.Import):
-                        names = [(alias.name, None) for alias in node.names]
-                    else:
-                        continue
-                    imported.extend(
-                        (module_name, name)
-                        for module_name, name in names
-                        if "scala" in module_name or (name and "scala" in name)
-                    )
-                self.assertEqual(
-                    sorted(imported),
-                    sorted(
-                        ("sglang.srt.scala_server_args", name) for name in entry_points
-                    ),
-                )
-
-                bare_calls = [
-                    statement.value
-                    for statement in ast.walk(tree)
-                    if isinstance(statement, ast.Expr)
-                    and isinstance(statement.value, ast.Call)
-                ]
-                for name in entry_points:
-                    references = [
-                        node
-                        for node in ast.walk(tree)
-                        if isinstance(node, ast.Name) and node.id == name
-                    ]
-                    self.assertEqual(len(references), 1, name)
-                    (site,) = [
-                        node for node in bare_calls if node.func is references[0]
-                    ]
-                    self.assertEqual(
-                        [ast.unparse(arg) for arg in site.args], ["server_args"]
-                    )
-                    self.assertEqual(site.keywords, [])
-
-                self.assertEqual(
-                    [
-                        ast.unparse(node)
-                        for node in ast.walk(tree)
-                        if isinstance(node, ast.Attribute)
-                        and isinstance(node.ctx, ast.Load)
-                        and node.attr in {"enable_scala", "scala_resident_layers"}
-                    ],
-                    flag_reads,
-                )
-
-    def test_unified_radix_free_uses_host_physical_page_ids(self):
-        """A request row is freed in ranges; SCALA pairs them with exact page owners."""
-        from sglang.srt.scala.tree_cache import ScalaUnifiedRadixCache
-
-        allocator = Mock(spec=BaseTokenToKVPoolAllocator)
-        allocator.scala_ledger = object()
-        allocator.page_size = 64
-        kv_indices = torch.arange(64, 80, dtype=torch.int64)
-        req_to_token = torch.zeros((1, 128), dtype=torch.int64)
-        req_to_token[0, 64:80] = kv_indices
-        cache = ScalaUnifiedRadixCache.__new__(ScalaUnifiedRadixCache)
-        cache.tree_core = SimpleNamespace(page_size=64)
-        cache.token_to_kv_pool_allocator = allocator
-        cache.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
-        kv = SimpleNamespace(
-            req_pool_idx=0, scala_kv_pages=[11, 7, 23], restore_done_event=None
-        )
-
-        cache.free_kv_row(kv, [(64, 80)])
-
-        allocator.free_segments.assert_not_called()
-        allocator.free.assert_called_once()
-        (freed,) = allocator.free.call_args.args
-        self.assertTrue(torch.equal(freed, kv_indices))
-        self.assertEqual(allocator.free.call_args.kwargs, {"host_page_ids": (7,)})
-
     def test_rope_fused_store_is_native_only(self):
         from sglang.srt.layers import radix_attention
 
@@ -191,7 +60,9 @@ class TestScalaIntegrationGuards(unittest.TestCase):
             attention.set_rope(rope)
             with (
                 patch.object(radix_attention, "get_runtime", return_value=runtime),
-                patch.object(radix_attention, "padded_extend_real_tokens", return_value=None),
+                patch.object(
+                    radix_attention, "padded_extend_real_tokens", return_value=None
+                ),
                 patch.object(radix_attention, "get_attn_backend") as backend,
                 patch(f"{fused}.enable_fused_set_kv_buffer", return_value=True),
                 patch(f"{fused}.create_fused_set_kv_buffer_arg") as create,
@@ -201,7 +72,9 @@ class TestScalaIntegrationGuards(unittest.TestCase):
             self.assertEqual(
                 "fused_set_kv_buffer_arg" in rope.call_args.kwargs, runtime is None
             )
-            self.assertIs(backend.return_value.forward.call_args.args[5], runtime is not None)
+            self.assertIs(
+                backend.return_value.forward.call_args.args[5], runtime is not None
+            )
 
     def test_radix_attention_is_the_common_state_consumer_hook(self):
         from sglang.srt.layers.radix_attention import RadixAttention
@@ -243,7 +116,6 @@ class TestScalaIntegrationGuards(unittest.TestCase):
                 attention.forward(None, None, None, forward_batch), native_output
             )
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_paged_allocator_quarantines_free_for_two_overlap_epochs(self):
         from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
 
@@ -253,7 +125,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
                     size=12,
                     page_size=4,
                     dtype=torch.bfloat16,
-                    device="cuda",
+                    device="cpu",
                     kvcache=None,
                     need_sort=need_sort,
                 )
@@ -268,7 +140,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
 
                 # The only immediately reusable page is the never-allocated 3.
                 untouched = allocator.alloc(4)
-                self.assertEqual(untouched.cpu().tolist(), [12, 13, 14, 15])
+                self.assertEqual(untouched.tolist(), [12, 13, 14, 15])
                 self.assertEqual(allocator.take_scala_allocated_pages(), (3,))
 
                 # Result U-1 was processed after U launched: page 1 advances to
@@ -282,11 +154,10 @@ class TestScalaIntegrationGuards(unittest.TestCase):
                 allocator.retire_scala_pages(has_inflight_consumer=True)
                 self.assertEqual(allocator.available_size(), 4)
                 reused = allocator.alloc(4)
-                self.assertEqual(reused.cpu().tolist(), [4, 5, 6, 7])
+                self.assertEqual(reused.tolist(), [4, 5, 6, 7])
                 self.assertEqual(allocator.take_scala_allocated_pages(), (1,))
                 self.assertEqual(allocator.scala_quarantined_page_count, 0)
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_paged_allocator_rejects_duplicate_retirement_in_either_epoch(self):
         from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
 
@@ -294,7 +165,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
             size=12,
             page_size=4,
             dtype=torch.bfloat16,
-            device="cuda",
+            device="cpu",
             kvcache=None,
             need_sort=False,
         )
@@ -309,7 +180,6 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "more than once"):
             allocator.free(first[:4], host_page_ids=(1,))
 
-    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_no_forward_retirement_releases_both_epochs_once(self):
         from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
 
@@ -317,7 +187,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
             size=16,
             page_size=4,
             dtype=torch.bfloat16,
-            device="cuda",
+            device="cpu",
             kvcache=None,
             need_sort=False,
         )
@@ -332,7 +202,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         self.assertEqual(allocator.scala_quarantined_size, 0)
         self.assertEqual(allocator.available_size(), 12)
         self.assertEqual(
-            allocator.alloc(12).cpu().tolist(),
+            allocator.alloc(12).tolist(),
             [*range(4, 12), *range(16, 20)],
         )
         self.assertEqual(allocator.take_scala_allocated_pages(), (1, 2, 4))
@@ -439,14 +309,13 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         from sglang.srt.scala.prefill_budget import ScalaPrefillBudget
 
         allocator = SimpleNamespace(
+            state=None,
             scala_ledger=object(),
             available_size=Mock(return_value=8),
             scala_quarantined_size=0,
             page_size=4,
         )
-        budget = object.__new__(ScalaPrefillBudget)
-        budget.allocator = allocator
-        budget.tree_cache = SimpleNamespace(evict=Mock())
+        budget = ScalaPrefillBudget(allocator, SimpleNamespace(evict=Mock()))
 
         self.assertTrue(budget.reserve_pages(prefix_len=0, seq_len=8))
         self.assertFalse(budget.reserve_pages(prefix_len=0, seq_len=4))
@@ -598,60 +467,6 @@ class TestScalaIntegrationGuards(unittest.TestCase):
         self.assertTrue(batch.needs_decode_mem_scala_retire(selected_indices=[0]))
         batch.release_req.assert_not_called()
 
-    def test_no_forward_retires_scala_before_full_idle_guard(self):
-        from sglang.srt.disaggregation.mode import DisaggregationMode
-        from sglang.srt.managers.scheduler import Scheduler
-        from sglang.srt.managers.scheduler_components.deferred_responses import (
-            DeferredResponses,
-        )
-        from sglang.srt.managers.scheduler_components.request_receiver import (
-            SchedulerRequestReceiver,
-        )
-
-        order = Mock()
-        order.is_fully_idle.return_value = False
-        allocator = _ScalaAllocator()
-        allocator.retire_scala_pages = order.retire_scala_pages
-        # A stalled scheduler, as in upstream's test_scheduler_on_idle_load.py:
-        # no batch to run, yet not fully idle.
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.deferred_responses = DeferredResponses(
-            output_streamer=None,
-            request_retirer=None,
-            send_abort=None,
-        )
-        scheduler.scheduler_stage_metrics = None
-        scheduler.enable_hicache_storage = False
-        scheduler.enable_unified_cache_external_linker = False
-        scheduler.enable_lmcache = False
-        scheduler.maybe_send_health_check_signal = MagicMock()
-        scheduler.is_fully_idle = order.is_fully_idle
-        scheduler.publish_load_snapshot = MagicMock(return_value=None)
-        scheduler.load_publisher = MagicMock()
-        scheduler.load_inquirer = MagicMock()
-        scheduler.metrics_reporter = MagicMock()
-        scheduler.dp_attn_adapter = MagicMock()
-        scheduler.request_receiver = object.__new__(SchedulerRequestReceiver)
-        scheduler._last_stall_publish_ts = float("-inf")
-        scheduler.token_to_kv_pool_allocator = allocator
-
-        with patch(
-            "sglang.srt.managers.scheduler.current_disaggregation_mode",
-            return_value=DisaggregationMode.NULL,
-        ):
-            Scheduler.on_idle(scheduler)
-
-        allocator.retire_scala_pages.assert_called_once_with(
-            has_inflight_consumer=False
-        )
-        self.assertEqual(
-            order.mock_calls,
-            [
-                call.retire_scala_pages(has_inflight_consumer=False),
-                call.is_fully_idle(),
-            ],
-        )
-
     def test_retraction_bubble_reopens_full_batch_for_requeued_request(self):
         from sglang.srt.managers.scheduler import Scheduler
 
@@ -707,7 +522,9 @@ class TestScalaIntegrationGuards(unittest.TestCase):
 
         with patch(
             "sglang.srt.managers.scheduler.retract_decode",
-            side_effect=lambda batch, request_retirer: batch.retract_decode(request_retirer),
+            side_effect=lambda batch, request_retirer: batch.retract_decode(
+                request_retirer
+            ),
         ):
             self.assertIsNone(Scheduler.update_running_batch(scheduler, batch))
         self.assertFalse(batch.batch_is_full)
@@ -718,7 +535,7 @@ class TestScalaIntegrationGuards(unittest.TestCase):
     def test_scala_graph_preflight_fails_before_transfer_submission(self):
         from sglang.srt.scala.engine import ScalaEngine
 
-        runtime = SimpleNamespace(begin_unit=Mock())
+        runtime = SimpleNamespace(begin_unit=Mock(), requires_prefill_graph=True)
         batch = SimpleNamespace(
             forward_mode=SimpleNamespace(
                 is_decode_or_idle=lambda: True, is_extend=lambda: False

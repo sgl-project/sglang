@@ -4,7 +4,7 @@
 import unittest
 from math import prod
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -136,7 +136,7 @@ class TestKimiPoolBinding(unittest.TestCase):
             page_size=128,
             dtype=torch.bfloat16,
             device="cpu",
-            kvcache=SimpleNamespace(full_kv_pool=local_pool),
+            kvcache=Mock(spec=HybridLinearKVPool, full_kv_pool=local_pool),
             need_sort=False,
         )
         req_pool = FakeHybridReqPool()
@@ -728,38 +728,30 @@ class TestKimiPoolBinding(unittest.TestCase):
             ScalaKVCacheConfigurator.get_hybrid_req_pool_class(fake)
 
     def test_configurator_injects_mla_pool_only_when_scala_is_enabled(self):
+        from test_scala_configurator import make_configurator
+
         from sglang.srt.scala.kv_cache_configurator import ScalaKVCacheConfigurator
 
-        fake = SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=object()),
-            mambaish_config=SimpleNamespace(
-                full_attention_layer_ids=list(KIMI_LINEAR_48B_MLA_LAYER_IDS)
-            ),
-            use_mla_backend=True,
-            kv_cache_dtype_str="auto",
-        )
-        self.assertIs(
-            KVCacheConfigurator._resolve_kv_pool_class(
-                fake, kind="mla", default=MLATokenToKVPool
-            ),
-            MLATokenToKVPool,
-        )
-        self.assertIs(
-            KVCacheConfigurator.get_hybrid_linear_kv_pool_class(fake),
-            HybridLinearKVPool,
-        )
-
-        fake.model_config.hf_config = kimi_hf_config()
-        self.assertIs(
-            ScalaKVCacheConfigurator._resolve_kv_pool_class(
-                fake, kind="mla", default=MLATokenToKVPool
-            ),
-            ScalaKimiMLATokenToKVPool,
-        )
-        self.assertIs(
-            ScalaKVCacheConfigurator.get_hybrid_linear_kv_pool_class(fake),
-            ScalaHybridLinearKVPool,
-        )
+        with get_context().override_server_args(page_size=64):
+            for cls, mla_pool, hybrid_pool in (
+                (KVCacheConfigurator, MLATokenToKVPool, HybridLinearKVPool),
+                (
+                    ScalaKVCacheConfigurator,
+                    ScalaKimiMLATokenToKVPool,
+                    ScalaHybridLinearKVPool,
+                ),
+            ):
+                with self.subTest(configurator=cls):
+                    configurator = make_configurator(cls)
+                    self.assertIs(
+                        configurator._resolve_kv_pool_class(
+                            kind="mla", default=MLATokenToKVPool
+                        ),
+                        mla_pool,
+                    )
+                    self.assertIs(
+                        configurator.get_hybrid_linear_kv_pool_class(), hybrid_pool
+                    )
 
 
 if __name__ == "__main__":

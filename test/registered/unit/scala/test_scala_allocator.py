@@ -450,7 +450,7 @@ class TestSharedCodeGate(unittest.TestCase):
         """Upstream tests pass these to hooked code; each must stay a no-op."""
         req = object()
         magic = MagicMock()
-        specced = Mock(spec=PagedTokenToKVPoolAllocator)
+        specced = Mock(spec=PagedTokenToKVPoolAllocator, scala_ledger=None)
         unattached = _allocator()
         unattached.alloc(PAGE)
         unattached.free(_rows([1]), host_page_ids=(1,))
@@ -468,8 +468,7 @@ class TestSharedCodeGate(unittest.TestCase):
                 self.assertIsNone(scala_ledger_of(allocator))
                 note_decode_preallocation(allocator, req, fill_len=8)
                 retire_scala_pages(allocator, has_inflight_consumer=False)
-        for mock in (magic, specced):
-            mock.scala_ledger.import_pd_decode_preallocation.assert_not_called()
+        magic.scala_ledger.import_pd_decode_preallocation.assert_not_called()
         magic.retire_scala_pages.assert_not_called()
         self.assertEqual(unattached.scala_quarantined_page_count, 1)
 
@@ -536,15 +535,15 @@ class TestScalaPrefillGateUsesAllocatorPage(unittest.TestCase):
     """
 
     def make_budget(self, available_size, allocator_page):
-        allocator = MagicMock()
-        allocator.available_size.return_value = available_size
-        allocator.scala_quarantined_size = 0
-        allocator.page_size = allocator_page
-        budget = object.__new__(ScalaPrefillBudget)
-        budget.allocator = allocator
-        budget.tree_cache = MagicMock()
-        budget.page_size = 64
-        return budget
+        allocator = ScalaPagedTokenToKVPoolAllocator(
+            size=available_size,
+            page_size=allocator_page,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        return ScalaPrefillBudget(allocator, SimpleNamespace(page_size=64))
 
     def test_dcp_page_rounding_stops_third_candidate(self):
         """Regression: a 16-rank DCP server died with "Prefill out of memory"

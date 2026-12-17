@@ -17,7 +17,7 @@ register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from sglang.srt.arg_groups.cuda_graph_hook import handle_cuda_graph_config
 from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
@@ -258,6 +258,9 @@ class TestScalaServerArgsSelection(unittest.TestCase):
                 **overrides,
             )
             args._model_config.attention_arch = AttentionArch.MLA
+            # The dummy-model pipeline resolves the default input cap before
+            # returning, just as it does before graph selection at startup.
+            args.resolve_once()
             self._handle(args)
             # The step that fills an unset prefill capture range from the chunk.
             with patch(
@@ -737,28 +740,39 @@ class TestStateConsumerHooks(unittest.TestCase):
     def test_radix_linear_attention_brackets_its_eager_break_with_engine_hooks(self):
         """KDA layers: the hooks must sit outside the eager linear-attention
         break (so they become graph nodes), before and after the state write."""
-        layer = RadixLinearAttention.__new__(RadixLinearAttention)
-        layer.layer_id = 5
-        output = object()
-        runtime = SimpleNamespace(
-            begin_state_consumer=Mock(), end_state_consumer=Mock()
+        layer = RadixLinearAttention(
+            layer_id=5,
+            num_q_heads=1,
+            num_k_heads=1,
+            num_v_heads=1,
+            head_q_dim=4,
+            head_k_dim=4,
+            head_v_dim=4,
         )
+        output = object()
         for mode, decode in ((ForwardMode.EXTEND, False), (ForwardMode.DECODE, True)):
-            runtime.begin_state_consumer.reset_mock()
-            runtime.end_state_consumer.reset_mock()
+            events = Mock()
+            runtime = SimpleNamespace(
+                begin_state_consumer=events.begin, end_state_consumer=events.end
+            )
             batch = SimpleNamespace(forward_mode=mode)
             with (
                 patch(
                     "sglang.srt.layers.radix_linear_attention.get_runtime",
                     return_value=runtime,
                 ),
-                patch.object(
-                    RadixLinearAttention, "_forward_impl", return_value=output
-                ),
+                patch.object(layer, "_forward_impl", events.forward),
             ):
+                events.forward.return_value = output
                 self.assertIs(layer.forward(batch, None, None, None), output)
-            runtime.begin_state_consumer.assert_called_once_with(5, decode=decode)
-            runtime.end_state_consumer.assert_called_once_with(5, decode=decode)
+            self.assertEqual(
+                events.mock_calls,
+                [
+                    call.begin(5, decode=decode),
+                    call.forward(batch, None, None, None),
+                    call.end(5, decode=decode),
+                ],
+            )
         with (
             patch(
                 "sglang.srt.layers.radix_linear_attention.get_runtime",

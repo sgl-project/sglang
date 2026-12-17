@@ -11,7 +11,8 @@ import pytest
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -27,6 +28,7 @@ from sglang.srt.mem_cache.unified_cache.components import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.scala.allocator import ScalaPagedTokenToKVPoolAllocator
 from sglang.srt.scala.membership import MembershipLedger
 from sglang.srt.scala.tree_cache import (
@@ -113,32 +115,25 @@ def _request_table(rows):
 
 
 def _finished_req(cache, rid, tokens, *, req_pool_idx, pages):
-    # The fields a checkpoint of a finished request reads.
-    return SimpleNamespace(
+    req = Req(
         rid=rid,
+        origin_input_text="",
         origin_input_ids=array("q", tokens),
-        output_ids=array("q"),
-        full_untruncated_fill_ids=array("q", tokens),
-        finished=lambda: True,
-        finished_reason=None,
-        kv=ReqKvInfo(
-            req_pool_idx=req_pool_idx,
-            kv_committed_len=len(tokens),
-            kv_allocated_len=len(tokens),
-            scala_kv_pages=list(pages),
-            scala_last_kv_slot=pages[-1] * PAGE_SIZE + (len(tokens) - 1) % PAGE_SIZE,
-            scala_membership_registered=True,
-        ),
-        priority=0,
-        extra_key=None,
-        cache_salt=None,
-        _user_cache_salt=None,
-        session=None,
-        session_id=None,
-        kv_rotation_base=None,
-        last_node=cache.root_node_handle(),
-        lock=None,
+        sampling_params=SamplingParams(max_new_tokens=1),
     )
+    req.refresh_fill_ids()
+    req.output_ids.append(42)
+    req.finished_reason = FINISH_LENGTH(length=1)
+    req.last_node = cache.root_node_handle()
+    req.kv = ReqKvInfo(
+        req_pool_idx=req_pool_idx,
+        kv_committed_len=len(tokens),
+        kv_allocated_len=len(tokens),
+        scala_kv_pages=list(pages),
+        scala_last_kv_slot=pages[-1] * PAGE_SIZE + (len(tokens) - 1) % PAGE_SIZE,
+        scala_membership_registered=True,
+    )
+    return req
 
 
 def _cache_finished_req(cache, req, *, up_to):

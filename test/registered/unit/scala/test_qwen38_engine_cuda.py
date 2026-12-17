@@ -4,18 +4,13 @@
 """CUDA liveness and writeback gate for the Qwen3.8 hybrid topology."""
 
 import os
+import subprocess
+import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 import torch
-
-# Match the launcher's pre-CUDA setup. Later imports may initialize CUDA;
-# changing this setting inside the test is too late for an existing context.
-with patch.dict(os.environ, CUDA_DEVICE_MAX_CONNECTIONS="32"):
-    if torch.cuda.is_available():
-        torch.cuda.init()
 
 from sglang.srt.scala.build import _machine
 from sglang.srt.scala.canonical import CanonicalHostStorage
@@ -34,7 +29,7 @@ from sglang.srt.scala.qwen38 import (
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=20, stage="base-b", runner_config="1-gpu-small")
+register_cuda_ci(est_time=40, stage="base-b", runner_config="1-gpu-small")
 
 ROWS = 8
 PAGE = 2
@@ -55,6 +50,20 @@ class TestQwen38EngineCUDA(CustomTestCase):
         self._check_queued_replays(2)
 
     def test_six_recurrent_arenas_survive_128_queued_replays(self):
+        # Other tests may already have initialized CUDA with eight queues.
+        # Match the server's 32-queue setup before creating the CUDA context.
+        if os.environ.get("CUDA_DEVICE_MAX_CONNECTIONS") != "32":
+            subprocess.run(
+                [
+                    sys.executable,
+                    __file__,
+                    f"{type(self).__name__}.{self._testMethodName}",
+                ],
+                env=dict(os.environ, CUDA_DEVICE_MAX_CONNECTIONS="32"),
+                check=True,
+                timeout=120,
+            )
+            return
         self._check_queued_replays(6)
 
     def _check_queued_replays(self, gdn_count):
