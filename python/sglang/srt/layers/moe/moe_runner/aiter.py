@@ -250,6 +250,7 @@ def _use_aiter_deterministic_moe(
     gate_mode: Optional[str],
     a1_scale: Optional[torch.Tensor],
     output_dtype: torch.dtype,
+    stage2_scatter: Optional[torch.Tensor],
 ) -> bool:
     """Whether to run these experts with AITER's fused_moe(deterministic=True).
 
@@ -263,6 +264,8 @@ def _use_aiter_deterministic_moe(
         quant_info.quant_type == AiterQuantType.PER_1X32
         and gate_mode is not None
         and a1_scale is None
+        and quant_info.a2_scale is None
+        and stage2_scatter is None
         and quant_info.expert_mask is None
         and not quant_info.doweight_stage1
         and output_dtype == torch.bfloat16
@@ -375,6 +378,7 @@ class AiterRunnerCore(MoeRunnerCore):
             gate_mode=extra.get("gate_mode"),
             a1_scale=a1_scale,
             output_dtype=extra.get("dtype", runner_input.hidden_states.dtype),
+            stage2_scatter=extra.get("stage2_scatter"),
         ):
             from aiter import dtypes
 

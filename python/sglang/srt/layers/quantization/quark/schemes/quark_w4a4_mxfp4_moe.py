@@ -223,6 +223,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
+        # Set by process_weights_after_loading when it preshuffles w13 gate/up-interleaved.
+        layer.w13_gu_interleaved = False
         original_weight_loader = extra_weight_attrs.get("weight_loader")
 
         # Handle source-checkpoint -> MXFP4 requantization at load time. The
@@ -1245,7 +1247,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             _fused_moe_kwargs = {
                 "gate_mode": (
                     GateMode.INTERLEAVE.value
-                    if getattr(layer, "w13_gu_interleaved", False)
+                    if layer.w13_gu_interleaved
                     else GateMode.SEPARATED.value
                 )
             }

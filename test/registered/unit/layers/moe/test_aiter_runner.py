@@ -320,6 +320,8 @@ _DET_BASE = dict(
     gate_mode="INTERLEAVE",
     hidden=512,
     a13_scale=None,
+    a2_scale=None,
+    stage2_scatter=None,
     expert_mask=None,
     out_dtype=torch.bfloat16,
     supports_option=True,
@@ -339,6 +341,8 @@ _DET_BASE = dict(
         ({"gate_mode": "SEPARATED"}, False),  # separated gate/up layout
         ({"gate_mode": None}, False),
         ({"a13_scale": torch.ones(1)}, False),  # prequantized activations (W4A8)
+        ({"a2_scale": torch.ones(1)}, False),  # a static second-stage scale
+        ({"stage2_scatter": torch.zeros(1)}, False),  # a scattered second stage
         ({"out_dtype": torch.float16}, False),
         ({"hidden": 2880}, False),  # not a multiple of 512
         ({"hidden": 16384}, False),  # wider than the fused quantize-and-sort
@@ -386,10 +390,21 @@ def test_aiter_runner_requests_deterministic_mxfp4_moe(monkeypatch, change, expe
             w2_weight=torch.empty((2, hidden, inter // 2), dtype=dtype),
             quant_type=case["quant_type"],
             a13_scale=case["a13_scale"],
+            a2_scale=case["a2_scale"],
             expert_mask=case["expert_mask"],
-            fused_moe_kwargs=(
-                None if case["gate_mode"] is None else {"gate_mode": case["gate_mode"]}
-            ),
+            fused_moe_kwargs={
+                **(
+                    {}
+                    if case["gate_mode"] is None
+                    else {"gate_mode": case["gate_mode"]}
+                ),
+                **(
+                    {}
+                    if case["stage2_scatter"] is None
+                    else {"stage2_scatter": case["stage2_scatter"]}
+                ),
+            }
+            or None,
         ),
         running_state={},
     )
