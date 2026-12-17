@@ -493,7 +493,7 @@ def fused_kv_write_buffers(backend, layer, forward_batch):
     )
     if locations is None:
         return None
-    buffers = backend.kv_layers.read(layer.layer_id).kv()
+    buffers = backend.kv_layers.read(layer.layer_id).kv_rows()
     shapes = (
         (layer.tp_k_head_num, layer.qk_head_dim),
         (layer.tp_v_head_num, layer.v_head_dim),
@@ -603,8 +603,7 @@ def forward_decode_unified(
     backend.extend_attention_fwd_unified(
         q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
         o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-        kv.key(),
-        kv.value(),
+        *kv.kv_rows(),
         k_descale,
         v_descale,
         torch.arange(bs + 1, dtype=torch.int32, device=q.device),

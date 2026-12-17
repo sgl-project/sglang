@@ -37,7 +37,7 @@ def test_fused_kv_write_declines_translated_locs(monkeypatch):
     k_buffer = torch.zeros(4, 1, 8, dtype=torch.bfloat16)
     v_buffer = torch.zeros(4, 1, 8, dtype=torch.bfloat16)
     kv_layers = SimpleNamespace(
-        read=lambda layer_id: SimpleNamespace(kv=lambda: (k_buffer, v_buffer)),
+        read=lambda layer_id: SimpleNamespace(kv_rows=lambda: (k_buffer, v_buffer)),
         route=lambda layer_id: SimpleNamespace(sub_pool="full"),
     )
     layer = SimpleNamespace(

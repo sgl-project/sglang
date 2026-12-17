@@ -4,7 +4,16 @@ import pytest
 import torch
 
 from sglang.kernels.ops.attention import dflash_draft_swa_verify
+from sglang.kernels.ops.attention import extend_attention as extend_module
+from sglang.kernels.ops.attention.decode_attention import (
+    _kv_page_size,
+    decode_attention_fwd,
+)
 from sglang.kernels.ops.attention.dllm_kv_pack import pack_prefix_current
+from sglang.kernels.ops.attention.extend_attention import (
+    extend_attention_fwd,
+    extend_attention_fwd_unified,
+)
 from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
 from sglang.kernels.ops.attention.verify_mla_draft import verify_mla_draft_fwd
 from sglang.kernels.ops.attention.verify_splitkv import verify_splitkv_fwd
@@ -83,6 +92,122 @@ def _run_each_placement(k_rows, v_rows, run) -> dict:
 def _assert_all_equal(outputs: dict) -> None:
     for name, out in outputs.items():
         assert torch.equal(out, outputs["flat"]), f"{name} differs from flat"
+
+
+def test_decode_and_extend_keep_the_backend_page_size():
+    # Both launch choices address packed rows correctly, but flattening them
+    # changes the compiled decode path for large batches.
+    k, v, _ = _kv_rows(seed=43)
+    for key, value in _placements(k, v).values():
+        assert _kv_page_size(key, value, _PAGE) == _PAGE
+    assert _kv_page_size(k, v, 1) == 1
+    assert _kv_page_size(k, v.view(_PAGES, _PAGE, _H_KV, _D), _PAGE) == _PAGE
+    paged = _placements(k, v)["layer_major"][0]
+    assert _kv_page_size(paged, v, _PAGE) == _PAGE
+    with pytest.raises(AssertionError, match="page size"):
+        _kv_page_size(paged, v, _PAGE // 2)
+
+
+@pytest.mark.parametrize("h_q", [_H_KV, 4 * _H_KV])
+def test_decode_reads_every_placement_bit_identically(h_q: int):
+    k_rows, v_rows, gen = _kv_rows(seed=h_q)
+    seq_lens = [37, 5, 70]
+    batch, max_kv_splits = len(seq_lens), 8
+    kv_indptr, kv_indices = _indices(seq_lens, gen)
+    q = torch.randn(batch, h_q, _D, generator=gen, device=_DEVICE).to(_DTYPE)
+
+    def run(k, v):
+        o = torch.zeros(batch, h_q, _D, dtype=_DTYPE, device=_DEVICE)
+        decode_attention_fwd(
+            q,
+            k,
+            v,
+            o,
+            kv_indptr,
+            kv_indices,
+            torch.empty(batch, h_q, max_kv_splits, _D, device=_DEVICE),
+            torch.empty(batch, h_q, max_kv_splits, device=_DEVICE),
+            torch.full((batch,), 4, dtype=torch.int32, device=_DEVICE),
+            max_kv_splits,
+            _D**-0.5,
+            1.0,
+            1.0,
+            page_size=_PAGE,
+        )
+        return o
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
+
+
+def test_extend_reads_every_placement_bit_identically():
+    k_rows, v_rows, gen = _kv_rows(seed=7)
+    prefix_lens, extend_lens = [20, 0, 33], [9, 14, 1]
+    h_q = 4 * _H_KV
+    kv_indptr, kv_indices = _indices(prefix_lens, gen)
+    qo_indptr = torch.zeros(len(extend_lens) + 1, dtype=torch.int32, device=_DEVICE)
+    qo_indptr[1:] = torch.cumsum(torch.tensor(extend_lens, device=_DEVICE), 0)
+    num_extend = sum(extend_lens)
+    q = torch.randn(num_extend, h_q, _D, generator=gen, device=_DEVICE).to(_DTYPE)
+    k_extend = torch.randn(num_extend, _H_KV, _D, generator=gen, device=_DEVICE)
+    v_extend = torch.randn(num_extend, _H_KV, _D, generator=gen, device=_DEVICE)
+
+    def run(k, v):
+        o = torch.zeros(num_extend, h_q, _D, dtype=_DTYPE, device=_DEVICE)
+        extend_attention_fwd(
+            q,
+            k_extend.to(_DTYPE),
+            v_extend.to(_DTYPE),
+            o,
+            k,
+            v,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            None,
+            True,
+            None,
+            max(extend_lens),
+            1.0,
+            1.0,
+            page_size=_PAGE,
+        )
+        return o
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
+
+
+def test_unified_extend_reads_every_placement_bit_identically():
+    k_rows, v_rows, gen = _kv_rows(seed=11)
+    prefix_lens, extend_lens = [20, 0, 33], [9, 14, 1]
+    h_q = 4 * _H_KV
+    kv_indptr, kv_indices = _indices(
+        [p + e for p, e in zip(prefix_lens, extend_lens)], gen
+    )
+    qo_indptr = torch.zeros(len(extend_lens) + 1, dtype=torch.int32, device=_DEVICE)
+    qo_indptr[1:] = torch.cumsum(torch.tensor(extend_lens, device=_DEVICE), 0)
+    num_extend = sum(extend_lens)
+    q = torch.randn(num_extend, h_q, _D, generator=gen, device=_DEVICE).to(_DTYPE)
+    prefix = torch.tensor(prefix_lens, dtype=torch.int32, device=_DEVICE)
+
+    def run(k, v):
+        o = torch.zeros(num_extend, h_q, _D, dtype=_DTYPE, device=_DEVICE)
+        extend_attention_fwd_unified(
+            q,
+            o,
+            k,
+            v,
+            1.0,
+            1.0,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            prefix,
+            max(extend_lens),
+            page_size=_PAGE,
+        )
+        return o
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
 
 
 # Each verify entry point with (query heads, KV heads, head dim, V head dim) it serves:
@@ -185,6 +310,61 @@ def test_dflash_draft_window_verify_reads_every_placement_bit_identically():
             _D**-0.5,
             window,
         )
+        return o
+
+    _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
+
+
+@pytest.mark.skipif(not _IS_HIP, reason="the kernel launches with AMD-only options")
+def test_dflash_block_splitkv_reads_every_placement_bit_identically(monkeypatch):
+    # The DFlash draft block shape: 8 query rows x 8 heads per KV head, head dim
+    # 128, non-causal, over an FP8 prefix.
+    gen = torch.Generator(device=_DEVICE).manual_seed(17)
+
+    def randn(*shape, dtype=_DTYPE):
+        return torch.randn(*shape, generator=gen, device=_DEVICE).to(dtype)
+
+    h_kv, d, rows = _H_KV, 128, 8
+    k_rows = randn(_TOKENS, h_kv, d, dtype=torch.float8_e4m3fn)
+    v_rows = randn(_TOKENS, h_kv, d, dtype=torch.float8_e4m3fn)
+    prefix_lens = [37, 70, 5]
+    kv_indptr, kv_indices = _indices(prefix_lens, gen)
+    num_q = len(prefix_lens) * rows
+    qo_indptr = torch.arange(0, num_q + 1, rows, dtype=torch.int32, device=_DEVICE)
+    q = randn(num_q, 8 * h_kv, d)
+    k_block, v_block = randn(num_q, h_kv, d), randn(num_q, h_kv, d)
+
+    splitkv, launches = extend_module.dflash_block_splitkv, []
+
+    def recording_splitkv(*args, **kwargs):
+        launches.append(args)
+        return splitkv(*args, **kwargs)
+
+    monkeypatch.setattr(extend_module, "_use_dflash_block_splitkv", True)
+    monkeypatch.setattr(extend_module, "dflash_block_splitkv", recording_splitkv)
+
+    def run(k, v):
+        o = torch.zeros(num_q, 8 * h_kv, d, dtype=_DTYPE, device=_DEVICE)
+        before = len(launches)
+        extend_attention_fwd(
+            q,
+            k_block,
+            v_block,
+            o,
+            k,
+            v,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            None,
+            False,
+            None,
+            rows,
+            1.0,
+            1.0,
+            page_size=_PAGE,
+        )
+        assert len(launches) == before + 1, "extend left the DFlash split-KV path"
         return o
 
     _assert_all_equal(_run_each_placement(k_rows, v_rows, run))
