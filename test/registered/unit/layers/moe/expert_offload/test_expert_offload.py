@@ -91,8 +91,9 @@ class _FakeStreamApi:
         finally:
             self.scope_stream = previous
 
-    def copy_(self, dst, src):
-        self.copies.append((self.scope_stream.name, dst))
+    def copy_many(self, pairs):
+        for dst, src in pairs:
+            self.copies.append((self.scope_stream.name, dst))
 
 
 def _tables(num_slots: int, num_experts: int = 8):
