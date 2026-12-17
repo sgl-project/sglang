@@ -636,7 +636,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
         from sglang.srt.hardware_backend.npu.eplb import runtime
 
         plan, migration, tp = object(), object(), object()
-        send = torch.empty(64, dtype=torch.uint8)
+        send = torch.arange(64, dtype=torch.uint8)
         for probe in (None, torch.zeros(1, dtype=torch.int32)):
             worker = object.__new__(runtime.NpuEplbRuntime)
             worker.use_all_to_all = probe is not None
@@ -664,6 +664,7 @@ class TestAsyncEplbTransport(unittest.TestCase):
                     self.assertEqual(rx, [8] * 8)
                     self.assertEqual(rx, tx)
                     self.assertIs(exchange.call_args.kwargs["group"], migration)
+                    self.assertTrue(torch.equal(recv[0], send.roll(32)))
                 else:
                     exchange.assert_not_called()
                 to_root.assert_called_once()

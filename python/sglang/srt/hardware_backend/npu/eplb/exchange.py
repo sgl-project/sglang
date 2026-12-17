@@ -82,6 +82,24 @@ def _plan_exchange(old, new, comm_ranks, rank, world_size, capacity):
     return rounds, indices, local_start, sorted(rows)
 
 
+def warm_up_all_to_all(send, recv, world_size, group):
+    """Warm the collective and both byte-row kernels before serving requests."""
+    splits = [send.numel() // world_size] * world_size
+    dist.all_to_all_single(recv[0], send, splits, splits, group=group)
+
+    # Reuse disjoint warmup storage. The first gather and scatter otherwise
+    # initialize on the migration worker and forward thread during decode.
+    source = send.view(2, -1)
+    target = recv[0].view_as(source)
+    picks = torch.tensor([1, 0], dtype=torch.int32, device=send.device)
+    torch.index_select(source, 0, picks, out=target)
+    if send.device.type == "npu":
+        import torch_npu
+
+        if hasattr(torch_npu, "npu_scatter_nd_update_"):
+            torch_npu.npu_scatter_nd_update_(source, picks[:, None], target)
+
+
 def stage_all_to_all(weights, buffers, old, new, comm_ranks, rank, world_size, group):
     rounds, indices, local_start, rows = _plan_exchange(
         old, new, comm_ranks, rank, world_size, buffers[0].size(0)

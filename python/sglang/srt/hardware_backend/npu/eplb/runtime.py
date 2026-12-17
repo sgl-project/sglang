@@ -19,7 +19,10 @@ from sglang.srt.eplb.expert_location import (
 from sglang.srt.eplb.expert_location_updater import update_expert_weights_single_layer
 from sglang.srt.hardware_backend.npu.eplb.bounded import split_placement
 from sglang.srt.hardware_backend.npu.eplb.coordinator import WeightWriteback
-from sglang.srt.hardware_backend.npu.eplb.exchange import stage_all_to_all
+from sglang.srt.hardware_backend.npu.eplb.exchange import (
+    stage_all_to_all,
+    warm_up_all_to_all,
+)
 from sglang.srt.hardware_backend.npu.eplb.placement import (
     PlanningSpec,
     RecordedWindow,
@@ -538,11 +541,7 @@ class NpuEplbRuntime:
                     group=self.snapshot_group,
                 )
             if self.use_all_to_all:
-                send, recv = warmup_buffers
-                splits = [send.numel() // self.world_size] * self.world_size
-                dist.all_to_all_single(
-                    recv[0], send, splits, splits, group=self.p2p_group
-                )
+                warm_up_all_to_all(*warmup_buffers, self.world_size, self.p2p_group)
             _warm_migration_group(self.p2p_group, *warmup_buffers)
 
     def close(self) -> None:
