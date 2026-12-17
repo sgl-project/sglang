@@ -378,6 +378,11 @@ class Envs:
     # Bitwise-exact, shape-guarded Qwen4 PLE decode fusion. Unsupported inputs
     # and phases fall back to the original implementation.
     SGLANG_ENABLE_QWEN4_PLE_FUSION = EnvBool(True)
+    # Qwen4 on SM120: fold each gated hyper-connection combine into the next
+    # stage's mix for 1..16 rows (decode and speculative verify).
+    SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION = EnvBool(False)
+    # Qwen on SM120: the EAGLE/MTP draft reads a private NVFP4 copy of the lm_head.
+    SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4 = EnvBool(False)
     SGLANG_QSA_FP4_KV_NATIVE_DECODE = EnvBool(True)
     # QSA decode / target verify on HIP: split-K sparse attention that reads the
     # selected K/V in place from the pool, instead of packing every row's
@@ -431,7 +436,9 @@ class Envs:
     # surface (<prefix>-Prompt-Tokens, <prefix>-Cached-Tokens). Empty: not sent.
     SGLANG_USAGE_HEADER_PREFIX = EnvStr("")
     DISABLE_OPENAPI_DOC = EnvBool(False)
-    SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(5)
+    # Above the idle expiry of common client pools (httpx 5 s, aiohttp 15 s) and load balancers
+    # (AWS ALB 60 s), so the client closes an idle connection first; 75 s is nginx's default.
+    SGLANG_TIMEOUT_KEEP_ALIVE = EnvInt(75)
     # Uvicorn multiprocess supervisor pings each worker on this interval; default 5s is
     # too short when many workers cold-start and load tokenizers in parallel.
     SGLANG_UVICORN_WORKER_HEALTHCHECK_TIMEOUT = EnvInt(10)
@@ -480,8 +487,11 @@ class Envs:
     # CI and test execution
     # ===================================================================
     SGLANG_IS_IN_CI = EnvBool(False)
+    # Opt-in read-only Hub consumers must fail instead of repairing/downloading.
+    SGLANG_HF_CACHE_READ_ONLY = EnvBool(False)
     SGLANG_IS_IN_CI_AMD = EnvBool(False)
     SGLANG_TEST_MAX_RETRY = EnvInt(None)
+    SGLANG_TEST_OFFLINE_CACHED_MODELS = EnvBool(False)
     SGLANG_TEST_TI2I_INPUT_IMAGE = EnvStr(None)
     # Expand jit_kernel test grids to their full parameter ranges (nightly).
     SGLANG_JIT_KERNEL_RUN_FULL_TESTS = EnvBool(False)
@@ -519,6 +529,8 @@ class Envs:
     SGLANG_TEST_RETRACT = EnvBool(False)
     SGLANG_TEST_RETRACT_INTERVAL = EnvInt(3)
     SGLANG_TEST_RETRACT_NO_PREFILL_BS = EnvInt(2**31)
+    # Probability that the unfinished chunked request is skipped for a pass
+    SGLANG_TEST_FORCE_SKIP_CHUNK_PROB = EnvFloat(0.0)
     # Scheduler: report the mamba state pool full to lazy tracking-slot alloc, so each boundary evicts first
     SGLANG_TEST_MAMBA_LAZY_POOL_FULL = EnvBool(False)
     # KL tests: skip the cache-hit count assertion (e.g. when eviction reduces hits)
@@ -844,6 +856,12 @@ class Envs:
     # Run PP tensor communication on a dedicated stream so asynchronous sends
     # do not fence the next forward through the scheduler stream.
     SGLANG_PP_COMM_OVERLAP = EnvBool(False)
+    # PD prefill under PP: copy each result's sampled ids and EAGLE draft rows to the
+    # host on the copy stream, before the result event. False copies them synchronously
+    # in result processing, which waits for the forward just launched. Only the last
+    # stage gains, with an even pp_size and SGLANG_PP_COMM_OVERLAP off: with an odd
+    # pp_size it sends before it receives, so the copies wait for that forward anyway.
+    SGLANG_ENABLE_PP_PREFILL_RESULT_ASYNC_D2H = EnvBool(True)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)
@@ -970,14 +988,20 @@ class Envs:
     # Tool calling and native web search
     # ===================================================================
     SGLANG_FORWARD_UNKNOWN_TOOLS = EnvBool(False)
-    # Native web search (Exa). EXA_API_KEY is the vendor BYOK credential
-    # (kept as-is, not renamed to SGLANG_*); the SGLANG_EXA_* knobs tune the
-    # request defaults for the built-in GPT-OSS web_search tool.
+    # Native web search, off until an operator selects a provider ("epochal" or
+    # "exa") or sets a vendor key. Vendor credentials keep their upstream name
+    # (not renamed to SGLANG_*) and are secret so they are never exported.
+    SGLANG_WEB_SEARCH_PROVIDER = EnvStr(None)
+    SGLANG_WEB_SEARCH_NUM_RESULTS = EnvInt(10)
+    EPOCHAL_API_KEY = EnvStr(None, secret=True)
     EXA_API_KEY = EnvStr(None, secret=True)
-    SGLANG_EXA_NUM_RESULTS = EnvInt(10)
+    # The Exa knobs tune that provider only; the result count falls back to the
+    # provider-independent SGLANG_WEB_SEARCH_NUM_RESULTS.
+    SGLANG_EXA_NUM_RESULTS = EnvInt(lambda: envs.SGLANG_WEB_SEARCH_NUM_RESULTS.get())
     SGLANG_EXA_SEARCH_TYPE = EnvStr("auto")
     SGLANG_EXA_INCLUDE_HIGHLIGHTS = EnvBool(True)
     SGLANG_TOOL_STRICT_LEVEL = EnvInt(ToolStrictLevel.OFF)
+    SGLANG_ENABLE_GLM47_FULL_ASSISTANT_CONSTRAINT = EnvBool(True)
     SGLANG_ENABLE_RESPONSE_TEMPLATE_TURN_GRAMMAR = EnvBool(True)
 
     # ===================================================================
@@ -1056,6 +1080,12 @@ class Envs:
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
+    # Spread one decode's rooms over all Mooncake transfer queues (#42163).
+    # Off by default: a dead decode then stalls only one transfer worker for
+    # one MC_TRANSFER_TIMEOUT. On: higher transfer throughput, but a single
+    # dead decode stalls every transfer worker on the prefill rank for about
+    # one timeout.
+    SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING = EnvBool(False)
     # "te" (classic mooncake.engine) or "tent" (native `tent` module).
     SGLANG_MOONCAKE_TRANSFER_ENGINE = EnvStr("te")
     # JSON object deep-merged into the generated TENT config, e.g.
@@ -1337,8 +1367,9 @@ class Envs:
     # output columns ride along nearly free.
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ = EnvBool(True)
     SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS = EnvInt(256)
-    # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 Qwen3.5/3.8 GDN
-    # in_proj_qkvz and out_proj to MXFP4 after loading. 0 keeps them BF16.
+    # On gfx95x with SGLANG_USE_AITER=1, quantize the BF16 GDN in_proj_qkvz and
+    # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
+    # after loading. BF16 checkpoints are left alone. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
@@ -2118,6 +2149,14 @@ class Envs:
     SGLANG_VLM_CACHE_SIZE_MB = EnvInt(100)
     # Pinned host MB for copies of the embeddings the VLM cache evicts. 0 = off.
     SGLANG_VLM_HOST_CACHE_SIZE_MB = EnvInt(0)
+    # A request whose videos exceed this many tokens, and whose combined video embedding the
+    # cache cannot hold, is encoded by the frame groups each chunk touches, on models that
+    # declare it. Unset is the chunk size; <= 0 turns it off.
+    SGLANG_MM_VIDEO_SPLIT_MIN_TOKENS = EnvInt(None)
+    # Vision patches one encoder call takes when a video is encoded by frame group, in
+    # whole groups. Unset is one call per request and chunk, or four groups per call
+    # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
+    SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)
@@ -2382,6 +2421,10 @@ class Envs:
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
     SGLANG_OPT_FUSE_MHC_POST_PRE = EnvBool(True)
+    # SM103a (Blackwell) Early-PDL fused mHC post-combine-norm decode kernel.
+    SGLANG_OPT_USE_EARLY_PDL_MHC_POST = EnvBoolWithAlias(
+        True, deprecated_name="SGLANG_ENABLE_SM103_MHC_POST"
+    )
     SGLANG_OPT_USE_TILELANG_INDEXER = EnvBool(False)
     # Shard the ratio-1/2 index sources' dense prefill scores across the
     # attention-TP group and all-gather the selections, instead of every rank
@@ -2711,6 +2754,10 @@ class Envs:
     # DFlash selector candidates under TP: each rank's top-k values and global ids share one FP32 all-gather, and
     # one kernel merges them into the global top-k with the unary-logit transform.
     SGLANG_ROCM_MUSE_DFLASH_FUSED_CANDIDATES = EnvBool(True)
+    # DFlash context projection (fc) under a sequence-parallel Muse Spark prefill: each rank projects its token rows
+    # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
+    # the projection of the gathered captures; draft context only).
+    SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
@@ -2722,6 +2769,10 @@ class Envs:
     # one Triton pass; the Ulysses gathered projections are then kept in FP8 only. Needs SGLANG_ROCM_MUSE_DENSE_FP8;
     # =0 keeps BF16 hipBLASLt.
     SGLANG_ROCM_MUSE_PREFILL_DENSE_FP8 = EnvBool(True)
+    # Those FP8 GEMMs at the fixed prefill widths in fp8_prefill_gemm.HIPBLASLT_ROWS on hipBLASLt's row-wise FP8
+    # GEMM (warmed at load); =0, a GPU other than gfx950, or torch < 2.7 keeps aiter's CK a8w8 GEMM. A copy in the
+    # FlyDSL preshuffle layout (SGLANG_ROCM_MUSE_PREFILL_FP8_PRESHUFFLE) stays on FlyDSL.
+    SGLANG_ROCM_MUSE_PREFILL_FP8_HIPBLASLT = EnvBool(True)
     # The full-width QKV / O projections of a prefill (the gathered Ulysses ones, and a pipeline stage's) and a
     # pipeline stage's pooler / unpooler on aiter's FlyDSL preshuffle a8w8 GEMM with a launch tuned per weight
     # shape (aiter's CK kernel has no tuned config for them); their FP8 copies are then kept in its preshuffle
@@ -2955,6 +3006,17 @@ class Envs:
     # the request until the sink takes it, as in the Python server; "drop"
     # drops the line (counted in sglang:request_log_dropped_lines_total).
     SGLANG_RUST_REQUEST_LOG_FULL_BUFFER = EnvStr("wait")
+    # Opt-in family-consistent admission at the Rust frontend's MM queue: a
+    # high-water mark in (0, 1), as a fraction of the queue's capacity. From
+    # that depth up, the queue takes only requests whose media it admitted in
+    # the last minute (a video's sibling prompts), so its top slots go to media
+    # already in progress. New media turned away there gets a 429, counted as
+    # sglang:frontend_queue_full_total{stage="mm_family"}; a full queue still
+    # answers 503. 0 keeps per-request admission.
+    SGLANG_MM_FAMILY_ADMISSION_HIGH_WATER = EnvFloat(0.0)
+    # Capacity of the Rust frontend's MM queue; 0 keeps the capacity every
+    # stage queue shares (8192 by default).
+    SGLANG_MM_QUEUE_CAPACITY = EnvInt(0)
 
     # ===================================================================
     # Weight Cache Daemon
