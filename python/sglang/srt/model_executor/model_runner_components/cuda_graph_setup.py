@@ -387,7 +387,7 @@ def refresh_deep_gemm_layout_memory_budget(
         cpu_group=world_group.cpu_group,
     )
     budget_bytes = set_masked_standard_layout_memory_budget(
-        int(available_memory_gb * (1 << 30))
+        int(available_memory_gb * (1 << 30)), all_rank=not solo_join
     )
     _deep_gemm_layout_memory_budget_initialized = True
     logger.info(

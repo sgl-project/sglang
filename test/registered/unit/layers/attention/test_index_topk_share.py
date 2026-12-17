@@ -5,6 +5,8 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
+from sglang.srt.layers.attention import index_topk_share
+from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
@@ -48,7 +50,9 @@ def test_publish_captures_draft_extend_seed():
 
     assert state.should_publish
     state.update(torch.arange(12, dtype=torch.int64).view(4, 3))
-    with patch.object(forward_mha, "resolve_attn_backend", return_value=None):
+    with patch.object(
+        index_topk_share, "get_attn_backend", return_value=AttentionBackend()
+    ):
         state.publish()
 
     assert torch.equal(seed_buf, torch.arange(6, dtype=torch.int64).view(2, 3))
@@ -110,7 +114,7 @@ def _capture(
             dsa_seed_topk_select=select,
         ),
     )
-    with patch.object(forward_mha, "resolve_attn_backend", return_value=backend):
+    with patch.object(index_topk_share, "get_attn_backend", return_value=backend):
         if path == "mha":
             indexer = Mock(return_value=indices)
             forward_mha.forward_dsa_indexer_for_mha(

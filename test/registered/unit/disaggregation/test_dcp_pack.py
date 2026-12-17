@@ -152,6 +152,7 @@ class TestHostTensorIndicesEvent(CustomTestCase):
             disagg_prefill_pending_chunk_rids=set(),
             disaggregation_mode=DisaggregationMode.PREFILL,
             transfer_backend=TransferBackend.NIXL,
+            kv_checksum_computer=None,
         )
         with patch(
             "sglang.srt.disaggregation.prefill.async_d2h",

@@ -90,6 +90,7 @@ from sglang.srt.utils import (
     is_sail,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -106,7 +107,7 @@ _is_cpu = is_cpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 _is_npu = is_npu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 _is_musa = is_musa()
 _is_sail = is_sail()
 
@@ -428,6 +429,15 @@ class BypassedTopKOutput(NamedTuple):
                 "this MoE kernel routes directly from logits."
             )
         return self.raw_router_logits
+
+    @property
+    def needs_select_experts(self) -> bool:
+        """Whether routing straight from logits would skip select_experts work: the
+        placement remap, routed-expert capture, distribution recording or simulation."""
+        return (
+            self.expert_location_dispatch_info is not None
+            or select_experts_hooks_enabled(self.topk_config)
+        )
 
     def to_standard(self, layer_id: Optional[int] = None) -> StandardTopKOutput:
         """Materialize routing tensors. Used by MoE kernels that need explicit
@@ -2503,6 +2513,18 @@ def routing_simulation_enabled() -> bool:
     return (
         envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
         or envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+    )
+
+
+def select_experts_hooks_enabled(topk_config: TopKConfig) -> bool:
+    """Whether select_experts' capture, recording or simulation hooks must run."""
+    return (
+        (
+            topk_config.allow_routed_experts_capture
+            and get_global_experts_capturer() is not None
+        )
+        or get_exec().moe.expert_distribution_recorder_mode is not None
+        or routing_simulation_enabled()
     )
 
 
