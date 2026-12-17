@@ -1080,6 +1080,19 @@ class TestRealKvHash:
 
 
 class TestRealKvSource:
+    def test_rejects_misaligned_source_view(self) -> None:
+        """An aligned page stride cannot fix a one-byte shift of every vector load."""
+        pages = torch.zeros((2, 144), dtype=torch.uint8, device=_DEVICE)
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            RealKvSource(
+                tensor=pages[:, 1:129],
+                page_size=4,
+                num_bytes_per_token=16,
+                read_bytes=16,
+                num_segments=2,
+                segment_stride_bytes=64,
+            )
+
     def test_real_kv_source_rejects_zero_read_bytes(self) -> None:
         """RealKvSource has no \"skip me\" sentinel — read_bytes=0 must raise rather than silently pass."""
         with pytest.raises(ValueError, match="read_bytes"):

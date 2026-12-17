@@ -66,7 +66,7 @@ class RealKvSource:
     the layout. Several sources fold into one int64 fingerprint per slot via splitmix64.
 
     Pass a view of the pool, never a copy: a copy would fingerprint a stale snapshot. The CUDA fold
-    issues 16-byte aligned loads, so ``num_bytes_per_token``, ``read_bytes``,
+    issues 16-byte aligned loads, so the base address, ``num_bytes_per_token``, ``read_bytes``,
     ``segment_stride_bytes`` and the row stride are multiples of 16. There is no "skip this
     source" sentinel: callers leave the source out of ``real_kv_sources``.
 
@@ -124,6 +124,10 @@ class RealKvSource:
         if self.tensor.ndim < 2:
             raise ValueError(
                 f"kv-canary: RealKvSource.tensor must be at least 2-D, got shape {tuple(self.tensor.shape)}"
+            )
+        if self.tensor.data_ptr() % 16:
+            raise ValueError(
+                "kv-canary: RealKvSource.tensor base address must be 16-byte aligned"
             )
         row_stride_bytes = int(self.tensor.stride(0)) * self.tensor.element_size()
         if row_stride_bytes % 16 != 0:
@@ -281,9 +285,9 @@ def launch_canary_verify_kernel(
     splitmix64(CANARY_CHAIN_ANCHOR) for chain heads, signaled by prev_slot_idx == -1), and atomically appends
     any mismatch (chain hash / position / real_kv_hash) to violation_ring. Read-only on canary_buf.
 
-    Canary slot layout: each slot is canary_buf.shape[1] bytes holding 4 int64 fields (token_id, position,
-    prev_hash, real_kv_hash). Chain link: next.prev_hash == splitmix64_mix3(this.prev_hash, this.token_id,
-    this.position), where splitmix64_mix3 folds each input into a running accumulator
+    Each label holds four int64 fields (token_id, position, prev_hash, real_kv_hash).
+    The chain link is next.prev_hash == splitmix64_mix3(this.prev_hash, this.token_id, this.position),
+    where splitmix64_mix3 folds each input into a running accumulator
     via ``acc = splitmix64(acc ^ next)`` starting from ``splitmix64(prev_hash)``. ``real_kv_hash`` is NOT
     folded into the chain (see ``compute_slot_hash`` rationale: keeps chain content-only and immune to
     legitimate radix prefix folding). Chain head anchors on

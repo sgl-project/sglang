@@ -93,11 +93,6 @@ def launch_canary_verify_kernel_torch_reference(
     prev_slot_indices_list: list[int] = kept_prev_slots
 
     buf_i64 = label_rows_on_host(canary_buf)
-    slot_stride_i64 = int(buf_i64.shape[1])
-    if slot_stride_i64 < 4:
-        raise ValueError(
-            f"kv-canary: canary_buf slot stride must hold at least 4 int64 fields, got {slot_stride_i64}"
-        )
 
     host_real_kv_sources = materialize_real_kv_sources(
         real_kv_sources=real_kv_sources,

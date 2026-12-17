@@ -72,11 +72,6 @@ def launch_canary_write_kernel_torch_reference(
         return
 
     buf_i64 = label_rows_on_host(canary_buf)
-    slot_stride_i64 = int(buf_i64.shape[1])
-    if slot_stride_i64 < 4:
-        raise ValueError(
-            f"kv-canary: canary_buf slot stride must hold at least 4 int64 fields, got {slot_stride_i64}"
-        )
 
     if enable_write_input_assert:
         if expected_input_tokens is None or expected_input_positions is None:
