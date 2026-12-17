@@ -1161,9 +1161,11 @@ def fused_experts_none_to_flashinfer_trtllm_fp8(
         else hidden_states.dtype
     )
     topk_output = dispatch_output.topk_output
-    if TopKOutputChecker.format_is_bypassed(topk_output) and (
-        topk_output.num_token_non_padded is not None
-        or topk_output.expert_location_dispatch_info is not None
+    # A padding bound alone keeps the in-kernel router: padded rows stay on this rank
+    # and the caller drops their outputs.
+    if (
+        TopKOutputChecker.format_is_bypassed(topk_output)
+        and topk_output.needs_select_experts
     ):
         topk_output = topk_output.to_standard()
     materialized_topk = not use_routed_topk and TopKOutputChecker.format_is_standard(
@@ -2215,13 +2217,18 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
             symmetric=hidden_pad == 0,
         )
 
+    routing = (
+        _get_routing_for_flashinfer_routed(topk_output) if use_routed_topk else None
+    )
     # FlashInfer's small-batch finalize sums the top-k outputs in a different order
-    # from its large-batch finalize (flashinfer-ai/flashinfer#8831), so a token's
-    # output would depend on its batch size. In deterministic mode, take the
-    # unsummed outputs and sum them in one fixed order at every batch size. Only
-    # the pre-routed call: its routing weights already carry any routed scaling.
+    # from its large-batch finalize when top_k > 8 (flashinfer-ai/flashinfer#8831;
+    # flashinfer-ai/flashinfer#10182 fixed top_k <= 8), so a token's output would
+    # depend on its batch size. In deterministic mode, take the unsummed outputs
+    # and sum them in one fixed order at every batch size. Only the pre-routed
+    # call: its routing weights already carry any routed scaling.
     finalize_in_order = (
         use_routed_topk
+        and _routing_top_k(routing) > 8
         and not defer_finalize
         and hidden_pad == 0
         and symm_output.dtype == torch.bfloat16
@@ -2232,7 +2239,6 @@ def fused_experts_none_to_flashinfer_trtllm_fp4(
     flashinfer_finalize = not (defer_finalize or finalize_in_order)
 
     if use_routed_topk:
-        routing = _get_routing_for_flashinfer_routed(topk_output)
         moe_kwargs = dict(
             topk_ids=routing,
             routing_bias=None,
