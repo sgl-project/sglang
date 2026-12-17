@@ -936,6 +936,24 @@ class TestQwen4ReasoningParser(CustomTestCase):
                 "a中</think>",
                 "b",
             ),
+            # Spelled </think> followed by held-back UTF-8 + real </think> + UTF-8.
+            (
+                [11, 12, 13, 20, 21, tok.THINK_END_ID, 20, 21, 15],
+                "</think>中",
+                "中Final answer.",
+            ),
+            # Spelled </think> before real </think> + held-back UTF-8 in answer.
+            (
+                [11, 12, 13, tok.THINK_END_ID, 20, 21, 15],
+                "</think>",
+                "中Final answer.",
+            ),
+            # Echoed <think> opener + split UTF-8 + spelled </think>.
+            (
+                [tok.THINK_START_ID, 20, 21, 11, 12, 13, tok.THINK_END_ID, 15],
+                "中</think>",
+                "Final answer.",
+            ),
         )
         for token_ids, expected_reasoning, expected_content in cases:
             full_text = tok.decode(token_ids, skip_special_tokens=False)
@@ -1020,6 +1038,72 @@ class TestQwen4ReasoningParser(CustomTestCase):
             parser.parse_stream_chunk("Final answer.", output_ids=[15]),
             ("", "Final answer."),
         )
+
+    def test_spelled_think_end_waits_when_output_ids_lead_text(self):
+        """When output_ids run ahead of text (detokenizer holds back an
+        incomplete UTF-8 character), a spelled </think> just before the real
+        delimiter must wait until the real tag's text arrives."""
+        tok = self._FakeQwen4Tokenizer()
+        for stream_reasoning in (True, False):
+            with self.subTest(
+                case="id_ahead_spelled_then_real", stream=stream_reasoning
+            ):
+                parser = ReasoningParser(
+                    "qwen4",
+                    stream_reasoning=stream_reasoning,
+                    force_reasoning=True,
+                    tokenizer=tok,
+                )
+                # Chunk 1: detokenizer holds back split UTF-8 + spelled </think>.
+                self.assertEqual(
+                    parser.parse_stream_chunk("", output_ids=[20, 21, 11, 12, 13]),
+                    ("", ""),
+                )
+                # Chunk 2: real </think> token ID arrives, but text only flushed through
+                # the spelled </think> so far — it must wait for the real </think> text.
+                self.assertEqual(
+                    parser.parse_stream_chunk(
+                        "中</think>", output_ids=[tok.THINK_END_ID]
+                    ),
+                    ("", ""),
+                )
+                # Chunk 3: real </think> text and answer arrive.
+                self.assertEqual(
+                    parser.parse_stream_chunk("</think>Final answer.", output_ids=[15]),
+                    ("中</think>", "Final answer."),
+                )
+                self.assertEqual(parser.parse_stream_end(), ("", ""))
+
+            with self.subTest(
+                case="empty_delta_across_think_end", stream=stream_reasoning
+            ):
+                parser = ReasoningParser(
+                    "qwen4",
+                    stream_reasoning=stream_reasoning,
+                    force_reasoning=True,
+                    tokenizer=tok,
+                )
+                # Chunk 1: spelled </think> + incomplete UTF-8 held back completely.
+                self.assertEqual(
+                    parser.parse_stream_chunk("", output_ids=[11, 12, 13, 20]),
+                    ("", ""),
+                )
+                # Chunk 2: UTF-8 completes + real </think> + trailing split UTF-8 in
+                # the answer, so detokenizer still emits empty text.
+                self.assertEqual(
+                    parser.parse_stream_chunk(
+                        "", output_ids=[21, tok.THINK_END_ID, 20]
+                    ),
+                    ("", ""),
+                )
+                # Chunk 3: trailing UTF-8 completes and full text flushes at once.
+                self.assertEqual(
+                    parser.parse_stream_chunk(
+                        "</think>中</think>中Final answer.", output_ids=[21, 15]
+                    ),
+                    ("</think>中", "中Final answer."),
+                )
+                self.assertEqual(parser.parse_stream_end(), ("", ""))
 
 
 
