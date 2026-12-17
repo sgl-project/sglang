@@ -72,6 +72,17 @@ class TestQwen4PLELoader(CustomTestCase):
         )
         torch.testing.assert_close(self.emb.weight, expected.bfloat16(), rtol=0, atol=0)
 
+    def test_engram_storage_bounds_override_tp_vocab_range(self):
+        # Storage spans parts of shards 0 and 2, while TP owns [6, 12).
+        self.emb.storage_row_start = 3
+        self.emb.storage_row_end = 9
+        self.model.load_weights(self.checkpoint)
+
+        expected = self.values[3:9].float() * self.scales[3:9].repeat_interleave(
+            32, dim=1
+        )
+        torch.testing.assert_close(self.emb.weight, expected.bfloat16(), rtol=0, atol=0)
+
     def test_initial_load_requires_all_shards_until_success(self):
         # Even shard 0, which has no local rows, must be present initially.
         incomplete = [
