@@ -2132,6 +2132,9 @@ class _Mode:
     def is_draft_extend_v2(self):
         return self._name == "draft_extend_v2"
 
+    def is_idle(self):
+        return self._name == "idle"
+
 
 def _verify_batch(
     *,
