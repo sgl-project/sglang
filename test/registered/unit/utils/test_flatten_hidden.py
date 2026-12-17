@@ -75,7 +75,7 @@ class TestFlattenHidden(CustomTestCase):
             [[0.5, 0.25]],
             [[[0.5, 0.25]]],
             [[[0.5], [1.5]], [2.5], [3.5]],
-            # Two prefill steps, as a chunked prefill gives.
+            # Two prefill steps, as a retracted request gives.
             [[[0.5], [1.5]], [[2.5]], [3.5]],
             [[[0.5]], [1.5], [[2.5], [3.5]], [4.5]],
             # An item with no rows.
