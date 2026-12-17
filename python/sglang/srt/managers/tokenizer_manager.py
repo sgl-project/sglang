@@ -4262,7 +4262,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 meta_info["e2e_latency"] = state.time_stats.get_e2e_latency()
 
                 if get_spec().speculative_algorithm:
-                    self._calculate_spec_decoding_metrics(meta_info, recv_obj, i)
+                    self._calculate_spec_decoding_metrics(
+                        meta_info, recv_obj, i, request_stats
+                    )
                 if self.enable_metrics:
                     completion_tokens = (
                         recv_obj.completion_tokens[i]
@@ -4682,12 +4684,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             BatchTokenIDOutput,
         ],
         i: int,
+        request_stats: RequestOutputStats,
     ) -> None:
         """Calculate speculative decoding metrics, such as acceptance rate and acceptance length metrics."""
         if not (
             hasattr(recv_obj, "spec_verify_ct")
-            and recv_obj.spec_verify_ct[i] > 0
+            and recv_obj.spec_verify_ct is not None
+            and len(recv_obj.spec_verify_ct) > i
             and hasattr(recv_obj, "spec_num_correct_drafts")
+            and recv_obj.spec_num_correct_drafts is not None
             and len(recv_obj.spec_num_correct_drafts) > i
         ):
             return
@@ -4698,6 +4703,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
         populate_spec_info(
             meta_info,
+            target_only_ct=request_stats.spec_target_only_ct,
             num_draft_tokens=get_spec().speculative_num_draft_tokens,
             completion_tokens=recv_obj.completion_tokens[i],
             verify_ct=recv_obj.spec_verify_ct[i],
