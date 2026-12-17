@@ -15,7 +15,7 @@ The following server arguments are relevant for multi-LoRA serving:
 
 * `enable_lora_overlap_loading`: Enable asynchronous LoRA weight loading in order to overlap H2D transfers with GPU compute. This should be enabled if you find that your LoRA workloads are bottlenecked by adapter weight loading, for example when frequently loading large LoRA adapters.
 
-* `lora_paths`: The list of LoRA adapters to load. Each adapter must be specified in one of the following formats: &lt;PATH&gt; | &lt;NAME&gt;=&lt;PATH&gt; | JSON with schema &#123;"lora_name":str,"lora_path":str,"pinned":bool&#125;.
+* `lora_paths`: The list of LoRA adapters to load. Each adapter must be specified in one of the following formats: `<PATH>` | `<NAME>=<PATH>` | JSON with schema `{"lora_name": str, "lora_path": str, "pinned": bool}`.
 
 * `max_device_loras`: GPU LoRA pool size in adapter slots, including the slot for base-model requests (`None`). A batch holds at most this many distinct adapters, and pinned adapters keep their slots. With pipeline parallelism, the pool is shared across all in-flight microbatches. More slots reserve more GPU memory. Defaults to 8.
 

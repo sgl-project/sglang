@@ -51,8 +51,31 @@
 .code-group .base-ui-disable-scrollbar::-webkit-scrollbar,
 .prose .base-ui-disable-scrollbar::-webkit-scrollbar,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar {
+  display: block !important;
   width: 8px;
   height: 8px;
+}
+
+.code-group .base-ui-disable-scrollbar {
+  overflow-y: auto !important;
+}
+
+.mdx-content [role="tablist"] {
+  scrollbar-width: thin !important;
+}
+
+.mdx-content [role="tablist"]::-webkit-scrollbar {
+  display: block !important;
+  height: 4px;
+}
+
+.mdx-content [role="tablist"]::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.22);
+  border-radius: 999px;
+}
+
+:is(html.dark, [data-theme="dark"]) .mdx-content [role="tablist"]::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.24);
 }
 
 :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-track,
@@ -63,6 +86,9 @@
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-track,
 :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-corner,
 :where(pre, code, .code-block, .code-group, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *::-webkit-scrollbar-corner,
+.code-block .base-ui-disable-scrollbar::-webkit-scrollbar-corner,
+.code-group .base-ui-disable-scrollbar::-webkit-scrollbar-corner,
+.prose .base-ui-disable-scrollbar::-webkit-scrollbar-corner,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-corner {
   background: transparent;
 }
@@ -149,14 +175,30 @@
   background-color: rgba(0, 0, 0, 0.045) !important;
 }
 
+.prose :where(p, li, strong, em, a):not(.not-prose *) {
+  overflow-wrap: break-word;
+}
+
 .prose table:not(.sg-bench-table):not(.not-prose table) tbody td {
   padding: 9px 12px;
   overflow-wrap: break-word;
 }
 
-.prose table:not(.sg-bench-table):not(.not-prose table) tbody td > code {
-  word-break: normal;
-  overflow-wrap: break-word;
+.prose table:not(.sg-bench-table):not(.not-prose table) :is(th, td) code {
+  word-break: normal !important;
+  overflow-wrap: anywhere !important;
+  white-space: normal !important;
+}
+
+.prose table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(6)) :is(th, td) {
+  padding: 8px 8px;
+}
+
+@media (min-width: 768px) {
+  .prose table:not(.sg-bench-table):not(.not-prose table):not([data-table-wrapper] table):not(:has(tr > :nth-child(5))) {
+    display: table !important;
+    width: 100% !important;
+  }
 }
 
 .prose table:not(.sg-bench-table):not(.not-prose table) tbody td:first-child {
@@ -1052,7 +1094,6 @@ html.dark .sg-command-visualizer input[type="range"],
 .sg-agentx-tabs [role="tab"] > span:last-child,
 .sg-agentx .sg-agentx-win-tokens > span,
 .sg-mamba-calc .sg-mamba-chip > span,
-.sg-mamba-calc code,
 .sg-community-notes .sg-community-btn > span,
 .sg-community-notes button[aria-expanded] > strong,
 .sg-community-notes button[aria-expanded] > span:not(:first-child),
@@ -1061,12 +1102,24 @@ html.dark .sg-command-visualizer input[type="range"],
 .sgc-dir-btn > span,
 .sgc-model-tag,
 .sgc-recipe-tags > :is(a, span),
-#page-context-menu-button,
 #page-context-menu-button span:not(:has(*)),
 #feedback-thumbs-up > small,
 #feedback-thumbs-down > small {
   text-box-trim: trim-both;
   text-box-edge: cap alphabetic;
+}
+
+/* Prevent overflow:hidden ellipsis spans trimmed to cap/alphabetic edges from slicing ascenders or descenders. */
+.sg-command-visualizer .sg-command-select-value,
+.sgd-builder-select-value,
+.sgc-dir-mobile-select-value,
+.sgd-builder-output-title > span {
+  padding-block: 4px;
+  margin-block: -4px;
+}
+
+.sg-mamba-calc code {
+  padding-block: 3px;
 }
 
 @supports not (text-box-trim: trim-both) {
@@ -2061,26 +2114,35 @@ html.dark .sg-command-visualizer .sg-recipe-rating-btn:not(:disabled)[aria-press
   box-shadow: 0 0 0 2px rgba(224, 109, 83, 0.26);
 }
 
-.sg-command-visualizer:not(.sgd-command-builder) :where(button:not(.sg-modal-close-btn):not(.sg-command-select), .sg-command-visualizer-choice, .sg-command-visualizer-tab):focus-visible {
+.sg-command-visualizer:not(.sgd-command-builder) :where(button:not(.sg-modal-close-btn):not(.sg-command-select), .sg-command-visualizer-choice, .sg-command-visualizer-tab):focus-visible,
+.sg-community-notes :where(button, a):focus-visible {
   outline: 2px solid #C54E36;
   outline-offset: 2px;
 }
 
-:is(html.dark, [data-theme="dark"]) .sg-command-visualizer:not(.sgd-command-builder) :where(button:not(.sg-modal-close-btn):not(.sg-command-select), .sg-command-visualizer-choice, .sg-command-visualizer-tab):focus-visible {
+:is(html.dark, [data-theme="dark"]) .sg-command-visualizer:not(.sgd-command-builder) :where(button:not(.sg-modal-close-btn):not(.sg-command-select), .sg-command-visualizer-choice, .sg-command-visualizer-tab):focus-visible,
+:is(html.dark, [data-theme="dark"]) .sg-community-notes :where(button, a):focus-visible {
   outline-color: #E06D53;
 }
 
+.sg-popular-models :where(a, button):focus-visible {
+  outline: 2px solid #ffffff !important;
+  outline-offset: 2px !important;
+}
+
 .sg-command-visualizer .sg-modal-close-btn:focus-visible {
-  outline: none;
-  border-color: #D45D44;
+  outline: 2px solid #C54E36;
+  outline-offset: 2px;
+  border-color: #C54E36;
   background-color: rgba(212, 93, 68, 0.12);
   color: #b5452d;
 }
 
 html.dark .sg-command-visualizer .sg-modal-close-btn:focus-visible,
 [data-theme="dark"] .sg-command-visualizer .sg-modal-close-btn:focus-visible {
-  outline: none;
-  border-color: #D45D44;
+  outline: 2px solid #E06D53;
+  outline-offset: 2px;
+  border-color: #E06D53;
   background-color: rgba(212, 93, 68, 0.18);
   color: #f0957f;
 }
@@ -4853,7 +4915,12 @@ body:has(#chat-assistant-sheet[aria-hidden="false"]) #navbar .nav-tabs {
   }
 }
 
-/* Keep Mintlify's Copy page split button opaque on hover and highlight Copied with a green check. */
+/* Keep Mintlify's Copy page split button opaque on hover and matched in height to its adjacent menu trigger. */
+#page-context-menu > #page-context-menu-button {
+  min-height: 34px;
+  box-sizing: border-box;
+}
+
 #page-context-menu > button:hover {
   background-color: #f3f3f3 !important;
   border-color: #d4d4d4 !important;
@@ -4862,35 +4929,6 @@ body:has(#chat-assistant-sheet[aria-hidden="false"]) #navbar .nav-tabs {
 :is(html.dark, [data-theme="dark"]) #page-context-menu > button:hover {
   background-color: #282828 !important;
   border-color: rgba(255, 255, 255, 0.14) !important;
-}
-
-#page-context-menu > #page-context-menu-button.text-gray-600,
-#page-context-menu > #page-context-menu-button.text-gray-600:hover {
-  background-color: #ecfdf5 !important;
-  border-color: rgba(4, 120, 87, 0.45) !important;
-  color: #047857 !important;
-}
-
-:is(html.dark, [data-theme="dark"]) #page-context-menu > #page-context-menu-button.text-gray-600,
-:is(html.dark, [data-theme="dark"]) #page-context-menu > #page-context-menu-button.text-gray-600:hover {
-  background-color: #162922 !important;
-  border-color: rgba(52, 211, 153, 0.45) !important;
-  color: #34d399 !important;
-}
-
-#page-context-menu-button.text-gray-600 > div > svg {
-  display: none !important;
-}
-
-#page-context-menu-button.text-gray-600 > div::before {
-  content: "";
-  display: block;
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  background-color: currentColor;
-  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center / contain no-repeat;
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
 /* Restrained party popper burst when clicking "Yes" on Mintlify's page feedback bar. */
@@ -5200,4 +5238,120 @@ html.dark :not(pre) > code,
 
 #search-bar-entry > span {
   transform: translateY(0.5px);
+}
+
+/* Align Mintlify callout icons cleanly with paragraph and bullet-list first lines. */
+.callout .prose > :is(ul, ol):first-child,
+.callout .prose > :is(ul, ol):first-child > li:first-child {
+  margin-top: 0 !important;
+}
+
+.callout:is([data-callout-type="info"], [data-callout-type="warning"]) > div:first-child {
+  margin-top: 0 !important;
+}
+
+/* Center CodeGroup tab labels vertically along the header midline. */
+.code-group [role="tab"] {
+  margin-top: 0.3125rem !important;
+  margin-bottom: 0.3125rem !important;
+}
+
+/* Keep sidebar NEW / Diffusion tags above WCAG AA 4.5:1 on both inactive and active tinted rows. */
+#navigation-items .nav-tag-pill,
+#navigation-items .nav-tag-pill-text {
+  color: #9e3908 !important;
+}
+
+:is(html.dark, [data-theme="dark"]) #navigation-items .nav-tag-pill,
+:is(html.dark, [data-theme="dark"]) #navigation-items .nav-tag-pill-text {
+  color: #f38c56 !important;
+}
+
+/* Theme-aware WCAG AA status tokens for support matrices (e.g. Ascend quantization). */
+.sg-status-ok {
+  color: #15803d;
+}
+
+.sg-status-tbd {
+  color: #a16207;
+}
+
+.sg-status-wip {
+  color: #1d4ed8;
+}
+
+.sg-status-no {
+  color: #b91c1c;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-status-ok {
+  color: #4ade80;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-status-tbd {
+  color: #fbbf24;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-status-wip {
+  color: #60a5fa;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-status-no {
+  color: #f87171;
+}
+
+/* Theme-aware Home page GitHub action buttons replacing hydration-breaking buttons.github.io embeds. */
+.sg-home-gh-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 1.25rem;
+}
+
+.sg-home-gh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid #d4d4d4;
+  background: #ffffff;
+  color: #171717;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  text-decoration: none;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.sg-home-gh-btn:hover {
+  background: #f5f5f5;
+  border-color: #bdbdbd;
+}
+
+.sg-home-gh-btn:focus-visible {
+  outline: 2px solid #C54E36;
+  outline-offset: 2px;
+}
+
+.sg-home-gh-btn > span {
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-home-gh-btn {
+  background: #242426;
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #ededed;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-home-gh-btn:hover {
+  background: #2e2e31;
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-home-gh-btn:focus-visible {
+  outline-color: #E06D53;
 }

@@ -435,7 +435,7 @@ export const CommunityNotes = () => {
           <input type="checkbox" checked={f.license} onChange={(e) => set({ license: e.target.checked })} />
           <span>I license this note under Apache-2.0, and SGLang may edit it or fold it into an official recipe. It is published after review.</span>
         </label>
-        {f.error && <div style={{ color: danger, fontSize: "12px" }}>{f.error}</div>}
+        {f.error && <div role="alert" style={{ color: danger, fontSize: "12px" }}>{f.error}</div>}
         <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
           <button type="button" disabled={f.busy} onClick={submit}
             style={{ ...primaryButton, opacity: f.busy ? 0.6 : 1 }}>
@@ -500,7 +500,7 @@ export const CommunityNotes = () => {
           </button>
         )}
       </div>
-      {error && <div style={{ color: danger, fontSize: "12px", padding: "0 14px 8px" }}>{error}</div>}
+      {error && <div role="alert" style={{ color: danger, fontSize: "12px", padding: "0 14px 8px" }}>{error}</div>}
       {open && (
         <div style={{ borderTop: `1px solid ${line}`, padding: "10px 14px 14px" }}>
           <div style={{ display: "flex", gap: "6px 14px", flexWrap: "wrap", alignItems: "center" }}>

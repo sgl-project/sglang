@@ -502,7 +502,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(legacyCss, /\.sg-command-visualizer \.sg-command-action-btn\[data-copied="true"\]\s*\{/);
   assert.match(legacyCss, /\.sg-command-visualizer \.sg-recipe-rating-btn\s*\{[^}]*background-color:\s*transparent;[^}]*color:\s*inherit;/);
   assert.match(legacyCss, /\.sg-command-visualizer \.sg-modal-close-btn\s*\{/);
-  assert.match(legacyCss, /\.sg-command-visualizer \.sg-modal-close-btn:focus-visible\s*\{[^}]*outline:\s*none;[^}]*border-color:\s*#D45D44;/);
+  assert.match(legacyCss, /\.sg-command-visualizer \.sg-modal-close-btn:focus-visible\s*\{[^}]*outline:\s*2px solid #C54E36;[^}]*border-color:\s*#C54E36;/);
   assert.match(legacyCss, /\.sg-command-visualizer \.sg-command-select\s*\{/);
   assert.match(legacyCss, /\.sg-command-visualizer \.sg-command-input:focus-visible/);
   assert.match(legacyCss, /:where\(\.sg-command-visualizer-tab, \.sg-recipe-rating-btn\):focus-visible\s*\{[^}]*z-index:\s*1;/);
@@ -559,8 +559,9 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /\.sg-command-visualizer \.sg-pg-field \.sg-command-select\s*\{[^}]*min-height:\s*40px;/);
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-select\[aria-expanded="true"\],\s*:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-select:focus-visible\s*\{[^}]*border-color:\s*#E06D53 !important;/);
   assert.match(cssSource, /html\.dark \.sg-command-visualizer \.sg-command-select-menu,\s*\[data-theme="dark"\] \.sg-command-visualizer \.sg-command-select-menu\s*\{[^}]*background-color:\s*#2c2c2f;/);
+  assert.match(cssSource, /#page-context-menu > #page-context-menu-button\s*\{[^}]*min-height:\s*34px;/);
   assert.match(cssSource, /#page-context-menu > button:hover\s*\{[^}]*background-color:\s*#f3f3f3 !important;/);
-  assert.match(cssSource, /#page-context-menu > #page-context-menu-button\.text-gray-600,\s*#page-context-menu > #page-context-menu-button\.text-gray-600:hover\s*\{[^}]*background-color:\s*#ecfdf5 !important;[^}]*color:\s*#047857 !important;/);
+  assert.doesNotMatch(cssSource, /#page-context-menu-button\.text-gray-600/);
   assert.match(cssSource, /@keyframes sg-feedback-confetti-dots\s*\{[\s\S]*@keyframes sg-feedback-confetti-ribbons\s*\{/);
   assert.doesNotMatch(cssSource, /@keyframes sg-feedback-yes-pop/);
   assert.match(cssSource, /#feedback-thumbs-up\.border-gray-500 > svg\s*\{[^}]*fill:\s*currentColor;[^}]*animation:\s*sg-feedback-thumb-pop 300ms/);
@@ -1178,5 +1179,25 @@ test("Cross-component universal visual regression gate enforces container querie
     const calcSrc = readFileSync(new URL(calcFile, root), "utf8");
     assert.match(calcSrc, /whiteSpace:\s*"normal"/, `${calcFile} chipStyle must wrap at narrow zoom/font scales`);
     assert.match(calcSrc, /viewBox="0 0 16 16"/, `${calcFile} copy icons must use unified V5 16x16 grid`);
+    assert.match(calcSrc, /role="alert"/, `${calcFile} validation errors must expose role="alert"`);
   }
+
+  // 8. Round-4 site-wide gates: Base-UI scrollbar visibility, raw HTML table full width & code wrap,
+  // trimmed ellipsis descender guard, Playground crash guard, focus rings, ARIA combobox/tablist semantics,
+  // Home GitHub button hygiene, and WCAG AA brand palette.
+  assert.match(cssSource, /\.prose \.base-ui-disable-scrollbar::-webkit-scrollbar,[\s\S]{0,160}display:\s*block !important;/);
+  assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) :is\(th, td\) code\s*\{[^}]*overflow-wrap:\s*anywhere !important;/);
+  assert.match(cssSource, /\.prose :where\(p, li, strong, em, a\):not\(\.not-prose \*\)\s*\{[^}]*overflow-wrap:\s*break-word;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-command-select-value,[\s\S]{0,160}padding-block:\s*4px;\s*margin-block:\s*-4px;/);
+  assert.match(cssSource, /\.sg-community-notes :where\(button, a\):focus-visible/);
+  assert.match(cssSource, /\.sg-popular-models :where\(a, button\):focus-visible/);
+  assert.match(cssSource, /\.callout \.prose > :is\(ul, ol\):first-child/);
+  assert.match(playgroundSource, /deltas\[axisId\] !== undefined \? deltas\[axisId\] : handler\.initState\(fc, base\)/);
+  assert.match(playgroundSource, /aria-controls=\{isOpen \? menuId : undefined\}/);
+  assert.match(deploymentSource, /aria-controls=\{isOpen \? menuId : undefined\}/);
+  assert.match(directorySource, /aria-controls=\{mobileSelectOpen \? "sgc-dir-mobile-menu" : undefined\}/);
+  assert.match(popularSrc, /role="region"/);
+  assert.match(popularSrc, /minWidth:\s*"24px",\s*minHeight:\s*"24px"/);
+  assert.doesNotMatch(indexMdx, /buttons\.github\.io\/buttons\.js/);
+  assert.match(indexMdx, /sg-home-gh-row/);
 });

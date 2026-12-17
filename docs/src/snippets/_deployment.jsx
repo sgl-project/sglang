@@ -3460,7 +3460,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     <span className="sgd-builder-choice-dot" aria-hidden="true" />
                     <span className="sgd-builder-hw-line">
                       <strong>{cleanBuilderText(item.label)}</strong>
-                      <small>{cleanBuilderText(item.subtitle)}</small>
+                      {cleanBuilderText(item.subtitle) ? <small>{cleanBuilderText(item.subtitle)}</small> : null}
                     </span>
                   </button>
                 );
@@ -3568,7 +3568,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                             role="combobox"
                             aria-haspopup="listbox"
                             aria-expanded={isOpen}
-                            aria-controls={menuId}
+                            aria-controls={isOpen ? menuId : undefined}
                             aria-labelledby={labelId}
                             aria-activedescendant={isOpen ? `${menuId}-opt-${topologyActiveIdx}` : undefined}
                             onClick={() => {
@@ -3874,6 +3874,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 <button
                   type="button"
                   role="tab"
+                  id={`${DEPLOYMENT_COMPONENT_ID}-serve-tab-${mode}`}
+                  aria-controls={`${DEPLOYMENT_COMPONENT_ID}-serve-panel`}
                   aria-selected={activeRunMode === mode}
                   data-selected={activeRunMode === mode ? "true" : "false"}
                   key={mode}
@@ -3906,7 +3908,12 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               </label>
             </div>
           )}
-          <div className="sgd-builder-code">
+          <div
+            className="sgd-builder-code"
+            role={serve && runModes.length > 1 ? "tabpanel" : undefined}
+            id={serve && runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-serve-panel` : undefined}
+            aria-labelledby={serve && runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-serve-tab-${activeRunMode}` : undefined}
+          >
             <pre
               className={expanded ? "is-expanded" : ""}
               ref={bindOverflowX(`builder-${type}`)}
@@ -4279,6 +4286,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           if (btns && btns[nextIdx]) btns[nextIdx].focus();
                         }}
                         role="tab"
+                        id={`${DEPLOYMENT_COMPONENT_ID}-run-tab-${mode}`}
+                        aria-controls={`${DEPLOYMENT_COMPONENT_ID}-run-panel`}
                         aria-selected={activeRunMode === mode}
                       >
                         <span>{mode === "docker" ? "Docker" : "Python"}</span>
@@ -4316,7 +4325,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 )}
               </div>
             </div>
-            <pre className="sg-cmd-pre" style={s.commandPre}>{command}</pre>
+            <pre
+              className="sg-cmd-pre"
+              role={runModes.length > 1 ? "tabpanel" : undefined}
+              id={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-panel` : undefined}
+              aria-labelledby={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-tab-${activeRunMode}` : undefined}
+              style={s.commandPre}
+            >{command}</pre>
             {cell && cell.warn && (
               <div style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
@@ -4681,6 +4696,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         <button
                           key={a.key}
                           type="button"
+                          aria-pressed={a.key === selAcc.key}
                           style={{ ...s.benchChip, ...(a.key === selAcc.key ? s.benchChipActive : {}) }}
                           onClick={() => setBenchAcc(a.key)}
                         >
@@ -4723,6 +4739,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         <button
                           key={c}
                           type="button"
+                          aria-pressed={c === selConc}
                           style={{ ...s.benchChip, ...(c === selConc ? s.benchChipActive : {}) }}
                           onClick={() => setBenchConc(c)}
                         >

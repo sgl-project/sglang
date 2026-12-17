@@ -1264,6 +1264,126 @@ const run = async () => {
         JSON.stringify({ ...sbR3, copyFailedAttr: sbFailedAttr }),
       );
 
+      // =========================================================================
+      // 11. ROUND-4 SITE-WIDE GATES (Copy page parity, Playground crash, descenders,
+      //     Base-UI scrollbar display, raw tables, KaTeX, Home page, Gemma4 TOC, mobile prose)
+      // =========================================================================
+      // Home page: zero hydration/runtime errors, Copy page split height parity (34px), clean GitHub buttons
+      const homeErrors = [];
+      page.on("pageerror", (err) => homeErrors.push(err.message));
+      await gotoPage(page, "/", false, "#content-area");
+      const homeR4 = await page.evaluate(() => {
+        const copyBtn = document.querySelector("#page-context-menu > #page-context-menu-button");
+        const moreBtn = document.querySelector('#page-context-menu > button[aria-label="More actions"]');
+        const cr = copyBtn && copyBtn.getBoundingClientRect();
+        const mr = moreBtn && moreBtn.getBoundingClientRect();
+        const ghBtns = document.querySelectorAll(".sg-home-gh-btn").length;
+        const popCarousel = document.querySelector('.sg-popular-models[role="region"]');
+        return {
+          copyH: cr ? +cr.height.toFixed(1) : 0,
+          moreH: mr ? +mr.height.toFixed(1) : 0,
+          ghBtns,
+          hasCarouselRegion: Boolean(popCarousel),
+        };
+      });
+      record(
+        "Home & Global Chrome (Round-4): Copy page split height parity, clean GitHub buttons, carousel region",
+        homeErrors.length === 0 && Math.abs(homeR4.copyH - homeR4.moreH) <= 0.5 && homeR4.ghBtns === 2 && homeR4.hasCarouselRegion,
+        JSON.stringify({ ...homeR4, pageErrors: homeErrors.length }),
+      );
+
+      // Qwen3.8-27B: Mamba code avoids descender clip on default TP1, and Intel XEON/BMG switch keeps Playground mounted
+      await gotoPage(page, "/cookbook/autoregressive/Qwen/Qwen3.8-27B", false, ".sg-pg-controls");
+      const mambaBefore = await page.evaluate(() => {
+        const code = document.querySelector(".sg-mamba-calc code");
+        const cs = code ? getComputedStyle(code) : null;
+        return { mambaCodeH: code ? Math.round(code.getBoundingClientRect().height) : 0, mambaTrim: cs ? cs.textBoxTrim : null };
+      });
+      const xeonBtn = page.locator('#deployment-configurator [role="radio"]').filter({ hasText: /XEON/ }).first();
+      await xeonBtn.click();
+      await page.waitForTimeout(160);
+      const pgAfterXeon = await page.evaluate(() => document.querySelectorAll(".sg-pg-controls").length);
+      const bmgBtn = page.locator('#deployment-configurator [role="radio"]').filter({ hasText: /BMG/ }).first();
+      await bmgBtn.click();
+      await page.waitForTimeout(160);
+      const pgAfterBmg = await page.evaluate(() => document.querySelectorAll(".sg-pg-controls").length);
+      record(
+        "Qwen3.8-27B (Round-4): Intel XEON/BMG switch preserves Playground & Mamba code avoids descender clip",
+        pgAfterXeon === 1 && pgAfterBmg === 1 && mambaBefore.mambaCodeH >= 15 && mambaBefore.mambaTrim !== "trim-both",
+        JSON.stringify({ pgAfterXeon, pgAfterBmg, ...mambaBefore }),
+      );
+
+      // SpecBundle Supported Models + Speculative Decoding KaTeX + Base-UI scrollbar display:block
+      await gotoPage(page, "/cookbook/specbundle/supported_models", false, ".prose table");
+      const sbTablesR4 = await page.evaluate(() => {
+        const pw = document.querySelector("#content-area .prose").getBoundingClientRect().width;
+        const tbl = document.querySelector(".prose table");
+        const tr = tbl && tbl.querySelector("tr");
+        return { pw: Math.round(pw), trW: tr ? Math.round(tr.getBoundingClientRect().width) : 0 };
+      });
+      record(
+        "SpecBundle Supported Models (Round-4): raw HTML tables span full prose width without shrink-wrap gap",
+        sbTablesR4.trW >= sbTablesR4.pw - 2,
+        JSON.stringify(sbTablesR4),
+      );
+
+      await gotoPage(page, "/docs/advanced_features/speculative_decoding", false, "#content-area");
+      const specDecR4 = await page.evaluate(() => {
+        const katexErrs = document.querySelectorAll(".katex-error").length;
+        const sb = document.querySelector(".code-block .base-ui-disable-scrollbar");
+        const wkDisp = sb ? getComputedStyle(sb, "::-webkit-scrollbar").display : null;
+        const emFlags = [...document.querySelectorAll(".prose table td code")].filter((c) => /—[a-z]/.test(c.textContent || "")).length;
+        return { katexErrs, wkDisp, emFlags };
+      });
+      record(
+        "Advanced Features (Round-4): zero KaTeX errors, Base-UI scrollbar display:block, zero Smartypants --flag corruption",
+        specDecR4.katexErrs === 0 && specDecR4.wkDisp === "block" && specDecR4.emFlags === 0,
+        JSON.stringify(specDecR4),
+      );
+
+      // Gemma4 TOC anchors unhidden + msprobe Accordion JSON docs restored
+      await gotoPage(page, "/cookbook/autoregressive/Google/Gemma4", false, "#content-area");
+      const gemmaTocR4 = await page.evaluate(() => ({
+        asr: Boolean(document.getElementById("asr")),
+        fleur: Boolean(document.getElementById("fleur-en_us")),
+        logits: Boolean(document.getElementById("5-3-logits-correctness-validation")),
+      }));
+      record(
+        "Gemma4 (Round-4): misplaced </details> fixed so ASR, FLEUR, and Logits headings mount in DOM",
+        gemmaTocR4.asr && gemmaTocR4.fleur && gemmaTocR4.logits,
+        JSON.stringify(gemmaTocR4),
+      );
+
+      await gotoPage(page, "/docs/developer_guide/msprobe_debugging_guide", false, "#content-area");
+      const msprobeR4 = await page.evaluate(() => {
+        const txt = document.getElementById("content-area")?.innerText || "";
+        return { hasL0: txt.includes("L0 dump.json"), hasL1: txt.includes("L1 dump.json") };
+      });
+      record(
+        "msprobe Debugging Guide (Round-4): L0 and L1 dump.json Accordion blocks render",
+        msprobeR4.hasL0 && msprobeR4.hasL1,
+        JSON.stringify(msprobeR4),
+      );
+
+      // Mobile 320px zero horizontal page overflow across previously overflowing docs pages
+      await page.setViewportSize({ width: 320, height: 800 });
+      const mobOverflows = {};
+      for (const route of [
+        "/docs/hardware-platforms/cpu_server",
+        "/docs/references/production_request_trace",
+        "/docs/advanced_features/attention_backend",
+        "/docs/advanced_features/lora",
+        "/cookbook/autoregressive/MiniMax/MiniMax-M2",
+      ]) {
+        await gotoPage(page, route, false, "#content-area");
+        mobOverflows[route] = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      }
+      record(
+        "Mobile 320px Prose Wrapping (Round-4): zero page overflow across cpu_server, req_trace, attention_backend, lora, MiniMax-M2",
+        Object.values(mobOverflows).every((ov) => ov <= 0),
+        JSON.stringify(mobOverflows),
+      );
+
       await ctx.close();
     }
   } finally {

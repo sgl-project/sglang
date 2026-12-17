@@ -213,13 +213,22 @@ export const SpecBundleDeployment = () => {
         style={{ ...cardStyle, ...(idx > 0 ? rowDividerStyle : {}) }}
         className="sg-specbundle-card"
       >
-        <label
-          htmlFor={inputId}
-          style={{ ...inputLabelStyle, ...(item.type === 'checkbox' ? { minHeight: '28px' } : {}) }}
-          className="sg-specbundle-label"
-        >
-          <span>{item.label}</span>
-        </label>
+        {item.type === 'checkbox' ? (
+          <div
+            style={{ ...inputLabelStyle, minHeight: '28px', cursor: 'default' }}
+            className="sg-specbundle-label"
+          >
+            <span>{item.label}</span>
+          </div>
+        ) : (
+          <label
+            htmlFor={inputId}
+            style={inputLabelStyle}
+            className="sg-specbundle-label"
+          >
+            <span>{item.label}</span>
+          </label>
+        )}
         <div style={inputContentStyle}>
           {item.type === 'textarea' ? (
             <textarea

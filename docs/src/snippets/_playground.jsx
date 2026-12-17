@@ -1028,9 +1028,10 @@ export const Playground = ({ config }) => {
         // strip+emit when nothing differs from base.
         const eff = {};
         const baseOf = {};
+        const cur = value || {};
         for (const item of items) {
           baseOf[item.id] = derived ? !!derived[item.id] : false;
-          const v = value[item.id];
+          const v = cur[item.id];
           eff[item.id] = (v === null || v === undefined) ? baseOf[item.id] : v;
         }
         const anyOverride = items.some((it) => eff[it.id] !== baseOf[it.id]);
@@ -1049,9 +1050,10 @@ export const Playground = ({ config }) => {
           .map((item) => ({ item, c: h.evaluateChip(item, base) }))
           .filter(({ c }) => !c.hidden);
         if (visible.length === 0) return null;
+        const cur = value || {};
         // Effective on/off: explicit pick > derived > off.
         const effOn = (id) => {
-          const v = value[id];
+          const v = cur[id];
           if (v !== null && v !== undefined) return v;
           if (derived && derived[id] !== undefined) return derived[id];
           return false;
@@ -1064,7 +1066,7 @@ export const Playground = ({ config }) => {
                 {visible.map(({ item, c }) => (
                   <span key={item.id} className="sg-pg-field" style={s.field}>
                     {renderChip(item.label, effOn(item.id), true,
-                      () => setValue({ ...value, [item.id]: !effOn(item.id) }),
+                      () => setValue({ ...cur, [item.id]: !effOn(item.id) }),
                       { isToggle: true, disabled: c.disabled, disabledReason: c.disableReason })}
                   </span>
                 ))}
@@ -3676,7 +3678,7 @@ export const Playground = ({ config }) => {
           role="combobox"
           aria-haspopup="listbox"
           aria-expanded={isOpen}
-          aria-controls={menuId}
+          aria-controls={isOpen ? menuId : undefined}
           aria-labelledby={opts.labelId}
           aria-label={opts.labelId ? undefined : opts.ariaLabel}
           aria-activedescendant={isOpen && openSelectActiveIdx >= 0 ? `${menuId}-opt-${openSelectActiveIdx}` : undefined}
@@ -3889,8 +3891,9 @@ export const Playground = ({ config }) => {
           const setValue = (next) => setDeltas((d) =>
             normalizeDeltas(
               updateAxisDeltas(d, axisId, next, constraintBase), derivedMap, base, axisId));
+          const axisValue = deltas[axisId] !== undefined ? deltas[axisId] : handler.initState(fc, base);
           const rendered = handler.render({
-            axisId, value: deltas[axisId], setValue,
+            axisId, value: axisValue, setValue,
             // constraintBase = 5 cell dims + cross-axis facts (dpAttnOn, pdMode).
             fc, base: constraintBase, s, h: helpers, renderChip, renderSelect, renderAxisNote,
             derived: derivedMap[axisId] || null,
@@ -3957,6 +3960,8 @@ export const Playground = ({ config }) => {
                       if (tabs && tabs[nextIndex]) tabs[nextIndex].focus();
                     }}
                     role="tab"
+                    id={`${DEPLOYMENT_COMPONENT_ID}-pg-tab-${mode}`}
+                    aria-controls={`${DEPLOYMENT_COMPONENT_ID}-pg-panel`}
                     aria-selected={activeRunMode === mode}
                   >
                     <span>{mode === "docker" ? "Docker" : "Python"}</span>
@@ -3986,7 +3991,13 @@ export const Playground = ({ config }) => {
               </button>
             </div>
           </div>
-          <pre className="sg-cmd-pre" style={s.commandPre}>
+          <pre
+            className="sg-cmd-pre"
+            role="tabpanel"
+            id={`${DEPLOYMENT_COMPONENT_ID}-pg-panel`}
+            aria-labelledby={`${DEPLOYMENT_COMPONENT_ID}-pg-tab-${activeRunMode}`}
+            style={s.commandPre}
+          >
             {baseCell ? (
               <span className="sg-cmd-diff-inner">
                 {diffLines.map((d, i) => (
@@ -4107,7 +4118,13 @@ export const Playground = ({ config }) => {
                 {renderCopyLabel(routerCopied)}
               </button>
             </div>
-            <pre className="sg-cmd-pre" style={s.commandPre}>{routerText}</pre>
+            <pre
+            className="sg-cmd-pre"
+            role="tabpanel"
+            id={`${DEPLOYMENT_COMPONENT_ID}-pg-panel`}
+            aria-labelledby={`${DEPLOYMENT_COMPONENT_ID}-pg-tab-${activeRunMode}`}
+            style={s.commandPre}
+          >{routerText}</pre>
           </div>
         </div>
       )}
@@ -4144,7 +4161,13 @@ export const Playground = ({ config }) => {
                 {renderCopyLabel(curlCopied)}
               </button>
             </div>
-            <pre className="sg-cmd-pre" style={s.commandPre}>{curlText}</pre>
+            <pre
+            className="sg-cmd-pre"
+            role="tabpanel"
+            id={`${DEPLOYMENT_COMPONENT_ID}-pg-panel`}
+            aria-labelledby={`${DEPLOYMENT_COMPONENT_ID}-pg-tab-${activeRunMode}`}
+            style={s.commandPre}
+          >{curlText}</pre>
           </div>
           {pdRouter && (
             <p style={{ fontSize: 11, opacity: 0.85, marginTop: 8 }}>
@@ -4381,7 +4404,11 @@ export const Playground = ({ config }) => {
                     ...s.primaryBtn,
                     textDecoration: "none",
                     display: "inline-flex", alignItems: "center", gap: "6px",
-                    opacity: submitReady ? 1 : 0.4,
+                    ...(submitReady ? {} : {
+                      background: isDark ? "#2d2d2f" : "#ebebec",
+                      borderColor: isDark ? "#3f3f42" : "#d4d4d8",
+                      color: isDark ? "#b4b4b8" : "#52525b",
+                    }),
                     cursor: submitReady ? "pointer" : "not-allowed",
                   }}
                 >
