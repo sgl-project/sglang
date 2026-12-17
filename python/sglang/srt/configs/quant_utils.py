@@ -2,12 +2,18 @@
 
 import os
 
+# ModelConfig picks the Marlin method for these itself only when --quantization is
+# unset or names a Marlin method, so a model override must not write them into
+# server_args.quantization.
+LOADER_RESOLVED_QUANT_METHODS = frozenset({"awq", "gptq"})
 
-def has_hf_quant_config(model_path: str) -> bool:
+
+def has_hf_quant_config(model_path: str, revision: str | None = None) -> bool:
     """Check if the model path contains hf_quant_config.json file.
 
     Args:
         model_path: Path to the model, can be local path or remote URL.
+        revision: Model revision (branch, tag, or commit) to check on the Hub.
 
     Returns:
         True if hf_quant_config.json exists, False otherwise.
@@ -20,7 +26,9 @@ def has_hf_quant_config(model_path: str) -> bool:
     from huggingface_hub import try_to_load_from_cache
 
     # Check if the model_path is a HuggingFace model ID and exists locally
-    result = try_to_load_from_cache(model_path, "hf_quant_config.json")
+    result = try_to_load_from_cache(
+        model_path, "hf_quant_config.json", revision=revision
+    )
     if isinstance(result, str):
         return True
 
@@ -29,7 +37,7 @@ def has_hf_quant_config(model_path: str) -> bool:
         from huggingface_hub import HfApi
 
         hf_api = HfApi()
-        return hf_api.file_exists(model_path, "hf_quant_config.json")
+        return hf_api.file_exists(model_path, "hf_quant_config.json", revision=revision)
     except Exception:
         return False
 
@@ -40,6 +48,28 @@ def get_quantization_config(hf_config) -> str | None:
     if quantization_config is not None:
         return quantization_config.get("quant_method")
     return None
+
+
+def has_modelopt_mixed_nvfp4_experts(
+    *, hf_config, hf_quant_config: dict, quantization: str | None
+) -> bool:
+    """A Mistral Large 4 modelopt_mixed checkpoint on SM100 whose routed experts are all NVFP4."""
+    # Checked before the imports so other quantizations never load modelopt_quant.
+    if quantization != "modelopt_mixed":
+        return False
+    from sglang.srt.configs.model_config import is_mistral_large_4
+    from sglang.srt.layers.quantization.modelopt_quant import (
+        ModelOptMixedPrecisionConfig,
+    )
+    from sglang.srt.runtime_context import get_platform
+
+    return (
+        is_mistral_large_4(hf_config)
+        and get_platform().is_sm100
+        and ModelOptMixedPrecisionConfig.has_nvfp4_routed_experts(
+            hf_quant_config, quantization
+        )
+    )
 
 
 def has_fp8_weights_in_checkpoint(model_path: str) -> bool:

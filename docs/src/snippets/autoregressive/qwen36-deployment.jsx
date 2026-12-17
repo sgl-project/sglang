@@ -12,6 +12,7 @@ export const Qwen36Deployment = () => {
         { id: 'xeon', label: 'XEON', default: false },
         { id: 'rtx-spark', label: 'RTX Spark', default: false },
         { id: 'a3', label: 'A3 (NPU)', default: false },
+        { id: 'arc_b', label: 'BMG', default: false },
       ],
     },
     // Atlas 800I A3: 1 card = 2 dies, so --tp-size is twice the card count.
@@ -42,6 +43,9 @@ export const Qwen36Deployment = () => {
       // RTX Spark only has a validated NVFP4 recipe (35B-A3B).
       getDynamicItems: (values) => {
         if (values.hardware === 'a3') {
+          return [{ id: 'bf16', label: 'BF16', default: true }];
+        }
+        if (values.hardware === 'arc_b') {
           return [{ id: 'bf16', label: 'BF16', default: true }];
         }
         if (values.hardware === 'rtx-spark') {
@@ -82,11 +86,12 @@ export const Qwen36Deployment = () => {
       getDynamicItems: (values) => {
         const isXeon = values.hardware === 'xeon';
         const isSpark = values.hardware === 'rtx-spark';
-        const noSpec = isXeon || isSpark;
+        const isArcB = values.hardware === 'arc_b';
+        const noSpec = isXeon || isSpark || isArcB;
         return [
           { id: 'disabled', label: 'Disabled', default: noSpec },
           { id: 'enabled', label: 'Enabled', default: !noSpec, disabled: noSpec,
-            disabledReason: isXeon ? 'Speculative decoding is not supported on Xeon' : isSpark ? 'Speculative decoding is not validated on RTX Spark' : '' },
+            disabledReason: isXeon ? 'Speculative decoding is not supported on Xeon' : isSpark ? 'Speculative decoding is not validated on RTX Spark' : isArcB ? 'Speculative decoding is not enabled for this BMG recipe' : '' },
         ];
       },
       commandRule: (value, values) => {
@@ -99,7 +104,7 @@ export const Qwen36Deployment = () => {
     mambaCache: {
       name: 'mambaCache',
       title: 'Mamba Radix Cache',
-      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3',
+      condition: (values) => values.hardware !== 'xeon' && values.hardware !== 'a3' && values.hardware !== 'arc_b',
       getDynamicItems: (values) => {
         const mtpEnabled = values.speculative === 'enabled';
         if (values.hardware === 'rtx-spark') {
@@ -132,6 +137,7 @@ export const Qwen36Deployment = () => {
       b200: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       b300: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       xeon: { bf16: { tp: 3 },           fp8: { tp: 3 } },
+      arc_b: { bf16: { tp: 4, mem: 0.8 } },
       'rtx-spark': { nvfp4: { tp: 1, mem: 0.8 } },
     },
     '27b': {
@@ -141,6 +147,7 @@ export const Qwen36Deployment = () => {
       b200: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       b300: { bf16: { tp: 1, mem: 0.8 }, fp8: { tp: 1, mem: 0.8 }, nvfp4: { tp: 1 } },
       xeon: { bf16: { tp: 6 },           fp8: { tp: 6 } },
+      arc_b: { bf16: { tp: 4, mem: 0.8 } },
     },
   };
 
@@ -195,7 +202,15 @@ export const Qwen36Deployment = () => {
   }, [values.speculative, values.hardware, values.modelSize]);
 
   const handleRadioChange = (optionName, value) => {
-    setValues((prev) => ({ ...prev, [optionName]: value }));
+    setValues((prev) => {
+      const next = { ...prev, [optionName]: value };
+      if (optionName === 'hardware' && value === 'arc_b') {
+        next.reasoning = 'disabled';
+        next.toolcall = 'disabled';
+        next.speculative = 'disabled';
+      }
+      return next;
+    });
   };
 
   const generateCommand = () => {
@@ -235,8 +250,9 @@ export const Qwen36Deployment = () => {
       mambaCache: speculative === 'enabled' ? 'v2' : values.mambaCache,
     };
 
-    // RTX Spark (35B-A3B NVFP4 only): user-tested recipe; single GPU, no --attention-backend,
-    // flashinfer_cutlass MoE runner, --mem-fraction-static 0.8, no speculative decoding.
+    // RTX Spark (35B-A3B NVFP4 only): single GPU, no --attention-backend,
+    // marlin MoE runner (keeps 16-bit activations for W4A16_NVFP4 MoE layers),
+    // --mem-fraction-static 0.8, no speculative decoding.
     if (hardware === 'rtx-spark') {
       let cmd = `sglang serve --model-path nvidia/Qwen3.6-${sizeConfig.baseName}-NVFP4`;
       const reasoningRule = options.reasoning.commandRule(values.reasoning);
@@ -245,7 +261,7 @@ export const Qwen36Deployment = () => {
       if (toolcallRule) cmd += ` \\\n  ${toolcallRule}`;
       cmd += ` \\\n  --mamba-radix-cache-strategy extra_buffer`;
       cmd += ` \\\n  --mem-fraction-static ${hwConfig.mem}`;
-      cmd += ` \\\n  --moe-runner-backend flashinfer_cutlass`;
+      cmd += ` \\\n  --moe-runner-backend marlin`;
       return cmd;
     }
 
@@ -276,6 +292,8 @@ export const Qwen36Deployment = () => {
     let cmd = `sglang serve --model-path ${modelName}`;
     if (hardware === 'xeon') {
       cmd += ` \\\n  --device cpu \\\n  --disable-overlap-schedule`;
+    } else if (hardware === 'arc_b') {
+      cmd += ` \\\n  --device xpu \\\n  --linear-attn-backend intel_xpu \\\n  --attention-backend intel_xpu`;
     }
     if (hwConfig.tp > 1) {
       cmd += ` \\\n  --tp ${hwConfig.tp}`;
@@ -297,20 +315,23 @@ export const Qwen36Deployment = () => {
     if (hwConfig.mem !== undefined) {
       cmd += ` \\\n  --mem-fraction-static ${hwConfig.mem}`;
     }
+    if (hardware === 'arc_b') {
+      cmd += ` \\\n  --host 127.0.0.1 --port 30000`;
+    }
     return cmd;
   };
 
   const containerStyle = { maxWidth: '900px', margin: '0 auto', display: 'flex', flexDirection: 'column', gap: '4px' };
-  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}`, borderLeft: `3px solid ${isDark ? '#E85D4D' : '#D45D44'}`, borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '12px', background: isDark ? '#1f2937' : '#fff' };
-  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '140px', flexShrink: 0, color: isDark ? '#e5e7eb' : 'inherit' };
+  const cardStyle = { padding: '8px 12px', border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}`, borderLeft: '3px solid #D45D44', borderRadius: '4px', display: 'flex', alignItems: 'center', gap: '12px', background: isDark ? '#242424' : '#ffffff' };
+  const titleStyle = { fontSize: '13px', fontWeight: '600', minWidth: '140px', flexShrink: 0, color: isDark ? '#ededed' : 'inherit' };
   const itemsStyle = { display: 'flex', rowGap: '2px', columnGap: '6px', flexWrap: 'wrap', alignItems: 'center', flex: 1 };
-  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#9ca3af' : '#d1d5db'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', flex: 1, background: isDark ? '#374151' : '#fff', color: isDark ? '#e5e7eb' : 'inherit' };
+  const labelBaseStyle = { padding: '4px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '3px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '13px', transition: 'all 0.2s', userSelect: 'none', minWidth: '45px', textAlign: 'center', flex: 1, background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : 'inherit' };
   const checkedStyle = { background: '#D45D44', color: 'white', borderColor: '#D45D44' };
   const disabledStyle = { cursor: 'not-allowed', opacity: 0.4 };
-  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#111827' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#e5e7eb' : '#374151', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#374151' : '#e5e7eb'}` };
+  const commandDisplayStyle = { flex: 1, padding: '12px 16px', background: isDark ? '#141415' : '#f5f5f5', borderRadius: '6px', fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: '12px', lineHeight: '1.5', color: isDark ? '#ededed' : '#171717', whiteSpace: 'pre-wrap', overflowX: 'auto', margin: 0, border: `1px solid ${isDark ? '#323232' : '#e5e5e5'}` };
 
   return (
-    <div style={containerStyle} className="not-prose">
+    <div style={containerStyle} className="not-prose sg-command-visualizer sg-legacy-plate">
       {Object.entries(options).map(([key, option]) => {
         if (typeof option.condition === 'function' && !option.condition(values)) return null;
         const items = resolveItems(option, values);

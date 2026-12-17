@@ -3,13 +3,10 @@ import logging
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
-import orjson
+import meteorjson
 
-from sglang.srt.entrypoints.search.exa_client import (
-    ExaClient,
-    ExaSearchConfig,
-)
-from sglang.srt.environ import envs
+from sglang.srt.entrypoints.search.backend import create_web_search_backend
+from sglang.srt.entrypoints.search.base import SearchClient
 from sglang.srt.utils import print_info_once, print_warning_once
 
 if TYPE_CHECKING:
@@ -26,20 +23,16 @@ class Tool(ABC):
 
 
 class HarmonyBrowserTool(Tool):
-    def __init__(self, client: ExaClient | None = None):
-        self.enabled = True
-        if client is not None:
-            self.exa_client = client
-            print_info_once("Browser tool initialized")
+    def __init__(self, client: SearchClient | None = None):
+        self.client = client if client is not None else create_web_search_backend()
+        self.enabled = self.client is not None
+        if not self.enabled:
+            print_warning_once(
+                "Native web search is not configured (set SGLANG_WEB_SEARCH_PROVIDER "
+                "or a provider API key), browsing is disabled"
+            )
             return
 
-        api_key = envs.EXA_API_KEY.get()
-        if not api_key:
-            self.enabled = False
-            print_warning_once("EXA_API_KEY is not set, browsing is disabled")
-            return
-
-        self.exa_client = ExaClient(api_key, config=ExaSearchConfig.from_env())
         print_info_once("Browser tool initialized")
 
     async def get_result(self, context: "ConversationContext") -> Any:
@@ -51,7 +44,7 @@ class HarmonyBrowserTool(Tool):
             raise ValueError("No browser tool call found")
 
         try:
-            args = orjson.loads(last_msg.content[0].text)
+            args = meteorjson.loads(last_msg.content[0].text)
             result_text = await self._dispatch_browser_call(context, recipient, args)
         except Exception as exc:
             logger.exception("Browser tool call failed")
@@ -68,13 +61,15 @@ class HarmonyBrowserTool(Tool):
             query = args.get("query")
             if not query:
                 raise ValueError("browser.search requires a query")
-            data = await self.exa_client.search(query)
+            data = await self.client.search(query)
             return self._format_search_results(context, query, data)
 
         if recipient == "browser.open":
             url = self._resolve_url(context, args)
-            data = await self.exa_client.contents([url])
-            return self._format_page_contents(context, url, data)
+            page, error = await self._fetch_page(url)
+            if page is None:
+                return error
+            return self._format_page_contents(context, url, page)
 
         if recipient == "browser.find":
             pattern = args.get("pattern")
@@ -85,11 +80,7 @@ class HarmonyBrowserTool(Tool):
         raise ValueError(f"Unknown browser action: {recipient}")
 
     def _browser_state(self, context: "ConversationContext") -> dict[str, Any]:
-        state = getattr(context, "_sglang_exa_browser_state", None)
-        if state is None:
-            state = {"pages": {}, "page_text": {}}
-            setattr(context, "_sglang_exa_browser_state", state)
-        return state
+        return context.tool_state.setdefault("browser", {"pages": {}, "page_text": {}})
 
     def _format_search_results(
         self, context: "ConversationContext", query: str, data: dict[str, Any]
@@ -101,7 +92,7 @@ class HarmonyBrowserTool(Tool):
         results = data.get("results") or []
         request_id = data.get("requestId")
         if request_id:
-            logger.debug("Exa search request id: %s", request_id)
+            logger.debug("Web search request id: %s", request_id)
         lines = [f"Search results for: {query}"]
         lines.append("Use browser.open with the cursor number to inspect a result.")
 
@@ -122,21 +113,29 @@ class HarmonyBrowserTool(Tool):
             lines.append("No results found.")
         return "\n".join(lines)
 
+    async def _fetch_page(self, url: str) -> tuple[dict[str, Any] | None, str | None]:
+        """The page at ``url``, or a message explaining the failure.
+
+        A failure never becomes page text, which a later browser.find would match.
+        """
+        results = (await self.client.contents([url])).get("results") or []
+        if not results:
+            return None, f"No page contents returned for {url}."
+        page = results[0]
+        if page.get("error") is not None:
+            return None, f"Unable to open {url}: {page['error']}"
+        return page, None
+
     def _format_page_contents(
-        self, context: "ConversationContext", url: str, data: dict[str, Any]
+        self, context: "ConversationContext", url: str, page: dict[str, Any]
     ) -> str:
         state = self._browser_state(context)
-        results = data.get("results") or []
-        if not results:
-            return f"No page contents returned for {url}."
-
-        page = results[0]
         cursor = self._cursor_for_url(state, url)
         if cursor:
             state["pages"][cursor] = page
         title = page.get("title") or "Untitled"
         page_url = page.get("url") or url
-        text = page.get("text") or self._best_snippet(page) or page.get("summary") or ""
+        text = self._page_text(page)
         if cursor:
             state["page_text"][cursor] = text
 
@@ -159,25 +158,18 @@ class HarmonyBrowserTool(Tool):
             text = state["page_text"].get(cursor)
             if text is None:
                 url = self._resolve_url(context, args)
-                data = await self.exa_client.contents([url])
-                self._format_page_contents(context, url, data)
+                page, error = await self._fetch_page(url)
+                if page is None:
+                    return error
+                self._format_page_contents(context, url, page)
                 text = state["page_text"].get(cursor, "")
             return self._format_matches(pattern, text)
 
         if args.get("url"):
-            url = self._resolve_url(context, args)
-            data = await self.exa_client.contents([url])
-            results = data.get("results") or []
-            if not results:
-                return f"No page contents returned for {url}."
-            page = results[0]
-            text = (
-                page.get("text")
-                or self._best_snippet(page)
-                or page.get("summary")
-                or ""
-            )
-            return self._format_matches(pattern, text)
+            page, error = await self._fetch_page(self._resolve_url(context, args))
+            if page is None:
+                return error
+            return self._format_matches(pattern, self._page_text(page))
 
         searchable_text = "\n\n".join(
             self._best_snippet(page) for page in state["pages"].values()
@@ -216,6 +208,9 @@ class HarmonyBrowserTool(Tool):
             if page.get("url") == url or page.get("id") == url:
                 return cursor
         return None
+
+    def _page_text(self, page: dict[str, Any]) -> str:
+        return page.get("text") or self._best_snippet(page) or page.get("summary") or ""
 
     def _best_snippet(self, result: dict[str, Any]) -> str:
         highlights = result.get("highlights") or []
@@ -277,7 +272,3 @@ class HarmonyPythonTool(Tool):
         async for msg in self.python_tool.process(last_msg):
             tool_output_msgs.append(msg)
         return tool_output_msgs
-
-    @property
-    def tool_config(self) -> Any:
-        return self.python_tool.tool_config

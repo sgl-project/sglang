@@ -8,13 +8,17 @@ and the probability values are the same."""
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 import sglang.kernels.ops.sampling.topk as topk_ops
+from sglang.kernels.ops.speculative.dspark import dspark_accept
 from sglang.srt.runtime_context import get_context
+from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_params import TOP_K_ALL
 from sglang.srt.speculative.dflash_utils import (
     _adjust_top_p_for_top_k,
     _dflash_top_p_renorm_prob,
@@ -23,6 +27,10 @@ from sglang.srt.speculative.dflash_utils import (
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=45, stage="base-b", runner_config="1-gpu-small")
+from sglang.test.verify_probs_utils import (
+    _random_logits,
+    _sampler_min_p,
+)
 
 _DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
 _DRAFT_TOKEN_NUM = 8
@@ -56,8 +64,8 @@ def _case(device, logits, top_ks, *, need_top_p, seed, temperature=None):
         temperatures=temperatures.view(-1, 1),
         top_ks=torch.tensor(top_ks, dtype=torch.int32, device=device),
         top_ps=0.5 + 0.5 * torch.rand((bs,), generator=g, device=device),
-        need_top_k_sampling=True,
-        need_top_p_sampling=need_top_p,
+        facts=SamplingFacts(need_top_k=True, need_top_p=need_top_p),
+        sampling_seeds=None,
     )
     uniform = top_ks[0] if len(set(top_ks)) == 1 else None
     return dict(
@@ -80,17 +88,12 @@ def _reference(next_token_logits, sampling_info, draft_token_num, bs, max_top_k,
     ranks = torch.arange(max_top_k, device=scaled.device)[None, :]
     top_vals = top_vals.masked_fill(ranks >= top_ks[:, None], float("-inf"))
     top_probs = F.softmax(top_vals, dim=-1)
-    if info.need_top_p_sampling:
+    if info.facts.need_top_p:
         top_ps = torch.repeat_interleave(info.top_ps, draft_token_num, dim=0)
         top_ps = _adjust_top_p_for_top_k(top_vals, scaled, top_ps[:, None])
         top_probs = _dflash_top_p_renorm_prob(top_probs, top_ps.squeeze(-1))
     probs = torch.zeros_like(scaled).scatter_(1, top_ids, top_probs)
     return probs.view(bs, draft_token_num, -1)
-
-
-def _random_logits(device, rows, vocab, seed):
-    g = torch.Generator(device=device).manual_seed(seed)
-    return 4.0 * torch.randn((rows, vocab), generator=g, device=device)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -217,6 +220,57 @@ def test_torch_fallback(device, monkeypatch):
     kwargs = _case(device, logits, top_ks, need_top_p=need_top_p, seed=12)
     got = build_speculative_verify_target_probs(**kwargs)
     torch.testing.assert_close(got, _reference(**kwargs), rtol=0, atol=0)
+
+
+def test_dspark_accept_min_p_does_not_depend_on_the_batch():
+    """A min-p request verifies against the same filtered distribution alone and
+    batched with a top-k request (DSpark's accept, also DFlash's selector draft)."""
+    # The accept picks its kernels by platform, not by tensor device.
+    device = _DEVICES[-1]
+    width, vocab = 3, 16
+    # Unit-scale logits, so min-p keeps several tokens per row.
+    logits = _random_logits(device, 2 * width, vocab, seed=41) / 4
+
+    class _Stop(Exception):
+        pass
+
+    def verify_target_probs(bs):
+        info = SimpleNamespace(
+            temperatures=torch.ones((bs, 1), device=device),
+            top_ks=torch.tensor([TOP_K_ALL, 4][:bs], dtype=torch.int32, device=device),
+            top_ps=torch.ones(bs, device=device),
+            min_ps=torch.tensor([0.2, 0.0][:bs], device=device),
+            facts=SamplingFacts(need_top_k=bs == 2, need_min_p=True),
+            sampling_seeds=None,
+        )
+        seen = []
+
+        def sample(*, target_probs, **_):
+            seen.append(target_probs)
+            raise _Stop
+
+        with (
+            patch.object(dspark_accept, "chain_speculative_sampling_triton", sample),
+            pytest.raises(_Stop),
+        ):
+            dspark_accept.accept_sampling(
+                candidates=torch.zeros((bs, width), dtype=torch.int64, device=device),
+                target_logits=logits[: bs * width],
+                draft_probs=torch.zeros((bs, width - 1, vocab), device=device),
+                sampling_info=info,
+                draft_input=SimpleNamespace(max_top_k=None, uniform_top_k_value=None),
+                gamma=width - 1,
+                verify_num_draft_tokens=width,
+            )
+        return seen[0][0]
+
+    alone, batched = verify_target_probs(1), verify_target_probs(2)
+    want = _sampler_min_p(
+        torch.softmax(logits[:width], dim=-1), torch.full((width,), 0.2, device=device)
+    )
+    for got in (alone, batched):
+        assert torch.equal(got > 0, want > 0)
+        torch.testing.assert_close(got, want)
 
 
 if __name__ == "__main__":
