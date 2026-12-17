@@ -175,6 +175,7 @@ from sglang.srt.managers.io_struct import (
     GetWeightsByNameReqInput,
     InitWeightsSendGroupForRemoteInstanceReqInput,
     InitWeightsUpdateGroupReqInput,
+    LiveUpdateReqInput,
     LoadLoRAAdapterFromTensorsReqInput,
     LoadLoRAAdapterReqInput,
     OpenSessionReqInput,
@@ -935,6 +936,11 @@ async def server_info(request: Request):
     ] = await _global_state.tokenizer_manager.get_internal_state()
 
     server_args = _global_state.tokenizer_manager.server_args
+    extra_info: Dict[str, Any] = {}
+    if server_args.enable_live_update:
+        extra_info["live_update"] = (
+            _global_state.tokenizer_manager.get_live_update_status()
+        )
 
     chat = request.app.state.openai_serving_chat
     return msgspec_to_builtins(
@@ -948,6 +954,7 @@ async def server_info(request: Request):
                 # sgl-router's /v1/messages reads it to place inline system turns.
                 "supports_inline_system": chat.supports_inline_system,
                 "supports_mistral_common_thinking": chat.supports_mistral_common_thinking,
+                **extra_info,
             }
         )
     )
@@ -1713,6 +1720,23 @@ async def pd_role_switch(
         msgspec_to_builtins(result),
         status_code=HTTPStatus.OK if result.success else HTTPStatus.BAD_REQUEST,
     )
+
+
+@app.api_route("/live_update", methods=["POST"])
+async def live_update(obj: Annotated[LiveUpdateReqInput, Body()], request: Request):
+    """Check, prepare, commit, roll back, or warm-restart a live code update (#55337).
+    Requires --enable-live-update and --admin-api-key."""
+    try:
+        result = await _global_state.tokenizer_manager.live_update(obj, request)
+    except Exception as e:
+        return _create_error_response(e)
+    if result.success:
+        status_code = HTTPStatus.OK
+    elif result.error_code == "not_implemented":
+        status_code = HTTPStatus.NOT_IMPLEMENTED
+    else:
+        status_code = HTTPStatus.BAD_REQUEST
+    return ORJSONResponse(msgspec_to_builtins(result), status_code=status_code)
 
 
 @app.api_route("/load_lora_adapter", methods=["POST"])
