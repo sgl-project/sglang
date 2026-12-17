@@ -179,6 +179,7 @@ class SchedulePlanner:
                     uniboost_gamma,
                     self.uniboost_gamma_ada,
                     uniboost_rank_invariant,
+                    priority_sign,
                 )
             raise ValueError(f"No ranker for schedule_policy: {p}")
 
@@ -510,6 +511,10 @@ class SchedulePlanner:
             + waiting_queue[plan.window :]
             + [r for r in window if r.rid in temporary_deprioritized]
         )
+        if self._priority_fcfs.priority_sign is not None:
+            # Shared-prefix followers wait at the end of their own priority.
+            priority_sign = self._priority_fcfs.priority_sign
+            waiting_queue.sort(key=lambda r: r.priority * priority_sign)
 
     def poll_storage_prefetches(self, waiting_queue: Iterable[Req]) -> None:
         """Observe finished storage prefetches before ranking. Completion is
