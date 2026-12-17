@@ -1805,6 +1805,26 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertEqual(
             _mamba_radix_cache_resolution(_view(disable_radix_cache=True)), {}
         )
+        # Without paging, overlap scheduling alone decides the strategy.
+        self.assertEqual(
+            _mamba_radix_cache_resolution(
+                _view(page_size=1, disable_overlap_schedule=False)
+            ),
+            {
+                "uses_mamba_radix_cache": True,
+                "mamba_radix_cache_strategy": "extra_buffer",
+            },
+        )
+        self.assertEqual(
+            _mamba_radix_cache_resolution(
+                _view(page_size=1, disable_overlap_schedule=True)
+            ),
+            {
+                "uses_mamba_radix_cache": True,
+                "mamba_radix_cache_strategy": "no_buffer",
+                "disable_overlap_schedule": True,
+            },
+        )
 
     def test_dsa_family_detection_and_backend_guards(self):
         mistral = SimpleNamespace(

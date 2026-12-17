@@ -9,6 +9,7 @@ register_npu_ci(
     est_time=450,
     suite="full-test-1-npu-a3",
     nightly=True,
+    disabled="Needs an Ascend Mamba2 backend; AscendMamba2AttnBackend on main is a stub.",
 )
 
 

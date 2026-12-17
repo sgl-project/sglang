@@ -6,7 +6,12 @@ from sglang.test.ascend.test_ascend_utils import NEMOTRON_NANO_12B_V2_VL_WEIGHTS
 from sglang.test.ascend.vlm_utils import TestVLMModels
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=450, suite="full-test-1-npu-a3", nightly=True)
+register_npu_ci(
+    est_time=450,
+    suite="full-test-1-npu-a3",
+    nightly=True,
+    disabled="Needs an Ascend Mamba2 backend; AscendMamba2AttnBackend on main is a stub.",
+)
 
 
 class TestNemotronNano12BV2VLModels(TestVLMModels):
@@ -33,8 +38,13 @@ class TestNemotronNano12BV2VLModels(TestVLMModels):
 
     @classmethod
     def setUpClass(cls):
-        with patch.dict(os.environ, {"ASCEND_USE_FIA": "1"}):
-            super().setUpClass()
+        # Keep the patch active until the class finishes: exiting it right
+        # after setUpClass would also restore OPENAI_API_KEY, which the base
+        # class sets for the authenticated server.
+        env_patch = patch.dict(os.environ, {"ASCEND_USE_FIA": "1"})
+        env_patch.start()
+        cls.addClassCleanup(env_patch.stop)
+        super().setUpClass()
 
     def test_vlm_mmmu_benchmark(self):
         self._run_vlm_mmmu_test()
