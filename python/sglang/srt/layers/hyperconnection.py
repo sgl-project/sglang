@@ -84,8 +84,9 @@ class GroupedGemmaRMSNorm(nn.Module):
                 return grouped_gemma_rmsnorm(
                     x, self.weight, self.group_size, self.variance_epsilon
                 )
-        elif (
+        if (
             self._jit_group_size is not None
+            and not _is_npu
             and x.is_cuda
             and x.dtype in (torch.bfloat16, torch.float16)
         ):
