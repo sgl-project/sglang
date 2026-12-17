@@ -181,4 +181,29 @@ def _ergo_overrides(server_args: Any, hf_config: Any) -> dict:
     alg = (cfg.speculative_algorithm or "").upper()
     if alg == "DSPARK" and cfg.speculative_draft_kv_cache_dtype in (None, "auto"):
         overrides["speculative_draft_kv_cache_dtype"] = "bf16"
+    if not on_rocm and cfg.moe_runner_backend == "flashinfer_prims_ts":
+        _apply_flashinfer_prims_ts_overrides(server_args, cfg, hf_config, overrides)
     return overrides
+
+
+def _apply_flashinfer_prims_ts_overrides(
+    server_args: Any, cfg: Any, hf_config: Any, overrides: dict
+) -> None:
+    checkpoint_quant = get_quantization_config(hf_config)
+    quant = cfg.quantization or checkpoint_quant
+    if quant != "mxfp8" and not (quant == "mxfp4" and checkpoint_quant == "mxfp4"):
+        raise ValueError(
+            "flashinfer_prims_ts requires MXFP8 or a static MXFP4 checkpoint."
+        )
+    if not get_platform().is_sm100:
+        raise ValueError("flashinfer_prims_ts requires SM100-family GPUs.")
+    if cfg.ep_size <= 1:
+        raise ValueError("flashinfer_prims_ts requires --ep-size > 1.")
+    a2a_backend = cfg.moe_a2a_backend or "none"
+    if a2a_backend != "none":
+        raise ValueError(
+            "flashinfer_prims_ts requires --moe-a2a-backend none "
+            f"(all-reduce EP); got {a2a_backend!r}."
+        )
+    if server_args.moe_a2a_backend is None:
+        overrides["moe_a2a_backend"] = "none"
