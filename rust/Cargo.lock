@@ -4331,6 +4331,7 @@ dependencies = [
  "fastokens",
  "futures",
  "hf-hub",
+ "jsonschema 0.58.6",
  "minijinja",
  "regex",
  "serde",

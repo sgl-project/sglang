@@ -8,7 +8,7 @@ use super::pydantic_dump::{
 };
 use super::template_context::{
     CONTEXT_TOKENS, decline_reserved_kwargs, has_negative_zero, prepare_model_jinja_args,
-    render_model_jinja, template_tools,
+    render_model_jinja, request_chat_template_error, template_tools,
 };
 use crate::chat_protocol::is_media_part_type;
 use crate::render::RenderError;
@@ -32,18 +32,15 @@ pub(crate) fn render(
         return Err("Messages cannot be empty.".into());
     }
     let args = prepare_model_jinja_args(&request, defaults, |kwargs| {
-        if request["chat_template_kwargs"]
-            .as_object()
-            .is_some_and(|own| own.contains_key("chat_template"))
-        {
-            return Err("Request-supplied chat_template is not allowed.".into());
+        if let Some(message) = request_chat_template_error(&request, Some(defaults)) {
+            return Err(message.into());
         }
         decline_reserved_kwargs(kwargs)
     })?;
     if let Some(key) = CONTEXT_TOKENS.iter().find(|key| args.contains_key(**key)) {
         return Err(RenderError::Declined(format!("chat_template_kwargs.{key}")));
     }
-    let tools = template_tools(&request, true)?;
+    let tools = template_tools(&request)?;
     let mut messages = prepare_messages(messages)?;
     let prefix = split_continuation(&mut messages, continuing);
     if messages.is_empty() {
@@ -61,7 +58,7 @@ pub(crate) fn render(
 }
 
 fn prepare_messages(messages: Vec<Value>) -> Result<Vec<Value>, RenderError> {
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let mut messages: Vec<Value> = messages.iter().map(engine_message).collect();
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }

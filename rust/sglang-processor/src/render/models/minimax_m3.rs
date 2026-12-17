@@ -55,7 +55,7 @@ pub(crate) fn render(
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let mut messages: Vec<Value> = messages.iter().map(engine_message).collect();
     validate(&request, &messages).map_err(RenderError::Failed)?;
     let args = prepare_model_jinja_args_with_normalizer(
         &request,
@@ -78,7 +78,7 @@ pub(crate) fn render(
             Ok(())
         },
     )?;
-    let tools = template_tools(&request, true)?;
+    let tools = template_tools(&request)?;
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }

@@ -42,7 +42,7 @@ pub(crate) fn render(
     };
     let mut messages = messages
         .into_iter()
-        .map(|message| prepare_message(engine_message(message)))
+        .map(|message| prepare_message(engine_message(&message)))
         .collect::<Result<Vec<_>, _>>()?;
     let request = &request;
     // `_handle_last_assistant_message`, which K3 runs only to continue the turn.
@@ -111,14 +111,6 @@ pub(crate) fn render(
     };
     // `_effective_tools`: the request's and system turns' declarations.
     let has_tools = tools.is_some() || messages.iter().any(|m| m.get("tools").is_some());
-    // `_validate_request` rejects a required choice without tools.
-    if !has_tools
-        && request["tool_choice"]
-            .as_str()
-            .is_some_and(|choice| choice.eq_ignore_ascii_case("required"))
-    {
-        return Err("tool_choice required needs tools".into());
-    }
     let named_tool = request["tool_choice"]
         .as_object()
         .and_then(|choice| choice.get("function"))
@@ -533,6 +525,20 @@ mod tests {
                 assert!(message.contains("invalid reasoning effort"), "{message}");
             }
             other => panic!("expected invalid effort error, got {other:?}"),
+        }
+
+        let required_without_tools = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tool_choice": "required",
+        });
+        match formatter.render_request(required_without_tools, &HashMap::new()) {
+            Err(TemplateError::Renderer { message }) => {
+                assert_eq!(
+                    message,
+                    "Tools cannot be empty if tool choice is set to required."
+                );
+            }
+            other => panic!("expected required-without-tools error, got {other:?}"),
         }
     }
 }

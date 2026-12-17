@@ -50,7 +50,7 @@ pub(crate) fn render(
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
     let args = prepare_model_jinja_args(&request, defaults, decline_reserved_kwargs)?;
-    let tools = template_tools(&request, true)?;
+    let tools = template_tools(&request)?;
     // Read before `messages` is taken out of the request.
     let continuing = continues_final_message(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
@@ -91,7 +91,7 @@ pub(crate) fn render(
 /// null fields, tool calls dumped, and content as
 /// `process_content_for_template_format` and `normalize_tool_content` leave it.
 fn template_message(message: Value, content_parts: bool) -> Result<Value, RenderError> {
-    let mut message = engine_message(message);
+    let mut message = engine_message(&message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");

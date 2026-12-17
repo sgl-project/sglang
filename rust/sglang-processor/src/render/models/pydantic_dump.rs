@@ -3,8 +3,8 @@
 
 use serde_json::{Map, Value, json};
 
-use super::schema_types::normalize_json_schema_types;
-use crate::chat_protocol::pydantic_bool;
+use super::schema_types::{needs_type_normalization, normalize_json_schema_types};
+use crate::chat_protocol::{pydantic_bool, pydantic_int};
 use crate::render::RenderError;
 
 /// The request's `continue_final_message`, coerced as pydantic's `bool`; or
@@ -30,6 +30,309 @@ pub fn continues_final_message(request: &Value) -> Result<bool, String> {
         }))
 }
 
+fn allows_tool_declarations(message: &Value) -> bool {
+    message["role"].as_str().is_some_and(|role| {
+        matches!(
+            role.to_lowercase().as_str(),
+            "root" | "system" | "developer"
+        )
+    })
+}
+
+fn check_tool_choice<'a>(
+    choice: &Value,
+    tools: impl Iterator<Item = &'a Value>,
+    has_message_tools: bool,
+) -> Result<(), String> {
+    let names: Vec<_> = tools
+        .map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    match choice {
+        Value::String(choice) if choice == "required" && names.is_empty() => {
+            return Err("Tools cannot be empty if tool choice is set to required.".into());
+        }
+        Value::Null => {}
+        Value::String(choice) if matches!(choice.as_str(), "auto" | "required" | "none") => {}
+        Value::Object(choice)
+            if choice.get("type").is_none_or(|kind| kind == "function")
+                && choice.get("function").is_some_and(Value::is_object) =>
+        {
+            if names.is_empty() {
+                return Err(
+                    "Tools cannot be empty if tool choice is set to a specific tool.".into(),
+                );
+            }
+            let wanted = choice["function"].get("name").and_then(Value::as_str);
+            if wanted.is_none() || !names.contains(&wanted) {
+                return Err(format!(
+                    "Tool '{}' not found in tools list.",
+                    wanted.unwrap_or_default()
+                ));
+            }
+        }
+        _ => return Err("invalid tool_choice".into()),
+    }
+    if has_message_tools {
+        let mut seen = std::collections::HashSet::new();
+        if !names.into_iter().all(|name| seen.insert(name)) {
+            return Err("Tool names must be unique across request and message tools.".into());
+        }
+    }
+    Ok(())
+}
+
+/// Validate `Tool` declarations and effective parameter schemas without
+/// allocating normalized tool dumps when callers only need validation.
+pub(in crate::render) fn validate_tools_only(
+    request: &Value,
+    messages: &[Value],
+    allow_unverified_schema_regex: bool,
+) -> Result<(), RenderError> {
+    let declarations = checked_declarations(request, messages).map_err(RenderError::Failed)?;
+    let mut first_regex_tool = None;
+    for (index, (tool, _fields)) in declarations.into_iter().enumerate() {
+        let parameters = &tool["function"]["parameters"];
+        if !parameters.is_null() {
+            let needs_norm = needs_type_normalization(parameters);
+            let has_ids = has_schema_identifiers(parameters);
+            let has_regex = if needs_norm || has_ids {
+                let mut schema = parameters.clone();
+                if needs_norm {
+                    normalize_json_schema_types(&mut schema);
+                }
+                if has_ids {
+                    strip_schema_identifiers(&mut schema);
+                }
+                validate_stripped_schema(index, &schema)?
+            } else {
+                validate_stripped_schema(index, parameters)?
+            };
+            if has_regex {
+                first_regex_tool.get_or_insert(index);
+            }
+        }
+    }
+    decline_unverified_schema_regex(allow_unverified_schema_regex, first_regex_tool)
+}
+
+/// Validate `Tool` declarations and effective parameter schemas as
+/// `OpenAIServingChat._validate_request` does, returning normalized dumps.
+pub(in crate::render) fn validated_tools(
+    request: &Value,
+    messages: &[Value],
+    allow_unverified_schema_regex: bool,
+) -> Result<Vec<Value>, RenderError> {
+    let declarations = checked_declarations(request, messages).map_err(RenderError::Failed)?;
+    let mut prepared = Vec::with_capacity(declarations.len());
+    let mut first_regex_tool = None;
+    for (index, (tool, fields)) in declarations.into_iter().enumerate() {
+        let tool_defer_loading = fields.tool_defer_loading;
+        let function = dump_function(tool, fields);
+        if validate_schema_structure(index, &function["parameters"])? {
+            first_regex_tool.get_or_insert(index);
+        }
+        prepared.push((tool, function, tool_defer_loading));
+    }
+    decline_unverified_schema_regex(allow_unverified_schema_regex, first_regex_tool)?;
+    Ok(prepared
+        .into_iter()
+        .map(|(tool, function, defer_loading)| build_tool_dump(tool, function, defer_loading))
+        .collect())
+}
+
+fn decline_unverified_schema_regex(
+    allow_unverified_schema_regex: bool,
+    first_regex_tool: Option<usize>,
+) -> Result<(), RenderError> {
+    if !allow_unverified_schema_regex && let Some(index) = first_regex_tool {
+        return Err(RenderError::Declined(format!(
+            "Tool {index} tool schema regex requires Python validation"
+        )));
+    }
+    Ok(())
+}
+
+struct FunctionFields<'a> {
+    name: &'a str,
+    strict: Option<bool>,
+    defer_loading: Option<bool>,
+    tool_defer_loading: Option<bool>,
+}
+
+fn checked_declarations<'a>(
+    request: &'a Value,
+    messages: &'a [Value],
+) -> Result<Vec<(&'a Value, FunctionFields<'a>)>, String> {
+    let top = match &request["tools"] {
+        Value::Null => &[][..],
+        Value::Array(tools) => tools.as_slice(),
+        _ => return Err("tools must be an array".into()),
+    };
+    let mut effective = Vec::with_capacity(top.len());
+    for tool in top {
+        effective.push((tool, validate_declaration(tool)?));
+    }
+    for message in messages.iter().filter(|message| message["role"] != "user") {
+        let tools = match message.get("tools") {
+            None | Some(Value::Null) => continue,
+            Some(Value::Array(tools)) => tools,
+            Some(_) => return Err("message tools must be an array".into()),
+        };
+        let used = allows_tool_declarations(message);
+        for tool in tools {
+            let fields = validate_declaration(tool)?;
+            if used {
+                effective.push((tool, fields));
+            }
+        }
+    }
+    check_tool_choice(
+        &request["tool_choice"],
+        effective.iter().map(|(tool, _)| *tool),
+        effective.len() > top.len(),
+    )?;
+    Ok(effective)
+}
+
+fn validate_declaration(tool: &Value) -> Result<FunctionFields<'_>, String> {
+    if tool.get("type").is_some_and(|kind| !kind.is_string())
+        || (!tool["function"]["description"].is_null()
+            && !tool["function"]["description"].is_string())
+    {
+        return Err("invalid tool definition".into());
+    }
+    function_fields(tool)
+}
+
+fn validate_schema_structure(index: usize, parameters: &Value) -> Result<bool, RenderError> {
+    if parameters.is_null() {
+        return Ok(false);
+    }
+    if has_schema_identifiers(parameters) {
+        let mut schema = parameters.clone();
+        strip_schema_identifiers(&mut schema);
+        validate_stripped_schema(index, &schema)
+    } else {
+        validate_stripped_schema(index, parameters)
+    }
+}
+
+fn validate_stripped_schema(index: usize, schema: &Value) -> Result<bool, RenderError> {
+    tool_schema_validator().validate(schema).map_err(|error| {
+        RenderError::Failed(format!(
+            "Tool {index} function has invalid 'parameters' schema: {error}"
+        ))
+    })?;
+    Ok(contains_schema_regex(schema))
+}
+
+/// Whether a JSON Schema uses `pattern` or `patternProperties` in actual
+/// schema-keyword positions (ignoring property names under `properties` /
+/// `$defs` / `definitions` and literal values under `default` / `enum` /
+/// `const` / `examples`). Python validates regex syntax with `re.compile`,
+/// which differs from Rust's `regex` crate.
+fn contains_schema_regex(schema: &Value) -> bool {
+    let Some(map) = schema.as_object() else {
+        return false;
+    };
+    if map.get("pattern").is_some_and(Value::is_string)
+        || map
+            .get("patternProperties")
+            .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+    {
+        return true;
+    }
+    for key in ["properties", "$defs", "definitions", "dependentSchemas"] {
+        if let Some(subschemas) = map.get(key).and_then(Value::as_object)
+            && subschemas.values().any(contains_schema_regex)
+        {
+            return true;
+        }
+    }
+    if let Some(deps) = map.get("dependencies").and_then(Value::as_object)
+        && deps
+            .values()
+            .filter(|v| v.is_object() || v.is_boolean())
+            .any(contains_schema_regex)
+    {
+        return true;
+    }
+    for key in [
+        "additionalProperties",
+        "items",
+        "additionalItems",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "propertyNames",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+        "contentSchema",
+    ] {
+        if let Some(sub) = map.get(key) {
+            if let Some(list) = sub.as_array() {
+                if list.iter().any(contains_schema_regex) {
+                    return true;
+                }
+            } else if contains_schema_regex(sub) {
+                return true;
+            }
+        }
+    }
+    for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+        if let Some(list) = map.get(key).and_then(Value::as_array)
+            && list.iter().any(contains_schema_regex)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate the bundled meta-schema, never compile or resolve client schemas.
+fn tool_schema_validator() -> &'static jsonschema::Validator {
+    static VALIDATOR: std::sync::LazyLock<jsonschema::Validator> = std::sync::LazyLock::new(|| {
+        jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .with_format("regex", |_| true)
+            .with_format("uri", |_| true)
+            .with_format("uri-reference", |_| true)
+            .build(&json!({"$ref":"https://json-schema.org/draft/2020-12/schema"}))
+            .expect("bundled Draft 2020-12 meta-schema")
+    });
+    &VALIDATOR
+}
+
+fn has_schema_identifiers(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            ["$id", "$anchor", "$dynamicAnchor"]
+                .iter()
+                .any(|key| fields.contains_key(*key))
+                || fields.values().any(has_schema_identifiers)
+        }
+        Value::Array(items) => items.iter().any(has_schema_identifiers),
+        _ => false,
+    }
+}
+
+/// `without_schema_identifiers`: validation ignores these keywords, while
+/// the normalized schema passed to the template and sampling keeps them.
+fn strip_schema_identifiers(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for key in ["$id", "$anchor", "$dynamicAnchor"] {
+                fields.shift_remove(key);
+            }
+            fields.values_mut().for_each(strip_schema_identifiers);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_schema_identifiers),
+        _ => {}
+    }
+}
+
 /// `_handle_last_assistant_message`: strip a continued assistant prefix, or
 /// rewrite a final assistant turn to `user` when `reasoning_content` is null.
 pub(crate) fn split_continuation(messages: &mut Vec<Value>, continuing: bool) -> String {
@@ -51,40 +354,47 @@ pub(crate) fn split_continuation(messages: &mut Vec<Value>, continuing: bool) ->
 
 /// Lowercase roles, promote assistant `reasoning` (`_reasoning_alias`), drop
 /// unknown/null fields, and blank null content.
-pub(super) fn engine_message(message: Value) -> Value {
-    let mut message = match message {
-        Value::Object(message) => message,
-        _ => Map::new(),
-    };
-    let role = message
+pub(in crate::render) fn engine_message(message: &Value) -> Value {
+    let empty = Map::new();
+    let input = message.as_object().unwrap_or(&empty);
+    let role = input
         .get("role")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_lowercase();
-    if role == "assistant"
-        && message.get("reasoning_content").is_none_or(Value::is_null)
-        && let Some(reasoning) = message
-            .get_mut("reasoning")
-            .filter(|v| v.is_string())
-            .map(Value::take)
-    {
-        message.insert("reasoning_content".into(), reasoning);
-    }
-    let kept: &[&str] = if role == "user" {
-        &["content"]
-    } else {
-        &[
-            "content",
+    let content = input.get("content").filter(|value| !value.is_null());
+    let mut message = Map::new();
+    // Pydantic's model_dump emits fields in declaration order.
+    message.insert("role".into(), role.clone().into());
+    message.insert(
+        "content".into(),
+        content.cloned().unwrap_or_else(|| "".into()),
+    );
+    if role != "user" {
+        for key in [
             "tool_call_id",
             "name",
+            "phase",
             "reasoning_content",
             "tool_calls",
             "tools",
-        ]
-    };
-    message.retain(|key, value| kept.contains(&key.as_str()) && !value.is_null());
-    message.insert("role".into(), role.into());
-    message.entry("content").or_insert_with(|| "".into());
+            "prefix",
+        ] {
+            let value = input.get(key).filter(|value| !value.is_null()).or_else(|| {
+                (key == "reasoning_content" && role == "assistant")
+                    .then(|| input.get("reasoning").filter(|v| v.is_string()))
+                    .flatten()
+            });
+            if let Some(value) = value {
+                let value = if key == "prefix" {
+                    pydantic_bool(value).map_or_else(|_| value.clone(), Value::from)
+                } else {
+                    value.clone()
+                };
+                message.insert(key.into(), value);
+            }
+        }
+    }
     if let Some(Value::Array(calls)) = message.get_mut("tool_calls") {
         calls
             .iter_mut()
@@ -98,7 +408,7 @@ fn tool_call_dump(call: &Value) -> Value {
     let function = &call["function"];
     json!({
         "id": call["id"],
-        "index": call["index"],
+        "index": pydantic_int(&call["index"]).map_or_else(|| call["index"].clone(), Value::from),
         "type": "function",
         "function": {"name": function["name"], "arguments": function["arguments"]},
     })
@@ -117,13 +427,34 @@ pub(super) fn tool_arguments(message: &mut Value) -> impl Iterator<Item = &mut V
         .map(|function| function.entry("arguments").or_insert(Value::Null))
 }
 
-/// `Tool.model_dump()`'s `function` for each request tool, typed `"function"`;
-/// the encoder serializes it verbatim.
-pub(super) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
-    tools
-        .iter()
-        .map(|tool| Ok(json!({"type": "function", "function": function_dump(tool)?})))
-        .collect()
+/// `Tool.model_dump()`, preserving `type` and optional `defer_loading`.
+pub(in crate::render) fn tool_model_dump(tool: &Value) -> Result<Value, String> {
+    let fields = function_fields(tool)?;
+    let tool_defer_loading = fields.tool_defer_loading;
+    let function = dump_function(tool, fields);
+    Ok(build_tool_dump(tool, function, tool_defer_loading))
+}
+
+fn build_tool_dump(
+    tool: &Value,
+    function: Map<String, Value>,
+    defer_loading: Option<bool>,
+) -> Value {
+    let kind = tool
+        .get("type")
+        .filter(|value| value.is_string())
+        .cloned()
+        .unwrap_or_else(|| "function".into());
+    let mut dump = json!({"type": kind, "function": function});
+    if let Some(defer) = defer_loading {
+        dump["defer_loading"] = defer.into();
+    }
+    dump
+}
+
+/// `Tool.model_dump()` for each request tool; the encoder serializes it verbatim.
+pub(in crate::render) fn normalize_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
+    tools.iter().map(tool_model_dump).collect()
 }
 
 /// `protocol.py::validate_assistant_tool_call_names`: every assistant tool call
@@ -150,7 +481,7 @@ pub(super) fn validate_tool_call_names(message: &Value) -> Result<(), RenderErro
 
 /// `validate_assistant_tool_call_names` + `normalize_assistant_tool_call_arguments(strict=True)`;
 /// deeply nested arguments beyond serde_json's recursion limit decline to the engine.
-pub(super) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
+pub(in crate::render) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderError> {
     validate_tool_call_names(message)?;
     if message["role"] != "assistant" {
         return Ok(());
@@ -183,27 +514,20 @@ pub(super) fn parse_tool_arguments(message: &mut Value) -> Result<(), RenderErro
 /// and `_validate_request`'s schema-type normalization. `Function._serialize`
 /// keeps the keys in the order the client sent them, then the rest as declared,
 /// and leaves out an unset `strict` or `defer_loading`.
-pub(crate) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> {
+pub(super) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> {
+    Ok(dump_function(tool, function_fields(tool)?))
+}
+
+fn dump_function(tool: &Value, fields: FunctionFields<'_>) -> Map<String, Value> {
     let f = &tool["function"];
-    let name = f["name"].as_str().ok_or("tool function requires name")?;
-    let flag = |value: Option<&Value>| {
-        value
-            .filter(|value| !value.is_null())
-            .map(pydantic_bool)
-            .transpose()
-    };
-    let defer = match flag(f.get("defer_loading"))? {
-        Some(defer) => Some(defer),
-        None => flag(tool.get("defer_loading"))?,
-    };
     let mut parameters = f["parameters"].clone();
     normalize_json_schema_types(&mut parameters);
     let declared = [
         ("description", Some(f["description"].clone())),
-        ("name", Some(name.into())),
+        ("name", Some(fields.name.into())),
         ("parameters", Some(parameters)),
-        ("strict", flag(f.get("strict"))?.map(Value::from)),
-        ("defer_loading", defer.map(Value::from)),
+        ("strict", fields.strict.map(Value::from)),
+        ("defer_loading", fields.defer_loading.map(Value::from)),
     ];
     let sent = f
         .as_object()
@@ -215,8 +539,28 @@ pub(crate) fn function_dump(tool: &Value) -> Result<Map<String, Value>, String> 
             function.entry(key).or_insert_with(|| value.clone());
         }
     }
-    Ok(function)
+    function
 }
+
+fn function_fields(tool: &Value) -> Result<FunctionFields<'_>, String> {
+    let f = &tool["function"];
+    let name = f["name"].as_str().ok_or("tool function requires name")?;
+    let flag = |value: Option<&Value>| {
+        value
+            .filter(|value| !value.is_null())
+            .map(pydantic_bool)
+            .transpose()
+    };
+    let tool_defer_loading = flag(tool.get("defer_loading"))?;
+    let defer_loading = flag(f.get("defer_loading"))?.or(tool_defer_loading);
+    Ok(FunctionFields {
+        name,
+        strict: flag(f.get("strict"))?,
+        defer_loading,
+        tool_defer_loading,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -293,7 +637,7 @@ mod tests {
     #[test]
     fn engine_message_promotes_assistant_reasoning_alias() {
         for role in ["assistant", "ASSISTANT"] {
-            let dumped = engine_message(json!({
+            let dumped = engine_message(&json!({
                 "role": role,
                 "content": "Ans",
                 "reasoning": "Thought",
@@ -302,7 +646,7 @@ mod tests {
             assert_eq!(dumped["reasoning_content"], "Thought");
             assert!(dumped.get("reasoning").is_none());
 
-            let dumped_null = engine_message(json!({
+            let dumped_null = engine_message(&json!({
                 "role": role,
                 "content": "Ans",
                 "reasoning": "Thought",
@@ -311,7 +655,7 @@ mod tests {
             assert_eq!(dumped_null["reasoning_content"], "Thought");
         }
 
-        let explicit_wins = engine_message(json!({
+        let explicit_wins = engine_message(&json!({
             "role": "assistant",
             "content": "Ans",
             "reasoning": "Fallback",
@@ -320,14 +664,14 @@ mod tests {
         assert_eq!(explicit_wins["reasoning_content"], "Explicit");
         assert!(explicit_wins.get("reasoning").is_none());
 
-        let non_string_ignored = engine_message(json!({
+        let non_string_ignored = engine_message(&json!({
             "role": "assistant",
             "content": "Ans",
             "reasoning": 42,
         }));
         assert!(non_string_ignored.get("reasoning_content").is_none());
 
-        let user_ignored = engine_message(json!({
+        let user_ignored = engine_message(&json!({
             "role": "user",
             "content": "Hi",
             "reasoning": "Thought",
@@ -338,7 +682,7 @@ mod tests {
     #[test]
     fn parse_tool_arguments_requires_function_name() {
         for name in [json!(null), json!(""), json!(123)] {
-            let mut message = engine_message(json!({
+            let mut message = engine_message(&json!({
                 "role": "assistant",
                 "content": null,
                 "tool_calls": [{"id": "a", "type": "function", "function": {"name": name, "arguments": "{}"}}],
@@ -353,7 +697,7 @@ mod tests {
     #[test]
     fn parse_tool_arguments_declines_deeply_nested_json() {
         let nested = format!("{{\"a\": {}{}}}", "[".repeat(200), "]".repeat(200));
-        let mut message = engine_message(json!({
+        let mut message = engine_message(&json!({
             "role": "assistant",
             "content": "",
             "tool_calls": [
@@ -382,5 +726,272 @@ mod tests {
             Err(TemplateError::NeedsRenderFallback { ref message })
                 if message == "deeply nested tool arguments"
         ));
+    }
+
+    #[test]
+    fn engine_message_preserves_phase_prefix_and_tool_call_index() {
+        let dumped = engine_message(&json!({
+            "role": "Assistant",
+            "content": "Working",
+            "phase": "commentary",
+            "prefix": "true",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "index": "2",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": "{}"},
+                    "extra": "ignored",
+                },
+                {
+                    "id": "call_2",
+                    "index": 0,
+                    "function": {"name": "fetch"},
+                },
+                {
+                    "id": "call_3",
+                    "function": {"name": "done", "arguments": "{}"},
+                },
+            ],
+            "extra_field": 123,
+        }));
+        assert_eq!(
+            dumped,
+            json!({
+                "role": "assistant",
+                "content": "Working",
+                "phase": "commentary",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "index": 2,
+                        "type": "function",
+                        "function": {"name": "search", "arguments": "{}"},
+                    },
+                    {
+                        "id": "call_2",
+                        "index": 0,
+                        "type": "function",
+                        "function": {"name": "fetch", "arguments": null},
+                    },
+                    {
+                        "id": "call_3",
+                        "index": null,
+                        "type": "function",
+                        "function": {"name": "done", "arguments": "{}"},
+                    },
+                ],
+                "prefix": true,
+            })
+        );
+
+        let false_prefix = engine_message(&json!({
+            "role": "assistant",
+            "content": null,
+            "phase": "final_answer",
+            "prefix": 0,
+        }));
+        assert_eq!(
+            false_prefix,
+            json!({
+                "role": "assistant",
+                "content": "",
+                "phase": "final_answer",
+                "prefix": false,
+            })
+        );
+
+        // User turns drop generic-only fields (`phase`, `prefix`, `tool_calls`).
+        let user = engine_message(&json!({
+            "role": "user",
+            "content": "Hi",
+            "phase": "commentary",
+            "prefix": true,
+        }));
+        assert_eq!(user, json!({"role": "user", "content": "Hi"}));
+    }
+
+    #[test]
+    fn draft202012_validates_tool_schemas_identifiers_and_regex_policy() {
+        use super::{tool_schema_validator, validate_tools_only, validated_tools};
+
+        let messages = [json!({"role": "user", "content": "hi"})];
+
+        // Invalid Draft 2020-12 schema (`properties` must be an object).
+        let bad_schema = json!({
+            "tools": [{
+                "type": "function",
+                "function": {"name": "search", "parameters": {"type": "object", "properties": ["bad"]}}
+            }]
+        });
+        assert!(matches!(
+            validate_tools_only(&bad_schema, &messages, false),
+            Err(RenderError::Failed(msg))
+                if msg.contains("Tool 0 function has invalid 'parameters' schema:")
+        ));
+
+        // Draft-07 fragment `$id` fails Draft 2020-12 unless stripped, proving stripping ran.
+        let fragment_id = json!({"$id": "#foo", "type": "object"});
+        let fragment_id_err = tool_schema_validator()
+            .validate(&fragment_id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            fragment_id_err.contains("#foo"),
+            "expected Draft 2020-12 rejection for fragment $id, got: {fragment_id_err}"
+        );
+
+        // `$id: "#foo"` validates after stripping (both with and without type normalization),
+        // while `validated_tools` preserves `$id` and normalizes types.
+        let with_id_and_alias = json!({
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"$id": "#foo", "type": "OBJECT"}
+                }
+            }]
+        });
+        validate_tools_only(&with_id_and_alias, &messages, false).unwrap();
+        let dumped = validated_tools(&with_id_and_alias, &messages, false).unwrap();
+        assert_eq!(dumped[0]["function"]["parameters"]["$id"], "#foo");
+        assert_eq!(dumped[0]["function"]["parameters"]["type"], "object");
+
+        // Identifier-only (standard types), type-normalization-only (no identifiers),
+        // and standard-only schemas all pass `validate_tools_only`.
+        for params in [
+            json!({"$id": "#bar", "type": "object"}),
+            json!({"type": "OBJECT", "properties": {"id": {"type": "Int32"}}}),
+            json!({"type": "object", "properties": {"id": {"type": "integer"}}}),
+        ] {
+            let req = json!({
+                "tools": [{"type": "function", "function": {"name": "f", "parameters": params}}]
+            });
+            validate_tools_only(&req, &messages, false)
+                .unwrap_or_else(|err| panic!("unexpected error for {params}: {err:?}"));
+        }
+
+        // `pattern` and `patternProperties` decline with the exact Python-validation message
+        // when `allow_unverified_schema_regex == false`, and succeed when `true`.
+        for params in [
+            json!({"type": "object", "properties": {"id": {"type": "string", "pattern": "^[a-z]+$"}}}),
+            json!({"type": "object", "patternProperties": {"^S_": {"type": "string"}}}),
+        ] {
+            let with_regex = json!({
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "match_id", "parameters": params}
+                }]
+            });
+            assert!(
+                matches!(
+                    validate_tools_only(&with_regex, &messages, false),
+                    Err(RenderError::Declined(ref msg))
+                        if msg == "Tool 0 tool schema regex requires Python validation"
+                ),
+                "expected exact regex decline for {params}"
+            );
+            validate_tools_only(&with_regex, &messages, true).unwrap();
+        }
+
+        // Non-keyword `"pattern"` under `properties` or `default` is NOT treated as a regex.
+        for params in [
+            json!({"type": "object", "properties": {"pattern": {"type": "string"}}}),
+            json!({"type": "object", "default": {"pattern": "^[a-z]+$"}}),
+        ] {
+            let non_keyword = json!({
+                "tools": [{
+                    "type": "function",
+                    "function": {"name": "search", "parameters": params}
+                }]
+            });
+            validate_tools_only(&non_keyword, &messages, false).unwrap_or_else(|err| {
+                panic!("non-keyword pattern should pass ({params}): {err:?}")
+            });
+        }
+    }
+
+    #[test]
+    fn tool_choice_and_message_tools_validation_matches_python() {
+        use super::{validate_tools_only, validated_tools};
+
+        let messages = [json!({"role": "user", "content": "hi"})];
+        let dup_messages = [
+            json!({"role": "system", "content": "sys", "tools": [{"type": "function", "function": {"name": "ping"}}]}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+
+        for (req, msgs, expected) in [
+            (
+                json!({"tool_choice": "required"}),
+                &messages[..],
+                "Tools cannot be empty if tool choice is set to required.",
+            ),
+            (
+                json!({"tools": [], "tool_choice": "required"}),
+                &messages[..],
+                "Tools cannot be empty if tool choice is set to required.",
+            ),
+            (
+                json!({
+                    "tools": [],
+                    "tool_choice": {"type": "function", "function": {"name": "ping"}}
+                }),
+                &messages[..],
+                "Tools cannot be empty if tool choice is set to a specific tool.",
+            ),
+            (
+                json!({
+                    "tools": [{"type": "function", "function": {"name": "ping"}}],
+                    "tool_choice": {"type": "function", "function": {"name": "missing"}}
+                }),
+                &messages[..],
+                "Tool 'missing' not found in tools list.",
+            ),
+            (
+                json!({"tool_choice": "bogus"}),
+                &messages[..],
+                "invalid tool_choice",
+            ),
+            (
+                json!({"tools": [{"type": "function", "function": {"name": "ping"}}]}),
+                &dup_messages[..],
+                "Tool names must be unique across request and message tools.",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    validate_tools_only(&req, msgs, false),
+                    Err(RenderError::Failed(ref msg)) if msg == expected
+                ),
+                "{req}: expected {expected:?}"
+            );
+        }
+
+        // Non-null, non-array `message["tools"]` on non-user roles is rejected.
+        for role in ["system", "developer", "assistant"] {
+            for bad_tools in [json!("bad"), json!({}), json!(123), json!(true)] {
+                let bad_messages = [
+                    json!({"role": role, "content": "x", "tools": bad_tools}),
+                    json!({"role": "user", "content": "hi"}),
+                ];
+                for result in [
+                    validate_tools_only(&json!({}), &bad_messages, false),
+                    validated_tools(&json!({}), &bad_messages, false).map(|_| ()),
+                ] {
+                    assert!(
+                        matches!(result, Err(RenderError::Failed(ref msg)) if msg == "message tools must be an array"),
+                        "expected rejection for role={role} tools={bad_tools}: {result:?}"
+                    );
+                }
+            }
+        }
+
+        // Null `message["tools"]` on non-user roles and extra `tools` on `user` are accepted.
+        let ok_messages = [
+            json!({"role": "system", "content": "sys", "tools": null}),
+            json!({"role": "user", "content": "hi", "tools": "ignored"}),
+        ];
+        validate_tools_only(&json!({}), &ok_messages, false).unwrap();
     }
 }
