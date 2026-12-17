@@ -164,9 +164,9 @@ def _fake_fused_k(
     else:
         mean = xf.mean(dim=-1, keepdim=True)
         var = (xf - mean).pow(2).mean(dim=-1, keepdim=True)
-        kn = (
-            (xf - mean) * torch.rsqrt(var + eps) * weight.float() + bias.float()
-        ).to(torch.bfloat16)
+        kn = ((xf - mean) * torch.rsqrt(var + eps) * weight.float() + bias.float()).to(
+            torch.bfloat16
+        )
     apply_rope = positions is not None and cos_sin_cache is not None
     effective_is_neox = is_neox_style or not apply_rope
     if apply_rope:
@@ -267,9 +267,7 @@ class _Norm128:
         mean = xf.mean(dim=-1, keepdim=True)
         var = (xf - mean).pow(2).mean(dim=-1, keepdim=True)
         return (
-            (xf - mean)
-            * torch.rsqrt(var + self.variance_epsilon)
-            * self.weight.float()
+            (xf - mean) * torch.rsqrt(var + self.variance_epsilon) * self.weight.float()
             + self.bias.float()
         ).to(torch.bfloat16)
 
@@ -363,12 +361,8 @@ class TestNpuFusedIndexerPrep(CustomTestCase):
             mock.patch.object(
                 envs.SGLANG_NPU_USE_MULTI_STREAM, "get", return_value=True
             ),
-            mock.patch.object(
-                npu_indexer, "MAX_FUSED_K_ROWS", max_k_rows, create=True
-            ),
-            mock.patch.object(
-                npu_indexer, "MAX_FUSED_Q_ROWS", max_q_rows, create=True
-            ),
+            mock.patch.object(npu_indexer, "MAX_FUSED_K_ROWS", max_k_rows, create=True),
+            mock.patch.object(npu_indexer, "MAX_FUSED_Q_ROWS", max_q_rows, create=True),
             mock.patch.object(
                 npu_indexer,
                 "fused_indexer_q_rope_hadamard_quant",
@@ -384,9 +378,7 @@ class TestNpuFusedIndexerPrep(CustomTestCase):
             mock.patch.object(
                 npu_indexer, "dynamic_quant", _ref_dynamic_quant_int8, create=True
             ),
-            mock.patch.object(
-                npu_indexer, "rotary_mul", _ref_rotary_mul, create=True
-            ),
+            mock.patch.object(npu_indexer, "rotary_mul", _ref_rotary_mul, create=True),
             mock.patch.object(
                 npu_indexer,
                 "get_indexer_weight_stream",

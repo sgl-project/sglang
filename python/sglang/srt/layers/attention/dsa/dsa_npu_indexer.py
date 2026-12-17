@@ -81,7 +81,9 @@ def prepare_interleaved_hadamard_128(hadamard: torch.Tensor) -> torch.Tensor:
         f"Expected (128, 128) Hadamard matrix, got {tuple(hadamard.shape)}"
     )
     h_bf16 = hadamard.to(torch.bfloat16)
-    return torch.cat((h_bf16[0:64:2], h_bf16[1:64:2], h_bf16[64:128]), dim=0).contiguous()
+    return torch.cat(
+        (h_bf16[0:64:2], h_bf16[1:64:2], h_bf16[64:128]), dim=0
+    ).contiguous()
 
 
 def _quantize_npu_indexer_activation(
@@ -670,7 +672,6 @@ def _try_fused_prep_qwk(
 
 
 class DSANPUIndexerMixin:
-
     def _forward_npu_lsa_indexer(
         self,
         query: torch.Tensor,
