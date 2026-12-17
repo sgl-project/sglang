@@ -244,7 +244,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
     """FlashInfer kernel for GDN with K-last SSM state layout.
 
     Decode reads and writes the state pool in place through pool indices on
-    SM90 and SM100; prefill and MTP verify are supported on both.
+    SM90 and SM100; prefill and MTP verify are supported on both (MTP verify
+    requires float32 state on SM90 and bfloat16 state on SM100).
     """
 
     supports_request_scratch = True
@@ -254,7 +255,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
     # final state back the same way, so any slot pitch works.
     extend_honors_slot_pitch = True
 
-    def __init__(self):
+    def __init__(self, ssm_state_dtype: Optional[torch.dtype] = None):
         (
             available,
             self._prefill_fn,
@@ -271,7 +272,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         if self._decode_fn is None:
             raise RuntimeError("FlashInfer GDN decode kernel is unavailable.")
 
-        sm_major = torch.cuda.get_device_capability()[0]
+        capability = torch.cuda.get_device_capability()
+        sm_major = capability[0]
         # extend() runs prefill on a gathered copy of each state: float32 on SM90
         # and SM120 (the SM120 kernel only accepts float32), the pool dtype on SM100.
         self._prefill_needs_fp32_state = sm_major < 10 or sm_major >= 12
@@ -279,7 +281,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # batch position, so it needs one with exactly B rows.
         self._verify_needs_exact_batch_workspace = sm_major >= 10
         self.supports_target_verify = flashinfer_gdn_verify_supported(
-            torch.cuda.get_device_capability()
+            capability, ssm_state_dtype
         )
         self._aligned_input_buffers: dict[tuple, torch.Tensor] = {}
         self._aligned_parameter_cache: dict[

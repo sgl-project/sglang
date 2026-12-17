@@ -401,7 +401,7 @@ class GDNKernelDispatcher:
                 FlashInferGDNKernel,
             )
 
-            flashinfer_kernel = FlashInferGDNKernel()
+            flashinfer_kernel = FlashInferGDNKernel(ssm_state_dtype=ssm_state_dtype)
             self.decode_kernel = flashinfer_kernel
         elif decode_backend.is_helion():
             raise ValueError(
@@ -439,7 +439,7 @@ class GDNKernelDispatcher:
                     FlashInferGDNKernel,
                 )
 
-                flashinfer_kernel = FlashInferGDNKernel()
+                flashinfer_kernel = FlashInferGDNKernel(ssm_state_dtype=ssm_state_dtype)
             self.extend_kernel = flashinfer_kernel
         elif prefill_backend.is_flydsl():
             if not _use_aiter or not is_gfx95_supported():
@@ -490,8 +490,9 @@ class GDNKernelDispatcher:
             ):
                 raise ValueError(
                     "FlashInfer GDN verify needs a FlashInfer GDN decode or "
-                    "prefill kernel on SM90 or SM100; the resolved verify "
-                    "backend should have been triton here."
+                    "prefill kernel on SM90 (float32 SSM state) or SM100 "
+                    "(bfloat16 SSM state); the resolved verify backend should "
+                    "have been triton here."
                 )
             self.verify_kernel = flashinfer_kernel
             self.verify_kernel_is_flashinfer = True

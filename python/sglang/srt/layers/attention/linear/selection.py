@@ -83,6 +83,7 @@ class LinearAttnModelFacts(msgspec.Struct, frozen=True, kw_only=True):
     # GDN only.
     linear_key_head_dim: Optional[int] = None
     linear_value_head_dim: Optional[int] = None
+    # GDN and registered GDN-backend models.
     state_dtype: Optional[torch.dtype] = None
     # KDA only: the safe-gate lower bound, None when the gate is unbounded.
     kda_gate_lower_bound: Optional[float] = None
@@ -151,7 +152,11 @@ def select_linear_attn_backends(
     if model.runs_gdn_kernels:
         prefill = _gdn_prefill_backend(prefill, platform=platform)
         verify = _gdn_verify_backend(
-            verify, decode=decode, prefill=prefill, platform=platform
+            verify,
+            decode=decode,
+            prefill=prefill,
+            platform=platform,
+            state_dtype=model.state_dtype,
         )
     return LinearAttnBackends(
         decode=decode,
@@ -166,9 +171,17 @@ def cutedsl_gdn_prefill_supported(capability: Optional[tuple[int, int]]) -> bool
     return capability is not None and capability[0] == 10
 
 
-def flashinfer_gdn_verify_supported(capability: Optional[tuple[int, int]]) -> bool:
-    """FlashInfer has a GDN target-verify kernel on SM90 and SM100 only."""
-    return capability is not None and capability[0] in (9, 10)
+def flashinfer_gdn_verify_supported(
+    capability: Optional[tuple[int, int]],
+    state_dtype: Optional[torch.dtype] = None,
+) -> bool:
+    """FlashInfer GDN target-verify runs on SM90 (float32 state) and SM100 (bfloat16 state)."""
+    if capability is None or capability[0] not in (9, 10):
+        return False
+    if state_dtype is None:
+        return True
+    expected = torch.float32 if capability[0] == 9 else torch.bfloat16
+    return state_dtype == expected
 
 
 def _cuda_capability(
@@ -201,6 +214,7 @@ def _gdn_verify_backend(
     decode: LinearAttnKernelBackend,
     prefill: LinearAttnKernelBackend,
     platform: LinearAttnPlatformFacts,
+    state_dtype: Optional[torch.dtype] = None,
 ) -> LinearAttnKernelBackend:
     """Resolve verify to a FlashInfer kernel that can run, else Triton."""
     # An explicit triton holds even with FlashInfer decode: SM90 FlashInfer
@@ -208,12 +222,12 @@ def _gdn_verify_backend(
     if verify.is_triton() or verify.is_intel_xpu() or verify.is_aiter():
         return verify
     if (decode.is_flashinfer() or prefill.is_flashinfer()) and (
-        flashinfer_gdn_verify_supported(_cuda_capability(platform))
+        flashinfer_gdn_verify_supported(_cuda_capability(platform), state_dtype)
     ):
         return LinearAttnKernelBackend.FLASHINFER
     rank0_log(
-        f"No {verify.value} GDN target-verify kernel runs with this decode and "
-        "prefill choice on this device. Using Triton for verify."
+        f"No {verify.value} GDN target-verify kernel runs with this decode, "
+        "prefill, and SSM state dtype choice on this device. Using Triton for verify."
     )
     return LinearAttnKernelBackend.TRITON
 
@@ -318,7 +332,7 @@ def linear_attn_model_facts(
     model_config, *, state_dtype_of: Callable[[], torch.dtype]
 ) -> Optional[LinearAttnModelFacts]:
     """The model facts needed to select linear-attention kernels, else None.
-    ``state_dtype_of`` is called only for a GDN model."""
+    ``state_dtype_of`` is called only for a model that runs GDN kernels."""
     from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
     from sglang.srt.configs.dots3 import Dots3Config
     from sglang.srt.configs.hybrid_arch import (
@@ -359,11 +373,13 @@ def linear_attn_model_facts(
             ),
         )
     spec = linear_attn_model_spec(model_config)
+    registered_gdn_backend = spec is not None and backend_builds_gdn_dispatcher(
+        spec.backend_class_name
+    )
     return LinearAttnModelFacts(
         family=LinearAttnFamily.OTHER,
-        registered_gdn_backend=(
-            spec is not None and backend_builds_gdn_dispatcher(spec.backend_class_name)
-        ),
+        registered_gdn_backend=registered_gdn_backend,
+        state_dtype=state_dtype_of() if registered_gdn_backend else None,
     )
 
 

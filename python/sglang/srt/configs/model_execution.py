@@ -35,6 +35,8 @@ from sglang.srt.layers.moe.utils import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
@@ -197,6 +199,21 @@ def draft_builds_with_own_moe_backends() -> tuple[bool, bool]:
     return algorithm.draft_builds_with_own_moe_backends()
 
 
+def _resolved_state_dtype(state_config: ModelConfig) -> torch.dtype:
+    from sglang.srt.configs.hybrid_arch import (
+        hybrid_gdn_config,
+        linear_state_dtype,
+        mambaish_config,
+    )
+
+    if hybrid_gdn_config(state_config) is not None:
+        return linear_state_dtype(state_config)
+    config = mambaish_config(state_config)
+    if config is not None and (cache_params := config.mamba2_cache_params) is not None:
+        return cache_params.dtype.temporal
+    return linear_state_dtype(state_config)
+
+
 def _resolve_one(
     model_config: ModelConfig,
     *,
@@ -204,10 +221,8 @@ def _resolve_one(
     launch: LinearAttnLaunch,
     platform: LinearAttnPlatformFacts,
 ) -> ModelExecutionConfig:
-    from sglang.srt.configs.hybrid_arch import linear_state_dtype
-
     facts = linear_attn_model_facts(
-        model_config, state_dtype_of=lambda: linear_state_dtype(state_config)
+        model_config, state_dtype_of=lambda: _resolved_state_dtype(state_config)
     )
     if facts is None:
         return ModelExecutionConfig()
