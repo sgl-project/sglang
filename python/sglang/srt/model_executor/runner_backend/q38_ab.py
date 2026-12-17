@@ -143,6 +143,7 @@ KEYS = {
     "SGLANG_Q38_GDN_FRONT_SPLITK_STAGES": [],
     # GDN1: q38_mkgdn_front (CONV_PRE) and q38_mkgdn.core (EARLY_HIST, NO_O) read these per call, in their compile keys
     "SGLANG_Q38_GDN_FRONT_CONV_PRE": [],
+    "SGLANG_GDN3_OUT_TACTIC": [],  # GDN3: GDN out_proj split-K tactic (unquant dispatch, per call)
     "SGLANG_Q38_MK_GDN_EARLY_HIST": [],
     "SGLANG_Q38_MK_GDN_NO_O": [],
     # LLGF1 FP8 front (llgf1/ovl): q38_mkgdn_front reads these per call; e4m3 weights from FP8DD1's gdn_in copies,
@@ -228,6 +229,8 @@ KEYS = {
     "SGLANG_Q38_SHARED_DOWN_ACT": [("sglang.srt.models.qwen2_moe", "_Q38_SHARED_DOWN", _b())],
     "SGLANG_Q38_FRONT_EARLY": [("sglang.srt.layers.moe.moe_runner.decode_front", "_EARLY", lambda v: int(v or 0))],
     "SGLANG_Q38_FCE": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_FCE", lambda v: v == "1")],
+    # MOEC7 2a-LL: front -> FC engine hand-off through LL words (decode_front.run reads _LL per call via prepare)
+    "SGLANG_Q38_FCE_LL": [("sglang.srt.layers.moe.moe_runner.q38_fce", "_LL", lambda v: v == "1")],
     "SGLANG_Q38_SHARED_GATE_EARLY": [("sglang.kernels.ops.moe.shared_expert_gate", "_EARLY", _b())],
     # GLUE2: L44 scalar cache (forward_batch_info imports scalar_cache only when booted at 1; both read per call)
     "SGLANG_Q38_SPEC_SCALAR_CACHE": [("sglang.srt.model_executor.forward_batch_info", "_L44_SC", _b()),
@@ -242,6 +245,12 @@ KEYS = {
     "SGLANG_Q38_G3_LLFUSE": [],
     "SGLANG_Q38_G3_SEL": [],
     "SGLANG_Q38_G3_ROOTK": [],  # read at capture (FullCudaGraphBackend._capture_one), per arm
+    # GLUE4 (q38fn-rubin-glue4): read at the draft-extend runner's capture, per arm (merged extend + next draft graph)
+    "SGLANG_Q38_G4_MERGE": [],
+    # GLUE5: post-verify graph stages the draft extend inputs (SGLANG_PERFLL_RS_D1 booted; "0" = stock), and the
+    # pv1 -> extend -> next draft composed launch (needs SGLANG_GLUE5_KEEP=1 booted)
+    "SGLANG_GLUE5_RSD1": [],
+    "SGLANG_GLUE5_COMPOSE": [],
 }
 # Boot-time state the arms cannot change: the boot value must already allow every arm (checked in prepare()).
 _BOOT_ON = {_EPI: "xsave rows and the backend's support check are made at boot",

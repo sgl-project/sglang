@@ -15,6 +15,8 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import T, dsl_user_op
 
 from . import q38fce_tcg_moe as d3
 from . import q38fce_tep as fe
@@ -24,11 +26,77 @@ from .q38fce_island import CPL, _RT_BAR, _TAB_BAR, bar_arrive, bar_sync, ld_glob
 from .q38fce_tcg_moe import (E, EPI_WARPS, H, MMA_WARP, PROD_WARP, STG_WARP, THREADS, TMEM_COLS, TS_SLOTS,
                              _fence_after, _fence_before, _ldg, _smem, _smid, gptr, sptr)
 from .q38fce_tep import (BAC1, BAC2, BB2, J1E, J2E, NBAR, NBLK, TS_FC2W, prefetch_tmap)
+from .q38fce_isl_tep import _trap
+from .q38fce_island import SPIN_NS
+from .q38fce_tcg_moe import _asm, _gtimer
+
+# MOEC7 2a-LL: the front's LL words (sglang.kernels.ops.trtllm_cute.moe_decode_front LL_*), at the table buffer's
+# aux offset: [0] tiles | V, [1] launch tag | V, [2 + y] local expert | (k + 1) of token m << (7 + 4 m) | V (0: not
+# routed; M <= 6), [62 + q] quant CTA q done.
+LL_TILE, LL_QF, LL_WORDS = 2, 62, 64
+C_LL = 112                    # ctrl word: CTAs done reading the LL words (the last one clears them)
+
+
+@dsl_user_op
+def _fence_acq_rel(*, loc=None, ip=None):
+    _asm(None, [], "fence.acq_rel.gpu;", "~{memory}", loc, ip)
+
+
+@dsl_user_op
+def _fence_proxy_async_global(*, loc=None, ip=None):
+    _asm(None, [], "fence.proxy.async.global;", "~{memory}", loc, ip)
+
+
+@dsl_user_op
+def _shfl0(x, *, loc=None, ip=None):
+    return Int32(_asm(T.i32(), [Int32(x).ir_value(loc=loc, ip=ip)], "shfl.sync.idx.b32 $0, $1, 0, 0x1f, 0xffffffff;",
+                      "=r,r", loc, ip))
+
+
+@dsl_user_op
+def _ll_poll(addr, y0, y1, *, loc=None, ip=None):
+    """Warp 5's LL poll in one asm loop (the exit is a vote.all, so ptxas sees a uniform branch and the MMA warp's
+    tcgen05 operands stay provably uniform): this lane's words 2 l, 2 l + 1 at addr until every lane holds a valid
+    word or one it does not need (word index y >= the header's tile count; y0 / y1 < 0: always needed, > 64: never).
+    Bounded: trap after SPIN_NS."""
+    res = _asm(llvm.StructType.get_literal([T.i32(), T.i32()]),
+               [Int64(addr).ir_value(loc=loc, ip=ip), Int32(y0).ir_value(loc=loc, ip=ip),
+                Int32(y1).ir_value(loc=loc, ip=ip)],
+               "{ .reg .pred p, q; .reg .b32 nh, t0, t1;\n"
+               "mov.u32 t0, %globaltimer_lo;\n"
+               "LLP_${:uid}:\n"
+               "ld.relaxed.gpu.global.b32 $0, [$2];\n"
+               "ld.relaxed.gpu.global.b32 $1, [$2+4];\n"
+               "shfl.sync.idx.b32 nh, $0, 0, 0x1f, 0xffffffff;\n"
+               "and.b32 nh, nh, 0x7f;\n"
+               "setp.lt.s32 p, $0, 0;\n"
+               "setp.ge.s32 q, $3, nh;\n"
+               "or.pred p, p, q;\n"
+               "setp.ge.s32 q, $4, nh;\n"
+               "@!q setp.lt.and.s32 p, $1, 0, p;\n"
+               "vote.sync.all.pred p, p, 0xffffffff;\n"
+               "@p bra.uni LLD_${:uid};\n"
+               "mov.u32 t1, %globaltimer_lo;\n"
+               "sub.u32 t1, t1, t0;\n"
+               f"setp.gt.u32 q, t1, {SPIN_NS};\n"
+               "@q trap;\n"
+               "bra.uni LLP_${:uid};\n"
+               "LLD_${:uid}:\n"
+               "}", "=r,=r,l,r,r,~{memory}", loc, ip)
+    return (Int32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+            Int32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)))
+
+
+@dsl_user_op
+def _gdc_wait_asm(*, loc=None, ip=None):
+    _asm(None, [], "griddepcontrol.wait;", "~{memory}", loc, ip)
 
 NPC = NPT // EPI_WARPS        # CTAs holding the shared gate_up pairs (40)
 TILE = 8                      # the front's tile (trtllm-gen t128x8: one tile per present local expert at M <= 8)
 OPTS = ("tmpf", "w2mid", "xu")
-XOPTS = ("pl", "np", "ph", "pq")  # pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
+XOPTS = ("pl", "np", "ph", "pq", "ll", "llw", "wu")  # ll: MOEC7 2a-LL hand-off (poll the front's LL words, PDL wait
+                              # at exit; implies wu); rig probes: llw = ll + the entry PDL wait kept, wu = warp-uniform
+                              # role index without ll; pl: pairs after this CTA's FC1 epilogues; np: no shared expert (timing probe);
                               # ph: pairs on the last NPC CTAs; pq: one pair per CTA (0..159), K split over its 4
                               # epilogue warps (a warp's dot chain is ~4x shorter; partials summed in smem)
 KQ = H * 2 // 16 // EPI_WARPS  # 16 B chunks of a pair row per warp in pq (80)
@@ -49,6 +117,13 @@ class FceFront(fe.FceTep):
         self.npc = NPT if self.pq else NPC                  # pair CTAs
         self.p0 = grid - self.npc if "ph" in self.opts else 0   # first pair CTA
         assert self.p0 >= 0
+        self.ll = "ll" in self.opts
+        self.llw = self.ll and "llw" in self.opts
+        self.wu = "wu" in self.opts
+        # LL words: the front's aux area, (maxt + 1) * TILE + 2 maxt + 2 + 64 words past p2t; its quant CTAs
+        self.aux_off = ((maxt + 1) * TILE + 2 * maxt + 2 + 64) * 4
+        self.nq = -(-(M * (H // 16)) // 640)
+        assert not self.ll or (M <= 6 and maxt <= LL_QF - LL_TILE and self.nq <= LL_WORDS - LL_QF)
 
     @cute.jit
     def __call__(self, tmap13: Int64, w13_sf: Int64, tmap2: Int64, w2_sf: Int64, a1: Int64, a2: Int64, norm: Int64,
@@ -66,7 +141,7 @@ class FceFront(fe.FceTep):
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        warp = tidx // 32
+        warp = self._warp(tidx)
         lane = cute.arch.lane_idx()
         if cutlass.const_expr(self.ts):
             if tidx == 0:
@@ -133,32 +208,38 @@ class FceFront(fe.FceTep):
         _fence_before()
         cute.arch.barrier()
         _fence_after()
-        cute.arch.griddepcontrol_wait()
+        if cutlass.const_expr(not self.ll or self.llw):
+            cute.arch.griddepcontrol_wait()
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._ts(tsb, 1)
-        if tidx == 0:
-            misc[d3._M_TAG] = _ldg(ctrl + d3.C_TAG * 4, sem="relaxed", scope="gpu") + 1
-        if cutlass.const_expr(not self.np):
-            if bidx >= self.p0 and bidx < self.p0 + self.npc:
-                if tidx == 4 * 32:
-                    cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
-                    for m in cutlass.range_constexpr(self.M):
-                        d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
+        if cutlass.const_expr(not self.ll):
+            if tidx == 0:
+                misc[d3._M_TAG] = _ldg(ctrl + d3.C_TAG * 4, sem="relaxed", scope="gpu") + 1
+            if cutlass.const_expr(not self.np):
+                if bidx >= self.p0 and bidx < self.p0 + self.npc:
+                    if tidx == 4 * 32:
+                        cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
+                        for m in cutlass.range_constexpr(self.M):
+                            d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
         cute.arch.barrier()
-        tag = misc[d3._M_TAG]
         if warp < EPI_WARPS:
             if cutlass.const_expr(not self.pl and not self.np):
                 self._pairs_f(wv, item, base, act, ctrl, xbar, tsb)
             bar_sync(_TAB_BAR, THREADS)
+            tag = misc[d3._M_TAG]
             self._e_epi_f(a1, a2, norm, lines, g2, base, misc[d3._M_NV], tag, dv, wv, item, xbar, act, sh, ctrl, tsb)
         else:
-            self._front_tables(p2t, cte, ctl, nct, base)
+            if cutlass.const_expr(self.ll):
+                self._front_tables_ll(p2t, ctrl, x, xrow, base, xbar, xbar_a)
+            else:
+                self._front_tables(p2t, cte, ctl, nct, base)
             if cutlass.const_expr(self.ts):
                 if tidx == 128:
                     self._ts(tsb, 2)
             bar_arrive(_TAB_BAR, THREADS)
             nv = misc[d3._M_NV]
+            tag = misc[d3._M_TAG]
             if warp == MMA_WARP:
                 self._e_mma(base, nv, tsb)
             if warp == STG_WARP:
@@ -169,6 +250,9 @@ class FceFront(fe.FceTep):
                 self._e_produce(tmap13, w13_sf, tmap2, w2_sf, ctrl, base, nv, tag, tsb)
         _fence_before()
         cute.arch.barrier()
+        if cutlass.const_expr(self.ll):
+            if tidx == 0:
+                _gdc_wait_asm()   # the front completes before this grid does (the finalize reads its e2p / weights)
         if cutlass.const_expr(self.ts):
             if tidx == 0:
                 self._ts(tsb, 13)
@@ -204,6 +288,81 @@ class FceFront(fe.FceTep):
         cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
 
     @cute.jit
+    def _front_tables_ll(self, p2t, ctrl, x, xrow, base, xbar, xbar_a):
+        """2a-LL, warps 4-7: warp 5 polls the front's 64 LL words (lane l: words 2 l, 2 l + 1; one 256 B request per
+        poll), then (acquire) builds vinfo / mask / NV / TAG and starts the pair CTAs' x copy. After the warps-4-7
+        barrier this CTA has read every LL word it uses; the last CTA to count itself clears them for the next step."""
+        L = self.L
+        tidx, _, _ = cute.arch.thread_idx()
+        bidx, _, _ = cute.arch.block_idx()
+        warp = self._warp(tidx)
+        lane = cute.arch.lane_idx()
+        aux = p2t + Int64(self.aux_off)
+        if warp == STG_WARP:
+            mask = _smem(base + L.mask, E)
+            vinfo = _smem(base + L.vinfo, NLOC)
+            misc = self._misc(base)
+            # tile words y = 2 l - 2, 2 l - 1 (lanes 1-30) are needed only below the header's count; the header / tag
+            # (lane 0) and the quant flags (lane 31; the second one only with two quant CTAs) always
+            y0 = 2 * lane - 2
+            y1 = 2 * lane - 1
+            if lane == 0 or lane == 31:
+                y0 = Int32(-1000)
+                y1 = Int32(-1000)
+            if cutlass.const_expr(self.nq < 2):
+                if lane == 31:
+                    y1 = Int32(1000)
+            w0, w1 = _ll_poll(aux + Int64(lane) * 8, y0, y1)
+            _fence_acq_rel()
+            nv = _shfl0(w0) & Int32(0x7F)
+            if lane >= 1 and lane <= 30:
+                y0 = 2 * lane - 2
+                if y0 < nv:
+                    vinfo[y0] = w0 & Int32(0x7F)
+                    mask[w0 & Int32(0x7F)] = self._ll_mask(w0)
+                if y0 + 1 < nv:
+                    vinfo[y0 + 1] = w1 & Int32(0x7F)
+                    mask[w1 & Int32(0x7F)] = self._ll_mask(w1)
+            if lane == 0:
+                misc[d3._M_NV] = nv
+                misc[d3._M_TAG] = w1 & Int32(0x7FFFFFFF)
+                if cutlass.const_expr(not self.np):
+                    if bidx >= self.p0 and bidx < self.p0 + self.npc:
+                        _fence_proxy_async_global()   # x (a prior grid's generic writes, acquired above) -> bulk copy
+                        cute.arch.mbarrier_arrive_and_expect_tx(xbar, self.M * H * 2)
+                        for m in cutlass.range_constexpr(self.M):
+                            d3.bulk_g2s(base + L.xs + m * (H * 2), x + Int64(xrow) * (2 * m), H * 2, xbar_a)
+        cute.arch.barrier(barrier_id=_RT_BAR, number_of_threads=128)
+        if warp == STG_WARP + 1:   # warp 6 counts (an L2 round trip off warp 5's x staging; warp 6 next polls FC2 input)
+            old = Int32(0)
+            if lane == 0:
+                old = cute.arch.atomic_add(gptr(ctrl + C_LL * 4), Int32(1), sem="acq_rel", scope="gpu")
+            old = _shfl0(old)
+            if old == Int32(self.G - 1):
+                isl.st_global_v2(aux + Int64(lane) * 8, Int32(0), Int32(0))
+                if lane == 0:
+                    cute.arch.store(gptr(ctrl + C_LL * 4), Int32(0), sem="relaxed", scope="gpu")
+
+    @cute.jit
+    def _warp(self, tidx):
+        """Warp index; under ll / wu marked warp-uniform (shfl from lane 0), so ptxas treats the role branches as
+        uniform and keeps the tcgen05 operands in uniform registers (without it, extra code in the warps 4-7 paths
+        tipped ptxas into an ELECT / VOTEU waterfall around every tcgen05 at M = 5: +3.6 us/layer in the rig)."""
+        w = tidx // 32
+        if cutlass.const_expr(self.ll or self.wu):
+            w = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+        return w
+
+    @cute.jit
+    def _ll_mask(self, w):
+        """Token mask of an LL tile word: bit m set when token m's (k + 1) nibble is non-zero."""
+        mk = Int32(0)
+        for m in cutlass.range_constexpr(self.M):
+            if ((w >> (7 + 4 * m)) & Int32(0xF)) != Int32(0):
+                mk = mk | Int32(1 << m)
+        return mk
+
+    @cute.jit
     def _pairs_f(self, wv, item, base, act, ctrl, xbar, tsb):
         """Warps 0-3 of CTAs < NPC: one shared gate_up pair per warp (x from this CTA's bulk copy), then count S."""
         tidx, _, _ = cute.arch.thread_idx()
@@ -233,7 +392,7 @@ class FceFront(fe.FceTep):
         act[m, j] = bf16(silu(bf16 g) * bf16 u)."""
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
-        warp = tidx // 32
+        warp = self._warp(tidx)
         lane = cute.arch.lane_idx()
         ag = [Float32(0.0)] * self.M
         au = [Float32(0.0)] * self.M
@@ -275,7 +434,7 @@ class FceFront(fe.FceTep):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         lane = cute.arch.lane_idx()
-        warp = tidx // 32
+        warp = self._warp(tidx)
         h0 = bidx * H // self.G
         h1 = (bidx + 1) * H // self.G
         if tidx == 0:
@@ -318,7 +477,7 @@ class FceFront(fe.FceTep):
         L = self.L
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
-        warp = tidx // 32
+        warp = self._warp(tidx)
         lane = cute.arch.lane_idx()
         tl = self._misc(base)[d3._M_TMEM] + ((warp * 32) << 16)
         nc = _ldg(norm, Float32)

@@ -609,6 +609,56 @@ def _tagged_bf16(x: Float32, *, loc=None, ip=None) -> Int32:
     )
 
 
+@dsl_user_op
+def _gt(*, loc=None, ip=None) -> Int32:
+    """%globaltimer_lo (ns, wraps every 4.3 s): MOEC7 probe stamps."""
+    return Int32(_asm(T.i32(), [], "mov.u32 $0, %globaltimer_lo;", "=r", loc=loc, ip=ip))
+
+
+@dsl_user_op
+def _fence_acq_rel_gpu(*, loc=None, ip=None) -> None:
+    _asm(None, [], "fence.acq_rel.gpu;", "~{memory}", loc=loc, ip=ip)
+
+
+@dsl_user_op
+def _st_rlx(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(value, loc, ip)],
+        "st.relaxed.gpu.global.b32 [$0], $1;",
+        "l,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _ld_rlx(addr: Int64, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        _asm(T.i32(), [_i64(addr, loc, ip)], "ld.relaxed.gpu.global.b32 $0, [$1];", "=r,l,~{memory}",
+             loc=loc, ip=ip)
+    )
+
+
+# MOEC7 LL hand-off (aux words at tab + off_aux, all valid at bit 31; the FC engine polls them and clears them after
+# use): [0] = tiles | V, [1] = engine launch tag | V, [2 + y] = local expert of tile y | token mask << 8 | V,
+# [62 + q] = quant CTA q done (V); probe stamps at [64, 80).
+LL_HDR, LL_TAG, LL_TILE, LL_QF, LL_TS = 0, 1, 2, 62, 64
+LL_V = -(1 << 31)
+
+
+@dsl_user_op
+def _red_max_u32(addr: Int64, value: Int32, *, loc=None, ip=None) -> None:
+    _asm(
+        None,
+        [_i64(addr, loc, ip), _i32(value, loc, ip)],
+        "red.relaxed.gpu.global.max.u32 [$0], $1;",
+        "l,r,~{memory}",
+        loc=loc,
+        ip=ip,
+    )
+
+
 def _bitonic_pairs(n: int):
     """Compare-exchange stages of a descending bitonic sort of n (power of two) values: (i, j, i_gets_max)."""
     pairs = []
@@ -660,6 +710,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         tile: int,
         a_stride: int,
         early: int = 0,
+        ts: bool = False,
+        ll: bool = False,
     ) -> None:
         super().__init__(
             num_rows=num_rows,
@@ -697,6 +749,13 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         if early not in (0, 1, 2):
             raise ValueError(f"early={early}")
         self.early = early
+        # MOEC7 probe: globaltimer stamps into the aux words after the tables (tab_ptr + off_aux; the caller
+        # allocates 64 + 128 words past npd).
+        self.ts = ts
+        # MOEC7 2a-LL: also publish the LL hand-off words (one tile per present expert, each token's k + 1 in 4 bits).
+        self.ll = ll
+        if ll and not (num_rows <= 6 and num_rows <= tile and num_local <= 128):
+            raise ValueError("ll: one tile per expert, M <= 6, <= 128 local experts")
         self.threads = threads
         self.tok_per_warp = -(-num_rows // k_warps)
         if self.tok_per_warp > 2:
@@ -716,6 +775,9 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         self.off_ctl = self.off_cte + self.max_ctas
         self.off_nct = self.off_ctl + self.max_ctas
         self.off_npd = self.off_nct + 1
+        self.off_aux = self.off_npd + 1 + 64
+        if ll and (self.quant_ctas > LL_TS - LL_QF or self.max_ctas > LL_QF - LL_TILE):
+            raise ValueError("aux layout")
         self.picks_pad = ((num_rows * top_k + 31) // 32) * 32
 
     @cute.jit
@@ -732,6 +794,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         tab_ptr: Int64,
         sync_ptr: Int64,
         local_start: Int32,
+        ctrl_ptr: Int64,
         stream,
     ) -> None:
         copy_a16 = _g2r_atom(BFloat16, streaming=False)
@@ -754,6 +817,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             tab_ptr,
             sync_ptr,
             local_start,
+            ctrl_ptr,
             copy_a16,
             copy_b2,
         ).launch(
@@ -779,6 +843,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         tab_ptr: Int64,
         sync_ptr: Int64,
         local_start: Int32,
+        ctrl_ptr: Int64,
         copy_a16: cute.CopyAtom,
         copy_b2: cute.CopyAtom,
     ) -> None:
@@ -802,13 +867,26 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             _smem_addr(s_pick.iterator),
         )
         if bidx == 0:
-            self._router_cta(ids_ptr, wts_ptr, tab_ptr, sync_ptr, local_start, sm, tidx)
+            self._router_cta(ids_ptr, wts_ptr, tab_ptr, sync_ptr, local_start, sm, tidx, ctrl_ptr)
         elif bidx < self.quant_cta0:
             self._gemm_cta(
-                gA16, gB2, gC, sync_ptr, red, copy_a16, copy_b2, tidx, bidx - self.gemm_cta0
+                gA16, gB2, gC, sync_ptr, red, copy_a16, copy_b2, tidx, bidx - self.gemm_cta0, tab_ptr
             )
         else:
-            self._quant_cta(gA16, gs_ptr, xq_ptr, xsf_ptr, tidx, bidx - self.quant_cta0)
+            self._quant_cta(gA16, gs_ptr, xq_ptr, xsf_ptr, tidx, bidx - self.quant_cta0, tab_ptr)
+
+    @cute.jit
+    def _stp(self, tab_ptr: Int64, slot: cutlass.Constexpr, mode: cutlass.Constexpr) -> None:
+        """MOEC7 probe stamp: mode 0 store, 1 max, 2 min (stored as ~t, max-reduced)."""
+        if const_expr(self.ts):
+            t = _gt()
+            a = tab_ptr + Int64(self.off_aux + LL_TS + slot) * Int64(4)
+            if const_expr(mode == 0):
+                _st_b32(a, t)
+            elif const_expr(mode == 1):
+                _red_max_u32(a, t)
+            else:
+                _red_max_u32(a, t ^ Int32(-1))
 
     @cute.jit
     def _gemm_cta(
@@ -822,6 +900,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         copy_b2: cute.CopyAtom,
         tidx,
         cta,
+        tab_ptr: Int64,
     ) -> None:
         """The low-M router's BF16 CTA (LowMMmaGemmKernel._cta, BF16 segment, one tile, no split-K / swap), then
         the hand-off of its logits: valid-tagged words into the staging buffer (the router CTA polls them)."""
@@ -835,6 +914,10 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         chunks: cutlass.Constexpr = self.chunks_per_warp
         n0 = cta * N_TILE
         k_warp0 = warp * (chunks * CHUNK)
+        if const_expr(self.ts):
+            if tidx == 0:
+                self._stp(tab_ptr, 7, 1)
+                self._stp(tab_ptr, 8, 2)
         if const_expr(self.use_pdl and self.early == 2):
             _gdc_launch()
 
@@ -851,6 +934,10 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
 
         if const_expr(self.use_pdl):
             _gdc_wait()
+        if const_expr(self.ts):
+            if tidx == 0:
+                self._stp(tab_ptr, 9, 1)
+                self._stp(tab_ptr, 10, 2)
 
         acc = cute.make_rmem_tensor(cute.make_layout((row_tiles, 4), stride=(4, 1)), Float32)
         acc.fill(0.0)
@@ -879,6 +966,10 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             )
         # This barrier follows the CTA's last global access.
         cute.arch.sync_threads()
+        if const_expr(self.ts):
+            if tidx == 0:
+                self._stp(tab_ptr, 11, 1)
+                self._stp(tab_ptr, 12, 2)
         if const_expr(self.use_pdl and self.early != 2):
             _gdc_launch()
 
@@ -892,17 +983,33 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         local_start: Int32,
         sm,
         tidx,
+        ctrl_ptr: Int64,
     ) -> None:
         """Block 0 routes from the staging buffer as the GEMM CTAs publish their logits."""
+        if const_expr(self.ts):
+            if tidx == 0:
+                self._stp(tab_ptr, 0, 0)
         if tidx < self.num_local:
             _st_shared(sm[0] + tidx * 4, Int32(0))  # token masks (shared memory, before the wait)
         if const_expr(self.use_pdl and self.early == 2):
             _gdc_launch()
         if const_expr(self.use_pdl):
             _gdc_wait()
+        if const_expr(self.ts):
+            if tidx == 0:
+                self._stp(tab_ptr, 1, 0)
+        tag = Int32(0)
+        if const_expr(self.ll):
+            if tidx < 32:
+                # Release side of the LL hand-off: everything this CTA observed through the PDL wait (prior grids'
+                # writes) is ordered before warp 0's later LL stores. The engine's next launch tag: its ctrl word 0
+                # (written by its previous launch, complete before this wait returned) + 1.
+                _fence_acq_rel_gpu()
+                if tidx == 31:
+                    tag = _ld_rlx(ctrl_ptr) + Int32(1)
         if const_expr(self.use_pdl and self.early == 1):
             _gdc_launch()
-        self._route(ids_ptr, wts_ptr, tab_ptr, sync_ptr, local_start, sm, tidx)
+        self._route(ids_ptr, wts_ptr, tab_ptr, sync_ptr, local_start, sm, tidx, tag)
         if const_expr(self.use_pdl and self.early == 0):
             _gdc_launch()
 
@@ -916,6 +1023,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         local_start: Int32,
         sm,
         tidx,
+        tag,
     ) -> None:
         """Routes every token and writes the tables."""
         mask_addr, offs_addr, pick_addr = sm[0], sm[1], sm[2]
@@ -927,13 +1035,19 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         tile: cutlass.Constexpr = self.tile
 
         # (1) per token: top-k, renormalized weights, local picks into the token masks
-        self._tokens(ids_ptr, wts_ptr, sync_ptr, local_start, mask_addr, pick_addr, warp, lane)
+        self._tokens(ids_ptr, wts_ptr, sync_ptr, local_start, mask_addr, pick_addr, warp, lane, tab_ptr)
         cute.arch.sync_threads()
+        if const_expr(self.ts):
+            if tidx == 0:
+                self._stp(tab_ptr, 4, 0)
 
         # (2) warp 0: per-expert rows / CTAs, exclusive scan of the CTA counts, CTA tables
         if warp == 0:
-            self._tables_warp(tab_ptr, mask_addr, offs_addr, lane)
+            self._tables_warp(tab_ptr, mask_addr, offs_addr, lane, tag)
         cute.arch.sync_threads()
+        if const_expr(self.ts):
+            if tidx == 0:
+                self._stp(tab_ptr, 5, 0)
 
         # (3) one thread per expanded pick: expanded -> permuted, permuted -> token
         if tidx < num_rows * top_k:
@@ -947,6 +1061,9 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
                 _st_b32(tab_ptr + Int64(self.off_p2t + perm) * Int64(4), p_tok)
             _st_b32(tab_ptr + Int64(tidx) * Int64(4), perm)
         cute.arch.sync_threads()
+        if const_expr(self.ts):
+            if tidx == 0:
+                self._stp(tab_ptr, 6, 0)
 
     @cute.jit
     def _tokens(
@@ -959,6 +1076,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         pick_addr: Int32,
         warp,
         lane,
+        tab_ptr: Int64,
     ) -> None:
         """Token phase: tokens warp and warp + k_warps (when M > k_warps) interleaved; per token and lane the 16
         keys are bitonic-sorted once and each round pops the head of the lane that owned the maximum."""
@@ -998,6 +1116,10 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
                 for j in cutlass.range_constexpr(16 * tpw - 1):
                     acc_and = acc_and & words[j + 1]
                 pending = Int32(1) - _vote_all_bit16(acc_and)
+            if const_expr(self.ts):
+                if lane == 0:
+                    self._stp(tab_ptr, 2, 1)
+                    self._stp(tab_ptr, 3, 2)
             zero = Int32(0)
             for v in cutlass.range_constexpr(4):
                 _st_v4(src0 + Int64(16 * v), zero, zero, zero, zero)
@@ -1106,11 +1228,15 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
                 lid = my_sel - local_start
                 pick = _sel_lt(lid, Int32(num_local), lid, Int32(-1))
                 if pick >= Int32(0):
-                    _red_or_shared(mask_addr + pick * 4, _bit(tok))
+                    mbits = _bit(tok)
+                    if const_expr(self.ll):
+                        # (k + 1) of this pick, read by the LL tile word (the served tables use the low byte)
+                        mbits = mbits | ((lane + Int32(1)) << (Int32(8) + Int32(4) * tok))
+                    _red_or_shared(mask_addr + pick * 4, mbits)
                 _st_shared(pick_addr + (tok * top_k + lane) * 4, pick)
 
     @cute.jit
-    def _tables_warp(self, tab_ptr: Int64, mask_addr: Int32, offs_addr: Int32, lane) -> None:
+    def _tables_warp(self, tab_ptr: Int64, mask_addr: Int32, offs_addr: Int32, lane, tag) -> None:
         """Warp 0: lane l owns the local experts [l * EPL, (l + 1) * EPL): rows (popc of the token mask), CTAs,
         a lane-local then warp-wide exclusive scan of the CTA counts, the CTA -> expert / row-limit tables, the
         experts' first CTA in shared memory, and the CTA / padded-row totals."""
@@ -1119,16 +1245,33 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         epl: cutlass.Constexpr = num_local // 32
         cnt = cute.make_rmem_tensor(cute.make_layout((epl,)), Int32)
         nct = cute.make_rmem_tensor(cute.make_layout((epl,)), Int32)
+        msk = cute.make_rmem_tensor(cute.make_layout((epl,)), Int32)
         e0 = lane * epl
         total = Int32(0)
         for j in cutlass.range_constexpr(epl):
-            cnt[j] = _popc(_ld_shared(mask_addr + (e0 + j) * 4))
+            msk[j] = _ld_shared(mask_addr + (e0 + j) * 4)
+            if const_expr(self.ll):
+                cnt[j] = _popc(msk[j] & Int32(0xFF))
+            else:
+                cnt[j] = _popc(msk[j])
             nct[j] = (cnt[j] + Int32(tile - 1)) // Int32(tile)
             total = total + nct[j]
         incl = total
         for d in cutlass.range_constexpr(5):
             incl = _scan_add(incl, 1 << d)
         offs = incl - total
+        if const_expr(self.ll):
+            # LL words first (the engine waits on them; the served tables below follow)
+            aux = tab_ptr + Int64(self.off_aux) * Int64(4)
+            lo = offs
+            for j in cutlass.range_constexpr(epl):
+                if nct[j] != Int32(0):
+                    _st_rlx(aux + Int64(LL_TILE + lo) * Int64(4),
+                            (e0 + Int32(j)) | (((msk[j] >> Int32(8)) & Int32(0xFFFFFF)) << Int32(7)) | Int32(LL_V))
+                lo = lo + nct[j]
+            if lane == 31:
+                _st_rlx(aux + Int64(LL_HDR) * Int64(4), incl | Int32(LL_V))
+                _st_rlx(aux + Int64(LL_TAG) * Int64(4), (tag & Int32(0x7FFFFFFF)) | Int32(LL_V))
         for j in cutlass.range_constexpr(epl):
             e = e0 + j
             _st_shared(offs_addr + e * 4, offs)
@@ -1144,6 +1287,8 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         if lane == 31:
             _st_b32(tab_ptr + Int64(self.off_nct) * Int64(4), incl)
             _st_b32(tab_ptr + Int64(self.off_npd) * Int64(4), incl * Int32(tile))
+            if const_expr(self.ts):
+                self._stp(tab_ptr, 15, 0)
 
     @cute.jit
     def _quant_cta(
@@ -1154,6 +1299,7 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
         xsf_ptr: Int64,
         tidx,
         qcta,
+        tab_ptr: Int64,
     ) -> None:
         """NVFP4 quantization of x, one 16-element block per thread (linear scale layout)."""
         bpr: cutlass.Constexpr = self.blocks_per_row
@@ -1162,6 +1308,9 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             _gdc_launch()
         if const_expr(self.use_pdl):
             _gdc_wait()
+        if const_expr(self.ts):
+            if tidx == 0:
+                self._stp(tab_ptr, 13, 1)
         b = qcta * self.threads + tidx
         if b < self.num_rows * bpr:
             row = b // bpr
@@ -1175,5 +1324,13 @@ class MoeDecodeFrontKernel(LowMMmaGemmKernel):
             _st_v2(xq_ptr + Int64(row) * Int64(self.k_extent // 2) + Int64(cb) * Int64(8), lo, hi)
             _st_u8(xsf_ptr + Int64(row) * Int64(bpr) + Int64(cb), sf)
         cute.arch.sync_threads()
+        if const_expr(self.ts):
+            if tidx == 0:
+                self._stp(tab_ptr, 14, 1)
+        if const_expr(self.ll):
+            if tidx == 0:
+                # this CTA's x stores (ordered by the barrier above) before its valid word
+                _fence_acq_rel_gpu()
+                _st_rlx(tab_ptr + Int64(self.off_aux + LL_QF + qcta) * Int64(4), Int32(LL_V))
         if const_expr(self.use_pdl and self.early != 2):
             _gdc_launch()

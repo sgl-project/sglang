@@ -312,6 +312,11 @@ class Engine(EngineScoreMixin, EngineBase):
         self.server_args = server_args
         logger.info(f"server_args={_server_args_for_logging(server_args)}")
 
+        # Dynamo worker with DYN_SGLANG_PUSH_EGRESS=1 only; a no-op everywhere else.
+        from sglang.srt.entrypoints.dynamo_egress import maybe_install_dynamo_push_egress
+
+        maybe_install_dynamo_push_egress()
+
         # Rust Server is not supported with the offline Engine API
         if envs.SGLANG_RUST_SERVER.get():
             raise ValueError(

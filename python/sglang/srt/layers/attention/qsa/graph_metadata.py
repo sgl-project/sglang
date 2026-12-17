@@ -174,6 +174,12 @@ def launch_graph_metadata(
     pool,
     seq_offset=0,
 ) -> None:
+    # GLUE5: a composed round already ran this launch inside its parent graph
+    from sglang.srt.speculative.g5_compose import Skip as _G5Skip
+
+    if _G5Skip.active:
+        _G5Skip.dropped += 1
+        return
     # SGLANG_Q38_EAGER2_R*: inside a runner's eager2 region the job joins the region's single launch
     if eager2_prep.active():
         kw = dict(

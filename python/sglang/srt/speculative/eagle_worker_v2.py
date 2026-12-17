@@ -234,6 +234,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
     # 3: the staged inputs the next draft takes
     step2_check = None
     step2_staged = None
+    # GLUE4 SGLANG_Q38_G4_MERGE: the staging the next draft-extend may draft the following round from, and
+    # whether the last draft left its request slot in the draft graph runner (a bs-1 graph round)
+    g4_next = None
+    g4_rpi = False
+    # GLUE5: the merged draft-extend key a composed launch already ran this round
+    g5_pending = None
 
     # SGLang's side of the megakernel's EAGLE entries when it offers one
     # (init_attention_backends sets it); a class default, since unit-test harnesses
@@ -786,6 +792,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
         if host_trace.ENABLED:
             host_trace.mark(host_trace.MK1)
+        # GLUE4: the previous draft extend's graph may have drafted this round already (always cleared here)
+        g4_take = getattr(self.cuda_graph_runner, "g4_take", None)
+        g4_out = (
+            None
+            if g4_take is None
+            else g4_take(
+                staged
+                if can_run_decode_cuda_graph
+                and not forward_batch.forward_mode.is_idle()
+                and self.megakernel is None
+                else None,
+                forward_batch,
+            )
+        )
 
         n_inner = self.speculative_num_steps - 1
         canary_outside_ctx = (
@@ -799,7 +819,9 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         with canary_outside_ctx:
             # Run draft
-            if can_run_decode_cuda_graph:
+            if g4_out is not None:
+                parent_list, top_scores_index, draft_tokens, draft_probs = g4_out
+            elif can_run_decode_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.cuda_graph_runner.execute(forward_batch, inputs_staged=True)
                     if staged is not None
@@ -826,6 +848,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.draft_forward(forward_batch)
                 )
+        self.g4_rpi = (
+            g4_take is not None
+            and can_run_decode_cuda_graph
+            and not forward_batch.forward_mode.is_idle()
+            and self.cuda_graph_runner.raw_bs == self.cuda_graph_runner.bs == 1
+        )
 
         verify_input = build_eagle_verify_input(
             batch,
@@ -1479,10 +1507,24 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 mamba_track_indices=batch.mamba_track_indices,
                 hidden_states=batch_result.logits_output.hidden_states,
             )
+        g4, self.g4_next = self.g4_next, None
+        g5, self.g5_pending = self.g5_pending, None
+        if g5 is not None and not (can_run_decode_cuda_graph and inputs_staged and g4 is not None):
+            # the composed launch already ran this draft extend and the next draft
+            raise RuntimeError(
+                f"GLUE5: composed round without its graph path (graph={can_run_decode_cuda_graph} "
+                f"staged={inputs_staged} g4={g4 is not None})"
+            )
         with canary_ctx:
             if can_run_decode_cuda_graph:
-                draft_logits_output = self.cuda_graph_runner_for_draft_extend.execute(
-                    forward_batch, select_index, inputs_staged=inputs_staged
+                draft_logits_output = (
+                    self.cuda_graph_runner_for_draft_extend.execute(
+                        forward_batch, select_index, inputs_staged=inputs_staged, g4=g4, g5=g5
+                    )
+                    if g4 is not None
+                    else self.cuda_graph_runner_for_draft_extend.execute(
+                        forward_batch, select_index, inputs_staged=inputs_staged
+                    )
                 )
                 if host_trace.ENABLED:
                     host_trace.mark(host_trace.EG1)
@@ -1769,6 +1811,58 @@ class EAGLEWorkerV2(BaseSpecWorker):
         if self._step2_uses_staged and envs.SGLANG_PERFLL_STEP5A_DRAFT_LOCS.get():
             logger.info("PERF-LL step5a: a staged draft takes the staged draft write slots")
 
+    def _g4_next_draft(self, batch: ScheduleBatch, next_draft=False):
+        """GLUE4 SGLANG_Q38_G4_MERGE: the post-verify graph's staging of the next draft when this round's
+        draft-extend graph may run that draft too: one request, its next window allocated, its slot left in
+        the draft graph runner. The next round takes the outputs only if count_draft hands back this staging."""
+        draft = self.draft_worker
+        extend = draft.cuda_graph_runner_for_draft_extend
+        if (
+            not getattr(extend, "_g4_keys", None)
+            or not self._step2_uses_staged
+            or self.adaptive_controller is not None
+            or not draft.g4_rpi
+            or len(batch.reqs) != 1
+        ):
+            return None
+        if next_draft is False:
+            next_draft = self._post_verify_graphs.next_draft
+        kv = batch.reqs[0].kv
+        if next_draft is None or kv.kv_allocated_len < kv.kv_committed_len + 3 * self._step2.width:
+            return None
+        return next_draft
+
+    def _g5_hook(self, batch: ScheduleBatch, slot, main_done):
+        """GLUE5 SGLANG_GLUE5_COMPOSE, at the post-verify replay: the composed launch (post-verify graph,
+        commit event, draft extend QSA metadata, GLUE4 extend + next draft) when this round's draft extend
+        takes the post-verify graph's inputs (RS_D1) and the merged graph; None runs the stock launches."""
+        from sglang.srt.speculative import g5_compose
+
+        if not g5_compose.enabled():
+            return None
+        extend = self.draft_worker.cuda_graph_runner_for_draft_extend
+        if (
+            extend is None
+            or slot.extend_inputs is None
+            or self._rs_d1_published is None
+            or _RS_D1_OFF
+            or not main_done.cuda_event
+            or self._g4_next_draft(batch, slot.next_draft) is None
+        ):
+            g5_compose.STATS["miss"] += 1
+            return None
+        mkey = extend.g5_key()
+        comp = None if mkey is None else extend.g5_composed(slot.graph, main_done, mkey, slot.commit_graph)
+        if comp is None:
+            g5_compose.STATS["miss"] += 1
+            return None
+        self.draft_worker.g5_pending = mkey
+        g5_compose.STATS["hit"] += 1
+        n = g5_compose.STATS["hit"]
+        if n in (1, 100) or n % 4000 == 0:
+            logger.info("GLUE5_COMPOSE hit %d miss %d", n, g5_compose.STATS["miss"])
+        return comp
+
     def take_staged_seq_lens(self, batch: ScheduleBatch) -> Optional[torch.Tensor]:
         """SGLANG_PERFLL_STEP5A_SEQ_LENS, before the scheduler resolves a decode pass's lengths:
         for a pass that takes its staged draft inputs (STEP2=3), the lengths the previous pass
@@ -1863,6 +1957,11 @@ class EAGLEWorkerV2(BaseSpecWorker):
             target_worker=self.target_worker,
             simulated_acc_len_rng=self._simulated_acc_len_rng,
         )
+        from sglang.srt.speculative import g5_compose
+
+        if g5_compose.KEEP:
+            self._post_verify_graphs.g5_hook = self._g5_hook
+            logger.info("GLUE5 keep: post-verify and decode graphs keep their raw graphs for composition")
         if post_verify_late_join.LATE_JOIN:
             refusal = post_verify_late_join.late_join_refusal()
             if refusal is None:
@@ -2016,6 +2115,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
                 ):
                     if host_trace.ENABLED:
                         host_trace.mark(host_trace.EXT0)
+                    self.draft_worker.g4_next = self._g4_next_draft(batch)
                     self.draft_worker._draft_extend_for_decode(
                         batch,
                         batch_output,
