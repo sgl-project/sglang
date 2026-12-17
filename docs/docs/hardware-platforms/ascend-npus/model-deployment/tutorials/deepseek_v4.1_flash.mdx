@@ -38,6 +38,8 @@ The following table summarizes the A3 and A5 script settings. For parameter deta
 | NPU graph decode batch sizes | `--cuda-graph-bs-decode 1 2 4 8 16 25` | `--cuda-graph-bs-decode 1 2 4 8 16 25` |
 | DSpark (Static) | Disabled by default (`ENABLE_DSPARK=1` to enable). Also sets draft-model quantization to `modelslim` and draft KV cache dtype to `bf16`. | Disabled by default (`ENABLE_DSPARK=1` to enable); optional arguments are included in the script. |
 | DSpark Compact | `ENABLE_DSPARK=1 SGLANG_RAGGED_VERIFY_MODE=compact` with `--speculative-dspark-sps-table-path`. See [DSpark Compact](#dspark-compact-optional). | `ENABLE_DSPARK=1 SGLANG_RAGGED_VERIFY_MODE=compact` with `--speculative-dspark-sps-table-path`. See [DSpark Compact](#dspark-compact-optional). |
+| Engram host offload | Optional. See [Engram host offload](#engram-host-offload). | Optional. See [Engram host offload](#engram-host-offload). |
+| Prefill context parallelism | Optional. See [CP usage](#prefill-context-parallelism). | Optional. See [CP usage](#prefill-context-parallelism). |
 
 
 ## Prerequisites
@@ -989,44 +991,49 @@ be enabled independently of HiCache and Mooncake.
 
 ### Prerequisites
 
-Before you start, install a version of `memfabric-hybrid` that supports `Offload.join` and
-`Offload.synchronize` with matching `acc_offload` kernels. On A3, also install an
-`sgl-kernel-npu` wheel that provides `embedding.mapped_engram_gather`. A full copy of the 40-layer
-DeepSeek-V4.1-Flash Engram tables can require approximately 184 GiB of host memory per node.
-Actual usage depends on the checkpoint and pool configuration. Allow additional memory
-for model loading. MXFP4 Engram tables do not support host offload.
+Install `memfabric-hybrid` with `Offload.join`, `Offload.synchronize`, and matching
+`acc_offload` kernels. The SGLang NPU Docker image pins `memfabric-hybrid==1.5.0.dev20261127`.
+If the wheel cannot find the matching kernels, set `MEMFABRIC_HYBRID_EXTEND_LIB_PATH`
+to the kernel library path. On A3, install an `sgl-kernel-npu` wheel that provides
+`embedding.mapped_engram_gather`.
 
-`memfabric-hybrid` version `1.5.0.dev20261113` was validated for Engram host offload.
-Ensure the installed build provides matching `acc_offload` kernels.
+DeepSeek-V4.1-Flash has two Engram tables. A complete copy uses approximately 189 GiB
+on A3 and 184 GiB on A5 before pool alignment. Reserve additional host memory for
+alignment and model loading. Actual pool usage depends on the checkpoint and configuration.
+MXFP4 Engram tables do not support host offload. See the
+[Engram tables guide](/docs/advanced_features/engram#ascend-host-pools) for pool settings.
 
 ### Enable host offload
 
-For a single-node A3 deployment, prepare the Ascend and MemFabric environment as in the
-unified A3 script above. Make sure the default MemFabric store port (`8500`) is available.
-Set `MODEL_PATH` to the local DeepSeek-V4.1-Flash checkpoint and launch with
+For a single-node deployment, ensure the default MemFabric store port (`8500`) is
+available. Configure the unified script for your node as described above, including
+`NODE_IPS`, `NODE_RANK`, `HCCL_IF`, and `GLOO_SOCKET_IFNAME`. Replace the model path
+with the checkpoint path inside your container. The scripts forward extra arguments
+to the server.
 
-```bash
-export MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8
-sglang serve --model-path "$MODEL_PATH" --device npu --tp-size 16 \
-  --engram-config '{"placement":"cpu","replication":"per_node"}'
-```
-
-This example uses 16 local NPU workers. `replication="per_node"` keeps a full copy of the
-Engram tables on each node. To use the full hardware and serving settings from the unified
-A3 script above, first configure `NODE_IPS`, `NODE_RANK`, `HCCL_IF`, and
-`GLOO_SOCKET_IFNAME` in that script for your node. Then run
+<Tabs>
+  <Tab title="A3 Series">
 
 ```bash
 MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017-w4a8 \
-  bash launch_dsv41_a3.sh \
-  --engram-config '{"placement":"cpu","replication":"per_node"}'
+  bash launch_dsv41_a3.sh --engram-config '{"placement":"cpu","replication":"per_node"}'
 ```
-The `placement` value `cpu` selects host storage for the tables. After starting the server,
-check the startup logs for `[engram_offload]` messages containing `OFFLOAD mode engaged`
-and `pool chunk ready`. These messages indicate that the offload backend is active and
-the corresponding pool chunk is ready.
 
-To store the tables in HBM again, remove the `--engram-config` line and restart the server.
+  </Tab>
+  <Tab title="950PR/DT Series (A5)">
+
+```bash
+MODEL_PATH=/path/to/DeepSeek-V4.1-Flash-1017 \
+  bash launch_dsv41_a5.sh --engram-config '{"placement":"cpu","replication":"per_node"}'
+```
+
+  </Tab>
+</Tabs>
+
+`placement="cpu"` stores the tables in host memory. The example keeps a full copy
+on each node. After starting the server, check the startup logs for
+`[engram_offload]` messages containing `OFFLOAD mode engaged` and `pool chunk ready`.
+To return the tables to HBM, remove `--engram-config` and restart the server.
 
 ## Prefill context parallelism
 
@@ -1039,28 +1046,37 @@ For DeepSeek-V4.1, SGLang automatically sets the attention CP size to
 
 ### Usage
 
-Add these two options to the DeepSeek-V4.1 launch command to enable prefill CP with the
+Add these options to the unified launch command to enable prefill CP with the
 `interleave` strategy:
 
 ```bash
-  --enable-prefill-cp \
-  --cp-strategy interleave \
+--enable-prefill-cp \
+--cp-strategy interleave
 ```
 
-Set `--attn-dp-size` to a divisor of `--tp-size` smaller than the TP size to get CP > 1.
-For example, on a single A3 node, set `DP_SIZE=8` in the unified A3 script with `TP_SIZE=16`
-to obtain CP=2. The script defaults to `DP_SIZE=TP_SIZE`, which gives CP=1. Check
-`attn_cp_size` in the startup log to confirm the resolved value.
+Set `--attn-dp-size` to a divisor of `--tp-size` smaller than TP to get CP > 1.
+On a single A3 node, set `DP_SIZE=8` in the unified A3 script with `TP_SIZE=16`
+to obtain CP=2. On a single A5 node, set `DP_SIZE=4` with `TP_SIZE=8` to obtain CP=2.
+The scripts default to `DP_SIZE=TP_SIZE`, which gives CP=1. Check `attn_cp_size`
+in the startup log to confirm the resolved value.
 
-On a single A5 node, set `DP_SIZE=4` in the unified A5 script with `TP_SIZE=8` to get CP=2.
-Add `--enable-prefill-cp --cp-strategy interleave` and `--cuda-graph-backend-prefill disabled`
-to the launch command. The breakable prefill graph is incompatible with CP on A5; decode graphs
-can remain enabled.
+The Ascend DSV4 attention backend does not support breakable prefill graphs with
+CP or DCP. On a worker using CP or DCP, set `--cuda-graph-backend-prefill disabled`
+if the breakable prefill graph is enabled. Decode graphs can remain enabled.
 
-For Mooncake PD disaggregation, apply the CP options on the **Prefill** worker only.
-On A5, also disable the prefill graph on that worker. In the A5 example, use `--tp-size 8 --attn-dp-size 4` on Prefill and
-keep `--tp-size 8 --attn-dp-size 8` on **Decode** (CP=1). When using DSpark with PD, set
-`SGLANG_RAGGED_VERIFY_MODE=static` and keep `--dcp-size 1` on both workers.
+For Mooncake PD disaggregation, enable CP only on the **Prefill** worker. In the
+A5 PD script above, change the Prefill command from `--attn-dp-size 8` to
+`--attn-dp-size 4` and add the following options to that command. Replace
+`--disable-prefill-cuda-graph` if it is already present.
+
+```bash
+--enable-prefill-cp \
+--cp-strategy interleave \
+--cuda-graph-backend-prefill disabled
+```
+
+Keep `--tp-size 8 --attn-dp-size 8` on Decode (CP=1). When using DSpark with PD,
+set `SGLANG_RAGGED_VERIFY_MODE=static` and keep `--dcp-size 1` on both workers.
 
 ## Functional verification
 
