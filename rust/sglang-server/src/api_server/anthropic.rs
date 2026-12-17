@@ -622,7 +622,7 @@ impl Anthropic<'_> {
         }
         prepare_chat_prompt(
             formatter,
-            body,
+            &body,
             chat_request,
             &self.server_args.default_chat_template_kwargs,
         )
