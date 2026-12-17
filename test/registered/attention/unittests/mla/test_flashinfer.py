@@ -2,7 +2,7 @@ import unittest
 
 import torch
 
-from sglang.test.kits.attention_unittest import mla_cases
+from sglang.test.kits.attention_unittest import case_checks, mla_cases
 from sglang.test.kits.attention_unittest.attention_methods.mla_attention import (
     make_mla_cases,
     run_mla_attention_case,
@@ -75,9 +75,9 @@ class TestFlashInferMLAAttentionBackendCorrectness(CustomTestCase):
     )
 
     def test_tiny_deepseek_mla_attention_cases(self):
-        for case in self.CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_mla_attention_case(self, case, **MLA_SHAPE_KWARGS)
+        case_checks.run_cases(
+            self, self.CASES, run_mla_attention_case, **MLA_SHAPE_KWARGS
+        )
 
     # Layout-robustness. See dense/test_triton.py for the full
     # rationale. FlashInfer MLA crashes with
@@ -108,43 +108,26 @@ class TestFlashInferMLAAttentionBackendCorrectness(CustomTestCase):
     }
 
     def test_layout_robustness_cases(self):
-        for case in self.LAYOUT_ROBUSTNESS_CASES:
-            for layout in ("interleaved_pages", "non_monotonic_extend"):
-                if layout == "non_monotonic_extend" and case.forward_mode.is_decode():
-                    continue
-                reason = self.LAYOUT_KNOWN_FAILURES.get((case.name, layout))
-                if reason is not None:
-                    print(
-                        f"[layout-known-failure] {case.name} x {layout}: {reason}",
-                        flush=True,
-                    )
-                    continue
-                with self.subTest(case=case.name, layout=layout):
-                    run_mla_attention_case(
-                        self, case, loc_layout=layout, **MLA_SHAPE_KWARGS
-                    )
+        case_checks.check_layouts(
+            self,
+            self.LAYOUT_ROBUSTNESS_CASES,
+            run_mla_attention_case,
+            known_failures=self.LAYOUT_KNOWN_FAILURES,
+            **MLA_SHAPE_KWARGS,
+        )
 
     def test_runner_mode_cuda_graph_decode_cases(self):
-        for case in self.CUDA_GRAPH_CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_mla_cuda_graph_decode_case(self, case, **MLA_SHAPE_KWARGS)
+        case_checks.run_cases(
+            self,
+            self.CUDA_GRAPH_CASES,
+            run_mla_cuda_graph_decode_case,
+            **MLA_SHAPE_KWARGS,
+        )
 
     def test_runner_mode_split_op_extend_cases(self):
-        for case, static_num_tokens in self.SPLIT_OP_CASES:
-            for breakable in (False, True):
-                runner = "bcg" if breakable else "pcg"
-                with self.subTest(
-                    case=case.name,
-                    backend=case.backend,
-                    runner=runner,
-                ):
-                    run_mla_split_op_extend_case(
-                        self,
-                        case,
-                        breakable=breakable,
-                        static_num_tokens=static_num_tokens,
-                        **MLA_SHAPE_KWARGS,
-                    )
+        case_checks.check_split_op(
+            self, self.SPLIT_OP_CASES, run_mla_split_op_extend_case, **MLA_SHAPE_KWARGS
+        )
 
     def test_runner_mode_eagle_verify_cases(self):
         for case, topk in self.EAGLE_VERIFY_CASES:
@@ -185,15 +168,12 @@ class TestFlashInferMLAAttentionBackendCorrectness(CustomTestCase):
                 f"KNOWN_FAILURES.md §3. Update FlashInfer to a version that "
                 f"ships an SM{major}.x-compiled MLA multi-step decode kernel."
             )
-        for case, topk, num_draft_tokens in self.EAGLE_DRAFT_RUNNER_CASES:
-            with self.subTest(case=case.name, backend=case.backend, topk=topk):
-                run_mla_eagle_draft_cuda_graph_runner_case(
-                    self,
-                    case,
-                    topk=topk,
-                    speculative_num_draft_tokens=num_draft_tokens,
-                    **MLA_SHAPE_KWARGS,
-                )
+        case_checks.check_eagle_draft(
+            self,
+            self.EAGLE_DRAFT_RUNNER_CASES,
+            run_mla_eagle_draft_cuda_graph_runner_case,
+            **MLA_SHAPE_KWARGS,
+        )
 
 
 if __name__ == "__main__":
