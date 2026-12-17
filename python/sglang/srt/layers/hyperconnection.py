@@ -262,6 +262,8 @@ class GatedResidual(nn.Module):
         self._fused_hc_weight_key = None
 
         self._use_combine = use_combine
+        # The kernel supports SM90, but the decode speedup has only been
+        # measured on H20. Leave other Hopper devices on the stock path.
         self._h20_combine_device = None
         if (
             use_combine
@@ -711,7 +713,6 @@ class GatedResidual(nn.Module):
                 t.dtype == torch.bfloat16
                 and t.device == block_output.device
                 and t.is_contiguous()
-                and t.storage_offset() % 8 == 0
                 for t in (
                     block_output,
                     hyper_input,
@@ -721,9 +722,9 @@ class GatedResidual(nn.Module):
                 )
             )
         ):
-            from sglang.kernels.ops.elementwise.hc_combine import hc_combine_norm_h20
+            from sglang.kernels.ops.elementwise.hc_combine import hc_combine_norm_sm90
 
-            return hc_combine_norm_h20(
+            return hc_combine_norm_sm90(
                 block_output,
                 hyper_input,
                 hyper_input_normed,

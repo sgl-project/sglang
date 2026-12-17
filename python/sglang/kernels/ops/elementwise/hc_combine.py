@@ -64,7 +64,8 @@ def hc_combine(
     Mirrors ``GatedResidual._combine_compute`` in
     ``sglang.srt.layers.hyperconnection``. All math is accumulated in fp32.
 
-    Supported dtypes: torch.bfloat16, torch.float16.
+    Supported dtypes: torch.bfloat16, torch.float16. The 2-D operands passed
+    to the kernel, including ``out``, must be contiguous and 16-byte aligned.
 
     Parameters
     ----------
@@ -94,19 +95,19 @@ def hc_combine(
 
 
 @cache_once
-def _jit_hc_combine_norm_h20_module(device: torch.device) -> Module:
+def _jit_hc_combine_norm_sm90_module(device: torch.device) -> Module:
     if torch.version.cuda is None or torch.cuda.get_device_capability(device) != (9, 0):
-        raise RuntimeError("hc_combine_norm_h20 requires a Hopper CUDA device")
+        raise RuntimeError("hc_combine_norm_sm90 requires a Hopper CUDA device")
     args = make_cpp_args(is_arch_support_pdl())
     return load_jit(
-        "hc_combine_norm_h20",
+        "hc_combine_norm_sm90",
         *args,
-        cuda_files=["elementwise/hc_combine_norm_h20.cuh"],
-        cuda_wrappers=[("run", f"hc_combine_norm_h20::run<{args}>")],
+        cuda_files=["elementwise/hc_combine_norm_sm90.cuh"],
+        cuda_wrappers=[("run", f"hc_combine_norm_sm90::run<{args}>")],
     )
 
 
-def hc_combine_norm_h20(
+def hc_combine_norm_sm90(
     block_output: torch.Tensor,
     residual: torch.Tensor,
     normed_residual: torch.Tensor,
@@ -122,9 +123,9 @@ def hc_combine_norm_h20(
     combined value, just as if the two JIT kernels ran separately.
     """
     if not residual.is_cuda:
-        raise RuntimeError("hc_combine_norm_h20 requires CUDA tensors")
+        raise RuntimeError("hc_combine_norm_sm90 requires CUDA tensors")
     with device_guard(residual):
-        module = _jit_hc_combine_norm_h20_module(residual.device)
+        module = _jit_hc_combine_norm_sm90_module(residual.device)
         combined = torch.empty_like(residual)
         normalized = torch.empty_like(residual)
         module.run(

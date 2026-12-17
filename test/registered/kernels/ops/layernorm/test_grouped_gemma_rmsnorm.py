@@ -84,18 +84,20 @@ def test_grouped_gemma_rmsnorm_out_param():
     torch.testing.assert_close(result, expected, **_TOLERANCES[x.dtype])
 
 
-@pytest.mark.parametrize("num_tokens", [1, 4, 8])
-def test_hc_combine_norm_h20(num_tokens):
-    if (
-        torch.version.cuda is None
-        or not torch.cuda.is_available()
-        or torch.cuda.get_device_capability() != (9, 0)
-    ):
-        pytest.skip("hc_combine_norm_h20 requires SM90")
+requires_sm90 = pytest.mark.skipif(
+    torch.version.cuda is None
+    or not torch.cuda.is_available()
+    or torch.cuda.get_device_capability() != (9, 0),
+    reason="hc_combine_norm_sm90 requires SM90",
+)
 
+
+@requires_sm90
+@pytest.mark.parametrize("num_tokens", [1, 4, 8])
+def test_hc_combine_norm_sm90(num_tokens):
     from sglang.kernels.ops.elementwise.hc_combine import (
         hc_combine,
-        hc_combine_norm_h20,
+        hc_combine_norm_sm90,
     )
 
     torch.manual_seed(0)
@@ -117,10 +119,10 @@ def test_hc_combine_norm_h20(num_tokens):
                 got.view(torch.int16), ref.view(torch.int16), rtol=0, atol=0
             )
 
-    check(hc_combine_norm_h20(*inputs, weight, eps))  # Warm JIT before capture.
+    check(hc_combine_norm_sm90(*inputs, weight, eps))  # Warm JIT before capture.
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        outputs = hc_combine_norm_h20(*inputs, weight, eps)
+        outputs = hc_combine_norm_sm90(*inputs, weight, eps)
 
     normed.neg_()  # Same addresses, different gates.
     graph.replay()
@@ -137,12 +139,65 @@ def test_hc_combine_norm_h20(num_tokens):
     check(outputs)
 
 
+@requires_sm90
+@pytest.mark.parametrize("num_tokens", [8, 9])
+@torch.inference_mode()
+def test_h20_combine_and_normalize_layouts(monkeypatch, num_tokens):
+    from sglang.srt.layers.hyperconnection import (
+        GatedResidual,
+        GroupedGemmaRMSNorm,
+        HyperConnectionConfig,
+    )
+
+    # Exercise the H20 dispatch policy on the SM90 CI runner, with real kernels.
+    torch.manual_seed(0)
+    cfg = HyperConnectionConfig(hidden_size=2048, hc_per_branch_norm=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "get_device_name", lambda device=None: "NVIDIA H20")
+        layer = GatedResidual(cfg, use_mix=False).cuda()
+    next_norm = GroupedGemmaRMSNorm(8192, eps=1e-5, group_size=2048).to(
+        device="cuda", dtype=torch.bfloat16
+    )
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    # DLPack rebases the storage at +2 bytes. Seven more BF16 elements
+    # restore alignment despite a storage_offset that is not a multiple of 8.
+    storage = torch.from_dlpack(torch.randn(num_tokens * 2048 + 8, **opts)[1:])
+    block = storage[7:].view(num_tokens, 2048)
+    assert block.storage_offset() == 7 and block.data_ptr() % 16 == 0
+    residual = torch.randn(num_tokens, 8192, **opts)
+    residuals = (residual, torch.randn_like(residual), None)
+    combined, prepared = layer.combine_and_normalize(block, residuals, next_norm)
+    expected = layer.combine(block, residuals)
+    torch.testing.assert_close(
+        combined.view(torch.int16), expected.view(torch.int16), rtol=0, atol=0
+    )
+    if num_tokens == 8:
+        torch.testing.assert_close(
+            prepared.view(torch.int16),
+            next_norm(expected).view(torch.int16),
+            rtol=0,
+            atol=0,
+        )
+    else:
+        assert prepared is None
+
+    # Conversely, zero storage_offset does not guarantee an aligned pointer.
+    misaligned = storage[: block.numel()].view_as(block)
+    assert misaligned.storage_offset() == 0 and misaligned.data_ptr() % 16 != 0
+    with pytest.raises(RuntimeError, match="data pointer is not aligned to 16 bytes"):
+        layer.combine_and_normalize(misaligned, residuals, next_norm)
+    strided = torch.empty(2048, num_tokens, **opts).T
+    with pytest.raises(RuntimeError, match="Tensor is not contiguous"):
+        layer.combine_and_normalize(strided, residuals, next_norm)
+
+
 @pytest.mark.skipif(torch.version.cuda is None, reason="simulates NVIDIA dispatch")
 @pytest.mark.parametrize(
     "case",
     [
         "eligible",
-        "other-gpu",
+        "NVIDIA H100",
+        "NVIDIA H200",
         "different-device",
         "batch-invariant",
         "9-rows",
@@ -156,7 +211,7 @@ def test_h20_combine_and_normalize_dispatch(monkeypatch, case):
     from sglang.kernels.ops.elementwise import hc_combine as kernels
     from sglang.srt.layers import hyperconnection as hc
 
-    name = "NVIDIA H100" if case == "other-gpu" else "NVIDIA H20"
+    name = case if case.startswith("NVIDIA") else "NVIDIA H20"
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: name)
@@ -183,7 +238,7 @@ def test_h20_combine_and_normalize_dispatch(monkeypatch, case):
         )
 
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t.is_meta))
-    monkeypatch.setattr(kernels, "hc_combine_norm_h20", fused)
+    monkeypatch.setattr(kernels, "hc_combine_norm_sm90", fused)
     fallback = Mock(return_value=residual)
     monkeypatch.setattr(layer, "combine", fallback)
     residuals = (residual, normed, None)

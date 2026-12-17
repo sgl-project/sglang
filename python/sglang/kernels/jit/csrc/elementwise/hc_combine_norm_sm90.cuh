@@ -11,7 +11,7 @@
 
 #include <tvm/ffi/container/tensor.h>
 
-namespace sglang::hc_combine_norm_h20 {
+namespace sglang::hc_combine_norm_sm90 {
 
 constexpr uint32_t kBranches = 4;
 constexpr uint32_t kHidden = 2048;
@@ -41,7 +41,7 @@ SGL_DEVICE float add_squares(float acc, const Storage& v) {
 }
 
 template <bool kUsePDL>
-__global__ __launch_bounds__(kThreads) void hc_combine_norm_h20_kernel(const Params __grid_constant__ p) {
+__global__ __launch_bounds__(kThreads) void hc_combine_norm_sm90_kernel(const Params __grid_constant__ p) {
   using namespace device;
   const uint32_t tid = threadIdx.x, lane = tid % kWarpThreads, warp_id = tid / kWarpThreads;
   const uint32_t row = blockIdx.x, branch = blockIdx.y, off = (row * kBranches + branch) * kHidden;
@@ -139,7 +139,7 @@ void run(
       .verify(normalized);
   TensorMatcher({kBranches, kRowSize}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(inject_weight);
   TensorMatcher({kRowSize}).with_dtype<bf16_t>().with_device(dev).ensure_alignment(16).verify(norm_weight);
-  CHECK_HOST(m.unwrap() <= 8) << "hc_combine_norm_h20 supports up to 8 rows";
+  CHECK_HOST(m.unwrap() <= 8) << "hc_combine_norm_sm90 supports up to 8 rows";
   if (m.unwrap() == 0) return;
   const Params p{
       static_cast<const bf16_t*>(block_output.data_ptr()),
@@ -151,7 +151,7 @@ void run(
       static_cast<bf16_t*>(normalized.data_ptr()),
       eps};
   LaunchKernel(dim3(m.unwrap(), kBranches), kThreads, dev.unwrap())
-      .enable_pdl(kUsePDL)(hc_combine_norm_h20_kernel<kUsePDL>, p);
+      .enable_pdl(kUsePDL)(hc_combine_norm_sm90_kernel<kUsePDL>, p);
 }
 
-}  // namespace sglang::hc_combine_norm_h20
+}  // namespace sglang::hc_combine_norm_sm90
