@@ -395,13 +395,16 @@ class TestNamespacedBlockHash(CustomTestCase):
                 _kv_event_from_tagged,
             )
 
-            stored_c = _kv_event_from_tagged(
-                event=("block_stored", [123], None, [1, 2], 2, "GPU", None, None, None),
-                lora_names=lora_names,
-                dynamo_format=False,
+            def convert_event(event):
+                return _kv_event_from_tagged(
+                    event=event, lora_names=lora_names, dynamo_format=False
+                )
+
+            stored_c = convert_event(
+                ("block_stored", [123], None, [1, 2], 2, "GPU", None, None, None)
             )
-            stored_b = _kv_event_from_tagged(
-                event=(
+            stored_b = convert_event(
+                (
                     "block_stored",
                     [123],
                     None,
@@ -411,19 +414,11 @@ class TestNamespacedBlockHash(CustomTestCase):
                     None,
                     None,
                     bidir_req.extra_key,
-                ),
-                lora_names=lora_names,
-                dynamo_format=False,
+                )
             )
-            removed_c = _kv_event_from_tagged(
-                event=("block_removed", [123], "GPU", None),
-                lora_names=lora_names,
-                dynamo_format=False,
-            )
-            removed_b = _kv_event_from_tagged(
-                event=("block_removed", [123], "GPU", bidir_req.extra_key),
-                lora_names=lora_names,
-                dynamo_format=False,
+            removed_c = convert_event(("block_removed", [123], "GPU", None))
+            removed_b = convert_event(
+                ("block_removed", [123], "GPU", bidir_req.extra_key)
             )
         self.assertEqual(stored_c.block_hashes, [123])
         self.assertEqual(removed_c.block_hashes, [123])
