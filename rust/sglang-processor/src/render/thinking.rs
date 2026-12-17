@@ -105,35 +105,14 @@ impl ThinkingTemplates {
     }
 
     pub(super) fn from_config(config: &Value) -> Self {
-        let Some(template) = config.get("chat_template") else {
+        let Some(template) = config.get("chat_template").and_then(Value::as_str) else {
             return Self::default();
         };
-        if let Some(template) = template.as_str() {
-            let policy = detect_thinking_policy(template);
-            return Self {
-                default: policy,
-                tool_use: Some(policy),
-            };
+        let policy = detect_thinking_policy(template);
+        Self {
+            default: policy,
+            tool_use: Some(policy),
         }
-        let mut policies = Self::default();
-        for templates in template.as_array().into_iter().flatten() {
-            let Some(templates) = templates.as_object() else {
-                continue;
-            };
-            for (name, template) in templates {
-                let Some(template) = template.as_str() else {
-                    continue;
-                };
-                match name.as_str() {
-                    "default" => policies.default = detect_thinking_policy(template),
-                    "tool_use" => {
-                        policies.tool_use = Some(detect_thinking_policy(template));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        policies
     }
 }
 
