@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from functools import partial
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 import torch
@@ -21,6 +21,9 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
 )
 from sglang.srt.utils import is_hip, is_npu
+
+if TYPE_CHECKING:
+    from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 
 try:
     from sglang.kernels.ops.speculative.dspark.dspark_accept_split import (
@@ -51,7 +54,7 @@ def accept_sampling(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info,
+    sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
@@ -83,7 +86,7 @@ def accept_sampling_triton(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info,
+    sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
@@ -181,7 +184,7 @@ def _accept_sampling_core(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info,
+    sampling_info: SamplingBatchInfo | _RequestSlice,
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
@@ -192,6 +195,7 @@ def _accept_sampling_core(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bs = candidates.shape[0]
     device = candidates.device
+    assert sampling_info.temperatures is not None
     plain = not sampling_info.facts.truncates
     if (
         _SPLIT_ACCEPT
@@ -255,6 +259,7 @@ def _accept_sampling_core(
             rows_per_request=verify_num_draft_tokens,
         )
         if sampling_info.facts.need_top_p:
+            assert sampling_info.top_ps is not None
             target_probs = _dflash_top_p_renorm_prob(
                 target_probs,
                 torch.repeat_interleave(
@@ -330,7 +335,7 @@ def _dispatch_accept_sampling(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info,
+    sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
@@ -378,9 +383,11 @@ def _dispatch_accept_sampling(
 
 
 def _accept_sampling_local(
-    *, gather_bonus, **kwargs
+    *, gather_bonus, sampling_info: SamplingBatchInfo | _RequestSlice, **kwargs
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(**kwargs)
+    correct_len, cap_trim_lens, accept_index, predicts = _accept_sampling_core(
+        sampling_info=sampling_info, **kwargs
+    )
     bonus_tokens = gather_bonus(
         accept_index=accept_index, predicts=predicts, correct_len=correct_len
     )
@@ -401,7 +408,7 @@ def _gather_two_level_bonus_torch(
 def _split_eligible(
     *,
     group,
-    sampling_info,
+    sampling_info: SamplingBatchInfo,
     num_logits: int,
     has_predrawn_coins: bool = False,
 ) -> bool:
@@ -426,7 +433,7 @@ def _split_eligible(
         return False
     # Mixed watermark batches need the original row indices to bypass a second
     # top-p filter. _RequestSlice does not carry that batch-level mapping.
-    if getattr(sampling_info, "request_filtered_rows", None) is not None:
+    if sampling_info.request_filtered_rows is not None:
         return False
     # The split costs a near-fixed time whatever the group size, while the unsplit
     # accept scales with bs * verify tokens * vocab; that product decides.
@@ -441,8 +448,7 @@ class _RequestSlice(msgspec.Struct, frozen=True):
     top_ks: Optional[torch.Tensor]
     min_ps: Optional[torch.Tensor]
     sampling_seeds: Optional[torch.Tensor]
-    # The batch's SamplingFacts, which every slice shares.
-    facts: Any
+    facts: SamplingFacts
 
 
 def _accept_sampling_rows(
@@ -452,7 +458,7 @@ def _accept_sampling_rows(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info,
+    sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,
@@ -462,6 +468,7 @@ def _accept_sampling_rows(
     uniform_samples_final: torch.Tensor,
     gather_bonus=_gather_two_level_bonus_torch,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    assert sampling_info.temperatures is not None and sampling_info.top_ps is not None
     seed = sampling_info.sampling_seeds
     min_ps = sampling_info.min_ps
     top_ks = sampling_info.top_ks
@@ -498,7 +505,7 @@ def _accept_sampling_split(
     candidates: torch.Tensor,
     target_logits: torch.Tensor,
     draft_probs: torch.Tensor,
-    sampling_info,
+    sampling_info: SamplingBatchInfo,
     draft_input: DFlashDraftInputV2,
     gamma: int,
     verify_num_draft_tokens: int,

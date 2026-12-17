@@ -23,7 +23,7 @@ from sglang.kernels.ops.speculative.dspark import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, reset_context
-from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.speculative.dspark_components.dspark_planner import (
     DSparkScheduleConfig,
 )
@@ -127,17 +127,16 @@ def _case_accept_sampling_row_split(tc):
         -1, draft_ids, torch.rand(bs, gamma, 4, device=DEVICE, generator=g).softmax(-1)
     )
     rows = dict(
+        vocab_size=VOCAB,
         temperatures=torch.rand(bs, 1, device=DEVICE, generator=g) + 0.5,
         top_ps=torch.full((bs,), 0.9, device=DEVICE),
         top_ks=torch.zeros(bs, dtype=torch.int32, device=DEVICE),
         sampling_seeds=None,
     )
     sampling_infos = (
-        types.SimpleNamespace(
-            **rows, min_ps=None, facts=SamplingFacts(need_top_p=True)
-        ),
+        SamplingBatchInfo(**rows, min_ps=None, facts=SamplingFacts(need_top_p=True)),
         # Top-p with min-p: each slice must carry its rows' min_ps.
-        types.SimpleNamespace(
+        SamplingBatchInfo(
             **rows,
             min_ps=torch.rand(bs, device=DEVICE, generator=g) * 0.2,
             facts=SamplingFacts(need_top_p=True, need_min_p=True),
@@ -205,16 +204,20 @@ def _case_accept_sampling_row_split(tc):
 
 
 def _case_accept_sampling_split_gate(tc):
-    dense = types.SimpleNamespace(facts=SamplingFacts(need_top_p=True))
+    dense = SamplingBatchInfo(vocab_size=VOCAB, facts=SamplingFacts(need_top_p=True))
     group = types.SimpleNamespace(world_size=4)
     gate = dspark_accept._split_eligible
     # Far above any threshold, so only the group and sampling checks can refuse.
     many = 10**12
-    filtered = types.SimpleNamespace(
-        facts=dense.facts, request_filtered_rows=torch.tensor([1], device=DEVICE)
+    filtered = SamplingBatchInfo(
+        vocab_size=VOCAB,
+        facts=dense.facts,
+        request_filtered_rows=torch.tensor([1], device=DEVICE),
     )
     tc.assertFalse(gate(group=group, sampling_info=filtered, num_logits=many))
-    seeded = types.SimpleNamespace(facts=SamplingFacts(need_top_p=True, seeded=True))
+    seeded = SamplingBatchInfo(
+        vocab_size=VOCAB, facts=SamplingFacts(need_top_p=True, seeded=True)
+    )
     tc.assertFalse(gate(group=group, sampling_info=seeded, num_logits=many))
     tc.assertFalse(gate(group=None, sampling_info=dense, num_logits=many))
     tc.assertFalse(
@@ -235,8 +238,8 @@ def _case_accept_sampling_split_gate(tc):
     tc.assertFalse(
         gate(
             group=group,
-            sampling_info=types.SimpleNamespace(
-                facts=SamplingFacts(need_top_k=True, need_top_p=True)
+            sampling_info=SamplingBatchInfo(
+                vocab_size=VOCAB, facts=SamplingFacts(need_top_k=True, need_top_p=True)
             ),
             num_logits=many,
         )
@@ -244,7 +247,7 @@ def _case_accept_sampling_split_gate(tc):
     tc.assertFalse(
         gate(
             group=group,
-            sampling_info=types.SimpleNamespace(facts=SamplingFacts()),
+            sampling_info=SamplingBatchInfo(vocab_size=VOCAB),
             num_logits=many,
         )
     )

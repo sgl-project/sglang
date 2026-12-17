@@ -14,7 +14,7 @@ import torch.multiprocessing as mp
 from sglang.kernels.ops.speculative.dspark import dspark_accept
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_context, reset_context
-from sglang.srt.sampling.sampling_batch_info import SamplingFacts
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -61,7 +61,8 @@ def _inputs(device, bs, t):
         draft_ids,
         torch.rand(bs, gamma, 4, device=device, generator=g).softmax(-1),
     )
-    sampling_info = SimpleNamespace(
+    sampling_info = SamplingBatchInfo(
+        vocab_size=VOCAB,
         temperatures=torch.rand(bs, 1, device=device, generator=g) + 0.5,
         top_ps=torch.full((bs,), 0.9, device=device),
         top_ks=torch.zeros(bs, dtype=torch.int32, device=device),
