@@ -65,9 +65,16 @@ enum class ForwardMode : bool {
 // ----------------------------------------------------------------------------
 // Indexer variant: kHeadDim = 128, 1 token per *warp* (8 tokens per block).
 // Each warp's 32 lanes cover the full 128-elem head_dim (kVecSize = 4 each).
-// Cache layout: 132 bytes/token (128 fp8 nope + 4 fp32 scale).
+// Cache layout: 132 bytes/token (128 fp8 nope + 4 fp32 scale), or with
+// kBf16Store 256 bytes/token (128 bf16, no scale, no page padding).
 // ----------------------------------------------------------------------------
-template <typename DType, ForwardMode kMode, int32_t kPageBits, bool kUsePDL, int32_t kPreshuffleSize = 0>
+template <
+    typename DType,
+    ForwardMode kMode,
+    int32_t kPageBits,
+    bool kUsePDL,
+    int32_t kPreshuffleSize = 0,
+    bool kBf16Store = false>
 INDEXER_KERNEL void fused_norm_rope_indexer(const __grid_constant__ FusedNormRopeStoreParams params) {
   using namespace device;
   using enum ForwardMode;
@@ -196,8 +203,17 @@ INDEXER_KERNEL void fused_norm_rope_indexer(const __grid_constant__ FusedNormRop
 
   // part 4: per-warp UE8M0 quant + store. The whole warp emits one fp8 group
   // (= 128 elements) plus a single fp32 scale, matching the indexer cache
-  // layout (`fused_store_indexer_cache`).
-  {
+  // layout (`fused_store_indexer_cache`). kBf16Store instead rounds each FP32
+  // element to BF16 once and writes row `out_loc` of the unpadded BF16 pool.
+  if constexpr (kBf16Store) {
+    static_assert(kPreshuffleSize == 0, "the BF16 index-K rows are not preshuffled");
+    AlignedVector<bf16x2_t, 2> result;
+    result[0] = cast<bf16x2_t>(fp32x2_t{data[0], data[1]});
+    result[1] = cast<bf16x2_t>(fp32x2_t{data[2], data[3]});
+    PDLTriggerSecondary<kUsePDL>();
+    // Lane `lane_id` holds elements [4 * lane_id, 4 * lane_id + 4) of the row.
+    result.store(params.kvcache + out_loc * (kHeadDim * 2), lane_id);
+  } else {
     using OutStorage = AlignedVector<fp8x2_e4m3_t, 2>;
     float local_max = math::abs(data[0]);
 #pragma unroll
@@ -408,8 +424,8 @@ FLASHMLA_KERNEL void fused_norm_rope_flashmla(const __grid_constant__ FusedNormR
   // Last warp owns the rope tail. The remaining 7 warps each emit one
   // 64-element fp8 group (own UE8M0 scale).
   constexpr uint32_t kRopeWarp = kNumWarps - 1;
-  // kBf16Store: write the whole head_dim as plain BF16 (no fp8 / no scale) into a
-  // [num_slots, head_dim] bf16 cache (page_size==1) at row out_loc
+  // kBf16Store: write the whole head_dim as plain BF16 (no fp8 / no scale); pages
+  // hold unpadded rows, so slot out_loc is row out_loc for any page size.
   static_assert(!(kBf16Store && kLayout != deepseek_v4::KVLayout::V4), "the bf16 store is not a paged layout");
   using Paged = deepseek_v4::PagedKV<kLayout, kPageBits>;
   // kFp8TwoPool: 512 B row holding the 448 fp8 nope + its UE8M0 scales, with rope
@@ -584,7 +600,6 @@ template <
 struct FusedNormRopeKernel {
   static constexpr int32_t kLogPageSize = std::countr_zero(kPageSize);
   static constexpr bool kIsIndexer = (kHeadDim == 128);
-  static_assert(!(kIsIndexer && kBf16Store), "bf16 store only for flashmla head_dim=512");
   static_assert(
       !(kIsIndexer && kLayout != deepseek_v4::KVLayout::V4), "the V4.1 layouts are FlashMLA (head_dim=512) caches");
   static constexpr int64_t kIndexerBytes = 132 * kPageSize;
@@ -600,7 +615,7 @@ struct FusedNormRopeKernel {
   template <ForwardMode kMode>
   static constexpr auto select_kernel() {
     if constexpr (kIsIndexer) {
-      return fused_norm_rope_indexer<DType, kMode, kLogPageSize, kUsePDL, kPreshuffleSize>;
+      return fused_norm_rope_indexer<DType, kMode, kLogPageSize, kUsePDL, kPreshuffleSize, kBf16Store>;
     } else {
       return fused_norm_rope_flashmla<DType, kMode, kLogPageSize, kBf16Store, kLayout, kUsePDL>;
     }

@@ -75,10 +75,17 @@ def _jit_main_k_norm_rope_flashmla_module(
     rope_dim: int,
     page_size: int,
     layout: KVLayout,
+    bf16_store: bool = False,
 ):
     """Main MLA path K kernel: rmsnorm + RoPE + write to FlashMLA paged cache."""
     args = make_cpp_args(
-        dtype, head_dim, rope_dim, page_size, layout.cpp_name, is_arch_support_pdl()
+        dtype,
+        head_dim,
+        rope_dim,
+        page_size,
+        layout.cpp_name,
+        is_arch_support_pdl(),
+        bf16_store,
     )
     return load_jit(
         make_name("main_k_norm_rope_flashmla"),
@@ -113,9 +120,15 @@ def _jit_main_k_norm_rope_q_flashmla_module(
 
 
 @cache_once
-def _jit_main_q_indexer_rope_hadamard_quant_module(dtype: torch.dtype):
-    """C4 indexer Q kernel: RoPE + 128-pt Hadamard + fp8 act-quant"""
-    args = make_cpp_args(dtype, is_arch_support_pdl())
+def _jit_main_q_indexer_rope_hadamard_quant_module(
+    dtype: torch.dtype, bf16_output: bool = False
+):
+    """C4 indexer Q kernel: RoPE + 128-pt Hadamard + fp8 act-quant or BF16 store"""
+    # The V4 indexer Q layout: RoPE on the trailing dims, adjacent rope pairs.
+    rope_first, hadamard, neox_style = False, True, False
+    args = make_cpp_args(
+        dtype, is_arch_support_pdl(), rope_first, hadamard, neox_style, bf16_output
+    )
     return load_jit(
         make_name("main_q_indexer_rope_hadamard_quant"),
         *args,
@@ -218,16 +231,27 @@ def fused_q_indexer_rope_hadamard_quant(
     weight_scale: float,
     freqs_cis: torch.Tensor,
     positions: torch.Tensor,
+    *,
+    bf16_output: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``bf16_output`` returns q as BF16 ``[B, H, 128]`` (RoPE and Hadamard in
+    FP32, one rounding at the store) and ``weights_out = weight * weight_scale``
+    without the FP8 activation scale. CUDA only."""
+    if bf16_output and (_is_hip or _is_xpu):
+        raise NotImplementedError("The BF16 indexer Q store is CUDA-only.")
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
-    q_fp8 = torch.empty(q_input.shape, dtype=torch.float8_e4m3fn, device=q_input.device)
+    q_out = torch.empty(
+        q_input.shape,
+        dtype=torch.bfloat16 if bf16_output else torch.float8_e4m3fn,
+        device=q_input.device,
+    )
     weights_out = torch.empty(
         (*q_input.shape[:-1], 1), dtype=torch.float32, device=q_input.device
     )
     if _is_hip:
         torch.ops.sgl_kernel.dsv4_fused_q_indexer_rope_hadamard_quant(
             q_input,
-            q_fp8,
+            q_out,
             weight,
             weights_out,
             float(weight_scale),
@@ -239,7 +263,7 @@ def fused_q_indexer_rope_hadamard_quant(
 
         fused_q_indexer_rope_hadamard_quant(
             q_input,
-            q_fp8,
+            q_out,
             weight,
             weights_out,
             float(weight_scale),
@@ -247,17 +271,19 @@ def fused_q_indexer_rope_hadamard_quant(
             positions,
         )
     else:
-        module = _jit_main_q_indexer_rope_hadamard_quant_module(q_input.dtype)
+        module = _jit_main_q_indexer_rope_hadamard_quant_module(
+            q_input.dtype, bf16_output=bf16_output
+        )
         module.forward(
             q_input,
-            q_fp8,
+            q_out,
             weight,
             weights_out,
             float(weight_scale),
             freqs_real,
             positions,
         )
-    return q_fp8, weights_out
+    return q_out, weights_out
 
 
 def fused_q_indexer_rope_hadamard_fp4_quant(
@@ -304,10 +330,19 @@ def fused_k_norm_rope_flashmla(
     page_size: int,
     layout: Union[KVLayout, str] = KVLayout.V4,
     q: Optional[torch.Tensor] = None,
+    *,
+    bf16_store: bool = False,
 ) -> None:
     """RMSNorm + RoPE ``kv`` and write it into the ``layout`` paged FlashMLA
-    cache at ``out_loc``."""
+    cache at ``out_loc``. ``bf16_store`` writes plain BF16 rows instead of the
+    FlashMLA FP8 NoPE + BF16 RoPE + scale layout."""
     layout = KVLayout.parse(layout)
+    if bf16_store:
+        if _is_hip or _is_xpu:
+            raise NotImplementedError("The BF16 main-KV K store is CUDA-only.")
+        assert layout is KVLayout.V4, "bf16_store uses plain V4 BF16 rows"
+        assert q is None, "bf16_store does not fuse query RoPE"
+        kvcache = kvcache.view(torch.uint8)
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
     head_dim = kv.shape[-1]
     rope_dim = freqs_real.shape[-1]
@@ -327,6 +362,6 @@ def fused_k_norm_rope_flashmla(
         )
     else:
         module = _jit_main_k_norm_rope_flashmla_module(
-            kv.dtype, head_dim, rope_dim, page_size, layout
+            kv.dtype, head_dim, rope_dim, page_size, layout, bf16_store=bf16_store
         )
         module.forward(kv, kv_weight, freqs_real, positions, out_loc, kvcache, eps)

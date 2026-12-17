@@ -292,6 +292,8 @@ SGL_DEVICE fp32x2_t v41_rope_pair(float x_real, float x_imag, float freq_real, f
   return {fmaf(x_real, freq_real, -(x_imag * freq_imag)), fmaf(x_real, freq_imag, x_imag * freq_real)};
 }
 
+/// \tparam kBf16Store write the whole head as plain BF16 rows (`kHeadDim * 2` bytes
+/// per token, no scales, no page padding): each FP32 element rounds once at the store.
 template <
     typename DType,
     int64_t kHeadDim,
@@ -300,7 +302,8 @@ template <
     int32_t kPageBits,
     deepseek_v4::KVLayout kLayout,
     bool kUsePDL,
-    bool kRopeQ = false>
+    bool kRopeQ = false,
+    bool kBf16Store = false>
 K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeFlashMLAParams params) {
   using namespace device;
 
@@ -389,6 +392,23 @@ K_KERNEL void fused_k_norm_rope_flashmla(const __grid_constant__ FusedKNormRopeF
   // padded rows); skip the row instead of writing out of bounds. Checked
   // here, not at the load, so the out_loc prefetch overlaps the norm above.
   if (out_loc < 0) return;
+
+  if constexpr (kBf16Store) {
+    static_assert(kLayout == deepseek_v4::KVLayout::V4, "kBf16Store uses plain V4 BF16 rows");
+    PDLTriggerSecondary<kUsePDL>();
+    if (warp_id == kRopeWarp) {
+      const auto x_real = data[0];
+      const auto x_imag = data[1];
+      const auto freq_real = freq[0];
+      const auto freq_imag = freq[1];
+      data[0] = x_real * freq_real - x_imag * freq_imag;
+      data[1] = x_real * freq_imag + x_imag * freq_real;
+    }
+    // Pack `tx` holds elements [2 * tx, 2 * tx + 2); the rope warp lands on [448, 512).
+    const auto row_ptr = params.kvcache + static_cast<int64_t>(out_loc) * (kHeadDim * 2);
+    reinterpret_cast<bf16x2_t*>(row_ptr)[tx] = cast<bf16x2_t>(fp32x2_t{data[0], data[1]});
+    return;
+  }
 
   const auto row = Paged::row(params.kvcache, out_loc);
 
@@ -569,18 +589,21 @@ template <
     int64_t kRopeDim,
     uint32_t kPageSize,
     deepseek_v4::KVLayout kLayout,
-    bool kUsePDL>
+    bool kUsePDL,
+    bool kBf16Store = false>
 struct FusedKNormRopeFlashMLAKernel {
   static constexpr int32_t kLogPageSize = std::countr_zero(kPageSize);
-  static constexpr int64_t kPageBytes = deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
-  static_assert(kLayout != deepseek_v4::KVLayout::V4 || kPageBytes == host::div_ceil(584 * kPageSize, 576) * 576);
+  static constexpr int64_t kPageBytes =
+      kBf16Store ? (kHeadDim * 2ll * kPageSize) : deepseek_v4::kv_page_bytes<kLayout>(kPageSize);
+  static_assert(
+      kBf16Store || kLayout != deepseek_v4::KVLayout::V4 || kPageBytes == host::div_ceil(584 * kPageSize, 576) * 576);
   static_assert(std::has_single_bit(kPageSize), "kPageSize must be a power of 2");
   static_assert(1 << kLogPageSize == kPageSize);
   static_assert(kHeadDim == 512 && kRopeDim == 64, "FlashMLA layout requires (512, 64)");
 
   template <typename PosT, bool kRopeQ>
   static constexpr auto kernel =
-      fused_k_norm_rope_flashmla<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL, kRopeQ>;
+      fused_k_norm_rope_flashmla<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL, kRopeQ, kBf16Store>;
   template <typename PosT>
   static constexpr auto kernel_v41 =
       fused_k_norm_rope_flashmla_v41<DType, kHeadDim, kRopeDim, PosT, kLogPageSize, kLayout, kUsePDL>;
@@ -705,10 +728,10 @@ struct FusedKNormRopeFlashMLAKernel {
 
 struct FusedQIndexerRopeHadamardQuantParams {
   const void* __restrict__ q_input;  // (B, num_heads, 128) DType
-  void* __restrict__ q_fp8;          // (B, num_heads, 128) fp8_e4m3
+  void* __restrict__ q_fp8;          // (B, num_heads, 128) fp8_e4m3, bf16 with kBf16Output
   // weights_out[b, h] = weight[b, h] * weight_scale * q_scale[b, h].
   // q_scale is computed internally and not exposed -- the only consumer of
-  // it is `weights_out`.
+  // it is `weights_out`. kBf16Output has no q_scale: weight * weight_scale.
   const void* __restrict__ weight;  // (B, num_heads) DType
   float* __restrict__ weights_out;  // (B, num_heads) fp32 (== (B, H, 1) flat)
   float weight_scale;               // scalar c4_indexer.weight_scale
@@ -724,13 +747,16 @@ struct FusedQIndexerRopeHadamardQuantParams {
 };
 
 // kNeoxStyle pairs dim d with d + 32 instead of adjacent dims (leading-dim rope only).
+/// \tparam kBf16Output store q as BF16 (each FP32 element rounds once at the store)
+/// instead of the FP8 act-quant; weights_out then carries no activation scale.
 template <
     typename DType,
     typename PosT,
     bool kUsePDL,
     bool kRopeFirst = false,
     bool kHadamard = true,
-    bool kNeoxStyle = false>
+    bool kNeoxStyle = false,
+    bool kBf16Output = false>
 Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQIndexerRopeHadamardQuantParams params) {
   static_assert(!kNeoxStyle || kRopeFirst, "NeoX rope is implemented for the leading-dim layout only");
   using namespace device;
@@ -846,7 +872,15 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
       data[i] *= kHadamardScale;
   }
 
-  {
+  if constexpr (kBf16Output) {
+    AlignedVector<bf16x2_t, 2> result;
+    result[0] = cast<bf16x2_t>(fp32x2_t{data[0], data[1]});
+    result[1] = cast<bf16x2_t>(fp32x2_t{data[2], data[3]});
+    // q row pointer: 128 bf16 / row = 32 x (4 bf16) / row, one per lane.
+    auto out_row = static_cast<bf16_t*>(params.q_fp8) + work_id * kHeadDim;
+    result.store(out_row, lane_id);
+    params.weights_out[work_id] = weight_val * params.weight_scale;
+  } else {
     float local_max = math::abs(data[0]);
 #pragma unroll
     for (int i = 1; i < kVecSize; ++i) {
@@ -866,11 +900,18 @@ Q_KERNEL void fused_q_indexer_rope_hadamard_quant(const __grid_constant__ FusedQ
   }
 }
 
-template <typename DType, bool kUsePDL, bool kRopeFirst = false, bool kHadamard = true, bool kNeoxStyle = false>
+template <
+    typename DType,
+    bool kUsePDL,
+    bool kRopeFirst = false,
+    bool kHadamard = true,
+    bool kNeoxStyle = false,
+    bool kBf16Output = false>
 struct FusedQIndexerRopeHadamardQuantKernel {
+  static_assert(!kBf16Output || (kHadamard && !kRopeFirst && !kNeoxStyle), "the BF16 indexer Q is the V4 layout");
   template <typename PosT>
   static constexpr auto kernel =
-      fused_q_indexer_rope_hadamard_quant<DType, PosT, kUsePDL, kRopeFirst, kHadamard, kNeoxStyle>;
+      fused_q_indexer_rope_hadamard_quant<DType, PosT, kUsePDL, kRopeFirst, kHadamard, kNeoxStyle, kBf16Output>;
 
   static void forward(
       const tvm::ffi::TensorView q_input,
@@ -899,7 +940,7 @@ struct FusedQIndexerRopeHadamardQuantKernel {
         .verify(q_input);
     TensorMatcher({B, H, kHeadDim})  //
         .with_strides({-1, kHeadDim, 1})
-        .with_dtype<fp8_e4m3_t>()
+        .with_dtype<std::conditional_t<kBf16Output, bf16_t, fp8_e4m3_t>>()
         .with_device(device_)
         .verify(q_fp8);
     TensorMatcher({B, H})  //

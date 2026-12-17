@@ -44,7 +44,7 @@ def resolve_chat_encoding_spec(
 
     if is_deepseek_v41_arch(arch=arch, model_type=hf_config.model_type):
         return "dsv41"
-    if "DeepseekV4" in arch:
+    if "DeepseekV4" in arch or "NexN3" in arch:
         return "dsv4"
     if "KimiK3" in arch:
         return "kimi_k3"

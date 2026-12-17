@@ -328,5 +328,10 @@ in the GitHub search bar.
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>ai-sage/GigaChat4-708B-A41B</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>GigaChat's hybrid MoE model: per-layer mix of MLA with DeepSeek Sparse Attention (DSA) and Qwen3 Gated-Delta-Net (GDN) linear attention, DeepSeek-style routed + shared experts, multi-token prediction (MTP) and DFlash2 for speculative decoding. Supports per-request reasoning and emits tool calls in GCML format.</td>
     </tr>
+<tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><strong>Nex-N3</strong> (266B, MoE)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>nex-agi/Nex-N3-266B-Base</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>Nex-N3 (<code>NexN3ForCausalLM</code>), a BF16 MoE base model with 265.4B total / 13.8B active parameters and a 1M-token context, served on the DeepSeek-V4 runtime: DeepSeek-V4 sparse attention, 3 dense SwiGLU layers followed by 40 MoE layers, identity hyper-connections, and ungrouped softmax routing with <code>noaux_tc</code>. CUDA only. The main KV cache and the C4 indexer default to FP8; <code>--kv-cache-dtype bfloat16</code> and <code>--enable-bf16-indexer</code> keep them in BF16.</td>
+    </tr>
 </tbody>
 </table>

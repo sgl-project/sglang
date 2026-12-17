@@ -182,6 +182,9 @@ def make_model_runner(
     # Fused draft KV is off unless a test opts in (a bare MagicMock return
     # would read as a truthy entry size and take the fused pricing branch).
     mr.fused_entry_bytes.return_value = None
+    # FP8 DeepSeek-V4 main-KV rows unless a test opts in (a bare MagicMock
+    # attribute would read as truthy and take the BF16 pricing branch).
+    mr.dsv4_main_kv_bf16 = False
 
     return mr
 

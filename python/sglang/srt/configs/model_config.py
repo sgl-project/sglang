@@ -46,6 +46,11 @@ from sglang.srt.configs.nemotron_decision import (
     is_nemotron_decision,
     load_nemotron_decision_config,
 )
+from sglang.srt.configs.nex_n3 import (
+    NexN3Config,
+    check_nex_n3_compress_rope_type,
+    nex_n3_draft_architecture,
+)
 from sglang.srt.configs.unlimited_ocr_v2 import (
     FALLBACK_CONTEXT_LENGTH,
     UocrDocumentConfig,
@@ -544,7 +549,14 @@ def is_deepseek_v4(config) -> bool:
         "DeepseekV4ForCausalLM",
         "DeepseekV4ForCausalLMNextN",
         "DeepseekV4ForCausalLMDSpark",
+        "NexN3ForCausalLM",
     )
+
+
+def serves_dsv4_bf16_cache(config) -> bool:
+    """Whether the model may run on the CUDA BF16 main-KV and index-K rows of the
+    DeepSeek-V4 pool; other models on that pool keep their own row formats."""
+    return _hf_arch(config) == "NexN3ForCausalLM"
 
 
 def is_ernie5_5(config) -> bool:
@@ -878,6 +890,10 @@ class ModelConfig:
             self.hf_config.indexer_rope_interleave = getattr(
                 self.hf_config, "rope_interleave", True
             )
+        if isinstance(self.hf_config, NexN3Config):
+            # Not in get_config: startup hooks call it without the JSON overrides,
+            # which may be what corrects the checkpoint's type.
+            check_nex_n3_compress_rope_type(self.hf_config)
         self.pointer_head = None
         base = POINTER_ADAPTER_BASES.get((self.model_path, revision))
         if base is not None:
@@ -1453,6 +1469,11 @@ class ModelConfig:
                 # The draft ships in BF16 whatever the target's quantization.
                 if not self.is_draft_quantization_explicit:
                     self.quantization = None
+
+        if is_draft_model and self.hf_config.architectures[0] == "NexN3ForCausalLM":
+            self.hf_config.architectures[0] = nex_n3_draft_architecture(
+                self.hf_config, speculative_algorithm=self.speculative_algorithm
+            )
 
         if is_draft_model and self.hf_config.architectures[0] == ERNIE5_5_MOE_ARCH:
             if self.speculative_algorithm == "DSPARK":
@@ -3106,6 +3127,7 @@ piecewise_cuda_graph_disabled_model_archs = [
     "DeepseekV4ForCausalLM",
     "DeepseekV4ForCausalLMNextN",
     "DeepseekV4ForCausalLMDSpark",
+    "NexN3ForCausalLM",
     "Ernie5_5_MoeForCausalLM",
     "Ernie5_5_MoeForCausalLMNextN",
     "Ernie5_5_MoeForCausalLMDSpark",
@@ -3354,6 +3376,7 @@ def _is_listed_hybrid_swa_model(
         "DeepseekV4ForCausalLM",
         "DeepseekV4ForCausalLMNextN",
         "DeepseekV4ForCausalLMDSpark",
+        "NexN3ForCausalLM",
         *SWA_SINK_ARCHS,
         *MIMO_V2_MODEL_ARCHS,
         "MiMoV2MTP",

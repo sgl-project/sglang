@@ -23,6 +23,7 @@ from sglang.kernels.ops.attention.dsv4 import (
     topk_transform_paged,
     topk_transform_paged_v2,
 )
+from sglang.kernels.ops.attention.dsv4.bf16_indexer import bf16_indexer_logits
 from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     FP4RowgroupDecodeWorkspace,
     aiter_fp4_paged_mqa_logits,
@@ -465,6 +466,9 @@ def topk_transform_paged_bf16(
 
 
 class C4IndexerBackendMixin:
+    # Set by a backend whose c4 index-K pool holds plain BF16 rows.
+    use_bf16_indexer: bool = False
+
     def __init__(self):
         super().__init__()
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.SGL_KERNEL
@@ -717,6 +721,50 @@ class C4IndexerBackendMixin:
             max_seqlen_k=plan.max_seqlen_k,
         )
 
+    def _forward_bf16_indexer(
+        self,
+        *,
+        q_indexer: torch.Tensor,
+        weights: torch.Tensor,
+        layer_id: int,
+        index_topk: int,
+        c4_seq_lens: torch.Tensor,
+        page_table: torch.Tensor,
+        indexer_metadata: PagedIndexerMetadata,
+        run_topk_transform: Callable[..., None],
+    ) -> None:
+        num_rows = q_indexer.shape[0]
+        topk_plans = indexer_metadata.topk_metadata_chunks
+        if topk_plans is not None:
+            planned_rows = indexer_metadata.compressed_seq_lens.shape[0]
+            assert num_rows == planned_rows, (
+                f"chunk top-k plans were built for {planned_rows} rows, got {num_rows}"
+            )
+        k_cache = self.token_to_kv_pool.get_index_k_with_scale_buffer(layer_id=layer_id)
+        # The SGL top-k kernels synthesize rows with seq_len <= topk without
+        # reading their scores, so those rows need no logits.
+        skip_seq_len_le = index_topk if self.dsa_topk_backend.is_sgl_kernel() else None
+        # Each chunk's logits are reduced to top-k and dropped before the next
+        # chunk allocates, so only one chunk of logits is live at a time.
+        for chunk_idx, rows in enumerate(
+            iter_row_chunks(
+                num_rows=num_rows, rows_per_chunk=indexer_metadata.rows_per_chunk
+            )
+        ):
+            logits = bf16_indexer_logits(
+                q=q_indexer[rows],
+                k_cache=k_cache,
+                weights=weights[rows],
+                seq_lens=c4_seq_lens[rows],
+                page_table=page_table[rows],
+                page_rows=indexer_metadata.compressed_page_size,
+                skip_seq_len_le=skip_seq_len_le,
+            )
+            run_topk_transform(
+                rows, logits, None if topk_plans is None else topk_plans[chunk_idx]
+            )
+            del logits
+
     def forward_c4_indexer(
         self,
         x: torch.Tensor,
@@ -803,7 +851,9 @@ class C4IndexerBackendMixin:
             if envs.SGLANG_OPT_USE_TILELANG_INDEXER.get():
                 raise RuntimeError("DeepSeek V4 FP4 indexer requires DeepGEMM indexer.")
             from deep_gemm import fp8_fp4_paged_mqa_logits as fn
-        elif use_aiter_fp4:
+        elif use_aiter_fp4 or self.use_bf16_indexer:
+            # Neither calls a paged-logits fn: AITER FP4 and the BF16 indexer
+            # each have their own launch below.
             fn = None
         elif envs.SGLANG_OPT_USE_TILELANG_INDEXER.get():
             from sglang.kernels.ops.attention.dsa.tilelang_kernel import (
@@ -859,7 +909,7 @@ class C4IndexerBackendMixin:
         ):
             _c4sl = _c4sl.unsqueeze(-1)
         nonpaged_plan = None
-        if not use_aiter_fp4:
+        if not use_aiter_fp4 and not self.use_bf16_indexer:
             nonpaged_plan = self._get_nonpaged_indexer_plan(
                 c4_indexer=c4_indexer,
                 forward_batch=forward_batch,
@@ -1014,6 +1064,18 @@ class C4IndexerBackendMixin:
                     run_fp4_indexer(
                         slice(start, min(start + rows_per_chunk, query_rows))
                     )
+        elif self.use_bf16_indexer:
+            assert isinstance(q_indexer, torch.Tensor)
+            self._forward_bf16_indexer(
+                q_indexer=q_indexer,
+                weights=weights,
+                layer_id=c4_indexer.layer_id,
+                index_topk=c4_indexer.index_topk,
+                c4_seq_lens=c4_seq_lens,
+                page_table=page_table,
+                indexer_metadata=indexer_metadata,
+                run_topk_transform=run_topk_transform,
+            )
         else:
             c4_indexer_kv_cache = token_to_kv_pool.get_index_k_with_scale_buffer(
                 layer_id=c4_indexer.layer_id,
@@ -1119,6 +1181,7 @@ class C4Indexer(nn.Module):
         self.softmax_scale = self.head_dim**-0.5
         self.n_local_heads = self.n_heads
         self.use_fp4_indexer = get_exec().kernel.enable_deepseek_v4_fp4_indexer
+        self.use_bf16_indexer = get_exec().kernel.enable_bf16_indexer
         self.wq_b = ReplicatedLinear(
             self.q_lora_rank,
             self.n_heads * self.head_dim,
@@ -1184,7 +1247,12 @@ class C4Indexer(nn.Module):
                 q.contiguous(), weight, self.weight_scale, self.freqs_cis, positions
             )
         return fused_q_indexer_rope_hadamard_quant(
-            q, weight, self.weight_scale, self.freqs_cis, positions
+            q,
+            weight,
+            self.weight_scale,
+            self.freqs_cis,
+            positions,
+            bf16_output=self.use_bf16_indexer,
         )
 
     def compute_weights(self, x: torch.Tensor, skip_scale=False) -> torch.Tensor:

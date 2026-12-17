@@ -51,6 +51,7 @@ from sglang.kernels.ops.attention.dsv4.metadata_kernel import (
     init_compression_metadata as _init_compression_metadata_triton,
 )
 from sglang.kernels.ops.attention.dsv4.sparse_prefill_kernels import combined_topk_width
+from sglang.kernels.ops.kvcache.dsv4_bf16_kv_gather import gather_bf16_kv_rows
 from sglang.kernels.ops.speculative.dspark.dspark_attn_metadata import (
     BuildBlockSeqLensCausal,
     BuildDsparkSwaPageIndices,
@@ -65,6 +66,11 @@ from sglang.srt.layers.attention.base_attn_backend import (
 )
 from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
+from sglang.srt.layers.attention.dsv4.bf16_decode import (
+    BF16DecodeWorkspace,
+    bf16_decode_workspace_shape,
+    bf16_sparse_decode,
+)
 from sglang.srt.layers.attention.dsv4.compressor_v2 import (
     CompressorBackendMixin,
     FusedCompressMetadata,
@@ -1346,6 +1352,8 @@ class DeepseekV4AttnBackend(
     needs_cpu_seq_lens: bool = False
     trtllm_attn: bool = False
     mega_attn: bool = False
+    # Copied from the pool in __init__: SWA / c4 / c128 hold plain BF16 rows.
+    main_kv_bf16: bool = False
 
     def shared_read_ends(self, fm: ForwardMode) -> SharedReadEnds:
         # Breakable-graph verify rereads shared state across segments.
@@ -1431,6 +1439,12 @@ class DeepseekV4AttnBackend(
         self.max_kv_len = self.req_to_token_pool.row_width
 
         assert isinstance(self.token_to_kv_pool, DeepSeekV4TokenToKVPool)
+        self.main_kv_bf16 = self.token_to_kv_pool.main_kv_bf16
+        self.use_bf16_indexer = self.token_to_kv_pool.use_bf16_indexer
+        # Allocated here, so the planner's budget holds without decode graphs too.
+        self.bf16_decode_workspace: Optional[BF16DecodeWorkspace] = (
+            self._create_bf16_decode_workspace() if self.main_kv_bf16 else None
+        )
 
         kernel = get_exec().kernel
         self.enable_deepseek_v4_fp4_indexer = kernel.enable_deepseek_v4_fp4_indexer
@@ -1476,6 +1490,11 @@ class DeepseekV4AttnBackend(
                     "FlashMLA, and 16 TP-local query heads with width 512."
                 )
         if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
+            if self.main_kv_bf16:
+                raise ValueError(
+                    "DeepSeek-V4 flashmla_sparse_q8 prefill gathers the FP8 main KV "
+                    "layout; it is not supported with --kv-cache-dtype bfloat16."
+                )
             if not get_platform().is_sm90:
                 raise ValueError(
                     "DeepSeek-V4 flashmla_sparse_q8 prefill requires SM90 CUDA GPUs."
@@ -1683,6 +1702,7 @@ class DeepseekV4AttnBackend(
             rows_per_request=rows_per_request,
             # The dsv41 low-ratio indexers call deep_gemm_fp4_paged_mqa_logits.
             deep_gemm_varlen=compress_ratio != 4 and deep_gemm_paged_varlen(),
+            use_bf16_indexer=self.use_bf16_indexer and compress_ratio == 4,
         )
 
     def init_forward_metadata_decode(
@@ -3526,6 +3546,33 @@ class DeepseekV4AttnBackend(
         held.late_layer_tail = fresh.late_layer_tail
         return held
 
+    def _create_bf16_decode_workspace(self) -> BF16DecodeWorkspace:
+        # This stage's own ratios and request slots, as DSV4PoolConfigurator
+        # budgets them outside the KV pool.
+        num_req_slots = self.token_to_kv_pool.num_req_slots
+        max_num_queries, max_index_width = bf16_decode_workspace_shape(
+            num_req_slots=num_req_slots,
+            decode_graph_bs=get_exec().graph.cuda_graph_config.decode.bs,
+            stage_ratios=self.token_to_kv_pool.sources_by_ratio.keys(),
+            swa_window=SWA_WINDOW,
+            index_align=PAGE_INDEX_ALIGNED_SIZE,
+            index_topk=self.index_topk,
+            max_kv_len=self.max_kv_len,
+            page_size=self.page_size,
+        )
+        workspace = BF16DecodeWorkspace(
+            device=self.device,
+            max_num_queries=max_num_queries,
+            max_index_width=max_index_width,
+            num_req_slots=num_req_slots,
+        )
+        logger.info(
+            "DSV4 BF16 decode workspace: "
+            f"{max_num_queries} queries x {max_index_width} rows, "
+            f"{num_req_slots} lengths = {workspace.nbytes} bytes"
+        )
+        return workspace
+
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int) -> None:
         self.cuda_graph_metadata_of_bucket_and_bs: Dict[
             _GraphBucket,
@@ -3541,6 +3588,16 @@ class DeepseekV4AttnBackend(
         self.draft_extend_num_tokens_per_req = (
             max_num_tokens // max_bs if max_bs > 0 else 1
         )
+        if (
+            self.main_kv_bf16
+            and max_num_tokens > self.bf16_decode_workspace.max_num_queries
+        ):
+            # Still correct: bf16_sparse_decode gathers such a batch in chunks.
+            logger.warning(
+                f"DSV4 BF16 decode graphs capture up to {max_num_tokens} queries, "
+                f"over the {self.bf16_decode_workspace.max_num_queries} the decode "
+                "workspace holds; the larger buckets attend in query chunks."
+            )
         if self.is_draft_runner:
             # Draft-extend SWA write-target buffer; bound as a [:num_tokens]
             # view and refilled outside the graph each step.
@@ -4553,6 +4610,21 @@ class DeepseekV4AttnBackend(
                     compress_ratio
                 )
 
+            if self.main_kv_bf16:
+                assert attn_sink is not None
+                return self._forward_bf16_main_kv(
+                    q=q,
+                    layer_id=layer_id,
+                    compress_ratio=compress_ratio,
+                    forward_batch=forward_batch,
+                    core_attn_metadata=core_attn_metadata,
+                    attn_sink=attn_sink,
+                    swa_k_cache=swa_k_cache,
+                    extra_k_cache=extra_k_cache,
+                    extra_indices=extra_indices,
+                    extra_topk_lengths=extra_topk_lengths,
+                )
+
             swa_kv_page_size = token_to_kv_pool.get_swa_key_page_size()
             assert swa_k_cache.ndim == 2
             # The kernel detects each cache's format from the last dim of this
@@ -4578,17 +4650,19 @@ class DeepseekV4AttnBackend(
             swa_page_indices = core_attn_metadata.swa_page_indices
             swa_topk_lengths = core_attn_metadata.swa_topk_lengths
 
-            def match_num_queries(x, value):
-                if x is None or x.shape[0] == q.shape[0]:
-                    return x
-                if x.shape[0] > q.shape[0]:
-                    return x[: q.shape[0]]
-                return _pad_tensor_to_size(x, q.shape[0], value=value)
-
-            swa_page_indices = match_num_queries(swa_page_indices, value=0)
-            swa_topk_lengths = match_num_queries(swa_topk_lengths, value=1)
-            extra_indices = match_num_queries(extra_indices, value=-1)
-            extra_topk_lengths = match_num_queries(extra_topk_lengths, value=1)
+            num_queries = q.shape[0]
+            swa_page_indices = _match_num_queries(
+                swa_page_indices, num_queries=num_queries, value=0
+            )
+            swa_topk_lengths = _match_num_queries(
+                swa_topk_lengths, num_queries=num_queries, value=1
+            )
+            extra_indices = _match_num_queries(
+                extra_indices, num_queries=num_queries, value=-1
+            )
+            extra_topk_lengths = _match_num_queries(
+                extra_topk_lengths, num_queries=num_queries, value=1
+            )
 
             if self.trtllm_attn:
                 # The uniform-FP8 pool is readable only by trtllm-gen.
@@ -4664,7 +4738,9 @@ class DeepseekV4AttnBackend(
                     q=q.squeeze(1),
                     swa_k_cache=swa_k_cache,
                     swa_page_indices=swa_page_indices.squeeze(1),
-                    positions=match_num_queries(core_attn_metadata.positions, value=0),
+                    positions=_match_num_queries(
+                        core_attn_metadata.positions, num_queries=num_queries, value=0
+                    ),
                     cos_sin_cache=cos_sin_cache,
                     attn_sink=attn_sink,
                     swa_topk_lengths=swa_topk_lengths,
@@ -4778,6 +4854,78 @@ class DeepseekV4AttnBackend(
 
         raise NotImplementedError("ragged attention")
 
+    def _forward_bf16_main_kv(
+        self,
+        *,
+        q: torch.Tensor,
+        layer_id: int,
+        compress_ratio: Literal[0, 1, 2, 4, 128],
+        forward_batch: ForwardBatch,
+        core_attn_metadata: DSV4AttnMetadata,
+        attn_sink: torch.Tensor,
+        swa_k_cache: torch.Tensor,
+        extra_k_cache: Optional[torch.Tensor],
+        extra_indices: Optional[torch.Tensor],
+        extra_topk_lengths: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        # Extend batches take the sparse prefill on BF16 rows, by the same
+        # predicate as the FP8 path; the rest take the per-query BF16 gather.
+        if self._use_sparse_prefill(forward_batch, num_qo_tokens=q.shape[0]):
+            return self._forward_prefill_sparse(
+                q=q.unsqueeze(1) if q.ndim == 3 else q,
+                layer_id=layer_id,
+                compress_ratio=compress_ratio,
+                forward_batch=forward_batch,
+                token_to_kv_pool=self.token_to_kv_pool,
+                core_attn_metadata=core_attn_metadata,
+                attn_sink=attn_sink,
+            )
+        # The per-query gather holds one workspace row per query and index, which
+        # only decode batches bound; the BF16 validator keeps every extend sparse.
+        if forward_batch.forward_mode.is_extend():
+            raise NotImplementedError(
+                "DeepSeek-V4 BF16 main KV serves extend batches through the sparse "
+                "prefill only"
+            )
+        num_queries = q.shape[0]
+        return bf16_sparse_decode(
+            q=q.squeeze(1) if q.ndim == 4 else q,
+            swa_cache=swa_k_cache,
+            swa_indices=_match_num_queries(
+                core_attn_metadata.swa_page_indices, num_queries=num_queries, value=0
+            ),
+            swa_lengths=_match_num_queries(
+                core_attn_metadata.swa_topk_lengths, num_queries=num_queries, value=1
+            ),
+            extra_cache=extra_k_cache,
+            extra_indices=_match_num_queries(
+                extra_indices, num_queries=num_queries, value=-1
+            ),
+            extra_lengths=_match_num_queries(
+                extra_topk_lengths, num_queries=num_queries, value=1
+            ),
+            workspace=self.bf16_decode_workspace,
+            softmax_scale=self.softmax_scale,
+            head_dim_v=self.head_dim_v,
+            attn_sink=attn_sink,
+        )
+
+    def _read_main_kv_rows(
+        self,
+        *,
+        cache: torch.Tensor,
+        token_ids: torch.Tensor,
+        page_size: int,
+        layout: KVLayout,
+        out: torch.Tensor,
+    ) -> None:
+        if not self.main_kv_bf16:
+            dequantize_k_cache_paged_dsv4(
+                cache, token_ids, page_size=page_size, out=out, layout=layout
+            )
+            return
+        gather_bf16_kv_rows(cache=cache, ids=token_ids, out=out)
+
     def _forward_prefill_sparse(
         self,
         q: torch.Tensor,
@@ -4858,21 +5006,21 @@ class DeepseekV4AttnBackend(
                 or layer_id == source_key[0]
                 or gather.dequantized_source != source_key
             ):
-                dequantize_k_cache_paged_dsv4(
-                    extra_k_cache,
-                    flat_token_ids,
+                self._read_main_kv_rows(
+                    cache=extra_k_cache,
+                    token_ids=flat_token_ids,
                     page_size=extra_page_size,
-                    out=compressed_slice,
                     layout=token_to_kv_pool.get_extra_key_layout(layer_id),
+                    out=compressed_slice,
                 )
                 if source_key is not None:
                     gather.dequantized_source = source_key
-        dequantize_k_cache_paged_dsv4(
-            token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
-            cache.swa_token_ids,
+        self._read_main_kv_rows(
+            cache=token_to_kv_pool.get_swa_key_buffer_radix(layer_id),
+            token_ids=cache.swa_token_ids,
             page_size=cache.swa_page_size,
-            out=swa_slice,
             layout=token_to_kv_pool.get_swa_key_layout(),
+            out=swa_slice,
         )
         kv = workspace
 
@@ -5488,6 +5636,17 @@ class DeepseekV4MultiStepBackend(DeepseekV4AttnBackend):
     def on_after_cuda_graph_warmup(self):
         for backend in self.attn_backends:
             backend.on_after_cuda_graph_warmup()
+
+
+def _match_num_queries(
+    x: Optional[torch.Tensor], *, num_queries: int, value: int
+) -> Optional[torch.Tensor]:
+    # Trims or pads dim 0 of a decode metadata tensor to the query count.
+    if x is None or x.shape[0] == num_queries:
+        return x
+    if x.shape[0] > num_queries:
+        return x[:num_queries]
+    return _pad_tensor_to_size(x, num_queries, value=value)
 
 
 def _pad_tensor_to_size(tensor: torch.Tensor, size: int, *, value: int = 0):

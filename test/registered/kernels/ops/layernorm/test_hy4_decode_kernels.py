@@ -120,6 +120,20 @@ def _reference_hy4_ihc_pre(x, hc_fn, hc_scale, hc_base):
     return y, post
 
 
+def _ihc_pre_inputs(*, num_tokens: int, hc_mult: int = 4, hidden_size: int = 4096):
+    x = torch.randn(
+        num_tokens, hc_mult, hidden_size, device="cuda", dtype=torch.bfloat16
+    )
+    hc_fn = torch.randn(2 * hc_mult, hc_mult * hidden_size, device="cuda") * 0.02
+    hc_scale = torch.tensor([0.7, 1.3], device="cuda")
+    hc_base = torch.randn(2 * hc_mult, device="cuda") * 0.5
+    return x, hc_fn, hc_scale, hc_base
+
+
+def _refuse_hpc(*args):
+    raise AssertionError("this call must run on the in-tree kernels")
+
+
 @unittest.skipUnless(torch.cuda.is_available(), "HYV4 Triton kernels need CUDA")
 class TestHy4DecodeKernels(CustomTestCase):
     def test_split_k_matches_single_cta(self):
@@ -173,6 +187,51 @@ class TestHy4DecodeKernels(CustomTestCase):
                     torch.testing.assert_close(
                         actual[1], expected[1], atol=1e-5, rtol=1e-5
                     )
+
+    def test_post_eps_moves_only_the_post_gate(self):
+        """post_eps replaces hc_eps on the post gate and nowhere else, and never
+        reaches hpc.fuse_ihc_pre, which adds one eps to both gates."""
+        torch.manual_seed(0)
+        hc_eps = 0.25
+        for num_tokens in (3, hy4_ihc._IHC_TOKEN_BLOCKED_MIN_T):
+            x, hc_fn, hc_scale, hc_base = _ihc_pre_inputs(num_tokens=num_tokens)
+            with self.subTest(num_tokens=num_tokens):
+                with patch.object(hy4_ihc, "_hpc_ihc_op", return_value=None):
+                    y, post = hy4_ihc.fused_hy4_ihc_pre(
+                        x, hc_fn, hc_scale, hc_base, 2.0, 1e-6, hc_eps
+                    )
+                with patch.object(hy4_ihc, "_hpc_ihc_op", return_value=_refuse_hpc):
+                    y_no_eps, post_no_eps = hy4_ihc.fused_hy4_ihc_pre(
+                        x, hc_fn, hc_scale, hc_base, 2.0, 1e-6, hc_eps, post_eps=0.0
+                    )
+                self.assertTrue(torch.equal(y_no_eps, y))
+                torch.testing.assert_close(
+                    post_no_eps + hc_eps, post, rtol=0, atol=1e-6
+                )
+
+    def test_batch_invariant_rows_do_not_depend_on_the_batch(self):
+        """batch_invariant keeps the in-tree per-token stage 1 past the
+        token-blocked threshold, so a row computes the same bits alone or in a
+        prefill batch."""
+        torch.manual_seed(0)
+        num_tokens = 2 * hy4_ihc._IHC_TOKEN_BLOCKED_MIN_T
+        x, hc_fn, hc_scale, hc_base = _ihc_pre_inputs(num_tokens=num_tokens)
+        with patch.object(hy4_ihc, "_hpc_ihc_op", return_value=_refuse_hpc):
+            batch = hy4_ihc.fused_hy4_ihc_pre(
+                x, hc_fn, hc_scale, hc_base, 2.0, 1e-6, 1e-6, batch_invariant=True
+            )
+            alone = hy4_ihc.fused_hy4_ihc_pre(
+                x[:3], hc_fn, hc_scale, hc_base, 2.0, 1e-6, 1e-6, batch_invariant=True
+            )
+            post_batch = hy4_ihc.fused_hy4_ihc_post(
+                batch[0], x, batch[1], batch_invariant=True
+            )
+            post_alone = hy4_ihc.fused_hy4_ihc_post(
+                alone[0], x[:3], alone[1], batch_invariant=True
+            )
+        for in_batch, single in zip(batch, alone):
+            self.assertTrue(torch.equal(in_batch[:3], single))
+        self.assertTrue(torch.equal(post_batch[:3], post_alone))
 
     def test_fused_ihc_failure_disables_each_path(self):
         class TupleLinear(nn.Module):

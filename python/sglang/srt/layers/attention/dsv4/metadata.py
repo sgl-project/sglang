@@ -123,7 +123,9 @@ def copy_metadata(
     check_eq_fields: List[str],
     copy_fields: List[str],
     assign_fields: Optional[List[str]] = None,
+    copied_fields: Optional[List[str]] = None,
 ):
+    # copied_fields: the caller copies these itself; named for the coverage check.
     assign_fields = assign_fields or []
 
     for field_name in check_eq_fields:
@@ -149,6 +151,8 @@ def copy_metadata(
         setattr(dst, field_name, getattr(src, field_name))
 
     provided_fields = check_eq_fields + copy_fields + assign_fields
+    if copied_fields:
+        provided_fields += copied_fields
     provided_fields_unique = set(provided_fields)
     assert len(provided_fields) == len(provided_fields_unique), (
         f"{provided_fields=} has dup"
@@ -193,6 +197,8 @@ class PagedIndexerMetadata:
     rows_per_request: int = 1
     # Schedule DeepGEMM's current paged API: varlen rows grouped by request indices.
     deep_gemm_varlen: bool = False
+    # BF16 index K: logits come from an in-tree kernel, so no DeepGEMM schedule.
+    use_bf16_indexer: bool = False
     # A list when the dynamic-budget forward is row-chunked: one schedule per chunk.
     deep_gemm_metadata: Any = field(init=False, repr=False)
     # The request of each query row of a chunk (all rows if unchunked) when the
@@ -216,6 +222,16 @@ class PagedIndexerMetadata:
             is_hip() or is_xpu() or envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.get()
         ) and not self.force_deep_gemm_metadata:
             self.deep_gemm_metadata = None
+        elif self.use_bf16_indexer:
+            self.deep_gemm_metadata = None
+            num_rows = self.compressed_seq_lens.shape[0]
+            self.mqa_logits_budget_bytes = self._mqa_logits_budget(num_rows=num_rows)
+            self.rows_per_chunk = plan_indexer_row_chunks(
+                num_rows=num_rows,
+                num_cols=self.max_compressed_seq_len,
+                budget_bytes=self.mqa_logits_budget_bytes,
+                sm120_row_cap=None,
+            )
         else:
             import deep_gemm
 
@@ -326,27 +342,35 @@ class PagedIndexerMetadata:
         )
 
     def _mqa_logits_budget(self, *, num_rows: int) -> Optional[int]:
-        """Free-memory budget for this forward's logits; None disables chunking.
+        """Budget for this forward's logits; None disables chunking.
 
-        Graph-backed forwards keep a single call: their shapes are fixed at
-        capture and the free-memory read would sync the host mid-capture.
+        A graph-backed forward must not read free memory (it syncs the host
+        mid-capture) and must chunk alike at capture and every replay, so the
+        BF16 indexer takes the static budget there; DeepGEMM keeps one call.
         """
-        if self.use_prefill_cuda_graph or not self.compressed_seq_lens.is_cuda:
+        if not self.compressed_seq_lens.is_cuda:
+            return None
+        if self.use_prefill_cuda_graph and not self.use_bf16_indexer:
             return None
         if not mqa_logits_needs_budget_check(
             num_rows=num_rows, num_cols=self.max_compressed_seq_len
         ):
             return None
+        device_index = self.compressed_seq_lens.device.index
+        if self.use_prefill_cuda_graph:
+            return mqa_logits_budget_bytes(device_index=device_index, allow_sync=False)
         if (
             get_is_capture_mode()
             or torch.cuda.is_current_stream_capturing()
             or is_in_breakable_cuda_graph()
             or is_in_tc_piecewise_cuda_graph()
         ):
+            if self.use_bf16_indexer:
+                return mqa_logits_budget_bytes(
+                    device_index=device_index, allow_sync=False
+                )
             return None
-        return mqa_logits_budget_bytes(
-            device_index=self.compressed_seq_lens.device.index, allow_sync=True
-        )
+        return mqa_logits_budget_bytes(device_index=device_index, allow_sync=True)
 
     @property
     def max_seq_len(self) -> int:
@@ -383,7 +407,7 @@ class PagedIndexerMetadata:
         chunked = isinstance(self.deep_gemm_metadata, list) or isinstance(
             other.deep_gemm_metadata, list
         )
-        if is_hip() or chunked:
+        if is_hip() or chunked or self.use_bf16_indexer:
             copy_fields = ["page_table", "compressed_seq_lens"]
             assign_fields = ["deep_gemm_metadata", "deep_gemm_indices", "nonpaged_plan"]
         else:
@@ -395,28 +419,58 @@ class PagedIndexerMetadata:
             ]
             assign_fields = ["nonpaged_plan"]
         copy_fields += ["topk_metadata"]
-        assign_fields += [
-            "rows_per_chunk",
-            "mqa_logits_budget_bytes",
-            "topk_metadata_chunks",
+        check_eq_fields = [
+            "page_size",
+            "compressed_page_size",
+            "compress_ratio",
+            "force_deep_gemm_metadata",
+            "use_prefill_cuda_graph",
+            "use_topk_v2",
+            "rows_per_request",
+            "deep_gemm_varlen",
+            "use_bf16_indexer",
         ]
+        copied_fields = None
+        if self.use_bf16_indexer:
+            # A captured BF16 graph reads each chunk's top-k plan by address, so
+            # a replay keeps the captured chunk layout and refreshes the plans.
+            check_eq_fields.append("rows_per_chunk")
+            assign_fields.append("mqa_logits_budget_bytes")
+            copied_fields = ["topk_metadata_chunks"]
+        else:
+            assign_fields += [
+                "rows_per_chunk",
+                "mqa_logits_budget_bytes",
+                "topk_metadata_chunks",
+            ]
         copy_metadata(
             src=other,
             dst=self,
-            check_eq_fields=[
-                "page_size",
-                "compressed_page_size",
-                "compress_ratio",
-                "force_deep_gemm_metadata",
-                "use_prefill_cuda_graph",
-                "use_topk_v2",
-                "rows_per_request",
-                "deep_gemm_varlen",
-            ],
+            check_eq_fields=check_eq_fields,
             copy_fields=copy_fields,
             assign_fields=assign_fields,
+            copied_fields=copied_fields,
         )
+        if self.use_bf16_indexer:
+            _copy_topk_plan_chunks_(
+                dst=self.topk_metadata_chunks, src=other.topk_metadata_chunks
+            )
         self.nonpaged_plan = None
+
+
+def _copy_topk_plan_chunks_(
+    *, dst: Optional[List[torch.Tensor]], src: Optional[List[torch.Tensor]]
+) -> None:
+    assert _plan_shapes(src) == _plan_shapes(dst), (
+        f"top-k chunk plans {_plan_shapes(src)} do not match the captured "
+        f"{_plan_shapes(dst)}"
+    )
+    for plan, fresh_plan in zip(dst or [], src or []):
+        plan.copy_(fresh_plan)
+
+
+def _plan_shapes(plans: Optional[List[torch.Tensor]]) -> Optional[list]:
+    return None if plans is None else [tuple(plan.shape) for plan in plans]
 
 
 def maybe_copy_inplace(dst, *, src) -> None:

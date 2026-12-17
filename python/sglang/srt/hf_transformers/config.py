@@ -30,6 +30,11 @@ from sglang.srt.configs.model_config_parser_registry import (
     get_model_config_parser,
     register_model_config_parser,
 )
+from sglang.srt.configs.nex_n3 import (
+    NexN3Config,
+    check_nex_n3_rotary,
+    normalize_nex_n3_overrides,
+)
 from sglang.srt.configs.qwen4_exp import (
     QWEN4_MODEL_TYPES,
     Qwen4ExpConfig,
@@ -329,7 +334,7 @@ class HfModelConfigParser(ModelConfigParserBase):
         if is_ocr2:
             config = DeepseekVLV2Config.from_pretrained(model, revision=revision)
             _apply_deepseek_ocr_overrides(config, model)
-        elif isinstance(config, DeepseekV41Config):
+        elif isinstance(config, (DeepseekV41Config, NexN3Config)):
             config._name_or_path = model
         elif config.model_type in ("lfm3", "lfm3_vl", "lfm3_audio", "lfm3_omni"):
             from sglang.srt.configs.lfm3 import Lfm3Config
@@ -475,6 +480,10 @@ def get_config(
     if model_override_args:
         if isinstance(config, DeepseekV41Config):
             model_override_args = normalize_deepseek_v41_config(model_override_args)
+        elif isinstance(config, NexN3Config):
+            model_override_args = normalize_nex_n3_overrides(
+                overrides=model_override_args, config=config
+            )
         # A plain update() setattrs a dict-valued override straight onto the
         # config, so '{"text_config": {...}}' on a VLM would replace the whole
         # sub-config with a dict and break attribute access downstream.
@@ -492,6 +501,10 @@ def get_config(
                 setattr(config, key, {**current, **value})
             else:
                 setattr(config, key, value)
+
+    # The head dims and factors are final only once the overrides are assigned.
+    if isinstance(config, NexN3Config):
+        check_nex_n3_rotary(config)
 
     if is_gguf and not gguf_has_sidecar_config:
         if config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
