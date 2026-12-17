@@ -124,8 +124,20 @@ class AuxDataCodec:
     @staticmethod
     def deserialize_data_to_buffer(kv_args, buffer_index, aux_index, data):
         """Deserialize bytes into target memory buffer."""
+        if not (0 <= buffer_index < len(kv_args.aux_data_ptrs)):
+            raise ValueError(
+                f"Metadata buffer index {buffer_index} out of range for "
+                f"{len(kv_args.aux_data_ptrs)} local buffers: the peer has "
+                "a different metadata buffer layout."
+            )
         dst_aux_ptr = kv_args.aux_data_ptrs[buffer_index]
         item_len = kv_args.aux_item_lens[buffer_index]
+        if len(data) > item_len:
+            raise ValueError(
+                f"Metadata item of {len(data)} bytes does not fit buffer "
+                f"{buffer_index}, whose items are {item_len} bytes: the peer has "
+                "a different metadata buffer layout."
+            )
         dst_addr = dst_aux_ptr + item_len * aux_index
         buffer = (ctypes.c_byte * len(data)).from_address(dst_addr)
         # One memcpy through the buffer protocol. Assigning a ctypes slice converts every
