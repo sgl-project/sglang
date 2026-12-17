@@ -14,9 +14,9 @@ use super::template_context::{
     ChatTemplateKwargMode, DefaultFalseKwargMode, KwargsPolicy, has_negative_zero,
     prepare_model_jinja_args, render_model_jinja, template_tools,
 };
+use crate::reasoning::normalized_request_effort;
 use crate::render::RenderError;
 use crate::render::media::is_media_part_type;
-use crate::render::reasoning::{EFFORT_TIERS, requested_effort};
 
 const KWARGS_POLICY: KwargsPolicy = KwargsPolicy {
     chat_template: ChatTemplateKwargMode::RejectRequestDeclineDefault,
@@ -55,11 +55,10 @@ pub(crate) fn render(
     if messages.is_empty() {
         return Err("Messages cannot be empty.".into());
     }
-    validate_tool_choice(&request, &messages)?;
     coerce_effort(&mut request)?;
     let args = prepare_model_jinja_args(&request, defaults, KWARGS_POLICY, None)?;
-    let tools = template_tools(&request, true)?;
-    let mut messages: Vec<Value> = messages.into_iter().map(engine_message).collect();
+    let tools = template_tools(&request)?;
+    let mut messages: Vec<Value> = messages.iter().map(engine_message).collect();
     for message in &mut messages {
         parse_tool_arguments(message)?;
     }
@@ -83,74 +82,23 @@ pub(crate) fn render(
     Ok((prompt, prefix))
 }
 
-/// `_validate_request`'s `tool_choice` checks, over the request's tools and the
-/// tools `root`, `system` and `developer` messages carry (`_effective_tools`).
-fn validate_tool_choice(request: &Value, messages: &[Value]) -> Result<(), String> {
-    let message_tools: Vec<&Value> = messages
-        .iter()
-        .filter(|message| {
-            let role = message["role"].as_str().unwrap_or_default().to_lowercase();
-            ["root", "system", "developer"].contains(&role.as_str())
-        })
-        .filter_map(|message| message["tools"].as_array())
-        .flatten()
-        .collect();
-    let tools: Vec<&Value> = request["tools"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(message_tools.iter().copied())
-        .collect();
-    let name = |tool: &Value| tool["function"]["name"].clone();
-    match &request["tool_choice"] {
-        Value::String(choice) if choice.eq_ignore_ascii_case("required") && tools.is_empty() => {
-            return Err("Tools cannot be empty if tool choice is set to required.".into());
-        }
-        Value::Null | Value::String(_) => {}
-        choice => {
-            if tools.is_empty() {
-                return Err(
-                    "Tools cannot be empty if tool choice is set to a specific tool.".into(),
-                );
-            }
-            let wanted = &choice["function"]["name"];
-            if !tools.iter().any(|tool| name(tool) == *wanted) {
-                let wanted = wanted.as_str().unwrap_or_default();
-                return Err(format!("Tool '{wanted}' not found in tools list."));
-            }
-        }
-    }
-    if message_tools.is_empty() {
-        return Ok(());
-    }
-    let names: Vec<Value> = tools.iter().map(|tool| name(tool)).collect();
-    if (1..names.len()).any(|i| names[..i].contains(&names[i])) {
-        return Err("Tool names must be unique across request and message tools.".into());
-    }
-    Ok(())
-}
-
-/// pydantic's `ReasoningEffortType` on the request's own effort (`reasoning`'s
-/// first, as `normalize_reasoning_inputs` reads it): a tier, or a float in
-/// [0, 0.99], numeric strings included. The float reaches the template, which
-/// cannot print it unless a kwargs effort replaces it.
+/// pydantic's `ReasoningEffortType` on the request's own effort
+/// (`thinking.effort`, then `reasoning.effort` / `reasoning.reasoning_effort`,
+/// then `reasoning_effort`, as `normalize_reasoning_inputs` reads it): a tier,
+/// or a float in [0, 0.99], numeric strings included. The float reaches the
+/// template, which cannot print it unless a kwargs effort replaces it.
 fn coerce_effort(request: &mut Value) -> Result<(), String> {
-    let Some(effort) = requested_effort(request).cloned() else {
+    let Some(effort) = normalized_request_effort(request)? else {
         return Ok(());
     };
-    let float = match &effort {
-        Value::String(tier) if EFFORT_TIERS.contains(&tier.as_str()) => return Ok(()),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        Value::Number(number) => number.as_f64(),
-        _ => None,
+    if let Some(thinking) = request.get_mut("thinking").and_then(Value::as_object_mut) {
+        thinking.remove("effort");
     }
-    .filter(|f| (0.0..=0.99).contains(f))
-    .ok_or_else(|| format!("invalid reasoning effort: {effort}"))?;
     if let Some(reasoning) = request.get_mut("reasoning").and_then(Value::as_object_mut) {
         reasoning.remove("effort");
         reasoning.remove("reasoning_effort");
     }
-    request["reasoning_effort"] = float.into();
+    request["reasoning_effort"] = effort;
     Ok(())
 }
 
@@ -174,6 +122,9 @@ fn template_message(mut message: Value, content_parts: Option<bool>) -> Result<V
             Some("text" | "input_text") => kept.push(json!({"type": "text", "text": part["text"]})),
             Some(kind) if is_media_part_type(kind) => {
                 return Err(RenderError::Declined("StepFun media".into()));
+            }
+            Some("thinking" | "reasoning") => {
+                return Err(RenderError::Declined("thinking content parts".into()));
             }
             // The template skips every part but text and images.
             Some("tool_reference") if content_parts => {
@@ -397,13 +348,74 @@ mod tests {
             "low"
         );
         for invalid in [json!("bogus"), json!(5), json!(true), json!("nan")] {
-            assert!(
-                matches!(
-                    render(&formatter, request(invalid.clone(), json!({}))),
-                    Err(TemplateError::Renderer { .. })
-                ),
-                "{invalid}"
-            );
+            match render(&formatter, request(invalid.clone(), json!({}))) {
+                Err(TemplateError::Renderer { message }) => {
+                    assert!(
+                        message.contains("invalid reasoning effort")
+                            || message.contains("[0, 0.99]"),
+                        "{invalid}: {message}"
+                    );
+                }
+                other => panic!("{invalid}: expected Renderer error, got {other:?}"),
+            }
+        }
+    }
+
+    /// `thinking.effort` outranks `reasoning_effort` and is normalized like it
+    /// (`"off"` -> `"none"`, numeric strings -> float) so `coerce_effort` does
+    /// not leave the raw `thinking.effort` value shadowing the coerced field.
+    #[test]
+    fn thinking_effort_is_normalized_and_coerced() {
+        let formatter = formatter(&format!(
+            "{MARKERS}{{{{ reasoning_effort | tojson }}}}|\
+             {{{{ reasoning_effort is number }}}}|\
+             {{{{ enable_thinking }}}}"
+        ));
+        let off = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"effort": "off"},
+        });
+        assert_eq!(render(&formatter, off).unwrap(), "\"none\"|False|False");
+
+        let numeric = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"effort": "0.5"},
+        });
+        assert_eq!(render(&formatter, numeric).unwrap(), "0.5|True|True");
+
+        let overridden = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"effort": "0.5"},
+            "chat_template_kwargs": {"reasoning_effort": "low"},
+        });
+        assert_eq!(
+            render(&formatter, overridden).unwrap(),
+            "\"low\"|False|True"
+        );
+
+        let bogus = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "thinking": {"effort": "bogus"},
+        });
+        match render(&formatter, bogus) {
+            Err(TemplateError::Renderer { message }) => {
+                assert!(message.contains("invalid reasoning effort"), "{message}");
+            }
+            other => panic!("expected invalid effort error, got {other:?}"),
+        }
+
+        let required_without_tools = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tool_choice": "required",
+        });
+        match render(&formatter, required_without_tools) {
+            Err(TemplateError::Renderer { message }) => {
+                assert_eq!(
+                    message,
+                    "Tools cannot be empty if tool choice is set to required."
+                );
+            }
+            other => panic!("expected required-without-tools error, got {other:?}"),
         }
     }
 }

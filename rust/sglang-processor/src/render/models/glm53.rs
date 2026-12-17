@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use dynamo_renderer::PromptFormatter;
 use serde_json::{Value, json};
 
-use super::pydantic_dump::{continues_final_message, engine_message, split_continuation};
+use super::pydantic_dump::{
+    continues_final_message, engine_message, parse_tool_arguments, split_continuation,
+};
 use super::template_context::{
     ChatTemplateKwargMode, DefaultFalseKwargMode, KwargsPolicy, has_negative_zero, join_text_parts,
     prepare_model_jinja_args, render_model_jinja, template_tools,
@@ -43,7 +45,7 @@ pub(crate) fn render(
     defaults: &HashMap<String, Value>,
 ) -> Result<(String, String), RenderError> {
     let args = prepare_model_jinja_args(&request, defaults, KWARGS_POLICY, None)?;
-    let tools = template_tools(&request, false)?;
+    let tools = template_tools(&request)?;
     let Some(Value::Array(messages)) = request.get_mut("messages").map(Value::take) else {
         return Err("messages must be an array".into());
     };
@@ -82,22 +84,22 @@ pub(crate) fn render(
 /// null fields, string tool arguments parsed, and the content parts
 /// `process_content_for_template_format` keeps.
 fn template_message(message: Value) -> Result<Value, RenderError> {
-    let mut message = engine_message(message);
+    let mut message = engine_message(&message);
     if let Some(fields) = message.as_object_mut() {
         // Only request tools reach the template; Dynamo rejects message-level ones.
         fields.remove("tools");
     }
-    if message["role"] == "assistant" {
-        parse_tool_arguments(&mut message)?;
-    }
+    parse_tool_arguments(&mut message)?;
     if let Some(parts) = message["content"].as_array() {
         let parts = parts
             .iter()
-            .filter(|part| !matches!(part["type"].as_str(), Some("thinking" | "reasoning")))
             .map(|part| match part["type"].as_str() {
                 Some("text") => Ok(json!({"type": "text", "text": part["text"]})),
                 Some("tool_reference") => {
                     Ok(json!({"type": "tool_reference", "name": part["name"]}))
+                }
+                Some("thinking" | "reasoning") => {
+                    Err(RenderError::Declined("thinking content parts".into()))
                 }
                 _ => Err(RenderError::Declined("GLM-5.3 media".into())),
             })
@@ -117,25 +119,6 @@ fn template_message(message: Value) -> Result<Value, RenderError> {
     Ok(message)
 }
 
-/// `normalize_assistant_tool_call_arguments(strict=True)`: string arguments must
-/// parse to a JSON object.
-fn parse_tool_arguments(message: &mut Value) -> Result<(), String> {
-    let calls = message.get_mut("tool_calls").and_then(Value::as_array_mut);
-    for arguments in calls
-        .into_iter()
-        .flatten()
-        .filter_map(|call| call.get_mut("function")?.get_mut("arguments"))
-    {
-        if let Some(text) = arguments.as_str() {
-            *arguments = serde_json::from_str::<Value>(text)
-                .ok()
-                .filter(Value::is_object)
-                .ok_or("assistant tool arguments must be a JSON object")?;
-        }
-    }
-    Ok(())
-}
-
 /// Whether `value` holds a character Python counts as whitespace and Rust does not.
 fn has_python_only_space(value: &Value) -> bool {
     match value {
@@ -148,9 +131,11 @@ fn has_python_only_space(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use serde_json::json;
 
-    use crate::render::ChatFormatter;
+    use crate::render::{ChatFormatter, TemplateError};
 
     /// GLM-5.3 is known by its template and always thinks; GLM-4.5's toggle is not GLM-5.3.
     #[test]
@@ -169,5 +154,44 @@ mod tests {
             formatter.unwrap(),
             ChatFormatter::HuggingFace { .. }
         ));
+    }
+
+    #[test]
+    fn deeply_nested_tool_arguments_fall_back() {
+        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>";
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
+        let nested = format!("{{\"a\": {}{}}}", "[".repeat(200), "]".repeat(200));
+        let body = json!({
+            "messages": [
+                {"role": "user", "content": "Hi"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "a", "type": "function", "function": {"name": "f", "arguments": nested}},
+                ]},
+                {"role": "tool", "tool_call_id": "a", "content": "r"},
+            ]
+        });
+        assert!(matches!(
+            formatter.render_request(body, &HashMap::new()),
+            Err(TemplateError::NeedsRenderFallback { ref message })
+                if message == "deeply nested tool arguments"
+        ));
+    }
+
+    #[test]
+    fn off_effort_normalizes_to_none_in_model_jinja_context() {
+        let template = "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>\
+            {{ reasoning_effort }}|{{ thinking }}";
+        let formatter =
+            ChatFormatter::from_tokenizer_config(&json!({"chat_template": template})).unwrap();
+        let request = json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "off",
+        });
+        let (prompt, _) = formatter.render_request(request, &HashMap::new()).unwrap();
+        assert_eq!(
+            prompt.into_text(),
+            "[gMASK]<sop>Reasoning Effort: <tool_call><arg_key><arg_value>none|False"
+        );
     }
 }
