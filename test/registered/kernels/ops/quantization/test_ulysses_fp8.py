@@ -15,16 +15,22 @@ from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
-if not torch.cuda.is_available() or torch.version.hip is not None:
-    pytest.skip("CUDA E4M3 records", allow_module_level=True)
-
-from sglang.kernels.ops.quantization.ulysses_fp8 import (  # noqa: E402
-    SPLIT_HEADS,
-    SPLIT_TOKENS,
-    dequantize_records,
-    quantize_records,
-    record_bytes,
+_SUPPORTED = (
+    torch.cuda.is_available()
+    and torch.version.hip is None
+    and torch.cuda.get_device_capability() >= (8, 9)
 )
+# A marker, not pytest.skip(): the suite runs this file as a script.
+pytestmark = pytest.mark.skipif(not _SUPPORTED, reason="CUDA SM89+ E4M3 records")
+
+if _SUPPORTED:
+    from sglang.kernels.ops.quantization.ulysses_fp8 import (
+        SPLIT_HEADS,
+        SPLIT_TOKENS,
+        dequantize_records,
+        quantize_records,
+        record_bytes,
+    )
 
 
 def _round_trip(tensors):

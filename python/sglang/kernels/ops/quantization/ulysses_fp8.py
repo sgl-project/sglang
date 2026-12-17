@@ -9,7 +9,7 @@ rank they go to, split by head (the input exchange, records
 [world, B, S / world, H]). dequantize_records() reads records back into BF16 or
 FP16 tensors, gathering the heads or tokens the same split scattered.
 
-Coverage: CUDA (E4M3FN) via Triton; D a multiple of 4 up to 256; the feature
+Coverage: CUDA SM89+ (E4M3FN) via Triton; D a multiple of 4 up to 256; the feature
 dimension contiguous. Ulysses exchange layouts only, not a general quantizer.
 """
 

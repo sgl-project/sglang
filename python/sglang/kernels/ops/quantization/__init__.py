@@ -162,7 +162,7 @@ for _fn in ("quantize_records", "dequantize_records"):
     register_op(
         f"quantization.ulysses_fp8_{_fn}",
         KernelBackend.TRITON,
-        spec.CUDA_ONLY,
+        spec.CUDA_SM89_PLUS,
         target=f"sglang.kernels.ops.quantization.ulysses_fp8:{_fn}",
     )
 del _fn
