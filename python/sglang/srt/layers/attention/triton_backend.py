@@ -2161,8 +2161,7 @@ class TritonAttnBackend(AttentionBackend):
             q3 = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
             k3 = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
             v3 = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
-            k_buf = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
-            v_buf = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+            k_buf, v_buf = self.kv_layers.read(layer.layer_id).kv_rows()
             if _dsv.can_handle(
                 q3,
                 k3,
