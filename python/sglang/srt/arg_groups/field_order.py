@@ -613,5 +613,8 @@ POSITIONAL_FIELD_ORDER = (
     "dsv41_lora_can_fuse_wqa_wkv",
     "mm_preprocessing_device",
     "_allow_legacy_dspine",
+    "enable_hicache_write_back_device_anchor_lookup",
+    "enable_hicache_exclusive_l3",
+    "enable_hicache_l3_settle_miss_at_pp0",
 )
 # fmt: on
