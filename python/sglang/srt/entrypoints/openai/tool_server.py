@@ -28,8 +28,14 @@ async def list_server_and_tools(server_url: str):
         return initialize_response, list_tools_response
 
 
-def trim_schema(schema: dict) -> dict:
+def trim_schema(schema):
     # Turn JSON Schema from MCP generated into Harmony's variant.
+    # Boolean schemas are valid JSON Schema (e.g. a property set to False
+    # forbids that property, True allows anything); they carry no keys to
+    # trim and must pass through unchanged instead of raising TypeError
+    # on ``"title" in schema``.
+    if isinstance(schema, bool):
+        return schema
     if "title" in schema:
         del schema["title"]
     if "default" in schema and schema["default"] is None:
