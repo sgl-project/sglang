@@ -9,9 +9,7 @@ use axum::http::{header, HeaderValue, Response, StatusCode};
 use bytes::{Bytes, BytesMut};
 use futures::{stream, Stream, StreamExt};
 use serde_json::Value;
-use sglang_api_types::api::v1::{
-    generate_stream_item, ErrorBody, GenerateResponse, GenerateStreamError,
-};
+use sglang_api_types::api::v1::{generate_stream_item, GenerateResponse, GenerateStreamError};
 use sglang_processor::openai::{Reply, Responder};
 
 type Output = Result<GenerateResponse, GenerateStreamError>;
@@ -113,10 +111,7 @@ pub(super) async fn respond_grpc(
         }
         // Keep the responder for a retry when the engine rejects this attempt.
         let reply = if status != StatusCode::OK {
-            output
-                .into_iter()
-                .find_map(rejection)
-                .map(Responder::rejected)
+            output.into_iter().find_map(Responder::rejection)
         } else {
             let responder = responder.take().expect("OpenAI responder");
             responder.unary_from_stream(output)
@@ -179,26 +174,6 @@ fn output(item: generate_stream_item::Item) -> Output {
         generate_stream_item::Item::Frame(frame) => Ok(frame),
         generate_stream_item::Item::Error(error) => Err(error),
     }
-}
-
-/// The error an engine rejected the request with: an error item, or an abort
-/// that carries a status.
-fn rejection(output: Output) -> Option<GenerateStreamError> {
-    let frame = match output {
-        Ok(frame) => frame,
-        Err(error) => return Some(error),
-    };
-    let reason = frame.meta_info.as_ref()?.finish_reason.as_ref()?;
-    let (code, message) = reason.abort_status()?;
-    let error = ErrorBody {
-        message: message.to_owned(),
-        code: code.into(),
-        ..Default::default()
-    };
-    Some(GenerateStreamError {
-        error: Some(error),
-        index: frame.index,
-    })
 }
 
 fn empty_response(status: StatusCode) -> Response<Body> {

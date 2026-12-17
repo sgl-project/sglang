@@ -1015,6 +1015,141 @@ async fn an_engine_rejection_of_a_lowered_completion_keeps_its_status() {
     }
 }
 
+/// A rejection is retried on another worker, whose stream the same response
+/// builder then answers from.
+#[tokio::test]
+async fn a_rejected_lowered_completion_is_retried_on_another_worker() {
+    // Whichever worker a request reaches first rejects it.
+    let calls = Arc::new(Mutex::new(0));
+    let engine = |seen: &Seen<proto::GenerateRequest>| {
+        let (record, calls) = (seen.record(), Arc::clone(&calls));
+        MockEngine::default()
+            .stream(
+                "Generate",
+                move |request: tonic::Request<proto::GenerateRequest>| {
+                    record(request.into_inner());
+                    let mut calls = calls.lock().unwrap();
+                    *calls += 1;
+                    let reply = [error(503), frame("ok", true)][(*calls + 1) % 2].clone();
+                    stream::iter([Ok(reply)]).boxed()
+                },
+            )
+            .start()
+    };
+    let seen = [Seen::new(), Seen::new()];
+    let workers = [
+        (
+            WorkerMode::Plain,
+            "http://127.0.0.1:1",
+            Some(engine(&seen[0]).await),
+        ),
+        (
+            WorkerMode::Plain,
+            "http://127.0.0.1:2",
+            Some(engine(&seen[1]).await),
+        ),
+    ];
+    let proxy = Proxy::new(Duration::from_secs(5)).unwrap();
+    let settings = Some(OpenAiSettings::default());
+    let app = build_router(router_ctx_for(&workers, false, proxy, settings));
+    for (stream, requests) in [(false, 1), (true, 2)] {
+        let body = json!({"model": MODEL, "prompt": "hi", "stream": stream}).to_string();
+        let request = HttpRequest::post("/v1/completions")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+
+        let response = app.clone().oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), 200);
+        let body = collect_body(response.into_body()).await;
+        assert!(String::from_utf8_lossy(&body).contains(r#""text":"ok""#));
+        // One attempt on each worker.
+        for seen in &seen {
+            assert_eq!(seen.0.lock().unwrap().len(), requests);
+        }
+    }
+}
+
+/// Each choice of a buffered request is joined from its own delta frames,
+/// however the choices interleave.
+#[tokio::test]
+async fn a_lowered_completion_joins_each_choices_deltas() {
+    let delta = |index, text: &str, finished| {
+        let mut item = frame(text, finished);
+        let Some(generate_stream_item::Item::Frame(frame)) = &mut item.item else {
+            unreachable!()
+        };
+        frame.index = Some(index);
+        item
+    };
+    let settings = OpenAiSettings {
+        incremental_streaming_output: true,
+        ..Default::default()
+    };
+    let frames = vec![
+        delta(1, "x", false),
+        delta(0, "o", false),
+        delta(0, "k", true),
+        delta(1, "y", true),
+    ];
+    let request = json!({"model": MODEL, "prompt": "hi", "n": 2});
+
+    let (status, body, _) = lowered_completion(settings, frames, request).await;
+
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["choices"][0]["text"], "ok");
+    assert_eq!(response["choices"][1]["text"], "xy");
+}
+
+/// A client that leaves a lowered stream aborts the engine request, by the
+/// rid the router minted.
+#[tokio::test]
+async fn a_client_leaving_a_lowered_stream_aborts_the_engine_request() {
+    let (dropped_tx, mut dropped) = tokio::sync::mpsc::unbounded_channel();
+    let (generates, aborts) = (Seen::new(), Seen::new());
+    let (record_generate, record_abort) = (generates.record(), aborts.record());
+    let engine = MockEngine::default()
+        .stream(
+            "Generate",
+            move |request: tonic::Request<proto::GenerateRequest>| {
+                record_generate(request.into_inner());
+                stalled_after_one_chunk(dropped_tx.clone())
+            },
+        )
+        .unary("Abort", move |request: proto::AbortRequest| {
+            record_abort(request);
+            proto::AbortResponse::default()
+        })
+        .start()
+        .await;
+    let workers = [(WorkerMode::Plain, "http://127.0.0.1:1", Some(engine))];
+    let proxy = Proxy::new(Duration::from_secs(5)).unwrap();
+    let app = build_router(router_ctx_for(
+        &workers,
+        false,
+        proxy,
+        Some(Default::default()),
+    ));
+    let body = json!({"model": MODEL, "prompt": "hi", "stream": true}).to_string();
+    let request = HttpRequest::post("/v1/completions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body))
+        .unwrap();
+
+    let response = app.oneshot(request).await.unwrap();
+    let mut chunks = response.into_body().into_data_stream();
+    assert!(chunks.next().await.unwrap().is_ok());
+    drop(chunks);
+
+    tokio::time::timeout(Duration::from_secs(5), dropped.recv())
+        .await
+        .expect("the engine call outlived the client");
+    let rid = generates.last().await.rid.unwrap().value.unwrap();
+    assert_eq!(rid, string_or_list::Value::One(aborts.last().await.rid));
+}
+
 /// The legs of a prefill and decode pair get the same lowered request, both
 /// streamed, with the rendezvous the router adds to each call.
 #[tokio::test]

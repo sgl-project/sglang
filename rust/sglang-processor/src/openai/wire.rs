@@ -299,6 +299,22 @@ fn abort_status(reason: Option<&FinishReason>) -> Option<(u16, &str)> {
     ))
 }
 
+/// The error the engine answers a buffered request with when `frame` is an
+/// abort that carries a status.
+pub(super) fn abort_error(frame: &GenerateResponse) -> Option<GenerateStreamError> {
+    let reason = frame.meta_info.as_ref()?.finish_reason.as_ref();
+    let (code, message) = abort_status(reason)?;
+    let error = ErrorBody {
+        message: message.to_owned(),
+        code: code.into(),
+        ..Default::default()
+    };
+    Some(GenerateStreamError {
+        error: Some(error),
+        index: frame.index,
+    })
+}
+
 pub(super) fn client_abort_reply(reason: Option<&FinishReason>) -> Option<Reply> {
     let (code, message) = abort_status(reason)?;
     (400..500)
@@ -350,23 +366,8 @@ pub(super) fn fold_stream(
         let (index, frame) = match frame {
             Ok(frame) => {
                 let index = frame.index.unwrap_or(0);
-                let reason = frame
-                    .meta_info
-                    .as_ref()
-                    .and_then(|m| m.finish_reason.as_ref());
-                match abort_status(reason) {
-                    Some((code, message)) => {
-                        let error = ErrorBody {
-                            message: message.to_owned(),
-                            code: code.into(),
-                            ..Default::default()
-                        };
-                        let error = GenerateStreamError {
-                            error: Some(error),
-                            index: frame.index,
-                        };
-                        (index, Err(error))
-                    }
+                match abort_error(&frame) {
+                    Some(error) => (index, Err(error)),
                     None => (index, Ok(frame)),
                 }
             }
