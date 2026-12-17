@@ -133,6 +133,7 @@ class InsertStepResult(msgspec.Struct, frozen=True):
 if TYPE_CHECKING:
     import torch
 
+    from sglang.srt.disaggregation.kv_events import EncodedKVEvents
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.base_prefix_cache import (
         DecLockRefParams,
@@ -219,6 +220,11 @@ class UnifiedTreeCoreInterface(ABC):
     def take_events(self) -> list:
         """Hand the queued KV placement events to the Controller."""
         return self.kv_events.take()
+
+    def take_encoded_events(self) -> Optional[EncodedKVEvents]:
+        """The queued events as msgpack, if this core encodes them natively;
+        None leaves the Controller on take_events."""
+        return None
 
     def storage_event_metadata(self, node_id: NodeId) -> dict:
         """Map the node's storage pages to their BlockStored identities.

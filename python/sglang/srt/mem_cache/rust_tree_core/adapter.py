@@ -14,12 +14,15 @@ from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
+    EncodedKVEvents,
     StorageMedium,
     _is_bidir_extra_key,
     kv_event_namespace_seed,
     namespaced_block_hash,
 )
 from sglang.srt.environ import envs
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
+from sglang.srt.mem_cache import events as kv_cache_events
 from sglang.srt.mem_cache.base_prefix_cache import (
     DecLockRefParams,
     DecLockRefResult,
@@ -118,6 +121,9 @@ def _radix_key_buffer(key: RadixKey) -> array | memoryview:
     assert_int64_array(token_ids, "tree key token ids")
     n = len(token_ids) if key.limit is None else min(key.limit, len(token_ids))
     return token_ids if n == len(token_ids) else memoryview(token_ids)[:n]
+
+
+_EVENT_ENCODER = msgspec.msgpack.Encoder()
 
 
 def _kv_event_from_tagged(
@@ -416,6 +422,18 @@ class _RustKVCacheEventRecorder(KVCacheEventRecorder):
         ]
         events.extend(super().take())
         return events
+
+    def take_encoded(self) -> EncodedKVEvents:
+        """The same events as ``take``, encoded in Rust except for the
+        Python queue's own."""
+        count, data = self._binding.take_encoded_events(
+            self.lora_names, kv_cache_events.MM_ROUTING_LABELS, MM_PAD_SHIFT_VALUE
+        )
+        python_events = super().take()
+        if python_events:
+            count += len(python_events)
+            data += b"".join(_EVENT_ENCODER.encode(e) for e in python_events)
+        return EncodedKVEvents(count=count, data=data)
 
 
 class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
@@ -955,6 +973,9 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
 
     def take_events(self) -> list:
         return self.kv_events.take()
+
+    def take_encoded_events(self) -> EncodedKVEvents:
+        return self.kv_events.take_encoded()
 
     def storage_event_metadata(self, node_id: NodeId) -> dict:
         keys, tagged = self._binding.storage_event_metadata(node_id)

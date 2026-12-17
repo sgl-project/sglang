@@ -6781,8 +6781,18 @@ pub(crate) fn kv_event_namespace_seed(namespace: &KeyNamespace) -> Option<HashDi
     if *namespace == KeyNamespace::default() {
         return None;
     }
-    let (is_bidir, raw_extra_key) =
-        crate::node::external_extra_key_namespace(namespace.extra_key());
+    kv_event_namespace_seed_of(namespace.extra_key(), namespace.cache_salt())
+}
+
+/// `kv_event_namespace_seed` of kv_events.py, for any extra key and salt.
+pub(crate) fn kv_event_namespace_seed_of(
+    extra_key: Option<&str>,
+    cache_salt: Option<&str>,
+) -> Option<HashDigest> {
+    if extra_key.is_none() && cache_salt.is_none() {
+        return None;
+    }
+    let (is_bidir, raw_extra_key) = crate::node::external_extra_key_namespace(extra_key);
     let mut hasher = Sha256::new();
     hasher.update(if is_bidir {
         BIDIR_KV_EVENT_NAMESPACE_SEED_TAG
@@ -6790,7 +6800,7 @@ pub(crate) fn kv_event_namespace_seed(namespace: &KeyNamespace) -> Option<HashDi
         KV_EVENT_NAMESPACE_SEED_TAG
     });
     // The presence byte and the length prefix make ("a", "bc") and ("ab", "c") differ.
-    for part in [raw_extra_key, namespace.cache_salt()] {
+    for part in [raw_extra_key, cache_salt] {
         match part {
             None => hasher.update([0u8]),
             Some(part) => {

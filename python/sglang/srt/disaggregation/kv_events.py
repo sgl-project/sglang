@@ -404,6 +404,38 @@ class KVEventBatch(EventBatch):
     events: list[Union[BlockStored, BlockRemoved, AllBlocksCleared]]
 
 
+class EncodedKVEvents(msgspec.Struct, frozen=True):
+    """KV cache events already encoded as msgspec encodes them: the
+    concatenated elements of ``KVEventBatch.events``."""
+
+    count: int
+    data: bytes
+
+
+def _msgpack_array_header(length: int) -> bytes:
+    if length < 16:
+        return bytes((0x90 | length,))
+    if length < 1 << 16:
+        return b"\xdc" + length.to_bytes(2, "big")
+    return b"\xdd" + length.to_bytes(4, "big")
+
+
+def encode_kv_event_batch(
+    *, ts: float, events: EncodedKVEvents, attn_dp_rank: Optional[int]
+) -> bytes:
+    """The bytes msgspec encodes for ``KVEventBatch(ts, events, attn_dp_rank)``."""
+    # EventBatch is array_like: [ts, events, attn_dp_rank].
+    return b"".join(
+        (
+            b"\x93",
+            msgspec.msgpack.encode(ts),
+            _msgpack_array_header(events.count),
+            events.data,
+            msgspec.msgpack.encode(attn_dp_rank),
+        )
+    )
+
+
 class EventPublisher(ABC):
     """
     Lightweight publisher for EventBatch batches with
@@ -426,6 +458,18 @@ class EventPublisher(ABC):
         monotonic ordering (e.g., via sequence numbers).
         """
 
+    def publish_encoded(self, *, ts: float, events: EncodedKVEvents) -> None:
+        """Publish a ``KVEventBatch`` whose events are already encoded.
+
+        The default decodes them for ``publish``; the ZMQ publishers send the
+        bytes as they are.
+        """
+        decoded = msgspec.msgpack.decode(
+            encode_kv_event_batch(ts=ts, events=events, attn_dp_rank=None),
+            type=KVEventBatch,
+        )
+        self.publish(decoded)
+
     @abstractmethod
     def shutdown(self) -> None:
         """Shutdown the publisher."""
@@ -445,6 +489,9 @@ class NullEventPublisher(EventPublisher):
     """No-op implementation (default when disabled)."""
 
     def publish(self, events) -> None:
+        return
+
+    def publish_encoded(self, *, ts: float, events: EncodedKVEvents) -> None:
         return
 
     def shutdown(self) -> None:
@@ -573,7 +620,10 @@ class ZmqEventPublisher(EventPublisher):
         local_relay: bool = False,
     ) -> None:
         # Storage
-        self._event_queue = Queue[Optional[EventBatch]](maxsize=max_queue_size)
+        # An EventBatch, or the bytes of one from publish_encoded.
+        self._event_queue = Queue[Union[EventBatch, bytes, None]](
+            maxsize=max_queue_size
+        )
         self._buffer = deque[tuple[int, bytes]](maxlen=buffer_steps)
         self._pending_replays: OrderedDict[bytes, _ReplayState] = OrderedDict()
 
@@ -616,6 +666,13 @@ class ZmqEventPublisher(EventPublisher):
         if events.attn_dp_rank is None:
             events.attn_dp_rank = self._dp_rank
         self._event_queue.put(events)
+
+    def publish_encoded(self, *, ts: float, events: EncodedKVEvents) -> None:
+        if not self._running:
+            raise RuntimeError("Publisher is closed")
+        self._event_queue.put(
+            encode_kv_event_batch(ts=ts, events=events, attn_dp_rank=self._dp_rank)
+        )
 
     def describe_local_source(
         self, block_size: int, advertise_host: Optional[str] = None
@@ -758,7 +815,9 @@ class ZmqEventPublisher(EventPublisher):
             try:
                 seq = next(self._seq_gen)
 
-                payload = self._pack.encode(event)
+                payload = (
+                    event if isinstance(event, bytes) else self._pack.encode(event)
+                )
                 seq_bytes = seq.to_bytes(8, "big")
                 self._pub.send_multipart((self._topic_bytes, seq_bytes, payload))
 
@@ -978,11 +1037,12 @@ class RustZmqEventPublisher(EventPublisher):
     def publish(self, events: EventBatch) -> None:
         if events.attn_dp_rank is None:
             events.attn_dp_rank = self._dp_rank
-        self.publish_encoded(self._encoder.encode(events))
+        self._publisher.publish(self._encoder.encode(events))
 
-    def publish_encoded(self, payload: bytes) -> None:
-        """Queue a batch already encoded as msgspec encodes ``KVEventBatch``."""
-        self._publisher.publish(payload)
+    def publish_encoded(self, *, ts: float, events: EncodedKVEvents) -> None:
+        self._publisher.publish(
+            encode_kv_event_batch(ts=ts, events=events, attn_dp_rank=self._dp_rank)
+        )
 
     def describe_local_source(
         self, block_size: int, advertise_host: Optional[str] = None

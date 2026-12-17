@@ -27,6 +27,7 @@ from sglang.srt.disaggregation.kv_events import (
     AllBlocksCleared,
     BlockRemoved,
     BlockStored,
+    EncodedKVEvents,
     EventBatch,
     EventPublisherFactory,
     KVEventBatch,
@@ -158,7 +159,9 @@ class TestLocalKvEventSource(CustomTestCase):
                     publisher, {"endpoint": relay, "topic": "", "dp_rank": 0}
                 )
                 publisher.shutdown()
-                self.assertFalse(os.path.exists(os.path.dirname(relay[len("ipc://") :])))
+                self.assertFalse(
+                    os.path.exists(os.path.dirname(relay[len("ipc://") :]))
+                )
 
     def test_relay_socket_that_cannot_bind_leaves_the_launch_running(self):
         """A TMPDIR too long for a socket path turns off only the gRPC stream."""
@@ -169,8 +172,9 @@ class TestLocalKvEventSource(CustomTestCase):
             ("python", "inproc://kv-relay-too-long"),
             ("rust", f"tcp://127.0.0.1:{get_free_port_below_ephemeral()}"),
         ):
-            with self.subTest(backend=backend), patch.object(
-                tempfile, "tempdir", long_tmpdir
+            with (
+                self.subTest(backend=backend),
+                patch.object(tempfile, "tempdir", long_tmpdir),
             ):
                 publisher = create_zmq_publisher(
                     self,
@@ -560,8 +564,14 @@ class TestReplay(CustomTestCase):
         self.addCleanup(dealer.close, linger=0)
         dealer.setsockopt(zmq.RCVTIMEO, 5000)
         dealer.connect(replay)
-        for _ in range(3):
-            publisher.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
+        # Batch 1 arrives pre-encoded, as the Rust tree core hands it over, and
+        # must go out as the same bytes as the batch built in Python.
+        cleared = EncodedKVEvents(
+            count=1, data=msgspec.msgpack.encode(AllBlocksCleared())
+        )
+        publisher.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
+        publisher.publish_encoded(ts=1.0, events=cleared)
+        publisher.publish(KVEventBatch(ts=1.0, events=[AllBlocksCleared()]))
         # Ask until batch 1 is buffered; a replay that comes too early holds only
         # the end marker.
         deadline = time.monotonic() + 5
@@ -583,6 +593,7 @@ class TestReplay(CustomTestCase):
             self.assertEqual(batch.events, [AllBlocksCleared()])
             self.assertEqual(batch.attn_dp_rank, 0)
         self.assertEqual(frames[2][3], b"")
+        self.assertEqual(frames[0][3], frames[1][3])
 
 
 class TestZmqReplayBackpressure(CustomTestCase):
