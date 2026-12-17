@@ -228,6 +228,8 @@ def generate(fixture_path):
         "model",
         "revision",
         "tokenizer_fixture",
+        "tokenizer_files",
+        "tokenizer_file_sha256",
         "chat_template_name",
         "tool_call_parser",
         "multimodal",

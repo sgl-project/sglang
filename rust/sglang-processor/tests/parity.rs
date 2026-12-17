@@ -56,9 +56,16 @@ fn check(fixture: &Value) {
     let tokenizer = if resolve_tokenizer_file(source, revision).is_some() {
         Some(DynamoTokenizer::load(source, revision).unwrap())
     } else {
+        let requires_cached_tokenizer = fixture["tokenizer_files"].is_array()
+            || matches!(
+                default_formatter,
+                ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_)
+            );
         assert!(
-            local.is_none(),
-            "local tokenizer fixture missing for {source}"
+            local.is_none()
+                && !(requires_cached_tokenizer
+                    && std::env::var_os("SGLANG_TEST_REQUIRE_TOKENIZERS").is_some()),
+            "required tokenizer missing for {source}@{revision:?}"
         );
         eprintln!("{model}@{revision:?} is not in the HF cache: token ids not checked");
         None
@@ -209,6 +216,7 @@ fn formatter_options(fixture: &Value, source: &str) -> ChatFormatterOptions {
     ChatFormatterOptions {
         tokenizer_path: source.into(),
         revision: fixture["revision"].as_str().map(str::to_owned),
+        tool_call_parser: fixture["tool_call_parser"].as_str().map(str::to_owned),
         chat_template: fixture["chat_template_name"].as_str().map(str::to_owned),
         ..Default::default()
     }
