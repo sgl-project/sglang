@@ -4,11 +4,11 @@ The optional Router orchestrator lets an application prepare KV for a later
 request in the same task or branch. The Router uses the requested worker when
 provided. Otherwise it prefers the task's last routed worker and checks
 available workers for prefix compatibility and support for the action. The
-Router uses the existing worker registry and inference policy. An optional
-Mooncake Store service or direct linker receiver performs the storage calls.
-The Router binds one ZMQ ROUTER socket and sends each hint to one registered
-DEALER. For the same pool, tenant, namespace and physical layout, it prefers
-the Store service for each action it supports. Inference never waits for a receipt.
+Router uses the existing worker registry and inference policy. The direct
+linker connects to the Router's ZMQ ROUTER socket as a DEALER. If a separate
+Store receiver registers for the same pool, tenant, namespace and layout,
+the Router prefers it for the actions it supports. Each hint goes to one
+receiver. Inference never waits for a receipt.
 
 ## Configuration
 
@@ -58,22 +58,18 @@ physical writers. CP and DCP sharding are unsupported in this adapter.
 }
 ```
 
-A standalone Store service uses `MC_SESSION_HINT_CONFIG` pointing to the same
-configuration with a `layout` object. For example, a single-rank MHA writer
-might use the following layout. Match its key prefix and suffixes exactly.
+The linker advertises only actions supported by its client. Mooncake's
+`ExistOptions.prefetch_to_memory` enables exact SSD prefetch. Session membership,
+PIN, unpin and close require the client and Master RPCs from
+[Mooncake #4519](https://github.com/kvcache-ai/Mooncake/pull/4519). Whole-session
+prefetch requires both APIs. Check `GET /v1/kv/capabilities` before submitting.
 
-```json
-{
-  "page_size": 16,
-  "key_prefix": "model_",
-  "pools": [{"pool": "kv", "suffixes": ["_tp0_cp0_pp0_k"], "trailing_pages": 0}]
-}
-```
-
-For Store-only delivery, set `session_membership: true` in the linker
-configuration and omit `session_hints`. Both deployments require matching
-Mooncake client and Master session RPCs. `GET /v1/kv/capabilities` lists
-registered workers, domains, actions and delivery counters.
+Registrations carry a backend name, a role (`linker` by default or `store`),
+`workers`, `domain`, `actions` and optional `tiers` with `source`, `destination`,
+`location` and `protection`. Explicit constraints must match the selected receiver.
+Store-only delivery requires an external receiver. Omit `session_hints` on
+the linker and set `enable_ssd_prefetch: true` on each SSD holder. Enable
+`session_membership` when the session RPCs are available.
 
 ## API
 
@@ -82,8 +78,8 @@ on Router KV control and lifecycle requests.
 
 | Action | Use |
 | --- | --- |
-| `sglang.pin` | Acquire, renew, or release a time-limited storage soft pin. |
-| `sglang.prefetch` | Hint SSD-to-DRAM promotion through Mooncake. |
+| `sglang.pin` | Protect a stored session, or manage an exact TTL claim on a receiver advertising `pin`. |
+| `sglang.prefetch` | Prepare an exact prefix or a stored session using an advertised transfer path. |
 
 Send lifecycle events to `POST /v1/kv/session/events`. Each event carries a
 `task` with `session_id` and `incarnation`, an `event_id`, and a monotonic
@@ -117,15 +113,12 @@ input length and the controlled page-aligned length, up to 65,536 tokens.
 {
   "kind": "submit",
   "task": {"session_id": "session-1", "incarnation": "task-1"},
-  "message_id": "keep-branch",
-  "action": "sglang.pin",
+  "message_id": "prepare-branch",
+  "action": "sglang.prefetch",
   "target": {"kind": "branch", "branch_id": "main"},
   "worker_url": "http://worker-a:30000",
-  "location": {"tier": "storage"},
-  "mode": "acquire",
-  "claim_id": "keep",
-  "revision": 1,
-  "ttl_seconds": 3
+  "source": {"tier": "storage_ssd"},
+  "destination": {"tier": "storage_dram"}
 }
 ```
 
@@ -143,10 +136,12 @@ protection lasts until explicit unpin or close. The Router initiates cleanup
 on idle expiry. After a Router crash, the application must arrange cleanup
 of any remaining session protection. Master restart loses session membership.
 
-Exact PIN claims use the same task, claim ID and frozen prefix with increasing
-revisions. The Router sends the latest deadline for each overlapping object.
-A cancelled read may already have reached storage. A `submitted` receipt
-counts accepted objects, not completed promotions. An unknown delivery outcome
+The Mooncake linker does not advertise object-level TTL PIN. A receiver
+supporting `pin` can acquire, renew and release a claim using the same task,
+claim ID and frozen prefix with increasing revisions. The Router sends the
+latest deadline for each overlapping object. A cancelled read may already
+have reached storage. Mooncake's `submitted` count reports matching objects
+on a prefetch probe. Verify residency separately. An unknown delivery outcome
 does not trigger a blind resend. Settled receipts expire after `operation_ttl_ms`.
 A full admission budget returns HTTP 429.
 

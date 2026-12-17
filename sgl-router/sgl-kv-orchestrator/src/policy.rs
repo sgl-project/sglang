@@ -31,26 +31,30 @@ pub(super) fn validate(request: &Request) -> Result<(), ControlError> {
     Ok(())
 }
 
-pub(super) fn supports(request: &Request, domain: &Domain) -> bool {
-    let matches = |location: &Option<Location>, tier: &str| {
-        location.as_ref().is_none_or(|loc| {
-            loc.tier == tier
-                && loc.engine_id.is_none()
-                && loc.backend.as_deref().is_none_or(|name| name == "mooncake")
-                && loc
+pub(super) fn supports(request: &Requirements, receiver: &Registration) -> bool {
+    let matches = |location: &Option<Location>, tier: &Option<String>| {
+        location.as_ref().is_none_or(|location| {
+            tier.as_ref() == Some(&location.tier)
+                && location.engine_id.is_none()
+                && location
+                    .backend
+                    .as_ref()
+                    .is_none_or(|name| name == &receiver.backend)
+                && location
                     .backend_namespace
                     .as_ref()
-                    .is_none_or(|pool| pool == &domain.pool)
+                    .is_none_or(|pool| pool == &receiver.domain.pool)
         })
     };
+    let tiers = &receiver.tiers;
     request.priority.is_none()
         && request
             .required_protection
-            .as_deref()
-            .is_none_or(|kind| kind == "eviction_priority")
-        && matches(&request.location, "storage")
-        && matches(&request.source, "storage_ssd")
-        && matches(&request.destination, "storage_dram")
+            .as_ref()
+            .is_none_or(|kind| tiers.protection.as_ref() == Some(kind))
+        && matches(&request.location, &tiers.location)
+        && matches(&request.source, &tiers.source)
+        && matches(&request.destination, &tiers.destination)
 }
 
 pub(super) fn pages(mut prefix: PrefixTarget, request_end: Option<usize>) -> Vec<String> {

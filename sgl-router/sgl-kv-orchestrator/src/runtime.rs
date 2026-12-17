@@ -69,6 +69,7 @@ struct EventReceipt {
 
 #[derive(Default)]
 struct Intent {
+    requirements: Requirements,
     sequence: u64,
     fingerprint: String,
     snapshot_revision: u64,

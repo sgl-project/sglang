@@ -34,7 +34,11 @@ impl Actor {
         self.index
             .associate_for_worker(association, Some(&domain.pool))?;
         self.last_seen.insert(task.clone(), at);
-        if self.transport.select(domain, Hint::Close, worker).is_some() {
+        if self
+            .transport
+            .select(domain, Hint::Close, worker, &Requirements::default())
+            .is_some()
+        {
             self.memberships
                 .insert((task.clone(), domain.clone()), worker.into());
         }
@@ -107,6 +111,10 @@ impl Actor {
             .backoff
             .get(&domain)
             .is_none_or(|until| *until <= Instant::now())
+            && self
+                .transport
+                .select(&domain, Hint::Prefetch, &worker, &command.requirements)
+                .is_some()
         {
             self.submit(
                 &(task.clone(), format!("route-{fingerprint}")),
@@ -119,7 +127,7 @@ impl Actor {
         // An existing remote page may have been shared without another put.
         if self
             .transport
-            .select(&domain, Hint::Attach, &worker)
+            .select(&domain, Hint::Attach, &worker, &command.requirements)
             .is_some()
         {
             self.submit(

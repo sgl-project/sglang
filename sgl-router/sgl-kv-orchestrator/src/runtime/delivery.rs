@@ -92,11 +92,15 @@ impl Actor {
         }
         for (key, index) in queue {
             let id = self.next_id();
-            let job = &self.operations[&key].jobs[index];
+            let intent = &self.operations[&key];
+            let job = &intent.jobs[index];
             if job.ready > Instant::now() {
                 continue;
             }
-            let Some(peer) = self.transport.select(&job.domain, job.action, &job.worker) else {
+            let Some(peer) =
+                self.transport
+                    .select(&job.domain, job.action, &job.worker, &intent.requirements)
+            else {
                 continue;
             };
             let remaining = job.deadline.saturating_duration_since(Instant::now());

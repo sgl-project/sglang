@@ -27,6 +27,8 @@ impl Actor {
                     "worker_url": reg.workers.first(),
                     "workers": reg.workers,
                     "backend": reg.backend,
+                    "role": reg.role,
+                    "tiers": reg.tiers,
                     "domain": reg.domain,
                     "actions": reg.actions,
                     "discovery_available": true
@@ -162,6 +164,7 @@ impl Actor {
             sequence: self.serial,
             fingerprint,
             snapshot_revision: revision,
+            requirements: request.requirements.clone(),
             automatic: end.is_some(),
             ..Intent::default()
         };
@@ -276,10 +279,12 @@ impl Actor {
         }
         Ok(candidates.iter().find_map(|worker| {
             let domain = self.domain(worker).ok()?;
-            if !policy::supports(request, &domain)
-                || scope.is_some_and(|scope| !domain.accepts(&scope.target))
+            if scope.is_some_and(|scope| !domain.accepts(&scope.target))
                 || route.is_some_and(|(_, prior, _)| prior != &domain)
-                || self.transport.select(&domain, action, worker).is_none()
+                || self
+                    .transport
+                    .select(&domain, action, worker, &request.requirements)
+                    .is_none()
             {
                 return None;
             }

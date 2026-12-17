@@ -151,6 +151,12 @@ pub(crate) struct Request {
     pub worker_url: Option<String>,
     #[serde(default, deserialize_with = "optional_target")]
     pub target: Option<Selector>,
+    #[serde(flatten)]
+    pub requirements: Requirements,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub(crate) struct Requirements {
     pub priority: Option<i32>,
     pub required_protection: Option<String>,
     pub location: Option<Location>,
@@ -277,16 +283,29 @@ impl Domain {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Backend {
-    Mooncake,
+pub(crate) enum ReceiverRole {
+    Store,
+    #[default]
     Linker,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub(crate) struct Tiers {
+    pub source: Option<String>,
+    pub destination: Option<String>,
+    pub location: Option<String>,
+    pub protection: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Registration {
-    pub backend: Backend,
+    pub backend: String,
+    #[serde(default)]
+    pub role: ReceiverRole,
+    #[serde(default)]
+    pub tiers: Tiers,
     pub workers: Vec<String>,
     pub domain: Domain,
     pub actions: Vec<Hint>,
@@ -318,7 +337,7 @@ impl Update {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Incoming {
-    Register(Registration),
+    Register(Box<Registration>),
     Reply { id: String, update: Update },
 }
 

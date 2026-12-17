@@ -151,9 +151,22 @@ impl Fixture {
         fixture
     }
 
-    async fn receiver(&self, backend: &'static str) -> Receiver {
+    async fn linker(&self) -> Receiver {
+        let actions = [
+            "prefetch",
+            "pin",
+            "attach",
+            "session_pin",
+            "session_prefetch",
+            "unpin",
+            "close",
+        ];
+        self.receiver("linker", &actions).await
+    }
+
+    async fn receiver(&self, role: &'static str, actions: &[&str]) -> Receiver {
         let mut options = SocketOptions::default();
-        let identity = backend.as_bytes();
+        let identity = role.as_bytes();
         options.peer_identity(identity.try_into().unwrap());
         let mut socket = DealerSocket::with_options(options);
         socket.connect(&self.endpoint).await.unwrap();
@@ -165,11 +178,14 @@ impl Fixture {
         let registration = json!({
             "kind": "register",
             "workers": [self.worker.url],
-            "backend": backend,
-            "actions": [
-                "prefetch", "pin", "attach", "session_pin", "session_prefetch",
-                "unpin", "close"
-            ],
+            "backend": "test-cache",
+            "role": role,
+            "actions": actions,
+            "tiers": {
+                "source": "disk",
+                "destination": if role == "linker" { "ram" } else { "other" },
+                "location": "remote",
+            },
             "domain": {
                 "pool": "local",
                 "tenant": "default",
@@ -185,7 +201,7 @@ impl Fixture {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|owner| owner["backend"] == backend)
+                .any(|owner| owner["role"] == role)
         })
         .await;
         receiver
@@ -325,10 +341,10 @@ async fn invalid_events_and_conflicting_replays_return_control_errors() {
 }
 
 #[tokio::test]
-async fn passive_association_and_mooncake_preference() {
+async fn passive_association_and_receiver_selection() {
     let fixture = Fixture::new(16).await;
-    let mut linker = fixture.receiver("linker").await;
-    let mut store = fixture.receiver("mooncake").await;
+    let mut linker = fixture.linker().await;
+    let mut store = fixture.receiver("store", &["prefetch"]).await;
     let caps = fixture.client.get(format!("{}{CAPS}", fixture.url));
     let capabilities = data(caps.bearer_auth("secret")).await;
     assert_eq!(capabilities["owners"].as_array().unwrap().len(), 2);
@@ -364,11 +380,20 @@ async fn passive_association_and_mooncake_preference() {
     });
     assert_eq!(fixture.api(wrong_path).await["operations"], json!([]));
 
-    let (_, pinned) = fixture.run(&mut store, acquire("claim", 10.0)).await;
+    let specific = json!({
+        "message_id": "specific",
+        "action": READ,
+        "source": {"backend": "test-cache", "tier": "disk"},
+        "destination": {"tier": "ram"},
+    });
+    let (hint, _) = fixture.run(&mut linker, specific).await;
+    assert_eq!(hint["action"], "prefetch");
+
+    let (_, pinned) = fixture.run(&mut linker, acquire("claim", 10.0)).await;
     assert_eq!(pinned["worker_url"], fixture.worker.url);
     assert_eq!(pinned["claim"]["state"], "active");
     let release = pin("release", "claim", "release", 2, None);
-    let (released, _) = fixture.run(&mut store, release).await;
+    let (released, _) = fixture.run(&mut linker, release).await;
     assert_eq!(fixture.api(query("claim")).await["released"], true);
     assert_eq!(released["deadlines"]["kv"], json!([0, 0, 0, 0]));
     store.assert_idle().await;
@@ -378,7 +403,7 @@ async fn passive_association_and_mooncake_preference() {
 #[tokio::test]
 async fn inference_survives_pending_control_and_deferred_prefetch_releases_capacity() {
     let fixture = Fixture::new(1).await;
-    let mut linker = fixture.receiver("linker").await;
+    let mut linker = fixture.linker().await;
     let response = fixture.infer(1, "Bearer secret").await;
     assert_eq!(response.headers()["x-sgl-worker-url"], fixture.worker.url);
     let pending = linker.recv().await;
@@ -408,7 +433,12 @@ async fn unavailable_capabilities_leave_inference_available() {
 #[tokio::test]
 async fn whole_session_events_preserve_order_and_scope() {
     let fixture = Fixture::new(16).await;
-    let mut linker = fixture.receiver("linker").await;
+    let actions = ["session_pin", "session_prefetch", "unpin", "close"];
+    let mut linker = fixture.receiver("linker", &actions).await;
+    fixture.infer(1, "Bearer wrong").await;
+    let unsupported = fixture.api(acquire("no-ttl-pin", 1.0)).await;
+    assert_eq!(unsupported["operations"], json!([]));
+    assert_eq!(unsupported["admission_gaps"].as_array().unwrap().len(), 1);
     for (event, id, action) in [
         ("tool_wait", "4", "session_pin"),
         ("prepare", "3", "session_prefetch"),
@@ -446,7 +476,7 @@ async fn whole_session_events_preserve_order_and_scope() {
 #[tokio::test]
 async fn overlapping_claims_renew_release_and_reject_stale_revisions() {
     let fixture = Fixture::new(16).await;
-    let mut linker = fixture.receiver("linker").await;
+    let mut linker = fixture.linker().await;
     fixture.infer(1, "Bearer wrong").await;
     let (long, _) = fixture.run(&mut linker, acquire("long", 20.0)).await;
     let (short, _) = fixture.run(&mut linker, acquire("short", 5.0)).await;
@@ -475,7 +505,7 @@ async fn overlapping_claims_renew_release_and_reject_stale_revisions() {
 #[tokio::test]
 async fn task_cleanup_freezes_request_and_cascades_to_children() {
     let fixture = Fixture::new(16).await;
-    let mut linker = fixture.receiver("linker").await;
+    let mut linker = fixture.linker().await;
     fixture.infer(1, "Bearer wrong").await;
     fixture.run(&mut linker, acquire("claim", 10.0)).await;
     let mut unbind = event("request_finished", 2);
@@ -508,7 +538,7 @@ async fn task_cleanup_freezes_request_and_cascades_to_children() {
 #[tokio::test]
 async fn expired_claim_and_delayed_receipt_are_not_reissued() {
     let fixture = Fixture::new(12).await;
-    let mut linker = fixture.receiver("linker").await;
+    let mut linker = fixture.linker().await;
     fixture.infer(1, "Bearer wrong").await;
     let mut read = event("prepare", 2);
     read["timeout_ms"] = json!(80);

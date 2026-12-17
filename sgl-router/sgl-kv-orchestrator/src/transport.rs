@@ -3,7 +3,7 @@
 
 //! Authenticated, point-to-point hint delivery. Only registered peers can receive work.
 
-use crate::{protocol::*, OrchestrationConfig};
+use crate::{policy, protocol::*, OrchestrationConfig};
 use bytes::Bytes;
 use ring::hmac;
 use std::{
@@ -49,15 +49,22 @@ impl Transport {
             .map(|(reg, _)| reg)
     }
 
-    pub fn select(&self, domain: &Domain, action: Hint, worker: &str) -> Option<Bytes> {
+    pub fn select(
+        &self,
+        domain: &Domain,
+        action: Hint,
+        worker: &str,
+        requirements: &Requirements,
+    ) -> Option<Bytes> {
         self.peers
             .iter()
             .filter(|(_, (reg, at))| {
                 at.elapsed() < HEARTBEAT_EXPIRY
                     && &reg.domain == domain
                     && reg.actions.contains(&action)
+                    && policy::supports(requirements, reg)
             })
-            .min_by_key(|(_, (reg, _))| (reg.backend, !reg.workers.iter().any(|url| url == worker)))
+            .min_by_key(|(_, (reg, _))| (reg.role, !reg.workers.iter().any(|url| url == worker)))
             .map(|(peer, _)| peer.clone())
     }
 
@@ -80,6 +87,7 @@ impl Transport {
                 self.peers
                     .retain(|_, (_, at)| at.elapsed() < HEARTBEAT_EXPIRY);
                 if (!self.peers.contains_key(&peer) && self.peers.len() >= self.max_peers)
+                    || reg.backend.is_empty()
                     || reg.domain.tenant.is_empty()
                     || reg.domain.pool.is_empty()
                     || reg.workers.is_empty()
@@ -88,7 +96,7 @@ impl Transport {
                 {
                     return None;
                 }
-                self.peers.insert(peer, (reg, Instant::now()));
+                self.peers.insert(peer, (*reg, Instant::now()));
                 None
             }
             Incoming::Reply { id, update } if !update.status.pending() => Some((peer, id, update)),
