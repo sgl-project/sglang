@@ -30,10 +30,7 @@ from ..attention_methods.dense_attention import (
 from ..attention_methods.dense_attention import (
     build_dense_attention_fixture,
     dense_attention_reference_with_custom_mask,
-    dense_fixture_inputs,
     make_dense_case_with_prefix_lens,
-    make_dense_padded_replay_inputs,
-    make_dense_random_inputs,
     prepare_dense_runner_inputs,
     run_dense_forward,
 )
@@ -60,6 +57,11 @@ from ..attention_methods.gdn_attention import (
     make_gdn_random_inputs,
     prepare_gdn_runner_inputs,
     run_gdn_forward,
+)
+from ..attention_methods.hidden_inputs import (
+    hidden_fixture_inputs,
+    make_padded_hidden_replay_inputs,
+    make_random_hidden_inputs,
 )
 from ..attention_methods.kda_attention import DEFAULT_DEVICE as KDA_DEFAULT_DEVICE
 from ..attention_methods.kda_attention import DEFAULT_DTYPE as KDA_DEFAULT_DTYPE
@@ -158,10 +160,7 @@ from ..attention_methods.mla_attention import (
 from ..attention_methods.mla_attention import (
     build_mla_attention_fixture,
     make_mla_case_with_prefix_lens,
-    make_mla_padded_replay_inputs,
-    make_mla_random_inputs,
     mla_attention_reference_with_custom_mask,
-    mla_fixture_inputs,
     prepare_mla_runner_inputs,
     run_mla_forward,
 )
@@ -506,7 +505,7 @@ def run_dense_spec_verify_case(
         topk=topk,
         spec_kind=spec_kind,
         device=device,
-        fixture_inputs=dense_fixture_inputs,
+        fixture_inputs=hidden_fixture_inputs,
         reference_fn=dense_attention_reference_with_custom_mask,
         run_forward=run_dense_forward,
         atol=DENSE_ATOL,
@@ -559,9 +558,9 @@ def run_dense_spec_verify_cuda_graph_case(
         build_fixture=build_dense_attention_fixture,
         make_case_with_prefix_lens=make_dense_case_with_prefix_lens,
         make_forward_batch=_make_dense_forward_batch,
-        fixture_inputs=dense_fixture_inputs,
-        make_capture_inputs=make_dense_random_inputs,
-        make_replay_inputs=make_dense_padded_replay_inputs,
+        fixture_inputs=hidden_fixture_inputs,
+        make_capture_inputs=make_random_hidden_inputs,
+        make_replay_inputs=make_padded_hidden_replay_inputs,
         prepare_inputs=prepare_dense_runner_inputs,
         run_forward=run_dense_forward,
         reference_fn=dense_attention_reference_with_custom_mask,
@@ -764,7 +763,7 @@ def run_mla_eagle_verify_case(
         topk=topk,
         spec_kind=spec_kind,
         device=device,
-        fixture_inputs=mla_fixture_inputs,
+        fixture_inputs=hidden_fixture_inputs,
         reference_fn=mla_attention_reference_with_custom_mask,
         run_forward=run_mla_forward,
         atol=MLA_ATOL,
@@ -794,9 +793,9 @@ def run_mla_eagle_verify_cuda_graph_case(
         build_fixture=build_mla_attention_fixture,
         make_case_with_prefix_lens=make_mla_case_with_prefix_lens,
         make_forward_batch=_make_mla_forward_batch,
-        fixture_inputs=mla_fixture_inputs,
-        make_capture_inputs=make_mla_random_inputs,
-        make_replay_inputs=make_mla_padded_replay_inputs,
+        fixture_inputs=hidden_fixture_inputs,
+        make_capture_inputs=make_random_hidden_inputs,
+        make_replay_inputs=make_padded_hidden_replay_inputs,
         prepare_inputs=prepare_mla_runner_inputs,
         run_forward=run_mla_forward,
         reference_fn=mla_attention_reference_with_custom_mask,
