@@ -38,6 +38,7 @@ class EagerExecutor:
         num_experts: int,
         routed_scaling_factor: float,
         device_residency: Optional[DeviceResidency] = None,
+        skip_unowned: bool = False,
     ):
         self.base_method = base_method
         self.store = store
@@ -45,6 +46,7 @@ class EagerExecutor:
         self.contract = contract
         self.num_experts = num_experts
         self.routed_scaling_factor = routed_scaling_factor
+        self.skip_unowned = skip_unowned
         # Shared with a DeviceExecutor, whose steps (and graph replays) move it on the GPU.
         self.device_residency = device_residency
 
@@ -77,6 +79,11 @@ class EagerExecutor:
         r = self.device_residency
         routed = counts.tolist() if r is None else r.load_into(self.policy, counts)
         distinct = [e for e in range(self.num_experts) if routed[e]]
+        if self.skip_unowned and not distinct:
+            # The caller still reduces this rank's contribution with its peers.
+            return StandardCombineInput(
+                hidden_states=torch.zeros_like(dispatch_output.hidden_states)
+            )
         with self.store.host_planned():
             waves = plan_waves(
                 policy=self.policy,
@@ -109,7 +116,13 @@ class EagerExecutor:
             slots = to_slot[w][topk_ids]
             if len(waves) == 1 and not self._bounded(layer, dispatch_output, slots):
                 # Only padding is outside the wave.
-                merged = run_on_slots(self.base_method, layer, dispatch_output, slots)
+                merged = run_on_slots(
+                    self.base_method,
+                    layer,
+                    dispatch_output,
+                    slots,
+                    outside=-1 if self.skip_unowned else 0,
+                )
                 break
             out = self.contract.run_wave(
                 base_method=self.base_method,
