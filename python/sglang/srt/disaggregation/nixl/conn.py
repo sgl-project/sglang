@@ -1477,14 +1477,14 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 )
 
             peer_info.dst_homogeneous_mem_kind = dst_mem_kind
-            has_active_src = any(item_len > 0 for item_len in self.kv_args.kv_item_lens)
-            has_dst_only_elision = any(
-                src_len > 0 and dst_len == 0
-                for src_len, dst_len in zip(self.kv_args.kv_item_lens, dst_kv_item_lens)
-            )
-            if not has_active_src or has_dst_only_elision:
-                # The shared src dlist cannot skip a peer's elided entries, so
-                # _send_kvcache_generic sends this peer.
+            pairs = list(zip(self.kv_args.kv_item_lens, dst_kv_item_lens, strict=True))
+            if not any(src > 0 and dst > 0 for src, dst in pairs):
+                return
+            if any(src > 0 and dst == 0 for src, dst in pairs):
+                # The shared source layout cannot skip holes unique to this peer.
+                self._init_mixed_equal_tp_prep_handles(
+                    peer_info, dst_indices, dst_kv_item_lens
+                )
                 return
             # Build the shared src dlist on the first equal-TP/MLA peer; later
             # peers reuse it. Skipped entirely on heterogeneous-TP-only setups.
