@@ -4,7 +4,8 @@
 D1 of the snapshot-loading roadmap (#50943). An owner loads a model; a reader
 builds the same model on the meta device and installs the owner's snapshot
 instead of loading it. This module defines that snapshot (the ``load_diff``
-bytes of a SnapshotManifest) and checks it; load_diff.py makes and installs it.
+bytes of a SnapshotManifest) and checks it. The load_diff package exports and
+installs it.
 
 - Every tensor the model holds is a view of a storage: one allocation,
   numbered by first use, independent of how a transport moves it. Views keep

@@ -14,7 +14,7 @@ from torch import nn
 
 from sglang.srt.weight_cache import load_diff
 from sglang.srt.weight_cache.load_diff import _verify_install
-from sglang.srt.weight_cache.load_diff_format import (
+from sglang.srt.weight_cache.load_diff.format import (
     Manifest,
     SnapshotError,
     decode_manifest,
@@ -891,6 +891,23 @@ class TestReaderGuards(CustomTestCase):
                 spec=SPEC,
             )
 
+    def test_preflight_checks_references_nested_in_container_values(self):
+        _, out = export()
+        for target, reason in (
+            (["module", "missing"], "unknown module"),
+            (["ref", ["", [["a", "_forward_hooks"]]]], "forbidden reference source"),
+        ):
+            with self.subTest(target=target):
+                manifest = copy.deepcopy(out.manifest)
+                value = ["ddict", "list", [["nested", ["tuple", [target]]]]]
+                manifest.ops.append(["set", ["", [["a", "extra"]]], value])
+                with self.assertRaisesRegex(SnapshotError, reason):
+                    load_diff.check_install(
+                        skeleton=reader(),
+                        manifest=snapshot(out.storages, encode_manifest(manifest)),
+                        spec=SPEC,
+                    )
+
     def test_scratch_overlap_tuple_key_pointer_and_pointer_table_refused(self):
         class WithScratch(nn.Module):
             _process_local_fields = frozenset({"ws", "ws2"})
@@ -999,7 +1016,7 @@ class TestReaderGuards(CustomTestCase):
         self.assertEqual(skel.drop, "gone")
 
         # Forged reserved Registration name rejected by decode_manifest
-        from sglang.srt.weight_cache.load_diff_format import Registration
+        from sglang.srt.weight_cache.load_diff.format import Registration
 
         m_forged = decode_manifest(payload)
         m_forged.registered[0].entries.append(

@@ -4,9 +4,9 @@ This package provides SGLang's unified weight snapshot loading interface (`#5094
 
 A **snapshot** captures the already post-processed state of one rank after raw checkpoint loading and quantization `process_weights_after_loading()`. A snapshot reader constructs the model skeleton on `meta` (`_build_skeleton()`), attaches the owner's storages without re-running weight loading or post-processing, and verifies the result.
 
-## Core Load-Diff Pipeline (Part D1 — `load_diff.py` & `load_diff_format.py`)
+## Core Load-Diff Pipeline (Part D1)
 
-`load_diff` drives snapshot export on the owner and zero-post-processing installation on the reader using a single generic model walk (`load_diff_format.walk_model`) with no per-model code:
+`load_diff` drives snapshot export on the owner and zero-post-processing installation on the reader using a single generic model walk (`load_diff.format.walk_model`) with no per-model code:
 
 ```text
 Owner (raw load)                                  Reader (snapshot hit)
@@ -31,6 +31,23 @@ Owner (raw load)                                  Reader (snapshot hit)
                                                      - replay attribute ops (set / fill / del)
                                                      - _verify_install() self-check (views, ops, BLAKE3)
 ```
+
+### Where to read the code
+
+Start with the four entry points in [`load_diff/`](load_diff/__init__.py).
+The [model walk and manifest format](load_diff/format.py) are shared by the owner and reader.
+
+- **Owner.** [`construction.py`](load_diff/construction.py) records the baseline.
+  [`exporter.py`](load_diff/exporter.py) builds the storage and tensor tables and
+  calls [`diff.py`](load_diff/diff.py) to encode Python state changes.
+- **Reader.** [`installer.py`](load_diff/installer.py) runs the
+  [compatibility checks](load_diff/checks.py) before fetch, then rebuilds tensor
+  views and registries after fetch. [`replay.py`](load_diff/replay.py) binds the
+  remaining paths and applies the operations. [`verify.py`](load_diff/verify.py)
+  checks the installed model against the manifest.
+- **Shared rules.** [`memory.py`](load_diff/memory.py) handles scratch storage
+  and process-specific pointers. [`guards.py`](load_diff/guards.py) checks
+  references and writes during both preflight and replay.
 
 ### Key Design Invariants
 
