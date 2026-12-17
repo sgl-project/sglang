@@ -40,7 +40,9 @@ class TestLinearAttnStateDtypeAdmission(CustomTestCase):
         if checkpoint_dtype is not None:
             hf_config.mamba_ssm_dtype = checkpoint_dtype
         with ExitStack() as stack:
-            stack.enter_context(override_platform(is_cuda=True, is_sm100=True))
+            stack.enter_context(
+                override_platform(is_cuda=True, is_sm100=True, has_flashinfer=True)
+            )
             stack.enter_context(
                 patch.object(torch.cuda, "get_device_capability", return_value=(10, 0))
             )

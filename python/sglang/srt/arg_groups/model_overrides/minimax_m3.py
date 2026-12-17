@@ -5,6 +5,7 @@ from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    can_default_to_flashinfer_moe,
     is_attention_backend_not_set,
     resolving_view,
 )
@@ -187,6 +188,7 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
         if is_attention_backend_not_set(cfg):
             if (
                 cfg.kv_cache_dtype == "fp8_e4m3"
+                and get_platform().has_flashinfer
                 and not envs.SGLANG_DISABLE_M3_FP8_ATTN_GEMM.get()
             ):
                 # fp8 attention GEMMs activate whenever possible
@@ -207,7 +209,7 @@ def _minimax_m3_overrides(server_args: Any, hf_config: Any) -> dict:
             page_resolved = 128
         if cfg.moe_runner_backend == "auto" and quant_resolved == "mxfp8":
             overrides["moe_runner_backend"] = "deep_gemm"
-        elif cfg.moe_runner_backend == "auto" and quant_resolved == "modelopt_mixed":
+        elif can_default_to_flashinfer_moe(cfg) and quant_resolved == "modelopt_mixed":
             overrides["moe_runner_backend"] = "flashinfer_trtllm_routed"
         logger.info(
             "MiniMax-M3 on SM100: attention_backend="

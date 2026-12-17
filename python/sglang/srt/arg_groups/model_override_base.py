@@ -369,12 +369,21 @@ def fa4_sm100_serves_head_dims(model_config) -> bool:
     )
 
 
+def sm100_trtllm_mha_available() -> bool:
+    platform = get_platform()
+    return platform.is_sm100 and platform.has_flashinfer
+
+
+def can_default_to_flashinfer_moe(cfg: Any) -> bool:
+    return cfg.moe_runner_backend == "auto" and get_platform().has_flashinfer
+
+
 def _sm100_mha_backend(model_config) -> str:
     # trtllm_mha requires equal K/V row widths; fa4 carries v_head_dim through.
     if model_config.has_asymmetric_kv:
         return "fa4"
     if trtllm_gen_mha_serves_head_dims(model_config):
-        return "trtllm_mha"
+        return "trtllm_mha" if sm100_trtllm_mha_available() else "triton"
     backend = "fa4" if fa4_sm100_serves_head_dims(model_config) else "triton"
     missing = sorted(
         {
@@ -478,7 +487,7 @@ def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_conf
         # MLA architecture
         if get_platform().is_hopper_with_cuda_12_3:
             return "fa3"
-        elif get_platform().is_sm100:
+        elif get_platform().is_sm100 and get_platform().has_flashinfer:
             return "flashinfer"
         elif get_platform().is_hip:
             head_num = model_config.get_num_kv_heads(cfg.tp_size)

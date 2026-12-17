@@ -53,6 +53,7 @@ def cuda(capability):
     return LinearAttnPlatformFacts(
         is_cuda=True,
         is_npu=False,
+        has_flashinfer=True,
         device_capability=capability,
         cuda_version="13.0",
         # Keeps the FlashInfer prefill auto-default out of these cases.
@@ -64,6 +65,7 @@ def not_cuda(*, is_npu=False):
     return LinearAttnPlatformFacts(
         is_cuda=False,
         is_npu=is_npu,
+        has_flashinfer=False,
         device_capability=None,
         cuda_version=None,
         flashinfer_gdn_prefill_available=lambda: False,

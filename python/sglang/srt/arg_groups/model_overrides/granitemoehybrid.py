@@ -15,6 +15,11 @@ def _granite_moe_hybrid_overrides(server_args: Any, hf_config: Any) -> dict:
     has_mamba = any(
         layer_type == "mamba" for layer_type in getattr(hf_config, "layer_types", [])
     )
-    if has_mamba and get_platform().is_sm100 and cfg.attention_backend is None:
+    if (
+        has_mamba
+        and get_platform().is_sm100
+        and get_platform().has_flashinfer
+        and cfg.attention_backend is None
+    ):
         return {"attention_backend": "flashinfer"}
     return {}

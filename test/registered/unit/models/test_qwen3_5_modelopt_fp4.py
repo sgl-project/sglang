@@ -24,6 +24,7 @@ from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_5 import QWEN3_5_KV_SCALE_MAPPER
+from sglang.srt.runtime_context import override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -107,7 +108,11 @@ class TestSiluFp4QuantFusionGates(CustomTestCase):
 
     @staticmethod
     def _fusion_turns_on(
-        *, is_awq: bool, backend: Fp4GemmRunnerBackend, down_proj_k: int = 128
+        *,
+        is_awq: bool,
+        backend: Fp4GemmRunnerBackend,
+        down_proj_k: int = 128,
+        has_flashinfer: bool = True,
     ) -> bool:
         method = MagicMock(spec=ModelOptFp4LinearMethod, quant_mode="w4a4")
         method.quant_config = SimpleNamespace(is_awq=is_awq)
@@ -120,11 +125,24 @@ class TestSiluFp4QuantFusionGates(CustomTestCase):
         )
         flashinfer = SimpleNamespace(silu_and_mul_scaled_nvfp4_experts_quantize=None)
         with (
+            override_platform(has_flashinfer=has_flashinfer),
             patch.dict(sys.modules, {"flashinfer": flashinfer}),
             patch.object(fp4_utils, "FP4_GEMM_RUNNER_BACKEND", backend),
         ):
             maybe_enable_silu_fp4_quant_fusion(mlp)
         return mlp._enable_silu_fp4_quant_fusion
+
+    def test_respects_platform_flashinfer_availability(self):
+        for has_flashinfer in (False, True):
+            with self.subTest(has_flashinfer=has_flashinfer):
+                self.assertEqual(
+                    self._fusion_turns_on(
+                        is_awq=False,
+                        backend=Fp4GemmRunnerBackend.FLASHINFER_CUTLASS,
+                        has_flashinfer=has_flashinfer,
+                    ),
+                    has_flashinfer,
+                )
 
     def test_stays_off_for_nvfp4_awq(self):
         self.assertFalse(

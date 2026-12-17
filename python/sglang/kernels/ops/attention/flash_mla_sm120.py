@@ -23,6 +23,7 @@ import triton
 import triton.language as tl
 
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_hip
 
 logger = logging.getLogger(__name__)
@@ -293,6 +294,8 @@ def flashinfer_dsv4_decode_supports_num_heads(num_heads: int, num_tokens: int) -
     The padded 64-head decode path remains the safe fallback for older builds.
     Prefill head selection is handled separately by the caller.
     """
+    if not get_platform().has_flashinfer:
+        return False
     decode_max_tokens, supported_heads = _flashinfer_dsv4_decode_capabilities()
     return num_tokens <= decode_max_tokens and num_heads in supported_heads
 
@@ -315,7 +318,11 @@ def flash_mla_with_kvcache_sm120(**kwargs):
     extra_indices = kwargs.get("extra_indices_in_kvcache")
     extra_topk_length = kwargs.get("extra_topk_length")
 
-    if _sm120_default_backend == "flashinfer":
+    backend = _sm120_default_backend
+    if backend == "flashinfer" and not get_platform().has_flashinfer:
+        backend = "triton"
+
+    if backend == "flashinfer":
         if q.shape[0] > SM120_DECODE_MAX_TOKENS:
             return _flash_mla_sm120_prefill(
                 q,
@@ -342,7 +349,7 @@ def flash_mla_with_kvcache_sm120(**kwargs):
             extra_topk_length,
         )
 
-    if _sm120_default_backend == "triton":
+    if backend == "triton":
         from sglang.kernels.ops.attention.flash_mla_sm120_triton import (
             flash_mla_sparse_decode_triton,
         )

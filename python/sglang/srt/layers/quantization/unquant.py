@@ -517,6 +517,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         backend_str = (
             "torch"
             if get_exec().deterministic.enable_deterministic_inference
+            or not get_platform().has_flashinfer
             else "cutedsl"
         )
 
@@ -545,6 +546,10 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
             _hopper_bf16_tiny_gemv = hopper_bf16_tiny_gemv
             _use_hopper_bf16_tiny_gemv = use_hopper_bf16_tiny_gemv
     elif backend.is_cutedsl():
+        if not get_platform().has_flashinfer:
+            raise ValueError(
+                "--bf16-gemm-backend cutedsl requires enabled FlashInfer support"
+            )
         if get_exec().deterministic.enable_deterministic_inference:
             raise ValueError(
                 "--bf16-gemm-backend cutedsl is batch-size dependent and cannot "
