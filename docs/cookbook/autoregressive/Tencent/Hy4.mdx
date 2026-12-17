@@ -47,7 +47,7 @@ import { benchmarks } from "/src/snippets/configs/tencent/hy4-benchmarks.jsx";
 
 <table style={{width: "100%", borderCollapse: "collapse"}}>
   <thead>
-    <tr style={{borderBottom: "2px solid #0052d9"}}>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Checkpoint</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Weights</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Recipes on this page</th>
