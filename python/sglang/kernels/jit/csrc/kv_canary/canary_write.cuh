@@ -17,8 +17,7 @@ namespace sglang {
 namespace canary {
 
 // One block per request. The chain advances serially, so the block walks the request's rows a tile at a
-// time: every thread loads a tile row, thread 0 chains the tile from shared memory, and every thread
-// then folds and stores its row's fingerprint.
+// time. After the parallel load, thread 0 walks the chain while the block folds any KV fingerprints.
 constexpr uint32_t kWriteBlockSize = 128;
 
 struct WriteKernelParams {
@@ -284,6 +283,9 @@ __global__ void canary_write_kernel(const WriteKernelParams __grid_constant__ p)
       }
     }
 
+    // No barrier is needed here. The walk uses only the identity fields while the fold writes
+    // a separate 64-bit fingerprint. When the walk clears that field itself (including repeated
+    // scratch slots in a fake PD prefix), the fold is disabled.
     if ((SEAL || p.num_sources > 0) && t < tile_len && tile.slot[t] >= 0) {
       const int64_t slot = tile.slot[t];
       const uint64_t real_kv_hash = real_kv_fold_sources(p.sources, p.num_sources, slot, p.real_kv_hash_mode);
