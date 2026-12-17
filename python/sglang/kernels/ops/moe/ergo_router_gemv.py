@@ -60,56 +60,25 @@ def router_gemv(
             (x.shape[0], w.shape[0]), dtype=torch.float32, device=x.device
         )
     cap = MAX_TOKENS if max_tokens is None else max_tokens
-    slices_per_cta = _fit_slices_per_cta(x.shape[1], slices_per_cta, cap, stage_weights)
+    if slices_per_cta < 1 or _SLICES % slices_per_cta:
+        raise ValueError(f"slices_per_cta {slices_per_cta} must divide {_SLICES}")
+    # The CTA stages its rows' x (and its weight slab) over all of its slices: keep that within shared memory.
+    requested = slices_per_cta
+    while (
+        slices_per_cta > 1
+        and _flat_smem_bytes(x.shape[1], _SLICES, slices_per_cta, cap, stage_weights)
+        > _FLAT_SMEM_BYTES
+    ):
+        slices_per_cta //= 2
+    if slices_per_cta != requested:
+        _log_slices_clamp(
+            requested, slices_per_cta, x.shape[1], _SLICES, cap, stage_weights
+        )
     partials, arrivals = _flat_workspace(x.device, w.shape[0], _SLICES, cap)
     _jit_router_gemv_flat_module(
         x.shape[1], _SLICES, slices_per_cta, cap, stage_weights
     ).run(x, w, out, partials, arrivals)
     return out
-
-
-def _fit_slices_per_cta(k: int, slices_per_cta: int, cap: int, stage_weights: bool) -> int:
-    """``slices_per_cta``, halved until the CTA's staging (its rows' x and weight slab over all of its slices) fits
-    in shared memory; logged once per build when clamped."""
-    if slices_per_cta < 1 or _SLICES % slices_per_cta:
-        raise ValueError(f"slices_per_cta {slices_per_cta} must divide {_SLICES}")
-    requested = slices_per_cta
-    while (
-        slices_per_cta > 1
-        and _flat_smem_bytes(k, _SLICES, slices_per_cta, cap, stage_weights)
-        > _FLAT_SMEM_BYTES
-    ):
-        slices_per_cta //= 2
-    if slices_per_cta != requested:
-        _log_slices_clamp(requested, slices_per_cta, k, _SLICES, cap, stage_weights)
-    return slices_per_cta
-
-
-def router_gemv_route(
-    x: torch.Tensor,
-    w: torch.Tensor,
-    logits: torch.Tensor,
-    *,
-    max_tokens: int,
-    slices_per_cta: int,
-    stage_weights: bool,
-    route_build: tuple,
-    route_args: tuple,
-) -> None:
-    """``router_gemv(x, w, out=logits, ...)`` and the route_warp launch that reads ``logits`` as one launch
-    (SGLANG_OPT_ERGO_ROUTER_ROUTE_FUSED): the same logits and routes, bit for bit.
-
-    ``route_build``: (num_experts, routed topk, groups, topk groups, scoring func, bias dtype, has bias, token bias,
-    trigger after wait) of the route_warp build; ``route_args``: its launch arguments after the logits (bias, out_w,
-    out_i, out_packed, num_non_padded, num_shared, scale, renorm_eps, renormalize, apply_scale, input_ids, bias_alt,
-    bias_alt_token_id, dp_real_rows). Only fp32 logits and non-MuseSpark routing (``moe_route_warp``'s callers)."""
-    slices_per_cta = _fit_slices_per_cta(
-        x.shape[1], slices_per_cta, max_tokens, stage_weights
-    )
-    partials, arrivals = _flat_workspace(x.device, w.shape[0], _SLICES, max_tokens)
-    _jit_router_route_module(
-        x.shape[1], slices_per_cta, max_tokens, stage_weights, *route_build
-    ).run(x, w, logits, partials, arrivals, _route_arrivals(x.device), *route_args)
 
 
 def router_gemv_token_bucket(num_tokens: int) -> int:
@@ -133,61 +102,6 @@ def _jit_router_gemv_flat_module(
         cuda_files=["moe/ergo_router_gemv.cuh"],
         cuda_wrappers=[("run", f"ErgoRouterGemvFlatKernel<{args}>::run")],
     )
-
-
-@cache_once
-def _jit_router_route_module(
-    k: int,
-    slices_per_cta: int,
-    max_tokens: int,
-    stage_weights: bool,
-    num_experts: int,
-    topk: int,
-    num_groups: int,
-    topk_groups: int,
-    scoring_func: str,
-    bias_dtype: torch.dtype,
-    has_bias: bool,
-    token_bias: bool,
-    trigger_after_wait: bool,
-) -> Module:
-    from sglang.kernels.ops.moe.moe_route_warp import Scoring
-
-    args = make_cpp_args(
-        k,
-        _SLICES,
-        slices_per_cta,
-        max_tokens,
-        stage_weights,
-        num_experts,
-        topk,
-        num_groups,
-        topk_groups,
-        Scoring(scoring_func).cpp_name,
-        bias_dtype,
-        has_bias,
-        is_arch_support_pdl(),
-        token_bias,
-        trigger_after_wait,
-    )
-    return load_jit(
-        "ergo_router_route",
-        *args,
-        cuda_files=["moe/ergo_router_route.cuh"],
-        cuda_wrappers=[("run", f"ErgoRouterRouteKernel<{args}>::run")],
-    )
-
-
-_ROUTE_ARRIVALS: dict = {}
-
-
-def _route_arrivals(device: torch.device) -> torch.Tensor:
-    """The fused router's per-device routing arrival counter, [1] int32, zero between launches."""
-    counter = _ROUTE_ARRIVALS.get(device)
-    if counter is None:
-        counter = torch.zeros((1,), dtype=torch.int32, device=device)
-        _ROUTE_ARRIVALS[device] = counter
-    return counter
 
 
 _FLAT_WORKSPACES: dict = {}

@@ -72,18 +72,9 @@ inline constexpr uint32_t kRouterFlatDynSmem =
 // kStageW: the CTA's 32 x (kSlicesPerCta * K / kSlices) weight slab is copied to shared memory with 16-byte cp.async
 // before the PDL wait (a few wide requests instead of the fragments' 4-byte loads), and the fragments are loaded
 // from there: the same fragments, so the same logits.
-// The kernel's work: true in the last CTA of an expert tile (after it wrote the tile's logits and reset its arrival
-// counter), false in the others. kTriggerAfterWait: fire launch_dependents right after the PDL wait (the caller
-// fires it otherwise).
-template <
-    uint32_t kK,
-    uint32_t kSlices,
-    uint32_t kSlicesPerCta,
-    uint32_t kMaxTokens,
-    bool kStageW,
-    bool kUsePDL,
-    bool kTriggerAfterWait = false>
-SGL_DEVICE bool ergo_router_gemv_flat_body(const ErgoRouterGemvFlatParams& p) {
+template <uint32_t kK, uint32_t kSlices, uint32_t kSlicesPerCta, uint32_t kMaxTokens, bool kStageW, bool kUsePDL>
+__global__ __launch_bounds__(kRouterWarps * 32, 1) void ergo_router_gemv_flat_kernel(
+    const ErgoRouterGemvFlatParams __grid_constant__ p) {
   using namespace device;
   namespace wmma = nvcuda::wmma;
 
@@ -137,7 +128,6 @@ SGL_DEVICE bool ergo_router_gemv_flat_body(const ErgoRouterGemvFlatParams& p) {
   }
 
   PDLWaitPrimary<kUsePDL>();
-  if constexpr (kTriggerAfterWait) PDLTriggerSecondary<kUsePDL>();
 
   const uint32_t num_tokens = p.num_tokens;
   const uint32_t num_tiles = (num_tokens + kRouterTileT - 1) / kRouterTileT;
@@ -203,7 +193,10 @@ SGL_DEVICE bool ergo_router_gemv_flat_body(const ErgoRouterGemvFlatParams& p) {
     is_last = atomicAdd(p.arrivals + expert_tile, 1u) == kCtasPerTile - 1;
   }
   __syncthreads();
-  if (!is_last) return false;
+  if (!is_last) {
+    PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
   __threadfence();
   for (uint32_t i = threadIdx.x; i < outputs; i += kThreads) {
     const uint32_t e = i / num_tokens;
@@ -216,13 +209,6 @@ SGL_DEVICE bool ergo_router_gemv_flat_body(const ErgoRouterGemvFlatParams& p) {
     p.logits[static_cast<uint64_t>(m) * p.num_experts + expert_tile * kRouterTileE + e] = s;
   }
   if (threadIdx.x == 0) p.arrivals[expert_tile] = 0;
-  return true;
-}
-
-template <uint32_t kK, uint32_t kSlices, uint32_t kSlicesPerCta, uint32_t kMaxTokens, bool kStageW, bool kUsePDL>
-__global__ __launch_bounds__(kRouterWarps * 32, 1) void ergo_router_gemv_flat_kernel(
-    const ErgoRouterGemvFlatParams __grid_constant__ p) {
-  ergo_router_gemv_flat_body<kK, kSlices, kSlicesPerCta, kMaxTokens, kStageW, kUsePDL>(p);
   PDLTriggerSecondary<kUsePDL>();
 }
 
@@ -242,14 +228,12 @@ struct ErgoRouterGemvFlatKernel {
       static_cast<uint32_t>(kMaxTokens),
       kStageW>;
 
-  // The kernel parameters of `run`'s arguments, after its checks; `device_out` gets the device.
-  static ErgoRouterGemvFlatParams make_params(
-      const tvm::ffi::TensorView x,
+  static void
+  run(const tvm::ffi::TensorView x,
       const tvm::ffi::TensorView w,
       const tvm::ffi::TensorView logits,
       const tvm::ffi::TensorView partials,
-      const tvm::ffi::TensorView arrivals,
-      DLDevice& device_out) {
+      const tvm::ffi::TensorView arrivals) {
     using namespace host;
 
     auto M = SymbolicSize{"num_tokens"};
@@ -284,8 +268,15 @@ struct ErgoRouterGemvFlatKernel {
     CHECK_HOST(num_tokens <= kMaxTokens) << "router GEMV takes at most " << kMaxTokens << " tokens, got " << num_tokens;
     CHECK_HOST(num_experts % kRouterTileE == 0) << "num_experts " << num_experts << " % " << kRouterTileE;
     CHECK_HOST(T.unwrap() >= num_experts / kRouterTileE) << "router GEMV workspace too small";
-    device_out = device.unwrap();
-    return ErgoRouterGemvFlatParams{
+    if (num_tokens == 0) return;
+
+    const DLDevice dev = device.unwrap();
+    init_once(dev.device_id, [] {
+      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem))
+          << "router GEMV shared memory";
+      return true;
+    });
+    const auto params = ErgoRouterGemvFlatParams{
         .x = static_cast<const bf16_t*>(x.data_ptr()),
         .w = static_cast<const bf16_t*>(w.data_ptr()),
         .logits = static_cast<float*>(logits.data_ptr()),
@@ -294,29 +285,8 @@ struct ErgoRouterGemvFlatKernel {
         .num_tokens = static_cast<uint32_t>(num_tokens),
         .num_experts = static_cast<uint32_t>(num_experts),
     };
-  }
-
-  // CTAs of a launch: (E / 32) expert tiles x (kSlices / kSlicesPerCta).
-  static uint32_t grid_size(const ErgoRouterGemvFlatParams& params) {
-    return params.num_experts / kRouterTileE * static_cast<uint32_t>(kSlices / kSlicesPerCta);
-  }
-
-  static void
-  run(const tvm::ffi::TensorView x,
-      const tvm::ffi::TensorView w,
-      const tvm::ffi::TensorView logits,
-      const tvm::ffi::TensorView partials,
-      const tvm::ffi::TensorView arrivals) {
-    using namespace host;
-    DLDevice dev;
-    const auto params = make_params(x, w, logits, partials, arrivals, dev);
-    if (params.num_tokens == 0) return;
-    init_once(dev.device_id, [] {
-      CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem))
-          << "router GEMV shared memory";
-      return true;
-    });
-    LaunchKernel(grid_size(params), kRouterWarps * 32, dev, kSmem).config({.use_pdl = kUsePDL})(kernel, params);
+    const dim3 grid(static_cast<uint32_t>(num_experts / kRouterTileE * (kSlices / kSlicesPerCta)));
+    LaunchKernel(grid, kRouterWarps * 32, dev, kSmem).config({.use_pdl = kUsePDL})(kernel, params);
   }
 };
 

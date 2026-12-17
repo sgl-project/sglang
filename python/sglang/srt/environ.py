@@ -3238,12 +3238,6 @@ class Envs:
     # before the PDL wait instead of loading the WMMA fragments from global memory
     # (same fragments, same logits).
     SGLANG_OPT_ERGO_ROUTER_GEMV_FLAT_STAGE_W = EnvBool(False)
-    # With the flat router GEMV on the persistent experts (MegaMoE) path: the GEMV and
-    # the route_warp top-k that reads its logits in one launch. The last CTA to finish
-    # an expert tile's logits routes every token (one warp a token) once all tiles are
-    # in. Same logits, same routes (bit for bit); saves the route kernel's launch, its
-    # wait for the GEMV grid and its reload of the logits.
-    SGLANG_OPT_ERGO_ROUTER_ROUTE_FUSED = EnvBool(False)
     # Ergo MoE layers on the persistent experts kernel (decode / target verify, <= 8
     # rows): the router logits on a side stream forked at the MoE input, concurrent with
     # the shared expert's up / relu2 / down, joined before the experts kernel. Same

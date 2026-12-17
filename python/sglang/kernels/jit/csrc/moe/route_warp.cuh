@@ -114,24 +114,6 @@ inline constexpr uint32_t kVecSize = [] {
   return v;
 }();
 
-// Shared memory words of one warp's lane rows (s_val and s_key each).
-template <uint32_t E>
-inline constexpr uint32_t kWarpRowWords = 32 * smem_pitch(E / 32);
-
-// The bias a token ranks with: `bias_alt` for rows whose input id is `bias_alt_token_id` (kTokenBias).
-template <typename TB, bool kTokenBias>
-SGL_DEVICE const TB* token_bias(const Params& p, uint32_t token) {
-  auto bias = static_cast<const TB*>(p.bias);
-  if constexpr (kTokenBias) {
-    if (p.input_ids[token * p.input_ids_stride] == p.bias_alt_token_id) {
-      bias = static_cast<const TB*>(p.bias_alt);
-    }
-  }
-  return bias;
-}
-
-// One token's routes, computed by one warp (after the caller's PDL wait): scoring, group selection, top-K, weights,
-// outputs. `s_val` / `s_key`: this warp's kWarpRowWords<E> words each of shared memory.
 template <
     uint32_t E,
     uint32_t K,
@@ -141,18 +123,50 @@ template <
     typename T,
     typename TB,
     bool kBias,
-    bool kMuseSpark>
-SGL_DEVICE void route_token(
-    const Params& p, const uint32_t token, const uint32_t lane_id, const TB* bias, float* s_val, uint32_t* s_key) {
+    bool kUsePDL,
+    bool kMuseSpark,
+    bool kTokenBias,
+    uint32_t kNumWarps,
+    bool kTriggerAfterWait = false>
+__global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid_constant__ Params p) {
   using namespace device;
   constexpr bool kSoftmax = kScoring == Scoring::SOFTMAX;
   constexpr uint32_t L = E / 32;          // experts per lane
   constexpr uint32_t M = std::min(L, K);  // pops one lane can take
   constexpr uint32_t V = kVecSize<T, L>;
   constexpr uint32_t VB = kVecSize<TB, L>;
+  static_assert(E % 32 == 0 && L <= 16 && K >= 1 && K <= 32);
+  static_assert(!kMuseSpark || kScoring == Scoring::SIGMOID);
+  static_assert(kBias || kSoftmax);
+  static_assert(!kTokenBias || (kBias && !kMuseSpark));
+
+  // Lane rows padded so 128-bit accesses stay conflict-free.
   constexpr uint32_t kPitch = smem_pitch(L);
+  __shared__ float s_val[kNumWarps][32 * kPitch];     // weights (sigmoid) or logits (softmax)
+  __shared__ uint32_t s_key[kNumWarps][32 * kPitch];  // unsorted keys, for the id lookup
+
+  const uint32_t lane_id = threadIdx.x % 32;
+  const uint32_t warp_id = threadIdx.x / 32;
+  const uint32_t token = blockIdx.x * kNumWarps + warp_id;
   const uint32_t base = lane_id * L;
   const uint32_t k_total = K + p.num_shared;
+
+  if (token >= p.num_tokens) return;
+  auto bias = static_cast<const TB*>(p.bias);
+  if constexpr (kTokenBias) {
+    // Before the wait: input ids are written before the layer stack, never by a PDL predecessor.
+    if (p.input_ids[token * p.input_ids_stride] == p.bias_alt_token_id) {
+      bias = static_cast<const TB*>(p.bias_alt);
+    }
+  }
+  PDLWaitPrimary<kUsePDL>();
+  if constexpr (kTriggerAfterWait) {
+    // Opt-in (SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP): the dependent launches now and does its work that
+    // does not read the routes (the pre-dispatch quantization of x) beside this kernel; its griddepcontrol.wait
+    // still waits for this grid's completion before it reads the routes. Triggering after this kernel's own wait
+    // keeps the dependent behind everything this kernel's predecessor waited for.
+    PDLTriggerSecondary<kUsePDL>();
+  }
 
   const auto out_w = p.out_w + static_cast<int64_t>(token) * k_total;
   const auto out_i = p.out_i + static_cast<int64_t>(token) * k_total;
@@ -208,7 +222,7 @@ SGL_DEVICE void route_token(
     // NaN ranks last (as DeepGEMM's mega-gate); + 0 turns -0 into +0.
     biased[j] = (biased[j] == biased[j]) ? biased[j] + 0.0f : -1e30f;
     key[j] = order_key(biased[j]);
-    s_val[lane_id * kPitch + j] = val[j];
+    s_val[warp_id][lane_id * kPitch + j] = val[j];
   }
 
   // ---- group selection (noaux_tc): keep TG groups by the sum of their top two ----
@@ -249,7 +263,7 @@ SGL_DEVICE void route_token(
   // lane) and looks the expert id up after the loop.
 #pragma unroll
   for (uint32_t j = 0; j < L; ++j) {
-    s_key[lane_id * kPitch + j] = key[j];
+    s_key[warp_id][lane_id * kPitch + j] = key[j];
   }
   merge_sort(key);
   uint32_t my_key = 0, my_lane = 0, my_run = 0;
@@ -280,7 +294,7 @@ SGL_DEVICE void route_token(
     uint32_t hits = 0;
 #pragma unroll
     for (uint32_t j = 0; j < L; ++j) {
-      hits |= (s_key[my_lane * kPitch + j] == my_key ? 1u : 0u) << j;
+      hits |= (s_key[warp_id][my_lane * kPitch + j] == my_key ? 1u : 0u) << j;
     }
     // Equal keys of one lane pop in id order.
     for (uint32_t r = 0; r < my_run; ++r) {
@@ -288,7 +302,7 @@ SGL_DEVICE void route_token(
     }
     const uint32_t j = __ffs(hits) - 1;
     expert = my_lane * L + j;
-    w = s_val[my_lane * kPitch + j];
+    w = s_val[warp_id][my_lane * kPitch + j];
   }
 
   // ---- weights ----
@@ -331,49 +345,6 @@ SGL_DEVICE void route_token(
       p.out_packed[static_cast<int64_t>(token) * k_total + lane_id] = static_cast<int32_t>((expert << 16) | w_bits);
     }
   }
-}
-
-template <
-    uint32_t E,
-    uint32_t K,
-    uint32_t G,
-    uint32_t TG,
-    Scoring kScoring,
-    typename T,
-    typename TB,
-    bool kBias,
-    bool kUsePDL,
-    bool kMuseSpark,
-    bool kTokenBias,
-    uint32_t kNumWarps,
-    bool kTriggerAfterWait = false>
-__global__ __launch_bounds__(kNumWarps * 32) void route_warp_kernel(const __grid_constant__ Params p) {
-  constexpr uint32_t L = E / 32;
-  static_assert(E % 32 == 0 && L <= 16 && K >= 1 && K <= 32);
-  static_assert(!kMuseSpark || kScoring == Scoring::SIGMOID);
-  static_assert(kBias || kScoring == Scoring::SOFTMAX);
-  static_assert(!kTokenBias || (kBias && !kMuseSpark));
-
-  // Lane rows padded so 128-bit accesses stay conflict-free.
-  __shared__ float s_val[kNumWarps][kWarpRowWords<E>];     // weights (sigmoid) or logits (softmax)
-  __shared__ uint32_t s_key[kNumWarps][kWarpRowWords<E>];  // unsorted keys, for the id lookup
-
-  const uint32_t lane_id = threadIdx.x % 32;
-  const uint32_t warp_id = threadIdx.x / 32;
-  const uint32_t token = blockIdx.x * kNumWarps + warp_id;
-
-  if (token >= p.num_tokens) return;
-  // Before the wait: input ids are written before the layer stack, never by a PDL predecessor.
-  const TB* bias = token_bias<TB, kTokenBias>(p, token);
-  PDLWaitPrimary<kUsePDL>();
-  if constexpr (kTriggerAfterWait) {
-    // Opt-in (SGLANG_OPT_ERGO_MEGA_MOE_PRE_DISPATCH_OVERLAP): the dependent launches now and does its work that
-    // does not read the routes (the pre-dispatch quantization of x) beside this kernel; its griddepcontrol.wait
-    // still waits for this grid's completion before it reads the routes. Triggering after this kernel's own wait
-    // keeps the dependent behind everything this kernel's predecessor waited for.
-    PDLTriggerSecondary<kUsePDL>();
-  }
-  route_token<E, K, G, TG, kScoring, T, TB, kBias, kMuseSpark>(p, token, lane_id, bias, s_val[warp_id], s_key[warp_id]);
   // No launch_dependents by default: an explicit trigger let the expert GEMMs overlap the
   // shared-expert stream and run slower (Moonlight bs1 decode on H200).
 }
@@ -392,8 +363,8 @@ template <
     bool kTokenBias,
     bool kTriggerAfterWait = false>
 struct RouteWarpKernel {
-  // The kernel parameters of `run`'s arguments, after its shape / dtype checks; `device_out` gets the device.
-  static Params make_params(const tvm::ffi::TensorView logits,
+  static void
+  run(const tvm::ffi::TensorView logits,
       const tvm::ffi::Optional<tvm::ffi::TensorView> bias,
       const tvm::ffi::TensorView out_w,
       const tvm::ffi::TensorView out_i,
@@ -409,8 +380,7 @@ struct RouteWarpKernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> input_ids,
       const tvm::ffi::Optional<tvm::ffi::TensorView> bias_alt,
       const int32_t bias_alt_token_id,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> dp_real_rows,
-      DLDevice& device_out) {
+      const tvm::ffi::Optional<tvm::ffi::TensorView> dp_real_rows) {
     using namespace host;
     constexpr uint32_t L = E / 32;
     const auto k_total = static_cast<int64_t>(K) + num_shared;
@@ -516,34 +486,8 @@ struct RouteWarpKernel {
     } else {
       CHECK_HOST(!input_ids.has_value()) << "route_warp: input_ids need the token-bias instantiation";
     }
-    device_out = device_sym.unwrap();
-    return p;
-  }
-
-  static void
-  run(const tvm::ffi::TensorView logits,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> bias,
-      const tvm::ffi::TensorView out_w,
-      const tvm::ffi::TensorView out_i,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> out_packed,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> num_non_padded,
-      const int32_t num_shared,
-      const float scale,
-      const float renorm_eps,
-      const bool renormalize,
-      const bool apply_scale,
-      const float logit_scale,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> expert_map,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> input_ids,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> bias_alt,
-      const int32_t bias_alt_token_id,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> dp_real_rows) {
-    using namespace host;
-    DLDevice device;
-    const auto p = make_params(
-        logits, bias, out_w, out_i, out_packed, num_non_padded, num_shared, scale, renorm_eps, renormalize, apply_scale, logit_scale, expert_map, input_ids, bias_alt, bias_alt_token_id, dp_real_rows,
-        device);
     if (p.num_tokens == 0) return;
+    const auto device = device_sym.unwrap();
     const auto kernel_1 =
         route_warp_kernel<E, K, G, TG, kScoring, T, TB, kBias, kUsePDL, kMuseSpark, kTokenBias, 1, kTriggerAfterWait>;
     const auto kernel_4 =

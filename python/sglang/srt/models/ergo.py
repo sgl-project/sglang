@@ -1521,11 +1521,6 @@ class ErgoMoEFeedForward(nn.Module):
     def compute_router_logits(self, x: torch.Tensor) -> torch.Tensor:
         return _router_logits(x, self.gate_kernel)
 
-    def router_gemv_plan(self, x: torch.Tensor) -> tuple[int, int, bool] | None:
-        """compute_router_logits' JIT GEMV build for ``x`` (max_tokens,
-        slices_per_cta, stage_weights), or None when it takes the GEMM."""
-        return _router_gemv_plan(x, self.gate_kernel)
-
     def mega_moe_buffer(self):
         """The MegaMoE symmetric buffer; `allocate_mega_moe_buffers` creates it
         before the KV cache is sized."""
@@ -1792,39 +1787,23 @@ class _SideRouterLogits:
         return self.get(), self._topk_output
 
 
-def _router_gemv_plan(
-    x: torch.Tensor, gate_kernel: torch.Tensor
-) -> tuple[int, int, bool] | None:
-    """(max_tokens, slices_per_cta, stage_weights) of the JIT router GEMV when
-    _router_logits takes it for ``x``, else None."""
+def _router_logits(x: torch.Tensor, gate_kernel: torch.Tensor) -> torch.Tensor:
+    # fp32 logits of the bf16 rows and the bf16 gate: bf16 x bf16 products are exact
+    # in fp32, so both paths match the trainer's fp32 routing (and an fp32 GEMM) up to
+    # the order of the fp32 sums. Decode-size batches take the JIT GEMV
+    # (SGLANG_OPT_ERGO_ROUTER_GEMV), the rest a bf16 GEMM with fp32 output.
     if (
         _ROUTER_GEMV
         and x.is_cuda
         and x.dtype == gate_kernel.dtype == torch.bfloat16
         and router_gemv_covered(*x.shape, gate_kernel.shape[0])
     ):
-        return (
-            router_gemv_token_bucket(x.shape[0]),
-            _ROUTER_GEMV_SLICES_PER_CTA,
-            _ROUTER_GEMV_STAGE_W,
-        )
-    return None
-
-
-def _router_logits(x: torch.Tensor, gate_kernel: torch.Tensor) -> torch.Tensor:
-    # fp32 logits of the bf16 rows and the bf16 gate: bf16 x bf16 products are exact
-    # in fp32, so both paths match the trainer's fp32 routing (and an fp32 GEMM) up to
-    # the order of the fp32 sums. Decode-size batches take the JIT GEMV
-    # (SGLANG_OPT_ERGO_ROUTER_GEMV), the rest a bf16 GEMM with fp32 output.
-    plan = _router_gemv_plan(x, gate_kernel)
-    if plan is not None:
-        max_tokens, slices_per_cta, stage_weights = plan
         return router_gemv(
             x.contiguous(),
             gate_kernel,
-            max_tokens=max_tokens,
-            slices_per_cta=slices_per_cta,
-            stage_weights=stage_weights,
+            max_tokens=router_gemv_token_bucket(x.shape[0]),
+            slices_per_cta=_ROUTER_GEMV_SLICES_PER_CTA,
+            stage_weights=_ROUTER_GEMV_STAGE_W,
         )
     return linear_bf16_fp32(x, gate_kernel)
 
