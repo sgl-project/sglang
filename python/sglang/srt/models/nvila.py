@@ -28,6 +28,42 @@ from sglang.srt.multimodal.modality import Modality
 MM_HIDDEN_SIZE = 3456
 
 
+def _init_nvila_config(
+    config, text_config, vision_config, image_token_id, video_token_id
+) -> None:
+    config.text_config = (
+        Qwen2Config(**text_config) if text_config is not None else Qwen2Config()
+    )
+    config.vision_config = (
+        SiglipVisionConfig(**vision_config)
+        if vision_config is not None
+        else SiglipVisionConfig()
+    )
+
+    config.image_token_id = image_token_id if image_token_id is not None else -1
+    config.video_token_id = video_token_id if video_token_id is not None else -1
+
+
+def _load_nvila_weights(
+    model: nn.Module, weights: Iterable[tuple[str, Tensor]]
+) -> None:
+    params_dict = dict(model.named_parameters())
+
+    for name, loaded_weight in weights:
+        if name.startswith("llm."):
+            model.llm.load_weights([(name[len("llm.") :], loaded_weight)])
+        else:
+            if name not in params_dict and name.startswith(
+                "vision_tower.vision_model."
+            ):
+                name = "vision_tower." + name[len("vision_tower.vision_model.") :]
+            param = params_dict[name]
+            weight_loader = getattr(
+                param, "weight_loader", weight_utils.default_weight_loader
+            )
+            weight_loader(param, loaded_weight)
+
+
 class NVILAConfig(PretrainedConfig):
     model_type = "nvila"
     sub_configs = {
@@ -45,17 +81,9 @@ class NVILAConfig(PretrainedConfig):
         video_token_id: int | None = None,
         **kwargs,
     ):
-        self.text_config = (
-            Qwen2Config(**text_config) if text_config is not None else Qwen2Config()
+        _init_nvila_config(
+            self, text_config, vision_config, image_token_id, video_token_id
         )
-        self.vision_config = (
-            SiglipVisionConfig(**vision_config)
-            if vision_config is not None
-            else SiglipVisionConfig()
-        )
-
-        self.image_token_id = image_token_id if image_token_id is not None else -1
-        self.video_token_id = video_token_id if video_token_id is not None else -1
 
         super().__init__(**kwargs)
 
@@ -200,21 +228,7 @@ class NVILAForConditionalGeneration(nn.Module):
         return vision_features
 
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> None:
-        params_dict = dict(self.named_parameters())
-
-        for name, loaded_weight in weights:
-            if name.startswith("llm."):
-                self.llm.load_weights([(name[len("llm.") :], loaded_weight)])
-            else:
-                if name not in params_dict and name.startswith(
-                    "vision_tower.vision_model."
-                ):
-                    name = "vision_tower." + name[len("vision_tower.vision_model.") :]
-                param = params_dict[name]
-                weight_loader = getattr(
-                    param, "weight_loader", weight_utils.default_weight_loader
-                )
-                weight_loader(param, loaded_weight)
+        _load_nvila_weights(self, weights)
 
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
