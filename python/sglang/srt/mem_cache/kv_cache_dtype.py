@@ -236,30 +236,44 @@ def draft_reads_packed_dsa_kv(
 def resolve_indexer_quant_mode(
     indexer_kv_cache_dtype: Optional[str],
     main_kv_cache_dtype: torch.dtype,
+    *,
+    kpool_compressed: bool = False,
 ) -> Optional[int]:
     """Map --indexer-kv-cache-dtype to a quantized-indexer recipe for the
     NPU DSA indexer cache.
 
     None inherits the configuration's behavior: an FP8 main KV cache keeps
-    the default block-32 MXFP8 indexer (quant_mode 3); an INT8 main KV cache
-    resolves to the INT8 indexer (quant_mode 0) in the pool itself; any
-    other main dtype leaves the quantized indexer disabled (the DSA indexer
-    then runs the legacy bf16 lightning-indexer path).
+    the default block-32 MXFP8 indexer (quant_mode 3) -- or the token-wise
+    FP8 indexer (quant_mode 1) when kpool_compressed, because the
+    kpool-compressed DSA indexer (pool_key_indexer) supports only the
+    token-wise recipes; an INT8 main KV cache resolves to the INT8 indexer
+    (quant_mode 0) in the pool itself; any other main dtype leaves the
+    quantized indexer disabled (the DSA indexer then runs the legacy bf16
+    lightning-indexer path).
 
     Explicit recipes: "int8" requires a non-FP8 main KV cache (the FP8 main
     cache already stores the indexer quantized). "fp8_e4m3" / "mxfp8" /
     "fp4_e2m1" (quant_lightning_indexer v2) pair with the FP8 main KV cache
     and may also be requested over a BF16 main cache, where only the indexer
     cache is quantized (arch35 only; checked at argument-resolution time).
+    The MX recipes (mxfp8 / fp4_e2m1) are rejected for kpool_compressed
+    models, which the kpool-compressed indexer cannot read.
     """
     if indexer_kv_cache_dtype is None:
         if main_kv_cache_dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
-            return QUANT_MODE_MXFP8
+            return QUANT_MODE_TOKEN_FP8 if kpool_compressed else QUANT_MODE_MXFP8
         return None
     quant_mode = _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE.get(indexer_kv_cache_dtype)
     if quant_mode is None:
         raise ValueError(
             f"Unsupported indexer_kv_cache_dtype: {indexer_kv_cache_dtype}."
+        )
+    if kpool_compressed and quant_mode in (QUANT_MODE_MXFP8, QUANT_MODE_MXFP4):
+        raise ValueError(
+            f"--indexer-kv-cache-dtype={indexer_kv_cache_dtype} "
+            "(quant_lightning_indexer v2 MX recipe) is not supported by the "
+            "kpool-compressed DSA indexer (pool_key_indexer); use fp8_e4m3 "
+            "or int8."
         )
     is_fp8_main = main_kv_cache_dtype in (
         torch.float8_e4m3fn,

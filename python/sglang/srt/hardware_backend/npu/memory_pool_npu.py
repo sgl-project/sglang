@@ -1205,7 +1205,13 @@ class NPUMLATokenToKVPool(MLATokenToKVPool):
                     mode = (
                         self._requested_indexer_quant_mode
                         if self._requested_indexer_quant_mode is not None
-                        else QUANT_MODE_MXFP8
+                        else (
+                            # The kpool-compressed indexer (pool_key_indexer)
+                            # reads only the token-wise recipes.
+                            QUANT_MODE_TOKEN_FP8
+                            if self.index_kpool > 1 and self.index_kpool_compress
+                            else QUANT_MODE_MXFP8
+                        )
                     )
                     assert mode in (
                         QUANT_MODE_TOKEN_INT8,

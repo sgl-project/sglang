@@ -26,6 +26,7 @@ from sglang.srt.configs.model_config import (
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
+    get_dsa_index_kpool_compress,
     get_minimax_sparse_attention_config,
     get_minimax_sparse_disable_value_layer_ids,
     get_minimax_sparse_layer_ids,
@@ -867,7 +868,10 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
             if dtype != torch.float8_e4m3fn:
                 indexer_quant_mode = resolve_indexer_quant_mode(
-                    kvc.server_args.indexer_kv_cache_dtype, dtype
+                    kvc.server_args.indexer_kv_cache_dtype,
+                    dtype,
+                    kpool_compressed=get_dsa_index_kpool(kvc.model_config.hf_config) > 1 \
+                        and get_dsa_index_kpool_compress(kvc.model_config.hf_config),
                 )
                 if dtype == torch.int8 or indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
                     indexer_size_per_token = ceil_div(
