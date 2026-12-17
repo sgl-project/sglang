@@ -89,6 +89,7 @@ from sglang.srt.speculative.draft_lm_head_nvfp4 import derived_weights_region
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     BumpAllocator,
+    is_cpu,
     is_cuda,
     is_flashinfer_available,
     is_gfx95_supported,
@@ -97,6 +98,7 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.device import get_compiler_backend
 
+_is_cpu = is_cpu()
 _is_cuda = is_cuda()
 _is_npu = is_npu()
 if _is_npu:
@@ -292,6 +294,7 @@ class DFlashAttention(nn.Module):
         rotary = self.rotary_emb
         self.use_table_qk_norm_rope = (
             not _is_npu
+            and not _is_cpu
             and not self.use_gemma_norm
             and hasattr(rotary, "cos_sin_cache")
             and getattr(rotary, "rotary_dim", None) == head_dim

@@ -841,6 +841,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.corrector = getattr(self.draft_model, "corrector", None)
         self._corrector_sampler: Optional[CorrectorDraftSampler] = None
         self._is_domino = draft_config.is_domino
+        # These heads read lm_head or projection rows, which AMX packing reorders.
+        if self.device == "cpu" and (
+            self.selector is not None
+            or self.lilicorr is not None
+            or self._is_domino
+            or draft_config.is_mla
+        ):
+            raise ValueError(
+                "DFLASH on CPU supports plain DFlash drafts only; selector "
+                "(DFlash2), Domino, LiLiCorr and MLA drafts are not supported."
+            )
         if get_parallel().attn_dp_enabled and not _is_npu:
             if (
                 self._is_domino and self.corrector is None
@@ -1375,8 +1386,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_pp_context(),
             draft_tp_context(self.draft_parallel_layout),
         ):
+            # CPUGraphRunner does not run speculative batches - the draft stays eager
             capture_decode_cuda_graph = (
-                get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
+                self.device != "cpu"
+                and get_exec().graph.cuda_graph_config.decode.backend
+                != Backend.DISABLED
             )
             if (
                 capture_decode_cuda_graph
@@ -3925,9 +3939,10 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # `seq_lens` is carried over from the previous overlap iteration and may have been
         # produced on another stream.
-        batch.seq_lens.record_stream(
-            torch.get_device_module(self.device).current_stream()
-        )
+        if self.device != "cpu":
+            batch.seq_lens.record_stream(
+                torch.get_device_module(self.device).current_stream()
+            )
 
         bs = len(batch.seq_lens)
         device = self.device
