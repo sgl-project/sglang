@@ -3,6 +3,7 @@
 
 """Canonical PD export and source-read retirement contracts (CPU only)."""
 
+import ast
 import threading
 import unittest
 from array import array
@@ -17,7 +18,6 @@ import torch
 
 from sglang.srt.configs.mamba_utils import KimiLinearStateShape
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.staging_buffer import compute_grid_segments
 from sglang.srt.disaggregation.common.utils import (
     DCPTokenTransferPlan,
     TransferKVChunk,
@@ -32,9 +32,9 @@ from sglang.srt.disaggregation.nixl.conn import (
     _NixlPostError,
     _require_posted,
 )
+from sglang.srt.disaggregation.nixl.peer_info import TransferInfo
 from sglang.srt.disaggregation.nixl.transport import (
     NixlHandle,
-    NixlTransport,
     Registration,
     _expand_runs,
 )
@@ -45,6 +45,7 @@ from sglang.srt.disaggregation.utils import (
     get_kv_class,
 )
 from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.scheduler_components.inflight_steps import InflightSteps
 from sglang.srt.mem_cache.allocation import alloc_paged_token_slots_decode
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.kv_cache_configurator import (
@@ -58,7 +59,6 @@ from sglang.srt.mem_cache.memory_pool import (
 )
 from sglang.srt.mem_cache.static_kv_storage import acquire_rows
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from sglang.srt.observability.trace import TraceNullContext
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.scala import build as scala_build
@@ -88,19 +88,17 @@ from sglang.srt.scala.paged_layout import PagedStateLayout
 from sglang.srt.scala.tree_cache import ScalaUnifiedRadixCache
 from sglang.srt.scala_server_args import _validate_final_runtime
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 def _attach_agent(manager, agent):
-    """Give a bare manager the SCALA transport over a stub NIXL agent."""
+    """Run the SCALA transport over a stub NIXL agent."""
     manager.agent = agent
-    if isinstance(manager, ScalaNixlKVManager):
-        manager.transport = ScalaNixlTransport(agent=agent)
-        manager.transport.on_post = manager._track_source_read
-    else:
-        manager.transport = NixlTransport(agent=agent)
+    manager.transport = ScalaNixlTransport(agent=agent)
+    manager.transport.on_post = manager._track_source_read
     manager._staging_keys = {}
     manager._peers = {}
 
@@ -137,7 +135,11 @@ def _post_read(manager, xfer, post_msg):
     )
 
 
-class TestScalaPD(unittest.TestCase):
+class _PrefillScheduler(SchedulerDisaggregationPrefillMixin, SimpleNamespace):
+    """Exercise the native prefill loop and release paths without a model."""
+
+
+class TestScalaPD(CustomTestCase):
     def test_native_pd_modules_do_not_depend_on_scala(self):
         root = Path(__file__).resolve().parents[4]
         for path in (
@@ -149,16 +151,20 @@ class TestScalaPD(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 source = (root / "python/sglang/srt/disaggregation" / path).read_text()
-                # SCALA's own spellings, not the bare substring: native
-                # comments use the word "scalar".
-                for identifier in (
-                    "sglang.srt.scala",
-                    "enable_scala",
-                    "scala_",
-                    "Scala",
-                    "SCALA",
-                ):
-                    self.assertNotIn(identifier, source)
+                names = set()
+                for node in ast.walk(ast.parse(source)):
+                    if isinstance(node, ast.ImportFrom) and node.module:
+                        names.update(node.module.split("."))
+                    elif isinstance(node, ast.alias):
+                        names.update(node.name.split("."))
+                    elif isinstance(node, ast.Name):
+                        names.add(node.id)
+                    elif isinstance(node, ast.Attribute):
+                        names.add(node.attr)
+                for name in names:
+                    self.assertNotRegex(
+                        name, r"^(enable_scala$|scala(?:_|$)|Scala[A-Z]|SCALA(?:_|$))"
+                    )
 
     def test_scala_manager_reuses_native_args_without_extra_fields(self):
         args = SimpleNamespace(kv_data_ptrs=[1000, 2000])
@@ -226,6 +232,16 @@ class TestScalaPD(unittest.TestCase):
         self.assertFalse(engine.pd_enabled)
         self.assertEqual(vars(args), {"kv_data_ptrs": [1000]})
 
+    def _cpu_pack_allocations(self):
+        allocate = torch.empty
+
+        def cpu_allocate(*args, **kwargs):
+            self.assertTrue(kwargs.pop("pin_memory"))
+            self.assertEqual(kwargs["device"], "cpu")
+            return allocate(*args, **kwargs)
+
+        return patch("sglang.srt.scala.nixl.torch.empty", side_effect=cpu_allocate)
+
     def test_dcp_packing_coalesces_rows_and_keeps_each_posted_source_alive(self):
         import ctypes
 
@@ -243,18 +259,10 @@ class TestScalaPD(unittest.TestCase):
         )
         manager.is_mla_backend = True
         manager.src_mem_kind = "DRAM"
-        manager._dcp_pack_buffers = None
-        manager._dcp_pack_max_tokens = None
         _attach_agent(manager, Mock())
         manager.agent.initialize_xfer.return_value = "read"
         manager.agent.transfer.return_value = "PROC"
         manager.agent.check_xfer_state.return_value = "DONE"
-        allocate = torch.empty
-
-        def cpu_allocate(*args, **kwargs):
-            self.assertEqual(kwargs.pop("pin_memory"), True)
-            self.assertEqual(kwargs["device"], "cpu")
-            return allocate(*args, **kwargs)
 
         def peer(rank):
             return SimpleNamespace(
@@ -274,7 +282,7 @@ class TestScalaPD(unittest.TestCase):
                 rows, np.arange(len(rows), dtype=np.int64), empty, empty
             )
             dst_info = peer(rank)
-            with patch("sglang.srt.scala.nixl.torch.empty", side_effect=cpu_allocate):
+            with self._cpu_pack_allocations():
                 packed = manager._pack_dcp_rank_once(
                     None, dst_info, rows, packed_source_by_dcp_rank
                 )
@@ -289,15 +297,12 @@ class TestScalaPD(unittest.TestCase):
             np.testing.assert_array_equal(contents, source[rows].numpy().ravel())
             return ptr, size, packed
 
-        with patch(
-            "sglang.srt.scala.nixl.get_schedule",
-            return_value=SimpleNamespace(chunked_prefill_size=4),
-        ):
+        with get_context().override_server_args(chunked_prefill_size=8):
             _register_kv(manager, {"peer": peer(0)})
             manager._init_dcp_pack_buffers_once(2)
             # No HBM pack buffer: the worker passes pack_buffer=None.
             self.assertEqual(manager._dcp_pack_buffers, [])
-            self.assertEqual(manager._dcp_pack_max_tokens, 4)
+            self.assertEqual(manager._dcp_pack_max_tokens, 8)
             manager.agent.register_memory.assert_not_called()
 
             chunk_sources = {}
@@ -313,7 +318,6 @@ class TestScalaPD(unittest.TestCase):
             shared_ptr, _, shared_packed = send([0, 2, 4, 6], 0, chunk_sources)
             self.assertIs(shared_packed, even_packed)
             self.assertEqual(shared_ptr, even_ptr)
-            self.assertEqual(manager._source_reads.packed_cursor, 2)
             self.assertEqual(manager.agent.register_memory.call_count, 2)
             # An empty rank packs nothing and posts nothing.
             empty_sources = {}
@@ -331,7 +335,6 @@ class TestScalaPD(unittest.TestCase):
                 ),
                 [],
             )
-            self.assertEqual(manager._source_reads.packed_cursor, 2)
             manager.transfer_queues = [Mock()]
             chunk = TransferKVChunk(1, np.array([0]), slice(0, 1), False, None, None)
             manager._enqueue_transfer_chunk(chunk, 0)
@@ -343,25 +346,21 @@ class TestScalaPD(unittest.TestCase):
 
     def test_dcp_packing_cannot_resize_a_registered_buffer(self):
         manager = self._manager()
-        source = torch.arange(8, dtype=torch.int64).reshape(8, 1)
-        manager.engine.families = [
-            SimpleNamespace(tensors=[SimpleNamespace(host_tensors=[source])])
-        ]
-        manager.kv_args = SimpleNamespace(
-            kv_data_ptrs=[source.data_ptr()],
-            kv_data_lens=[source.nbytes],
-            page_size=4,
-        )
+        manager.kv_args = SimpleNamespace(page_size=4)
+        peer = SimpleNamespace(dst_dcp_size=2, dst_dcp_rank=0)
         _attach_agent(manager, Mock())
-        with (
-            patch(
-                "sglang.srt.scala.nixl.get_schedule",
-                return_value=SimpleNamespace(chunked_prefill_size=4),
-            ),
-            self.assertRaisesRegex(RuntimeError, "chunk exceeds"),
+        with get_context().override_server_args(
+            chunked_prefill_size=-1, max_prefill_tokens=4
         ):
-            manager._pack_dcp_rows([source.data_ptr()], [8], np.arange(5))
+            manager._init_dcp_pack_buffers_once(2)
+        with self.assertRaisesRegex(RuntimeError, "chunk exceeds"):
+            manager._pack_dcp_rows(peer, np.arange(3))
         manager.agent.register_memory.assert_not_called()
+
+    def _assert_packing_blocked(self, manager):
+        peer = SimpleNamespace(dst_dcp_size=2, dst_dcp_rank=0)
+        with self.assertRaisesRegex(RuntimeError, "unproven retirement"):
+            manager._pack_dcp_rows(peer, np.array([0]))
 
     def test_dcp_packing_fail_stops_after_unknown_read_retirement(self):
         manager = self._manager()
@@ -372,152 +371,116 @@ class TestScalaPD(unittest.TestCase):
         chunk = TransferKVChunk(1, np.array([0]), slice(0, 1), False, None, None)
         manager._enqueue_transfer_chunk(chunk, 0)
         manager._finish_transfer(chunk)
-        with self.assertRaisesRegex(RuntimeError, "unproven retirement"):
-            manager._pack_dcp_rows([], [], np.array([]))
+        self._assert_packing_blocked(manager)
 
-    def test_dcp_relayout_send_longer_than_capacity_is_segmented(self):
+    def test_dcp_worker_reuses_rank_buffers_only_after_each_window_settles(self):
+        """One send spanning three windows must reuse two registered buffers
+        without overwriting a source that NIXL is still reading."""
         import ctypes
 
-        page_size, dcp_size, chunk_size = 4, 2, 6
-        capacity = 8  # the chunk size rounded up to a page
-        prefix_len = page_size * dcp_size  # the decode's cached prefix
-        send_tokens = 5 * capacity
-        host = torch.arange(prefix_len + send_tokens, dtype=torch.int64).reshape(-1, 1)
-        allocate = torch.empty
-
-        def cpu_allocate(*args, **kwargs):
-            self.assertEqual(kwargs.pop("pin_memory"), True)
-            self.assertEqual(kwargs["device"], "cpu")
-            return allocate(*args, **kwargs)
-
-        def build(chunked_prefill_size):
-            manager = self._manager()
-            manager.kv_args = SimpleNamespace(
-                page_size=page_size,
-                kv_data_ptrs=[host.data_ptr()],
-                kv_data_lens=[host.nbytes],
-                kv_item_lens=[8 * page_size],
-                num_draft_entries=0,
-                gpu_id=3,
+        manager = self._manager()
+        host = torch.arange(28, dtype=torch.int64).reshape(-1, 1)
+        manager.kv_args = SimpleNamespace(
+            page_size=4,
+            kv_data_ptrs=[host.data_ptr()],
+            kv_data_lens=[host.nbytes],
+            num_draft_entries=0,
+        )
+        manager.engine.families = [
+            SimpleNamespace(tensors=[SimpleNamespace(host_tensors=[host])])
+        ]
+        manager.src_mem_kind = "DRAM"
+        manager.aux_writer_tp = None
+        manager.send_kv_status_message = Mock()
+        manager.decode_kv_args_table = {
+            f"peer{rank}": SimpleNamespace(
+                decode_tp_size=2,
+                decode_tp_rank=rank,
+                dst_dcp_size=2,
+                dst_dcp_rank=rank,
+                dst_draft_rows_dcp_collapsed=False,
+                dcp_token_item_lens=[8],
+                dcp_dst_region_indices=[0],
+                dst_homogeneous_mem_kind="VRAM",
+                dst_kv_ptrs=[2000],
+                dst_aux_ptrs=[],
+                dst_aux_item_lens=None,
+                gpu_id=rank,
+                requires_dcp_relayout=True,
+                unified_layout_error=None,
             )
-            manager.engine.families = [
-                SimpleNamespace(tensors=[SimpleNamespace(host_tensors=[host])])
-            ]
-            manager._dcp_pack_buffers = None
-            manager._dcp_pack_max_tokens = None
-            manager.transfer_queues = [Mock()]
-            _attach_agent(manager, Mock())
-            manager.agent.check_xfer_state.return_value = "DONE"
-            manager.decode_kv_args_table = {
-                f"peer{rank}": SimpleNamespace(
-                    dst_dcp_size=dcp_size,
-                    dst_dcp_rank=rank,
-                    dst_draft_rows_dcp_collapsed=False,
-                    dcp_token_item_lens=[8],
-                    requires_dcp_relayout=True,
-                )
-                for rank in range(dcp_size)
-            }
-            manager.transfer_infos = {
-                1: {
-                    name: SimpleNamespace(is_dummy=False)
-                    for name in manager.decode_kv_args_table
-                }
-            }
-            sender = NixlKVSender.__new__(NixlKVSender)
-            sender.kv_mgr, sender.bootstrap_room = manager, 1
-            schedule = SimpleNamespace(chunked_prefill_size=chunked_prefill_size)
-            return manager, sender, schedule
-
-        manager, sender, schedule = build(chunk_size)
-        src_pages = np.arange(host.shape[0] // page_size, dtype=np.int32)
-        dst_pages = np.arange(send_tokens // dcp_size // page_size, dtype=np.int32)
-
-        def plan_for(peer, start, end):
-            # What the native worker builds for one chunk of the request.
-            first_page = start // page_size
-            return build_dcp_token_transfer_plan(
-                src_pages[first_page : -(-end // page_size)],
-                dst_pages,
-                physical_page_size=page_size,
-                dcp_size=dcp_size,
-                dcp_rank=peer.dst_dcp_rank,
-                src_page_offset=(start - prefix_len) // page_size,
-                decode_prefix_len=prefix_len,
-                num_kv_tokens=end - start,
-                draft_rows_collapsed=peer.dst_draft_rows_dcp_collapsed,
+            for rank in range(2)
+        }
+        manager.transfer_infos[1] = {
+            name: TransferInfo(
+                room=1,
+                endpoint="decode",
+                dst_port=1000 + peer.gpu_id,
+                agent_name=name,
+                dst_kv_indices=np.arange(3, dtype=np.int32),
+                dst_aux_index=0,
+                required_dst_info_num=2,
+                dst_state_indices=[],
+                decode_prefix_len=8,
             )
+            for name, peer in manager.decode_kv_args_table.items()
+        }
+        agent = Mock()
+        _attach_agent(manager, agent)
+        _register_kv(manager, manager.decode_kv_args_table)
+        agent.get_xfer_descs.side_effect = lambda descs, kind: descs
+        agent.initialize_xfer.side_effect = lambda op, src, dst, peer: SimpleNamespace(
+            peer=peer, src=src, dst=dst, pending=True
+        )
+        agent.transfer.return_value = "PROC"
+        queue = Mock()
+        manager.transfer_queues = [queue]
+        sender = self._sender(manager)
+        sender.init(num_kv_indices=5, aux_index=0)
+        sender.send(np.arange(2, 7, dtype=np.int32), num_kv_tokens=19)
+        (completion,) = manager._room_completions(1)
+        (chunk,) = queue.put.call_args.args
+        queue.get.side_effect = [chunk, StopIteration]
 
+        # Sample the actual packed bytes on completion, one poll after posting.
+        received = defaultdict(list)
+
+        def check(xfer):
+            if xfer.pending:
+                xfer.pending = False
+                return "PROC"
+            self.assertFalse(completion.done())
+            [(ptr, size, _)] = xfer.src
+            [(dest, _, _)] = xfer.dst
+            self.assertEqual(int(dest), 2000 + 8 * len(received[xfer.peer]))
+            received[xfer.peer].extend(
+                np.frombuffer(ctypes.string_at(int(ptr), int(size)), dtype=np.int64)
+            )
+            return "DONE"
+
+        agent.check_xfer_state.side_effect = check
         with (
-            patch("sglang.srt.scala.nixl.get_schedule", return_value=schedule),
-            patch("sglang.srt.scala.nixl.torch.empty", side_effect=cpu_allocate),
-            patch(
-                "sglang.srt.disaggregation.common.dcp_pack.init_dcp_pack_buffers"
-            ) as native_pack_buffers,
+            get_context().override_server_args(chunked_prefill_size=6),
+            self._cpu_pack_allocations(),
         ):
-            manager._init_dcp_pack_buffers_once(dcp_size)
-            self.assertEqual(manager._dcp_pack_buffers, [])
-            self.assertEqual(manager._dcp_pack_max_tokens, capacity)
-            # Nothing is allocated or registered for packing until a row is packed.
-            native_pack_buffers.assert_not_called()
-            manager.agent.register_memory.assert_not_called()
-            self.assertEqual(sender.get_max_transfer_tokens(), capacity)
+            manager._init_dcp_pack_buffers_once(2)
+            self.assertEqual(manager._dcp_pack_max_tokens, 8)
+            agent.register_memory.assert_not_called()
+            with self.assertRaises(StopIteration):
+                manager.transfer_worker(queue)
 
-            start, end = prefix_len, prefix_len + send_tokens
-            # In one piece the send does not fit one packing buffer.
-            with self.assertRaisesRegex(RuntimeError, "chunk exceeds"):
-                manager._pack_dcp_rank_once(
-                    None,
-                    manager.decode_kv_args_table["peer0"],
-                    plan_for(
-                        manager.decode_kv_args_table["peer0"], start, end
-                    ).target_src_token_indices,
-                    {},
-                )
-            manager.agent.register_memory.assert_not_called()
-
-            segments = compute_grid_segments(
-                start, end, prefix_len, sender.get_max_transfer_tokens()
-            )
-            self.assertEqual(
-                segments,
-                [(lo, lo + capacity) for lo in range(start, end, capacity)],
-            )
-            sent = []
-            for seg_start, seg_end in segments:
-                chunk = TransferKVChunk(
-                    1, np.array([0]), slice(0, 1), seg_end == end, None, None
-                )
-                manager._enqueue_transfer_chunk(chunk, 0)
-                packed_source_by_dcp_rank = {}
-                for peer in manager.decode_kv_args_table.values():
-                    plan = plan_for(peer, seg_start, seg_end)
-                    ptrs, rows = manager._pack_dcp_rank_once(
-                        None,
-                        peer,
-                        plan.target_src_token_indices,
-                        packed_source_by_dcp_rank,
-                    )
-                    np.testing.assert_array_equal(rows, np.arange(len(rows)))
-                    packed = np.frombuffer(
-                        ctypes.string_at(ptrs[0], 8 * len(rows)), dtype=np.int64
-                    )
-                    np.testing.assert_array_equal(packed, plan.target_src_token_indices)
-                    sent.extend(packed.tolist())
-                manager._finish_transfer(chunk)
-            # Every token after the prefix went out exactly once.
-            self.assertEqual(sorted(sent), list(range(start, end)))
-            # One packing slot per DCP rank, reused by every segment.
-            self.assertEqual(manager.agent.register_memory.call_count, dcp_size)
-
-        for disabled in (None, 0, -1):
-            with self.subTest(chunked_prefill_size=disabled):
-                manager, sender, schedule = build(disabled)
-                with patch("sglang.srt.scala.nixl.get_schedule", return_value=schedule):
-                    manager._init_dcp_pack_buffers_once(dcp_size)
-                self.assertEqual(manager._dcp_pack_buffers, [])
-                self.assertIsNone(manager._dcp_pack_max_tokens)
-                self.assertIsNone(sender.get_max_transfer_tokens())
+        self.assertEqual(sender.poll(), KVPoll.Success)
+        self.assertEqual(manager.send_counts(1), (1, 1))
+        self.assertTrue(completion.done())
+        completion.result()
+        self.assertEqual(received["peer0"], list(range(8, 27, 2)))
+        self.assertEqual(received["peer1"], list(range(9, 27, 2)))
+        self.assertEqual(agent.transfer.call_count, 6)
+        # Two four-row registrations cover all three windows.
+        self.assertEqual(
+            [call.args[0][0][1] for call in agent.register_memory.call_args_list],
+            [32, 32],
+        )
 
     def test_rejected_post_bounds_retirement_and_fail_stops(self):
         def rejected(handle):
@@ -554,15 +517,13 @@ class TestScalaPD(unittest.TestCase):
                     completion.result()
                 self.assertTrue(manager._source_reads.retirement_failed)
                 self.assertEqual(manager._source_reads.handles, [])
-                self.assertFalse(manager._source_reads.post_rejected)
                 # The existing fail-stop: no terminal poll, no further packing.
                 self.assertEqual(len(manager._pending_transfers), 1)
                 with self.assertRaisesRegex(RuntimeError, "could not prove retirement"):
                     manager.check_status(1)
-                with self.assertRaisesRegex(RuntimeError, "unproven retirement"):
-                    manager._pack_dcp_rows([], [], np.array([]))
+                self._assert_packing_blocked(manager)
 
-        # With every post accepted the same wait has no deadline.
+        # Healthy reads still have no error deadline.
         manager = self._manager()
         manager.transfer_queues = [Mock()]
         states = ["PROC", "PROC", "DONE"]
@@ -582,19 +543,38 @@ class TestScalaPD(unittest.TestCase):
         self.assertEqual(states, [])
         self.assertIsNone(completion.result())
         self.assertEqual(manager._pending_transfers, {})
-        self.assertFalse(getattr(manager._source_reads, "retirement_failed", False))
+        self.assertFalse(manager._source_reads.retirement_failed)
 
     @staticmethod
     def _manager():
-        manager = ScalaNixlKVManager.__new__(ScalaNixlKVManager)
-        manager.engine = Mock()
-        manager._source_reads = threading.local()
-        manager._pending_transfers = {}
-        manager._send_records = None
-        manager._pending_lock = threading.Lock()
-        manager._retirement_failure = None
+        # Keep SCALA's constructor, without native network and worker startup.
+        with (
+            patch.object(NixlKVManager, "__init__", return_value=None),
+            patch("sglang.srt.scala.nixl.get_runtime", return_value=SimpleNamespace()),
+        ):
+            manager = ScalaNixlKVManager(
+                SimpleNamespace(kv_data_ptrs=[]), DisaggregationMode.PREFILL, Mock()
+            )
+        manager.disaggregation_mode = DisaggregationMode.PREFILL
+        manager.enable_staging = manager.enable_kv_packing = False
+        manager.exchange_aux_item_lens = False
+        manager.is_dummy_cp_rank = manager.enable_all_cp_ranks_for_transfer = False
+        manager._dcp_pack_buffers = None
         manager.request_status = {1: KVPoll.Transferring}
+        manager.transfer_infos = {}
+        manager.req_to_decode_prefix_len = {}
+        manager.failure_lock, manager.failure_records = threading.Lock(), {}
+        manager._staging_outstanding, manager._deferred_ack_targets = {}, {}
+        manager._deferred_ack_poisoned_rooms = set()
         return manager
+
+    @staticmethod
+    def _sender(manager):
+        with patch(
+            "sglang.srt.disaggregation.common.conn.get_parallel",
+            return_value=SimpleNamespace(num_dp_ranks=1),
+        ):
+            return NixlKVSender(manager, "localhost", 1)
 
     def test_dense_export_is_distinct_canonical_layers_with_native_geometry(self):
         kwargs = dict(
@@ -624,25 +604,30 @@ class TestScalaPD(unittest.TestCase):
         self.assertEqual(pool._pd_registerable_tensors()[2][0, 0, 0].item(), 23)
         self.assertEqual(pool.scala_arena_bytes(), arena_bytes)
 
-    def test_mla_export_has_one_distinct_canonical_region_per_layer(self):
+    @staticmethod
+    def _mla_pool(size, page_size):
         with get_context().override_server_args(scala_resident_layers=None):
-            pool = ScalaKimiMLATokenToKVPool(
-                size=128,
+            return ScalaKimiMLATokenToKVPool(
+                size=size,
                 dtype=torch.bfloat16,
-                page_size=64,
+                page_size=page_size,
                 layer_num=len(KIMI_LINEAR_48B_MLA_LAYER_IDS),
                 device="cpu",
                 enable_memory_saver=False,
                 kv_lora_rank=4,
                 qk_rope_head_dim=2,
             )
+
+    def test_mla_export_has_one_distinct_canonical_region_per_layer(self):
+        pool = self._mla_pool(size=128, page_size=64)
         ptrs, lens, items = pool.get_contiguous_buf_infos()
         self.assertEqual(len(set(ptrs)), len(KIMI_LINEAR_48B_MLA_LAYER_IDS))
         self.assertEqual(items, [64 * 6 * 2] * len(ptrs))
         self.assertEqual(lens, [192 * 6 * 2] * len(ptrs))
         self.assertTrue(set(ptrs).isdisjoint(t.data_ptr() for t in pool.arenas))
 
-    def test_recurrent_export_contains_all_logical_layers_in_tensor_order(self):
+    @staticmethod
+    def _mamba_pool_kwargs(size):
         cache_params = SimpleNamespace(
             shape=KimiLinearStateShape.create(
                 tp_world_size=1, num_heads=4, head_dim=2, conv_kernel_size=4
@@ -650,26 +635,20 @@ class TestScalaPD(unittest.TestCase):
             dtype=SimpleNamespace(conv=torch.bfloat16, temporal=torch.float32),
             is_kda=True,
         )
-        with patch(
-            "sglang.srt.scala.hybrid_pool.get_memory",
-            return_value=SimpleNamespace(scala_resident_layers=None),
-        ):
-            pool = ScalaHybridMambaPool(
-                size=2,
-                spec_state_size=3,
-                device="cpu",
-                enable_memory_saver=False,
-                cache_params=cache_params,
-                mamba_layer_ids=list(KIMI_LINEAR_48B_KDA_LAYER_IDS),
-            )
-        native = MambaPool(
-            size=2,
+        return dict(
+            size=size,
             spec_state_size=3,
             device="cpu",
             enable_memory_saver=False,
             cache_params=cache_params,
             mamba_layer_ids=list(KIMI_LINEAR_48B_KDA_LAYER_IDS),
         )
+
+    def test_recurrent_export_contains_all_logical_layers_in_tensor_order(self):
+        kwargs = self._mamba_pool_kwargs(size=2)
+        with get_context().override_server_args(scala_resident_layers=None):
+            pool = ScalaHybridMambaPool(**kwargs)
+        native = MambaPool(**kwargs)
         ptrs, lens, items = pool.get_contiguous_buf_infos()
         layers = [t for storage in pool.canonical_hosts for t in storage.layers]
         self.assertEqual(ptrs, [t.data_ptr() for t in layers])
@@ -756,13 +735,8 @@ class TestScalaPD(unittest.TestCase):
         """Native request release logs and drops a sender abort error; the next
         poll, send or abort of any room must still fail-stop the prefill server."""
         manager = self._manager()
+        sender = self._sender(manager)
         manager.transfer_queues = [Mock()]
-        manager.failure_lock, manager.failure_records = threading.Lock(), {}
-        manager.deferred_bootstrap = manager._send_records = None
-        manager._staging_ctx = None
-        manager.req_to_decode_prefix_len, manager.transfer_infos = {}, {1: {}}
-        manager._staging_outstanding, manager._deferred_ack_targets = {}, {}
-        manager._deferred_ack_poisoned_rooms = set()
         _attach_agent(
             manager,
             SimpleNamespace(
@@ -779,22 +753,15 @@ class TestScalaPD(unittest.TestCase):
         # The native worker concludes the room once the post is rejected.
         manager.request_status[1] = KVPoll.Failed
 
-        sender = NixlKVSender.__new__(NixlKVSender)
-        sender.kv_mgr, sender.bootstrap_room = manager, 1
-        sender.conclude_state, sender._transfer_start_time = None, None
-        sender._owns_bootstrap_room = True
-        sender.trace_ctx = TraceNullContext()
         req = SimpleNamespace(
             rid="r",
             disagg_kv_sender=sender,
             metadata_buffer_index=-1,
             pending_bootstrap=False,
         )
-        scheduler = SimpleNamespace(req_to_metadata_buffer_idx_allocator=Mock())
+        scheduler = _PrefillScheduler(req_to_metadata_buffer_idx_allocator=Mock())
         with self.assertLogs("sglang.srt.disaggregation.prefill", "ERROR") as logs:
-            SchedulerDisaggregationPrefillMixin.release_prefill_sender(
-                scheduler, req, abort_sender=True
-            )
+            scheduler.release_prefill_sender(req, abort_sender=True)
         # The abort raised and was dropped; clearing the room then succeeded.
         self.assertEqual(len(logs.output), 1)
         self.assertIn("could not prove retirement", logs.output[0])
@@ -816,8 +783,6 @@ class TestScalaPD(unittest.TestCase):
 
     def test_native_queue_counts_once_and_tracks_source_before_submission(self):
         manager = self._manager()
-        manager.disaggregation_mode = DisaggregationMode.PREFILL
-        manager.enable_staging = False
         manager.transfer_infos = {1: {0: SimpleNamespace(dst_port=3)}}
         manager.transfer_queues = [Mock(), Mock()]
         manager.send_record = Mock(return_value=object())
@@ -835,9 +800,6 @@ class TestScalaPD(unittest.TestCase):
 
     def test_cleared_room_uses_native_no_enqueue_workflow(self):
         manager = self._manager()
-        manager.disaggregation_mode = DisaggregationMode.PREFILL
-        manager.enable_staging = False
-        manager.transfer_infos = {}
         manager.add_transfer_request(1, np.array([1]), slice(0, 1), False, 0)
         self.assertEqual(manager._pending_transfers, {})
 
@@ -870,8 +832,9 @@ class TestScalaPD(unittest.TestCase):
         for batch in batches:
             batch.copy = lambda batch=batch: batch
         plans = iter(batches + [None])
-        scheduler = SimpleNamespace(
+        scheduler = _PrefillScheduler(
             gracefully_exit=False,
+            inflight_steps=InflightSteps(),
             increment_scheduler_iterations=Mock(),
             ingest_requests=Mock(side_effect=[False, False, False, StopIteration]),
             pause_state=SimpleNamespace(paused=False, may_launch=lambda: True),
@@ -914,9 +877,7 @@ class TestScalaPD(unittest.TestCase):
         scheduler.run_batch, scheduler.process_batch_result = forward, process
         scheduler.process_disagg_prefill_transfer_queue = lambda: order.append("poll")
         with self.assertRaises(StopIteration):
-            SchedulerDisaggregationPrefillMixin.event_loop_overlap_disagg_prefill(
-                scheduler
-            )
+            scheduler.event_loop_overlap_disagg_prefill()
         self.assertEqual(
             order, ["launch A", "poll", "launch B", "send A", "poll", "send B", "poll"]
         )
@@ -925,20 +886,14 @@ class TestScalaPD(unittest.TestCase):
 
     def test_native_abort_waits_for_posted_reads_and_queued_chunks(self):
         manager = self._manager()
+        sender = self._sender(manager)
         manager.transfer_queues = [Mock()]
-        manager.record_failure = Mock()
-        manager.deferred_bootstrap = None
-        manager.defer_decode_allocation = False
-        manager._staging_outstanding = {}
         chunks = [
             TransferKVChunk(1, np.array([page]), slice(0, 1), False, index, None)
             for index, page in enumerate((2, 3))
         ]
         for chunk in chunks:
             manager._enqueue_transfer_chunk(chunk, 0)
-        sender = NixlKVSender.__new__(NixlKVSender)
-        sender.kv_mgr, sender.bootstrap_room = manager, 1
-        sender.trace_ctx = TraceNullContext()
         posted, retire, returned = (
             threading.Event(),
             threading.Event(),
@@ -999,40 +954,29 @@ class TestScalaPD(unittest.TestCase):
 
     def test_native_inflight_queue_releases_source_only_after_retirement(self):
         manager = self._manager()
-        manager.enable_staging = False
-        manager._staging_outstanding = {}
-        manager.transfer_infos = {1: {}}
-        manager.req_to_decode_prefix_len = {}
-        manager.failure_lock = threading.Lock()
-        manager.failure_records = {}
-        manager._deferred_ack_targets = {}
-        manager._deferred_ack_poisoned_rooms = set()
+        sender = self._sender(manager)
         manager.transfer_queues = [Mock()]
         chunk = TransferKVChunk(1, np.array([1]), slice(0, 1), True, 0, None)
         manager._enqueue_transfer_chunk(chunk, 0)
         manager.request_status[1] = KVPoll.Success
-        sender = NixlKVSender.__new__(NixlKVSender)
-        sender.kv_mgr, sender.bootstrap_room = manager, 1
-        sender.conclude_state, sender._transfer_start_time = None, None
-        sender.trace_ctx = TraceNullContext()
         sender.get_transfer_metric = Mock(return_value=None)
-        req = SimpleNamespace(
+        req = Req(
             rid="request",
-            disagg_kv_sender=sender,
-            pending_bootstrap=False,
-            finished_reason=None,
-            finish_outside_step=Mock(),
-            time_stats=Mock(),
-            return_logprob=False,
-            return_routed_experts=False,
+            origin_input_text="",
+            origin_input_ids=array("q", [1]),
+            sampling_params=SamplingParams(temperature=0, max_new_tokens=16),
             bootstrap_host="native",
         )
+        req.disagg_kv_sender = sender
+        req.time_stats = Mock()
         req.time_stats.compute_and_observe_kv_transfer_metrics.return_value = None
-        scheduler = SimpleNamespace(
+        scheduler = _PrefillScheduler(
             scheduler_stage_metrics=None,
             disaggregation_mode=DisaggregationMode.PREFILL,
             transfer_backend=TransferBackend.NIXL,
             disagg_prefill_transfer_queue=[req],
+            disagg_prefill_deferred_frees={req: [1]},
+            tree_cache=Mock(),
             attn_cp_cpu_group=None,
             attn_tp_cpu_group=None,
             output_streamer=Mock(),
@@ -1062,13 +1006,14 @@ class TestScalaPD(unittest.TestCase):
                 return_value=SimpleNamespace(pp_size=1),
             ),
         ):
-            poll = SchedulerDisaggregationPrefillMixin.process_disagg_prefill_transfer_queue
-            self.assertEqual(poll(scheduler), [])
+            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
             release.assert_not_called()
+            scheduler.tree_cache.apply_deferred_frees.assert_not_called()
             metadata_release.assert_not_called()
             self.assertEqual(scheduler.disagg_prefill_transfer_queue, [req])
             manager._finish_transfer(chunk)
-            self.assertEqual(poll(scheduler), [req])
+            self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [req])
+            scheduler.tree_cache.apply_deferred_frees.assert_called_once_with([1])
             release.assert_called_once_with(req, checkpoint=True)
             metadata_release.assert_called_once()
             self.assertEqual(scheduler.disagg_prefill_transfer_queue, [])
@@ -1134,8 +1079,7 @@ class TestScalaPD(unittest.TestCase):
         for kind, device in (("DRAM", 0), ("VRAM", 3)):
             with self.subTest(kind=kind):
                 manager_cls = ScalaNixlKVManager if kind == "DRAM" else NixlKVManager
-                manager = manager_cls.__new__(manager_cls)
-                manager.kv_args = SimpleNamespace(
+                args = SimpleNamespace(
                     gpu_id=3,
                     kv_data_ptrs=[],
                     kv_data_lens=[],
@@ -1145,13 +1089,18 @@ class TestScalaPD(unittest.TestCase):
                     state_data_ptrs=[[1000]],
                     state_data_lens=[[128]],
                 )
-                manager._local_keys = BufferKeys.for_buffers([], [500], [[1000]])
-                _attach_agent(manager, Mock())
-                manager.agent.register_memory.return_value = ["desc"]
-                manager.register_buffer_to_engine()
+                agent = Mock()
+                agent.register_memory.return_value = ["desc"]
+                manager = SimpleNamespace(
+                    kv_args=args,
+                    _local_keys=BufferKeys.for_buffers([], [500], [[1000]]),
+                    state_mem_kind=manager_cls.state_mem_kind,
+                    transport=manager_cls.transport_class(agent=agent),
+                )
+                manager_cls.register_buffer_to_engine(manager)
                 registered = {
                     (tuple(region), call.args[1])
-                    for call in manager.agent.register_memory.call_args_list
+                    for call in agent.register_memory.call_args_list
                     for region in call.args[0]
                 }
                 self.assertIn(((1000, 128, device, ""), kind), registered)
@@ -1169,20 +1118,38 @@ class TestScalaPD(unittest.TestCase):
         manager._retire_source_reads([NixlHandle(xfer="bad"), NixlHandle(xfer="slow")])
         self.assertEqual(calls, ["bad", "slow", "slow"])
 
+    def test_failed_window_bounds_retirement_of_a_pending_peer(self):
+        manager = self._manager()
+        manager.transfer_queues = [Mock()]
+        chunk = TransferKVChunk(1, np.array([0]), slice(0, 1), False, None, None)
+        manager._enqueue_transfer_chunk(chunk, 0)
+        agent = Mock()
+        _attach_agent(manager, agent)
+        agent.transfer.return_value = "PROC"
+        slow = iter(["PROC", "DONE"])
+        agent.check_xfer_state.side_effect = lambda xfer: (
+            "ERR" if xfer == "bad" else next(slow)
+        )
+        handles = _post_read(manager, "bad", "post failed")
+        handles.extend(_post_read(manager, "slow", "post failed"))
+        # The native window barrier exits on the first failure. The other
+        # rank still owns its source past the error deadline.
+        self.assertEqual(
+            manager._await_handles(handles, failure_seen=False), (False, True)
+        )
+        with patch("sglang.srt.scala.nixl.NIXL_ERR_SETTLE_TIMEOUT_S", 0):
+            manager._finish_transfer(chunk)
+        with self.assertRaisesRegex(RuntimeError, "could not prove retirement"):
+            manager.check_status(1)
+        self._assert_packing_blocked(manager)
+
     def test_worker_retires_reads_posted_before_a_later_component_fails(self):
         manager = self._manager()
         manager.kv_args = SimpleNamespace(kv_data_ptrs=[1000])
-        manager._staging_outstanding = defaultdict(int)
-        manager.enable_staging = False
-        manager.enable_kv_packing = False
         manager.enable_deferred_decode_kv_release = False
-        manager.exchange_aux_item_lens = False
         manager.attn_tp_size = 1
         manager.is_mla_backend = True
         manager.is_hybrid_mla_backend = False
-        manager.req_to_decode_prefix_len = {}
-        manager.failure_lock = threading.Lock()
-        manager.failure_records = {}
         manager.check_status = Mock(return_value=KVPoll.Transferring)
         manager.update_status = Mock()
         manager.send_kv_status_message = Mock()
@@ -1222,7 +1189,7 @@ class TestScalaPD(unittest.TestCase):
         resolved_at_poll = []
         # The native worker settles the handle it was given ("kv") before it
         # reports the failure; "state" was posted but never returned to it.
-        states = {"kv": ["PROC", "DONE", "DONE"], "state": ["PROC", "ERR"]}
+        states = {"kv": ["PROC", "DONE"], "state": ["PROC", "ERR"]}
 
         def check(handle):
             calls.append(handle)
@@ -1261,8 +1228,8 @@ class TestScalaPD(unittest.TestCase):
             manager.transfer_worker(queue)
         self.assertTrue(completion.done())
         completion.result()
-        # Native settle of "kv", then SCALA's retirement of both posted reads.
-        self.assertEqual(calls, ["kv", "kv", "kv", "state", "state"])
+        # The native barrier retired "kv". SCALA must still retire "state".
+        self.assertEqual(calls, ["kv", "kv", "state", "state"])
         self.assertEqual(states, {"kv": [], "state": []})
         # Every posted read retired before the completion resolved.
         self.assertEqual(resolved_at_poll, [False] * len(calls))
@@ -1357,13 +1324,20 @@ class TestScalaPD(unittest.TestCase):
                 tree_slots=tree_slots_of((ComponentType.FULL,)),
             )
         )
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        queue.tree_cache = cache
-        queue.token_to_kv_pool = pool
-        queue.token_to_kv_pool_allocator = allocator
-        queue.req_to_token_pool = table
-        queue.scheduler = SimpleNamespace(
-            enable_hisparse=False, tp_worker=SimpleNamespace(is_hybrid_swa=False)
+
+        class PreallocHarness(SimpleNamespace):
+            _required_alloc_tokens = DecodePreallocQueue._required_alloc_tokens
+            _uses_swa_tail_prealloc = DecodePreallocQueue._uses_swa_tail_prealloc
+            _window_tails = DecodePreallocQueue._window_tails
+            _budgets_count_from_zero = DecodePreallocQueue._budgets_count_from_zero
+            _alloc_for_decode_prealloc = DecodePreallocQueue._alloc_for_decode_prealloc
+
+        queue = PreallocHarness(
+            tree_cache=cache,
+            token_to_kv_pool=pool,
+            token_to_kv_pool_allocator=allocator,
+            req_to_token_pool=table,
+            scheduler=SimpleNamespace(enable_hisparse=False),
         )
         req = Req(
             rid="decode",
@@ -1375,7 +1349,7 @@ class TestScalaPD(unittest.TestCase):
         req.output_ids.append(101)  # the token prefill sampled
 
         with get_context().override_server_args(disaggregation_mode="decode"):
-            kv_loc = queue._pre_alloc(req)
+            kv_loc = DecodePreallocQueue._pre_alloc(queue, req)
         self.assertEqual(kv_loc.tolist(), [4, 5, 6, 7, 8, 9])
         self.assertTrue(req.kv.scala_membership_registered)
         self.assertEqual(req.kv.scala_kv_pages, [1, 2])
@@ -1418,14 +1392,15 @@ class TestScalaPD(unittest.TestCase):
                     SimpleNamespace(enable_scala=enabled)
                 )
                 self.assertIs(configurator_cls, expected_configurator)
-                configurator = configurator_cls.__new__(configurator_cls)
                 self.assertIs(
-                    configurator.get_hybrid_mamba_decode_req_pool_class(), expected_pool
+                    configurator_cls.get_hybrid_mamba_decode_req_pool_class(
+                        SimpleNamespace()
+                    ),
+                    expected_pool,
                 )
 
     def test_decode_request_pool_preserves_native_capacity_and_tracks_slots(self):
         from sglang.srt.disaggregation.decode import HybridMambaDecodeReqToTokenPool
-        from sglang.srt.runtime_context import get_context
         from sglang.srt.scala.hybrid_pool import ScalaHybridReqToTokenPool
 
         params = SimpleNamespace(
@@ -1436,12 +1411,7 @@ class TestScalaPD(unittest.TestCase):
         with get_context().override_server_args(
             enable_int8_mamba_checkpoint=False, scala_resident_layers=None
         ):
-            configurator_cls = get_kv_cache_configurator_class(
-                SimpleNamespace(enable_scala=True)
-            )
-            configurator = configurator_cls.__new__(configurator_cls)
-            req_pool_cls = configurator.get_hybrid_mamba_decode_req_pool_class()
-            pool = req_pool_cls(
+            pool = ScalaHybridMambaDecodeReqToTokenPool(
                 size=2,
                 pre_alloc_size=3,
                 mamba_size=2,
@@ -1497,8 +1467,9 @@ class TestScalaPD(unittest.TestCase):
                 full_attention_layer_ids=KIMI_K3_MLA_LAYER_IDS,
             ),
         )
-        configurator = ScalaKVCacheConfigurator.__new__(ScalaKVCacheConfigurator)
-        configurator.model_config = SimpleNamespace(hf_config=hf_config)
+        configurator = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=hf_config)
+        )
         pool_kwargs = dict(
             size=2,
             mamba_size=2,
@@ -1517,7 +1488,9 @@ class TestScalaPD(unittest.TestCase):
             enable_overlap_schedule=True,
         )
         with get_context().override_server_args(scala_resident_layers=None):
-            standalone_cls = configurator.get_hybrid_req_pool_class()
+            standalone_cls = ScalaKVCacheConfigurator.get_hybrid_req_pool_class(
+                configurator
+            )
         for role, req_pool_cls, expected_cls, role_kwargs in (
             # The standalone pool is the control: it must keep building.
             (
@@ -1528,7 +1501,9 @@ class TestScalaPD(unittest.TestCase):
             ),
             (
                 "decode",
-                configurator.get_hybrid_mamba_decode_req_pool_class(),
+                ScalaKVCacheConfigurator.get_hybrid_mamba_decode_req_pool_class(
+                    configurator
+                ),
                 ScalaHybridMambaDecodeReqToTokenPool,
                 dict(pre_alloc_size=3, speculative_num_draft_tokens=None),
             ),
@@ -1583,23 +1558,26 @@ class TestScalaPD(unittest.TestCase):
                 )
 
     def test_retraction_round_trips_canonical_kv_and_recurrent_state(self):
-        kv_storage = SimpleNamespace(
-            buffer=torch.arange(32, dtype=torch.float32).reshape(2, 8, 2)
+        with get_context().override_server_args(scala_resident_layers=None):
+            state_pool = ScalaHybridMambaPool(**self._mamba_pool_kwargs(size=8))
+        pool = ScalaHybridLinearKVPool(
+            size=8,
+            dtype=torch.bfloat16,
+            page_size=4,
+            head_num=1,
+            head_dim=1,
+            full_attention_layer_ids=list(KIMI_LINEAR_48B_MLA_LAYER_IDS),
+            device="cpu",
+            mamba_pool=state_pool,
+            use_mla=True,
+            full_kv_pool=self._mla_pool(size=8, page_size=4),
         )
-        kv_pool = ScalaKimiMLATokenToKVPool.__new__(ScalaKimiMLATokenToKVPool)
-        kv_pool._scala_canonical = {"kv_buffer": kv_storage}
-
-        state_storage = SimpleNamespace(
-            buffer=torch.arange(48, dtype=torch.float32).reshape(2, 8, 3)
-        )
-        state_pool = ScalaHybridMambaPool.__new__(ScalaHybridMambaPool)
-        state_pool.canonical_hosts = (state_storage,)
-        state_pool.resident_pool = None
-
-        pool = ScalaHybridLinearKVPool.__new__(ScalaHybridLinearKVPool)
-        pool.full_kv_pool = kv_pool
-        pool.mamba_pool = state_pool
-        pool._mamba_translate = lambda rows: rows
+        kv_storage = pool.full_kv_pool.canonical_host
+        state_storage = state_pool.canonical_hosts[0]
+        for storage in (kv_storage, state_storage):
+            storage.buffer.copy_(
+                torch.arange(storage.buffer.numel()).view_as(storage.buffer)
+            )
 
         token_rows = torch.tensor([1, 3], dtype=torch.int64)
         state_rows = torch.tensor([2, 5], dtype=torch.int64)
@@ -1615,11 +1593,11 @@ class TestScalaPD(unittest.TestCase):
         torch.testing.assert_close(state_storage.buffer[:, state_rows], expected_state)
 
     def test_retraction_localizes_dcp_token_rows_before_canonical_copy(self):
-        storage = SimpleNamespace(
-            buffer=torch.arange(32, dtype=torch.float32).reshape(2, 8, 2)
+        pool = self._mla_pool(size=8, page_size=4)
+        storage = pool.canonical_host
+        storage.buffer.copy_(
+            torch.arange(storage.buffer.numel()).view_as(storage.buffer)
         )
-        pool = ScalaKimiMLATokenToKVPool.__new__(ScalaKimiMLATokenToKVPool)
-        pool._scala_canonical = {"kv_buffer": storage}
         pool.set_scala_paged_state_layout(
             PagedStateLayout(
                 allocator_page_size=8,
@@ -1839,12 +1817,6 @@ class TestScalaPD(unittest.TestCase):
         # descriptors against CPU buffers instead of requiring a NIXL device.
         import ctypes
 
-        allocate = torch.empty
-
-        def cpu_allocate(*args, **kwargs):
-            kwargs.pop("pin_memory")
-            return allocate(*args, **kwargs)
-
         page_size = 4
         source_pages = np.array([7, 2], dtype=np.int32)
         destination_pages = np.array([6, 1, 4], dtype=np.int32)
@@ -1870,8 +1842,6 @@ class TestScalaPD(unittest.TestCase):
                                 tensors=[SimpleNamespace(host_tensors=[host])]
                             )
                         ]
-                        manager._dcp_pack_buffers = None
-                        manager._dcp_pack_max_tokens = None
                         _attach_agent(manager, Mock())
                         manager.agent.initialize_xfer.return_value = "read"
                         manager.agent.transfer.return_value = "PROC"
@@ -1899,14 +1869,8 @@ class TestScalaPD(unittest.TestCase):
                             draft_rows_collapsed=peer.dst_draft_rows_dcp_collapsed,
                         )
                         with (
-                            patch(
-                                "sglang.srt.scala.nixl.torch.empty",
-                                side_effect=cpu_allocate,
-                            ),
-                            patch(
-                                "sglang.srt.scala.nixl.get_schedule",
-                                return_value=SimpleNamespace(chunked_prefill_size=8),
-                            ),
+                            self._cpu_pack_allocations(),
+                            get_context().override_server_args(chunked_prefill_size=8),
                         ):
                             manager._init_dcp_pack_buffers_once(size)
                             packed = manager._pack_dcp_rank_once(
@@ -1966,8 +1930,6 @@ class TestScalaPD(unittest.TestCase):
         manager = self._manager()
         manager._source_reads.handles = [NixlHandle(xfer="read")]
         _attach_agent(manager, SimpleNamespace(check_xfer_state=lambda _: "DONE"))
-        manager.disaggregation_mode = DisaggregationMode.PREFILL
-        manager.enable_staging = False
         manager.transfer_infos = {1: {0: SimpleNamespace(dst_port=0)}}
 
         def put(chunk):
@@ -1975,16 +1937,8 @@ class TestScalaPD(unittest.TestCase):
             posted.set()
 
         manager.transfer_queues = [SimpleNamespace(put=put)]
-        sender = NixlKVSender.__new__(NixlKVSender)
-        sender.conclude_state = None
-        sender._transfer_start_time = None
-        sender._next_send_wait_event = None
-        sender.trace_ctx = TraceNullContext()
-        sender.bootstrap_room = 1
-        sender.aux_index = 0
-        sender._prepare_send_indices = Mock(return_value=([], slice(0, 0), True, False))
-        sender._record_transfer_indices = Mock()
-        sender.kv_mgr = manager
+        sender = self._sender(manager)
+        sender.init(num_kv_indices=0, aux_index=0)
 
         def send():
             try:
@@ -2007,23 +1961,24 @@ class TestScalaPD(unittest.TestCase):
         self.assertEqual(manager._pending_transfers, {})
 
     def test_native_sender_remains_asynchronous(self):
-        sender = NixlKVSender.__new__(NixlKVSender)
-        sender.conclude_state = None
-        sender._transfer_start_time = None
-        sender._next_send_wait_event = None
-        sender.trace_ctx = TraceNullContext()
-        sender.bootstrap_room = 1
-        sender.aux_index = 0
-        sender._prepare_send_indices = Mock(return_value=([], slice(0, 0), True, False))
-        sender._record_transfer_indices = Mock()
-        sender.kv_mgr = SimpleNamespace(
+        manager = SimpleNamespace(
+            sender_trace_module=None,
+            deferred_bootstrap=None,
+            is_dummy_cp_rank=False,
+            kv_shard_size=1,
+            enable_all_cp_ranks_for_transfer=False,
+            update_status=Mock(),
             add_transfer_request=Mock(return_value=None),
             prepare_send_state_indices=lambda state_indices: state_indices,
         )
-        sender.send(np.array([], dtype=np.int32))
-        sender._record_transfer_indices.assert_called_once()
+        sender = self._sender(manager)
+        sender.init(num_kv_indices=2, aux_index=0)
+        sender.send(np.array([2, 5], dtype=np.int32))
         # The sender no longer numbers chunks: one send is one queued request.
-        sender.kv_mgr.add_transfer_request.assert_called_once()
+        manager.add_transfer_request.assert_called_once()
+        self.assertEqual(
+            manager.add_transfer_request.call_args.args[2:], (slice(0, 2), True)
+        )
 
     def test_pd_policy_allows_decode_without_radix_staging_or_wrong_backend(self):
         args = SimpleNamespace(

@@ -21,16 +21,27 @@ from sglang.srt.disaggregation.nixl.conn import (
 )
 from sglang.srt.disaggregation.nixl.peer_info import KVArgsRegisterInfo
 from sglang.srt.disaggregation.nixl.transport import NixlHandle, NixlTransport
+from sglang.srt.disaggregation.transport.base import Status
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_schedule
+from sglang.srt.runtime_context import get_schedule, max_prefill_buffer_tokens
 from sglang.srt.scala.state import get_runtime
-from sglang.srt.utils.common import ceil_align
+from sglang.srt.utils.common import ceil_align, ceil_div
 
 if TYPE_CHECKING:
     from sglang.srt.disaggregation.base.conn import KVArgs
     from sglang.srt.disaggregation.common.utils import TransferKVChunk
     from sglang.srt.disaggregation.mode import DisaggregationMode
     from sglang.srt.server_args import ServerArgs
+
+
+class _SourceReads(threading.local):
+    """Each transfer worker owns its posted reads and registered rank buffers."""
+
+    def __init__(self) -> None:
+        self.in_worker = False
+        self.handles: list[NixlHandle] = []
+        self.retirement_failed = False
+        self.packed_buffers: dict[tuple[int, int], list[torch.Tensor]] = {}
 
 
 class ScalaNixlTransport(NixlTransport):
@@ -72,8 +83,7 @@ class ScalaNixlKVManager(NixlKVManager):
         if self.engine is None:
             raise RuntimeError("SCALA PD requires an installed SCALA runtime")
         self.engine.pd_enabled = True
-        # The native manager is shared; each transfer worker tracks its own reads.
-        self._source_reads = threading.local()
+        self._source_reads = _SourceReads()
         self._pending_transfers: dict[int, tuple[int, Future]] = {}
         self._pending_lock = threading.Lock()
         # Native request release logs and drops a sender abort error, so the
@@ -139,13 +149,13 @@ class ScalaNixlKVManager(NixlKVManager):
     def _raise_if_retirement_unproven(self) -> None:
         failure = self._retirement_failure
         # Transfer workers are exempt: they still have queued chunks to drain.
-        if failure is not None and not getattr(self._source_reads, "in_worker", False):
+        if failure is not None and not self._source_reads.in_worker:
             raise failure
 
     def check_status(self, bootstrap_room: int) -> KVPoll:
         self._raise_if_retirement_unproven()
         status = super().check_status(bootstrap_room)
-        if not getattr(self._source_reads, "in_worker", False):
+        if not self._source_reads.in_worker:
             pending = self._room_completions(bootstrap_room)
             for completion in pending:
                 if completion.done():
@@ -156,9 +166,7 @@ class ScalaNixlKVManager(NixlKVManager):
 
     def update_status(self, bootstrap_room: int, status: KVPoll):
         super().update_status(bootstrap_room, status)
-        if status == KVPoll.Failed and not getattr(
-            self._source_reads, "in_worker", False
-        ):
+        if status == KVPoll.Failed and not self._source_reads.in_worker:
             # Native abort paths may release pages immediately after this call.
             # Publish Failed first so workers skip queued chunks, then retire
             # all reads before allowing exceptional cleanup to proceed.
@@ -166,23 +174,16 @@ class ScalaNixlKVManager(NixlKVManager):
                 completion.result()
             self._raise_if_retirement_unproven()
 
-    def _dcp_chunk_tokens(self) -> int:
-        chunk = get_schedule().chunked_prefill_size
-        if chunk is None or chunk <= 0:
-            return 0
-        return ceil_align(chunk, self.kv_args.page_size)
-
     def _init_dcp_pack_buffers_once(
         self, dcp_size: int, *, include_draft: bool = False
     ) -> None:
         if self._dcp_pack_buffers is not None:
             return
-        # DCP1 -> DCP N rows are packed from canonical DRAM into pinned host
-        # buffers (_pack_dcp_rows), so there is no HBM pack buffer: the empty
-        # list makes the worker pass pack_buffer=None. The token bound makes
-        # the sender cut a send into segments one packing buffer can hold.
+        # Use the native worker's page-aligned windows. An empty list skips
+        # HBM packing because SCALA gathers from DRAM into pinned host buffers.
+        max_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
+        self._dcp_pack_max_tokens = ceil_align(max_tokens, self.kv_args.page_size)
         self._dcp_pack_buffers = []
-        self._dcp_pack_max_tokens = self._dcp_chunk_tokens() or None
 
     def _pack_dcp_rank_once(
         self,
@@ -204,36 +205,31 @@ class ScalaNixlKVManager(NixlKVManager):
         if src_token_indices.size == 0:
             packed_source_by_dcp_rank[rank] = None
             return None
-        num_target = len(self.kv_args.kv_data_ptrs) - self.kv_args.num_draft_entries
-        packed = self._pack_dcp_rows(
-            self.kv_args.kv_data_ptrs[:num_target],
-            dst_info.dcp_token_item_lens[:num_target],
-            src_token_indices,
-        )
+        packed = self._pack_dcp_rows(dst_info, src_token_indices)
         packed_source_by_dcp_rank[rank] = packed
         return packed
 
-    def _pack_dcp_rows(self, src_ptrs, item_lens, indices):
-        if getattr(self._source_reads, "retirement_failed", False):
+    def _pack_dcp_rows(self, dst_info: KVArgsRegisterInfo, indices):
+        if self._source_reads.retirement_failed:
             raise RuntimeError("Cannot pack after unproven retirement of source reads")
-        capacity = self._dcp_chunk_tokens()
-        if capacity <= 0:
-            capacity = max(
-                length // item
-                for length, item in zip(self.kv_args.kv_data_lens, item_lens)
-            )
-        capacity = ceil_align(capacity, self.kv_args.page_size)
+        # A rank owns at most ceil(window / DCP size) rows. Keep distinct
+        # registrations for different decode widths so no buffer ever grows.
+        assert self._dcp_pack_max_tokens is not None
+        slot = (dst_info.dst_dcp_size, dst_info.dst_dcp_rank)
+        capacity = ceil_div(self._dcp_pack_max_tokens, dst_info.dst_dcp_size)
         rows = len(indices)
         if rows > capacity:
             raise RuntimeError(
                 "SCALA DCP chunk exceeds registered Grace buffer capacity"
             )
-        if not hasattr(self._source_reads, "packed_buffers"):
-            self._source_reads.packed_buffers = []
-        cursor = getattr(self._source_reads, "packed_cursor", 0)
-        if cursor == len(self._source_reads.packed_buffers):
-            # Allocate/register once per worker/rank slot in Grace. Keeping
-            # these buffers alive preserves registered addresses across chunks.
+        # Native _send_kvcache_dcp_windows waits for every write before the
+        # next window repacks a rank. On failure it exits the loop, and
+        # _finish_transfer must retire all posted reads before the next chunk.
+        num_target = len(self.kv_args.kv_data_ptrs) - self.kv_args.num_draft_entries
+        src_ptrs = self.kv_args.kv_data_ptrs[:num_target]
+        item_lens = dst_info.dcp_token_item_lens[:num_target]
+        buffers = self._source_reads.packed_buffers.get(slot)
+        if buffers is None:
             buffers = [
                 torch.empty(
                     (capacity, item), dtype=torch.uint8, device="cpu", pin_memory=True
@@ -245,11 +241,7 @@ class ScalaNixlKVManager(NixlKVManager):
                     key = NixlBufferKey(BufferKind.STAGING, len(self._staging_keys))
                     self.transport.register(key, tensor.data_ptr(), tensor.nbytes, -1)
                     self._staging_keys[tensor.data_ptr()] = key
-            self._source_reads.packed_buffers.append(buffers)
-        buffers = self._source_reads.packed_buffers[cursor]
-        # Reserve a distinct slot for every DCP rank before posting any read.
-        # The worker resets the cursor only after the whole chunk retires.
-        self._source_reads.packed_cursor = cursor + 1
+            self._source_reads.packed_buffers[slot] = buffers
         hosts = {
             tensor.data_ptr(): tensor
             for family in self.engine.families
@@ -268,21 +260,14 @@ class ScalaNixlKVManager(NixlKVManager):
         return [(self._staging_keys[ptr], 0) for ptr in packed_ptrs]
 
     def _track_source_read(self, handle: NixlHandle) -> None:
-        if not hasattr(self._source_reads, "handles"):
-            self._source_reads.handles = []
         self._source_reads.handles.append(handle)
-        if handle.result is not None:
-            # NIXL may have started the read before rejecting the post, so
-            # the handle stays tracked and its retirement wait is bounded.
-            self._source_reads.post_rejected = True
 
     def _finish_transfer(self, kv_chunk: TransferKVChunk) -> None:
         key = id(kv_chunk)
         with self._pending_lock:
             _, completion = self._pending_transfers[key]
-        handles = getattr(self._source_reads, "handles", [])
         try:
-            self._retire_source_reads(handles)
+            self._retire_source_reads(self._source_reads.handles)
         except Exception as e:
             # Unproven retirement must fail-stop the sender, rather than
             # return to native request cleanup while readers may be live.
@@ -291,23 +276,24 @@ class ScalaNixlKVManager(NixlKVManager):
                 self._retirement_failure = e
             completion.set_exception(e)
         else:
-            self._source_reads.packed_cursor = 0
             completion.set_result(None)
             with self._pending_lock:
                 self._pending_transfers.pop(key)
         finally:
-            self._source_reads.handles = []
-            self._source_reads.post_rejected = False
+            self._source_reads.handles.clear()
 
-    def _retire_source_reads(self, handles) -> None:
-        pending = list(handles)
-        # A rejected post may never report a terminal state, so bound its wait
-        # the way the native worker bounds a broken batch.
-        deadline = (
-            time.monotonic() + NIXL_ERR_SETTLE_TIMEOUT_S
-            if getattr(self._source_reads, "post_rejected", False)
-            else None
-        )
+    def _retire_source_reads(self, handles: list[NixlHandle]) -> None:
+        pending = []
+        deadline = None
+        for handle in handles:
+            # DONE from a window barrier already proves retirement. A rejected
+            # post or failed poll can leave this read and its siblings live.
+            if handle.result is not None:
+                if handle.result.status is Status.DONE:
+                    continue
+                if deadline is None:
+                    deadline = time.monotonic() + NIXL_ERR_SETTLE_TIMEOUT_S
+            pending.append(handle)
         while pending:
             pending = [
                 handle for handle in pending if not self.transport.read_retired(handle)
