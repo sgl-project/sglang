@@ -1008,7 +1008,11 @@ class Step5ForConditionalGeneration(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: torch.Tensor | None = None,
     ):
-        if self.vision_model is None:
+        if (
+            self.vision_model is None
+            or input_embeds is not None
+            or not forward_batch.contains_mm_inputs()
+        ):
             return self.language_model(
                 input_ids, positions, forward_batch, input_embeds
             )
@@ -1021,22 +1025,37 @@ class Step5ForConditionalGeneration(nn.Module):
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        language_weights = []
-        vision_params = dict(self.named_parameters())
+        vision_params = (
+            {
+                name: param
+                for name, param in self.named_parameters()
+                if not name.startswith("language_model.")
+            }
+            if self.vision_model is not None
+            else {}
+        )
         loaded = set()
-        for name, weight in weights:
-            if not is_step3p7_vision_weight(name):
-                language_weights.append((name, weight))
-                continue
-            if self.vision_model is None:
-                continue
-            target = step3p7_vision_weight_name(name)
-            if target not in vision_params:
-                raise ValueError(f"Unknown Step5 vision weight: {name}")
-            param = vision_params[target]
-            getattr(param, "weight_loader", default_weight_loader)(param, weight)
-            loaded.add(target)
-        loaded_language = self.language_model.load_weights(language_weights)
+        cold_load = not self.language_model._checkpoint_loaded
+
+        def iter_language_weights():
+            for name, weight in weights:
+                if not is_step3p7_vision_weight(name):
+                    yield name, weight
+                    continue
+                if self.vision_model is None:
+                    continue
+                target = step3p7_vision_weight_name(name)
+                if target not in vision_params:
+                    raise ValueError(f"Unknown Step5 vision weight: {name}")
+                param = vision_params[target]
+                getattr(param, "weight_loader", default_weight_loader)(param, weight)
+                loaded.add(target)
+
+        loaded_language = self.language_model.load_weights(iter_language_weights())
+        if self.vision_model is not None and cold_load:
+            missing = sorted(set(vision_params) - loaded)
+            if missing:
+                raise ValueError(f"Step5 vision weights not loaded: {missing[:16]}")
         return loaded | {f"language_model.{name}" for name in loaded_language}
 
     def post_load_weights(self) -> None:
