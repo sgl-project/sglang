@@ -500,6 +500,15 @@ class NpuEplbRuntime:
             self.snapshot_group = get_eplb_group()
             dist.all_reduce(tp_probe, group=self.snapshot_group)
         if warmup_buffers is not None:
+            if self.spec.source_groups:
+                # Static dispatch reduces per-source histograms to the planner.
+                # HCCL initializes Reduce separately from AllReduce. Borrow the
+                # send buffer before the warmup exchanges and drains its stream.
+                dist.reduce(
+                    warmup_buffers[0].view(torch.int64),
+                    dst=0,
+                    group=self.snapshot_group,
+                )
             _warm_migration_group(self.p2p_group, *warmup_buffers)
 
     def close(self) -> None:

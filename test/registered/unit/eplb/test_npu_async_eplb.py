@@ -491,23 +491,39 @@ class TestAsyncEplbTransport(unittest.TestCase):
         from sglang.srt.hardware_backend.npu.eplb import runtime
 
         plan, migration, tp = object(), object(), object()
+        send = torch.empty(64, dtype=torch.uint8)
         for probe in (None, torch.zeros(1, dtype=torch.int32)):
             worker = object.__new__(runtime.NpuEplbRuntime)
+            worker.spec = SimpleNamespace(source_groups=8)
             with (
                 self.subTest(warm_tp=probe is not None),
-                patch.object(runtime.dist, "new_group", side_effect=[plan, migration]),
+                patch.object(
+                    runtime.dist, "new_group", side_effect=[plan, migration] * 2
+                ),
                 patch.object(runtime, "get_eplb_group", return_value=tp),
                 patch.object(runtime.dist, "all_reduce") as reduce,
+                patch.object(runtime.dist, "reduce") as to_root,
                 patch.object(runtime, "_warm_migration_group") as warm,
             ):
-                worker.open_transport(None, None, None, probe, (1, 2))
-                warm.assert_called_once_with(migration, 1, 2)
+                worker.open_transport(None, None, None, probe, (send, 2))
+                warm.assert_called_once_with(migration, send, 2)
+                to_root.assert_called_once()
+                payload = to_root.call_args.args[0]
+                self.assertEqual(payload.dtype, torch.int64)
+                self.assertEqual(payload.data_ptr(), send.data_ptr())
+                self.assertEqual(
+                    to_root.call_args.kwargs, {"dst": 0, "group": worker.snapshot_group}
+                )
                 if probe is None:
                     reduce.assert_not_called()
                     self.assertIs(worker.snapshot_group, migration)
                 else:
                     reduce.assert_called_once_with(probe, group=tp)
                     self.assertIs(worker.snapshot_group, tp)
+                worker.spec.source_groups = 0
+                to_root.reset_mock()
+                worker.open_transport(None, None, None, probe, (send, 2))
+                to_root.assert_not_called()
 
 
 class TestAsyncEplbSnapshot(unittest.TestCase):
