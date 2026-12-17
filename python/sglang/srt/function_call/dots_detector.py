@@ -93,6 +93,9 @@ class DotsToolDetector(BaseFormatDetector):
                 return value
         if param_type in {"number", "float"}:
             try:
+                # A float round trip can silently change integers above 2**53.
+                if value.lstrip("+-").isdecimal():
+                    return int(value)
                 number = float(value)
                 return int(number) if number.is_integer() else number
             except (TypeError, ValueError):
