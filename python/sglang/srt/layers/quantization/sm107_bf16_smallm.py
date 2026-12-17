@@ -142,7 +142,12 @@ _NONBITWISE_REL_L2_MAX = 1e-3
 # kernels/ops/gemm/dense_bf16_gemm_sm100_splitk.py (0.7.2's tiles, K slices and reduction order, so 0.7.2's bits): the
 # "cl" routes call into its compile path, so they are installed only against that exact source. SKEW1: + the
 # SGLANG_Q38_SPLITK_EARLY_TRIGGER option (off: same code as f00c89b7...; on: PDL trigger moved, same tiles and bits).
-_FI_SPLITK_SHA256 = "5a365b9db25cc7a33a584f54e3e53e2def644af8115cc0c6c7fa6a4148f03f46"
+# MIDX3: a49cbbde (M10 PDLR1 TAW, release refactor) changes PDL scheduling only: the TAW trigger is compiled only for
+# early_trigger == 2, which these routes never pass (splitk_early_trigger() is a bool); same tiles, K slices and sum order.
+_FI_SPLITK_SHA256 = (
+    "5a365b9db25cc7a33a584f54e3e53e2def644af8115cc0c6c7fa6a4148f03f46",
+    "a49cbbde0dd874cfc0b46e620cb96a11d4c9151c6dcdf3759008035ebfd53849",
+)
 
 _routes: Optional[dict] = None
 _fi = None  # (FlashInfer split-K module, CUstream constructor)
@@ -242,7 +247,7 @@ def _install_routes(
             err,
         )
         return False
-    if digest != _FI_SPLITK_SHA256:
+    if digest not in _FI_SPLITK_SHA256:
         logger.warning(
             "SGLANG_ENABLE_SM107_BF16_SMALLM_ROUTES: FlashInfer's split-K source (sha256 %s) is not the one the routes "
             "were checked against; the stock dispatch stays",
