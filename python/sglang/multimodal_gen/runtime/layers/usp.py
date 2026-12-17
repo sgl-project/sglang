@@ -14,6 +14,7 @@ from sglang.kernels.ops.diffusion import (
     pack_qkv_destination_major_cpu,
     usp_merge_heads,
 )
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
     flashinfer_ulysses,
 )
@@ -138,6 +139,20 @@ def _usp_all_to_all_single(x: torch.Tensor, role: str | None = None) -> torch.Te
         output = torch.empty_like(x)
     else:
         output = _a2a_staging_buffer(role, x.shape, x.dtype, x.device)
+
+    if (
+        current_platform.is_rocm()
+        and envs.SGLANG_DIFFUSION_IPC_A2A_MULTI is True
+        and not _UNCACHED_STAGING
+        and not torch.compiler.is_compiling()
+        and x.is_cuda
+    ):
+        from sglang.multimodal_gen.runtime.distributed.device_communicators.rocm_usp import (
+            try_exchange,
+        )
+
+        if try_exchange(sp_group, x, output, role):
+            return output.reshape(x_shape)
 
     # USP calls this collective many times per denoising step and waits
     # immediately, so avoid the extra wrapper overhead of functional collectives.
